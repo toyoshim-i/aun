@@ -502,8 +502,24 @@ fn collapse_add_with_carry(asm: &str) -> String {
                 continue;
             }
 
-            // Inside `L_join`: `add rHtmp, rHi, rIncHi; add rHiDst, rHtmp, rC`.
-            let j0 = join_pos + 1;
+            // Inside `L_join`: optional `ldr rX, [r9, #off]` reload(s) (which do not touch
+            // CPSR flags, #390), followed by `add rHtmp, rHi, rIncHi; add rHiDst, rHtmp, rC`.
+            let mut j0 = join_pos + 1;
+            let mut opt_ldrs: Vec<String> = Vec::new();
+            while opt_ldrs.len() < 2
+                && j0 + 2 < fn_end
+                && let Some(("ldr", rldr, _)) = parse_r9_word_mem(&lines[j0])
+                && rldr != rc1
+                && rldr != rlo
+                && rldr != rsum
+            {
+                opt_ldrs.push(lines[j0].clone());
+                j0 += 1;
+            }
+            if j0 + 1 >= fn_end {
+                i += 1;
+                continue;
+            }
             let Some((rhtmp, rhi, rinchi)) = parse_add_rrr(&lines[j0]) else {
                 i += 1;
                 continue;
@@ -545,9 +561,14 @@ fn collapse_add_with_carry(asm: &str) -> String {
                         abs != i + 1 && abs != j0 + 2 && !dead[abs] && insn_reads_reg(kl, &rsum)
                     }));
 
+            let mid_ldrs = if opt_ldrs.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", opt_ldrs.join("\n"))
+            };
             if rsum_dead_after_mov && rlo != rhi && rlo != rinchi {
                 lines[i] = format!("    adds {rlo}, {rlo}, {rinclo}");
-                lines[i + 1] = format!("    adc {rhidst}, {rhi}, {rinchi}");
+                lines[i + 1] = format!("{mid_ldrs}    adc {rhidst}, {rhi}, {rinchi}");
                 for d in &mut dead[i + 2..=j0 + 2] {
                     *d = true;
                 }
@@ -558,7 +579,7 @@ fn collapse_add_with_carry(asm: &str) -> String {
                 continue;
             } else if rsum != rhi && rsum != rinchi {
                 lines[i] = format!("    adds {rsum}, {rlo}, {rinclo}");
-                lines[i + 1] = format!("    adc {rhidst}, {rhi}, {rinchi}");
+                lines[i + 1] = format!("{mid_ldrs}    adc {rhidst}, {rhi}, {rinchi}");
                 for d in &mut dead[i + 2..=j0 + 1] {
                     *d = true;
                 }
@@ -1696,5 +1717,39 @@ __bb6:
         // Verify our Thumb-2 assembler encodes `adds` and `adc` cleanly.
         crate::asm::assemble_arm(&out, 0x1000_0000, 0x2008_1000, None, None)
             .expect("adds/adc should assemble cleanly");
+    }
+
+    #[test]
+    fn issue390_collapses_add_with_carry_when_inc_lo_and_inc_hi_loaded_from_r9() {
+        let asm = "\
+// fn render_osc_16bit_fast [r9_vals: 300..380]
+render_osc_16bit_fast:
+    ldr r1, [r9, #356]
+    add r8, r6, r1
+    cmp r8, r6
+    bhs __bb6
+__bb5:
+    movs r0, #1
+    mov r6, r0
+__bb7:
+    ldr r1, [r9, #360]
+    add r3, r7, r1
+    add r7, r3, r6
+    mov r6, r8
+    bx lr
+__bb6:
+    movs r0, #0
+    mov r6, r0
+    b __bb7
+";
+        let out = post_dsp_cleanups(asm);
+        assert!(
+            out.contains("    ldr r1, [r9, #356]\n    adds r6, r6, r1\n    ldr r1, [r9, #360]\n    adc r7, r7, r1\n"),
+            "issue #390: expected adds + ldr [r9, #360] + adc:\n{out}"
+        );
+        assert!(
+            !out.contains("__bb5:") && !out.contains("__bb6:"),
+            "issue #390: diamond blocks should be removed:\n{out}"
+        );
     }
 }

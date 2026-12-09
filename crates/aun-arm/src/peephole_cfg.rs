@@ -367,7 +367,7 @@ fn compute_fn_liveness(lines: &[String], fn_start: usize, fn_end: usize) -> (Vec
     (live_before, live_after)
 }
 
-/// Runs all CFG-liveness-backed post-DSP optimizations (#386, #387, #388, #389).
+/// Runs all CFG-liveness-backed post-DSP optimizations (#386, #387, #388, #389, #391, #392).
 pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let mut fn_start = 0usize;
@@ -376,6 +376,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         while fn_end < lines.len() && !lines[fn_end].starts_with("// fn ") {
             fn_end += 1;
         }
+        demote_short_loop_cs_temps_cfg(&mut lines, fn_start, fn_end);
         hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end);
         fn_start = fn_end;
     }
@@ -395,16 +396,304 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             fn_end += 1;
         }
         optimize_fn_chunk(&mut flat, fn_start, fn_end);
+        rotate_r9_bound_loops_cfg(&mut flat, fn_start, fn_end);
         fn_start = fn_end;
     }
     let mut out = String::with_capacity(asm.len());
     for l in flat {
-        if !l.is_empty() {
-            out.push_str(&l);
-            out.push('\n');
+        for sub in l.lines() {
+            if !sub.is_empty() {
+                out.push_str(sub);
+                out.push('\n');
+            }
         }
     }
     out
+}
+
+/// Replaces whole-token occurrences of register `from` with `to` in `line`.
+fn replace_reg_token(line: &str, from: &str, to: &str) -> String {
+    let bytes = line.as_bytes();
+    let fb = from.as_bytes();
+    let mut out = String::with_capacity(line.len() + 4);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + fb.len() <= bytes.len() && &bytes[i..i + fb.len()] == fb {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_ok = i + fb.len() == bytes.len()
+                || (!bytes[i + fb.len()].is_ascii_alphanumeric() && bytes[i + fb.len()] != b'_');
+            if before_ok && after_ok {
+                out.push_str(to);
+                i += fb.len();
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Demotes short-lived callee-saved temporaries inside a loop (e.g. `v2` in `r10` for 3 insns
+/// in `render_voice_svf`, #391) into a dead scratch register (`r3`/`r2`/`r1`/`r12`) so the
+/// callee-saved register becomes completely unused in the loop for `hoist_loop_r9_loads_cfg`.
+fn demote_short_loop_cs_temps_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 6 {
+        return;
+    }
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_off.insert(lbl.to_string(), off);
+        } else if let Some((mn, ops)) = split_insn(t)
+            && (mn == "b" || is_cond_branch_mn(mn))
+        {
+            let tgt = if matches!(mn, "cbz" | "cbnz") {
+                ops.split_once(',').map_or("", |(_, tg)| tg.trim())
+            } else {
+                ops
+            };
+            if !tgt.is_empty() {
+                branch_srcs.entry(tgt.to_string()).or_default().push(off);
+            }
+        }
+    }
+
+    for (hdr_lbl, &h_off) in &label_off {
+        if h_off == 0 {
+            continue;
+        }
+        let Some(srcs) = branch_srcs.get(hdr_lbl) else {
+            continue;
+        };
+        let back_edges: Vec<usize> = srcs.iter().copied().filter(|&s| s > h_off).collect();
+        if back_edges.len() != 1 || srcs.iter().any(|&s| s < h_off) {
+            continue;
+        }
+        let latch_off = back_edges[0];
+        let mut used_scr_in_loop = 0u16;
+        for &rc in &["r4", "r5", "r6", "r7", "r8", "r10", "r11"] {
+            let rc_m = reg_mask(rc);
+            if (live_before[h_off] & rc_m) != 0 {
+                continue;
+            }
+            let mut first_o: Option<usize> = None;
+            let mut last_o: usize = 0;
+            for o in h_off..=latch_off {
+                let (u, d) = insn_use_def(&lines[fn_start + o], false);
+                if ((u | d) & rc_m) != 0 {
+                    if first_o.is_none() {
+                        first_o = Some(o);
+                    }
+                    last_o = o;
+                }
+            }
+            let Some(def_o) = first_o else {
+                continue;
+            };
+            if last_o <= def_o || last_o - def_o > 8 || (live_after[last_o] & rc_m) != 0 {
+                continue;
+            }
+            let (u_def, d_def) = insn_use_def(&lines[fn_start + def_o], false);
+            if (d_def & rc_m) == 0 || (u_def & rc_m) != 0 {
+                continue;
+            }
+            // Span must be straight-line (no branches, calls, IT blocks, or referenced labels).
+            let mut span_ok = true;
+            let mut span_touched_before_last = used_scr_in_loop;
+            for o in def_o..=last_o {
+                let t = lines[fn_start + o].trim();
+                if o > def_o
+                    && let Some(lbl) = t.strip_suffix(':')
+                    && !lbl.contains(' ')
+                    && branch_srcs.contains_key(lbl)
+                {
+                    span_ok = false;
+                    break;
+                }
+                if let Some((mn, _)) = split_insn(t)
+                    && (mn.starts_with('b') || mn.starts_with("it") || mn == "cbz" || mn == "cbnz")
+                {
+                    span_ok = false;
+                    break;
+                }
+                if o < last_o {
+                    let (u, d) = insn_use_def(t, false);
+                    span_touched_before_last |= u | d;
+                }
+            }
+            if !span_ok {
+                continue;
+            }
+            let (u_last, d_last) = insn_use_def(&lines[fn_start + last_o], false);
+            let cand = ["r3", "r2", "r1", "r0", "r12"].into_iter().find(|&rscr| {
+                let m = reg_mask(rscr);
+                (live_before[def_o] & m) == 0
+                    && (span_touched_before_last & m) == 0
+                    && (u_last & m) == 0
+                    && ((d_last & m) != 0 || (live_after[last_o] & m) == 0)
+            });
+            if let Some(rscr) = cand {
+                used_scr_in_loop |= reg_mask(rscr);
+                for o in def_o..=last_o {
+                    lines[fn_start + o] = replace_reg_token(&lines[fn_start + o], rc, rscr);
+                }
+            }
+        }
+    }
+}
+
+/// Rotates top-tested loops whose header is `ldr rTmp, [r9, #off]; cmp rPtr, rTmp; bhs|bge|... L_exit`
+/// into entry-guarded bottom-tested loops (`ldr + cmp + blo|blt hdr`) to eliminate the unconditional
+/// backedge branch `b hdr` on every iteration (#392).
+fn rotate_r9_bound_loops_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 6 {
+        return;
+    }
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_off.insert(lbl.to_string(), off);
+        } else if let Some((mn, ops)) = split_insn(t)
+            && (mn == "b" || is_cond_branch_mn(mn))
+        {
+            let tgt = if matches!(mn, "cbz" | "cbnz") {
+                ops.split_once(',').map_or("", |(_, tg)| tg.trim())
+            } else {
+                ops
+            };
+            if !tgt.is_empty() {
+                branch_srcs.entry(tgt.to_string()).or_default().push(off);
+            }
+        }
+    }
+
+    for (hdr_lbl, &h_off) in &label_off {
+        if h_off == 0 || h_off + 4 >= len {
+            continue;
+        }
+        // Preheader must fall through directly into `hdr_lbl:`.
+        let prev_t = lines[fn_start + h_off - 1].trim();
+        if let Some((pmn, pops)) = split_insn(prev_t)
+            && (pmn == "b"
+                || (pmn == "bx" && pops == "lr")
+                || (pmn == "pop" && pops.contains("pc")))
+        {
+            continue;
+        }
+        let Some(srcs) = branch_srcs.get(hdr_lbl) else {
+            continue;
+        };
+        if srcs.len() != 1 || srcs[0] <= h_off + 3 {
+            continue;
+        }
+        let latch_off = srcs[0];
+        if split_insn(&lines[fn_start + latch_off]) != Some(("b", hdr_lbl.as_str())) {
+            continue;
+        }
+        // Check 3-insn header: `(ldr rTmp, [r9, #off] | mov rTmp, rBound); cmp rA, rB; <cond_br> L_exit`,
+        // or 2-insn header: `cmp rA, rB; <cond_br> L_exit`.
+        let (hdr_len, l_ldr_opt, l_cmp, l_br, exit_lbl, inv_br) = if let Some(("ldr", rtmp, _)) =
+            parse_r9_word_mem(&lines[fn_start + h_off + 1])
+            && let Some(("cmp", cmp_ops)) = split_insn(&lines[fn_start + h_off + 2])
+            && let Some((c0, c1)) = cmp_ops.split_once(',')
+            && (c0.trim() == rtmp || c1.trim() == rtmp)
+            && (live_before[h_off + 4] & reg_mask(rtmp)) == 0
+            && let Some((br_mn, ex)) = split_insn(&lines[fn_start + h_off + 3])
+            && let Some(inv) = invert_arm_br(br_mn)
+        {
+            (
+                3usize,
+                Some(lines[fn_start + h_off + 1].clone()),
+                lines[fn_start + h_off + 2].clone(),
+                lines[fn_start + h_off + 3].clone(),
+                ex.to_string(),
+                inv,
+            )
+        } else if let Some((rtmp, rbound)) = parse_mov_rr(&lines[fn_start + h_off + 1])
+            && let Some(("cmp", cmp_ops)) = split_insn(&lines[fn_start + h_off + 2])
+            && let Some((c0, c1)) = cmp_ops.split_once(',')
+            && (c0.trim() == rtmp || c1.trim() == rtmp)
+            && (live_before[h_off + 4] & reg_mask(rtmp)) == 0
+            && let Some((br_mn, ex)) = split_insn(&lines[fn_start + h_off + 3])
+            && let Some(inv) = invert_arm_br(br_mn)
+        {
+            if (live_after[h_off + 3] & reg_mask(rtmp)) == 0 {
+                let nc0 = if c0.trim() == rtmp { rbound } else { c0.trim() };
+                let nc1 = if c1.trim() == rtmp { rbound } else { c1.trim() };
+                (
+                    3usize,
+                    None,
+                    format!("    cmp {nc0}, {nc1}"),
+                    lines[fn_start + h_off + 3].clone(),
+                    ex.to_string(),
+                    inv,
+                )
+            } else {
+                (
+                    3usize,
+                    Some(lines[fn_start + h_off + 1].clone()),
+                    lines[fn_start + h_off + 2].clone(),
+                    lines[fn_start + h_off + 3].clone(),
+                    ex.to_string(),
+                    inv,
+                )
+            }
+        } else {
+            continue;
+        };
+
+        // Guard before `hdr_lbl:`, body starts at `hdr_lbl:`, latch tests & loops back!
+        let guard = match &l_ldr_opt {
+            Some(ld) => format!("{ld}\n{l_cmp}\n{l_br}\n{hdr_lbl}:"),
+            None => format!("{l_cmp}\n{l_br}\n{hdr_lbl}:"),
+        };
+        lines[fn_start + h_off] = guard;
+        for k in 1..=hdr_len {
+            lines[fn_start + h_off + k].clear();
+        }
+        let exit_falls_through = latch_off + 1 < len
+            && lines[fn_start + latch_off + 1].trim().strip_suffix(':') == Some(exit_lbl.as_str());
+        let latch_cmp = match &l_ldr_opt {
+            Some(ld) => format!("{ld}\n{l_cmp}"),
+            None => l_cmp,
+        };
+        if exit_falls_through {
+            lines[fn_start + latch_off] = format!("{latch_cmp}\n    {inv_br} {hdr_lbl}");
+        } else {
+            lines[fn_start + latch_off] =
+                format!("{latch_cmp}\n    {inv_br} {hdr_lbl}\n    b {exit_lbl}");
+        }
+    }
+}
+
+fn invert_arm_br(br_mn: &str) -> Option<&'static str> {
+    match br_mn {
+        "bhs" => Some("blo"),
+        "blo" => Some("bhs"),
+        "bhi" => Some("bls"),
+        "bls" => Some("bhi"),
+        "bge" => Some("blt"),
+        "blt" => Some("bge"),
+        "bgt" => Some("ble"),
+        "ble" => Some("bgt"),
+        "beq" => Some("bne"),
+        "bne" => Some("beq"),
+        _ => None,
+    }
 }
 
 /// Hoists read-only `[r9, #off]` word loads out of call-free fallthrough-entered loops into
@@ -1080,6 +1369,48 @@ reverb_bb11:
             out.matches("[r9, #256]").count(),
             1,
             "issue #389: triple [r9, #256] reload should cache to 1 load:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue391_and_392_demotes_short_r10_hoists_svf_a1_and_rotates_r9_bound_loop() {
+        let asm = "\
+// fn render_voice_svf [r9_vals: 300..380]
+render_voice_svf:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    movs r7, #0
+__bb4:
+    ldr r1, [r9, #340]
+    cmp r7, r1
+    bhs __bb3
+__bb5:
+    ldrsh r3, [r7, #0]
+    rsb r11, r5, r3, lsl #8
+    ldr r0, [r9, #352]
+    smull r12, r0, r0, r4
+    smlal r12, r0, r6, r11
+    lsr r12, r12, #28
+    orr r8, r12, r0, lsl #4
+__bb12:
+    add r10, r5, r11
+    rsb r8, r5, r10, lsl #1
+    ssat r5, #31, r8
+__bb17:
+    ssat r3, #16, r10, asr #8
+    strh r3, [r7], #2
+    b __bb4
+__bb3:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    ldr r10, [r9, #352]\n")
+                && out.contains("    smull r12, r0, r10, r4\n"),
+            "issue #391: expected v2 demoted and svf_a1 hoisted into freed r10:\n{out}"
+        );
+        assert!(
+            out.contains("    blo __bb4\n") && !out.contains("    b __bb4\n"),
+            "issue #392: expected bottom-tested loop rotation (cmp + blo __bb4):\n{out}"
         );
     }
 }
