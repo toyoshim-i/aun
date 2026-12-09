@@ -98,8 +98,11 @@ pub(super) struct BlockRegState {
     pub(super) reg_owner: [Option<ValueId>; 10],
     /// Active callee-saved pool size (4 for ISR using already-saved r4-r7; 7 for normal functions).
     pub(super) pool_len: usize,
-    /// Bitmask of callee-saved pool indices (0..7) reserved for function-wide cross-block regalloc (#270).
+    /// Bitmask of callee-saved pool indices (0..7) currently reserved for cross-block regalloc (#270, #349).
     pub(super) cb_pool_mask: u16,
+    /// Block-wide union of `cb_pool_mask` across all instructions in the current BB (used for
+    /// shared-pointer clusters and `r12` global-base caching so they don't collide with late defs) (#349).
+    pub(super) bb_cb_any_mask: u16,
     /// Bitmask of callee-saved pool registers (0..7) used anywhere in the current function.
     pub(super) fn_used_mask: u16,
     /// True when `r12` is available as a caller-saved intra-block temporary in the current BB (#293).
@@ -870,10 +873,10 @@ impl<'a> Codegen<'a> {
         &self,
         func: &IrFunction,
         phi_copies: &PhiCopyMap,
-    ) -> Vec<u16> {
+    ) -> (Vec<u16>, Vec<Vec<(usize, u16)>>) {
         let n = func.blocks.len();
         if n == 0 || (self.fn_slot_regs.is_empty() && self.fn_val_regs.is_empty()) {
-            return vec![0; n];
+            return (vec![0; n], vec![Vec::new(); n]);
         }
         let reg_to_pool = |r: &str| -> Option<usize> { ARM_REG_POOL.iter().position(|&p| p == r) };
 
@@ -896,7 +899,7 @@ impl<'a> Codegen<'a> {
             }
         }
         if id_to_pool.is_empty() {
-            return vec![0; n];
+            return (vec![0; n], vec![Vec::new(); n]);
         }
 
         let bb_id_to_idx: HashMap<BlockId, usize> = func
@@ -1035,19 +1038,78 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        let mut masks = vec![0u16; n];
-        for bi in 0..n {
+        let mut entry_masks = vec![0u16; n];
+        let mut activate_at: Vec<Vec<(usize, u16)>> = vec![Vec::new(); n];
+        for (bi, blk) in func.blocks.iter().enumerate() {
             let mut m = 0u16;
-            for &id in live_in[bi]
-                .iter()
-                .chain(live_out[bi].iter())
-                .chain(touched[bi].iter())
-            {
+            for &id in &live_in[bi] {
                 m |= 1u16 << id_to_pool[id];
             }
-            masks[bi] = m;
+            if bi == 0 {
+                for p in 0..func.param_count {
+                    if let Some(&id) = slot_to_id.get(&(p as SlotId)) {
+                        m |= 1u16 << id_to_pool[id];
+                    }
+                }
+            }
+            for inst in &blk.insts {
+                if let IrInst::Phi { dst, .. } = inst
+                    && let Some(&id) = val_to_id.get(dst)
+                {
+                    m |= 1u16 << id_to_pool[id];
+                }
+            }
+            entry_masks[bi] = m;
+
+            // For pool regs NOT live at block entry yet written later in `bi` (e.g. `r10`/`r11`
+            // for `ic1_next`/`ic2_next` at the end of `bb5` in #349), record their first write
+            // index so intra-BB temps can freely reuse them until that instruction!
+            let mut first_def: [Option<usize>; 10] = [None; 10];
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if matches!(inst, IrInst::Phi { .. }) {
+                    continue;
+                }
+                if let IrInst::StoreLocal { slot, .. } = inst
+                    && let Some(&id) = slot_to_id.get(slot)
+                {
+                    let p = id_to_pool[id];
+                    if (m & (1u16 << p)) == 0 && first_def[p].is_none() {
+                        first_def[p] = Some(ii);
+                    }
+                }
+                if let Some(d) = inst.dst()
+                    && let Some(&id) = val_to_id.get(&d)
+                {
+                    let p = id_to_pool[id];
+                    if (m & (1u16 << p)) == 0 && first_def[p].is_none() {
+                        first_def[p] = Some(ii);
+                    }
+                }
+            }
+            let term_idx = blk.insts.len();
+            for &si in &succs[bi] {
+                let target_id = func.blocks[si].id;
+                if let Some(copies) = phi_copies.get(&(blk.id, target_id)) {
+                    for &(dst_phi, _, _) in copies {
+                        if let Some(&id) = val_to_id.get(&dst_phi) {
+                            let p = id_to_pool[id];
+                            if (m & (1u16 << p)) == 0 && first_def[p].is_none() {
+                                first_def[p] = Some(term_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut by_idx: std::collections::BTreeMap<usize, u16> =
+                std::collections::BTreeMap::new();
+            for (p, pos) in first_def.into_iter().enumerate() {
+                if let Some(ii) = pos {
+                    *by_idx.entry(ii).or_insert(0) |= 1u16 << p;
+                }
+            }
+            activate_at[bi] = by_idx.into_iter().collect();
         }
-        masks
+        (entry_masks, activate_at)
     }
 
     /// Allocates and pins a pool register for a shared-pointer cluster (#305).
@@ -1073,7 +1135,7 @@ impl<'a> Codegen<'a> {
         }
         if cand.is_none() {
             for idx in 0..self.reg.pool_len {
-                if (self.reg.cb_pool_mask & (1 << idx)) == 0 && (pinned & (1 << idx)) == 0 {
+                if (self.reg.bb_cb_any_mask & (1 << idx)) == 0 && (pinned & (1 << idx)) == 0 {
                     cand = Some(idx);
                     break;
                 }

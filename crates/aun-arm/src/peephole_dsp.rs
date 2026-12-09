@@ -2194,3 +2194,224 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
     }
     out
 }
+
+/// Follow-up to #344 (#348): handles two-step SDM clamps (`if q < lo { q = lo } else if q > hi
+/// { q = hi }`) whose `else if` block was placed out-of-line after `L_join` by #327:
+///
+/// 1. Converts tail-jumping single-sided clamps (`b<inv_cc> L_join; [L_arm:] <assign>; b L_join`,
+///    where `<assign>` may be 1 or 2 insns like `movs r0, #imm; mov r4, r0`) into
+///    `it <cc>; mov<cc> rd, rhs; b L_join`.
+/// 2. Inlines single-ref out-of-line second-stage clamps (`cmp rX, #lo; bge L_hi; [L_lo:]
+///    <rX = #lo>; [b L_join]; L_join: ... L_hi: cmp rX, #hi; it gt; movgt rX, #hi; b L_join`,
+///    and the symmetric upper-then-lower form) into straight-line 6-insn `cmp/it/mov/cmp/it/mov`.
+pub(super) fn if_convert_out_of_line_clamps(asm: &str) -> String {
+    use crate::peephole::{
+        invert_cond, parse_cmp_reg_imm, parse_cond_branch, parse_label_def,
+        parse_simple_reg_assign, parse_uncond_branch,
+    };
+    use std::collections::HashMap;
+
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+
+    // Pass 1: tail-jumping single-sided clamps `b<inv_cc> L_join; [L_arm:] <assign>; b L_join`.
+    {
+        let mut ref_counts: HashMap<String, usize> = HashMap::new();
+        for l in &lines {
+            if let Some((_, tgt)) = parse_cond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            } else if let Some(tgt) = parse_uncond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            }
+        }
+        let n = lines.len();
+        let mut next: Vec<String> = Vec::with_capacity(n);
+        let mut i = 0usize;
+        while i < n {
+            if let Some((inv_cc, join_lbl)) = parse_cond_branch(&lines[i])
+                && let Some(cc) = invert_cond(inv_cc)
+            {
+                let mut j = i + 1;
+                let mut arm_ok = true;
+                if j < n
+                    && let Some(lbl) = parse_label_def(&lines[j])
+                {
+                    if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                        arm_ok = false;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if arm_ok && j < n {
+                    let sl: Vec<&str> = lines[j..n.min(j + 2)].iter().map(String::as_str).collect();
+                    if let Some((rd, rhs, consumed, _)) = parse_simple_reg_assign(&sl)
+                        && j + consumed < n
+                        && parse_uncond_branch(&lines[j + consumed]) == Some(join_lbl)
+                    {
+                        next.push(format!("    it {cc}"));
+                        next.push(format!("    mov{cc} {rd}, {rhs}"));
+                        next.push(format!("    b {join_lbl}"));
+                        i = j + consumed + 1;
+                        continue;
+                    }
+                }
+            }
+            next.push(lines[i].clone());
+            i += 1;
+        }
+        lines = next;
+    }
+
+    // Pass 2: inline single-ref out-of-line second-stage clamp blocks.
+    {
+        let mut ref_counts: HashMap<String, usize> = HashMap::new();
+        let mut lbl_pos: HashMap<String, usize> = HashMap::new();
+        for (idx, l) in lines.iter().enumerate() {
+            if let Some(lbl) = parse_label_def(l) {
+                lbl_pos.insert(lbl.to_string(), idx);
+            } else if let Some((_, tgt)) = parse_cond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            } else if let Some(tgt) = parse_uncond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            }
+        }
+        let n = lines.len();
+        let mut dead = vec![false; n];
+        let mut next: Vec<String> = Vec::with_capacity(n);
+        let mut i = 0usize;
+        while i < n {
+            if dead[i] {
+                i += 1;
+                continue;
+            }
+            if i + 2 < n
+                && let Some((rx, imm1)) = parse_cmp_reg_imm(&lines[i])
+                && let Some((b1_cc, hi_lbl)) = parse_cond_branch(&lines[i + 1])
+                && let Some(cc1) = invert_cond(b1_cc)
+                && matches!(b1_cc, "ge" | "hs" | "le" | "ls")
+                && ref_counts.get(hi_lbl).copied().unwrap_or(0) == 1
+                && let Some(&hpos) = lbl_pos.get(hi_lbl)
+                && hpos > i + 1
+                && hpos + 4 < n
+                && !dead[hpos]
+            {
+                let mut j = i + 2;
+                let mut arm_ok = true;
+                if j < n
+                    && let Some(lbl) = parse_label_def(&lines[j])
+                {
+                    if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                        arm_ok = false;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if arm_ok && j < n {
+                    let sl: Vec<&str> = lines[j..n.min(j + 2)].iter().map(String::as_str).collect();
+                    if let Some((rd1, rhs1, consumed, Some(v1))) = parse_simple_reg_assign(&sl)
+                        && rd1 == rx
+                        && v1 == imm1
+                    {
+                        let mut k = j + consumed;
+                        let opt_b = if k < n {
+                            parse_uncond_branch(&lines[k]).map(str::to_string)
+                        } else {
+                            None
+                        };
+                        if opt_b.is_some() {
+                            k += 1;
+                        }
+                        let join_lbl = opt_b.or_else(|| {
+                            (k < n)
+                                .then(|| parse_label_def(&lines[k]).map(str::to_string))
+                                .flatten()
+                        });
+                        if let Some(jl) = join_lbl
+                            && let Some((rx2, imm2)) = parse_cmp_reg_imm(&lines[hpos + 1])
+                            && rx2 == rx
+                            && let Some(cc2) = lines[hpos + 2].trim().strip_prefix("it ")
+                            && let Some(mov2_rest) =
+                                lines[hpos + 3].trim().strip_prefix(&format!("mov{cc2} "))
+                            && let Some((rd2, rhs2)) = mov2_rest.split_once(',')
+                            && rd2.trim() == rx
+                            && rhs2.trim() == format!("#{imm2}")
+                            && parse_uncond_branch(&lines[hpos + 4]) == Some(jl.as_str())
+                        {
+                            let order_ok = match (b1_cc, cc2) {
+                                ("ge", "gt") => (imm1 as i32) <= (imm2 as i32),
+                                ("hs", "hi") => imm1 <= imm2,
+                                ("le", "lt") => (imm2 as i32) <= (imm1 as i32),
+                                ("ls", "lo") => imm2 <= imm1,
+                                _ => false,
+                            };
+                            if order_ok {
+                                next.push(lines[i].clone());
+                                next.push(format!("    it {cc1}"));
+                                next.push(format!("    mov{cc1} {rx}, {rhs1}"));
+                                next.push(lines[hpos + 1].clone());
+                                next.push(lines[hpos + 2].clone());
+                                next.push(lines[hpos + 3].clone());
+                                if opt_b_present(&lines, j + consumed) {
+                                    next.push(format!("    b {jl}"));
+                                }
+                                for d in &mut dead[hpos..=hpos + 4] {
+                                    *d = true;
+                                }
+                                i = k;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            next.push(lines[i].clone());
+            i += 1;
+        }
+        lines = next;
+    }
+
+    let mut res = lines.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn opt_b_present(lines: &[String], idx: usize) -> bool {
+    idx < lines.len() && crate::peephole::parse_uncond_branch(&lines[idx]).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue348_out_of_line_two_step_sdm_clamp_if_converts_to_straight_line_it() {
+        let asm = "\
+__bb6:
+    cmp r4, #1
+    bge __bb10
+__bb9:
+    movs r0, #1
+    mov r4, r0
+__bb13:
+    add r5, r5, r4
+    bx lr
+__bb10:
+    cmp r4, #123
+    ble __bb13
+__bb11:
+    movs r0, #123
+    mov r4, r0
+    b __bb13
+";
+        let out = if_convert_out_of_line_clamps(asm);
+        assert!(
+            out.contains("    cmp r4, #1\n    it lt\n    movlt r4, #1\n    cmp r4, #123\n    it gt\n    movgt r4, #123\n__bb13:"),
+            "issue #348: expected straight-line 6-insn IT clamp:\n{out}"
+        );
+        assert!(
+            !out.contains("__bb10:") && !out.contains("__bb11:") && !out.contains("bge __bb10"),
+            "issue #348: expected out-of-line clamp blocks removed:\n{out}"
+        );
+    }
+}

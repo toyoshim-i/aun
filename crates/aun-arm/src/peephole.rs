@@ -623,7 +623,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let sat = collapse_power_of_2_sat_clamps(&out);
     let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
-    let it = if_convert_it_clamps(&merged);
+    let it = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&merged));
     let sat2 = collapse_it_sat_clamps(&it);
     let cse = crate::peephole_dsp::cse_frame_loads(&sat2);
     let dead_cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse);
@@ -635,10 +635,10 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     // Thread trampolines BEFORE the second IT if-conversion pass (#344) so clamp arms whose
     // join went through a trampoline or were placed out-of-line by #327 convert to `IT` blocks.
     let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
-    if_convert_it_clamps(&threaded)
+    crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded))
 }
 
-fn invert_cond(cc: &str) -> Option<&'static str> {
+pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {
     match cc {
         "eq" => Some("ne"),
         "ne" => Some("eq"),
@@ -654,7 +654,7 @@ fn invert_cond(cc: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_cond_branch(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_cond_branch(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     let (mn, target) = t.split_once(' ')?;
     let cc = mn.strip_prefix('b')?;
@@ -665,13 +665,13 @@ fn parse_cond_branch(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_uncond_branch(line: &str) -> Option<&str> {
+pub(crate) fn parse_uncond_branch(line: &str) -> Option<&str> {
     let t = line.trim();
     let target = t.strip_prefix("b ")?;
     Some(target.trim())
 }
 
-fn parse_label_def(line: &str) -> Option<&str> {
+pub(crate) fn parse_label_def(line: &str) -> Option<&str> {
     let t = line.trim();
     t.strip_suffix(':')
 }
@@ -681,7 +681,9 @@ fn parse_label_def(line: &str) -> Option<&str> {
 /// - `movs r0, #imm` / `movw r0, #imm` followed by `mov rd, r0` (2 lines, where `r0` is scratch)
 ///
 /// Returns `(rd, rhs_text, lines_consumed, optional_imm_u32)`.
-fn parse_simple_reg_assign(lines: &[&str]) -> Option<(String, String, usize, Option<u32>)> {
+pub(crate) fn parse_simple_reg_assign(
+    lines: &[&str],
+) -> Option<(String, String, usize, Option<u32>)> {
     let l0 = lines.first()?.trim();
     // 2-line pattern: `movs rT, #imm` / `movw rT, #imm` followed by `mov rd, rT` (`rT` in r0..r3).
     if lines.len() >= 2
@@ -716,7 +718,7 @@ fn parse_simple_reg_assign(lines: &[&str]) -> Option<(String, String, usize, Opt
     None
 }
 
-fn parse_cmp_reg_imm(line: &str) -> Option<(&str, u32)> {
+pub(crate) fn parse_cmp_reg_imm(line: &str) -> Option<(&str, u32)> {
     let t = line.trim();
     let rest = t.strip_prefix("cmp ")?;
     let (rn, imm_s) = rest.split_once(',')?;

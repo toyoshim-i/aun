@@ -51,6 +51,13 @@ impl BitSet {
         self.words[w] &= !m;
     }
 
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        let w = bit / 64;
+        let m = 1u64 << (bit % 64);
+        (self.words[w] & m) != 0
+    }
+
     fn union_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for (a, &b) in self.words.iter_mut().zip(&other.words) {
@@ -667,6 +674,63 @@ pub fn allocate_cross_block_regs(
         }
     }
 
+    // 6b. Avoid pinning cold outer-scope values in callee-saved registers across high-pressure
+    //     inner loops where they are never used (#350). Keeping such pass-through values in the
+    //     frame costs 1-2 loads outside the loop while freeing callee-saved regs inside the loop
+    //     body (e.g. Catmull-Rom temporaries in `render_voice_block::bb43`).
+    let mut max_use_loop_depth: Vec<u32> = vec![0; n_objs];
+    for bi in 0..func.blocks.len() {
+        let d = loop_depth[bi];
+        if d == 0 {
+            continue;
+        }
+        bb_use[bi].for_each_set(|o| {
+            if d > max_use_loop_depth[o] {
+                max_use_loop_depth[o] = d;
+            }
+        });
+        bb_def[bi].for_each_set(|o| {
+            if d > max_use_loop_depth[o] {
+                max_use_loop_depth[o] = d;
+            }
+        });
+        for &pd in &phi_defs[bi] {
+            if d > max_use_loop_depth[pd] {
+                max_use_loop_depth[pd] = d;
+            }
+        }
+    }
+    let mut skip_cold_passthrough = vec![false; n_objs];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let d = loop_depth[bi];
+        if d == 0 {
+            continue;
+        }
+        let val_insts = bb
+            .insts
+            .iter()
+            .filter(|inst| {
+                inst.dst().is_some()
+                    && !matches!(
+                        inst,
+                        IrInst::Phi { .. } | IrInst::ConstInt { .. } | IrInst::ConstBool { .. }
+                    )
+            })
+            .count();
+        if val_insts < 10 {
+            continue;
+        }
+        live_in[bi].for_each_set(|o| {
+            if live_out[bi].contains(o)
+                && !bb_use[bi].contains(o)
+                && !bb_def[bi].contains(o)
+                && max_use_loop_depth[o] < d
+            {
+                skip_cold_passthrough[o] = true;
+            }
+        });
+    }
+
     // 7. Priority-ordered greedy graph coloring with Phi coalescing hints.
     let mut order: Vec<usize> = (0..n_objs).collect();
     order.sort_by(|&a, &b| obj_weight[b].cmp(&obj_weight[a]).then_with(|| a.cmp(&b)));
@@ -675,6 +739,9 @@ pub fn allocate_cross_block_regs(
     let mut max_color_used: u8 = 0;
 
     for &u in &order {
+        if skip_cold_passthrough[u] {
+            continue;
+        }
         let mut forbidden: u32 = 0;
         adj[u].for_each_set(|nb| {
             if let Some(c) = color[nb] {

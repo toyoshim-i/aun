@@ -944,7 +944,8 @@ impl<'a> Codegen<'a> {
         }
 
         self.fn_val_ext = self.compute_fn_val_ext(func);
-        let mut bb_cb_live_masks = self.compute_bb_cb_live_masks(func, &phi_copies);
+        let (mut bb_cb_live_masks, bb_activate_at) =
+            self.compute_bb_cb_live_masks(func, &phi_copies);
         let fn_deferred_off_addrs =
             self.compute_fn_deferred_off_addrs(func, &must_be_in_ram, &mut bb_cb_live_masks);
 
@@ -954,10 +955,13 @@ impl<'a> Codegen<'a> {
             let next_bb = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
             self.reg.reset_block();
             self.reg.cur_fid = fid;
+            let bb_act = &bb_activate_at[bi];
+            let any_act = bb_act.iter().fold(0u16, |acc, &(_, m)| acc | m);
             self.reg.cb_pool_mask = bb_cb_live_masks[bi];
+            self.reg.bb_cb_any_mask = bb_cb_live_masks[bi] | any_act;
             self.r12_global_base = None;
             self.bb_ram_global_addrs.clear();
-            if (bb_cb_live_masks[bi] & (1 << ARM_R12_IDX)) == 0 {
+            if (self.reg.bb_cb_any_mask & (1 << ARM_R12_IDX)) == 0 {
                 for inst in &blk.insts {
                     if let IrInst::AddrGlobal { global, .. } = inst
                         && let GlobalLoc::Ram(a) = self.layout.global_locs[&(*global as usize)]
@@ -1079,8 +1083,32 @@ impl<'a> Codegen<'a> {
             );
 
             let mut ii = 0usize;
+            let mut act_cursor = 0usize;
+            let mut prev_act_mask = 0u16;
             while ii < emit_end {
+                if prev_act_mask != 0 {
+                    for p in 0..10u8 {
+                        if (prev_act_mask & (1u16 << p)) != 0 {
+                            self.reg.free_reg(p);
+                        }
+                    }
+                    prev_act_mask = 0;
+                }
                 self.reg.begin_inst(ii);
+                while act_cursor < bb_act.len() && bb_act[act_cursor].0 <= ii {
+                    let mask = bb_act[act_cursor].1;
+                    act_cursor += 1;
+                    self.reg.cb_pool_mask |= mask;
+                    prev_act_mask |= mask;
+                    for p in 0..10u8 {
+                        if (mask & (1u16 << p)) != 0
+                            && let Some(v) = self.reg.reg_owner[p as usize]
+                            && self.reg.next_use_after(v, ii) != usize::MAX
+                        {
+                            self.evict_reg_if_live(fid, p as usize, None);
+                        }
+                    }
+                }
                 if le16_skip.contains(&ii) || shared_ptr_plan.skip_insts.contains(&ii) {
                     ii += 1;
                     continue;
@@ -1373,6 +1401,9 @@ impl<'a> Codegen<'a> {
                 }
                 self.emit_inst(fid, &blk.insts[ii])?;
                 ii += 1;
+            }
+            for &(_, mask) in &bb_act[act_cursor..] {
+                self.reg.cb_pool_mask |= mask;
             }
             self.emit_term(
                 fid,

@@ -2394,3 +2394,80 @@ fn rp2350_e2e_issues343_to_346_arm_p1_wave() {
     assert_eq!(vm.read32(0x2001_2908), 60);
     assert_eq!(vm.read32(0x2001_290C), 134);
 }
+
+#[test]
+fn rp2350_e2e_issues348_to_350_arm_p1_wave() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: [u32; 4] @ 0x20012A00;
+        static mut VOICE_OSC: [i16; 16] = [10, 20, 30, 40, -10, -20, 5, 15, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        // #348: two-step `if / else if` SDM clamp
+        #[inline(never)]
+        fn sdm_else_if_clamp(x: i32) -> i32 {
+            let mut q: i32 = x;
+            if q < 1i32 {
+                q = 1i32;
+            } else if q > 123i32 {
+                q = 123i32;
+            }
+            q
+        }
+
+        // #349: VOICE_OSC[i] loop with &mut param should strength-reduce to running pointer + end_ptr
+        #[inline(never)]
+        fn svf_scan(acc_out: &mut i32, len: u32, gain: i32) -> i32 {
+            let mut sum: i32 = 0;
+            let mut i: u32 = 0;
+            while i < len {
+                let x = VOICE_OSC[i] as i32;
+                let y = (x *% gain) >> 1;
+                VOICE_OSC[i] = y as i16;
+                sum = sum +% y;
+                i = i +% 1u32;
+            }
+            *acc_out = sum;
+            sum
+        }
+
+        pub fn main() {
+            let mut acc: i32 = 0;
+            OUT[0] = sdm_else_if_clamp(-10i32) as u32;
+            OUT[1] = sdm_else_if_clamp(50i32) as u32;
+            OUT[2] = sdm_else_if_clamp(999i32) as u32;
+            OUT[3] = svf_scan(&mut acc, 8u32, 4i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #348-#350");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #348-#350");
+
+    let svf_asm = out
+        .asm_listing
+        .split("// fn svf_scan")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    // #349.2: running pointer increments by #2 without `lsl ..., #1` inside loop body.
+    assert!(
+        svf_asm.contains("#2") && !svf_asm.contains("lsl r1, r"),
+        "issue #349.2: expected running pointer += 2 in svf_scan:\n{svf_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_2A00), 1);
+    assert_eq!(vm.read32(0x2001_2A04), 50);
+    assert_eq!(vm.read32(0x2001_2A08), 123);
+    // (10+20+30+40-10-20+5+15) * 4 / 2 = 90 * 2 = 180
+    assert_eq!(vm.read32(0x2001_2A0C), 180);
+}

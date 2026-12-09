@@ -158,7 +158,7 @@ pub fn optimize_mir_loops_with_policy(
             osr_byte_copy_loops(func, globals, is_release);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
-            reduce_loop_index_addrs_with_globals(func, globals, is_release);
+            reduce_loop_index_addrs_with_ptr_size(func, globals, is_release, pointer_bytes);
             collapse_osr_ref_aliases(func);
         }
         if policy.reduce_bitmask_shifts {

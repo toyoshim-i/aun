@@ -67,7 +67,7 @@ pub fn loop_header_guards_iv_below(
         IrInst::BinOp {
             dst,
             op: IrBinOp::Lt,
-            ty: IrType::Int(IntType::U8 | IntType::U16),
+            ty: IrType::Int(IntType::U8 | IntType::U16 | IntType::U32),
             lhs,
             ..
         } => *dst == cond && iv_values.contains(lhs),
@@ -214,6 +214,7 @@ fn find_latch_iv_candidates(
     func: &IrFunction,
     bb_idx_map: &HashMap<BlockId, usize>,
     latch: BlockId,
+    body: &BTreeSet<BlockId>,
     escaped: &[bool],
     consts: &HashMap<ValueId, i64>,
     slot_stores: &HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
@@ -224,23 +225,31 @@ fn find_latch_iv_candidates(
     };
     let latch_bb = &func.blocks[latch_idx];
     let mut local_loads: HashMap<ValueId, SlotId> = HashMap::new();
+    // On register-allocating targets (`demote_cross_block_ssa == false`, e.g. ARM),
+    // the header's `LoadLocal(iv_slot)` is reused directly in `latch` without a second
+    // `LoadLocal` in `latch` (#349.2). Scan all blocks in `body` for `LoadLocal`s.
+    for &bid in body {
+        if let Some(&bi) = bb_idx_map.get(&bid) {
+            for inst in &func.blocks[bi].insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                    local_loads.insert(*dst, *slot);
+                }
+            }
+        }
+    }
     let mut add_defs: HashMap<ValueId, (IrType, ValueId, ValueId)> = HashMap::new();
     for inst in &latch_bb.insts {
-        match inst {
-            IrInst::LoadLocal { dst, slot, .. } => {
-                local_loads.insert(*dst, *slot);
-            }
-            IrInst::BinOp {
-                dst,
-                op: IrBinOp::Add,
-                ty,
-                lhs,
-                rhs,
-                ..
-            } if matches!(ty, IrType::Int(IntType::U8 | IntType::U16)) => {
-                add_defs.insert(*dst, (ty.clone(), *lhs, *rhs));
-            }
-            _ => {}
+        if let IrInst::BinOp {
+            dst,
+            op: IrBinOp::Add,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } = inst
+            && matches!(ty, IrType::Int(IntType::U8 | IntType::U16 | IntType::U32))
+        {
+            add_defs.insert(*dst, (ty.clone(), *lhs, *rhs));
         }
     }
     for (&slot, stores) in slot_stores {
@@ -405,7 +414,16 @@ pub fn reduce_loop_index_addrs_with_globals(
     globals: &[IrGlobal],
     is_release: bool,
 ) -> bool {
-    if func.blocks.is_empty() {
+    reduce_loop_index_addrs_with_ptr_size(func, globals, is_release, 2)
+}
+
+pub fn reduce_loop_index_addrs_with_ptr_size(
+    func: &mut IrFunction,
+    globals: &[IrGlobal],
+    is_release: bool,
+    pointer_bytes: u16,
+) -> bool {
+    if func.blocks.is_empty() || pointer_bytes > 4 {
         return false;
     }
 
@@ -512,8 +530,15 @@ pub fn reduce_loop_index_addrs_with_globals(
             }
         }
 
-        let iv_candidates =
-            find_latch_iv_candidates(func, &bb_idx_map, latch, &escaped, &consts, &slot_stores);
+        let iv_candidates = find_latch_iv_candidates(
+            func,
+            &bb_idx_map,
+            latch,
+            &body,
+            &escaped,
+            &consts,
+            &slot_stores,
+        );
         if iv_candidates.is_empty() {
             continue;
         }
@@ -625,10 +650,12 @@ pub fn reduce_loop_index_addrs_with_globals(
                         ..
                     } if matches!(
                         from_ty,
-                        IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
+                        IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+                            | IrType::Ref { .. }
                     ) && matches!(
                         to_ty,
-                        IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
+                        IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+                            | IrType::Ref { .. }
                     ) =>
                     {
                         check_inv(*val, ctx)
@@ -703,8 +730,8 @@ pub fn reduce_loop_index_addrs_with_globals(
                     IrInst::Cast {
                         dst,
                         val,
-                        from_ty: IrType::Int(IntType::U8),
-                        to_ty: IrType::Int(IntType::U16),
+                        from_ty: IrType::Int(IntType::U8 | IntType::U16),
+                        to_ty: IrType::Int(IntType::U16 | IntType::U32),
                     } => {
                         if let Some(&slot) = val_iv.get(val) {
                             val_iv.insert(*dst, slot);
@@ -770,7 +797,13 @@ pub fn reduce_loop_index_addrs_with_globals(
                         None => {
                             let unsigned_iv = func.locals.iter().any(|l| {
                                 l.id == iv_slot
-                                    && matches!(l.ty, IrType::Int(IntType::U8 | IntType::U16))
+                                    && matches!(
+                                        l.ty,
+                                        IrType::Int(IntType::U8 | IntType::U16)
+                                            | IrType::Int(IntType::U32)
+                                            if pointer_bytes >= 4
+                                                || !matches!(l.ty, IrType::Int(IntType::U32))
+                                    )
                             });
                             let bounded_fixed_arr = is_release && *len > 0 && *len <= 255;
                             if step != 1
@@ -854,7 +887,8 @@ pub fn reduce_loop_index_addrs_with_globals(
             let iv_ty = func.locals.iter().find(|l| l.id == iv_slot).map(|l| &l.ty);
             let is_u8_iv = matches!(iv_ty, Some(IrType::Int(IntType::U8)));
             let is_u16_iv = matches!(iv_ty, Some(IrType::Int(IntType::U16)));
-            if !is_u16_iv && !is_u8_iv {
+            let is_u32_iv = pointer_bytes >= 4 && matches!(iv_ty, Some(IrType::Int(IntType::U32)));
+            if !is_u16_iv && !is_u8_iv && !is_u32_iv {
                 return false;
             }
             if is_u8_iv {
@@ -951,6 +985,7 @@ pub fn reduce_loop_index_addrs_with_globals(
             .any(|l| matches!(l.ty, IrType::Ref { .. }));
         let multi_osr_groups = groups.len() >= 2;
         let mut dead_u8_ivs: HashSet<SlotId> = HashSet::new();
+        let mut end_ptr_elig_ivs: HashSet<SlotId> = HashSet::new();
         groups.retain(|g| {
             if is_aligned256_u8_global(g) {
                 return false;
@@ -964,10 +999,14 @@ pub fn reduce_loop_index_addrs_with_globals(
             {
                 dead_u8_ivs.insert(g.iv_slot);
             }
+            if pointer_bytes >= 4 && g.step == 1 && dead && !iv_read_after_loop(g.iv_slot) {
+                end_ptr_elig_ivs.insert(g.iv_slot);
+            }
             // A single-site 2-byte static/ROM table lookup when the IV stays live and IX is
             // contested would spill its pointer IV to RAM (`ld hl,(slot); inc hl; inc hl;
             // ld (slot),hl`: 17 B / 60 T vs `add hl,hl; ld de,#T; add hl,de`: 6 B / 36 T) (#194).
-            if g.elem_size == 2
+            if pointer_bytes <= 2
+                && g.elem_size == 2
                 && g.sites.len() == 1
                 && !g.is_runtime_ptr
                 && !dead
@@ -985,7 +1024,10 @@ pub fn reduce_loop_index_addrs_with_globals(
             continue;
         }
 
-        let u16t = IrType::Int(IntType::U16);
+        let u16t = match pointer_bytes {
+            4 => IrType::Int(IntType::U32),
+            _ => IrType::Int(IntType::U16),
+        };
         let mut next_slot: SlotId = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
         let mut next_val = func.next_val;
         let mut alloc_val = || {
@@ -1184,6 +1226,177 @@ pub fn reduce_loop_index_addrs_with_globals(
                 val: next_p,
                 ty: u16t.clone(),
             });
+
+            // On 32/64-bit targets (#349.2), if `g.iv_slot` is only used by this OSR group,
+            // its latch increment (`step == 1`), and the header exit comparison `iv < limit`
+            // (with loop-invariant `limit` and no post-loop reads), rewrite the header check
+            // to `ptr < base + limit * elem_size` and drop `iv_slot`'s latch update so the IV
+            // register (e.g. `r6`) is freed for loop-body values!
+            if pointer_bytes >= 4
+                && g.step == 1
+                && !dead_u8_ivs.contains(&g.iv_slot)
+                && end_ptr_elig_ivs.contains(&g.iv_slot)
+                && let Some(&hdr_idx) = bb_idx_map.get(&header)
+                && let Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } = func.blocks[hdr_idx].term
+                && body.contains(&then_bb)
+                && !body.contains(&else_bb)
+            {
+                let hdr_iv_loads: Vec<(usize, ValueId, IrType)> = func.blocks[hdr_idx]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, inst)| match inst {
+                        IrInst::LoadLocal { dst, slot, ty } if *slot == g.iv_slot => {
+                            Some((i, *dst, ty.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if hdr_iv_loads.len() == 1 {
+                    let (ld_ii, iv_v, iv_ty) = hdr_iv_loads[0].clone();
+                    let cmp_match =
+                        func.blocks[hdr_idx]
+                            .insts
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, inst)| match inst {
+                                IrInst::BinOp {
+                                    dst,
+                                    op: IrBinOp::Lt,
+                                    ty: IrType::Int(IntType::U8 | IntType::U16 | IntType::U32),
+                                    lhs,
+                                    rhs,
+                                    ..
+                                } if *dst == cond && *lhs == iv_v => Some((i, *rhs)),
+                                _ => None,
+                            });
+                    if let Some((cmp_ii, limit_v)) = cmp_match {
+                        let iv_other_use = func.blocks[hdr_idx]
+                            .insts
+                            .iter()
+                            .enumerate()
+                            .any(|(i, inst)| i != cmp_ii && inst.uses_val(iv_v));
+                        // Check that `limit_v` is loop-invariant (defined outside `body` dominating
+                        // `preheader_id`, or a pure `ConstInt` / unmodified `LoadLocal` in `header`).
+                        let pre_limit_inst: Option<Option<IrInst>> =
+                            if def_block.get(&limit_v).is_some_and(|db| {
+                                !body.contains(db) && cfg.dominates(*db, preheader_id)
+                            }) {
+                                Some(None)
+                            } else {
+                                func.blocks[hdr_idx]
+                                    .insts
+                                    .iter()
+                                    .find_map(|inst| match inst {
+                                        IrInst::ConstInt { dst, val, ty } if *dst == limit_v => {
+                                            Some(Some(IrInst::ConstInt {
+                                                dst: limit_v,
+                                                val: *val,
+                                                ty: ty.clone(),
+                                            }))
+                                        }
+                                        IrInst::LoadLocal { dst, slot, ty }
+                                            if *dst == limit_v
+                                                && ((*slot as usize) >= escaped.len()
+                                                    || !escaped[*slot as usize])
+                                                && !slot_stores.contains_key(slot) =>
+                                        {
+                                            Some(Some(IrInst::LoadLocal {
+                                                dst: limit_v,
+                                                slot: *slot,
+                                                ty: ty.clone(),
+                                            }))
+                                        }
+                                        _ => None,
+                                    })
+                            };
+                        if !iv_other_use && let Some(clone_opt) = pre_limit_inst {
+                            let mut lim_pre = match clone_opt {
+                                None => limit_v,
+                                Some(IrInst::ConstInt { val, ty, .. }) => {
+                                    let v = alloc_val();
+                                    func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                                        dst: v,
+                                        val,
+                                        ty,
+                                    });
+                                    v
+                                }
+                                Some(IrInst::LoadLocal { slot, ty, .. }) => {
+                                    let v = alloc_val();
+                                    func.blocks[pre_idx].insts.push(IrInst::LoadLocal {
+                                        dst: v,
+                                        slot,
+                                        ty,
+                                    });
+                                    v
+                                }
+                                _ => unreachable!(),
+                            };
+                            if iv_ty != u16t {
+                                let wide = alloc_val();
+                                func.blocks[pre_idx].insts.push(IrInst::Cast {
+                                    dst: wide,
+                                    val: lim_pre,
+                                    from_ty: iv_ty,
+                                    to_ty: u16t.clone(),
+                                });
+                                lim_pre = wide;
+                            }
+                            let scaled_lim = if g.elem_size == 1 {
+                                lim_pre
+                            } else {
+                                let stride = alloc_val();
+                                let prod = alloc_val();
+                                func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                                    dst: stride,
+                                    ty: u16t.clone(),
+                                    val: i64::from(g.elem_size),
+                                });
+                                func.blocks[pre_idx].insts.push(IrInst::BinOp {
+                                    dst: prod,
+                                    op: IrBinOp::Mul,
+                                    mode: ArithMode::Wrapping,
+                                    ty: u16t.clone(),
+                                    lhs: lim_pre,
+                                    rhs: stride,
+                                    site_id: 0,
+                                });
+                                prod
+                            };
+                            let end_ptr = alloc_val();
+                            func.blocks[pre_idx].insts.push(IrInst::BinOp {
+                                dst: end_ptr,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u16t.clone(),
+                                lhs: base_val,
+                                rhs: scaled_lim,
+                                site_id: 0,
+                            });
+                            func.blocks[hdr_idx].insts[ld_ii] = IrInst::LoadLocal {
+                                dst: iv_v,
+                                slot: ptr_slot,
+                                ty: u16t.clone(),
+                            };
+                            func.blocks[hdr_idx].insts[cmp_ii] = IrInst::BinOp {
+                                dst: cond,
+                                op: IrBinOp::Lt,
+                                mode: ArithMode::Wrapping,
+                                ty: u16t.clone(),
+                                lhs: iv_v,
+                                rhs: end_ptr,
+                                site_id: 0,
+                            };
+                            dead_u8_ivs.insert(g.iv_slot);
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(&latch_idx) = bb_idx_map.get(&latch) {
