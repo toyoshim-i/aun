@@ -3,6 +3,9 @@
 
 use crate::header::generate_c_header;
 use crate::layout::{GlobalLoc, LayoutAarch64, compute_layout, type_size};
+use crate::util::{
+    PhiCopyMap, collect_phi_copies, detect_aarch64_le16, emit_byte_directives, is_signed_ty,
+};
 use aun_ir::{
     Aarch64Variant, BlockId, IrBinOp, IrFnTarget, IrInst, IrProgram, IrType, IrUnOp, SlotId,
     TargetArch, Terminator, ValueId,
@@ -109,8 +112,6 @@ fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
         sanitize_ident(&program.functions[fid as usize].name)
     )
 }
-
-type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
 
 /// Caller-saved AArch64 scratch pool (`x8..x15`) used for intra-block SSA values without
 /// adding any prologue/epilogue stack save overhead (flushed across calls).
@@ -1239,9 +1240,56 @@ impl<'a> Codegen<'a> {
                 bb.insts.len()
             };
 
+            let (le16_skip, le16_emit) = detect_aarch64_le16(
+                self.program,
+                self.layout,
+                fid,
+                &bb.insts[..emit_end],
+                &total_uses,
+                &self.fn_consts,
+                &self.fn_val_regs,
+            );
+
             let _ = writeln!(self.asm, "{lbl}__bb{}:", bb.id);
             let mut ii = 0usize;
             while ii < emit_end {
+                if le16_skip.contains(&ii) {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&c) = le16_emit.get(&ii) {
+                    let b_sz = self.val_size(fid, c.base);
+                    let base_r = self.read_val_reg(1, fid, c.base, b_sz, false);
+                    let dst_t = self.alloc_dst_reg(c.dst, c.dst_sz, 0);
+                    let dr = dst_t.reg_num;
+                    let (mn, umn) = if c.signed {
+                        ("ldrsh", "ldursh")
+                    } else {
+                        ("ldrh", "ldurh")
+                    };
+                    if let Some(off) = c.byte_offset {
+                        if off % 2 == 0 {
+                            let _ = writeln!(self.asm, "    {mn} w{dr}, [x{base_r}, #{off}]");
+                        } else if off <= 255 {
+                            let _ = writeln!(self.asm, "    {umn} w{dr}, [x{base_r}, #{off}]");
+                        } else {
+                            let _ = writeln!(self.asm, "    add x1, x{base_r}, #{off}");
+                            let _ = writeln!(self.asm, "    {mn} w{dr}, [x1, #0]");
+                        }
+                    } else {
+                        let idx_sz = self.val_size(fid, c.index);
+                        let idx_r = self.read_val_reg(2, fid, c.index, idx_sz, false);
+                        let _ = writeln!(self.asm, "    {mn} w{dr}, [x{base_r}, x{idx_r}]");
+                    }
+                    let ext = if c.signed {
+                        ValExt::SignExt16
+                    } else {
+                        ValExt::ZeroExt16
+                    };
+                    self.commit_dst_reg(dst_t, fid, c.dst, c.dst_sz, ext);
+                    ii += 1;
+                    continue;
+                }
                 // Zero-instruction alias when loading a callee-saved promoted `LocalSlot`
                 // into a block-local SSA value, provided no intervening instruction clobbers
                 // `fn_r` (via any slot or cross-block SSA value sharing `fn_r`) before `dst`'s
@@ -1290,6 +1338,77 @@ impl<'a> Codegen<'a> {
                     self.reg.alias_to_fn_reg.insert(*dst, fn_r);
                     ii += 1;
                     continue;
+                }
+                // Fuse `FieldAddr` + immediately following `LoadPtr`/`StorePtr` into `[xBase, #imm]`.
+                if ii + 1 < emit_end
+                    && let IrInst::FieldAddr {
+                        dst: fa_dst,
+                        base,
+                        byte_offset,
+                    } = &bb.insts[ii]
+                    && total_uses.get(fa_dst).copied().unwrap_or(0) == 1
+                {
+                    match &bb.insts[ii + 1] {
+                        IrInst::LoadPtr { dst, addr, ty, .. }
+                            if *addr == *fa_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4 | 8) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            if *byte_offset % sz == 0
+                                && u32::from(*byte_offset) <= 4095 * u32::from(sz)
+                            {
+                                let b_sz = self.val_size(fid, *base);
+                                let base_r = self.read_val_reg(1, fid, *base, b_sz, false);
+                                let dst_t = self.alloc_dst_reg(*dst, sz, 0);
+                                let dr = dst_t.reg_num;
+                                let (mn, reg) = match sz {
+                                    1 => ("ldrb", format!("w{dr}")),
+                                    2 => ("ldrh", format!("w{dr}")),
+                                    4 => ("ldr", format!("w{dr}")),
+                                    _ => ("ldr", format!("x{dr}")),
+                                };
+                                let _ = writeln!(
+                                    self.asm,
+                                    "    {mn} {reg}, [x{base_r}, #{byte_offset}]"
+                                );
+                                self.commit_dst_reg(
+                                    dst_t,
+                                    fid,
+                                    *dst,
+                                    sz,
+                                    ValExt::from_load(sz, false),
+                                );
+                                ii += 2;
+                                continue;
+                            }
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. }
+                            if *addr == *fa_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4 | 8) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            if *byte_offset % sz == 0
+                                && u32::from(*byte_offset) <= 4095 * u32::from(sz)
+                            {
+                                let b_sz = self.val_size(fid, *base);
+                                let base_r = self.read_val_reg(1, fid, *base, b_sz, false);
+                                let val_r = self.read_val_reg(0, fid, *val, sz, false);
+                                let (mn, reg) = match sz {
+                                    1 => ("strb", format!("w{val_r}")),
+                                    2 => ("strh", format!("w{val_r}")),
+                                    4 => ("str", format!("w{val_r}")),
+                                    _ => ("str", format!("x{val_r}")),
+                                };
+                                let _ = writeln!(
+                                    self.asm,
+                                    "    {mn} {reg}, [x{base_r}, #{byte_offset}]"
+                                );
+                                ii += 2;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // Fuse `IndexAddr` + immediately following `LoadPtr`/`StorePtr` (#266).
                 if ii + 1 < emit_end
@@ -2317,43 +2436,6 @@ impl<'a> Codegen<'a> {
         }
         Ok(())
     }
-}
-
-fn is_signed_ty(ty: &IrType) -> bool {
-    match ty {
-        IrType::Int(it) => it.is_signed(),
-        IrType::Fixed { base, .. } => base.is_signed(),
-        _ => false,
-    }
-}
-
-fn emit_byte_directives(asm: &mut String, bytes: &[u8]) {
-    for chunk in bytes.chunks(16) {
-        let _ = write!(asm, "    .byte ");
-        for (i, &b) in chunk.iter().enumerate() {
-            if i > 0 {
-                let _ = write!(asm, ", ");
-            }
-            let _ = write!(asm, "0x{b:02X}");
-        }
-        let _ = writeln!(asm);
-    }
-}
-
-fn collect_phi_copies(program: &IrProgram, fid: u32) -> PhiCopyMap {
-    let mut map: PhiCopyMap = HashMap::new();
-    let f = &program.functions[fid as usize];
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, ty, incoming } = inst {
-                let sz = type_size(program, ty);
-                for &(pred, val) in incoming {
-                    map.entry((pred, bb.id)).or_default().push((*dst, val, sz));
-                }
-            }
-        }
-    }
-    map
 }
 
 fn prepare_aarch64_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {

@@ -131,9 +131,19 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
         opts.check_asserts,
         opts.check_range,
     );
-    let prepared = aun_ir::pipeline::prepare(program, TargetArch::Pi32v2, &prep_opts);
+    let mut prepared = aun_ir::pipeline::prepare(program, TargetArch::Pi32v2, &prep_opts);
 
-    let layout = compute_layout(&prepared)?;
+    let mut layout = compute_layout(&prepared)?;
+    if opts.release
+        && aun_ir::cluster_osr::osr_adjacent_static_clusters(
+            prepared.as_program_mut(),
+            &layout.ram_global_addrs(),
+            255,
+            aun_ir::IntType::U32,
+        )
+    {
+        layout = compute_layout(&prepared)?;
+    }
     let c_header = generate_c_header(&prepared, &layout, opts.state_model, &opts.module_name);
 
     let mut cg = CodegenPi32v2::new(&prepared, &layout, &opts);
@@ -747,7 +757,10 @@ impl<'a> CodegenPi32v2<'a> {
             }
         }
 
-        for bb in &f.blocks {
+        let emit_order = aun_ir::cfg::compute_bb_emit_order(f);
+        for (pos, &bi) in emit_order.iter().enumerate() {
+            let bb = &f.blocks[bi];
+            let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
             let emit_end = if fused_cmp.is_some() {
                 bb.insts.len() - 1
@@ -756,10 +769,49 @@ impl<'a> CodegenPi32v2<'a> {
             };
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
-            for inst in &bb.insts[..emit_end] {
-                self.emit_inst(fid, inst)?;
+            let mut ii = 0usize;
+            while ii < emit_end {
+                // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr`
+                // directly into `[rBase + byte_offset]`.
+                if ii + 1 < emit_end
+                    && let IrInst::FieldAddr {
+                        dst: fa_dst,
+                        base,
+                        byte_offset,
+                    } = &bb.insts[ii]
+                    && total_uses.get(fa_dst).copied().unwrap_or(0) == 1
+                {
+                    match &bb.insts[ii + 1] {
+                        IrInst::LoadPtr { dst, addr, ty, .. }
+                            if *addr == *fa_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            let signed = is_signed_ty(ty);
+                            self.emit_load_val(1, fid, *base, 4, false);
+                            self.emit_load_mem(0, 1, u32::from(*byte_offset), sz, signed, 2);
+                            self.emit_store_val(0, fid, *dst, sz);
+                            ii += 2;
+                            continue;
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. }
+                            if *addr == *fa_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            self.emit_load_val(1, fid, *base, 4, false);
+                            self.emit_load_val(0, fid, *val, sz, false);
+                            self.emit_store_mem(0, 1, u32::from(*byte_offset), sz, 2);
+                            ii += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                self.emit_inst(fid, &bb.insts[ii])?;
+                ii += 1;
             }
-            self.emit_terminator(fid, bb.id, &bb.term, &phi_copies, fused_cmp)?;
+            self.emit_terminator(fid, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp)?;
         }
 
         let _ = writeln!(self.asm, "\t.size\t{lbl}, .-{lbl}\n");
@@ -818,6 +870,7 @@ impl<'a> CodegenPi32v2<'a> {
         &mut self,
         fid: u32,
         bb_id: BlockId,
+        next_bb: Option<BlockId>,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
         fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
@@ -842,8 +895,10 @@ impl<'a> CodegenPi32v2<'a> {
             }
             Terminator::Goto(target) => {
                 self.emit_phi_copies_for_edge(fid, bb_id, *target, phi_copies);
-                let tgt = self.bb_lbl(fid, *target);
-                let _ = writeln!(self.asm, "\tgoto {tgt}");
+                if next_bb != Some(*target) {
+                    let tgt = self.bb_lbl(fid, *target);
+                    let _ = writeln!(self.asm, "\tgoto {tgt}");
+                }
             }
             Terminator::Branch {
                 cond,

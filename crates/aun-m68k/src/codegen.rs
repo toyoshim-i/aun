@@ -45,6 +45,8 @@ struct Codegen<'a> {
     asm: String,
     lbl_counter: u32,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
+    cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
+    cur_saved_regs: Vec<&'static str>,
 }
 
 impl<'a> Codegen<'a> {
@@ -59,6 +61,8 @@ impl<'a> Codegen<'a> {
             asm: String::new(),
             lbl_counter: 0,
             fn_consts: std::collections::HashMap::new(),
+            cur_slot_regs: std::collections::HashMap::new(),
+            cur_saved_regs: Vec::new(),
         }
     }
 
@@ -271,6 +275,63 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "    .align 2");
         let _ = writeln!(self.asm, "{lbl}:");
 
+        // Allocate cross-block scalar local slots into callee-saved M68k data registers.
+        let mut has_mul32 = false;
+        let mut has_div32 = false;
+        let mut has_dispatch = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::BinOp { op, ty, .. } if type_size(self.program, ty) == 4 => match op {
+                        IrBinOp::Mul | IrBinOp::MulFixedTrunc => has_mul32 = true,
+                        IrBinOp::Div | IrBinOp::Rem => has_div32 = true,
+                        _ => {}
+                    },
+                    IrInst::StateDispatch { .. } => has_dispatch = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut pool: Vec<&'static str> = vec!["d6"];
+        if !has_div32 {
+            pool.push("d5");
+        }
+        if !has_mul32 && !has_div32 {
+            pool.push("d4");
+            pool.push("d3");
+        }
+        if !has_dispatch {
+            pool.push("d7");
+        }
+        let alloc = aun_ir::regalloc::allocate_cross_block_regs(
+            self.program,
+            f,
+            &std::collections::HashMap::new(),
+            4,
+            pool.len() as u8,
+        );
+        self.cur_slot_regs.clear();
+        self.cur_saved_regs.clear();
+        let mut used_idx: Vec<u8> = alloc.slot_regs.values().copied().collect();
+        used_idx.sort_unstable();
+        used_idx.dedup();
+        for idx in used_idx {
+            let r = pool[idx as usize];
+            self.cur_saved_regs.push(r);
+            let _ = writeln!(self.asm, "    move.l {r}, -(sp)");
+        }
+        for (&sid, &idx) in &alloc.slot_regs {
+            self.cur_slot_regs.insert(sid, pool[idx as usize]);
+        }
+        for i in 0..f.param_count {
+            let sid = i as SlotId;
+            if let Some(&r) = self.cur_slot_regs.get(&sid) {
+                let sz = type_size(self.program, &f.locals[i].ty);
+                let addr = self.slot_addr(fid, sid);
+                self.emit_load_reg(r, addr, sz, false);
+            }
+        }
+
         let mut phi_copies: PhiCopyMap = std::collections::HashMap::new();
         for bb in &f.blocks {
             for inst in &bb.insts {
@@ -308,8 +369,10 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        for (bi, bb) in f.blocks.iter().enumerate() {
-            let next_bb = f.blocks.get(bi + 1).map(|b| b.id);
+        let emit_order = aun_ir::cfg::compute_bb_emit_order(f);
+        for (pos, &bi) in emit_order.iter().enumerate() {
+            let bb = &f.blocks[bi];
+            let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
             let emit_end = if fused_cmp.is_some() {
                 bb.insts.len() - 1
@@ -424,9 +487,15 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_bytes(self.layout.ret_buf_addr, src, ret_sz);
                     }
                 }
+                for &r in self.cur_saved_regs.iter().rev() {
+                    let _ = writeln!(self.asm, "    move.l (sp)+, {r}");
+                }
                 let _ = writeln!(self.asm, "    rts");
             }
             Terminator::Unreachable => {
+                for &r in self.cur_saved_regs.iter().rev() {
+                    let _ = writeln!(self.asm, "    move.l (sp)+, {r}");
+                }
                 let _ = writeln!(self.asm, "    rts");
             }
         }
@@ -476,15 +545,23 @@ impl<'a> Codegen<'a> {
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
-                let s = self.slot_addr(fid, *slot);
                 let d = self.val_addr(fid, *dst);
-                self.emit_copy_bytes(d, s, sz);
+                if let Some(&r) = self.cur_slot_regs.get(slot) {
+                    self.emit_store_reg(r, d, sz);
+                } else {
+                    let s = self.slot_addr(fid, *slot);
+                    self.emit_copy_bytes(d, s, sz);
+                }
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
-                let d = self.slot_addr(fid, *slot);
                 let s = self.val_addr(fid, *val);
-                self.emit_copy_bytes(d, s, sz);
+                if let Some(&r) = self.cur_slot_regs.get(slot) {
+                    self.emit_load_reg(r, s, sz, false);
+                } else {
+                    let d = self.slot_addr(fid, *slot);
+                    self.emit_copy_bytes(d, s, sz);
+                }
             }
             IrInst::AddrLocal { dst, slot } => {
                 let a = self.slot_addr(fid, *slot);

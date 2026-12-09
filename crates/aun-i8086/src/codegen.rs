@@ -38,6 +38,8 @@ struct Codegen<'a> {
     asm: String,
     lbl_counter: u32,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
+    cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
+    cur_saved_bp: bool,
 }
 
 impl<'a> Codegen<'a> {
@@ -52,6 +54,8 @@ impl<'a> Codegen<'a> {
             asm: String::new(),
             lbl_counter: 0,
             fn_consts: std::collections::HashMap::new(),
+            cur_slot_regs: std::collections::HashMap::new(),
+            cur_saved_bp: false,
         }
     }
 
@@ -284,6 +288,32 @@ impl<'a> Codegen<'a> {
             );
         }
 
+        // Allocate the hottest cross-block 1/2-byte local slot into callee-saved `bp`.
+        let alloc = aun_ir::regalloc::allocate_cross_block_regs(
+            self.program,
+            func,
+            &std::collections::HashMap::new(),
+            2,
+            1,
+        );
+        self.cur_slot_regs.clear();
+        self.cur_saved_bp = !alloc.slot_regs.is_empty();
+        if self.cur_saved_bp {
+            let _ = writeln!(self.asm, "    push bp");
+            for &sid in alloc.slot_regs.keys() {
+                self.cur_slot_regs.insert(sid, "bp");
+            }
+            for i in 0..func.param_count {
+                let sid = i as SlotId;
+                if self.cur_slot_regs.contains_key(&sid) {
+                    let sz = type_size(self.program, &func.locals[i].ty);
+                    let addr = self.slot_addr(fid, sid);
+                    self.emit_load_ax(addr, sz, false);
+                    let _ = writeln!(self.asm, "    mov bp, ax");
+                }
+            }
+        }
+
         // Precompute phi edge copies: (pred_block, succ_block) -> Vec<(dst_addr, src_addr, size)>.
         let mut phi_copies: PhiCopyMap = HashMap::new();
         for blk in &func.blocks {
@@ -322,8 +352,10 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
+        let emit_order = aun_ir::cfg::compute_bb_emit_order(func);
+        for (pos, &bi) in emit_order.iter().enumerate() {
+            let blk = &func.blocks[bi];
+            let next_bb = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(blk, &total_uses)
                 .filter(|&(_, _, lhs, _)| matches!(self.val_size(fid, lhs), 1 | 2));
             let emit_end = if fused_cmp.is_some() {
@@ -443,6 +475,9 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_bytes(self.layout.ret_buf_addr, addr, sz);
                     }
                 }
+                if self.cur_saved_bp {
+                    let _ = writeln!(self.asm, "    pop bp");
+                }
                 if is_isr {
                     let _ = writeln!(
                         self.asm,
@@ -529,15 +564,25 @@ impl<'a> Codegen<'a> {
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
-                let s = self.slot_addr(fid, *slot);
                 let d = self.val_addr(fid, *dst);
-                self.emit_copy_bytes(d, s, sz);
+                if self.cur_slot_regs.contains_key(slot) {
+                    let _ = writeln!(self.asm, "    mov ax, bp");
+                    self.emit_store_ax(d, sz);
+                } else {
+                    let s = self.slot_addr(fid, *slot);
+                    self.emit_copy_bytes(d, s, sz);
+                }
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
                 let s = self.val_addr(fid, *val);
-                let d = self.slot_addr(fid, *slot);
-                self.emit_copy_bytes(d, s, sz);
+                if self.cur_slot_regs.contains_key(slot) {
+                    self.emit_load_ax(s, sz, false);
+                    let _ = writeln!(self.asm, "    mov bp, ax");
+                } else {
+                    let d = self.slot_addr(fid, *slot);
+                    self.emit_copy_bytes(d, s, sz);
+                }
             }
             IrInst::AddrLocal { dst, slot } => {
                 let d = self.val_addr(fid, *dst);

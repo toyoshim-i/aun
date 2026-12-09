@@ -21,6 +21,7 @@ pub mod codegen;
 pub mod header;
 pub mod layout;
 mod peephole;
+mod util;
 
 pub use codegen::{Aarch64Output, AsmDialect, CompileOptions, StateModel, compile_aarch64};
 pub use layout::{GlobalLoc, LayoutAarch64, compute_layout};

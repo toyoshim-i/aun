@@ -44,6 +44,19 @@ pub struct LayoutPi32v2 {
     pub max_stack_bytes: u32,
 }
 
+impl LayoutPi32v2 {
+    /// Returns a map of static RAM global IDs to their assigned offsets in `__aun_ram`.
+    pub fn ram_global_addrs(&self) -> HashMap<u32, u32> {
+        self.global_locs
+            .iter()
+            .filter_map(|(&gid, &loc)| match loc {
+                GlobalLoc::Ram(off) => Some((gid as u32, off)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 pub fn resolve_variant(program: &IrProgram) -> Pi32v2Variant {
     if let Some(t) = &program.target
         && let Ok(TargetCpu::Pi32v2(v)) = t.resolved_cpu()

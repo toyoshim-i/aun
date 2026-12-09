@@ -763,6 +763,19 @@ pub fn allocate_cross_block_regs(
             }
         });
     }
+    // Never promote a non-parameter `LocalSlot` that is live-in at function entry: a path
+    // exists that reads it before any `StoreLocal`, relying on Uchiguri `.bss` zero-init.
+    if !live_in.is_empty() {
+        for (o, obj) in objs.iter().enumerate() {
+            if let RegObj::Slot(sid) = *obj
+                && (sid as usize) >= func.param_count
+                && live_in[0].contains(o)
+            {
+                skip_cold_passthrough[o] = true;
+            }
+        }
+    }
+
     // Whole-loop passthrough eviction (#379): when a non-unlikely natural loop has high
     // register pressure (its own touched objects + live-through objects exceed `num_regs`),
     // avoid pinning objects that are NEVER read or written anywhere inside `nl.body` (e.g.
