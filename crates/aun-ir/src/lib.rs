@@ -10,6 +10,7 @@ pub mod frame_alloc;
 pub mod gvn;
 pub mod inline;
 pub mod known_bits;
+pub mod le16;
 pub mod licm;
 pub mod loop_opt;
 pub mod opt;
@@ -20,6 +21,7 @@ pub mod pipeline;
 pub mod regalloc;
 pub mod saturating;
 pub mod sccp;
+pub mod select;
 pub mod slice_params;
 pub mod specialize;
 pub mod ssa;
@@ -1119,6 +1121,7 @@ impl IrProgram {
             | IrInst::LoadPtr { dst, ty, .. }
             | IrInst::UnOp { dst, ty, .. }
             | IrInst::Cast { dst, to_ty: ty, .. }
+            | IrInst::Select { dst, ty, .. }
             | IrInst::Phi { dst, ty, .. } => Some((*dst, self.type_size(ty))),
             IrInst::BinOp { dst, op, ty, .. } => {
                 let sz = match op {
@@ -1565,6 +1568,15 @@ pub enum IrInst {
         elem_size: u16,
         count: u16,
     },
+    /// Branchless scalar select: `dst = if cond != 0 { true_val } else { false_val }`.
+    /// Only materialized for targets with `TargetOptProfile::has_native_select = true`.
+    Select {
+        dst: ValueId,
+        ty: IrType,
+        cond: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+    },
     MakeSlice {
         dst: ValueId,
         ptr: ValueId,
@@ -1803,6 +1815,7 @@ impl IrInst {
             | IrInst::FieldAddr { dst, .. }
             | IrInst::IndexAddr { dst, .. }
             | IrInst::LoadPtr { dst, .. }
+            | IrInst::Select { dst, .. }
             | IrInst::MakeSlice { dst, .. }
             | IrInst::SlicePtr { dst, .. }
             | IrInst::SliceLen { dst, .. }
@@ -1846,6 +1859,7 @@ impl IrInst {
             | IrInst::FieldAddr { dst, .. }
             | IrInst::IndexAddr { dst, .. }
             | IrInst::LoadPtr { dst, .. }
+            | IrInst::Select { dst, .. }
             | IrInst::MakeSlice { dst, .. }
             | IrInst::SlicePtr { dst, .. }
             | IrInst::SliceLen { dst, .. }
@@ -1938,6 +1952,16 @@ impl IrInst {
                 f(*src_addr);
             }
             IrInst::MemFill { dst_addr, .. } => f(*dst_addr),
+            IrInst::Select {
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                f(*cond);
+                f(*true_val);
+                f(*false_val);
+            }
             IrInst::MakeSlice { ptr, len, .. } => {
                 f(*ptr);
                 f(*len);
@@ -2107,6 +2131,16 @@ impl IrInst {
                 f(src_addr);
             }
             IrInst::MemFill { dst_addr, .. } => f(dst_addr),
+            IrInst::Select {
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                f(cond);
+                f(true_val);
+                f(false_val);
+            }
             IrInst::MakeSlice { ptr, len, .. } => {
                 f(ptr);
                 f(len);

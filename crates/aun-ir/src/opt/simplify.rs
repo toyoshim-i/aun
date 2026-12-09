@@ -1079,6 +1079,7 @@ pub(super) fn is_pure_inst(inst: &IrInst) -> bool {
         }
         | IrInst::Cast { .. }
         | IrInst::FixedInt { .. }
+        | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }
         | IrInst::SlicePtr { .. }
         | IrInst::SliceLen { .. }

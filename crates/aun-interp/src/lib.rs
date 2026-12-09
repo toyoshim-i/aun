@@ -709,6 +709,19 @@ impl Interpreter {
                             }
                         }
                     }
+                    IrInst::Select {
+                        dst,
+                        cond,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        vals[*dst as usize] = if vals[*cond as usize] != 0 {
+                            vals[*true_val as usize]
+                        } else {
+                            vals[*false_val as usize]
+                        };
+                    }
                     IrInst::MakeSlice { dst, ptr, len, .. } => {
                         let p = (vals[*ptr as usize] as u64) & 0xFFFF;
                         let l = (vals[*len as usize] as u64) & 0xFFFF;

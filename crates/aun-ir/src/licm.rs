@@ -119,6 +119,7 @@ fn is_speculatively_hoistable_compute(inst: &IrInst) -> bool {
         | IrInst::FieldAddr { .. }
         | IrInst::Cast { .. }
         | IrInst::FixedInt { .. }
+        | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }
         | IrInst::SlicePtr { .. }
         | IrInst::SliceLen { .. } => true,

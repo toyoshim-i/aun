@@ -1909,6 +1909,13 @@ impl<'a> Codegen<'a> {
                 }
                 self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
             }
+            IrInst::Select {
+                dst,
+                ty,
+                cond,
+                true_val,
+                false_val,
+            } => self.emit_select(fid, *dst, ty, *cond, *true_val, *false_val),
             IrInst::MakeSlice { dst, ptr, len, .. } => {
                 let d = self.val_addr(fid, *dst);
                 let l_sz = self.val_size(fid, *len);

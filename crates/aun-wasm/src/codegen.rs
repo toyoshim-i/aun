@@ -1161,6 +1161,21 @@ fn emit_inst(
                 fb.end();
             }
         }
+        IrInst::Select {
+            dst,
+            ty,
+            cond,
+            true_val,
+            false_val,
+        } => {
+            let sz = type_size(program, ty);
+            let signed = is_signed_ty(ty);
+            emit_val_read(ctx, fb, f, locs, *true_val, sz, signed);
+            emit_val_read(ctx, fb, f, locs, *false_val, sz, signed);
+            emit_val_read(ctx, fb, f, locs, *cond, 1, false);
+            fb.select();
+            emit_val_write(ctx, fb, f, locs, *dst, sz);
+        }
         IrInst::MakeSlice { dst, ptr, len, .. } => {
             emit_val_addr(ctx, fb, f, locs, *dst);
             fb.local_tee(locs.tmp0);

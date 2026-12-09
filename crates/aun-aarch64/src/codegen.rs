@@ -1863,6 +1863,25 @@ impl<'a> Codegen<'a> {
                 }
                 self.commit_dst_reg(dst_t, fid, *dst, 8, ValExt::Full);
             }
+            IrInst::Select {
+                dst,
+                ty,
+                cond,
+                true_val,
+                false_val,
+            } => {
+                let sz = type_size(self.program, ty);
+                let signed = is_signed_ty(ty);
+                let pfx = if sz == 8 { "x" } else { "w" };
+                let cr = self.read_val_reg(0, fid, *cond, 1, false);
+                let tr = self.read_val_reg(1, fid, *true_val, sz, signed);
+                let fr = self.read_val_reg(2, fid, *false_val, sz, signed);
+                let dst_t = self.alloc_dst_reg(*dst, sz, 0);
+                let dr = dst_t.reg_num;
+                let _ = writeln!(self.asm, "    cmp w{cr}, #0");
+                let _ = writeln!(self.asm, "    csel {pfx}{dr}, {pfx}{tr}, {pfx}{fr}, ne");
+                self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::Unknown);
+            }
             IrInst::MakeSlice { dst, ptr, len, .. } => {
                 let d = self.val_off(fid, *dst);
                 let l_sz = self.val_size(fid, *len);

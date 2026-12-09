@@ -616,4 +616,37 @@ impl<'a> Codegen<'a> {
         }
         proven
     }
+
+    pub(super) fn emit_select(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        ty: &IrType,
+        cond: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+    ) {
+        let sz = type_size(self.program, ty);
+        let signed = is_signed_ty(ty);
+        let cr = self.read_val_reg("r0", fid, cond, 1, false);
+        let tr = self.read_val_reg("r1", fid, true_val, sz, signed);
+        let fr = self.read_val_reg("r2", fid, false_val, sz, signed);
+        let dst_t = self.alloc_dst_reg(dst, sz, "r3");
+        let dr = dst_t.reg;
+        let _ = writeln!(self.asm, "    cmp {cr}, #0");
+        if dr == tr {
+            if dr != fr {
+                let _ = writeln!(self.asm, "    it eq");
+                let _ = writeln!(self.asm, "    moveq {dr}, {fr}");
+            }
+        } else if dr == fr {
+            let _ = writeln!(self.asm, "    it ne");
+            let _ = writeln!(self.asm, "    movne {dr}, {tr}");
+        } else {
+            let _ = writeln!(self.asm, "    ite ne");
+            let _ = writeln!(self.asm, "    movne {dr}, {tr}");
+            let _ = writeln!(self.asm, "    moveq {dr}, {fr}");
+        }
+        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
+    }
 }

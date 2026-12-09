@@ -43,6 +43,10 @@ pub struct TargetOptProfile {
     /// Run `eliminate_dead_whole_program_bin` by default when `PrepareOptions::whole_program_bin_dce`
     /// is not explicitly overridden.
     pub default_whole_program_bin_dce: bool,
+    /// Maximum scalar byte width for MIR `IrInst::Select` if-conversion (`0` = disabled).
+    /// Backends that lower `IrInst::Select` natively (e.g. WASM `select`, AArch64 `csel`,
+    /// ARM `it`/`ite`) set this to their native scalar width (`4` or `8`).
+    pub max_native_select_bytes: u16,
 }
 
 impl TargetArch {
@@ -62,6 +66,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: false,
                 default_whole_program_bin_dce: false,
+                max_native_select_bytes: 0,
             },
             TargetArch::Mcs51 => TargetOptProfile {
                 opt_config: OptConfig::mcs51(),
@@ -73,6 +78,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::Mos6502 => TargetOptProfile {
                 opt_config: OptConfig::mos6502(),
@@ -84,6 +90,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
                 opt_config: OptConfig::wdc65816(),
@@ -95,6 +102,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::Spc700 => TargetOptProfile {
                 opt_config: OptConfig::spc700(),
@@ -106,6 +114,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::M68k => TargetOptProfile {
                 opt_config: OptConfig::m68k(),
@@ -118,6 +127,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::I8086 => TargetOptProfile {
                 opt_config: OptConfig::i8086(),
@@ -130,6 +140,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 0,
             },
             TargetArch::Arm => TargetOptProfile {
                 opt_config: OptConfig::arm(),
@@ -141,6 +152,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                max_native_select_bytes: 4,
             },
             TargetArch::Aarch64 => TargetOptProfile {
                 opt_config: OptConfig::aarch64(),
@@ -153,6 +165,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Hosted library modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
+                max_native_select_bytes: 8,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
                 opt_config: OptConfig::pi32v2(),
@@ -165,6 +178,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
+                max_native_select_bytes: 0,
             },
             TargetArch::Wasm32 => TargetOptProfile {
                 opt_config: OptConfig::wasm32(),
@@ -177,6 +191,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Standalone/linkable Wasm modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
+                max_native_select_bytes: 4,
             },
         }
     }
@@ -344,6 +359,10 @@ where
     }
 
     crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
+
+    if opts.release && profile.max_native_select_bytes > 0 {
+        crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
+    }
 
     post_loop_hook(&mut prog);
 

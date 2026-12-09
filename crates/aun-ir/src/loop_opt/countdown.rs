@@ -84,10 +84,16 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
         if !body.contains(&then_bb) || body.contains(&else_bb) {
             continue;
         }
-        if func.blocks[hdr_idx].insts.len() > 6 {
+        let phi_count = func.blocks[hdr_idx]
+            .insts
+            .iter()
+            .take_while(|i| matches!(i, IrInst::Phi { .. }))
+            .count();
+        let non_phi_hdr = &func.blocks[hdr_idx].insts[phi_count..];
+        if non_phi_hdr.len() > 6 {
             continue;
         }
-        let hdr_all_pure = func.blocks[hdr_idx].insts.iter().all(|inst| {
+        let hdr_all_pure = non_phi_hdr.iter().all(|inst| {
             matches!(
                 inst,
                 IrInst::ConstInt { .. }
@@ -106,6 +112,248 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
             )
         });
         if !hdr_all_pure {
+            continue;
+        }
+
+        if phi_count > 0 {
+            // SSA Phi-header loop rotation: requires `then_bb` to be entered solely from `header`
+            // and `else_bb` to have no Phis referencing `header`, and no header def (Phi or compare)
+            // used outside `body` (so we don't need LCSSA Phi insertion at `else_bb`).
+            if cfg.preds(then_bb) != [header] {
+                continue;
+            }
+            let Some(&then_idx) = bb_idx_map.get(&then_bb) else {
+                continue;
+            };
+            let Some(&else_idx) = bb_idx_map.get(&else_bb) else {
+                continue;
+            };
+            let else_has_hdr_phi = func.blocks[else_idx].insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    IrInst::Phi { incoming, .. } if incoming.iter().any(|&(p, _)| p == header)
+                )
+            });
+            if else_has_hdr_phi {
+                continue;
+            }
+            // Collect `(phi_dst, ty, pre_val, latch_val)` for every leading header Phi.
+            let mut hdr_phis: Vec<(ValueId, IrType, ValueId, ValueId)> =
+                Vec::with_capacity(phi_count);
+            let mut phis_ok = true;
+            for inst in &func.blocks[hdr_idx].insts[..phi_count] {
+                if let IrInst::Phi { dst, ty, incoming } = inst
+                    && incoming.len() == 2
+                    && let Some(&(_, pre_v)) = incoming.iter().find(|&&(p, _)| p == preheader_id)
+                    && let Some(&(_, lat_v)) = incoming.iter().find(|&&(p, _)| p == latch)
+                {
+                    hdr_phis.push((*dst, ty.clone(), pre_v, lat_v));
+                } else {
+                    phis_ok = false;
+                    break;
+                }
+            }
+            if !phis_ok {
+                continue;
+            }
+
+            let mut hdr_all_defs: HashSet<ValueId> = HashSet::new();
+            let mut hdr_nonphi_nonconst_defs: HashSet<ValueId> = HashSet::new();
+            for inst in &func.blocks[hdr_idx].insts {
+                if let Some(d) = inst.dst() {
+                    hdr_all_defs.insert(d);
+                    if !matches!(
+                        inst,
+                        IrInst::Phi { .. } | IrInst::ConstInt { .. } | IrInst::ConstBool { .. }
+                    ) {
+                        hdr_nonphi_nonconst_defs.insert(d);
+                    }
+                }
+            }
+
+            let mut hdr_used_outside_body = false;
+            let mut hdr_nonphi_used_in_body = false;
+            let mut hdr_nonphi_const_used_outside_hdr = false;
+            for bb in &func.blocks {
+                if bb.id == header {
+                    continue;
+                }
+                let in_body = body.contains(&bb.id);
+                let mut check_v = |v: ValueId| {
+                    if hdr_all_defs.contains(&v) {
+                        if !in_body {
+                            hdr_used_outside_body = true;
+                        } else if hdr_nonphi_nonconst_defs.contains(&v) {
+                            hdr_nonphi_used_in_body = true;
+                        } else if !hdr_phis.iter().any(|(d, _, _, _)| *d == v) {
+                            hdr_nonphi_const_used_outside_hdr = true;
+                        }
+                    }
+                };
+                for inst in &bb.insts {
+                    inst.for_each_use(&mut check_v);
+                }
+                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+                    check_v(v);
+                }
+            }
+            if hdr_used_outside_body || hdr_nonphi_used_in_body {
+                continue;
+            }
+
+            // Check whether entry test is statically proven true (`init < bound` or `init <= bound`).
+            let mut consts: HashMap<ValueId, i64> = HashMap::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::ConstInt { dst, val, .. } = inst {
+                        consts.insert(*dst, *val);
+                    }
+                }
+            }
+            let phi_pre_map: HashMap<ValueId, ValueId> =
+                hdr_phis.iter().map(|&(d, _, pv, _)| (d, pv)).collect();
+            let mut entry_ok = false;
+            if !hdr_nonphi_const_used_outside_hdr
+                && let Some(IrInst::BinOp {
+                    dst,
+                    op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le),
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    ..
+                }) = non_phi_hdr.last()
+                && *dst == cond
+                && let Some(&pre_v) = phi_pre_map.get(lhs)
+                && let Some(&init) = consts.get(&pre_v)
+                && let Some(&bound) = consts.get(rhs)
+            {
+                let non_neg_ok = it.is_signed() || (init >= 0 && bound >= 0);
+                if non_neg_ok {
+                    entry_ok = if *cmp_op == IrBinOp::Lt {
+                        init < bound
+                    } else {
+                        init <= bound
+                    };
+                }
+            }
+
+            // Rotate SSA Phi-header loop when entry is proven true OR the compare header is tiny.
+            let should_rotate = entry_ok || (non_phi_hdr.len() <= 3 && body.len() <= 4);
+            if !should_rotate {
+                continue;
+            }
+
+            let mut next_val = func.next_val;
+            let mut alloc_val = || {
+                let v = next_val;
+                next_val += 1;
+                v
+            };
+
+            // Allocate new body Phis in `then_bb` (1 per header Phi).
+            let mut phi_body_map: HashMap<ValueId, ValueId> = HashMap::new();
+            for &(old_d, _, _, _) in &hdr_phis {
+                phi_body_map.insert(old_d, alloc_val());
+            }
+
+            // Clone non-Phi compare instructions of `header` into `latch`, remapping each
+            // header Phi `p_k` to its latch incoming value (resolved through `phi_body_map`
+            // in case `lat_v` was another header Phi).
+            let mut latch_val_map: HashMap<ValueId, ValueId> = HashMap::new();
+            for &(old_d, _, _, lat_v) in &hdr_phis {
+                let resolved_lat = phi_body_map.get(&lat_v).copied().unwrap_or(lat_v);
+                latch_val_map.insert(old_d, resolved_lat);
+            }
+            let non_phi_cloned_src = non_phi_hdr.to_vec();
+            let mut cloned_insts = Vec::with_capacity(non_phi_cloned_src.len());
+            for inst in &non_phi_cloned_src {
+                cloned_insts.push(clone_pure_inst_remapped(
+                    inst,
+                    &mut latch_val_map,
+                    &mut alloc_val,
+                ));
+            }
+            let cloned_cond = *latch_val_map.get(&cond).unwrap_or(&cond);
+
+            // Remap all uses of header Phis inside `body` (excluding `header`) to `phi_body_map`.
+            for &bid in &body {
+                if bid == header {
+                    continue;
+                }
+                if let Some(&bi) = bb_idx_map.get(&bid) {
+                    for inst in &mut func.blocks[bi].insts {
+                        inst.for_each_use_mut(|v| {
+                            if let Some(&nv) = phi_body_map.get(v) {
+                                *v = nv;
+                            }
+                        });
+                    }
+                    match &mut func.blocks[bi].term {
+                        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                            if let Some(&nv) = phi_body_map.get(v) {
+                                *v = nv;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Insert the new Phis at the top of `then_bb`.
+            let entry_pred = if !hdr_nonphi_const_used_outside_hdr && entry_ok {
+                preheader_id
+            } else {
+                header
+            };
+            let new_then_phis: Vec<IrInst> = hdr_phis
+                .iter()
+                .map(|(old_d, ty, pre_v, lat_v)| {
+                    let resolved_lat = phi_body_map.get(lat_v).copied().unwrap_or(*lat_v);
+                    IrInst::Phi {
+                        dst: phi_body_map[old_d],
+                        ty: ty.clone(),
+                        incoming: vec![(entry_pred, *pre_v), (latch, resolved_lat)],
+                    }
+                })
+                .collect();
+            func.blocks[then_idx].insts.splice(0..0, new_then_phis);
+
+            // Append cloned compare + branch to `latch`.
+            func.blocks[latch_idx].insts.extend(cloned_insts);
+            func.blocks[latch_idx].term = Terminator::Branch {
+                cond: cloned_cond,
+                then_bb,
+                else_bb,
+            };
+
+            if !hdr_nonphi_const_used_outside_hdr && entry_ok {
+                func.blocks[pre_idx].term = Terminator::Goto(then_bb);
+                if let Some(bound) = func.loop_bounds.remove(&header) {
+                    func.loop_bounds.entry(then_bb).or_insert(bound);
+                }
+            } else {
+                // `header` is now a single-entry guard block from `preheader`: drop its Phis
+                // and substitute each Phi `old_d` -> `pre_v` in `header`'s remaining insts/term.
+                func.blocks[hdr_idx].insts.drain(0..phi_count);
+                for inst in &mut func.blocks[hdr_idx].insts {
+                    inst.for_each_use_mut(|v| {
+                        if let Some(&pv) = phi_pre_map.get(v) {
+                            *v = pv;
+                        }
+                    });
+                }
+                if let Terminator::Branch { cond: c, .. } = &mut func.blocks[hdr_idx].term
+                    && let Some(&pv) = phi_pre_map.get(c)
+                {
+                    *c = pv;
+                }
+                if let Some(&bound) = func.loop_bounds.get(&header) {
+                    func.loop_bounds.entry(then_bb).or_insert(bound);
+                }
+            }
+
+            func.next_val = next_val;
+            any_changed = true;
             continue;
         }
 
@@ -1838,5 +2086,135 @@ mod dead_iv_tests {
             ..Default::default()
         };
         crate::verify::verify_program(&prog).expect("MIR must verify");
+    }
+
+    #[test]
+    fn rotates_ssa_phi_header_loop_runtime_and_const_bound() {
+        let u32t = IrType::Int(IntType::U32);
+        // Runtime-bound loop: `while i < n { i += 1; }` in SSA form (Phi in header).
+        let mut func = IrFunction {
+            id: 0,
+            name: "ssa_rot".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "n".into(),
+                ty: u32t.clone(),
+                mutable: false,
+            }],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 2,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 1), (2, 5)],
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 0,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 3,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 4,
+                            val: 1,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t,
+                            lhs: 2,
+                            rhs: 4,
+                            site_id: 1,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 6,
+        };
+
+        assert!(rotate_counted_loops(&mut func));
+        // Latch bb2 must now be a bottom-tested self-branch (`then_bb: 2, else_bb: 3`).
+        assert!(matches!(
+            func.blocks.iter().find(|b| b.id == 2).unwrap().term,
+            Terminator::Branch {
+                then_bb: 2,
+                else_bb: 3,
+                ..
+            }
+        ));
+        // Entry guard bb1 should have no Phis left.
+        assert!(
+            !func
+                .blocks
+                .iter()
+                .find(|b| b.id == 1)
+                .unwrap()
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::Phi { .. }))
+        );
+        let prog = IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        };
+        crate::verify::verify_program(&prog).expect("rotated SSA MIR must verify");
     }
 }
