@@ -365,15 +365,28 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
                             break;
                         }
                         if st.ends_with(':')
-                            || st.starts_with('b')
+                            || st.starts_with("b ")
+                            || st.starts_with("bl")
+                            || st.starts_with("bx")
+                            || st.starts_with("beq")
+                            || st.starts_with("bne")
+                            || st.starts_with("bge")
+                            || st.starts_with("bgt")
+                            || st.starts_with("ble")
+                            || st.starts_with("blo")
+                            || st.starts_with("bhs")
+                            || st.starts_with("bhi")
                             || st.starts_with("pop")
-                            || st.starts_with("it")
                             || mentions_reg(st, rd)
                         {
                             break;
                         }
                         // Ensure intervening inst does not clobber `tst_rn` or `tst_op2`.
-                        if let Some((_, rest)) = st.split_once(' ')
+                        if let Some((imn, rest)) = st.split_once(' ')
+                            && !matches!(
+                                imn,
+                                "cmp" | "tst" | "str" | "strb" | "strh" | "it" | "ite" | "itt"
+                            )
                             && let Some((dst, _)) = rest.split_once(',')
                         {
                             let dst = dst.trim();
@@ -528,6 +541,7 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
         }
     }
     let lines = strip_redundant_uxt_by_bits(lines);
+    let lines = elide_ping_pong_and_dead_movs(lines);
     let mut s = lines.join("\n");
     if asm.ends_with('\n') {
         s.push('\n');
@@ -695,6 +709,130 @@ fn strip_redundant_uxt_by_bits(lines: Vec<String>) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+fn parse_mov_rr(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim().strip_prefix("mov ")?;
+    let (rd, rs) = rest.split_once(',')?;
+    let rd = rd.trim();
+    let rs = rs.trim();
+    if is_arm_reg(rd) && is_arm_reg(rs) {
+        Some((rd, rs))
+    } else {
+        None
+    }
+}
+
+/// Cleans up back-to-back identity/ping-pong `mov` chains left after `uxth`/`uxtb` elision
+/// (`mov r0, r3; mov r3, r0; mov r0, r3` -> `mov r0, r3` or eliminated) and forwards a dead
+/// `mov rA, rB` directly into the immediately following instruction's source operand (#302).
+fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
+    for _ in 0..4 {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < lines.len() {
+            if let Some((ra, rb)) = parse_mov_rr(&lines[i]) {
+                if ra == rb {
+                    i += 1;
+                    changed = true;
+                    continue;
+                }
+                // Ping-pong: `mov rA, rB; mov rB, rA`
+                if i + 1 < lines.len()
+                    && let Some((rc, rd)) = parse_mov_rr(&lines[i + 1])
+                    && rc == rb
+                    && rd == ra
+                {
+                    if is_reg_dead_after(&lines, i + 1, ra, "") {
+                        // Both cancel out completely!
+                        i += 2;
+                    } else {
+                        out.push(lines[i].clone());
+                        i += 2;
+                    }
+                    changed = true;
+                    continue;
+                }
+                // Forward dead `mov rA, rB` into the immediately following instruction's source(s):
+                // e.g. `mov r0, r3; add r3, r0, #1` -> `add r3, r3, #1`
+                //      `mov r0, r3; ldrb r3, [r1, r0]` -> `ldrb r3, [r1, r3]`
+                if i + 1 < lines.len() {
+                    let nxt = lines[i + 1].trim();
+                    if let Some((mn, rest)) = nxt.split_once(' ')
+                        && matches!(
+                            mn,
+                            "add"
+                                | "sub"
+                                | "rsb"
+                                | "and"
+                                | "orr"
+                                | "eor"
+                                | "lsl"
+                                | "lsr"
+                                | "asr"
+                                | "ubfx"
+                                | "sbfx"
+                                | "uxth"
+                                | "uxtb"
+                                | "sxth"
+                                | "sxtb"
+                                | "ldr"
+                                | "ldrh"
+                                | "ldrb"
+                                | "ldrsh"
+                                | "ldrsb"
+                        )
+                        && let Some((dst_s, srcs)) = rest.split_once(',')
+                    {
+                        let dst_t = dst_s.trim();
+                        if mentions_reg(srcs, ra) && is_reg_dead_after(&lines, i + 1, ra, dst_t) {
+                            let new_srcs = replace_reg_token(srcs, ra, rb);
+                            out.push(format!("    {mn} {dst_t},{new_srcs}"));
+                            i += 2;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        lines = out;
+        if !changed {
+            break;
+        }
+    }
+    lines
+}
+
+fn replace_reg_token(s: &str, from: &str, to: &str) -> String {
+    let mut res = String::with_capacity(s.len());
+    let mut tok = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            tok.push(ch);
+        } else {
+            if !tok.is_empty() {
+                if tok == from {
+                    res.push_str(to);
+                } else {
+                    res.push_str(&tok);
+                }
+                tok.clear();
+            }
+            res.push(ch);
+        }
+    }
+    if !tok.is_empty() {
+        if tok == from {
+            res.push_str(to);
+        } else {
+            res.push_str(&tok);
+        }
+    }
+    res
 }
 
 /// Merges single-predecessor basic blocks reached exclusively via an unconditional `b L`

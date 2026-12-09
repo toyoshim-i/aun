@@ -876,10 +876,21 @@ fn match_clamp_else_transfer(
     idx: &mut usize,
     rx: &str,
     tgt: &ClampTarget,
+    spill_slot: Option<&str>,
 ) -> bool {
     let n = lines.len();
     let mut e = *idx;
     let mut cur_reg = rx;
+    // Allow an optional reload of the spilled `rx` from `[r9, #off]` at the top of `else_lbl` (#302).
+    if e < n
+        && let Some(slot) = spill_slot
+        && let Some((lmn, lreg, laddr)) = parse_frame_mem(&lines[e])
+        && matches!(lmn, "ldr" | "ldrsh" | "ldrh" | "ldrsb" | "ldrb")
+        && laddr == slot
+    {
+        cur_reg = lreg;
+        e += 1;
+    }
     for _ in 0..2 {
         if e >= n {
             break;
@@ -994,14 +1005,33 @@ fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
                         && k + 2 < n
                         && parse_label_def(&lines[k + 1]) == Some(arm2_lbl)
                     {
-                        let p2 = k + 2;
+                        let spill_slot = if i > 0
+                            && let Some((smn, sreg, saddr)) = parse_frame_mem(&lines[i - 1])
+                            && matches!(smn, "str" | "strh" | "strb")
+                            && sreg == rx
+                        {
+                            Some(saddr)
+                        } else {
+                            None
+                        };
+                        let mut p2 = k + 2;
+                        let mut rx_arm2 = rx.as_str();
+                        if p2 < n
+                            && let Some(slot) = spill_slot
+                            && let Some((lmn, lreg, laddr)) = parse_frame_mem(&lines[p2])
+                            && matches!(lmn, "ldr" | "ldrsh" | "ldrh" | "ldrsb" | "ldrb")
+                            && laddr == slot
+                        {
+                            rx_arm2 = lreg;
+                            p2 += 1;
+                        }
                         let s2: Vec<&str> = lines[p2..n.min(p2 + 3)]
                             .iter()
                             .map(String::as_str)
                             .collect();
                         let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
                         if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
-                            && rx2 == rx
+                            && rx2 == rx_arm2
                             && p2 + n2 < n
                             && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[p2 + n2])
                             && br2_cc == expected_br2
@@ -1112,6 +1142,7 @@ fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
                                                         &mut end_idx,
                                                         &rx,
                                                         &tgt1,
+                                                        spill_slot,
                                                     );
                                                     if fallthrough_ok {
                                                         let mut found_join = else_lbl == join_lbl;
@@ -1248,15 +1279,34 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
                     None
                 };
                 if let Some((join_lbl, arm1_end)) = arm1_join_info {
-                    // Inspect arm2 block: `<cmp rx, bound2>; ble/bge else_lbl; [b arm2_body_lbl]`.
-                    let a2_body = arm2_pos + 1;
+                    let spill_slot = if i > 0
+                        && let Some((smn, sreg, saddr)) = parse_frame_mem(&lines[i - 1])
+                        && matches!(smn, "str" | "strh" | "strb")
+                        && sreg == rx
+                    {
+                        Some(saddr)
+                    } else {
+                        None
+                    };
+                    // Inspect arm2 block: `[optional ldr reload]; <cmp rx, bound2>; ble/bge else_lbl; [b arm2_body_lbl]`.
+                    let mut a2_body = arm2_pos + 1;
+                    let mut rx_arm2 = rx.as_str();
+                    if a2_body < n
+                        && let Some(slot) = spill_slot
+                        && let Some((lmn, lreg, laddr)) = parse_frame_mem(&lines[a2_body])
+                        && matches!(lmn, "ldr" | "ldrsh" | "ldrh" | "ldrsb" | "ldrb")
+                        && laddr == slot
+                    {
+                        rx_arm2 = lreg;
+                        a2_body += 1;
+                    }
                     let s2: Vec<&str> = lines[a2_body..n.min(a2_body + 3)]
                         .iter()
                         .map(String::as_str)
                         .collect();
                     let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
                     if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
-                        && rx2 == rx
+                        && rx2 == rx_arm2
                         && a2_body + n2 < n
                         && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[a2_body + n2])
                         && br2_cc == expected_br2
@@ -1320,7 +1370,7 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
                                             {
                                                 let mut e = epos + 1;
                                                 let ok = match_clamp_else_transfer(
-                                                    &lines, &mut e, &rx, &tgt1,
+                                                    &lines, &mut e, &rx, &tgt1, spill_slot,
                                                 );
                                                 if ok && e < n {
                                                     if parse_uncond_branch(&lines[e])
@@ -2200,5 +2250,60 @@ __c5:\n";
         assert!(!opt.contains("mov r7, r2"), "opt:\n{opt}");
         assert!(!opt.contains("mov r6, r0"), "opt:\n{opt}");
         assert!(opt.contains("ssat r5, #16, r4"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue302_ssat31_across_spill_reload_and_core1_bb9_mov_ping_pong() {
+        let asm = "\
+__f__bb5:\n\
+    ldr r0, [r9, #340]\n\
+    rsb r3, r4, r0, lsl #1\n\
+    str r3, [r9, #340]\n\
+    cmp r3, #3221225472\n\
+    bge __f__bb9\n\
+__f__bb8:\n\
+    movw r0, #0x0000\n\
+    movt r0, #0xC000\n\
+    mov r4, r0\n\
+    b __f__bb12\n\
+__f__bb9:\n\
+    ldr r3, [r9, #340]\n\
+    movw r1, #0xFFFF\n\
+    movt r1, #0x3FFF\n\
+    cmp r3, r1\n\
+    ble __f__bb11\n\
+__f__bb10:\n\
+    movw r0, #0xFFFF\n\
+    movt r0, #0x3FFF\n\
+    mov r4, r0\n\
+    b __f__bb12\n\
+__f__bb11:\n\
+    ldr r3, [r9, #340]\n\
+    mov r4, r3\n\
+__f__bb12:\n\
+    uxth r0, r4\n\
+    lsr r3, r0, #13\n\
+    uxth r0, r3\n\
+    mov r3, r0\n\
+    uxtb r0, r3\n\
+    add r3, r0, #1\n\
+    ldr r1, [r9, #484]\n\
+    uxtb r0, r3\n\
+    ldrb r3, [r1, r0]\n\
+    uxth r0, r4\n\
+    pop {r4, pc}\n";
+        let opt = peephole_arm(asm);
+        assert!(
+            opt.contains("ssat r4, #31, r3"),
+            "issue #302: expected ssat #31 collapse across str/ldr reload:\n{opt}"
+        );
+        assert!(
+            !opt.contains("mov r0, r3\n    mov r3, r0"),
+            "issue #302: expected zero mov ping-pong:\n{opt}"
+        );
+        assert!(
+            opt.contains("add r3, r3, #1") && opt.contains("ldrb r3, [r1, r3]"),
+            "issue #302: expected dead mov forwarding in bb9:\n{opt}"
+        );
     }
 }

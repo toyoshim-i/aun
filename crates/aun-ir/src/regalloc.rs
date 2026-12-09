@@ -236,23 +236,22 @@ pub fn allocate_cross_block_regs(
         .map(|(bi, bb)| {
             let d = loop_depth[bi];
             let mut w = 100u64.saturating_mul(10u64.pow(d.min(5)));
-            // Discount conditional arms inside the same loop nesting level.
+            // Discount conditional arms along the full dominator chain to function entry so
+            // cold nested loops (e.g. once-per-frame DMA copies inside a cold `if`) are
+            // properly discounted below hot outer-loop spine / shallow paths (#301, #302).
             let mut cur_id = bb.id;
             let mut hops = 0u32;
             while let Some(dom_id) = cfg.idom(cur_id) {
                 let Some(&dom_idx) = bb_idx_by_id.get(&dom_id) else {
                     break;
                 };
-                if loop_depth[dom_idx] != d {
-                    break;
-                }
                 if let Terminator::Branch {
                     then_bb, else_bb, ..
                 } = func.blocks[dom_idx].term
                     && then_bb != else_bb
                 {
-                    // Only discount if `cur_id` is strictly on one side (does not dominate the latch).
-                    let on_spine = innermost_latch[bi].is_some_and(|l| cfg.dominates(cur_id, l));
+                    let on_spine =
+                        innermost_latch[dom_idx].is_some_and(|l| cfg.dominates(cur_id, l));
                     if !on_spine {
                         let hint = func.branch_hints.get(&dom_id).copied();
                         let is_then = cfg.dominates(then_bb, cur_id);
@@ -272,7 +271,7 @@ pub fn allocate_cross_block_regs(
                 }
                 cur_id = dom_id;
                 hops += 1;
-                if hops >= 12 {
+                if hops >= 16 {
                     break;
                 }
             }

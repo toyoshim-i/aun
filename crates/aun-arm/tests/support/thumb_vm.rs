@@ -809,6 +809,20 @@ impl ThumbVm {
             }
             return None;
         }
+        // T32 SXTH (0xFA0F) / UXTH (0xFA1F) / SXTB (0xFA4F) / UXTB (0xFA5F)
+        if matches!(hw1, 0xFA0F | 0xFA1F | 0xFA4F | 0xFA5F) && (hw2 & 0xF0C0) == 0xF080 {
+            let rd = ((hw2 >> 8) & 0xF) as usize;
+            let rm = (hw2 & 0xF) as usize;
+            let rot = (((hw2 >> 4) & 3) * 8) as u32;
+            let v = self.r[rm].rotate_right(rot);
+            self.r[rd] = match hw1 {
+                0xFA0F => (v as i16) as i32 as u32,
+                0xFA1F => v & 0xFFFF,
+                0xFA4F => (v as i8) as i32 as u32,
+                _ => v & 0xFF,
+            };
+            return None;
+        }
         // T32 UBFX (0xF3C0) / SBFX (0xF340)
         if ((hw1 & 0xFFF0) == 0xF3C0 || (hw1 & 0xFFF0) == 0xF340) && (hw2 & 0x8020) == 0x0000 {
             let signed = (hw1 & 0x0080) == 0;

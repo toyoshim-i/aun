@@ -50,7 +50,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 
     let mut unrolled_any = false;
     for nl in loops {
-        if nl.body.len() < 2 || nl.body.len() > 5 {
+        if nl.body.len() < 2 || nl.body.len() > 8 {
             continue;
         }
         let header_id = nl.header;
@@ -81,21 +81,27 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             h_preds[0]
         };
 
-        // Header must end in `Branch { cond, then_bb: entry_body, else_bb: exit_id }`.
+        // Header must end in `Branch` with one target inside `nl.body` and one outside (`exit_id`).
+        // Supports both `iv < N ? body : exit` AND inverted `iv >= N ? exit : body` (#302).
         let Terminator::Branch {
             cond,
-            then_bb: body_entry_id,
-            else_bb: exit_id,
+            then_bb,
+            else_bb,
         } = func.blocks[h_idx].term
         else {
             continue;
         };
-        if !nl.body.contains(&body_entry_id)
-            || body_entry_id == header_id
-            || nl.body.contains(&exit_id)
+        let (body_entry_id, inverted) = if nl.body.contains(&then_bb)
+            && then_bb != header_id
+            && !nl.body.contains(&else_bb)
         {
+            (then_bb, false)
+        } else if nl.body.contains(&else_bb) && else_bb != header_id && !nl.body.contains(&then_bb)
+        {
+            (else_bb, true)
+        } else {
             continue;
-        }
+        };
 
         // Verify latch ends in `Goto(header_id)` and all other body blocks stay strictly inside
         // `nl.body \ {header_id}` with no outside exits or extra back-edges.
@@ -185,18 +191,19 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                     }
                 }
                 IrInst::BinOp {
-                    dst,
-                    op: IrBinOp::Lt,
-                    lhs,
-                    rhs,
-                    ..
+                    dst, op, lhs, rhs, ..
                 } if *dst == cond => {
                     header_non_phi_defs.insert(*dst);
-                    if let Some(&bound) = const_ints.get(rhs) {
+                    let op_ok = if inverted {
+                        matches!(op, IrBinOp::Ge | IrBinOp::Eq)
+                    } else {
+                        matches!(op, IrBinOp::Lt | IrBinOp::Ne)
+                    };
+                    if op_ok && let Some(&bound) = const_ints.get(rhs) {
                         cond_cmp = Some((*lhs, bound));
                     }
                 }
-                IrInst::ConstInt { dst, .. } => {
+                IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
                     header_non_phi_defs.insert(*dst);
                 }
                 _ => {
@@ -283,7 +290,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                 break;
             }
         }
-        if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > 24 {
+        if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > 48 {
             continue;
         }
 
@@ -317,14 +324,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 20 {
-            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300).
+        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 48 {
+            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300, #302).
             trip_n as usize
-        } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 20 {
+        } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 32 {
             5
-        } else if trip_n % 4 == 0 && trip_n >= 8 && total_body_insts <= 14 {
+        } else if trip_n % 4 == 0 && trip_n >= 8 && total_body_insts <= 20 {
             4
-        } else if trip_n % 2 == 0 && trip_n >= 4 && total_body_insts <= 24 {
+        } else if trip_n % 2 == 0 && trip_n >= 4 && total_body_insts <= 32 {
             2
         } else {
             continue;
