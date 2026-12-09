@@ -674,29 +674,28 @@ pub fn allocate_cross_block_regs(
         }
     }
 
-    // 6b. Avoid pinning cold outer-scope values in callee-saved registers across high-pressure
-    //     inner loops where they are never used (#350). Keeping such pass-through values in the
-    //     frame costs 1-2 loads outside the loop while freeing callee-saved regs inside the loop
-    //     body (e.g. Catmull-Rom temporaries in `render_voice_block::bb43`).
-    let mut max_use_loop_depth: Vec<u32> = vec![0; n_objs];
+    // 6b. Avoid pinning cold outer-scope or cold-branch values in callee-saved registers across
+    //     high-pressure inner loops where they are never used (#350, #357). Comparing each
+    //     object's maximum use-block weight (`max_use_bb_weight[o]`) against `bb_weight[bi]`
+    //     catches both prologue-to-epilogue values (depth 0) and values only used in cold
+    //     discounted arms inside the same loop, freeing callee-saved regs for hot loop bodies
+    //     like `render_voice_block::bb45/bb43` and `reverb_process_24k::bb13/bb14/bb18`.
+    let mut max_use_bb_weight: Vec<u64> = vec![0; n_objs];
     for bi in 0..func.blocks.len() {
-        let d = loop_depth[bi];
-        if d == 0 {
-            continue;
-        }
+        let w = bb_weight[bi];
         bb_use[bi].for_each_set(|o| {
-            if d > max_use_loop_depth[o] {
-                max_use_loop_depth[o] = d;
+            if w > max_use_bb_weight[o] {
+                max_use_bb_weight[o] = w;
             }
         });
         bb_def[bi].for_each_set(|o| {
-            if d > max_use_loop_depth[o] {
-                max_use_loop_depth[o] = d;
+            if w > max_use_bb_weight[o] {
+                max_use_bb_weight[o] = w;
             }
         });
         for &pd in &phi_defs[bi] {
-            if d > max_use_loop_depth[pd] {
-                max_use_loop_depth[pd] = d;
+            if w > max_use_bb_weight[pd] {
+                max_use_bb_weight[pd] = w;
             }
         }
     }
@@ -717,14 +716,15 @@ pub fn allocate_cross_block_regs(
                     )
             })
             .count();
-        if val_insts < 10 {
+        if val_insts < 8 {
             continue;
         }
+        let bw = bb_weight[bi];
         live_in[bi].for_each_set(|o| {
             if live_out[bi].contains(o)
                 && !bb_use[bi].contains(o)
                 && !bb_def[bi].contains(o)
-                && max_use_loop_depth[o] < d
+                && max_use_bb_weight[o] < bw
             {
                 skip_cold_passthrough[o] = true;
             }

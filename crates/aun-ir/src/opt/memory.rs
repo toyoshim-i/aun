@@ -665,10 +665,6 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
         }
     }
 
-    if ptr_map.is_empty() {
-        return false;
-    }
-
     type MemState = HashMap<(MemBase, u16), (IrType, ValueId, u16)>;
     let resolve = |mut v: ValueId, remap: &HashMap<ValueId, ValueId>| -> ValueId {
         let mut hops = 0;
@@ -702,6 +698,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
             HashMap::new()
         };
 
+        let mut exact_state: HashMap<ValueId, (IrType, ValueId)> = HashMap::new();
         let mut drops = vec![false; bb.insts.len()];
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
@@ -719,6 +716,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             state.retain(|&(b, o), &mut (_, _, esz)| {
                                 b != base || !mem_ranges_overlap(o, esz, off, sz)
                             });
+                            exact_state.clear();
                         } else if let Some((cty, cval, _)) = state.get(&(base, off))
                             && cty == ty
                         {
@@ -727,6 +725,21 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             changed = true;
                         } else {
                             state.insert((base, off), (ty.clone(), *dst, sz));
+                        }
+                    } else if sz > 0 && !is_const_val.contains(addr) {
+                        // Exact-SSA-address intra-BB store-to-load / load-to-load forwarding
+                        // for dynamic `IndexAddr` pointers (e.g. `arr[i] = x; y = arr[i]`) (#361).
+                        // Never forward raw `ConstInt` MMIO addresses.
+                        if *volatile {
+                            exact_state.clear();
+                        } else if let Some((cty, cval)) = exact_state.get(addr)
+                            && cty == ty
+                        {
+                            remap.insert(*dst, *cval);
+                            drops[ii] = true;
+                            changed = true;
+                        } else {
+                            exact_state.insert(*addr, (ty.clone(), *dst));
                         }
                     }
                 }
@@ -737,6 +750,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                     volatile,
                 } => {
                     let sz = scalar_mem_size(ty, layout);
+                    exact_state.clear();
                     if sz > 0
                         && let Some(&(base, off)) = ptr_map.get(addr)
                     {
@@ -759,10 +773,17 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                                     if !escaped_locals.get(s as usize).copied().unwrap_or(true)
                             )
                         });
+                        if sz > 0 && !*volatile && !is_const_val.contains(addr) {
+                            let resolved_val = resolve(*val, &remap);
+                            exact_state.insert(*addr, (ty.clone(), resolved_val));
+                        }
                     }
                 }
                 IrInst::StoreLocal { slot, .. } => {
                     state.retain(|&(b, _), _| b != MemBase::Local(*slot));
+                    if escaped_locals.get(*slot as usize).copied().unwrap_or(true) {
+                        exact_state.clear();
+                    }
                 }
                 IrInst::BcdRight { .. }
                 | IrInst::BcdFromInt { .. }
@@ -785,6 +806,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 | IrInst::BankExit { .. }
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit => {
+                    exact_state.clear();
                     state.retain(|&(b, _), _| {
                         matches!(
                             b,
@@ -794,6 +816,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                     });
                 }
                 IrInst::InlineAsm { .. } => {
+                    exact_state.clear();
                     state.clear();
                 }
                 _ => {}
@@ -958,5 +981,63 @@ mod soundness_tests {
             !forward_memory_loads(&mut func, TargetArch::M68k.data_layout()),
             "4-byte pointer StorePtr at offset 0 must invalidate cached byte load at offset 2 on M68k"
         );
+    }
+
+    #[test]
+    fn issue361_forwards_dynamic_index_addr_store_to_load() {
+        let i32t = IrType::Int(IntType::I32);
+        let u32t = IrType::Int(IntType::U32);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "idx".into(),
+                ty: u32t.clone(),
+                mutable: false,
+            }],
+            i32t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 0, global: 0 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u32t,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 2,
+                        base: 0,
+                        index: 1,
+                        elem_size: 4,
+                        len: 8,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: i32t.clone(),
+                        val: 42,
+                    },
+                    IrInst::StorePtr {
+                        addr: 2,
+                        val: 3,
+                        ty: i32t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 4,
+                        addr: 2,
+                        ty: i32t,
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(Some(4)),
+            }],
+            5,
+        );
+        assert!(
+            forward_memory_loads(&mut func, TargetArch::Arm.data_layout()),
+            "issue #361: StorePtr followed by LoadPtr on identical dynamic IndexAddr should forward"
+        );
+        assert!(matches!(func.blocks[0].term, Terminator::Return(Some(3))));
     }
 }

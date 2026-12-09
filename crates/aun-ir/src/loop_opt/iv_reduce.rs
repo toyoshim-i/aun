@@ -247,7 +247,10 @@ fn find_latch_iv_candidates(
             rhs,
             ..
         } = inst
-            && matches!(ty, IrType::Int(IntType::U8 | IntType::U16 | IntType::U32))
+            && matches!(
+                ty,
+                IrType::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::I32)
+            )
         {
             add_defs.insert(*dst, (ty.clone(), *lhs, *rhs));
         }
@@ -521,7 +524,17 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
         let Some(&pre_idx) = bb_idx_map.get(&preheader_id) else {
             continue;
         };
-        if !matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == header) {
+        let pre_is_goto = matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == header);
+        let pre_is_single_branch = pointer_bytes >= 4
+            && matches!(
+                func.blocks[pre_idx].term,
+                Terminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                } if (then_bb == header) ^ (else_bb == header)
+            );
+        if !pre_is_goto && !pre_is_single_branch {
             continue;
         }
 
@@ -757,7 +770,9 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             }
         };
 
-        let mut val_iv: HashMap<ValueId, SlotId> = HashMap::new();
+        // Map SSA index values in `body` -> `(iv_slot, const_elem_offset)` so unrolled accesses
+        // like `buf[i]`, `buf[i + 1]`, ..., `buf[i + 4]` share one running pointer (#359).
+        let mut val_iv: HashMap<ValueId, (SlotId, u16)> = HashMap::new();
         for &bid in &body {
             let Some(&bi) = bb_idx_map.get(&bid) else {
                 continue;
@@ -767,7 +782,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     IrInst::LoadLocal { dst, slot, .. } if iv_candidates.contains_key(slot) => {
                         let (latch_store_ii, _) = iv_candidates[slot];
                         if bid != latch || ii < latch_store_ii {
-                            val_iv.insert(*dst, *slot);
+                            val_iv.insert(*dst, (*slot, 0));
                         }
                     }
                     IrInst::Cast {
@@ -776,8 +791,31 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         from_ty: IrType::Int(IntType::U8 | IntType::U16),
                         to_ty: IrType::Int(IntType::U16 | IntType::U32),
                     } => {
-                        if let Some(&slot) = val_iv.get(val) {
-                            val_iv.insert(*dst, slot);
+                        if let Some(&slot_off) = val_iv.get(val) {
+                            val_iv.insert(*dst, slot_off);
+                        }
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } if pointer_bytes >= 4 => {
+                        let pair = if let Some(&(slot, 0)) = val_iv.get(lhs) {
+                            consts.get(rhs).copied().map(|k| (slot, k))
+                        } else if let Some(&(slot, 0)) = val_iv.get(rhs) {
+                            consts.get(lhs).copied().map(|k| (slot, k))
+                        } else {
+                            None
+                        };
+                        if let Some((slot, k)) = pair
+                            && (1..=16).contains(&k)
+                        {
+                            let (latch_store_ii, _) = iv_candidates[&slot];
+                            if bid != latch || ii < latch_store_ii {
+                                val_iv.insert(*dst, (slot, k as u16));
+                            }
                         }
                     }
                     _ => {}
@@ -785,6 +823,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             }
         }
 
+        let max_osr_disp: u16 = if pointer_bytes >= 4 { 4095 } else { 127 };
         for &bid in &body {
             let Some(&bi) = bb_idx_map.get(&bid) else {
                 continue;
@@ -801,9 +840,15 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                 } = inst
                     && *elem_size >= 1
                 {
-                    let Some(&iv_slot) = val_iv.get(index) else {
+                    let Some(&(iv_slot, idx_off)) = val_iv.get(index) else {
                         continue;
                     };
+                    let Some(idx_byte_disp) = idx_off.checked_mul(*elem_size) else {
+                        continue;
+                    };
+                    if idx_byte_disp > max_osr_disp {
+                        continue;
+                    }
                     let (latch_store_ii, step) = iv_candidates[&iv_slot];
                     if bid == latch && ii >= latch_store_ii {
                         continue;
@@ -814,11 +859,11 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     // Do not peel off `AddrGlobal`: `Global + off` is already a free constant
                     // symbol address (`GlobalField`) and peeling would break `ptr_in_ix` ABI.
                     let mut root_base = *base;
-                    let mut field_disp = 0u16;
+                    let mut field_disp = idx_byte_disp;
                     while let Some(&(inner, off)) = field_addr_of.get(&root_base) {
                         if !addr_global_of.contains_key(&inner)
                             && let Some(sum) = field_disp.checked_add(off)
-                            && sum <= 127
+                            && sum <= max_osr_disp
                             && can_materialize_osr_base(inner).is_some()
                         {
                             root_base = inner;
@@ -1088,6 +1133,28 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             }
         }
 
+        // On 32-bit targets (`pointer_bytes >= 4`), hardware scaled indexing `[base, i, lsl #k]`
+        // and ARM's shared-base cluster pass (#305) already handle multi-array `step == 1` loops
+        // cleanly, and `AddrLocal` arrays should stay intact for SROA (#300, #332). Only keep
+        // 32-bit OSR groups that either:
+        // (a) eliminate the integer IV completely (`end_ptr_elig_ivs`, #349.2), or
+        // (b) step a non-local pointer across an unrolled `step > 1` loop (#359.1).
+        if pointer_bytes >= 4 {
+            let single_group = groups.len() == 1;
+            groups.retain(|g| {
+                let is_local_arr = matches!(g.base_key, OsrBaseKey::LocalPtr(_))
+                    || addr_local_of.contains_key(&g.base_val);
+                if is_local_arr {
+                    return false;
+                }
+                end_ptr_elig_ivs.contains(&g.iv_slot)
+                    || (g.step > 1 && g.sites.len() >= 2 && (g.is_runtime_ptr || single_group))
+            });
+            if groups.is_empty() {
+                continue;
+            }
+        }
+
         let u16t = match pointer_bytes {
             4 => IrType::Int(IntType::U32),
             _ => IrType::Int(IntType::U16),
@@ -1132,6 +1199,32 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
         let mut pre_val_map: HashMap<ValueId, ValueId> = HashMap::new();
         let mut site_rewrites: HashMap<BlockId, Vec<(usize, SlotId, ValueId, u16)>> =
             HashMap::new();
+
+        // If `preheader_id` ended in a conditional Branch into `header` (#359), split the
+        // `preheader_id -> header` edge into a dedicated preheader block so OSR init code
+        // executes ONLY when entering the loop (not on the skipped branch!).
+        let pre_idx = if !pre_is_goto {
+            let new_bid: BlockId = func.blocks.iter().map(|b| b.id + 1).max().unwrap_or(0);
+            if let Terminator::Branch {
+                then_bb, else_bb, ..
+            } = &mut func.blocks[pre_idx].term
+            {
+                if *then_bb == header {
+                    *then_bb = new_bid;
+                } else if *else_bb == header {
+                    *else_bb = new_bid;
+                }
+            }
+            let new_idx = func.blocks.len();
+            func.blocks.push(BasicBlock {
+                id: new_bid,
+                insts: Vec::new(),
+                term: Terminator::Goto(header),
+            });
+            new_idx
+        } else {
+            pre_idx
+        };
 
         for g in &groups {
             let ptr_slot = next_slot;

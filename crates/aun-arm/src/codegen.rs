@@ -291,7 +291,7 @@ impl<'a> Codegen<'a> {
         }
         if matches!(sz, 1 | 2 | 4) {
             if self.reg.local_rem.contains_key(&dst) {
-                if let Some(reg_idx) = self.reg.alloc_reg() {
+                if let Some(reg_idx) = self.reg.alloc_reg_for_dst(dst) {
                     self.reg.fn_used_mask |= 1 << reg_idx;
                     return DstTarget {
                         reg: ARM_REG_POOL[reg_idx as usize],
@@ -956,9 +956,7 @@ impl<'a> Codegen<'a> {
             self.reg.reset_block();
             self.reg.cur_fid = fid;
             let bb_act = &bb_activate_at[bi];
-            let any_act = bb_act.iter().fold(0u16, |acc, &(_, m)| acc | m);
-            self.reg.cb_pool_mask = bb_cb_live_masks[bi];
-            self.reg.bb_cb_any_mask = bb_cb_live_masks[bi] | any_act;
+            self.reg.set_bb_cb_masks(bb_cb_live_masks[bi], bb_act);
             self.r12_global_base = None;
             self.bb_ram_global_addrs.clear();
             if (self.reg.bb_cb_any_mask & (1 << ARM_R12_IDX)) == 0 {

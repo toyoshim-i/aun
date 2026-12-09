@@ -103,6 +103,9 @@ pub(super) struct BlockRegState {
     /// Block-wide union of `cb_pool_mask` across all instructions in the current BB (used for
     /// shared-pointer clusters and `r12` global-base caching so they don't collide with late defs) (#349).
     pub(super) bb_cb_any_mask: u16,
+    /// Per-pool-register first activation instruction index in the current BB (`usize::MAX` if
+    /// never activated mid-block), used for best-fit reuse of late-defined callee-saved regs (#358).
+    pub(super) next_cb_def: [usize; 10],
     /// Bitmask of callee-saved pool registers (0..7) used anywhere in the current function.
     pub(super) fn_used_mask: u16,
     /// True when `r12` is available as a caller-saved intra-block temporary in the current BB (#293).
@@ -241,7 +244,51 @@ impl BlockRegState {
         Some(ARM_REG_POOL[reg_idx as usize])
     }
 
+    pub(super) fn set_bb_cb_masks(&mut self, entry_mask: u16, bb_act: &[(usize, u16)]) {
+        self.cb_pool_mask = entry_mask;
+        let mut any_act = 0u16;
+        self.next_cb_def = [usize::MAX; 10];
+        for &(ii, mask) in bb_act {
+            any_act |= mask;
+            for p in 0..10usize {
+                if (mask & (1u16 << p)) != 0 && self.next_cb_def[p] == usize::MAX {
+                    self.next_cb_def[p] = ii;
+                }
+            }
+        }
+        self.bb_cb_any_mask = entry_mask | any_act;
+    }
+
     pub(super) fn alloc_reg(&mut self) -> Option<u8> {
+        self.alloc_reg_avoiding(0)
+    }
+
+    /// Allocates a pool register for intra-block SSA value `dst`, preferring already-saved
+    /// callee-saved regs (`fn_used_mask`, zero extra push/pop cost) that are dead until at
+    /// least `dst`'s last use (best-fit on `next_cb_def`) so values survive `smull`/`smlal`
+    /// and caller-saved clobbers without spilling to `[r9]` (#358, #360).
+    pub(super) fn alloc_reg_for_dst(&mut self, dst: ValueId) -> Option<u8> {
+        let dst_last_use = self
+            .val_use_pos
+            .get(&dst)
+            .and_then(|v| v.last().copied())
+            .unwrap_or(0);
+        let mut best: Option<(usize, usize)> = None; // (next_def, reg_idx)
+        for i in 0..self.pool_len {
+            if (self.fn_used_mask & (1 << i)) != 0
+                && (self.cluster_pin_mask & (1 << i)) == 0
+                && (self.cb_pool_mask & (1 << i)) == 0
+                && self.reg_owner[i].is_none()
+            {
+                let nd = self.next_cb_def[i];
+                if nd >= dst_last_use && best.is_none_or(|(b_nd, _)| nd < b_nd) {
+                    best = Some((nd, i));
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            return Some(i as u8);
+        }
         self.alloc_reg_avoiding(0)
     }
 
