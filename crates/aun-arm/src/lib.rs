@@ -20,6 +20,7 @@ mod cluster_osr;
 pub mod codegen;
 pub mod layout;
 mod peephole;
+mod peephole_cfg;
 mod peephole_dsp;
 mod peephole_post;
 

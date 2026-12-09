@@ -596,10 +596,11 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     let pass2 = elide_sxth_fold_shifts_and_cse_lsl(&pass1);
     let pass3 = fold_add_imm_base_zero_mem(&pass2);
     let pass4 = promote_bb_local_frame_spills(&pass3);
-    if pass4 != pass3 {
-        fold_mov_before_store_and_alu(&pass4)
+    let pass5 = crate::peephole_cfg::run_cfg_post_opts(&pass4);
+    if pass5 != pass4 {
+        fold_mov_before_store_and_alu(&pass5)
     } else {
-        pass4
+        pass5
     }
 }
 

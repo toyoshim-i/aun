@@ -814,6 +814,109 @@ pub fn allocate_cross_block_regs(
                 skip_cold_passthrough[o] = true;
             }
         }
+
+        // Intra-block pressure reservation (#385): when a hot loop body (e.g. branchless
+        // Catmull-Rom `render_osc_16bit_fast::bb2`) has high peak intra-block SSA liveness
+        // (`>= 5` simultaneous block-local temps), spilling 1-use read-only loop invariants
+        // (1 load = 2c, 0 stores) frees callee-saved regs for multi-use intra-block temps
+        // (saving 4-8c per reg).
+        let mut peak_intra_live = 0usize;
+        for &bb_id in &nl.body {
+            let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
+                continue;
+            };
+            let bb = &func.blocks[bi];
+            let mut local_defs: HashSet<ValueId> = HashSet::new();
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst()
+                    && !matches!(
+                        inst,
+                        IrInst::Phi { .. } | IrInst::ConstInt { .. } | IrInst::ConstBool { .. }
+                    )
+                    && !val_to_obj.contains_key(&d)
+                    && val_sizes
+                        .get(&d)
+                        .is_some_and(|&sz| is_scalar_size(sz, max_scalar_bytes))
+                {
+                    local_defs.insert(d);
+                }
+            }
+            if local_defs.len() < 5 {
+                continue;
+            }
+            let mut live_local: HashSet<ValueId> = HashSet::new();
+            match bb.term {
+                Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v))
+                    if local_defs.contains(&v) =>
+                {
+                    live_local.insert(v);
+                }
+                _ => {}
+            }
+            for inst in bb.insts.iter().rev() {
+                if let Some(d) = inst.dst() {
+                    live_local.remove(&d);
+                }
+                inst.for_each_use(|v| {
+                    if local_defs.contains(&v) {
+                        live_local.insert(v);
+                    }
+                });
+                if live_local.len() > peak_intra_live {
+                    peak_intra_live = live_local.len();
+                }
+            }
+        }
+        if peak_intra_live >= 5 && touched_count + 2 > num_regs as usize {
+            let reserve = (peak_intra_live.saturating_sub(2)).min(3);
+            let mut inv_uses: HashMap<usize, usize> = HashMap::new();
+            let mut inv_written: HashSet<usize> = HashSet::new();
+            for &bb_id in &nl.body {
+                let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
+                    continue;
+                };
+                for &pd in &phi_defs[bi] {
+                    inv_written.insert(pd);
+                }
+                for inst in &func.blocks[bi].insts {
+                    if matches!(inst, IrInst::Phi { .. }) {
+                        continue;
+                    }
+                    if let Some(d) = inst_def_obj(inst, &slot_to_obj, &val_to_obj) {
+                        inv_written.insert(d);
+                    }
+                    if let IrInst::LoadLocal { slot, .. } = inst
+                        && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+                    {
+                        *inv_uses.entry(*o).or_insert(0) += 1;
+                    }
+                    inst.for_each_use(|v| {
+                        if let Some(&o) = val_to_obj.get(&v) {
+                            *inv_uses.entry(o).or_insert(0) += 1;
+                        }
+                    });
+                }
+                match func.blocks[bi].term {
+                    Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                        if let Some(&o) = val_to_obj.get(&v) {
+                            *inv_uses.entry(o).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut ro_1use: Vec<usize> = inv_uses
+                .into_iter()
+                .filter_map(|(o, cnt)| {
+                    (cnt == 1 && !inv_written.contains(&o) && !skip_cold_passthrough[o])
+                        .then_some(o)
+                })
+                .collect();
+            ro_1use.sort_by_key(|&o| (obj_weight[o], o));
+            for o in ro_1use.into_iter().take(reserve) {
+                skip_cold_passthrough[o] = true;
+            }
+        }
     }
     for (o, &dep) in deprioritize_passthrough.iter().enumerate() {
         if dep {
