@@ -336,7 +336,13 @@ fn parse_imm_u32_local(s: &str) -> Option<u32> {
 pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     let pass1 = fold_mov_before_store_and_alu(asm);
     let pass2 = elide_sxth_fold_shifts_and_cse_lsl(&pass1);
-    fold_add_imm_base_zero_mem(&pass2)
+    let pass3 = fold_add_imm_base_zero_mem(&pass2);
+    let pass4 = promote_bb_local_frame_spills(&pass3);
+    if pass4 != pass3 {
+        fold_mov_before_store_and_alu(&pass4)
+    } else {
+        pass4
+    }
 }
 
 fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {
@@ -544,8 +550,89 @@ fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {
     out
 }
 
+/// Conservatively checks whether instruction `line` reads `reg` (ignoring prologue/epilogue
+/// `push`/`pop` and pure destination writes like `add r8, r4, #384`, #378).
+fn insn_reads_reg(line: &str, reg: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty()
+        || t.starts_with("//")
+        || t.ends_with(':')
+        || t.starts_with('.')
+        || t.starts_with("push ")
+        || t.starts_with("pop ")
+    {
+        return false;
+    }
+    let Some((mn, ops)) = split_insn(t) else {
+        return false;
+    };
+    if matches!(mn, "bl" | "blx") {
+        // Calls may read caller-saved argument regs `r0..r3` (and `blx r12` reads `r12`).
+        return matches!(reg, "r0" | "r1" | "r2" | "r3") || mentions_reg(ops, reg);
+    }
+    if mn == "bx" && ops == "lr" {
+        return matches!(reg, "r0" | "r1");
+    }
+    if matches!(mn, "smull" | "umull") {
+        let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+        return parts.len() != 4 || mentions_reg(parts[2], reg) || mentions_reg(parts[3], reg);
+    }
+    if matches!(
+        mn,
+        "mov"
+            | "movs"
+            | "movw"
+            | "mvn"
+            | "add"
+            | "adds"
+            | "sub"
+            | "subs"
+            | "rsb"
+            | "rsbs"
+            | "and"
+            | "ands"
+            | "orr"
+            | "orrs"
+            | "eor"
+            | "eors"
+            | "bic"
+            | "lsl"
+            | "lsls"
+            | "lsr"
+            | "lsrs"
+            | "asr"
+            | "asrs"
+            | "mul"
+            | "muls"
+            | "sdiv"
+            | "udiv"
+            | "smulwb"
+            | "smulbb"
+            | "smulbt"
+            | "smultb"
+            | "smultt"
+            | "sxtb"
+            | "sxth"
+            | "uxtb"
+            | "uxth"
+            | "usat"
+            | "ssat"
+            | "ubfx"
+            | "sbfx"
+            | "ldr"
+            | "ldrh"
+            | "ldrb"
+            | "ldrsh"
+            | "ldrsb"
+    ) && let Some((_, rhs)) = ops.split_once(',')
+    {
+        return mentions_reg(rhs, reg);
+    }
+    mentions_reg(ops, reg)
+}
+
 /// Folds `add rA, rBase, #imm` (`0 < imm <= 4095`) into `[rBase, #imm]` for subsequent
-/// `[rA, #0]` loads/stores in the same BB, deleting `add` if `rA` is dead afterwards (#374).
+/// `[rA, #0]` loads/stores in the same BB, deleting `add` if `rA` is dead afterwards (#374, #378).
 fn fold_add_imm_base_zero_mem(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let n = lines.len();
@@ -555,6 +642,10 @@ fn fold_add_imm_base_zero_mem(asm: &str) -> String {
         while fn_end < n && !lines[fn_end].starts_with("// fn ") {
             fn_end += 1;
         }
+        // Pass A: rewrite all `[rA, #0]` -> `[rBase, #imm]` across the whole function first,
+        // recording candidate `add` lines so multiple BBs writing the same reg (e.g. `r8` in
+        // `bb15` and `bb19`, #378) both become dead together.
+        let mut add_cands: Vec<(usize, String, bool, bool)> = Vec::new();
         let mut i = fn_start;
         while i < fn_end {
             if let Some((mn, ops)) = split_insn(&lines[i])
@@ -646,37 +737,186 @@ fn fold_add_imm_base_zero_mem(asm: &str) -> String {
                         for &idx in &rewritten {
                             lines[idx] = lines[idx].replacen(&zero_pat, &new_pat, 1);
                         }
-                        let mut dead_in_fn = ra_dead_in_bb;
-                        if !dead_in_fn && !ra_used_other {
-                            // Check if `ra` is never read anywhere else in this function.
-                            let mut any_other_use = false;
-                            for (k, kl) in lines.iter().enumerate().take(fn_end).skip(fn_start) {
-                                if k == i || rewritten.contains(&k) {
-                                    continue;
-                                }
-                                let kt = kl.trim();
-                                if kt.is_empty()
-                                    || kt.starts_with("//")
-                                    || kt.ends_with(':')
-                                    || kt.starts_with("push ")
-                                    || kt.starts_with("pop ")
-                                {
-                                    continue;
-                                }
-                                if mentions_reg(kt, &ra) {
-                                    any_other_use = true;
-                                    break;
-                                }
-                            }
-                            dead_in_fn = !any_other_use;
-                        }
-                        if dead_in_fn {
-                            lines[i].clear();
-                        }
+                        add_cands.push((i, ra, ra_dead_in_bb, ra_used_other));
                     }
                 }
             }
             i += 1;
+        }
+        // Pass B (#378): delete any rewritten `add rA, rBase, #imm` whose `rA` is dead.
+        for (add_idx, ra, ra_dead_in_bb, ra_used_other) in add_cands {
+            if ra_dead_in_bb
+                || (!ra_used_other
+                    && !lines[fn_start..fn_end]
+                        .iter()
+                        .any(|kl| insn_reads_reg(kl, &ra)))
+            {
+                lines[add_idx].clear();
+            }
+        }
+        fn_start = fn_end;
+    }
+    let mut out = String::with_capacity(asm.len());
+    for l in lines {
+        if !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Parses `// fn <name> [r9_vals: lo..hi]` returning `(lo, hi)`.
+fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
+    let idx = line.find("[r9_vals: ")?;
+    let rest = &line[idx + 10..];
+    let end = rest.find(']')?;
+    let (lo_s, hi_s) = rest[..end].split_once("..")?;
+    Some((lo_s.trim().parse().ok()?, hi_s.trim().parse().ok()?))
+}
+
+/// Parses `str|ldr rReg, [r9, #off]` returning `(mn, reg, off)`.
+fn parse_r9_word_mem(line: &str) -> Option<(&str, &str, u32)> {
+    let (mn, ops) = split_insn(line)?;
+    if !matches!(mn, "str" | "ldr") {
+        return None;
+    }
+    let (reg, mem) = ops.split_once(',')?;
+    let reg = reg.trim();
+    if !is_gp_reg(reg) {
+        return None;
+    }
+    let inner = mem.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (base, off_s) = inner.split_once(',')?;
+    if base.trim() != "r9" {
+        return None;
+    }
+    let off = parse_imm_u32_local(off_s)?;
+    Some((mn, reg, off))
+}
+
+/// Promotes BB-local private `[r9, #off]` word spill+reload pairs (`str rSrc, [r9, #off]; ...;
+/// ldr rDst, [r9, #off]`) into an already-saved callee-saved register that has zero reads/writes
+/// in the function body (e.g. `r8` freed by #378 in `render_voice_mix`, #379).
+fn promote_bb_local_frame_spills(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut fn_start = 0usize;
+    while fn_start < n {
+        let mut fn_end = fn_start + 1;
+        while fn_end < n && !lines[fn_end].starts_with("// fn ") {
+            fn_end += 1;
+        }
+        if let Some((v_lo, v_hi)) = parse_r9_vals_range(&lines[fn_start])
+            && v_lo < v_hi
+        {
+            // Collect already-pushed callee-saved regs that are completely unused in the body.
+            let mut pushed: Vec<&'static str> = Vec::new();
+            for l in &lines[fn_start..fn_end] {
+                let t = l.trim();
+                if let Some(rest) = t.strip_prefix("push {")
+                    && let Some(inner) = rest.strip_suffix('}')
+                {
+                    for &cand in &["r4", "r5", "r6", "r7", "r8", "r10", "r11"] {
+                        if mentions_reg(inner, cand) && !pushed.contains(&cand) {
+                            pushed.push(cand);
+                        }
+                    }
+                    break;
+                }
+            }
+            let free_regs: Vec<&'static str> = pushed
+                .into_iter()
+                .filter(|&r| {
+                    !lines[fn_start..fn_end].iter().any(|l| {
+                        let t = l.trim();
+                        !t.is_empty()
+                            && !t.starts_with("//")
+                            && !t.ends_with(':')
+                            && !t.starts_with('.')
+                            && !t.starts_with("push ")
+                            && !t.starts_with("pop ")
+                            && mentions_reg(t, r)
+                    })
+                })
+                .collect();
+
+            if let Some(&rfree) = free_regs.first() {
+                // Count total references to each `[r9, #off]` in `[v_lo..v_hi)` across the function.
+                let mut slot_refs: std::collections::HashMap<u32, usize> =
+                    std::collections::HashMap::new();
+                for l in &lines[fn_start..fn_end] {
+                    if let Some((_, _, off)) = parse_r9_word_mem(l)
+                        && off >= v_lo
+                        && off < v_hi
+                    {
+                        *slot_refs.entry(off).or_insert(0) += 1;
+                    }
+                }
+                // Collect all BB-local `str rSrc, [r9, #off]; ...; ldr rDst, [r9, #off]` pairs
+                // where `off` is in `[v_lo..v_hi)`, and promote `off` when 100% of its references
+                // in the function are matched BB-local pairs (handles reuse across `bb15`/`bb19`!).
+                let mut pairs: Vec<(usize, usize, String, String, u32)> = Vec::new();
+                let mut matched_refs: std::collections::HashMap<u32, usize> =
+                    std::collections::HashMap::new();
+                let mut i = fn_start;
+                while i < fn_end {
+                    if let Some(("str", rsrc, off)) = parse_r9_word_mem(&lines[i])
+                        && off >= v_lo
+                        && off < v_hi
+                    {
+                        let rsrc = rsrc.to_string();
+                        let mut load_idx: Option<(usize, String)> = None;
+                        let mut j = i + 1;
+                        while j < fn_end {
+                            let tj = lines[j].trim();
+                            if tj.is_empty() || tj.starts_with("//") {
+                                j += 1;
+                                continue;
+                            }
+                            if tj.ends_with(':') || tj.starts_with('.') {
+                                break;
+                            }
+                            let Some((jmn, _)) = split_insn(tj) else {
+                                break;
+                            };
+                            if jmn.starts_with('b')
+                                || jmn.starts_with("it")
+                                || jmn == "cbz"
+                                || jmn == "cbnz"
+                                || jmn == "push"
+                                || jmn == "pop"
+                            {
+                                break;
+                            }
+                            if let Some((mmn, rdst, loff)) = parse_r9_word_mem(tj)
+                                && loff == off
+                            {
+                                if mmn == "ldr" {
+                                    load_idx = Some((j, rdst.to_string()));
+                                }
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some((li, rdst)) = load_idx {
+                            *matched_refs.entry(off).or_insert(0) += 2;
+                            pairs.push((i, li, rsrc, rdst, off));
+                            i = li + 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let mut last_promoted_end = 0usize;
+                for (si, li, rsrc, rdst, off) in pairs {
+                    if matched_refs.get(&off) == slot_refs.get(&off) && si >= last_promoted_end {
+                        lines[si] = format!("    mov {rfree}, {rsrc}");
+                        lines[li] = format!("    mov {rdst}, {rfree}");
+                        last_promoted_end = li + 1;
+                    }
+                }
+            }
         }
         fn_start = fn_end;
     }
@@ -1118,6 +1358,49 @@ mix_and_reverb:
             out.matches("lsl r1, r4, #1").count(),
             1,
             "issue #376: expected duplicate lsl r1, r4, #1 CSE'd:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue378_and_379_dce_multi_bb_add_r8_and_promote_filt_spill_to_r8() {
+        let asm = "\
+// fn render_voice_mix [r9_vals: 300..360]
+render_voice_mix:
+    push {r4, r7, r8, r11, lr}
+__bb15:
+    str r3, [r9, #324]
+    smulwb r2, r7, r3
+    ssat r3, #16, r2
+    ldr r2, [r9, #324]
+    add r8, r4, #256
+    ldr r11, [r8, #0]
+    add r3, r11, r3
+    str r3, [r8, #0]
+    b __bb20
+__bb19:
+    str r3, [r9, #324]
+    smulwb r2, r7, r3
+    ssat r3, #16, r2
+    ldr r2, [r9, #324]
+    add r8, r4, #384
+    ldr r11, [r8, #0]
+    add r3, r11, r3
+    str r3, [r8, #0]
+__bb20:
+    pop {r4, r7, r8, r11, pc}
+";
+        let out = post_dsp_cleanups(asm);
+        assert!(
+            !out.contains("add r8, r4, #256") && !out.contains("add r8, r4, #384"),
+            "issue #378: both dead add r8 instructions should be DCE'd:\n{out}"
+        );
+        assert!(
+            !out.contains("[r9, #324]"),
+            "issue #379: filt [r9, #324] spill+reload in bb15 & bb19 should promote to freed r8:\n{out}"
+        );
+        assert!(
+            out.contains("    mov r8, r3\n") && out.contains("    mov r2, r8\n"),
+            "issue #379: expected mov r8, r3 / mov r2, r8:\n{out}"
         );
     }
 }

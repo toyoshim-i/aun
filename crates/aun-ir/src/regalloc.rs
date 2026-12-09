@@ -763,6 +763,58 @@ pub fn allocate_cross_block_regs(
             }
         });
     }
+    // Whole-loop passthrough eviction (#379): when a non-unlikely natural loop has high
+    // register pressure (its own touched objects + live-through objects exceed `num_regs`),
+    // avoid pinning objects that are NEVER read or written anywhere inside `nl.body` (e.g.
+    // values loaded in prologue for a subsequent sequential loop or epilogue).
+    for nl in cfg.natural_loops() {
+        let Some(&h_bi) = bb_idx_by_id.get(&nl.header) else {
+            continue;
+        };
+        if bb_has_unlikely[h_bi] {
+            continue;
+        }
+        let h_depth = loop_depth[h_bi];
+        let mut loop_touched = BitSet::new(n_objs);
+        let mut loop_val_insts = 0usize;
+        for &bb_id in &nl.body {
+            let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
+                continue;
+            };
+            loop_touched.union_from(&bb_use[bi]);
+            loop_touched.union_from(&bb_def[bi]);
+            for &pd in &phi_defs[bi] {
+                loop_touched.insert(pd);
+            }
+            loop_val_insts += func.blocks[bi]
+                .insts
+                .iter()
+                .filter(|inst| {
+                    inst.dst().is_some()
+                        && !matches!(
+                            inst,
+                            IrInst::Phi { .. } | IrInst::ConstInt { .. } | IrInst::ConstBool { .. }
+                        )
+                })
+                .count();
+        }
+        if loop_val_insts < 24 {
+            continue;
+        }
+        let mut touched_count = 0usize;
+        loop_touched.for_each_set(|_| touched_count += 1);
+        let mut passthroughs: Vec<usize> = Vec::new();
+        live_in[h_bi].for_each_set(|o| {
+            if !loop_touched.contains(o) && max_use_loop_depth[o] <= h_depth {
+                passthroughs.push(o);
+            }
+        });
+        if touched_count + passthroughs.len() > num_regs as usize {
+            for o in passthroughs {
+                skip_cold_passthrough[o] = true;
+            }
+        }
+    }
     for (o, &dep) in deprioritize_passthrough.iter().enumerate() {
         if dep {
             obj_weight[o] = (obj_weight[o] / 2).max(1);
