@@ -101,7 +101,10 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
 
         let escaped = func.escaped_locals();
         let mut consts: HashMap<ValueId, i64> = HashMap::new();
-        let mut addr_global_of: HashMap<ValueId, u32> = HashMap::new();
+        // Maps pointer SSA values -> `(global_id, byte_offset)` through `AddrGlobal` and
+        // `FieldAddr` chains so adjacent struct-field arrays (e.g. `REVERB.delay_len[i]`,
+        // `REVERB.delay_pos[i]`, #368) also collapse into a single running pointer.
+        let mut global_off_of: HashMap<ValueId, (u32, u16)> = HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
@@ -109,7 +112,18 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                         consts.insert(*dst, *val);
                     }
                     IrInst::AddrGlobal { dst, global } => {
-                        addr_global_of.insert(*dst, *global);
+                        global_off_of.insert(*dst, (*global, 0));
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        if let Some(&(gid, off)) = global_off_of.get(base)
+                            && let Some(noff) = off.checked_add(*byte_offset)
+                        {
+                            global_off_of.insert(*dst, (gid, noff));
+                        }
                     }
                     _ => {}
                 }
@@ -244,6 +258,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             ii: usize,
             dst: ValueId,
             gid: u32,
+            field_off: u16,
             addr: u32,
             idx_byte_disp: u32,
         }
@@ -259,8 +274,9 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                         ..
                     } = inst
                         && matches!(*elem_size, 1 | 2 | 4)
-                        && let Some(&gid) = addr_global_of.get(base)
-                        && let Some(&addr) = global_ram_addr.get(&gid)
+                        && let Some(&(gid, field_off)) = global_off_of.get(base)
+                        && let Some(&base_addr) = global_ram_addr.get(&gid)
+                        && let Some(addr) = base_addr.checked_add(u32::from(field_off))
                         && let Some(&(iv_slot, idx_off)) = val_iv.get(index)
                     {
                         let (s_ii, _) = iv_candidates[&iv_slot];
@@ -272,6 +288,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                             ii,
                             dst: *dst,
                             gid,
+                            field_off,
                             addr,
                             idx_byte_disp: u32::from(idx_off) * u32::from(*elem_size),
                         });
@@ -280,12 +297,14 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             }
         }
 
-        // Form clusters of `>= 2` distinct static globals within Thumb-2 `[rP, #0..4095]` range.
+        // Form clusters of `>= 2` distinct static arrays (globals or struct fields) within
+        // Thumb-2 `[rP, #0..4095]` immediate range.
         struct Cluster {
             iv_slot: SlotId,
             elem_size: u16,
             step: i64,
             anchor_gid: u32,
+            anchor_off: u16,
             sites: Vec<(BlockId, usize, ValueId, u16)>,
         }
         let mut clusters: Vec<Cluster> = Vec::new();
@@ -296,22 +315,23 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             sites.sort_by_key(|s| (s.addr, s.bid, s.ii));
             let (_, step) = iv_candidates[&iv_slot];
 
-            let mut cur_anchor: Option<(u32, u32)> = None; // (gid, addr)
-            let mut cur_gids: HashSet<u32> = HashSet::new();
+            let mut cur_anchor: Option<(u32, u16, u32)> = None; // (gid, field_off, addr)
+            let mut cur_arrs: HashSet<(u32, u16)> = HashSet::new();
             let mut cur_sites: Vec<(BlockId, usize, ValueId, u16)> = Vec::new();
 
-            let flush = |anchor: Option<(u32, u32)>,
-                         gids: &HashSet<u32>,
+            let flush = |anchor: Option<(u32, u16, u32)>,
+                         arrs: &HashSet<(u32, u16)>,
                          s_list: &mut Vec<(BlockId, usize, ValueId, u16)>,
                          out: &mut Vec<Cluster>| {
-                if let Some((agid, _)) = anchor
-                    && gids.len() >= 2
+                if let Some((agid, aoff, _)) = anchor
+                    && arrs.len() >= 2
                 {
                     out.push(Cluster {
                         iv_slot,
                         elem_size,
                         step,
                         anchor_gid: agid,
+                        anchor_off: aoff,
                         sites: std::mem::take(s_list),
                     });
                 } else {
@@ -320,24 +340,24 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             };
 
             for s in sites {
-                if let Some((_, a_addr)) = cur_anchor
+                if let Some((_, _, a_addr)) = cur_anchor
                     && let Some(delta) = s.addr.checked_sub(a_addr)
                     && let Some(total_disp) = delta.checked_add(s.idx_byte_disp)
                     && total_disp <= 4095
                 {
-                    cur_gids.insert(s.gid);
+                    cur_arrs.insert((s.gid, s.field_off));
                     cur_sites.push((s.bid, s.ii, s.dst, total_disp as u16));
                 } else {
-                    flush(cur_anchor, &cur_gids, &mut cur_sites, &mut clusters);
-                    cur_anchor = Some((s.gid, s.addr));
-                    cur_gids.clear();
-                    cur_gids.insert(s.gid);
+                    flush(cur_anchor, &cur_arrs, &mut cur_sites, &mut clusters);
+                    cur_anchor = Some((s.gid, s.field_off, s.addr));
+                    cur_arrs.clear();
+                    cur_arrs.insert((s.gid, s.field_off));
                     if s.idx_byte_disp <= 4095 {
                         cur_sites.push((s.bid, s.ii, s.dst, s.idx_byte_disp as u16));
                     }
                 }
             }
-            flush(cur_anchor, &cur_gids, &mut cur_sites, &mut clusters);
+            flush(cur_anchor, &cur_arrs, &mut cur_sites, &mut clusters);
         }
 
         // Cap at 1 co-strided cluster per loop (the largest one) to avoid register pressure bloat.
@@ -369,11 +389,22 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                 ty: u32t.clone(),
                 mutable: true,
             });
-            let base_v = alloc_val();
+            let g_v = alloc_val();
             func.blocks[pre_idx].insts.push(IrInst::AddrGlobal {
-                dst: base_v,
+                dst: g_v,
                 global: c.anchor_gid,
             });
+            let base_v = if c.anchor_off > 0 {
+                let f_v = alloc_val();
+                func.blocks[pre_idx].insts.push(IrInst::FieldAddr {
+                    dst: f_v,
+                    base: g_v,
+                    byte_offset: c.anchor_off,
+                });
+                f_v
+            } else {
+                g_v
+            };
             func.blocks[pre_idx].insts.push(IrInst::StoreLocal {
                 slot: ptr_slot,
                 val: base_v,

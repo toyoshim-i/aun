@@ -617,9 +617,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         i += 1;
     }
     // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296, #297),
-    // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282),
-    // then dead `[r9]` store elimination, in-place phi add/sub folding,
-    // countdown loop rotation, and post-increment / `subs`/`bne` fusion (#291, #297).
+    // Collapse sat clamps, IT if-conversion, frame CSE/DSE, loop rotation, and DSP fusion.
     let sat = collapse_power_of_2_sat_clamps(&out);
     let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
@@ -632,10 +630,15 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
     let post = fold_post_inc_and_subs_bne(&rot2);
     let dsp = crate::peephole_dsp::fuse_cortex_m33_dsp(&post);
-    // Thread trampolines BEFORE the second IT if-conversion pass (#344) so clamp arms whose
-    // join went through a trampoline or were placed out-of-line by #327 convert to `IT` blocks.
+    // Post-IT-clamp sat/DSP pass (#366).
     let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
-    crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded))
+    let it2 = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded));
+    let sat3 = collapse_it_sat_clamps(&it2);
+    if sat3 != it2 {
+        crate::peephole_dsp::fuse_cortex_m33_dsp(&sat3)
+    } else {
+        sat3
+    }
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {

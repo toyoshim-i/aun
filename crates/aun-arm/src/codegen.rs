@@ -310,7 +310,7 @@ impl<'a> Codegen<'a> {
                     };
                 }
             } else if self.reg.bb_uses.get(&dst).copied().unwrap_or(0) > 0
-                && let Some(reg_idx) = self.reg.alloc_reg()
+                && let Some(reg_idx) = self.reg.alloc_reg_for_dst(dst)
             {
                 self.reg.fn_used_mask |= 1 << reg_idx;
                 return DstTarget {
