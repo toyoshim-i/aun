@@ -243,11 +243,18 @@ fn pair_for_reg(r: &str) -> &'static str {
 /// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
 /// definitely overwritten before any read starting at `start_idx`.
 fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0)
+    let mut visited = std::collections::HashSet::new();
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited)
 }
 
-fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth: u8) -> bool {
-    if depth > 3 {
+fn is_reg8_dead_forward_rec(
+    lines: &[String],
+    start_idx: usize,
+    reg: &str,
+    depth: u8,
+    visited: &mut std::collections::HashSet<usize>,
+) -> bool {
+    if depth > 12 {
         return false;
     }
     let pair = pair_for_reg(reg);
@@ -258,7 +265,10 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
     };
     let mut j = start_idx;
     let mut steps = 0usize;
-    while j < lines.len() && steps < 24 {
+    while j < lines.len() && steps < 64 {
+        if !visited.insert(j) {
+            return true;
+        }
         let t = lines[j].trim();
         if t.is_empty() || t.starts_with(';') {
             j += 1;
@@ -300,8 +310,26 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
             j += 1;
             continue;
         }
+        if is_trimmed_inst(t, "ret") {
+            // Z80 ABI returns u8 in A, u16 in HL, u32 in DE:HL; B and C are never return regs.
+            return matches!(reg, "b" | "c");
+        }
         if is_trimmed_inst(t, "ex de, hl") {
             if matches!(reg, "d" | "e" | "h" | "l") {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if is_trimmed_inst(t, "ex (sp), hl") {
+            if matches!(reg, "h" | "l") {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if is_trimmed_inst(t, "ldir") || is_trimmed_inst(t, "lddr") {
+            if reg != "a" {
                 return false;
             }
             j += 1;
@@ -324,21 +352,24 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
             continue;
         }
         if let Some((_, tgt)) = parse_uncond_jump(t) {
-            return find_label_idx(lines, tgt)
-                .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+            return find_label_idx(lines, tgt).is_some_and(|ti| {
+                is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
+            });
         }
         if let Some((_, _, tgt)) = parse_cond_jump(t) {
-            return is_reg8_dead_forward_rec(lines, j + 1, reg, depth + 1)
-                && find_label_idx(lines, tgt)
-                    .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+            return is_reg8_dead_forward_rec(lines, j + 1, reg, depth + 1, visited)
+                && find_label_idx(lines, tgt).is_some_and(|ti| {
+                    is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
+                });
         }
         if let Some((mn, rest)) = t.split_once(' ') {
             let op = rest.trim();
             if mn == "call" && !op.contains(',') {
                 // Local module callee (#340.2): if the callee immediately overwrites `reg`
                 // before reading it, `reg` is dead at the call site.
-                return find_label_idx(lines, op)
-                    .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+                return find_label_idx(lines, op).is_some_and(|ti| {
+                    is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
+                });
             }
             if matches!(mn, "djnz" | "call" | "rst") {
                 return false;
@@ -357,7 +388,10 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
                 j += 1;
                 continue;
             }
-            if matches!(mn, "inc" | "dec") {
+            if matches!(
+                mn,
+                "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
+            ) {
                 if op == reg || (!pair.is_empty() && (op == pair || op == pair_mem)) {
                     return false;
                 }
@@ -390,8 +424,15 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
                     j += 1;
                     continue;
                 }
+                if matches!(lhs, "ix" | "iy") {
+                    if !pair.is_empty() && rhs == pair {
+                        return false;
+                    }
+                    j += 1;
+                    continue;
+                }
             }
-            if mn == "bit"
+            if matches!(mn, "bit" | "set" | "res")
                 && let Some((_, target)) = op.split_once(',')
             {
                 let target = target.trim();
@@ -1230,6 +1271,47 @@ helper_clobbers_hl:
                 && !opt.contains("ld a, (0xF057)")
                 && !opt.contains("ld a, (0xF058)"),
             "issue #342: expected HL base pointer sharing across 0xF055..0xF058:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue347_commutable_cp_fires_across_deep_branch_chain() {
+        let asm = "\
+tvram_update:
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+tvram_update_bb87:
+    sla c
+    ld a, 0x01
+    ld de, 0x1000
+    ret
+tvram_update_bb88:
+    ld a, (__aun_ram + 392)
+    or a
+    jr nz, tvram_update_bb90
+    jr z, tvram_update_bb91
+tvram_update_bb90:
+    or a
+    jr nz, tvram_update_bb92
+tvram_update_bb91:
+    or a
+    jr nz, tvram_update_bb92
+tvram_update_bb92:
+    or a
+    jr nz, tvram_update_bb93
+tvram_update_bb93:
+    ld d, 0x00
+    ld a, 0x00
+    ret
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("cp c\n    jr z, tvram_update_bb88")
+                || opt.contains("cp c\n        jr z, tvram_update_bb88"),
+            "issue #347: expected commutable cp across deep branch chain + sla:\n{opt}"
         );
     }
 }

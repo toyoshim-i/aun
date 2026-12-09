@@ -94,24 +94,60 @@ fn parse_const_arg_inst(inst: &LirInst) -> Option<(ArgReg, ArgVal, usize)> {
     }
 }
 
+fn op8_reads_hl(op: &Op8, h_written: bool, l_written: bool) -> bool {
+    matches!(op, Op8::HlInd)
+        || (matches!(op, Op8::Reg(Reg8::H)) && !h_written)
+        || (matches!(op, Op8::Reg(Reg8::L)) && !l_written)
+}
+
 /// Conservatively verifies that `callee`'s entry overwrites `HL` before reading `H`, `L`,
 /// `HL`, or `(HL)` (or does not take `HL` as an incoming parameter).
-fn is_hl_dead_at_label(items: &[LirItem], label_idx: usize) -> bool {
-    let mut h_written = false;
-    let mut l_written = false;
+fn is_hl_dead_at_label(
+    items: &[LirItem],
+    label_idx: usize,
+    label_pos: &HashMap<String, usize>,
+) -> bool {
+    let mut visited = HashSet::new();
+    is_hl_dead_from(
+        items,
+        label_idx + 1,
+        label_pos,
+        false,
+        false,
+        0,
+        &mut visited,
+    )
+}
+
+fn is_hl_dead_from(
+    items: &[LirItem],
+    start_idx: usize,
+    label_pos: &HashMap<String, usize>,
+    mut h_written: bool,
+    mut l_written: bool,
+    depth: u8,
+    visited: &mut HashSet<usize>,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
     let mut steps = 0usize;
-    for item in items.iter().skip(label_idx + 1) {
+    let mut idx = start_idx;
+    while idx < items.len() {
+        if !visited.insert(idx) {
+            return true;
+        }
+        let item = &items[idx];
         let LirItem::Inst(inst) = item else {
-            if matches!(
-                item,
-                LirItem::Label(_) | LirItem::DataBytes(_) | LirItem::DataWords(_)
-            ) {
+            if matches!(item, LirItem::DataBytes(_) | LirItem::DataWords(_)) {
                 return false;
             }
+            // Labels and directives/comments are fallthrough no-ops (#347).
+            idx += 1;
             continue;
         };
         steps += 1;
-        if steps > 24 {
+        if steps > 32 {
             return false;
         }
         match inst {
@@ -119,10 +155,7 @@ fn is_hl_dead_at_label(items: &[LirItem], label_idx: usize) -> bool {
             | LirInst::Ld16Mem { dst: Reg16::HL, .. }
             | LirInst::Pop(Reg16::HL) => return true,
             LirInst::Ld8 { dst, src } => {
-                if matches!(src, Op8::HlInd)
-                    || (matches!(src, Op8::Reg(Reg8::H)) && !h_written)
-                    || (matches!(src, Op8::Reg(Reg8::L)) && !l_written)
-                {
+                if op8_reads_hl(src, h_written, l_written) {
                     return false;
                 }
                 match dst {
@@ -135,6 +168,14 @@ fn is_hl_dead_at_label(items: &[LirItem], label_idx: usize) -> bool {
                 }
             }
             LirInst::Ld16Imm { .. }
+            | LirInst::Ld16Mem {
+                dst: Reg16::BC | Reg16::DE | Reg16::IX | Reg16::IY,
+                ..
+            }
+            | LirInst::St16Mem {
+                src: Reg16::BC | Reg16::DE | Reg16::IX | Reg16::IY,
+                ..
+            }
             | LirInst::LdMem8 { .. }
             | LirInst::StMem8 { .. }
             | LirInst::LdAInd16(Reg16::BC | Reg16::DE)
@@ -143,27 +184,105 @@ fn is_hl_dead_at_label(items: &[LirItem], label_idx: usize) -> bool {
             | LirInst::Pop(Reg16::AF | Reg16::BC | Reg16::DE | Reg16::IX | Reg16::IY)
             | LirInst::Inc16(Reg16::BC | Reg16::DE | Reg16::IX | Reg16::IY)
             | LirInst::Dec16(Reg16::BC | Reg16::DE | Reg16::IX | Reg16::IY)
+            | LirInst::Neg
+            | LirInst::Cpl
+            | LirInst::Daa
+            | LirInst::Rla
+            | LirInst::Rra
+            | LirInst::Rlca
+            | LirInst::Rrca
+            | LirInst::Ccf
+            | LirInst::Scf
             | LirInst::Nop => {}
-            LirInst::Alu8 { src, .. } => {
-                if matches!(src, Op8::HlInd)
-                    || (matches!(src, Op8::Reg(Reg8::H)) && !h_written)
-                    || (matches!(src, Op8::Reg(Reg8::L)) && !l_written)
-                {
+            LirInst::Add16 {
+                dst: Reg16::IX | Reg16::IY,
+                src,
+            } if !matches!(src, Reg16::HL) => {}
+            LirInst::LdInd8 { src, .. } | LirInst::Alu8 { src, .. } => {
+                if op8_reads_hl(src, h_written, l_written) {
                     return false;
                 }
             }
-            LirInst::Inc8(op) | LirInst::Dec8(op) => {
-                if matches!(op, Op8::HlInd)
-                    || (matches!(op, Op8::Reg(Reg8::H)) && !h_written)
-                    || (matches!(op, Op8::Reg(Reg8::L)) && !l_written)
-                {
+            LirInst::Inc8(op)
+            | LirInst::Dec8(op)
+            | LirInst::Shift8 { target: op, .. }
+            | LirInst::Bit { target: op, .. }
+            | LirInst::Set { target: op, .. }
+            | LirInst::Res { target: op, .. } => {
+                if op8_reads_hl(op, h_written, l_written) {
                     return false;
                 }
+            }
+            LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => {
+                return label_pos.get(target).is_some_and(|&ti| {
+                    is_hl_dead_from(
+                        items,
+                        ti + 1,
+                        label_pos,
+                        h_written,
+                        l_written,
+                        depth + 1,
+                        visited,
+                    )
+                });
+            }
+            LirInst::Jr {
+                cond: Some(_),
+                target,
+            }
+            | LirInst::Jp {
+                cond: Some(_),
+                target,
+            } => {
+                return is_hl_dead_from(
+                    items,
+                    idx + 1,
+                    label_pos,
+                    h_written,
+                    l_written,
+                    depth + 1,
+                    visited,
+                ) && label_pos.get(target).is_some_and(|&ti| {
+                    is_hl_dead_from(
+                        items,
+                        ti + 1,
+                        label_pos,
+                        h_written,
+                        l_written,
+                        depth + 1,
+                        visited,
+                    )
+                });
             }
             _ => return false,
         }
+        idx += 1;
     }
     false
+}
+
+/// Canonicalizes `(B, C)` -> `BC` and `(D, E)` -> `DE` so call sites that load `bc`/`de`
+/// via two 8-bit `ld`s share the same stub signature as sites using `ld bc/de, imm16` (#347).
+fn canonicalize_arg_pairs(args: &mut Vec<(ArgReg, ArgVal)>) {
+    for (hi_r, lo_r, pair_r) in [
+        (ArgReg::B, ArgReg::C, ArgReg::Bc),
+        (ArgReg::D, ArgReg::E, ArgReg::De),
+    ] {
+        let hi_pos = args.iter().position(|(r, _)| *r == hi_r);
+        let lo_pos = args.iter().position(|(r, _)| *r == lo_r);
+        if let (Some(hp), Some(lp)) = (hi_pos, lo_pos)
+            && let (ArgVal::U8(hi), ArgVal::U8(lo)) = (&args[hp].1, &args[lp].1)
+        {
+            let word = (u16::from(*hi) << 8) | u16::from(*lo);
+            let (first, second) = if hp > lp { (hp, lp) } else { (lp, hp) };
+            args.remove(first);
+            args.remove(second);
+            args.push((
+                pair_r,
+                ArgVal::Word(SymExpr::parse(&format!("0x{word:04X}"))),
+            ));
+        }
+    }
 }
 
 /// Emits shared inline-argument call stubs for repeated constant-argument calls under
@@ -191,7 +310,7 @@ pub(super) fn outline_inline_arg_calls(
         if !name.starts_with("__aun_")
             && !hot_fns.contains(name)
             && !forbidden_calls.contains(name)
-            && is_hl_dead_at_label(items, pos)
+            && is_hl_dead_at_label(items, pos, &label_pos)
         {
             hl_dead_callees.insert(name.clone());
         }
@@ -250,6 +369,7 @@ pub(super) fn outline_inline_arg_calls(
         if args.len() < 2 {
             continue;
         }
+        canonicalize_arg_pairs(&mut args);
         args.sort_by_key(|(r, _)| *r);
         let data_bytes: usize = args.iter().map(|(r, _)| r.data_bytes()).sum();
         if orig_setup_bytes <= data_bytes {
@@ -288,7 +408,7 @@ pub(super) fn outline_inline_arg_calls(
             .iter()
             .map(|s| s.orig_setup_bytes.saturating_sub(data_bytes))
             .sum();
-        if total_saved < stub_bytes + 4 {
+        if total_saved < stub_bytes + 2 {
             continue;
         }
 
@@ -474,5 +594,73 @@ mod tests {
         )));
         assert!(items.iter().any(|it| matches!(it, LirItem::DataWords(_))));
         assert!(items.iter().any(|it| matches!(it, LirItem::DataBytes(_))));
+    }
+
+    #[test]
+    fn issue347_outlines_tvram_flush_with_st16mem_prologue_and_mixed_bc_loads() {
+        let mut items: Vec<LirItem> = vec![LirItem::Label("tvram_update".into())];
+        for i in 0..8u8 {
+            items.push(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Imm(0x07),
+            }));
+            items.push(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Imm(i),
+            }));
+            if i % 2 == 0 {
+                items.push(LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::BC,
+                    val: SymExpr::parse(&format!("0x{:04X}", 0x1020 + u16::from(i))),
+                }));
+            } else {
+                items.push(LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Imm(0x10),
+                }));
+                items.push(LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Imm(0x20 + i),
+                }));
+            }
+            items.push(LirItem::Inst(LirInst::Call {
+                cond: None,
+                target: "tvram_flush".into(),
+            }));
+        }
+        items.push(LirItem::Inst(LirInst::Ret(None)));
+        // tvram_flush spills `bc` via St16Mem before initializing HL.
+        items.push(LirItem::Label("tvram_flush".into()));
+        items.push(LirItem::Inst(LirInst::StMem8 {
+            addr: SymExpr::parse("__aun_ram + 100"),
+            src: Reg8::A,
+        }));
+        items.push(LirItem::Inst(LirInst::St16Mem {
+            addr: SymExpr::parse("__aun_ram + 101"),
+            src: Reg16::BC,
+        }));
+        items.push(LirItem::Inst(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: SymExpr::parse("0xF300"),
+        }));
+        items.push(LirItem::Inst(LirInst::Ret(None)));
+
+        let before_bytes: usize = items.iter().map(LirItem::byte_len).sum();
+        let stubs = outline_inline_arg_calls(
+            &mut items,
+            &HashSet::new(),
+            &HashSet::new(),
+            "__aun_out_",
+            None,
+        );
+        let after_bytes: usize = items.iter().map(LirItem::byte_len).sum();
+        assert_eq!(
+            stubs, 1,
+            "issue #347: expected 1 inline-arg stub for tvram_flush"
+        );
+        assert!(
+            after_bytes < before_bytes,
+            "issue #347: expected code size reduction: before={before_bytes}, after={after_bytes}"
+        );
     }
 }
