@@ -5,6 +5,7 @@ mod memory;
 mod narrow_pack;
 mod program_dce;
 mod simplify;
+mod sink;
 mod sroa;
 
 #[cfg(test)]
@@ -414,6 +415,9 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
             run_cleanup_loop(func, cfg);
         }
     }
+    for func in &mut program.functions {
+        sink::sink_pure_defs(func);
+    }
     crate::outline::outline_semantic_mir(program);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
@@ -518,6 +522,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             let _ = dce(func);
         }
     }
+    sink::sink_pure_defs(func);
     crate::ssa::destruct_ssa_with_options(
         func,
         cfg.rematerialize_local_loads,

@@ -115,6 +115,8 @@ struct Codegen<'a> {
     bb_ram_global_addrs: Vec<u32>,
     /// SSA values in the current function proven to fit in signed 16-bit (`-32768..=32767`) (#298).
     fn_proven_i16: std::collections::HashSet<ValueId>,
+    /// Function-wide known upper-bit extension facts for cross-block values (#316).
+    fn_val_ext: HashMap<ValueId, ValExt>,
 }
 
 impl<'a> Codegen<'a> {
@@ -134,6 +136,7 @@ impl<'a> Codegen<'a> {
             r12_reserved_for_cb: false,
             bb_ram_global_addrs: Vec::new(),
             fn_proven_i16: std::collections::HashSet::new(),
+            fn_val_ext: HashMap::new(),
         }
     }
 
@@ -275,151 +278,6 @@ impl<'a> Codegen<'a> {
             (2, false) => raw & 0xFFFF,
             _ => raw,
         })
-    }
-
-    fn emit_load_val(&mut self, dst_reg: &str, fid: u32, v: ValueId, sz: u16, signed: bool) {
-        if let Some(c) = self.const_val_ext(v, sz, signed) {
-            self.emit_mov32(dst_reg, c);
-            return;
-        }
-        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
-            let src = ARM_REG_POOL[c.reg_idx as usize];
-            if c.ext.satisfies(sz, signed) {
-                if dst_reg != src {
-                    let _ = writeln!(self.asm, "    mov {dst_reg}, {src}");
-                }
-            } else {
-                self.emit_ext_into(dst_reg, src, sz, signed);
-            }
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-                if *rem == 0 {
-                    self.reg.pending_free_mask |= 1 << c.reg_idx;
-                }
-            }
-            return;
-        }
-        if let Some(&src) = self
-            .reg
-            .alias_to_fn_reg
-            .get(&v)
-            .or_else(|| self.fn_val_regs.get(&v))
-        {
-            self.emit_ext_into(dst_reg, src, sz, signed);
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-            }
-            return;
-        }
-        let addr = self.val_addr(fid, v);
-        self.emit_load_reg(dst_reg, addr, sz, signed);
-        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-            *rem = rem.saturating_sub(1);
-        }
-    }
-
-    /// Return a register holding `v` extended to `(sz, signed)`.
-    /// Uses `v`'s allocated pool register directly when already properly extended,
-    /// avoiding `mov` ping-pong and redundant `uxtb`/`uxth` (#267).
-    fn read_val_reg(
-        &mut self,
-        fallback: &'static str,
-        fid: u32,
-        v: ValueId,
-        sz: u16,
-        signed: bool,
-    ) -> &'static str {
-        if let Some(c) = self.const_val_ext(v, sz, signed) {
-            self.emit_mov32(fallback, c);
-            return fallback;
-        }
-        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
-            let src = ARM_REG_POOL[c.reg_idx as usize];
-            let out_reg = if c.ext.satisfies(sz, signed) {
-                self.reg.inst_read_mask |= 1 << c.reg_idx;
-                src
-            } else {
-                self.emit_ext_into(fallback, src, sz, signed);
-                fallback
-            };
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-                if *rem == 0 {
-                    self.reg.pending_free_mask |= 1 << c.reg_idx;
-                }
-            }
-            return out_reg;
-        }
-        if let Some(&src) = self
-            .reg
-            .alias_to_fn_reg
-            .get(&v)
-            .or_else(|| self.fn_val_regs.get(&v))
-        {
-            let out_reg = if sz >= 4 {
-                src
-            } else {
-                self.emit_ext_into(fallback, src, sz, signed);
-                fallback
-            };
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-            }
-            return out_reg;
-        }
-        let addr = self.val_addr(fid, v);
-        let target = self
-            .reg
-            .try_cache_ram_load(v, sz, signed)
-            .unwrap_or(fallback);
-        self.emit_load_reg(target, addr, sz, signed);
-        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-            *rem = rem.saturating_sub(1);
-        }
-        target
-    }
-
-    /// Return a register holding the low `sz` bytes of `v` without sign/zero extension (#276).
-    /// Used by `str`/`strh`/`strb` and `StoreLocal` where upper bits are ignored.
-    fn read_val_reg_raw(
-        &mut self,
-        fallback: &'static str,
-        fid: u32,
-        v: ValueId,
-        sz: u16,
-    ) -> &'static str {
-        if let Some(&(c, _)) = self.fn_consts.get(&v) {
-            self.emit_mov32(fallback, c);
-            return fallback;
-        }
-        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
-            let src = ARM_REG_POOL[c.reg_idx as usize];
-            self.reg.inst_read_mask |= 1 << c.reg_idx;
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-                if *rem == 0 {
-                    self.reg.pending_free_mask |= 1 << c.reg_idx;
-                }
-            }
-            return src;
-        }
-        if let Some(&src) = self
-            .reg
-            .alias_to_fn_reg
-            .get(&v)
-            .or_else(|| self.fn_val_regs.get(&v))
-        {
-            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-                *rem = rem.saturating_sub(1);
-            }
-            return src;
-        }
-        let addr = self.val_addr(fid, v);
-        self.emit_load_reg(fallback, addr, sz, false);
-        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
-            *rem = rem.saturating_sub(1);
-        }
-        fallback
     }
 
     fn alloc_dst_reg(&mut self, dst: ValueId, sz: u16, fallback: &'static str) -> DstTarget {
@@ -1085,7 +943,10 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        let bb_cb_live_masks = self.compute_bb_cb_live_masks(func, &phi_copies);
+        self.fn_val_ext = self.compute_fn_val_ext(func);
+        let mut bb_cb_live_masks = self.compute_bb_cb_live_masks(func, &phi_copies);
+        let fn_deferred_off_addrs =
+            self.compute_fn_deferred_off_addrs(func, &must_be_in_ram, &mut bb_cb_live_masks);
 
         for (bi, blk) in func.blocks.iter().enumerate() {
             let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
@@ -1163,8 +1024,11 @@ impl<'a> Codegen<'a> {
 
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
-            let deferred_off_addrs =
+            let mut deferred_off_addrs =
                 self.compute_deferred_off_addrs(fid, &blk.insts[..emit_end], &total_uses);
+            for (&k, &v) in &fn_deferred_off_addrs {
+                deferred_off_addrs.entry(k).or_insert(v);
+            }
             let shared_ptr_plan = self.compute_shared_ptr_clusters(
                 fid,
                 &blk.insts[..emit_end],

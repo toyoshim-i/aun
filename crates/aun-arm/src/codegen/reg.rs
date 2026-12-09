@@ -298,6 +298,175 @@ impl BlockRegState {
 }
 
 impl<'a> Codegen<'a> {
+    pub(super) fn emit_load_val(
+        &mut self,
+        dst_reg: &str,
+        fid: u32,
+        v: ValueId,
+        sz: u16,
+        signed: bool,
+    ) {
+        use std::fmt::Write;
+        if let Some(c) = self.const_val_ext(v, sz, signed) {
+            self.emit_mov32(dst_reg, c);
+            return;
+        }
+        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
+            let src = ARM_REG_POOL[c.reg_idx as usize];
+            if c.ext.satisfies(sz, signed) {
+                if dst_reg != src {
+                    let _ = writeln!(self.asm, "    mov {dst_reg}, {src}");
+                }
+            } else {
+                self.emit_ext_into(dst_reg, src, sz, signed);
+            }
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
+                }
+            }
+            return;
+        }
+        if let Some(&src) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            let ext_ok = sz >= 4
+                || self
+                    .fn_val_ext
+                    .get(&v)
+                    .is_some_and(|e| e.satisfies(sz, signed));
+            if ext_ok {
+                if dst_reg != src {
+                    let _ = writeln!(self.asm, "    mov {dst_reg}, {src}");
+                }
+            } else {
+                self.emit_ext_into(dst_reg, src, sz, signed);
+            }
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return;
+        }
+        let addr = self.val_addr(fid, v);
+        self.emit_load_reg(dst_reg, addr, sz, signed);
+        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+            *rem = rem.saturating_sub(1);
+        }
+    }
+
+    /// Return a register holding `v` extended to `(sz, signed)`.
+    /// Uses `v`'s allocated pool register directly when already properly extended,
+    /// avoiding `mov` ping-pong and redundant `uxtb`/`uxth` (#267, #316).
+    pub(super) fn read_val_reg(
+        &mut self,
+        fallback: &'static str,
+        fid: u32,
+        v: ValueId,
+        sz: u16,
+        signed: bool,
+    ) -> &'static str {
+        if let Some(c) = self.const_val_ext(v, sz, signed) {
+            self.emit_mov32(fallback, c);
+            return fallback;
+        }
+        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
+            let src = ARM_REG_POOL[c.reg_idx as usize];
+            let out_reg = if c.ext.satisfies(sz, signed) {
+                self.reg.inst_read_mask |= 1 << c.reg_idx;
+                src
+            } else {
+                self.emit_ext_into(fallback, src, sz, signed);
+                fallback
+            };
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
+                }
+            }
+            return out_reg;
+        }
+        if let Some(&src) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            let ext_ok = sz >= 4
+                || self
+                    .fn_val_ext
+                    .get(&v)
+                    .is_some_and(|e| e.satisfies(sz, signed));
+            let out_reg = if ext_ok {
+                src
+            } else {
+                self.emit_ext_into(fallback, src, sz, signed);
+                fallback
+            };
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return out_reg;
+        }
+        let addr = self.val_addr(fid, v);
+        let target = self
+            .reg
+            .try_cache_ram_load(v, sz, signed)
+            .unwrap_or(fallback);
+        self.emit_load_reg(target, addr, sz, signed);
+        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+            *rem = rem.saturating_sub(1);
+        }
+        target
+    }
+
+    /// Return a register holding the low `sz` bytes of `v` without sign/zero extension (#276).
+    /// Used by `str`/`strh`/`strb` and `StoreLocal` where upper bits are ignored.
+    pub(super) fn read_val_reg_raw(
+        &mut self,
+        fallback: &'static str,
+        fid: u32,
+        v: ValueId,
+        sz: u16,
+    ) -> &'static str {
+        if let Some(&(c, _)) = self.fn_consts.get(&v) {
+            self.emit_mov32(fallback, c);
+            return fallback;
+        }
+        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
+            let src = ARM_REG_POOL[c.reg_idx as usize];
+            self.reg.inst_read_mask |= 1 << c.reg_idx;
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
+                }
+            }
+            return src;
+        }
+        if let Some(&src) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return src;
+        }
+        let addr = self.val_addr(fid, v);
+        self.emit_load_reg(fallback, addr, sz, false);
+        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+            *rem = rem.saturating_sub(1);
+        }
+        fallback
+    }
+
     pub(super) fn try_alias_identity_cast(&mut self, dst: ValueId, val: ValueId, sz: u16) -> bool {
         if !matches!(sz, 1 | 2 | 4) || !self.reg.local_rem.contains_key(&dst) {
             return false;
@@ -1306,5 +1475,298 @@ impl<'a> Codegen<'a> {
             }
         }
         true
+    }
+
+    /// Computes function-wide known upper-bit extension facts (`ValExt`) for SSA values so
+    /// cross-block register reads (`fn_val_regs` / `alias_to_fn_reg`) can elide redundant
+    /// `uxth`/`uxtb` instructions on values already proven `<= 0xFFFF` or `<= 0xFF` (#316).
+    pub(super) fn compute_fn_val_ext(&self, func: &IrFunction) -> HashMap<ValueId, ValExt> {
+        let mut out: HashMap<ValueId, ValExt> = HashMap::new();
+        for _ in 0..3 {
+            let mut changed = false;
+            for blk in &func.blocks {
+                for inst in &blk.insts {
+                    let next: Option<(ValueId, ValExt)> = match inst {
+                        IrInst::ConstInt { dst, val, ty } => {
+                            let sz = type_size(self.program, ty);
+                            Some((*dst, ValExt::from_const_u32(*val as u32, sz)))
+                        }
+                        IrInst::ConstBool { dst, .. } => Some((*dst, ValExt::ZeroExt8)),
+                        IrInst::LoadPtr { dst, ty, .. } => {
+                            let sz = type_size(self.program, ty);
+                            Some((*dst, ValExt::from_load(sz, super::is_signed_ty(ty))))
+                        }
+                        IrInst::LoadLocal { dst, slot, ty }
+                            if !self.fn_slot_regs.contains_key(slot) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            Some((*dst, ValExt::from_load(sz, super::is_signed_ty(ty))))
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::BitAnd,
+                            lhs,
+                            rhs,
+                            ..
+                        } => {
+                            let c = self
+                                .fn_consts
+                                .get(rhs)
+                                .or_else(|| self.fn_consts.get(lhs))
+                                .map(|&(v, _)| v);
+                            c.and_then(|mask| {
+                                if mask <= 0xFF {
+                                    Some((*dst, ValExt::ZeroExt8))
+                                } else if mask <= 0xFFFF {
+                                    Some((*dst, ValExt::ZeroExt16))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Shr,
+                            ty,
+                            rhs,
+                            ..
+                        } if !super::is_signed_ty(ty) => {
+                            let sz = type_size(self.program, ty);
+                            self.fn_consts.get(rhs).and_then(|&(k, _)| {
+                                if sz == 4 && k >= 24 {
+                                    Some((*dst, ValExt::ZeroExt8))
+                                } else if sz == 4 && k >= 16 {
+                                    Some((*dst, ValExt::ZeroExt16))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        IrInst::Cast {
+                            dst,
+                            val,
+                            from_ty,
+                            to_ty,
+                        } => {
+                            let fsz = type_size(self.program, from_ty);
+                            let tsz = type_size(self.program, to_ty);
+                            if tsz >= fsz {
+                                Some((*dst, ValExt::from_load(fsz, super::is_signed_ty(from_ty))))
+                            } else {
+                                out.get(val).copied().map(|e| (*dst, e))
+                            }
+                        }
+                        IrInst::Phi { dst, incoming, .. } if !incoming.is_empty() => {
+                            let mut all_u8 = true;
+                            let mut all_u16 = true;
+                            for &(_, v) in incoming {
+                                match out.get(&v).copied() {
+                                    Some(ValExt::ZeroExt8) => {}
+                                    Some(ValExt::ZeroExt16) => all_u8 = false,
+                                    _ => {
+                                        all_u8 = false;
+                                        all_u16 = false;
+                                    }
+                                }
+                            }
+                            if all_u8 {
+                                Some((*dst, ValExt::ZeroExt8))
+                            } else if all_u16 {
+                                Some((*dst, ValExt::ZeroExt16))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((d, e)) = next
+                        && out.get(&d).copied() != Some(e)
+                    {
+                        out.insert(d, e);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Cross-block immediate-offset address folding (#314):
+    /// Folds `Add(base, imm)`, `FieldAddr(base, imm)`, constant `IndexAddr`, or nearby
+    /// `AddrGlobal(Ram)` whose base address is already resident in a unique callee-saved
+    /// register (`fn_val_regs`) and whose every use across the function is a scalar
+    /// `LoadPtr`/`StorePtr` into direct `[r_base, #imm]` addressing (0 <= imm <= 4095),
+    /// eliminating `[r9]` spills and reloads of derived MMIO/static addresses.
+    pub(super) fn compute_fn_deferred_off_addrs(
+        &self,
+        func: &IrFunction,
+        must_be_in_ram: &HashSet<ValueId>,
+        bb_cb_live_masks: &mut [u16],
+    ) -> HashMap<ValueId, (ValueId, u32)> {
+        let mut out: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        if self.fn_val_regs.is_empty() {
+            return out;
+        }
+
+        // Count how many cross-block vals/slots share each physical register.
+        // Only fold onto a base register with a unique owner so it is never clobbered.
+        let mut reg_owners: HashMap<&'static str, usize> = HashMap::new();
+        for &r in self.fn_val_regs.values().chain(self.fn_slot_regs.values()) {
+            *reg_owners.entry(r).or_default() += 1;
+        }
+        let is_unique_base_reg = |v: ValueId| -> Option<(&'static str, usize)> {
+            let &r = self.fn_val_regs.get(&v)?;
+            if reg_owners.get(r).copied() != Some(1) {
+                return None;
+            }
+            let pool_idx = ARM_REG_POOL.iter().position(|&p| p == r)?;
+            Some((r, pool_idx))
+        };
+
+        // Collect unique-owner RAM `AddrGlobal` values defined in entry block `bb0`
+        // (guaranteed to dominate every use in the function) and already in `fn_val_regs`.
+        let mut reg_ram_globals: Vec<(ValueId, u32, usize)> = Vec::new();
+        if let Some(entry_blk) = func.blocks.first() {
+            for inst in &entry_blk.insts {
+                if let IrInst::AddrGlobal { dst, global } = inst
+                    && let Some((_, pool_idx)) = is_unique_base_reg(*dst)
+                    && let Some(&GlobalLoc::Ram(addr)) =
+                        self.layout.global_locs.get(&(*global as usize))
+                {
+                    reg_ram_globals.push((*dst, addr, pool_idx));
+                }
+            }
+        }
+
+        // Candidate derived addresses: `dst -> (base_val, offset, base_pool_idx)`.
+        let mut cands: HashMap<ValueId, (ValueId, u32, usize)> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                let Some(dst) = inst.dst() else { continue };
+                if self.fn_val_regs.contains_key(&dst) || must_be_in_ram.contains(&dst) {
+                    continue;
+                }
+                let matched: Option<(ValueId, u32, usize)> = match inst {
+                    IrInst::FieldAddr {
+                        base, byte_offset, ..
+                    } if *byte_offset <= 4095 => is_unique_base_reg(*base)
+                        .map(|(_, pidx)| (*base, u32::from(*byte_offset), pidx)),
+                    IrInst::IndexAddr {
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } => is_unique_base_reg(*base).and_then(|(_, pidx)| {
+                        self.fn_consts
+                            .get(index)
+                            .and_then(|&(k, _)| k.checked_mul(u32::from(*elem_size)))
+                            .filter(|&off| off <= 4095)
+                            .map(|off| (*base, off, pidx))
+                    }),
+                    IrInst::BinOp {
+                        op: IrBinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if let Some(&(off, _)) = self.fn_consts.get(rhs)
+                            && off <= 4095
+                            && let Some((_, pidx)) = is_unique_base_reg(*lhs)
+                        {
+                            Some((*lhs, off, pidx))
+                        } else if let Some(&(off, _)) = self.fn_consts.get(lhs)
+                            && off <= 4095
+                            && let Some((_, pidx)) = is_unique_base_reg(*rhs)
+                        {
+                            Some((*rhs, off, pidx))
+                        } else {
+                            None
+                        }
+                    }
+                    IrInst::AddrGlobal { global, .. } => {
+                        self.layout.global_locs.get(&(*global as usize)).and_then(
+                            |loc| match *loc {
+                                GlobalLoc::Ram(addr) => {
+                                    reg_ram_globals
+                                        .iter()
+                                        .find_map(|&(base_v, base_addr, pidx)| {
+                                            addr.checked_sub(base_addr)
+                                                .filter(|&off| off <= 4095)
+                                                .map(|off| (base_v, off, pidx))
+                                        })
+                                }
+                                GlobalLoc::Rom(_) => None,
+                            },
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(m) = matched {
+                    cands.insert(dst, m);
+                }
+            }
+        }
+        if cands.is_empty() {
+            return out;
+        }
+
+        // Verify every use of each candidate across the entire function is a scalar LoadPtr/StorePtr
+        // address operand, and record which BBs use each candidate so we keep `base_pool_idx` live.
+        let mut bad: HashSet<ValueId> = HashSet::new();
+        let mut use_bbs: HashMap<ValueId, Vec<usize>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::LoadPtr { addr, ty, .. }
+                        if cands.contains_key(addr)
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_bbs.entry(*addr).or_default().push(bi);
+                    }
+                    IrInst::StorePtr { addr, val, ty, .. }
+                        if cands.contains_key(addr)
+                            && *val != *addr
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_bbs.entry(*addr).or_default().push(bi);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if cands.contains_key(&u) {
+                                bad.insert(u);
+                            }
+                        });
+                    }
+                }
+            }
+            match blk.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if cands.contains_key(&v) {
+                        bad.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (dst, (base, off, base_pidx)) in cands {
+            if bad.contains(&dst) {
+                continue;
+            }
+            let Some(bbs) = use_bbs.get(&dst) else {
+                continue;
+            };
+            if bbs.is_empty() {
+                continue;
+            }
+            for m in bb_cb_live_masks.iter_mut() {
+                *m |= 1u16 << base_pidx;
+            }
+            out.insert(dst, (base, off));
+        }
+        out
     }
 }

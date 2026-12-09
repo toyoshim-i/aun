@@ -34,12 +34,52 @@ impl<'a> Codegen<'a> {
                     _ => crate::asm::encode_thumb_mod_imm(c).is_some(),
                 };
                 let commutative = !matches!(op, IrBinOp::Sub);
-                if let Some(rc) = self.const_val_ext(rhs, sz, signed).filter(|&c| fits_imm(c)) {
+                // Lower `x & 0xFFFF` -> `uxth`, `x & 0xFF` -> `uxtb`, and non-mod-imm
+                // low-bit masks `x & ((1<<w)-1)` -> `ubfx` directly in 1 instruction (#316).
+                if op == IrBinOp::BitAnd
+                    && let Some((var_v, mask)) = self
+                        .const_val_ext(rhs, sz, signed)
+                        .map(|c| (lhs, c))
+                        .or_else(|| self.const_val_ext(lhs, sz, signed).map(|c| (rhs, c)))
+                    && (mask == 0xFFFF
+                        || mask == 0xFF
+                        || (mask > 0
+                            && mask.checked_add(1).is_some_and(u32::is_power_of_two)
+                            && crate::asm::encode_thumb_mod_imm(mask).is_none()))
+                {
+                    let xr = self.read_val_reg("r0", fid, var_v, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let ext = if mask == 0xFF {
+                        let _ = writeln!(self.asm, "    uxtb {dr}, {xr}");
+                        ValExt::ZeroExt8
+                    } else if mask == 0xFFFF {
+                        let _ = writeln!(self.asm, "    uxth {dr}, {xr}");
+                        ValExt::ZeroExt16
+                    } else {
+                        let w = (mask + 1).trailing_zeros();
+                        let _ = writeln!(self.asm, "    ubfx {dr}, {xr}, #0, #{w}");
+                        if w <= 8 {
+                            ValExt::ZeroExt8
+                        } else if w <= 16 {
+                            ValExt::ZeroExt16
+                        } else {
+                            ValExt::Full
+                        }
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else if let Some(rc) =
+                    self.const_val_ext(rhs, sz, signed).filter(|&c| fits_imm(c))
+                {
                     let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, #{rc}");
-                    let ext = if sz >= 4 {
+                    let ext = if op == IrBinOp::BitAnd && rc <= 0xFF {
+                        ValExt::ZeroExt8
+                    } else if op == IrBinOp::BitAnd && rc <= 0xFFFF {
+                        ValExt::ZeroExt16
+                    } else if sz >= 4 {
                         ValExt::Full
                     } else {
                         ValExt::Unknown
@@ -52,7 +92,11 @@ impl<'a> Codegen<'a> {
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    {mn} {dr}, {rr}, #{lc}");
-                    let ext = if sz >= 4 {
+                    let ext = if op == IrBinOp::BitAnd && lc <= 0xFF {
+                        ValExt::ZeroExt8
+                    } else if op == IrBinOp::BitAnd && lc <= 0xFFFF {
+                        ValExt::ZeroExt16
+                    } else if sz >= 4 {
                         ValExt::Full
                     } else {
                         ValExt::Unknown

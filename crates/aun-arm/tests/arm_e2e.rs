@@ -1830,3 +1830,100 @@ fn rp2350_e2e_issue305_voice_mix_base_sharing_and_pcm_base_disp_loads() {
     // PCM[4..8] = [500, 600, 700, 800] -> 500 + 1200 + 2100 + 3200 = 7000
     assert_eq!(vm.read32(0x2001_2210) as i32, 7000);
 }
+
+#[test]
+fn rp2350_e2e_issues313_314_315_316_core1_bus_opts() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        // Simulated PIO0 MMIO block (+0 = FSTAT, +16 = TXF1, +28 = RXF0)
+        static mut PIO0_FSTAT: u32 @ 0x20012400;
+        static mut PIO0_TXF1:  u32 @ 0x20012410;
+        static mut PIO0_RXF0:  u32 @ 0x2001241C;
+        static mut WR_LOG:     u32 @ 0x20012440;
+        static mut OUT:   [u32; 4] @ 0x20012450;
+
+        static PRG_SLOTS: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+
+        #[inline(never)]
+        fn bus_step_loop(iters: u32) -> u32 {
+            let mut acc: u32 = 0u32;
+            let mut i: u32 = 0u32;
+            while i < iters {
+                let fstat: u32 = PIO0_FSTAT;
+                if (fstat & 1u32) == 0u32 {
+                    let bus: u32 = PIO0_RXF0;
+                    let mreq_n: bool = (bus & 0x0200_0000u32) == 0u32;
+                    let rd_n: bool = (bus & 0x0400_0000u32) == 0u32;
+                    let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+                    let addr15: u16 = (bus & 0x7FFFu32) as u16;
+                    let addr16: u16 = (bus & 0xFFFFu32) as u16;
+                    if mreq_n {
+                        if rd_n {
+                            let slot: u8 = ((addr15 >> 13u16) & 3u16) as u8;
+                            let prg_bank: u32 = PRG_SLOTS[slot as u32] as u32;
+                            let off: u32 = (addr15 & 0x1FFFu16) as u32;
+                            let val: u32 = (prg_bank << 13u32) | off;
+                            PIO0_TXF1 = val;
+                            acc = acc +% val;
+                        } else {
+                            WR_LOG = (addr16 as u32) | ((data as u32) << 16u32);
+                            acc = acc +% (data as u32);
+                        }
+                    }
+                }
+                i = i + 1u32;
+            }
+            return acc;
+        }
+
+        pub fn main() {
+            PIO0_FSTAT = 0u32;
+            // mreq_n=true (bit25=0), rd_n=true (bit26=0), addr15=0x4123 (slot=2, off=0x0123)
+            PIO0_RXF0 = 0x00AB_4123u32;
+            OUT[0] = bus_step_loop(1u32);
+            OUT[1] = PIO0_TXF1;
+            // mreq_n=true (bit25=0), rd_n=false (bit26=1), data=0xCD, addr16=0x8234
+            PIO0_RXF0 = 0x04CD_8234u32;
+            OUT[2] = bus_step_loop(1u32);
+            OUT[3] = WR_LOG;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #313-#316");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #313-#316");
+
+    let bus_asm = out
+        .asm_listing
+        .split("// fn bus_step_loop")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    // #313: single-use bit-test booleans sink into BrIf as `tst` without `ite` materialization.
+    assert!(
+        bus_asm.contains("tst ") && !bus_asm.contains("ite eq") && !bus_asm.contains("ite ne"),
+        "issue #313: expected `tst` without `ite` boolean materialization in bus_step_loop:\n{bus_asm}"
+    );
+    // #316: `bus & 0xFFFF` lowers to `uxth` without `movw ..., #65535`.
+    assert!(
+        !bus_asm.contains("#65535"),
+        "issue #316: expected `x & 0xFFFF` to lower to `uxth` without `movw #65535`:\n{bus_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // slot = (0x4123 >> 13) & 3 = 2 -> PRG_SLOTS[2] = 3 -> (3 << 13) | 0x0123 = 0x6123
+    assert_eq!(vm.read32(0x2001_2450), 0x6123);
+    assert_eq!(vm.read32(0x2001_2454), 0x6123);
+    // write path: data = 0xCD, WR_LOG = 0x00CD_8234
+    assert_eq!(vm.read32(0x2001_2458), 0xCD);
+    assert_eq!(vm.read32(0x2001_245C), 0x00CD_8234);
+}
