@@ -1730,3 +1730,103 @@ fn rp2350_e2e_issue304_catmull_rom_high_pressure_regalloc() {
         out.asm_listing
     );
 }
+
+#[test]
+fn rp2350_e2e_issue305_voice_mix_base_sharing_and_pcm_base_disp_loads() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut BUS_L: [i32; 32] @ 0x20012000;
+        static mut BUS_R: [i32; 32] @ 0x20012080;
+        static mut BUS_M: [i32; 32] @ 0x20012100;
+        static mut BUS_S: [i32; 32] @ 0x20012180;
+        static mut OUT: [u32; 8] @ 0x20012200;
+
+        static PCM: [i16; 16] = [
+            100i16, 200i16, 300i16, 400i16,
+            500i16, 600i16, 700i16, 800i16,
+            -100i16, -200i16, -300i16, -400i16,
+            1000i16, 2000i16, 3000i16, 4000i16,
+        ];
+
+        #[inline(never)]
+        fn mix_four_buses(gl: i32, gr: i32, gm: i32, gs: i32) {
+            let mut n: u32 = 0u32;
+            while n < 32u32 {
+                let s: i32 = (n as i32) +% 1i32;
+                BUS_L[n] = BUS_L[n] +% (s *% gl);
+                BUS_R[n] = BUS_R[n] +% (s *% gr);
+                BUS_M[n] = BUS_M[n] +% (s *% gm);
+                BUS_S[n] = BUS_S[n] +% (s *% gs);
+                n = n + 1u32;
+            }
+        }
+
+        #[inline(never)]
+        fn fetch_pcm_quad(b0: u32) -> i32 {
+            let a: i32 = PCM[b0] as i32;
+            let b: i32 = PCM[b0 + 1u32] as i32;
+            let c: i32 = PCM[b0 + 2u32] as i32;
+            let d: i32 = PCM[b0 + 3u32] as i32;
+            return (a *% 1i32) +% (b *% 2i32) +% (c *% 3i32) +% (d *% 4i32);
+        }
+
+        pub fn main() {
+            mix_four_buses(1i32, 2i32, 3i32, 4i32);
+            OUT[0] = BUS_L[3] as u32;
+            OUT[1] = BUS_R[3] as u32;
+            OUT[2] = BUS_M[3] as u32;
+            OUT[3] = BUS_S[3] as u32;
+            OUT[4] = fetch_pcm_quad(4u32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #305");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #305");
+
+    let mix_asm = out
+        .asm_listing
+        .split("// fn mix_four_buses")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        mix_asm.contains("#128]") && mix_asm.contains("#256]") && mix_asm.contains("#384]"),
+        "issue #305: expected contiguous static-array base sharing (#128/#256/#384) in mix_four_buses:\n{mix_asm}"
+    );
+
+    let pcm_asm = out
+        .asm_listing
+        .split("// fn fetch_pcm_quad")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        pcm_asm.contains("ldrsh ")
+            && pcm_asm.contains("#0]")
+            && pcm_asm.contains("#2]")
+            && pcm_asm.contains("#4]")
+            && pcm_asm.contains("#6]"),
+        "issue #305: expected immediate-offset base+disp ldrsh (#0/#2/#4/#6) in fetch_pcm_quad:\n{pcm_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // n=3 -> s=4 -> BUS_L[3]=4, BUS_R[3]=8, BUS_M[3]=12, BUS_S[3]=16
+    assert_eq!(vm.read32(0x2001_2200) as i32, 4);
+    assert_eq!(vm.read32(0x2001_2204) as i32, 8);
+    assert_eq!(vm.read32(0x2001_2208) as i32, 12);
+    assert_eq!(vm.read32(0x2001_220C) as i32, 16);
+    // PCM[4..8] = [500, 600, 700, 800] -> 500 + 1200 + 2100 + 3200 = 7000
+    assert_eq!(vm.read32(0x2001_2210) as i32, 7000);
+}

@@ -625,7 +625,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
     let it = if_convert_it_clamps(&merged);
     let sat2 = collapse_it_sat_clamps(&it);
-    let dead_cleaned = eliminate_dead_frame_stores(&sat2);
+    let cse = crate::peephole_dsp::cse_frame_loads(&sat2);
+    let dead_cleaned = eliminate_dead_frame_stores(&cse);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
     let rot = rotate_countdown_loops_arm(&phi_folded);
     let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
@@ -2304,6 +2305,36 @@ __f__bb12:\n\
         assert!(
             opt.contains("add r3, r3, #1") && opt.contains("ldrb r3, [r1, r3]"),
             "issue #302: expected dead mov forwarding in bb9:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue305_cse_same_bb_frame_loads_and_drop_dead_store() {
+        let asm = "\
+// fn render_voice_mix
+__mix__bb12:\n\
+    ldr r1, [r9, #376]\n\
+    ldr r2, [r1, r4, lsl #2]\n\
+    smlawb r3, r12, r5, r2\n\
+    ldr r1, [r9, #376]\n\
+    str r3, [r1, r4, lsl #2]\n\
+    ldr r1, [r9, #380]\n\
+    ldr r3, [r1, r4, lsl #2]\n\
+    ldr r0, [r9, #356]\n\
+    smlawb r3, r0, r5, r3\n\
+    ldr r1, [r9, #380]\n\
+    str r3, [r1, r4, lsl #2]\n\
+    pop {r4, r5, pc}\n";
+        let opt = peephole_arm(asm);
+        assert_eq!(
+            opt.matches("ldr r1, [r9, #376]").count(),
+            1,
+            "issue #305: redundant ldr r1, [r9, #376] should be elided:\n{opt}"
+        );
+        assert_eq!(
+            opt.matches("ldr r1, [r9, #380]").count(),
+            1,
+            "issue #305: redundant ldr r1, [r9, #380] should be elided:\n{opt}"
         );
     }
 }

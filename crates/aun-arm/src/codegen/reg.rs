@@ -1,7 +1,7 @@
-use super::{Codegen, ValueId};
+use super::{Codegen, GlobalLoc, PhiCopyMap, ValueId};
 use crate::layout::type_size;
-use aun_ir::{IrBinOp, IrInst};
-use std::collections::HashMap;
+use aun_ir::{BlockId, IrBinOp, IrFunction, IrInst, IrType, SlotId, Terminator};
+use std::collections::{HashMap, HashSet};
 
 /// Pool of registers available for register allocation:
 /// - `0..7` (`r4..r8, r10, r11`): callee-saved, eligible for both cross-block (`cb_alloc`)
@@ -114,6 +114,8 @@ pub(super) struct BlockRegState {
     /// Bitmask of pool registers whose last use occurred in `cur_inst_idx`; freed only after
     /// all operands of `cur_inst_idx` have been read (#304).
     pub(super) pending_free_mask: u16,
+    /// Bitmask of pool registers pinned by active shared-pointer clusters in the current BB (#305).
+    pub(super) cluster_pin_mask: u16,
 }
 
 impl BlockRegState {
@@ -128,6 +130,7 @@ impl BlockRegState {
         self.val_use_pos.clear();
         self.inst_read_mask = 0;
         self.pending_free_mask = 0;
+        self.cluster_pin_mask = 0;
     }
 
     /// Frees any pool registers whose last use occurred in the current instruction (#304).
@@ -167,7 +170,7 @@ impl BlockRegState {
             return None;
         }
         let mut best: Option<(u8, usize)> = None;
-        let pinned = self.inst_read_mask | self.pending_free_mask;
+        let pinned = self.inst_read_mask | self.pending_free_mask | self.cluster_pin_mask;
         let mut consider = |idx: usize| {
             if (pinned & (1 << idx)) != 0 {
                 return;
@@ -240,6 +243,7 @@ impl BlockRegState {
     }
 
     pub(super) fn alloc_reg_avoiding(&mut self, avoid_mask: u16) -> Option<u8> {
+        let avoid_mask = avoid_mask | self.cluster_pin_mask;
         // Prefer caller-saved intra-block regs (r3, r2, and r12 when free) first:
         // zero prologue push/pop cost (#278, #293).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
@@ -679,5 +683,628 @@ impl<'a> Codegen<'a> {
             }
         }
         out
+    }
+
+    /// Computes a per-BB bitmask of pool register indices (`0..10`) whose cross-block
+    /// assigned `LocalSlot` or `ValueId` is live-in, live-out, or touched in that block (#305).
+    ///
+    /// Callee-saved registers (and `r12`) assigned to cross-block variables that are dead
+    /// throughout a given basic block become available for intra-block allocation in that block
+    /// with zero extra prologue/epilogue cost.
+    pub(super) fn compute_bb_cb_live_masks(
+        &self,
+        func: &IrFunction,
+        phi_copies: &PhiCopyMap,
+    ) -> Vec<u16> {
+        let n = func.blocks.len();
+        if n == 0 || (self.fn_slot_regs.is_empty() && self.fn_val_regs.is_empty()) {
+            return vec![0; n];
+        }
+        let reg_to_pool = |r: &str| -> Option<usize> { ARM_REG_POOL.iter().position(|&p| p == r) };
+
+        // Assign compact IDs: 0..n_slots_tracked for tracked slots, followed by tracked vals.
+        let mut slot_to_id: HashMap<SlotId, usize> = HashMap::new();
+        let mut val_to_id: HashMap<ValueId, usize> = HashMap::new();
+        let mut id_to_pool: Vec<usize> = Vec::new();
+        for (&sid, &reg) in &self.fn_slot_regs {
+            if let Some(p) = reg_to_pool(reg) {
+                let id = id_to_pool.len();
+                slot_to_id.insert(sid, id);
+                id_to_pool.push(p);
+            }
+        }
+        for (&vid, &reg) in &self.fn_val_regs {
+            if let Some(p) = reg_to_pool(reg) {
+                let id = id_to_pool.len();
+                val_to_id.insert(vid, id);
+                id_to_pool.push(p);
+            }
+        }
+        if id_to_pool.is_empty() {
+            return vec![0; n];
+        }
+
+        let bb_id_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            match blk.term {
+                Terminator::Goto(t) => {
+                    if let Some(&ti) = bb_id_to_idx.get(&t) {
+                        succs[bi].push(ti);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = bb_id_to_idx.get(&then_bb) {
+                        succs[bi].push(ti);
+                    }
+                    if let Some(&ei) = bb_id_to_idx.get(&else_bb) {
+                        succs[bi].push(ei);
+                    }
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        let mut uses: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut defs: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut touched: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            if bi == 0 {
+                for p in 0..func.param_count {
+                    if let Some(&id) = slot_to_id.get(&(p as SlotId)) {
+                        defs[0].insert(id);
+                        touched[0].insert(id);
+                    }
+                }
+            }
+            for inst in &blk.insts {
+                if let IrInst::Phi { dst, .. } = inst {
+                    if let Some(&id) = val_to_id.get(dst) {
+                        defs[bi].insert(id);
+                        touched[bi].insert(id);
+                    }
+                    continue;
+                }
+                inst.for_each_use(|v| {
+                    if let Some(&id) = val_to_id.get(&v) {
+                        touched[bi].insert(id);
+                        if !defs[bi].contains(&id) {
+                            uses[bi].insert(id);
+                        }
+                    }
+                });
+                match inst {
+                    IrInst::LoadLocal { slot, .. } => {
+                        if let Some(&id) = slot_to_id.get(slot) {
+                            touched[bi].insert(id);
+                            if !defs[bi].contains(&id) {
+                                uses[bi].insert(id);
+                            }
+                        }
+                    }
+                    IrInst::StoreLocal { slot, .. } => {
+                        if let Some(&id) = slot_to_id.get(slot) {
+                            touched[bi].insert(id);
+                            defs[bi].insert(id);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(d) = inst.dst()
+                    && let Some(&id) = val_to_id.get(&d)
+                {
+                    touched[bi].insert(id);
+                    defs[bi].insert(id);
+                }
+            }
+            match blk.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if let Some(&id) = val_to_id.get(&v) {
+                        touched[bi].insert(id);
+                        if !defs[bi].contains(&id) {
+                            uses[bi].insert(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for &si in &succs[bi] {
+                let target_id = func.blocks[si].id;
+                if let Some(copies) = phi_copies.get(&(blk.id, target_id)) {
+                    for &(dst_phi, src_v, _) in copies {
+                        if let Some(&id) = val_to_id.get(&src_v) {
+                            touched[bi].insert(id);
+                            if !defs[bi].contains(&id) {
+                                uses[bi].insert(id);
+                            }
+                        }
+                        if let Some(&id) = val_to_id.get(&dst_phi) {
+                            touched[bi].insert(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        loop {
+            let mut changed = false;
+            for bi in (0..n).rev() {
+                let mut new_out = HashSet::new();
+                for &si in &succs[bi] {
+                    new_out.extend(live_in[si].iter().copied());
+                }
+                let mut new_in = uses[bi].clone();
+                for &id in &new_out {
+                    if !defs[bi].contains(&id) {
+                        new_in.insert(id);
+                    }
+                }
+                if new_out != live_out[bi] || new_in != live_in[bi] {
+                    live_out[bi] = new_out;
+                    live_in[bi] = new_in;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut masks = vec![0u16; n];
+        for bi in 0..n {
+            let mut m = 0u16;
+            for &id in live_in[bi]
+                .iter()
+                .chain(live_out[bi].iter())
+                .chain(touched[bi].iter())
+            {
+                m |= 1u16 << id_to_pool[id];
+            }
+            masks[bi] = m;
+        }
+        masks
+    }
+
+    /// Allocates and pins a pool register for a shared-pointer cluster (#305).
+    /// Evicts a non-pinned dirty register if all pool registers are currently busy.
+    pub(super) fn alloc_cluster_ptr_reg(&mut self, fid: u32) -> Option<u8> {
+        let avoid = self.reg.inst_read_mask | self.reg.pending_free_mask;
+        if let Some(reg_idx) = self.reg.alloc_reg_avoiding(avoid) {
+            self.reg.fn_used_mask |= 1 << reg_idx;
+            self.reg.cluster_pin_mask |= 1 << reg_idx;
+            return Some(reg_idx);
+        }
+        // Evict any non-pinned, non-cb pool register to make room for the shared base pointer.
+        let pinned = avoid | self.reg.cluster_pin_mask;
+        let mut cand: Option<usize> = None;
+        for idx in [ARM_R3_IDX, ARM_R2_IDX] {
+            if (pinned & (1 << idx)) == 0 {
+                cand = Some(idx);
+                break;
+            }
+        }
+        if cand.is_none() && self.reg.r12_intra_avail && (pinned & (1 << ARM_R12_IDX)) == 0 {
+            cand = Some(ARM_R12_IDX);
+        }
+        if cand.is_none() {
+            for idx in 0..self.reg.pool_len {
+                if (self.reg.cb_pool_mask & (1 << idx)) == 0 && (pinned & (1 << idx)) == 0 {
+                    cand = Some(idx);
+                    break;
+                }
+            }
+        }
+        if cand.is_none() {
+            // `add ptr_r, base_r, idx_r` reads sources before writing `ptr_r`, so spilling
+            // and reusing an operand reg is safe when no other non-cluster reg is free.
+            for idx in [ARM_R3_IDX, ARM_R2_IDX] {
+                if (self.reg.cluster_pin_mask & (1 << idx)) == 0 {
+                    cand = Some(idx);
+                    break;
+                }
+            }
+        }
+        let idx = cand?;
+        self.evict_reg_if_live(fid, idx, None);
+        self.reg.fn_used_mask |= 1 << idx;
+        self.reg.cluster_pin_mask |= 1 << idx;
+        Some(idx as u8)
+    }
+
+    /// Plans BB-local shared-pointer clusters for (#305):
+    /// - Pattern A: contiguous static arrays indexed by the same `(index, shift)` whose
+    ///   addresses span `<= 4095` bytes (e.g. `BUS_L[n]`, `BUS_R[n]`, `BUS_M[n]`, `BUS_S[n]`).
+    /// - Pattern B: immediate-offset base+disp loads/stores on the same `(base, root_idx, shift)`
+    ///   with constant index/byte displacements in `0..=4095` (e.g. `PCM[b0+0..3]`).
+    pub(super) fn compute_shared_ptr_clusters(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+        fn_val_global: &HashMap<ValueId, u32>,
+    ) -> SharedPtrPlan {
+        let mut plan = SharedPtrPlan::default();
+        if insts.len() < 3 {
+            return plan;
+        }
+        let is_barrier = |inst: &IrInst| -> bool {
+            match inst {
+                IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::InlineAsm { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::StateDispatch { .. } => true,
+                IrInst::BinOp {
+                    op: IrBinOp::Div,
+                    ty: IrType::Fixed { base, frac_bits },
+                    ..
+                } if *frac_bits > 0 && base.byte_size() == 4 => true,
+                _ => false,
+            }
+        };
+
+        // Trace 32-bit additive constant offsets within this BB: `v = root + delta`.
+        let mut off_map: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut off_def_inst: HashMap<ValueId, usize> = HashMap::new();
+        for (ii, inst) in insts.iter().enumerate() {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } = inst
+                && type_size(self.program, ty) == 4
+            {
+                let pair = if let Some(&(c, _)) = self.fn_consts.get(rhs) {
+                    Some((*lhs, c))
+                } else if let Some(&(c, _)) = self.fn_consts.get(lhs) {
+                    Some((*rhs, c))
+                } else {
+                    None
+                };
+                if let Some((src, c)) = pair
+                    && self.val_size(fid, src) == 4
+                {
+                    let (root, prev_c) = off_map.get(&src).copied().unwrap_or((src, 0));
+                    if let Some(sum) = prev_c.checked_add(c) {
+                        off_map.insert(*dst, (root, sum));
+                        off_def_inst.insert(*dst, ii);
+                    }
+                }
+            }
+        }
+
+        // Collect all BB-local scalar `IndexAddr` instructions whose sole uses are scalar
+        // `LoadPtr`/`StorePtr` in this BB.
+        struct IdxInfo {
+            inst_idx: usize,
+            dst: ValueId,
+            base: ValueId,
+            index: ValueId,
+            elem_size: u16,
+            mem_insts: Vec<usize>,
+        }
+        let mut idx_infos: Vec<IdxInfo> = Vec::new();
+        for (ii, inst) in insts.iter().enumerate() {
+            let IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            if !matches!(*elem_size, 1 | 2 | 4) {
+                continue;
+            }
+            let Some(&tot) = total_uses.get(dst) else {
+                continue;
+            };
+            if tot == 0 {
+                continue;
+            }
+            let mut mem_insts = Vec::new();
+            let mut bad = false;
+            for (j, later) in insts[ii + 1..].iter().enumerate() {
+                let abs_j = ii + 1 + j;
+                match later {
+                    IrInst::LoadPtr { addr, ty, .. }
+                        if *addr == *dst && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        mem_insts.push(abs_j);
+                    }
+                    IrInst::StorePtr { addr, val, ty, .. }
+                        if *addr == *dst
+                            && *val != *dst
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        mem_insts.push(abs_j);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if u == *dst {
+                                bad = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if !bad && mem_insts.len() == tot {
+                idx_infos.push(IdxInfo {
+                    inst_idx: ii,
+                    dst: *dst,
+                    base: *base,
+                    index: *index,
+                    elem_size: *elem_size,
+                    mem_insts,
+                });
+            }
+        }
+
+        let mut claimed_idx_dsts: HashSet<ValueId> = HashSet::new();
+
+        // Pattern A: Contiguous static arrays sharing `(index, elem_size)` within 4095 bytes.
+        let mut static_groups: HashMap<(ValueId, u16), Vec<(usize, u32)>> = HashMap::new();
+        for (k, info) in idx_infos.iter().enumerate() {
+            if let Some(&gid) = fn_val_global.get(&info.base)
+                && let Some(&GlobalLoc::Ram(g_addr)) = self.layout.global_locs.get(&(gid as usize))
+            {
+                static_groups
+                    .entry((info.index, info.elem_size))
+                    .or_default()
+                    .push((k, g_addr));
+            }
+        }
+        let mut sorted_static_keys: Vec<(ValueId, u16)> = static_groups.keys().copied().collect();
+        sorted_static_keys.sort();
+        for key in sorted_static_keys {
+            let group = &static_groups[&key];
+            let mut distinct_addrs: Vec<u32> = group.iter().map(|&(_, a)| a).collect();
+            distinct_addrs.sort_unstable();
+            distinct_addrs.dedup();
+            if distinct_addrs.len() < 2 {
+                continue;
+            }
+            let min_addr = distinct_addrs[0];
+            let max_addr = *distinct_addrs.last().unwrap();
+            if max_addr - min_addr > 4095 {
+                continue;
+            }
+            let mut first_mem = usize::MAX;
+            let mut last_mem = 0usize;
+            let mut total_mem_ops = 0usize;
+            for &(k, _) in group {
+                for &mi in &idx_infos[k].mem_insts {
+                    first_mem = first_mem.min(mi);
+                    last_mem = last_mem.max(mi);
+                    total_mem_ops += 1;
+                }
+            }
+            if first_mem >= last_mem || insts[first_mem..=last_mem].iter().any(is_barrier) {
+                continue;
+            }
+            let min_base_val = group
+                .iter()
+                .find(|&&(_, a)| a == min_addr)
+                .map(|&(k, _)| idx_infos[k].base)
+                .unwrap();
+            let cid = plan.clusters.len() as u32;
+            plan.clusters.push(SharedPtrCluster {
+                base: SharedPtrBase::StaticAddr {
+                    addr: min_addr,
+                    base_val: min_base_val,
+                },
+                index: key.0,
+                shift: key.1.trailing_zeros(),
+                total_uses: total_mem_ops,
+            });
+            for &(k, g_addr) in group {
+                let info = &idx_infos[k];
+                claimed_idx_dsts.insert(info.dst);
+                plan.skip_insts.insert(info.inst_idx);
+                let disp = g_addr - min_addr;
+                for &mi in &info.mem_insts {
+                    plan.mem_ops.insert(mi, (cid, disp));
+                }
+            }
+        }
+
+        // Pattern B: Immediate-offset base+disp clusters `(base, root_idx, elem_size)` (e.g. PCM[b0+0..3]).
+        let mut disp_groups: HashMap<(ValueId, ValueId, u16), Vec<(usize, u32)>> = HashMap::new();
+        for (k, info) in idx_infos.iter().enumerate() {
+            if claimed_idx_dsts.contains(&info.dst) || self.val_size(fid, info.index) != 4 {
+                continue;
+            }
+            let (root_idx, delta) = off_map.get(&info.index).copied().unwrap_or((info.index, 0));
+            if let Some(byte_disp) = delta.checked_mul(u32::from(info.elem_size))
+                && byte_disp <= 4095
+            {
+                disp_groups
+                    .entry((info.base, root_idx, info.elem_size))
+                    .or_default()
+                    .push((k, byte_disp));
+            }
+        }
+        let mut sorted_disp_keys: Vec<(ValueId, ValueId, u16)> =
+            disp_groups.keys().copied().collect();
+        sorted_disp_keys.sort();
+        for key in sorted_disp_keys {
+            let group = &disp_groups[&key];
+            let mut distinct_disps: Vec<u32> = group.iter().map(|&(_, d)| d).collect();
+            distinct_disps.sort_unstable();
+            distinct_disps.dedup();
+            if distinct_disps.len() < 2 {
+                continue;
+            }
+            let mut first_mem = usize::MAX;
+            let mut last_mem = 0usize;
+            let mut total_mem_ops = 0usize;
+            for &(k, _) in group {
+                for &mi in &idx_infos[k].mem_insts {
+                    first_mem = first_mem.min(mi);
+                    last_mem = last_mem.max(mi);
+                    total_mem_ops += 1;
+                }
+            }
+            if first_mem >= last_mem || insts[first_mem..=last_mem].iter().any(is_barrier) {
+                continue;
+            }
+            let cid = plan.clusters.len() as u32;
+            plan.clusters.push(SharedPtrCluster {
+                base: SharedPtrBase::Val(key.0),
+                index: key.1,
+                shift: key.2.trailing_zeros(),
+                total_uses: total_mem_ops,
+            });
+            for &(k, byte_disp) in group {
+                let info = &idx_infos[k];
+                claimed_idx_dsts.insert(info.dst);
+                plan.skip_insts.insert(info.inst_idx);
+                // If `info.index` was a single-use `root_idx + delta` Add in this BB, skip it too.
+                if info.index != key.1
+                    && total_uses.get(&info.index).copied() == Some(1)
+                    && let Some(&add_ii) = off_def_inst.get(&info.index)
+                {
+                    plan.skip_insts.insert(add_ii);
+                }
+                for &mi in &info.mem_insts {
+                    plan.mem_ops.insert(mi, (cid, byte_disp));
+                }
+            }
+        }
+
+        plan
+    }
+}
+
+pub(super) enum SharedPtrBase {
+    StaticAddr { addr: u32, base_val: ValueId },
+    Val(ValueId),
+}
+
+pub(super) struct SharedPtrCluster {
+    pub(super) base: SharedPtrBase,
+    pub(super) index: ValueId,
+    pub(super) shift: u32,
+    pub(super) total_uses: usize,
+}
+
+#[derive(Default)]
+pub(super) struct SharedPtrPlan {
+    pub(super) clusters: Vec<SharedPtrCluster>,
+    pub(super) skip_insts: HashSet<usize>,
+    pub(super) mem_ops: HashMap<usize, (u32, u32)>,
+}
+
+impl<'a> Codegen<'a> {
+    /// Emits a `LoadPtr`/`StorePtr` belonging to a `SharedPtrPlan` cluster (#305),
+    /// materializing the shared base+index pointer into a pinned pool register on first use
+    /// and releasing the pin on the cluster's last memory access.
+    pub(super) fn emit_shared_ptr_mem_op(
+        &mut self,
+        fid: u32,
+        inst: &IrInst,
+        cid: u32,
+        disp: u32,
+        plan: &SharedPtrPlan,
+        active: &mut HashMap<u32, (u8, usize)>,
+    ) -> bool {
+        use std::fmt::Write;
+        let ptr_reg_idx = if let Some(&(r_idx, _)) = active.get(&cid) {
+            r_idx
+        } else {
+            let cluster = &plan.clusters[cid as usize];
+            let base_r = match cluster.base {
+                SharedPtrBase::StaticAddr { addr, base_val } => {
+                    if self.reg.val_to_reg.contains_key(&base_val)
+                        || self.reg.alias_to_fn_reg.contains_key(&base_val)
+                        || self.fn_val_regs.contains_key(&base_val)
+                    {
+                        self.read_val_reg("r1", fid, base_val, 4, false)
+                    } else {
+                        self.emit_mov32("r1", addr);
+                        "r1"
+                    }
+                }
+                SharedPtrBase::Val(base_val) => {
+                    let b_sz = self.val_size(fid, base_val);
+                    self.read_val_reg("r1", fid, base_val, b_sz, false)
+                }
+            };
+            let idx_sz = self.val_size(fid, cluster.index);
+            let idx_r = self.read_val_reg("r0", fid, cluster.index, idx_sz, false);
+            let Some(reg_idx) = self.alloc_cluster_ptr_reg(fid) else {
+                return false;
+            };
+            let ptr_r = ARM_REG_POOL[reg_idx as usize];
+            if cluster.shift == 0 {
+                let _ = writeln!(self.asm, "    add {ptr_r}, {base_r}, {idx_r}");
+            } else {
+                let _ = writeln!(
+                    self.asm,
+                    "    add {ptr_r}, {base_r}, {idx_r}, lsl #{}",
+                    cluster.shift
+                );
+            }
+            self.reg.flush_pending_frees();
+            self.reg.inst_read_mask = 0;
+            active.insert(cid, (reg_idx, cluster.total_uses));
+            reg_idx
+        };
+
+        let ptr_r = ARM_REG_POOL[ptr_reg_idx as usize];
+        match inst {
+            IrInst::LoadPtr { dst, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let signed = super::is_signed_ty(ty);
+                let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
+                let dr = dst_t.reg;
+                let mn = match (sz, signed) {
+                    (1, true) => "ldrsb",
+                    (1, false) => "ldrb",
+                    (2, true) => "ldrsh",
+                    (2, false) => "ldrh",
+                    _ => "ldr",
+                };
+                let _ = writeln!(self.asm, "    {mn} {dr}, [{ptr_r}, #{disp}]");
+                self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, signed));
+            }
+            IrInst::StorePtr { val, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
+                let mn = match sz {
+                    1 => "strb",
+                    2 => "strh",
+                    _ => "str",
+                };
+                let _ = writeln!(self.asm, "    {mn} {val_r}, [{ptr_r}, #{disp}]");
+            }
+            _ => return false,
+        }
+
+        if let Some(entry) = active.get_mut(&cid) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                let r_idx = entry.0;
+                active.remove(&cid);
+                self.reg.cluster_pin_mask &= !(1 << r_idx);
+            }
+        }
+        true
     }
 }

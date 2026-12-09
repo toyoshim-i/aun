@@ -1162,3 +1162,218 @@ pub(crate) fn rotate_countup_loops_arm(asm: &str) -> String {
     }
     s
 }
+
+fn parse_frame_r9_mem(line: &str) -> Option<(&str, &str, &str, u32)> {
+    let t = line.trim();
+    let (mn, rest) = t.split_once(' ')?;
+    if !matches!(
+        mn,
+        "str" | "strb" | "strh" | "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+    ) {
+        return None;
+    }
+    let (reg, addr) = rest.split_once(',')?;
+    let reg = reg.trim();
+    let addr = addr.trim();
+    let inner = addr.strip_prefix("[r9")?.strip_suffix(']')?;
+    let off = if inner.is_empty() {
+        0
+    } else {
+        inner
+            .trim()
+            .strip_prefix(',')?
+            .trim()
+            .strip_prefix('#')?
+            .parse::<u32>()
+            .ok()?
+    };
+    Some((mn, reg, addr, off))
+}
+
+fn arm_reg_name_by_idx(idx: usize) -> &'static str {
+    const NAMES: [&str; 13] = [
+        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
+    ];
+    NAMES[idx]
+}
+
+/// Same-BB `[r9, #off]` frame-load CSE (#305).
+///
+/// Tracks which general-purpose registers currently hold the value of each `[r9, #off]`
+/// Uchiguri frame slot within a basic block. When a subsequent `ldr* rD, [r9, #off]`
+/// reloads a slot already live in `rD`, the load is elided; when live in another register
+/// `rK`, it is replaced with a 1-cycle `mov rD, rK`.
+pub(crate) fn cse_frame_loads(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out = String::with_capacity(asm.len());
+    let mut start = 0usize;
+    let n = lines.len();
+
+    let flush_chunk = |chunk: &[&str], out: &mut String| {
+        let has_r9_escape = chunk.iter().any(|&l| {
+            let t = l.trim();
+            t.contains("r9")
+                && parse_frame_r9_mem(l).is_none()
+                && !t.starts_with("movw r9,")
+                && !t.starts_with("movt r9,")
+        });
+
+        let mut cache: [Option<(&str, &str, u32)>; 13] = [None; 13];
+        let mut it_skip = 0usize;
+
+        for &line in chunk {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('@') || t.starts_with(';') || t.starts_with("//") {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if t.ends_with(':') || t.starts_with('.') {
+                cache = [None; 13];
+                it_skip = 0;
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if it_skip > 0 {
+                it_skip -= 1;
+                cache = [None; 13];
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if let Some(mn) = t.split_whitespace().next()
+                && mn.starts_with("it")
+                && mn.len() <= 4
+                && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+            {
+                it_skip = mn.len() - 1;
+                cache = [None; 13];
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+
+            if let Some((mn, reg, addr, off)) = parse_frame_r9_mem(line) {
+                if matches!(mn, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh") {
+                    if let Some(rd_idx) = reg_idx(reg) {
+                        if cache[rd_idx] == Some((mn, addr, off)) {
+                            // Redundant reload into same register: elide completely!
+                            continue;
+                        }
+                        if let Some(rk_idx) = cache.iter().position(|&c| c == Some((mn, addr, off)))
+                        {
+                            let rk = arm_reg_name_by_idx(rk_idx);
+                            let _ = std::fmt::Write::write_fmt(
+                                out,
+                                format_args!("    mov {reg}, {rk}\n"),
+                            );
+                            cache[rd_idx] = Some((mn, addr, off));
+                            continue;
+                        }
+                        cache[rd_idx] = Some((mn, addr, off));
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                } else {
+                    // Store to [r9, #off]: invalidate any cached entry overlapping [off..off+4).
+                    if has_r9_escape {
+                        cache = [None; 13];
+                    } else {
+                        for entry in &mut cache {
+                            if let Some((_, _, coff)) = *entry
+                                && coff.abs_diff(off) < 4
+                            {
+                                *entry = None;
+                            }
+                        }
+                    }
+                    if mn == "str"
+                        && let Some(rs_idx) = reg_idx(reg)
+                    {
+                        cache[rs_idx] = Some(("ldr", addr, off));
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
+            }
+
+            let Some((mn, rest)) = t.split_once(' ') else {
+                cache = [None; 13];
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            };
+            match mn {
+                "cmp" | "cmn" | "tst" | "teq" => {}
+                "str" | "strb" | "strh" => {
+                    if has_r9_escape {
+                        cache = [None; 13];
+                    }
+                    // Post-increment store `str rX, [rBase], #imm` also updates rBase.
+                    if let Some((_, addr_part)) = rest.split_once(',')
+                        && let Some(br) = addr_part
+                            .trim()
+                            .strip_prefix('[')
+                            .and_then(|s| s.split(']').next())
+                        && addr_part.contains("],")
+                        && let Some(bi) = reg_idx(br.trim())
+                    {
+                        cache[bi] = None;
+                    }
+                }
+                "smull" | "umull" => {
+                    let mut parts = rest.split(',');
+                    if let Some(r0) = parts.next().and_then(|s| reg_idx(s.trim())) {
+                        cache[r0] = None;
+                    }
+                    if let Some(r1) = parts.next().and_then(|s| reg_idx(s.trim())) {
+                        cache[r1] = None;
+                    }
+                }
+                "mov" | "movs" | "movw" | "movt" | "mvn" | "add" | "adds" | "sub" | "subs"
+                | "rsb" | "rsbs" | "and" | "ands" | "orr" | "orrs" | "eor" | "eors" | "lsl"
+                | "lsr" | "asr" | "mul" | "mla" | "mls" | "sdiv" | "udiv" | "smulwb" | "smulwt"
+                | "smlawb" | "smlawt" | "pkhbt" | "pkhtb" | "ssat" | "usat" | "ubfx" | "sbfx"
+                | "uxtb" | "uxth" | "sxtb" | "sxth" | "rev" | "rev16" | "rbit" | "clz" | "ldr"
+                | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
+                    if let Some((rd, rhs)) = rest.split_once(',')
+                        && let Some(rd_idx) = reg_idx(rd.trim())
+                    {
+                        cache[rd_idx] = None;
+                        if mn.starts_with("ldr")
+                            && rhs.contains("],")
+                            && let Some(br) = rhs
+                                .trim()
+                                .strip_prefix('[')
+                                .and_then(|s| s.split(']').next())
+                            && let Some(bi) = reg_idx(br.trim())
+                        {
+                            cache[bi] = None;
+                        }
+                    } else {
+                        cache = [None; 13];
+                    }
+                }
+                _ => {
+                    cache = [None; 13];
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    };
+
+    for i in 0..n {
+        if i > start && lines[i].trim().starts_with("// fn ") {
+            flush_chunk(&lines[start..i], &mut out);
+            start = i;
+        }
+    }
+    if start < n {
+        flush_chunk(&lines[start..n], &mut out);
+    }
+    out
+}

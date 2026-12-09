@@ -1058,9 +1058,13 @@ impl<'a> Codegen<'a> {
             }
         }
         self.fn_consts.clear();
+        let mut fn_val_global: HashMap<ValueId, u32> = HashMap::new();
         for blk in &func.blocks {
             for inst in &blk.insts {
                 match inst {
+                    IrInst::AddrGlobal { dst, global } => {
+                        fn_val_global.insert(*dst, *global);
+                    }
                     IrInst::ConstInt { dst, val, ty } if !must_be_in_ram.contains(dst) => {
                         let sz = type_size(self.program, ty);
                         if matches!(sz, 1 | 2 | 4) {
@@ -1081,13 +1085,16 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        let bb_cb_live_masks = self.compute_bb_cb_live_masks(func, &phi_copies);
+
         for (bi, blk) in func.blocks.iter().enumerate() {
             let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
             self.reg.reset_block();
             self.reg.cur_fid = fid;
+            self.reg.cb_pool_mask = bb_cb_live_masks[bi];
             self.r12_global_base = None;
             self.bb_ram_global_addrs.clear();
-            if !self.r12_reserved_for_cb {
+            if (bb_cb_live_masks[bi] & (1 << ARM_R12_IDX)) == 0 {
                 for inst in &blk.insts {
                     if let IrInst::AddrGlobal { global, .. } = inst
                         && let GlobalLoc::Ram(a) = self.layout.global_locs[&(*global as usize)]
@@ -1158,6 +1165,13 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "{blk_lbl}:");
             let deferred_off_addrs =
                 self.compute_deferred_off_addrs(fid, &blk.insts[..emit_end], &total_uses);
+            let shared_ptr_plan = self.compute_shared_ptr_clusters(
+                fid,
+                &blk.insts[..emit_end],
+                &total_uses,
+                &fn_val_global,
+            );
+            let mut active_clusters: HashMap<u32, (u8, usize)> = HashMap::new();
             let deferred_index_addrs = self.compute_deferred_index_addrs(
                 fid,
                 &blk.insts[..emit_end],
@@ -1180,6 +1194,23 @@ impl<'a> Codegen<'a> {
             let mut ii = 0usize;
             while ii < emit_end {
                 self.reg.begin_inst(ii);
+                if shared_ptr_plan.skip_insts.contains(&ii) {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&(cid, disp)) = shared_ptr_plan.mem_ops.get(&ii)
+                    && self.emit_shared_ptr_mem_op(
+                        fid,
+                        &blk.insts[ii],
+                        cid,
+                        disp,
+                        &shared_ptr_plan,
+                        &mut active_clusters,
+                    )
+                {
+                    ii += 1;
+                    continue;
+                }
                 if le16_skip.contains(&ii) {
                     ii += 1;
                     continue;
