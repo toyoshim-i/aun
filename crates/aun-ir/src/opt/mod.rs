@@ -1,6 +1,7 @@
 //! Layer 2: Target-independent MIR optimization passes (`aun-ir::opt`).
 
 mod bcd;
+mod global_remat;
 mod memory;
 mod narrow_pack;
 mod program_dce;
@@ -415,8 +416,17 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
             run_cleanup_loop(func, cfg);
         }
     }
-    for func in &mut program.functions {
-        sink::sink_pure_defs(func);
+    if cfg.rematerialize_local_loads
+        && global_remat::rematerialize_unmodified_global_locals(program)
+    {
+        for func in &mut program.functions {
+            run_cleanup_loop(func, cfg);
+        }
+    }
+    if !cfg.demote_cross_block_ssa {
+        for func in &mut program.functions {
+            sink::sink_pure_defs(func, true);
+        }
     }
     crate::outline::outline_semantic_mir(program);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
@@ -522,7 +532,9 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             let _ = dce(func);
         }
     }
-    sink::sink_pure_defs(func);
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_pure_defs(func, true);
+    }
     crate::ssa::destruct_ssa_with_options(
         func,
         cfg.rematerialize_local_loads,

@@ -235,15 +235,17 @@ fn lca_dom(idom: &[usize], mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// Runs cross-BB code sinking (#315) followed by same-BB branch-condition sinking (#313).
-pub(super) fn sink_pure_defs(func: &mut IrFunction) -> bool {
+/// Runs optional cross-BB code sinking (#315) followed by same-BB branch-condition sinking (#313).
+/// Cross-BB sinking is enabled on register-allocating targets (`!cfg.demote_cross_block_ssa`)
+/// where sinking frees callee-saved registers without expanding Uchiguri RAM live ranges.
+pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
     let mut any_changed = false;
 
     // Phase A: Cross-BB code sinking (only meaningful when there are multiple blocks).
-    if func.blocks.len() >= 2 {
+    if sink_cross_bb && func.blocks.len() >= 2 {
         let (idom, loop_depth) = compute_dom_and_loop_depth(func);
         let id_to_idx: HashMap<BlockId, usize> = func
             .blocks

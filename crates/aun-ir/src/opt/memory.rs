@@ -238,6 +238,204 @@ pub(super) fn forward_and_coalesce_locals(func: &mut IrFunction) -> bool {
         changed = true;
     }
 
+    // 2c. Multi-read spill-to-spill copy coalescing (#303):
+    // If non-param, non-escaped `dst_slot` has a single `StoreLocal(dst_slot, v)` at `(wb, wi)`
+    // where `v = LoadLocal(src_slot)` in the same block `wb`, `src_slot` is non-escaped with the
+    // same type, `src_slot` is not written between `li` and `wi`, `dst_slot` is not read before
+    // `(wb, wi)`, and `src_slot` is never written while `dst_slot` is live, rewrite all
+    // `LoadLocal(dst_slot)` -> `src_slot` and drop the copy `StoreLocal(dst_slot, v)`.
+    for _ in 0..n_slots {
+        let mut read_locs: HashMap<SlotId, Vec<(usize, usize)>> = HashMap::new();
+        let mut write_locs: HashMap<SlotId, Vec<(usize, usize)>> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match inst {
+                    IrInst::LoadLocal { slot, .. } => {
+                        read_locs.entry(*slot).or_default().push((bi, ii));
+                    }
+                    IrInst::StoreLocal { slot, .. } => {
+                        write_locs.entry(*slot).or_default().push((bi, ii));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut found: Option<(SlotId, SlotId, usize, usize)> = None;
+        for d in func.param_count..n_slots {
+            let dst_slot = d as SlotId;
+            if addr_taken[d] {
+                continue;
+            }
+            let Some(wlocs) = write_locs.get(&dst_slot) else {
+                continue;
+            };
+            if wlocs.len() != 1 {
+                continue;
+            }
+            let (wb, wi) = wlocs[0];
+            let IrInst::StoreLocal { val: v, .. } = func.blocks[wb].insts[wi] else {
+                continue;
+            };
+            let Some((li, src_slot)) = func.blocks[wb].insts[..wi]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, inst)| match inst {
+                    IrInst::LoadLocal { dst, slot, .. } if *dst == v => Some((idx, *slot)),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let s = src_slot as usize;
+            if src_slot == dst_slot
+                || s >= n_slots
+                || addr_taken[s]
+                || func.locals[s].ty != func.locals[d].ty
+            {
+                continue;
+            }
+            // No write to `src_slot` between `li` and `wi` in `wb`.
+            let src_written_between = func.blocks[wb].insts[li + 1..wi]
+                .iter()
+                .any(|inst| matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == src_slot));
+            if src_written_between {
+                continue;
+            }
+            // `dst_slot` must not be read before `(wb, wi)` in `wb`, nor live-in to `wb`
+            // (which is checked via backward liveness below).
+            let dst_read_before_in_wb = read_locs
+                .get(&dst_slot)
+                .is_some_and(|dl| dl.iter().any(|&(db, di)| db == wb && di < wi));
+            if dst_read_before_in_wb {
+                continue;
+            }
+            let id_to_idx: HashMap<BlockId, usize> = func
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.id, i))
+                .collect();
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+            for (bi, b) in func.blocks.iter().enumerate() {
+                match b.term {
+                    Terminator::Goto(t) => {
+                        if let Some(&ti) = id_to_idx.get(&t) {
+                            preds[ti].push(bi);
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        if let Some(&ti) = id_to_idx.get(&then_bb) {
+                            preds[ti].push(bi);
+                        }
+                        if let Some(&ei) = id_to_idx.get(&else_bb) {
+                            preds[ei].push(bi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut dst_live_in = vec![false; func.blocks.len()];
+            let mut dst_live_out = vec![false; func.blocks.len()];
+            let mut q: VecDeque<usize> = VecDeque::new();
+            if let Some(dlocs) = read_locs.get(&dst_slot) {
+                for &(db, _) in dlocs {
+                    if db != wb && !dst_live_in[db] {
+                        dst_live_in[db] = true;
+                        q.push_back(db);
+                    }
+                }
+            }
+            while let Some(b) = q.pop_front() {
+                for &p in &preds[b] {
+                    dst_live_out[p] = true;
+                    if p != wb && !dst_live_in[p] {
+                        dst_live_in[p] = true;
+                        q.push_back(p);
+                    }
+                }
+            }
+            // If `dst_slot` can be read on a path not dominated by `wb`, skip.
+            if dst_live_in[0] {
+                continue;
+            }
+            // Only coalesce when `src_slot` is already live everywhere `dst_slot` is live across
+            // blocks, so coalescing never expands `src_slot`'s live range (preserving Z80 param/
+            // local register allocation and Uchiguri RAM overlay sharing).
+            {
+                let mut src_live_in = vec![false; func.blocks.len()];
+                let mut src_live_out = vec![false; func.blocks.len()];
+                let mut sq: VecDeque<usize> = VecDeque::new();
+                let src_def_bbs: HashSet<usize> = write_locs
+                    .get(&src_slot)
+                    .map(|wl| wl.iter().map(|&(b, _)| b).collect())
+                    .unwrap_or_default();
+                if let Some(slocs) = read_locs.get(&src_slot) {
+                    for &(sb, si) in slocs {
+                        let written_before = write_locs
+                            .get(&src_slot)
+                            .is_some_and(|wl| wl.iter().any(|&(swb, swi)| swb == sb && swi < si));
+                        if !written_before && !src_live_in[sb] {
+                            src_live_in[sb] = true;
+                            sq.push_back(sb);
+                        }
+                    }
+                }
+                while let Some(b) = sq.pop_front() {
+                    for &p in &preds[b] {
+                        src_live_out[p] = true;
+                        if !src_def_bbs.contains(&p) && !src_live_in[p] {
+                            src_live_in[p] = true;
+                            sq.push_back(p);
+                        }
+                    }
+                }
+                let expands_live_range = (0..func.blocks.len()).any(|bi| {
+                    (dst_live_in[bi] && !src_live_in[bi]) || (dst_live_out[bi] && !src_live_out[bi])
+                });
+                if expands_live_range {
+                    continue;
+                }
+            }
+            let src_clobbers_live_dst = write_locs.get(&src_slot).is_some_and(|swlocs| {
+                swlocs.iter().any(|&(swb, swi)| {
+                    if swb == wb {
+                        swi > wi
+                            && (dst_live_out[wb]
+                                || read_locs.get(&dst_slot).is_some_and(|dl| {
+                                    dl.iter().any(|&(db, di)| db == wb && di > swi)
+                                }))
+                    } else {
+                        dst_live_out[swb]
+                            || read_locs
+                                .get(&dst_slot)
+                                .is_some_and(|dl| dl.iter().any(|&(db, di)| db == swb && di > swi))
+                    }
+                })
+            });
+            if !src_clobbers_live_dst {
+                found = Some((src_slot, dst_slot, wb, wi));
+                break;
+            }
+        }
+        let Some((src_slot, dst_slot, wb, wi)) = found else {
+            break;
+        };
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                if let IrInst::LoadLocal { slot, .. } = inst
+                    && *slot == dst_slot
+                {
+                    *slot = src_slot;
+                }
+            }
+        }
+        func.blocks[wb].insts.remove(wi);
+        changed = true;
+    }
+
     // 2b. Tail-return forwarding: if non-entry `bb` is `[v = LoadLocal(tmp); Return(Some(v))]`
     //     and `tmp` is only read there, forward predecessor `StoreLocal(tmp, val); Goto(bb)`
     //     directly into `Return(Some(val))`. Unreachable `bb` is later removed by `simplify_cfg`.
