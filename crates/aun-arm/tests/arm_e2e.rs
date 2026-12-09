@@ -2198,3 +2198,108 @@ fn rp2350_e2e_issues326_to_332_arm_p1_wave() {
     );
     assert_eq!(vm.read32(0x2001_270C), (4 + 1) + (5 + 100 + 1));
 }
+
+#[test]
+fn rp2350_e2e_issues333_to_339_arm_p1_wave() {
+    // Regression test for ARM P1 optimization wave #333-#339:
+    // - #333: chained +1 increments fold into a single `add ..., #5`.
+    // - #334: bounded u8 loop induction variable propagates ZeroExt8 (zero `uxtb` in loop).
+    // - #339: tight spin-loop emits single conditional back-edge branch.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut ARR: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+        static mut FSTAT: u32 = 0u32;
+        static mut OUT: [u32; 3] @ 0x20012800;
+
+        #[inline(never)]
+        fn chain_add_five(x: u32) -> u32 {
+            let a = x + 1u32;
+            let b = a + 1u32;
+            let c = b + 1u32;
+            let d = c + 1u32;
+            d + 1u32
+        }
+
+        #[inline(never)]
+        fn u8_loop_no_uxtb(scale: u32) -> u32 {
+            let mut sum: u32 = 0u32;
+            let mut i: u8 = 0u8;
+            while i < 8u8 {
+                let idx = i as u32;
+                sum += ARR[idx] * scale + ARR[idx];
+                i += 1u8;
+            }
+            sum
+        }
+
+        #[inline(never)]
+        fn spin_wait_zero() -> u32 {
+            while (FSTAT & 256u32) != 0u32 {}
+            42u32
+        }
+
+        pub fn main() {
+            OUT[0] = chain_add_five(10u32);
+            OUT[1] = u8_loop_no_uxtb(2u32);
+            OUT[2] = spin_wait_zero();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #333-#339");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #333-#339");
+
+    // #333: chained +1 folds to single `#5`.
+    let add5_asm = out
+        .asm_listing
+        .split("// fn chain_add_five")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        add5_asm.contains(", #5") && !add5_asm.contains(", #1"),
+        "issue #333: expected chained +1 to fold into add #5:\n{add5_asm}"
+    );
+
+    // #334: bounded u8 induction variable elides redundant `uxtb`.
+    let u8_asm = out
+        .asm_listing
+        .split("// fn u8_loop_no_uxtb")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !u8_asm.contains("uxtb "),
+        "issue #334: expected zero uxtb in bounded u8 loop:\n{u8_asm}"
+    );
+
+    // #339: spin loop has a single conditional back-edge `bne` and no unconditional `b` back-edge.
+    let spin_asm = out
+        .asm_listing
+        .split("// fn spin_wait_zero")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        spin_asm.contains("bne ") && !spin_asm.contains("\n    b "),
+        "issue #339: expected single conditional bne spin-loop without unconditional b:\n{spin_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_2800), 15);
+    assert_eq!(vm.read32(0x2001_2804), 3 * 36);
+    assert_eq!(vm.read32(0x2001_2808), 42);
+}

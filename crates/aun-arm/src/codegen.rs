@@ -1599,6 +1599,12 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
                     } else if next_bb == Some(*else_bb) {
                         let _ = writeln!(self.asm, "    {br_true} {fn_lbl}__bb{then_bb}");
+                    } else if *then_bb == cur_bb && *else_bb != cur_bb {
+                        // Tight self-loop (#339): keep the hot back-edge as a single conditional
+                        // branch (`bne __bb5; b __bb4`) instead of branching on exit and falling
+                        // through to an unconditional back-edge (`beq __bb4; b __bb5`).
+                        let _ = writeln!(self.asm, "    {br_true} {fn_lbl}__bb{then_bb}");
+                        let _ = writeln!(self.asm, "    b {fn_lbl}__bb{else_bb}");
                     } else {
                         let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
                         let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");

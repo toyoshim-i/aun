@@ -674,7 +674,56 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
         }
     }
     let lines = strip_redundant_uxt_by_bits(lines);
-    let lines = elide_ping_pong_and_dead_movs(lines);
+    let mut lines = elide_ping_pong_and_dead_movs(lines);
+    // Second pass of DSP fusion after dead-mov elision (#335, #336): catches `smulwb+add` ->
+    // `smlawb` and `asr/lsl+ssat` -> `ssat ..., asr/lsl #k` that were separated by dead `mov`s.
+    {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut i = 0usize;
+        let mut changed2 = false;
+        while i < lines.len() {
+            if let Some((smul_mn, rt, rn, rm)) = parse_3reg(&lines[i], "smulwb")
+                .map(|(d, n, m)| ("smlawb", d, n, m))
+                .or_else(|| parse_3reg(&lines[i], "smulwt").map(|(d, n, m)| ("smlawt", d, n, m)))
+                && i + 1 < lines.len()
+                && let Some((rd, a0, a1)) = parse_3reg(&lines[i + 1], "add")
+            {
+                let ra_opt = if a1 == rt && a0 != rt {
+                    Some(a0)
+                } else if a0 == rt && a1 != rt {
+                    Some(a1)
+                } else {
+                    None
+                };
+                if let Some(ra) = ra_opt
+                    && is_reg_dead_after(&lines, i + 1, rt, rd)
+                {
+                    out.push(format!("    {smul_mn} {rd}, {rn}, {rm}, {ra}"));
+                    i += 2;
+                    changed2 = true;
+                    continue;
+                }
+            }
+            if i + 1 < lines.len()
+                && let Some((sh_mn, rt, rn, k)) = parse_shift_imm(&lines[i])
+                && ((sh_mn == "asr" && (1..=32).contains(&k))
+                    || (sh_mn == "lsl" && (1..=31).contains(&k)))
+                && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[i + 1])
+                && sat_rn == rt
+                && is_reg_dead_after(&lines, i + 1, rt, rd)
+            {
+                out.push(format!("    {sat_mn} {rd}, #{bits}, {rn}, {sh_mn} #{k}"));
+                i += 2;
+                changed2 = true;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        if changed2 {
+            lines = elide_ping_pong_and_dead_movs(out);
+        }
+    }
     let mut s = lines.join("\n");
     if asm.ends_with('\n') {
         s.push('\n');
@@ -928,6 +977,46 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                         }
                     }
                 }
+            } else if i + 1 < lines.len()
+                && let Some((rd, rt)) = parse_mov_rr(&lines[i + 1])
+                && rd != rt
+                && rd != "r9"
+                && let Some((mn, rest)) = lines[i].trim().split_once(' ')
+                && matches!(
+                    mn,
+                    "uxth"
+                        | "uxtb"
+                        | "sxth"
+                        | "sxtb"
+                        | "ubfx"
+                        | "sbfx"
+                        | "lsr"
+                        | "lsl"
+                        | "asr"
+                        | "add"
+                        | "sub"
+                        | "rsb"
+                        | "and"
+                        | "orr"
+                        | "eor"
+                        | "ssat"
+                        | "usat"
+                        | "smulwb"
+                        | "smulwt"
+                        | "smlawb"
+                        | "smlawt"
+                        | "pkhbt"
+                        | "pkhtb"
+                )
+                && let Some((op_dst, srcs)) = rest.split_once(',')
+                && op_dst.trim() == rt
+                && is_reg_dead_after(&lines, i + 1, rt, rd)
+            {
+                // Retarget destination of `<op> rT, ...; mov rD, rT` directly to `rD` (#338).
+                out.push(format!("    {mn} {rd},{srcs}"));
+                i += 2;
+                changed = true;
+                continue;
             }
             out.push(lines[i].clone());
             i += 1;
@@ -1604,8 +1693,10 @@ pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
         }
 
         // 2. Invert `b<cc> L1; b L2` when immediately followed by `L1:` -> `b<!cc> L2`,
+        //    invert self-loop `L_self: ...; b<cc> L_exit; b L_self` -> `b<!cc> L_self; b L_exit` (#339),
         //    and drop redundant `b L` immediately before `L:`.
         let mut next_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut cur_bb_lbl: Option<String> = None;
         let mut i = 0usize;
         while i < lines.len() {
             // Look ahead to the next non-blank/non-comment line.
@@ -1621,6 +1712,13 @@ pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
                 None
             };
 
+            let ti_trim = lines[i].trim();
+            if let Some(lbl) = ti_trim.strip_suffix(':')
+                && !lbl.contains(' ')
+            {
+                cur_bb_lbl = Some(lbl.to_string());
+            }
+
             if let Some((mn, tgt)) = parse_arm_branch(&lines[i]) {
                 if mn == "b" {
                     if let Some(ni) = next_sig(i + 1, &lines)
@@ -1633,13 +1731,22 @@ pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
                 } else if let Some(inv_cc) = invert_arm_cc(&mn[1..])
                     && let Some(ni) = next_sig(i + 1, &lines)
                     && let Some(("b", else_tgt)) = parse_arm_branch(&lines[ni])
-                    && let Some(li) = next_sig(ni + 1, &lines)
-                    && lines[li].trim().strip_suffix(':') == Some(tgt)
                 {
-                    next_lines.push(format!("    b{inv_cc} {else_tgt}"));
-                    changed = true;
-                    i = ni + 1;
-                    continue;
+                    if let Some(li) = next_sig(ni + 1, &lines)
+                        && lines[li].trim().strip_suffix(':') == Some(tgt)
+                    {
+                        next_lines.push(format!("    b{inv_cc} {else_tgt}"));
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+                    if cur_bb_lbl.as_deref() == Some(else_tgt) && tgt != else_tgt {
+                        next_lines.push(format!("    b{inv_cc} {else_tgt}"));
+                        next_lines.push(format!("    b {tgt}"));
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
                 }
             }
             next_lines.push(lines[i].clone());
@@ -1699,4 +1806,307 @@ pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
         s.push('\n');
     }
     s
+}
+
+/// CFG-aware dead Uchiguri `[r9, #off]` frame-store elimination + same-BB store-to-copy
+/// coalescing (#336, #337).
+///
+/// Uses per-function backward byte-level liveness across basic blocks so dead private SSA
+/// spills (`[r9_vals: lo..hi]`) are eliminated even when another SSA value reuses the same
+/// `[r9, #off]` slot in a different block or later in the same block.
+pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
+    fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
+        let rest = line.split("[r9_vals: ").nth(1)?;
+        let inner = rest.strip_suffix(']')?;
+        let (lo_s, hi_s) = inner.split_once("..")?;
+        Some((lo_s.parse().ok()?, hi_s.parse().ok()?))
+    }
+    fn mem_width(mn: &str) -> u32 {
+        match mn {
+            "strb" | "ldrb" | "ldrsb" => 1,
+            "strh" | "ldrh" | "ldrsh" => 2,
+            _ => 4,
+        }
+    }
+    fn is_store_mn(mn: &str) -> bool {
+        matches!(mn, "str" | "strh" | "strb")
+    }
+    fn is_load_mn(mn: &str) -> bool {
+        matches!(mn, "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb")
+    }
+
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out = String::with_capacity(asm.len());
+    let mut start = 0usize;
+    let n = lines.len();
+
+    let flush_chunk = |chunk: &[&str], out: &mut String| {
+        let priv_val_range = chunk.first().and_then(|l| parse_r9_vals_range(l.trim()));
+        let mut has_call = false;
+        let mut has_r9_escape = false;
+        for &l in chunk {
+            let t = l.trim();
+            if t.starts_with("//") || t.starts_with('@') {
+                continue;
+            }
+            if t.starts_with("bl ") || t.starts_with("blx ") {
+                has_call = true;
+            } else if t.contains("r9")
+                && parse_frame_r9_mem(l).is_none()
+                && !t.starts_with("movw r9,")
+                && !t.starts_with("movt r9,")
+            {
+                has_r9_escape = true;
+            }
+        }
+        let can_drop = |off: u32, w: u32| -> bool {
+            match priv_val_range {
+                Some((lo, hi)) => off >= lo && off.saturating_add(w) <= hi,
+                None => !has_call && !has_r9_escape,
+            }
+        };
+
+        // Split chunk into basic blocks: each label starts a new block.
+        let mut bb_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut lbl_to_bb: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut bb_start = 0usize;
+        for (idx, &l) in chunk.iter().enumerate() {
+            let t = l.trim();
+            if let Some(lbl) = t.strip_suffix(':')
+                && !lbl.is_empty()
+                && !lbl.contains(' ')
+            {
+                if idx > bb_start {
+                    bb_ranges.push((bb_start, idx));
+                }
+                lbl_to_bb.insert(lbl, bb_ranges.len());
+                bb_start = idx;
+            }
+        }
+        if bb_start < chunk.len() {
+            bb_ranges.push((bb_start, chunk.len()));
+        }
+        let n_bbs = bb_ranges.len();
+        if n_bbs == 0 {
+            return;
+        }
+
+        // Build CFG successors and per-BB byte-level gen/kill sets.
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+        let mut use_set: Vec<std::collections::HashSet<u32>> =
+            vec![std::collections::HashSet::new(); n_bbs];
+        let mut kill: Vec<std::collections::HashSet<u32>> =
+            vec![std::collections::HashSet::new(); n_bbs];
+
+        for (bi, &(s, e)) in bb_ranges.iter().enumerate() {
+            let mut falls_through = true;
+            for &l in &chunk[s..e] {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with('.') {
+                    continue;
+                }
+                if let Some((mn, _, _, off)) = parse_frame_r9_mem(l) {
+                    let w = mem_width(mn);
+                    if is_load_mn(mn) {
+                        for b in off..off + w {
+                            if !kill[bi].contains(&b) {
+                                use_set[bi].insert(b);
+                            }
+                        }
+                    } else if is_store_mn(mn) {
+                        for b in off..off + w {
+                            kill[bi].insert(b);
+                        }
+                    }
+                    continue;
+                }
+                if let Some((mn, tgt)) = parse_arm_branch(t) {
+                    if let Some(&ti) = lbl_to_bb.get(tgt)
+                        && !succs[bi].contains(&ti)
+                    {
+                        succs[bi].push(ti);
+                    }
+                    if mn == "b" {
+                        falls_through = false;
+                    }
+                } else if (t.starts_with("cbz ") || t.starts_with("cbnz "))
+                    && let Some((_, rest)) = t.split_once(' ')
+                    && let Some((_, tgt)) = rest.split_once(',')
+                    && let Some(&ti) = lbl_to_bb.get(tgt.trim())
+                    && !succs[bi].contains(&ti)
+                {
+                    succs[bi].push(ti);
+                } else if t == "bx lr" || (t.starts_with("pop {") && t.contains("pc}")) {
+                    falls_through = false;
+                }
+            }
+            if falls_through && bi + 1 < n_bbs && !succs[bi].contains(&(bi + 1)) {
+                succs[bi].push(bi + 1);
+            }
+        }
+
+        // Fixed-point backward liveness over `[r9, #off]` bytes.
+        let mut live_in: Vec<std::collections::HashSet<u32>> =
+            vec![std::collections::HashSet::new(); n_bbs];
+        let mut live_out: Vec<std::collections::HashSet<u32>> =
+            vec![std::collections::HashSet::new(); n_bbs];
+        for _ in 0..32 {
+            let mut changed = false;
+            for bi in (0..n_bbs).rev() {
+                let mut new_out = std::collections::HashSet::new();
+                for &si in &succs[bi] {
+                    new_out.extend(live_in[si].iter().copied());
+                }
+                let mut new_in = use_set[bi].clone();
+                for &b in &new_out {
+                    if !kill[bi].contains(&b) {
+                        new_in.insert(b);
+                    }
+                }
+                if new_out != live_out[bi] || new_in != live_in[bi] {
+                    live_out[bi] = new_out;
+                    live_in[bi] = new_in;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Eliminate dead stores backward in each BB, then coalesce same-BB `[r9]` store->copy.
+        for (bi, &(s, e)) in bb_ranges.iter().enumerate() {
+            let mut live = live_out[bi].clone();
+            let mut keep = vec![true; e - s];
+            for idx in (s..e).rev() {
+                if let Some((mn, _, _, off)) = parse_frame_r9_mem(chunk[idx]) {
+                    let w = mem_width(mn);
+                    if is_store_mn(mn) {
+                        let any_live = (off..off + w).any(|b| live.contains(&b));
+                        if !any_live && can_drop(off, w) {
+                            keep[idx - s] = false;
+                        } else {
+                            for b in off..off + w {
+                                live.remove(&b);
+                            }
+                        }
+                    } else if is_load_mn(mn) {
+                        for b in off..off + w {
+                            live.insert(b);
+                        }
+                    }
+                }
+            }
+
+            let mut bb_lines: Vec<String> = chunk[s..e]
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| keep[k])
+                .map(|(_, &l)| l.to_string())
+                .collect();
+
+            // Same-BB `[r9]` store-to-copy coalescing (#337):
+            // `str rA, [r9, #X]; ...; ldr rT, [r9, #X]; str rT, [r9, #Y]` -> `str rA, [r9, #Y]`.
+            let mut changed_coal = true;
+            while changed_coal {
+                changed_coal = false;
+                let m = bb_lines.len();
+                'outer: for p in 0..m {
+                    let Some(("str", ra_s, addr_x_s, off_x)) = parse_frame_r9_mem(&bb_lines[p])
+                    else {
+                        continue;
+                    };
+                    if !can_drop(off_x, 4) {
+                        continue;
+                    }
+                    let ra = ra_s.to_string();
+                    let addr_x = addr_x_s.to_string();
+                    let _ = addr_x;
+                    for q in (p + 1)..m.saturating_sub(1) {
+                        let tq = bb_lines[q].trim();
+                        if tq.starts_with("bl ") || tq.starts_with("blx ") || tq.starts_with("it") {
+                            break;
+                        }
+                        if let Some(("ldr", rt_s, _, loff)) = parse_frame_r9_mem(&bb_lines[q])
+                            && loff == off_x
+                            && let Some(("str", st_s, addr_y_s, off_y)) =
+                                parse_frame_r9_mem(&bb_lines[q + 1])
+                            && st_s == rt_s
+                            && off_y.abs_diff(off_x) >= 4
+                        {
+                            let rt = rt_s.to_string();
+                            let addr_y = addr_y_s.to_string();
+                            // Verify no intervening access to `[r9, #X]` or `[r9, #Y]` in `p+1..q`.
+                            let inter_conflict = bb_lines[p + 1..q].iter().any(|mid| {
+                                parse_frame_r9_mem(mid).is_some_and(|(mmn, _, _, moff)| {
+                                    let mw = mem_width(mmn);
+                                    (moff < off_x + 4 && off_x < moff + mw)
+                                        || (moff < off_y + 4 && off_y < moff + mw)
+                                })
+                            });
+                            if inter_conflict {
+                                break;
+                            }
+                            // Verify `off_x` is dead after `q` (either overwritten before any load
+                            // in `q+2..m`, or not live in `live_out[bi]`) and `rt` is dead after `q+1`.
+                            let mut x_reloaded = false;
+                            let mut x_overwritten = false;
+                            for tail in &bb_lines[q + 2..] {
+                                if let Some((tmn, _, _, toff)) = parse_frame_r9_mem(tail) {
+                                    let tw = mem_width(tmn);
+                                    if toff < off_x + 4 && off_x < toff + tw {
+                                        if is_load_mn(tmn) {
+                                            x_reloaded = true;
+                                            break;
+                                        }
+                                        if tmn == "str" && toff == off_x {
+                                            x_overwritten = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let x_dead = !x_reloaded
+                                && (x_overwritten
+                                    || !(off_x..off_x + 4).any(|b| live_out[bi].contains(&b)));
+                            let rt_dead = is_reg_dead_after(&bb_lines, q + 1, &rt, "")
+                                || (bi + 1 < n_bbs
+                                    && matches!(rt.as_str(), "r0" | "r1" | "r2" | "r3")
+                                    && bb_lines[q + 2..].iter().all(|l| !mentions_reg(l, &rt)));
+                            if x_dead && rt_dead {
+                                bb_lines[p] = format!("    str {ra}, {addr_y}");
+                                bb_lines.remove(q + 1);
+                                bb_lines.remove(q);
+                                changed_coal = true;
+                                break 'outer;
+                            }
+                        }
+                        if let Some((mmn, _, _, moff)) = parse_frame_r9_mem(&bb_lines[q]) {
+                            let mw = mem_width(mmn);
+                            if moff < off_x + 4 && off_x < moff + mw {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for l in bb_lines {
+                out.push_str(&l);
+                out.push('\n');
+            }
+        }
+    };
+
+    for i in 0..n {
+        if i > start && lines[i].trim().starts_with("// fn ") {
+            flush_chunk(&lines[start..i], &mut out);
+            start = i;
+        }
+    }
+    if start < n {
+        flush_chunk(&lines[start..n], &mut out);
+    }
+    out
 }

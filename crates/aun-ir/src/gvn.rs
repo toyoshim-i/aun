@@ -5,6 +5,7 @@ use crate::cfg::Cfg;
 use crate::opt::{apply_val_remap, truncate_int};
 use crate::sccp::ConstVal;
 use crate::ssa::simplify_trivial_phis;
+use crate::{ArithMode, Terminator};
 use crate::{BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, ValueId};
 use std::collections::{HashMap, HashSet};
 
@@ -189,11 +190,174 @@ fn try_algebraic_identity(
     None
 }
 
+/// Reassociates chained constant integer additions `Add(Add(x, c1), c2) -> Add(x, c1 + c2)`
+/// within `func` (#333). Sound for `Wrapping` unconditionally, and for `Checked` whenever
+/// `c1 >= 0 && c2 >= 0` and `c1 + c2` fits in the non-negative range of the integer type.
+fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
+    let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt {
+                dst,
+                ty: IrType::Int(it),
+                val,
+            } = inst
+            {
+                const_ints.insert(*dst, (*it, truncate_int(*val, *it)));
+            }
+            inst.for_each_use(|u| {
+                *use_counts.entry(u).or_default() += 1;
+            });
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                *use_counts.entry(cond).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+    if const_ints.is_empty() {
+        return false;
+    }
+
+    let max_pos = |it: IntType| -> i64 {
+        match it {
+            IntType::U8 => i64::from(u8::MAX),
+            IntType::U16 => i64::from(u16::MAX),
+            IntType::U32 => i64::from(u32::MAX),
+            IntType::I8 => i64::from(i8::MAX),
+            IntType::I16 => i64::from(i16::MAX),
+            IntType::I32 => i64::from(i32::MAX),
+        }
+    };
+
+    // Maps `dst -> (base, it, c, mode, bb_idx, new_insts_idx)`
+    let mut add_defs: HashMap<ValueId, (ValueId, IntType, i64, ArithMode, usize, usize)> =
+        HashMap::new();
+    let mut changed = false;
+    let mut next_val = func.next_val;
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let mut new_insts = Vec::with_capacity(bb.insts.len());
+        let mut dropped: Vec<bool> = Vec::with_capacity(bb.insts.len());
+        for inst in std::mem::take(&mut bb.insts) {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                mode,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                site_id,
+            } = inst
+            {
+                let pair = const_ints
+                    .get(&rhs)
+                    .filter(|&&(cit, _)| cit == it)
+                    .map(|&(_, c)| (lhs, c))
+                    .or_else(|| {
+                        const_ints
+                            .get(&lhs)
+                            .filter(|&&(cit, _)| cit == it)
+                            .map(|&(_, c)| (rhs, c))
+                    });
+                if let Some((mid, c2)) = pair {
+                    if let Some(&(base, it1, c1, mode1, mid_bi, mid_idx)) = add_defs.get(&mid)
+                        && it1 == it
+                        && mode1 == mode
+                    {
+                        let combined = match mode {
+                            ArithMode::Wrapping => Some(truncate_int(c1.wrapping_add(c2), it)),
+                            ArithMode::Checked => {
+                                if c1 >= 0 && c2 >= 0 {
+                                    c1.checked_add(c2).filter(|&s| s <= max_pos(it))
+                                } else {
+                                    None
+                                }
+                            }
+                            ArithMode::Saturating => None,
+                        };
+                        if let Some(sum) = combined {
+                            // If `mid` has no other uses and is in the same BB with no intervening
+                            // calls/stores, `dst`'s overflow check strictly subsumes `mid`'s, so
+                            // drop `mid` directly (even for `Checked` arithmetic).
+                            if mid_bi == bi
+                                && use_counts.get(&mid).copied().unwrap_or(0) == 1
+                                && !new_insts[mid_idx + 1..].iter().any(|m| {
+                                    matches!(
+                                        m,
+                                        IrInst::StorePtr { .. }
+                                            | IrInst::StoreLocal { .. }
+                                            | IrInst::Call { .. }
+                                            | IrInst::ExternCall { .. }
+                                            | IrInst::CallIndirect { .. }
+                                            | IrInst::InlineAsm { .. }
+                                            | IrInst::Assert { .. }
+                                            | IrInst::Check { .. }
+                                    )
+                                })
+                            {
+                                dropped[mid_idx] = true;
+                            }
+                            let c_vid = next_val;
+                            next_val += 1;
+                            const_ints.insert(c_vid, (it, sum));
+                            new_insts.push(IrInst::ConstInt {
+                                dst: c_vid,
+                                ty: IrType::Int(it),
+                                val: sum,
+                            });
+                            dropped.push(false);
+                            let dst_idx = new_insts.len();
+                            new_insts.push(IrInst::BinOp {
+                                dst,
+                                op: IrBinOp::Add,
+                                mode,
+                                ty: IrType::Int(it),
+                                lhs: base,
+                                rhs: c_vid,
+                                site_id,
+                            });
+                            dropped.push(false);
+                            add_defs.insert(dst, (base, it, sum, mode, bi, dst_idx));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    let dst_idx = new_insts.len();
+                    add_defs.insert(dst, (mid, it, c2, mode, bi, dst_idx));
+                }
+                new_insts.push(IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    mode,
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    site_id,
+                });
+                dropped.push(false);
+            } else {
+                new_insts.push(inst);
+                dropped.push(false);
+            }
+        }
+        bb.insts = new_insts
+            .into_iter()
+            .zip(dropped)
+            .filter_map(|(inst, d)| (!d).then_some(inst))
+            .collect();
+    }
+    func.next_val = next_val;
+    changed
+}
+
 /// Runs scoped dominator-tree Global Value Numbering / CSE on `func`.
 pub fn gvn(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
+    let reassociated = fold_chained_const_adds(func);
 
     let cfg = Cfg::build(func);
     let Some(entry_id) = cfg.entry_block() else {
@@ -608,7 +772,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
     let drops = ctx.drops;
     let remap = ctx.remap;
     if !changed {
-        return false;
+        return reassociated;
     }
 
     for bb in &mut func.blocks {

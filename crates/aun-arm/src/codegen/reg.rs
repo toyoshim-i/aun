@@ -1607,13 +1607,123 @@ impl<'a> Codegen<'a> {
     /// Computes function-wide known upper-bit extension facts (`ValExt`) for SSA values so
     /// cross-block register reads (`fn_val_regs` / `alias_to_fn_reg`) and intra-block binops
     /// can elide redundant `uxth`/`uxtb` instructions on values already proven `<= 0xFFFF` or
-    /// `<= 0xFF` (including through `ubfx`/`BitAnd`, unsigned `Shr`, and small `Add`) (#316, #319).
+    /// `<= 0xFF` (including through `ubfx`/`BitAnd`, unsigned `Shr`, small `Add`, and bounded
+    /// `u8`/`u16` loop induction `Phi`s) (#316, #319, #334).
     pub(super) fn compute_fn_val_ext(&self, func: &IrFunction) -> HashMap<ValueId, ValExt> {
         let bits_u64 = |v: u64| -> u8 { (64 - v.leading_zeros()) as u8 };
+        // Pre-collect small constant-step self-increments (`v = Add(x, c)`) and unsigned
+        // header bounds (`x < bound` or `x <= bound`) so bounded `u8`/`u16` loop induction
+        // `Phi`s are proven zero-extended without wraparound (#334).
+        let mut inc_of: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut upper_bound: HashMap<ValueId, u32> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                if let IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                    && !super::is_signed_ty(ty)
+                {
+                    if let Some(&(c, _)) = self.fn_consts.get(rhs) {
+                        inc_of.insert(*dst, (*lhs, c));
+                    } else if let Some(&(c, _)) = self.fn_consts.get(lhs) {
+                        inc_of.insert(*dst, (*rhs, c));
+                    }
+                }
+                if let IrInst::BinOp {
+                    op: op @ (IrBinOp::Lt | IrBinOp::Le),
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                    && !super::is_signed_ty(ty)
+                    && let Some(&(b, _)) = self.fn_consts.get(rhs)
+                {
+                    let max_in_body = if *op == IrBinOp::Lt {
+                        b.saturating_sub(1)
+                    } else {
+                        b
+                    };
+                    upper_bound
+                        .entry(*lhs)
+                        .and_modify(|cur| *cur = (*cur).min(max_in_body))
+                        .or_insert(max_in_body);
+                }
+            }
+        }
+        // Also collect `LoadLocal` -> `slot` and `StoreLocal`s for `fn_slot_regs` locals
+        // (after `destruct_ssa`, loop induction variables live in `fn_slot_regs` slots) (#334).
+        let mut load_slot_of: HashMap<ValueId, u32> = HashMap::new();
+        let mut slot_stores: HashMap<u32, Vec<ValueId>> = HashMap::new();
+        let mut slot_upper_bound: HashMap<u32, u32> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        load_slot_of.insert(*dst, *slot);
+                    }
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        slot_stores.entry(*slot).or_default().push(*val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (&v, &ub) in &upper_bound {
+            if let Some(&slot) = load_slot_of.get(&v) {
+                slot_upper_bound
+                    .entry(slot)
+                    .and_modify(|cur| *cur = (*cur).min(ub))
+                    .or_insert(ub);
+            }
+        }
+        let mut slot_max_bits: HashMap<u32, u8> = HashMap::new();
         let mut max_bits: HashMap<ValueId, u8> = HashMap::new();
         let mut out: HashMap<ValueId, ValExt> = HashMap::new();
         for _ in 0..4 {
             let mut changed = false;
+            // Propagate known bit-widths to `fn_slot_regs` local slots (including bounded
+            // `u8`/`u16` induction variables whose self-increment `Add(LoadLocal(slot), c)`
+            // stays within `ty_max` under the loop header bound).
+            for (&slot, vals) in &slot_stores {
+                if (slot as usize) < func.param_count
+                    || !self.fn_slot_regs.contains_key(&slot)
+                    || vals.is_empty()
+                {
+                    continue;
+                }
+                let ty = &func.locals[slot as usize].ty;
+                let sz = type_size(self.program, ty);
+                let unsigned_narrow = !super::is_signed_ty(ty) && matches!(sz, 1 | 2);
+                let ty_max = if sz == 1 { 255u32 } else { 65535u32 };
+                let mut max_in = 0u8;
+                let mut all_known = true;
+                for &v in vals {
+                    if let Some(&b) = max_bits.get(&v) {
+                        max_in = max_in.max(b);
+                    } else if unsigned_narrow
+                        && let Some(&(base, step)) = inc_of.get(&v)
+                        && load_slot_of.get(&base) == Some(&slot)
+                        && let Some(&ub) = slot_upper_bound.get(&slot)
+                        && let Some(max_after) = ub.checked_add(step)
+                        && max_after <= ty_max
+                    {
+                        max_in = max_in.max(bits_u64(u64::from(max_after)));
+                    } else {
+                        all_known = false;
+                        break;
+                    }
+                }
+                if all_known && slot_max_bits.get(&slot).copied() != Some(max_in) {
+                    slot_max_bits.insert(slot, max_in);
+                    changed = true;
+                }
+            }
             for blk in &func.blocks {
                 for inst in &blk.insts {
                     let mut mb: Option<(ValueId, u8)> = None;
@@ -1642,15 +1752,17 @@ impl<'a> Codegen<'a> {
                             }
                             next = Some((*dst, ValExt::from_load(sz, signed)));
                         }
-                        IrInst::LoadLocal { dst, slot, ty }
-                            if !self.fn_slot_regs.contains_key(slot) =>
-                        {
-                            let sz = type_size(self.program, ty);
-                            let signed = super::is_signed_ty(ty);
-                            if !signed && matches!(sz, 1 | 2) {
-                                mb = Some((*dst, (sz * 8) as u8));
+                        IrInst::LoadLocal { dst, slot, ty } => {
+                            if !self.fn_slot_regs.contains_key(slot) {
+                                let sz = type_size(self.program, ty);
+                                let signed = super::is_signed_ty(ty);
+                                if !signed && matches!(sz, 1 | 2) {
+                                    mb = Some((*dst, (sz * 8) as u8));
+                                }
+                                next = Some((*dst, ValExt::from_load(sz, signed)));
+                            } else if let Some(&sb) = slot_max_bits.get(slot) {
+                                mb = Some((*dst, sb));
                             }
-                            next = Some((*dst, ValExt::from_load(sz, signed)));
                         }
                         IrInst::BinOp {
                             dst,
@@ -1736,12 +1848,23 @@ impl<'a> Codegen<'a> {
                                 next = out.get(val).copied().map(|e| (*dst, e));
                             }
                         }
-                        IrInst::Phi { dst, incoming, .. } if !incoming.is_empty() => {
+                        IrInst::Phi { dst, ty, incoming } if !incoming.is_empty() => {
+                            let sz = type_size(self.program, ty);
+                            let unsigned_narrow = !super::is_signed_ty(ty) && matches!(sz, 1 | 2);
+                            let ty_max = if sz == 1 { 255u32 } else { 65535u32 };
                             let mut max_in = 0u8;
                             let mut all_known = true;
                             for &(_, v) in incoming {
                                 if let Some(&b) = max_bits.get(&v) {
                                     max_in = max_in.max(b);
+                                } else if unsigned_narrow
+                                    && let Some(&(base, step)) = inc_of.get(&v)
+                                    && base == *dst
+                                    && let Some(&ub) = upper_bound.get(dst)
+                                    && let Some(max_after) = ub.checked_add(step)
+                                    && max_after <= ty_max
+                                {
+                                    max_in = max_in.max(bits_u64(u64::from(max_after)));
                                 } else {
                                     all_known = false;
                                     break;

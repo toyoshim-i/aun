@@ -626,7 +626,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let it = if_convert_it_clamps(&merged);
     let sat2 = collapse_it_sat_clamps(&it);
     let cse = crate::peephole_dsp::cse_frame_loads(&sat2);
-    let dead_cleaned = eliminate_dead_frame_stores(&cse);
+    let dead_cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
     let rot = rotate_countdown_loops_arm(&phi_folded);
     let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
@@ -1545,84 +1545,6 @@ fn is_caller_saved_temp(reg: &str) -> bool {
     matches!(reg, "r0" | "r1" | "r2" | "r3")
 }
 
-/// Eliminates dead Uchiguri frame stores (`str`/`strb`/`strh rX, [r9, #off]`).
-/// In call-free functions without `r9` address escapes, any un-loaded `[r9, #off]` store is dead
-/// (#297). In functions that call other functions, stores to this function's strictly private SSA
-/// spill range (`[r9_vals: lo..hi]`) that are never loaded in the function are also dead
-/// (#328, #330, #331), because callee overflow args live in the callee's disjoint frame.
-fn eliminate_dead_frame_stores(asm: &str) -> String {
-    fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
-        let rest = line.split("[r9_vals: ").nth(1)?;
-        let inner = rest.strip_suffix(']')?;
-        let (lo_s, hi_s) = inner.split_once("..")?;
-        Some((lo_s.parse().ok()?, hi_s.parse().ok()?))
-    }
-    fn parse_r9_off(addr: &str) -> Option<u32> {
-        addr.strip_prefix("[r9, #")
-            .and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| s.parse::<u32>().ok())
-    }
-
-    let lines: Vec<&str> = asm.lines().collect();
-    let mut out = String::with_capacity(asm.len());
-    let mut start = 0usize;
-    let n = lines.len();
-
-    let flush_chunk = |chunk: &[&str], out: &mut String| {
-        let priv_val_range = chunk.first().and_then(|l| parse_r9_vals_range(l.trim()));
-        let mut has_call = false;
-        let mut has_r9_escape = false;
-        let mut loaded_slots: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for &l in chunk {
-            let t = l.trim();
-            if t.starts_with("//") || t.starts_with('@') {
-                continue;
-            }
-            if t.starts_with("bl ") || t.starts_with("blx ") {
-                has_call = true;
-            } else if t.contains("r9")
-                && parse_frame_mem(l).is_none()
-                && !t.starts_with("movw r9,")
-                && !t.starts_with("movt r9,")
-            {
-                has_r9_escape = true;
-            }
-            if let Some((mn, _, addr)) = parse_frame_mem(l)
-                && matches!(mn, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh")
-            {
-                loaded_slots.insert(addr);
-            }
-        }
-        for &l in chunk {
-            if let Some((mn, _, addr)) = parse_frame_mem(l)
-                && matches!(mn, "str" | "strb" | "strh")
-                && !loaded_slots.contains(addr)
-            {
-                let can_drop = match priv_val_range {
-                    Some((lo, hi)) => parse_r9_off(addr).is_some_and(|off| off >= lo && off < hi),
-                    None => !has_call && !has_r9_escape,
-                };
-                if can_drop {
-                    continue;
-                }
-            }
-            out.push_str(l);
-            out.push('\n');
-        }
-    };
-
-    for i in 0..n {
-        if i > start && lines[i].trim().starts_with("// fn ") {
-            flush_chunk(&lines[start..i], &mut out);
-            start = i;
-        }
-    }
-    if start < n {
-        flush_chunk(&lines[start..n], &mut out);
-    }
-    out
-}
-
 /// Folds `add/sub rT, rD, #imm` followed by trailing phi-copy `mov`s (including `mov rD, rT`)
 /// before an unconditional branch `b L` into in-place `add/sub rD, rD, #imm` (#297).
 fn fold_in_place_phi_add_sub(asm: &str) -> String {
@@ -2328,7 +2250,10 @@ __f__bb12:\n\
             "issue #302: expected zero mov ping-pong:\n{opt}"
         );
         assert!(
-            opt.contains("add r3, r3, #1") && opt.contains("ldrb r3, [r1, r3]"),
+            (opt.contains("add r3, r3, #1") || opt.contains("lsr r0, r0, #13"))
+                && opt.contains("ldrb r3, [r1, r3]")
+                && !opt.contains("mov r0, r3")
+                && !opt.contains("mov r3, r0"),
             "issue #302: expected dead mov forwarding in bb9:\n{opt}"
         );
     }
@@ -2401,6 +2326,83 @@ __reverb_step_0__bb1:\n\
         assert!(
             opt.contains("smlawb r3, r12, r5, r4"),
             "issue #328: expected smulwb+add -> smlawb fusion before internal __bb label:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues335_to_339_cfg_dse_coalesce_retarget_and_spin_loop() {
+        let asm = "\
+// fn svf_and_mix [r9_vals: 180..400]
+__svf_and_mix_0__bb5:\n\
+    ldr r3, [r9, #360]\n\
+    smulwb r0, r12, r5\n\
+    mov r1, r0\n\
+    add r3, r3, r1\n\
+    str r3, [r2, #0]\n\
+    ldr r0, [r9, #356]\n\
+    uxth r3, r6\n\
+    mov r6, r3\n\
+    ubfx r3, r4, #0, #15\n\
+    mov r7, r3\n\
+    b __svf_and_mix_0__bb17\n\
+__svf_and_mix_0__bb17:\n\
+    asr r3, r10, #8\n\
+    str r3, [r9, #360]\n\
+    mov r0, r3\n\
+    ssat r0, #16, r0\n\
+    mov r3, r0\n\
+    strh r3, [r8, #0]\n\
+    pop {r4, r5, r6, r7, pc}\n\
+// fn catmull_bb45 [r9_vals: 180..320]
+__catmull_bb45_1__bb45:\n\
+    ldrsh r0, [r12, #2]\n\
+    str r0, [r9, #192]\n\
+    str r3, [r9, #184]\n\
+    ldrsh r3, [r12, #6]\n\
+    ldr r0, [r9, #192]\n\
+    str r0, [r9, #184]\n\
+    str r3, [r9, #192]\n\
+__catmull_bb45_1__bb43:\n\
+    ldr r3, [r9, #184]\n\
+    ldr r12, [r9, #192]\n\
+    add r0, r3, r12\n\
+    pop {pc}\n\
+// fn spin_poll [r9_vals: 0..0]
+__spin_poll_2__bb5:\n\
+    ldr r3, [r4, #0]\n\
+    tst r3, #256\n\
+    beq __spin_poll_2__bb4\n\
+    b __spin_poll_2__bb5\n\
+__spin_poll_2__bb6:\n\
+    movs r0, #1\n\
+    pop {pc}\n\
+__spin_poll_2__bb4:\n\
+    movs r0, #0\n\
+    pop {pc}\n";
+        let opt = peephole_arm(asm);
+        assert!(
+            opt.contains("smlawb r3, r12, r5, r3"),
+            "issue #335: expected smulwb+mov+add -> smlawb:\n{opt}"
+        );
+        assert!(
+            !opt.contains("str r3, [r9, #360]")
+                && (opt.contains("ssat r0, #16, r10, asr #8")
+                    || opt.contains("ssat r3, #16, r10, asr #8")),
+            "issue #336: expected CFG DSE of reused [r9, #360] + ssat ..., asr #8:\n{opt}"
+        );
+        assert!(
+            !opt.contains("str r3, [r9, #184]")
+                && !opt.contains("ldr r0, [r9, #192]")
+                && opt.contains("str r0, [r9, #184]"),
+            "issue #337: expected dead str #184 dropped and #192->#184 copy coalesced:\n{opt}"
+        );
+        assert!(
+            opt.contains("uxth r6, r6") && opt.contains("ubfx r7, r4, #0, #15"),
+            "issue #338: expected direct destination retargeting for uxth/ubfx:\n{opt}"
+        );
+        assert!(
+            opt.contains("bne __spin_poll_2__bb5"),
+            "issue #339: expected inverted self-loop bne __spin_poll_2__bb5:\n{opt}"
         );
     }
 }
