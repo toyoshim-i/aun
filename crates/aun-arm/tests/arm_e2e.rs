@@ -2405,8 +2405,13 @@ fn rp2350_e2e_issues348_to_350_arm_p1_wave() {
             stack Msp      @ 0x20081000..0x20081FFF;
         }
 
-        static mut OUT: [u32; 4] @ 0x20012A00;
+        static mut OUT: [u32; 5] @ 0x20012A00;
         static mut VOICE_OSC: [i16; 16] = [10, 20, 30, 40, -10, -20, 5, 15, 0, 0, 0, 0, 0, 0, 0, 0];
+        static mut PREV_Y: [i16; 16] = [0; 16];
+        static mut BUS_L: [i32; 16] = [0; 16];
+        static mut BUS_R: [i32; 16] = [0; 16];
+        static mut BUS_C: [i32; 16] = [0; 16];
+        static mut BUS_S: [i32; 16] = [0; 16];
 
         // #348: two-step `if / else if` SDM clamp
         #[inline(never)]
@@ -2436,12 +2441,31 @@ fn rp2350_e2e_issues348_to_350_arm_p1_wave() {
             sum
         }
 
+        // #356: 6-array loop (> MAX_OSR_PTRS_PER_LOOP=3) must keep integer IV `i` intact!
+        #[inline(never)]
+        fn mix_six_arrays(len: u32, flag: u32) -> i32 {
+            let mut i: u32 = 0;
+            while i < len {
+                let x = VOICE_OSC[i] as i32;
+                PREV_Y[i] = x as i16;
+                BUS_L[i] = BUS_L[i] +% x;
+                BUS_R[i] = BUS_R[i] +% x;
+                BUS_C[i] = BUS_C[i] +% x;
+                if flag != 0u32 {
+                    BUS_S[i] = BUS_S[i] +% x;
+                }
+                i = i +% 1u32;
+            }
+            BUS_L[0] +% BUS_S[1] +% (PREV_Y[2] as i32)
+        }
+
         pub fn main() {
             let mut acc: i32 = 0;
             OUT[0] = sdm_else_if_clamp(-10i32) as u32;
             OUT[1] = sdm_else_if_clamp(50i32) as u32;
             OUT[2] = sdm_else_if_clamp(999i32) as u32;
             OUT[3] = svf_scan(&mut acc, 8u32, 4i32) as u32;
+            OUT[4] = mix_six_arrays(8u32, 1u32) as u32;
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front-end compile #348-#350");
@@ -2470,4 +2494,6 @@ fn rp2350_e2e_issues348_to_350_arm_p1_wave() {
     assert_eq!(vm.read32(0x2001_2A08), 123);
     // (10+20+30+40-10-20+5+15) * 4 / 2 = 90 * 2 = 180
     assert_eq!(vm.read32(0x2001_2A0C), 180);
+    // VOICE_OSC after svf_scan: [20, 40, 60, ...]; BUS_L[0]+BUS_S[1]+PREV_Y[2] = 20+40+60 = 120
+    assert_eq!(vm.read32(0x2001_2A10), 120);
 }

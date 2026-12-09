@@ -364,11 +364,15 @@ fn iv_body_loads_only_osr(
         IrInst::StoreLocal { val, .. } => *val,
         _ => return false,
     };
-    let mut iv_loads_in_body: Vec<(BlockId, ValueId)> = Vec::new();
+    let hdr_cond = match func.blocks[bb_idx_map[&header]].term {
+        Terminator::Branch { cond, .. } => Some(cond),
+        _ => None,
+    };
+    // Collect ALL `LoadLocal(iv_slot)` across `body` INCLUDING `header` (#356): on targets
+    // with `demote_cross_block_ssa == false` (ARM), body blocks reuse the header's `LoadLocal`
+    // directly across blocks without emitting their own `LoadLocal`.
+    let mut iv_vals: HashSet<ValueId> = HashSet::new();
     for &bid in body {
-        if bid == header {
-            continue;
-        }
         let Some(&bi) = bb_idx_map.get(&bid) else {
             continue;
         };
@@ -376,34 +380,73 @@ fn iv_body_loads_only_osr(
             if let IrInst::LoadLocal { dst, slot, .. } = inst
                 && *slot == iv_slot
             {
-                iv_loads_in_body.push((bid, *dst));
+                iv_vals.insert(*dst);
             }
         }
     }
-    for (lbid, lval) in iv_loads_in_body {
-        for &bid in body {
-            let Some(&bi) = bb_idx_map.get(&bid) else {
+    // Also track widening casts of `iv_vals` inside `body` (e.g. `u8 -> u16` / `u16 -> u32`).
+    let mut cast_vals: HashSet<ValueId> = HashSet::new();
+    for &bid in body {
+        let Some(&bi) = bb_idx_map.get(&bid) else {
+            continue;
+        };
+        for inst in &func.blocks[bi].insts {
+            if let IrInst::Cast {
+                dst,
+                val,
+                from_ty: IrType::Int(IntType::U8 | IntType::U16),
+                to_ty: IrType::Int(IntType::U16 | IntType::U32),
+            } = inst
+                && iv_vals.contains(val)
+            {
+                cast_vals.insert(*dst);
+            }
+        }
+    }
+    // Check EVERY block in `func` (not just `body`) so cross-block SSA uses in post-loop exits
+    // or non-rewritten array accesses (dropped by `MAX_OSR_PTRS_PER_LOOP`) are never missed (#356).
+    for bb in &func.blocks {
+        let bid = bb.id;
+        if matches!(
+            bb.term,
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                if iv_vals.contains(&v) || cast_vals.contains(&v)
+        ) {
+            return false;
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let uses_iv = iv_vals.iter().any(|&v| inst.uses_val(v));
+            let uses_cast = cast_vals.iter().any(|&v| inst.uses_val(v));
+            if !uses_iv && !uses_cast {
                 continue;
-            };
-            let bb = &func.blocks[bi];
-            if matches!(
-                bb.term,
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == lval
-            ) {
-                return false;
             }
-            for (ii, inst) in bb.insts.iter().enumerate() {
-                if !inst.uses_val(lval) {
+            if uses_iv && !uses_cast {
+                if let Some(d) = inst.dst()
+                    && cast_vals.contains(&d)
+                {
                     continue;
                 }
-                if bid == latch && inst.dst() == Some(latch_add_val) && lbid == latch {
+                if bid == header
+                    && hdr_cond.is_some()
+                    && inst.dst() == hdr_cond
+                    && matches!(
+                        inst,
+                        IrInst::BinOp {
+                            op: IrBinOp::Lt,
+                            ..
+                        }
+                    )
+                {
                     continue;
                 }
-                if group_site_set.contains(&(bid, ii)) {
+                if bid == latch && inst.dst() == Some(latch_add_val) {
                     continue;
                 }
-                return false;
             }
+            if group_site_set.contains(&(bid, ii)) {
+                continue;
+            }
+            return false;
         }
     }
     true
@@ -985,7 +1028,6 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             .any(|l| matches!(l.ty, IrType::Ref { .. }));
         let multi_osr_groups = groups.len() >= 2;
         let mut dead_u8_ivs: HashSet<SlotId> = HashSet::new();
-        let mut end_ptr_elig_ivs: HashSet<SlotId> = HashSet::new();
         groups.retain(|g| {
             if is_aligned256_u8_global(g) {
                 return false;
@@ -998,9 +1040,6 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U8))
             {
                 dead_u8_ivs.insert(g.iv_slot);
-            }
-            if pointer_bytes >= 4 && g.step == 1 && dead && !iv_read_after_loop(g.iv_slot) {
-                end_ptr_elig_ivs.insert(g.iv_slot);
             }
             // A single-site 2-byte static/ROM table lookup when the IV stays live and IX is
             // contested would spill its pointer IV to RAM (`ld hl,(slot); inc hl; inc hl;
@@ -1022,6 +1061,31 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
         });
         if groups.is_empty() {
             continue;
+        }
+        // Recompute the exact set of rewritten sites AFTER `groups.retain` so `end_ptr_elig_ivs`
+        // only marks an IV dead if EVERY use of that IV is actually rewritten (#356).
+        let final_site_set: HashSet<(BlockId, usize)> = groups
+            .iter()
+            .flat_map(|g| g.sites.iter().map(|&(bid, ii, _, _)| (bid, ii)))
+            .collect();
+        let mut end_ptr_elig_ivs: HashSet<SlotId> = HashSet::new();
+        if pointer_bytes >= 4 && !has_inner_loop && !has_call {
+            for g in &groups {
+                if g.step == 1
+                    && !iv_read_after_loop(g.iv_slot)
+                    && iv_body_loads_only_osr(
+                        func,
+                        &bb_idx_map,
+                        (header, latch),
+                        &body,
+                        g.iv_slot,
+                        &iv_candidates,
+                        &final_site_set,
+                    )
+                {
+                    end_ptr_elig_ivs.insert(g.iv_slot);
+                }
+            }
         }
 
         let u16t = match pointer_bytes {
@@ -1378,8 +1442,9 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                 rhs: scaled_lim,
                                 site_id: 0,
                             });
+                            let hdr_ptr_v = alloc_val();
                             func.blocks[hdr_idx].insts[ld_ii] = IrInst::LoadLocal {
-                                dst: iv_v,
+                                dst: hdr_ptr_v,
                                 slot: ptr_slot,
                                 ty: u16t.clone(),
                             };
@@ -1388,7 +1453,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                 op: IrBinOp::Lt,
                                 mode: ArithMode::Wrapping,
                                 ty: u16t.clone(),
-                                lhs: iv_v,
+                                lhs: hdr_ptr_v,
                                 rhs: end_ptr,
                                 site_id: 0,
                             };
