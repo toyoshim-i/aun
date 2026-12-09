@@ -247,7 +247,7 @@ fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
 }
 
 fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth: u8) -> bool {
-    if depth > 2 {
+    if depth > 3 {
         return false;
     }
     let pair = pair_for_reg(reg);
@@ -264,10 +264,15 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
             j += 1;
             continue;
         }
-        steps += 1;
-        if t.ends_with(':') || t.starts_with('.') {
+        // Labels are fallthrough no-ops (#340.3); directives stop scanning.
+        if t.ends_with(':') {
+            j += 1;
+            continue;
+        }
+        if t.starts_with('.') {
             return false;
         }
+        steps += 1;
         if is_trimmed_inst(t, "xor a") {
             if reg == "a" {
                 return true;
@@ -329,6 +334,12 @@ fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth
         }
         if let Some((mn, rest)) = t.split_once(' ') {
             let op = rest.trim();
+            if mn == "call" && !op.contains(',') {
+                // Local module callee (#340.2): if the callee immediately overwrites `reg`
+                // before reading it, `reg` is dead at the call site.
+                return find_label_idx(lines, op)
+                    .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+            }
             if matches!(mn, "djnz" | "call" | "rst") {
                 return false;
             }
@@ -757,6 +768,246 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     )
 }
 
+/// Returns `true` if Z80 instruction line `t` reads or writes `h`, `l`, `hl`, or `(hl)`,
+/// or is a control-flow / call / label / directive barrier.
+fn line_touches_hl_or_barrier(t: &str) -> bool {
+    if t.is_empty() || t.starts_with(';') {
+        return false;
+    }
+    if t.ends_with(':') || t.starts_with('.') {
+        return true;
+    }
+    let (mn, rest) = match t.split_once(' ') {
+        Some((m, r)) => (m, r.trim()),
+        None => (t, ""),
+    };
+    if matches!(
+        mn,
+        "jp" | "jr"
+            | "djnz"
+            | "call"
+            | "rst"
+            | "ret"
+            | "reti"
+            | "retn"
+            | "ex"
+            | "exx"
+            | "ldir"
+            | "lddr"
+            | "ldi"
+            | "ldd"
+            | "cpir"
+            | "cpdr"
+            | "cpi"
+            | "cpd"
+    ) {
+        return true;
+    }
+    // Check if any register token in `rest` is `h`, `l`, or `hl`.
+    rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| matches!(tok, "h" | "l" | "hl"))
+}
+
+/// Shares an `HL` base pointer (`ld hl, base` + `inc hl`/`dec hl`) across consecutive
+/// static 8-bit loads/stores within `±2` bytes of each other in an `HL`-free span when
+/// strictly smaller in encoded bytes (#342).
+pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
+    let raw: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    let n = raw.len();
+    if n < 3 {
+        return (
+            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
+            false,
+        );
+    }
+
+    #[derive(Clone)]
+    enum AccessKind {
+        LoadA,
+        StoreA,
+        StoreImm(usize, String), // (ld_imm_idx, imm_str)
+    }
+    #[derive(Clone)]
+    struct Access {
+        inst_idx: usize,
+        sym: String,
+        off: u16,
+        raw_inner: String,
+        kind: AccessKind,
+    }
+
+    let mut inserts_before: std::collections::HashMap<usize, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut replace_line: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
+    let mut changed = false;
+
+    let mut pos = 0usize;
+    while pos < n {
+        // Find maximal `HL`-free / barrier-free span `[span_start .. span_end)`.
+        while pos < n && line_touches_hl_or_barrier(raw[pos].trim()) {
+            pos += 1;
+        }
+        let span_start = pos;
+        while pos < n && !line_touches_hl_or_barrier(raw[pos].trim()) {
+            pos += 1;
+        }
+        let span_end = pos;
+        if span_end <= span_start + 1 {
+            continue;
+        }
+
+        // Collect static 8-bit accesses in `[span_start .. span_end)`.
+        let mut accesses: Vec<Access> = Vec::new();
+        let mut k = span_start;
+        while k < span_end {
+            if let Some(("a", addr)) = parse_ld_pair(&raw[k])
+                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
+            {
+                accesses.push(Access {
+                    inst_idx: k,
+                    sym,
+                    off,
+                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
+                    kind: AccessKind::LoadA,
+                });
+                k += 1;
+                continue;
+            }
+            if k + 1 < span_end
+                && let Some(("a", imm_s)) = parse_ld_pair(&raw[k])
+                && parse_u8_imm(imm_s).is_some()
+                && let Some((addr, "a")) = parse_ld_pair(&raw[k + 1])
+                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
+                && is_reg8_dead_forward(&raw, k + 2, "a")
+            {
+                accesses.push(Access {
+                    inst_idx: k + 1,
+                    sym,
+                    off,
+                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
+                    kind: AccessKind::StoreImm(k, imm_s.to_string()),
+                });
+                k += 2;
+                continue;
+            }
+            if let Some((addr, "a")) = parse_ld_pair(&raw[k])
+                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
+            {
+                accesses.push(Access {
+                    inst_idx: k,
+                    sym,
+                    off,
+                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
+                    kind: AccessKind::StoreA,
+                });
+            }
+            k += 1;
+        }
+
+        // Partition accesses into contiguous runs with same `sym` and `|delta| <= 2`.
+        let mut r = 0usize;
+        while r < accesses.len() {
+            let mut end = r + 1;
+            while end < accesses.len()
+                && accesses[end].sym == accesses[end - 1].sym
+                && (i32::from(accesses[end].off) - i32::from(accesses[end - 1].off)).abs() <= 2
+            {
+                end += 1;
+            }
+            let run = &accesses[r..end];
+            if run.len() >= 2 {
+                let mut orig_bytes = 0usize;
+                let mut new_bytes = 3usize; // `ld hl, first`
+                for (ri, acc) in run.iter().enumerate() {
+                    if ri > 0 {
+                        new_bytes += (i32::from(acc.off) - i32::from(run[ri - 1].off))
+                            .unsigned_abs() as usize;
+                    }
+                    match &acc.kind {
+                        AccessKind::LoadA | AccessKind::StoreA => {
+                            orig_bytes += 3;
+                            new_bytes += 1;
+                        }
+                        AccessKind::StoreImm(_, _) => {
+                            orig_bytes += 5;
+                            new_bytes += 2;
+                        }
+                    }
+                }
+                let last_idx = run.last().unwrap().inst_idx;
+                if new_bytes < orig_bytes && is_hl_dead_forward(&raw, last_idx + 1) {
+                    let first = &run[0];
+                    let first_pos = match first.kind {
+                        AccessKind::StoreImm(ld_idx, _) => ld_idx,
+                        _ => first.inst_idx,
+                    };
+                    inserts_before
+                        .entry(first_pos)
+                        .or_default()
+                        .push(format!("    ld hl, {}", first.raw_inner));
+                    for (ri, acc) in run.iter().enumerate() {
+                        if ri > 0 {
+                            let delta = i32::from(acc.off) - i32::from(run[ri - 1].off);
+                            let step_inst = if delta > 0 {
+                                "    inc hl"
+                            } else {
+                                "    dec hl"
+                            };
+                            let target_pos = match acc.kind {
+                                AccessKind::StoreImm(ld_idx, _) => ld_idx,
+                                _ => acc.inst_idx,
+                            };
+                            for _ in 0..delta.abs() {
+                                inserts_before
+                                    .entry(target_pos)
+                                    .or_default()
+                                    .push(step_inst.to_string());
+                            }
+                        }
+                        match &acc.kind {
+                            AccessKind::LoadA => {
+                                replace_line.insert(acc.inst_idx, "    ld a, (hl)".to_string());
+                            }
+                            AccessKind::StoreA => {
+                                replace_line.insert(acc.inst_idx, "    ld (hl), a".to_string());
+                            }
+                            AccessKind::StoreImm(ld_idx, imm) => {
+                                replace_line.insert(*ld_idx, DELETED_LINE.to_string());
+                                replace_line.insert(acc.inst_idx, format!("    ld (hl), {imm}"));
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            r = end;
+        }
+    }
+
+    if !changed {
+        return (
+            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
+            false,
+        );
+    }
+
+    let mut out = Vec::with_capacity(n + 16);
+    for (idx, line) in raw.into_iter().enumerate() {
+        if let Some(ins) = inserts_before.remove(&idx) {
+            out.extend(ins);
+        }
+        if let Some(rep) = replace_line.remove(&idx) {
+            if rep != DELETED_LINE {
+                out.push(rep);
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    (LineBuffer::from(LirLine::parse_legacy_lines(&out)), true)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::peephole::optimize_asm;
@@ -921,6 +1172,64 @@ tvram_update_bb88:
         assert!(
             opt.contains("add a, e") && !opt.lines().any(|l| l.trim() == "ld d, e"),
             "issue #325.5: expected ld d, e; add a, d -> add a, e:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues340_342_fallthrough_label_commutable_cp_call_dead_hl_and_hl_sharing() {
+        let asm = "\
+tvram_update:
+    ld a, 0x24
+    ld (0xFE68), a
+    ld a, 0xE8
+    ld (0xFE69), a
+    ld a, 0x02
+    call helper_clobbers_hl
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+tvram_update_bb87:
+    ld d, 0x00
+    ld a, (0xF055)
+    ld b, a
+    ld a, (0xF056)
+    add a, b
+    ld b, a
+    ld a, (0xF057)
+    add a, b
+    ld b, a
+    ld a, (0xF058)
+    add a, b
+    ld hl, 0x0000
+    ret
+tvram_update_bb88:
+    ld d, 0x00
+    ld a, 0x00
+    ret
+helper_clobbers_hl:
+    ld hl, 0x1234
+    ret
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
+            "issue #340.2: expected #322 coalescing across local call that overwrites HL:\n{opt}"
+        );
+        assert!(
+            opt.contains("cp c\n    jr z, tvram_update_bb88")
+                || opt.contains("cp c\n        jr z, tvram_update_bb88"),
+            "issue #340.3: expected commutable cp across fallthrough label tvram_update_bb87:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld hl, 0xF055")
+                && opt.contains("ld a, (hl)")
+                && opt.contains("inc hl")
+                && !opt.contains("ld a, (0xF056)")
+                && !opt.contains("ld a, (0xF057)")
+                && !opt.contains("ld a, (0xF058)"),
+            "issue #342: expected HL base pointer sharing across 0xF055..0xF058:\n{opt}"
         );
     }
 }

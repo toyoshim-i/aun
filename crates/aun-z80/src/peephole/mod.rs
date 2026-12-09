@@ -173,6 +173,7 @@ fn optimize_lines(
     if !fn_private_ranges.is_empty() {
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
     }
+    let (lines, _) = size_peep::share_hl_static_base(&lines);
     lines.into_vec()
 }
 

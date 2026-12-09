@@ -100,12 +100,21 @@ fn mark_global_write(
 }
 
 /// Computes per-function maps of globals (and byte ranges within struct globals) that may
-/// be written (directly or transitively), plus a conservative `may_write_any` flag for
-/// unknown-pointer stores, `InlineAsm`, `ExternCall`, and `CallIndirect`.
-fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteRange>>, Vec<bool>) {
+/// be written (directly or transitively), plus:
+/// - `may_write_any_all`: true if a function may write any global (including private internal
+///   Aun statics) via unknown-pointer stores, `InlineAsm`, `CallIndirect`, or callback-capable
+///   `ExternCall`.
+/// - `may_write_any_public`: true if a function calls a `#[no_callback]` `ExternCall` (which
+///   may write extern/fixed-addr/public globals, but cannot know the address of unescaped
+///   private internal Aun statics unless passed as an argument) (#340).
+#[allow(clippy::type_complexity)]
+fn compute_global_mod_ref(
+    program: &IrProgram,
+) -> (Vec<HashMap<u32, GlobalWriteRange>>, Vec<bool>, Vec<bool>) {
     let n_fns = program.functions.len();
     let mut may_write: Vec<HashMap<u32, GlobalWriteRange>> = vec![HashMap::new(); n_fns];
-    let mut may_write_any = vec![false; n_fns];
+    let mut may_write_any_all = vec![false; n_fns];
+    let mut may_write_any_public = vec![false; n_fns];
     let mut call_edges: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
 
     for (fi, func) in program.functions.iter().enumerate() {
@@ -165,7 +174,8 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
             }
         }
 
-        let mut fn_any = false;
+        let mut fn_any_all = false;
+        let mut fn_any_pub = false;
         let mut mark_addr_write = |addr: ValueId, sz: u16, fn_any: &mut bool| {
             if let Some(&(g, off_opt)) = ptr_global.get(&addr) {
                 mark_global_write(&mut may_write[fi], g, off_opt, sz);
@@ -179,19 +189,19 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
                 match inst {
                     IrInst::StorePtr { addr, ty, .. } => {
                         let sz = program.type_size(ty);
-                        mark_addr_write(*addr, sz, &mut fn_any);
+                        mark_addr_write(*addr, sz, &mut fn_any_all);
                     }
                     IrInst::MemCopy { dst_addr, .. }
                     | IrInst::MemSet { dst_addr, .. }
                     | IrInst::MemFill { dst_addr, .. } => {
-                        mark_addr_write(*dst_addr, 0, &mut fn_any)
+                        mark_addr_write(*dst_addr, 0, &mut fn_any_all)
                     }
                     IrInst::StateTransition {
                         machine_id,
                         machine_addr,
                         ..
                     } => {
-                        mark_addr_write(*machine_addr, 0, &mut fn_any);
+                        mark_addr_write(*machine_addr, 0, &mut fn_any_all);
                         if let Some(mdef) = program.machines.get(*machine_id as usize) {
                             for st in &mdef.states {
                                 if let Some(ef) = st.on_exit {
@@ -204,10 +214,10 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
                         }
                     }
                     IrInst::PoolAlloc { pool_addr, .. } | IrInst::PoolFree { pool_addr, .. } => {
-                        mark_addr_write(*pool_addr, 0, &mut fn_any);
+                        mark_addr_write(*pool_addr, 0, &mut fn_any_all);
                     }
                     IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
-                        mark_addr_write(*queue_addr, 0, &mut fn_any);
+                        mark_addr_write(*queue_addr, 0, &mut fn_any_all);
                     }
                     IrInst::Call { func: callee, .. } => {
                         call_edges[fi].push(*callee as usize);
@@ -223,17 +233,37 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
                             }
                         }
                     }
-                    IrInst::ExternCall { .. }
-                    | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. } => {
-                        fn_any = true;
+                    IrInst::ExternCall {
+                        extern_fn, args, ..
+                    } => {
+                        let is_no_cb = program
+                            .externs
+                            .get(*extern_fn as usize)
+                            .is_some_and(|e| e.no_callback);
+                        if is_no_cb {
+                            fn_any_pub = true;
+                            for &a in args {
+                                if ptr_global.contains_key(&a) {
+                                    let mut dummy = false;
+                                    mark_addr_write(a, 0, &mut dummy);
+                                }
+                            }
+                        } else {
+                            fn_any_all = true;
+                        }
+                    }
+                    IrInst::CallIndirect { .. } | IrInst::InlineAsm { .. } => {
+                        fn_any_all = true;
                     }
                     _ => {}
                 }
             }
         }
-        if fn_any {
-            may_write_any[fi] = true;
+        if fn_any_all {
+            may_write_any_all[fi] = true;
+        }
+        if fn_any_pub || fn_any_all {
+            may_write_any_public[fi] = true;
         }
     }
 
@@ -245,11 +275,15 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
                 if callee >= n_fns || callee == fi {
                     continue;
                 }
-                if may_write_any[callee] && !may_write_any[fi] {
-                    may_write_any[fi] = true;
+                if may_write_any_all[callee] && !may_write_any_all[fi] {
+                    may_write_any_all[fi] = true;
                     changed = true;
                 }
-                if !may_write_any[fi] {
+                if may_write_any_public[callee] && !may_write_any_public[fi] {
+                    may_write_any_public[fi] = true;
+                    changed = true;
+                }
+                if !may_write_any_all[fi] {
                     let callee_writes: Vec<(u32, GlobalWriteRange)> = may_write[callee]
                         .iter()
                         .map(|(&g, r)| (g, r.clone()))
@@ -270,7 +304,7 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteR
         }
     }
 
-    (may_write, may_write_any)
+    (may_write, may_write_any_all, may_write_any_public)
 }
 
 fn scalar_type_size(ty: &IrType, ptr_sz: u16) -> u16 {
@@ -283,41 +317,63 @@ fn scalar_type_size(ty: &IrType, ptr_sz: u16) -> u16 {
     }
 }
 
+struct GlobalRematEnv<'a> {
+    global_is_volatile: &'a [bool],
+    global_is_mutable: &'a [bool],
+    global_is_private: &'a [bool],
+    extern_no_callback: &'a [bool],
+    ptr_sz: u16,
+    machines: &'a [crate::MachineDef],
+    fn_may_write: &'a [HashMap<u32, GlobalWriteRange>],
+    fn_may_write_any_all: &'a [bool],
+    fn_may_write_any_public: &'a [bool],
+}
+
 /// Rematerializes single-def local slots initialized from unmodified static globals directly
 /// at each `LoadLocal` site across `program`. Returns `true` if any slot was rematerialized.
 pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) -> bool {
-    let (fn_may_write, fn_may_write_any) = compute_global_mod_ref(program);
+    let (fn_may_write, fn_may_write_any_all, fn_may_write_any_public) =
+        compute_global_mod_ref(program);
     let global_is_volatile: Vec<bool> = program.globals.iter().map(|g| g.volatile).collect();
+    let global_is_mutable: Vec<bool> = program.globals.iter().map(|g| g.mutable).collect();
+    let global_is_private: Vec<bool> = program
+        .globals
+        .iter()
+        .map(|g| !g.is_extern && !g.is_pub && g.export_name.is_none() && g.fixed_addr.is_none())
+        .collect();
+    let extern_no_callback: Vec<bool> = program.externs.iter().map(|e| e.no_callback).collect();
     let ptr_sz = program.type_size(&IrType::FnPtr(0));
-    let machines = &program.machines;
+    let env = GlobalRematEnv {
+        global_is_volatile: &global_is_volatile,
+        global_is_mutable: &global_is_mutable,
+        global_is_private: &global_is_private,
+        extern_no_callback: &extern_no_callback,
+        ptr_sz,
+        machines: &program.machines,
+        fn_may_write: &fn_may_write,
+        fn_may_write_any_all: &fn_may_write_any_all,
+        fn_may_write_any_public: &fn_may_write_any_public,
+    };
 
     let mut any_changed = false;
     for func in &mut program.functions {
         if func.blocks.len() < 2 {
             continue;
         }
-        if rematerialize_in_fn(
-            func,
-            &global_is_volatile,
-            ptr_sz,
-            machines,
-            &fn_may_write,
-            &fn_may_write_any,
-        ) {
+        if rematerialize_in_fn(func, &env) {
             any_changed = true;
         }
     }
     any_changed
 }
 
-fn rematerialize_in_fn(
-    func: &mut IrFunction,
-    global_is_volatile: &[bool],
-    ptr_sz: u16,
-    machines: &[crate::MachineDef],
-    fn_may_write: &[HashMap<u32, GlobalWriteRange>],
-    fn_may_write_any: &[bool],
-) -> bool {
+fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool {
+    let global_is_volatile = env.global_is_volatile;
+    let ptr_sz = env.ptr_sz;
+    let machines = env.machines;
+    let fn_may_write = env.fn_may_write;
+    let fn_may_write_any_all = env.fn_may_write_any_all;
+    let fn_may_write_any_public = env.fn_may_write_any_public;
     let n_slots = func.locals.len();
     let n_bbs = func.blocks.len();
 
@@ -440,8 +496,21 @@ fn rematerialize_in_fn(
     }
 
     // Helper: does instruction `inst` potentially modify byte range `[off..off+load_sz)`
-    // of global `g` (#324)?
+    // of global `g` (#324, #340)?
     let inst_may_write_global = |inst: &IrInst, g: u32, off: u16, load_sz: u16| -> bool {
+        if !env
+            .global_is_mutable
+            .get(g as usize)
+            .copied()
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        let g_is_priv = env
+            .global_is_private
+            .get(g as usize)
+            .copied()
+            .unwrap_or(false);
         let end = off.saturating_add(load_sz.max(1));
         let addr_writes_g = |addr: ValueId, w_sz: u16| -> bool {
             if let Some(&(ag, woff_opt)) = ptr_global_off.get(&addr) {
@@ -457,7 +526,12 @@ fn rematerialize_in_fn(
             }
         };
         let fn_writes_g = |fi: usize| -> bool {
-            fn_may_write_any.get(fi).copied().unwrap_or(true)
+            let writes_any = if g_is_priv {
+                fn_may_write_any_all.get(fi).copied().unwrap_or(true)
+            } else {
+                fn_may_write_any_public.get(fi).copied().unwrap_or(true)
+            };
+            writes_any
                 || fn_may_write
                     .get(fi)
                     .and_then(|m| m.get(&g))
@@ -508,9 +582,22 @@ fn rematerialize_in_fn(
                 }
                 false
             }
-            IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } | IrInst::InlineAsm { .. } => {
-                true
+            IrInst::ExternCall {
+                extern_fn, args, ..
+            } => {
+                let is_no_cb = env
+                    .extern_no_callback
+                    .get(*extern_fn as usize)
+                    .copied()
+                    .unwrap_or(false);
+                if is_no_cb && g_is_priv {
+                    args.iter()
+                        .any(|&a| ptr_global_off.get(&a).is_some_and(|&(ag, _)| ag == g))
+                } else {
+                    true
+                }
             }
+            IrInst::CallIndirect { .. } | IrInst::InlineAsm { .. } => true,
             _ => false,
         }
     };
@@ -1094,6 +1181,76 @@ mod tests {
         assert!(
             !has_slot1_store,
             "issue #324: entry spill store into slot 1 should be eliminated"
+        );
+    }
+
+    #[test]
+    fn issue340_rematerializes_private_global_across_no_callback_extern_call() {
+        let mut prog = IrProgram::default();
+        prog.globals.push(make_u8_global("G_HUD_PRIV"));
+        prog.externs.push(crate::IrExternFn {
+            name: "_gfx_draw_gauge".into(),
+            params: Vec::new(),
+            ret: None,
+            clobbers: None,
+            requires_di: false,
+            requires_banks: Vec::new(),
+            fixed_addr: None,
+            no_callback: true,
+            owner_state: None,
+            wcet_tstates: None,
+            stack_bytes: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        });
+
+        let mut f = make_fn(0, "tvram_update", IrType::Int(IntType::U8));
+        f.locals.push(LocalSlot {
+            id: 0,
+            name: "force".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        f.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        f.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::ExternCall {
+                    dst: None,
+                    extern_fn: 0,
+                    args: Vec::new(),
+                },
+                IrInst::LoadLocal {
+                    dst: 2,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Return(Some(2)),
+        });
+        f.next_val = 3;
+        prog.functions.push(f);
+
+        assert!(
+            rematerialize_unmodified_global_locals(&mut prog),
+            "issue #340: private internal global should rematerialize across #[no_callback] extern call"
         );
     }
 }

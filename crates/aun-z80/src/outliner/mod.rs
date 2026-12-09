@@ -5,6 +5,8 @@
 //! (accounting for `call` overhead + helper `ret`/tail-`jp`) decrease, and collapses
 //! trailing `call target; ret` sequences into `jp target`.
 
+mod inline_args;
+
 use crate::lir::{
     ControlFlow, IndexReg, LirInst, LirItem, LirRegion, MemoryKind, Op8, Reg16, RegSet,
     StackEffect, SymExpr,
@@ -710,7 +712,7 @@ pub fn outline_lir_for_program(
     items: &mut Vec<LirItem>,
     forbidden_calls: &HashSet<String>,
     helper_prefix: &str,
-    annots: Option<&mut Vec<crate::superopt::Annot>>,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     let size_mode = program.opt_goal == aun_ir::OptGoal::Size;
     let hot_fns: HashSet<String> = program
@@ -719,14 +721,25 @@ pub fn outline_lir_for_program(
         .filter(|f| f.is_hot)
         .map(|f| f.name.clone())
         .collect();
-    outline_lir_with_goal_and_annots(
-        items,
-        forbidden_calls,
-        helper_prefix,
-        annots,
-        size_mode,
-        &hot_fns,
-    )
+    let mut created = 0usize;
+    if size_mode {
+        created += inline_args::outline_inline_arg_calls(
+            items,
+            forbidden_calls,
+            &hot_fns,
+            helper_prefix,
+            annots.as_deref_mut(),
+        );
+    }
+    created
+        + outline_lir_with_goal_and_annots(
+            items,
+            forbidden_calls,
+            helper_prefix,
+            annots,
+            size_mode,
+            &hot_fns,
+        )
 }
 
 pub fn outline_lir_with_goal_and_annots(
