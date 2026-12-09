@@ -143,7 +143,8 @@ fn optimize_lines(
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
         let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3b);
-        let (next5, changed5) = optimize_cfg(&next4);
+        let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
+        let (next5, changed5) = optimize_cfg(&next4b);
         lines = next5;
         if !changed1
             && !changed1a
@@ -157,6 +158,7 @@ fn optimize_lines(
             && !changed3
             && !changed3b
             && !changed4
+            && !changed4b
             && !changed5
         {
             converged = true;

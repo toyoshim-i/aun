@@ -198,6 +198,230 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
     )
 }
 
+fn is_gpr8(s: &str) -> bool {
+    matches!(s, "b" | "c" | "d" | "e" | "h" | "l")
+}
+
+fn parse_u8_imm(s: &str) -> Option<(u8, bool)> {
+    let t = s.trim();
+    let (has_hash, body) = match t.strip_prefix('#') {
+        Some(b) => (true, b.trim()),
+        None => (false, t),
+    };
+    let val = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()?
+    } else if body.bytes().all(|b| b.is_ascii_digit()) && !body.is_empty() {
+        body.parse::<u16>().ok()?
+    } else {
+        return None;
+    };
+    if val <= 0xFF {
+        Some((val as u8, has_hash))
+    } else {
+        None
+    }
+}
+
+fn parse_ld_pair(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("ld ")?;
+    let (dst, src) = rest.split_once(',')?;
+    Some((dst.trim(), src.trim()))
+}
+
+fn pair_for_reg(r: &str) -> &'static str {
+    match r {
+        "b" | "c" => "bc",
+        "d" | "e" => "de",
+        "h" | "l" => "hl",
+        _ => "",
+    }
+}
+
+/// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
+/// definitely overwritten before any read starting at `start_idx` in the current block.
+fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
+    let pair = pair_for_reg(reg);
+    let mut j = start_idx;
+    let limit = (start_idx + 12).min(lines.len());
+    while j < limit {
+        let t = lines[j].trim();
+        if t.is_empty() || t.starts_with(';') {
+            j += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            return false;
+        }
+        if reg == "a" && is_trimmed_inst(t, "xor a") {
+            return true;
+        }
+        if let Some((dst, src)) = parse_ld_pair(t) {
+            let src_reads = src == reg
+                || (!pair.is_empty() && (src == pair || src == format!("({pair})")))
+                || src.contains(&format!("({reg})"));
+            if src_reads {
+                return false;
+            }
+            if dst == reg || (!pair.is_empty() && dst == pair) {
+                return true;
+            }
+            if !pair.is_empty() && dst == format!("({pair})") {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if let Some((mn, rest)) = t.split_once(' ') {
+            if matches!(mn, "jr" | "jp" | "djnz" | "call" | "rst") {
+                return false;
+            }
+            if matches!(mn, "pop") && !pair.is_empty() && rest.trim() == pair {
+                return true;
+            }
+            if matches!(mn, "pop") && reg == "a" && rest.trim() == "af" {
+                return true;
+            }
+            if matches!(mn, "inc" | "dec") {
+                let op = rest.trim();
+                if op == reg || (!pair.is_empty() && op == pair) {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+fn find_label_idx(lines: &[String], lbl: &str) -> Option<usize> {
+    lines.iter().position(|l| parse_label(l) == Some(lbl))
+}
+
+/// Applies the three Z80 size peepholes from #307:
+/// 1. Commutable `==`/`!=` comparison via temporary register (`-2 B`, `-8 T`).
+/// 2. Adjacent 8-bit immediate loads to register pairs (`ld bc/de/hl, imm16`, `-1 B`, `-4 T`).
+/// 3. `A`-targeted ternary `u8` immediate select (`-1 B`, `-4 T`).
+pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bool) {
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    let n = out.len();
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < n {
+        if out[i].is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Pattern 1: Commutable `==`/`!=` comparison via temporary register (#307).
+        if i + 4 < n
+            && let Some(("a", mem_src)) = parse_ld_pair(&out[i])
+            && mem_src.starts_with('(')
+            && mem_src.ends_with(')')
+            && let Some((tmp, "a")) = parse_ld_pair(&out[i + 1])
+            && is_gpr8(tmp)
+            && let Some(("a", r2)) = parse_ld_pair(&out[i + 2])
+            && is_gpr8(r2)
+            && r2 != tmp
+            && out[i + 3].trim() == format!("cp {tmp}")
+            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i + 4])
+            && matches!(cc, "z" | "nz")
+        {
+            let tmp_s = tmp.to_string();
+            let r2_s = r2.to_string();
+            let tgt_s = tgt.to_string();
+            let tgt_idx = find_label_idx(&out, &tgt_s);
+            let tmp_dead = is_reg8_dead_forward(&out, i + 5, &tmp_s)
+                && tgt_idx.is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, &tmp_s));
+            let a_dead = is_reg8_dead_forward(&out, i + 5, "a")
+                && tgt_idx.is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, "a"));
+            if tmp_dead && a_dead {
+                out[i + 1].clear();
+                out[i + 2].clear();
+                out[i + 3] = format!("    cp {r2_s}");
+                changed = true;
+                i += 5;
+                continue;
+            }
+        }
+
+        // Pattern 2: Adjacent 8-bit immediate loads to register pairs (#307).
+        if i + 1 < n
+            && let Some((r1, imm1_s)) = parse_ld_pair(&out[i])
+            && let Some((r2, imm2_s)) = parse_ld_pair(&out[i + 1])
+            && let Some((v1, h1)) = parse_u8_imm(imm1_s)
+            && let Some((v2, h2)) = parse_u8_imm(imm2_s)
+        {
+            let pair_val: Option<(&str, u16)> = match (r1, r2) {
+                ("c", "b") => Some(("bc", (u16::from(v2) << 8) | u16::from(v1))),
+                ("b", "c") => Some(("bc", (u16::from(v1) << 8) | u16::from(v2))),
+                ("e", "d") => Some(("de", (u16::from(v2) << 8) | u16::from(v1))),
+                ("d", "e") => Some(("de", (u16::from(v1) << 8) | u16::from(v2))),
+                ("l", "h") => Some(("hl", (u16::from(v2) << 8) | u16::from(v1))),
+                ("h", "l") => Some(("hl", (u16::from(v1) << 8) | u16::from(v2))),
+                _ => None,
+            };
+            if let Some((pair, val)) = pair_val {
+                let prefix = if h1 || h2 { "#" } else { "" };
+                out[i] = format!("    ld {pair}, {prefix}0x{val:04X}");
+                out[i + 1].clear();
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
+
+        // Pattern 3: Ternary u8 immediate select into non-A register followed by `ld a, r` (#307).
+        if i + 4 < n
+            && let Some((r1, imm1_s)) = parse_ld_pair(&out[i])
+            && is_gpr8(r1)
+            && parse_u8_imm(imm1_s).is_some()
+            && let Some((_, _, lbl_jmp)) = parse_cond_jump(&out[i + 1])
+            && let Some((r2, imm2_s)) = parse_ld_pair(&out[i + 2])
+            && r2 == r1
+            && parse_u8_imm(imm2_s).is_some()
+            && let Some(lbl_def) = parse_label(&out[i + 3])
+            && lbl_def == lbl_jmp
+            && let Some(("a", r3)) = parse_ld_pair(&out[i + 4])
+            && r3 == r1
+        {
+            let r_s = r1.to_string();
+            let lbl_s = lbl_def.to_string();
+            let imm1_owned = imm1_s.to_string();
+            let imm2_owned = imm2_s.to_string();
+            let other_lbl_refs = out
+                .iter()
+                .enumerate()
+                .any(|(idx, line)| idx != i + 1 && idx != i + 3 && line.contains(&lbl_s));
+            if !other_lbl_refs && is_reg8_dead_forward(&out, i + 5, &r_s) {
+                out[i] = format!("    ld a, {imm1_owned}");
+                out[i + 2] = format!("    ld a, {imm2_owned}");
+                out[i + 4].clear();
+                changed = true;
+                i += 5;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    if !changed {
+        return (
+            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
+            false,
+        );
+    }
+    let filtered: Vec<String> = out.into_iter().filter(|l| !l.is_empty()).collect();
+    (
+        LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
+        true,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::peephole::optimize_asm;
@@ -231,6 +455,50 @@ tvram_update_bb1:
                 && !opt.contains("tvram_update_bcd_cmp_diff_0")
                 && !opt.contains("or a"),
             "issue #306: expected direct branch on BCD mismatch without 0/1 materialization:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue307_commutable_cp_pair_imm16_and_a_targeted_ternary() {
+        let asm = "\
+tvram_update:
+    ld a, (__aun_ram + 421)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb168
+    ld d, 0x00
+    ld a, 0x01
+    ret
+tvram_update_bb168:
+    ld d, 0x00
+    ld c, 0x3D
+    ld b, 0xC8
+    ld a, 0x00
+    ld e, 0x2B
+    jr nc, tvram_update_bb73
+    ld e, 0x20
+tvram_update_bb73:
+    ld a, e
+    ld (__aun_ram + 382), a
+    ld e, 0x00
+    ret
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("ld a, (__aun_ram + 421)\n    cp c\n    jr z, tvram_update_bb168")
+                || opt.contains(
+                    "ld a, (__aun_ram + 421)\n        cp c\n        jr z, tvram_update_bb168"
+                ),
+            "issue #307(1): expected commutable cp without temporary ld d, a:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld bc, 0xC83D"),
+            "issue #307(2): expected combined ld bc, 0xC83D:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld a, 0x2B") && opt.contains("ld a, 0x20") && !opt.contains("ld a, e"),
+            "issue #307(3): expected A-targeted ternary select without ld a, e:\n{opt}"
         );
     }
 }
