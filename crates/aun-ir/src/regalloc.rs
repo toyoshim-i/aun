@@ -236,6 +236,7 @@ pub fn allocate_cross_block_regs(
             }
         }
     }
+    let mut bb_has_unlikely: Vec<bool> = vec![false; func.blocks.len()];
     let bb_weight: Vec<u64> = func
         .blocks
         .iter()
@@ -273,13 +274,15 @@ pub fn allocate_cross_block_regs(
                                 w = (w / 16).max(1);
                             }
                             _ => {
-                                // Only discount below loop floor for branches *inside* the loop;
-                                // outer guard/dispatch branches before an unhinted inner loop
-                                // (e.g. `render_voice_block::bb45/bb43`) must not push a hot loop
-                                // spine below depth-0 prologue blocks (#364).
+                                // Keep non-unlikely depth-`d` loop blocks strictly above depth-0
+                                // prologue/epilogue blocks (100): outer guards floor at 400*10^(d-1)
+                                // (#364) and intra-loop unhinted arms floor at 200*10^(d-1) (#371, #372).
                                 let next_w = (w / 2).max(1);
-                                if d > 0 && !has_unlikely_ancestor && loop_depth[dom_idx] < d {
-                                    let floor = 400u64.saturating_mul(10u64.pow((d - 1).min(4)));
+                                if d > 0 && !has_unlikely_ancestor {
+                                    let floor_base: u64 =
+                                        if loop_depth[dom_idx] < d { 400 } else { 200 };
+                                    let floor =
+                                        floor_base.saturating_mul(10u64.pow((d - 1).min(4)));
                                     w = next_w.max(floor);
                                 } else {
                                     w = next_w;
@@ -294,6 +297,7 @@ pub fn allocate_cross_block_regs(
                     break;
                 }
             }
+            bb_has_unlikely[bi] = has_unlikely_ancestor;
             w
         })
         .collect();
@@ -693,21 +697,32 @@ pub fn allocate_cross_block_regs(
     //     discounted arms inside the same loop, freeing callee-saved regs for hot loop bodies
     //     like `render_voice_block::bb45/bb43` and `reverb_process_24k::bb13/bb14/bb18`.
     let mut max_use_bb_weight: Vec<u64> = vec![0; n_objs];
+    let mut max_use_loop_depth: Vec<u32> = vec![0; n_objs];
     for bi in 0..func.blocks.len() {
         let w = bb_weight[bi];
+        let ld = loop_depth[bi];
         bb_use[bi].for_each_set(|o| {
             if w > max_use_bb_weight[o] {
                 max_use_bb_weight[o] = w;
+            }
+            if ld > max_use_loop_depth[o] {
+                max_use_loop_depth[o] = ld;
             }
         });
         bb_def[bi].for_each_set(|o| {
             if w > max_use_bb_weight[o] {
                 max_use_bb_weight[o] = w;
             }
+            if ld > max_use_loop_depth[o] {
+                max_use_loop_depth[o] = ld;
+            }
         });
         for &pd in &phi_defs[bi] {
             if w > max_use_bb_weight[pd] {
                 max_use_bb_weight[pd] = w;
+            }
+            if ld > max_use_loop_depth[pd] {
+                max_use_loop_depth[pd] = ld;
             }
         }
     }
@@ -732,11 +747,12 @@ pub fn allocate_cross_block_regs(
             continue;
         }
         let bw = bb_weight[bi];
+        let not_unlikely = !bb_has_unlikely[bi];
         live_in[bi].for_each_set(|o| {
             if live_out[bi].contains(o)
                 && !bb_use[bi].contains(o)
                 && !bb_def[bi].contains(o)
-                && max_use_bb_weight[o] < bw
+                && (max_use_bb_weight[o] < bw || (not_unlikely && max_use_loop_depth[o] < d))
             {
                 skip_cold_passthrough[o] = true;
             }

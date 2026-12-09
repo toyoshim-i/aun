@@ -1332,3 +1332,493 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
     }
     changed
 }
+
+/// Hoists dead constant-stride SSA Phi induction variables out of counted loops (#370).
+///
+/// After pointer OSR replaces array indexing `out[pos]` with a running pointer `r4 += 20`,
+/// `pos` (`pos_phi = phi(init, pos_phi + stride)`) is often dead inside the inner loop yet
+/// still read after the loop exits (e.g. in an outer loop). For any single-exit counted loop
+/// with exact constant `trip_count`, rewrite `pos_phi`'s post-loop uses to
+/// `init ± (stride * trip_count)` in the preheader and remove the in-loop update.
+pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let Some(entry_id) = cfg.entry_block() else {
+        return false;
+    };
+    let bb_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+        }
+    }
+
+    let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+    for lp in cfg.natural_loops() {
+        let entry = by_header
+            .entry(lp.header)
+            .or_insert_with(|| (Vec::new(), BTreeSet::new()));
+        entry.0.push(lp.latch);
+        entry.1.extend(&lp.body);
+    }
+
+    let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+        .into_iter()
+        .filter_map(|(h, (latches, body))| {
+            (h != entry_id && latches.len() == 1).then_some((h, latches[0], body))
+        })
+        .collect();
+    loops.sort_by_key(|(h, _, body)| (body.len(), *h));
+
+    let mut changed = false;
+    for (header, latch, body) in loops {
+        let preds = cfg.preds(header);
+        let outside_preds: Vec<BlockId> = preds
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let Some(&h_bi) = bb_idx.get(&header) else {
+            continue;
+        };
+        let Some(&p_bi) = bb_idx.get(&preheader) else {
+            continue;
+        };
+
+        // Single exit must be from `header`.
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[h_bi].term
+        else {
+            continue;
+        };
+        let then_in = body.contains(&then_bb);
+        let else_in = body.contains(&else_bb);
+        if then_in == else_in {
+            continue;
+        }
+        if body
+            .iter()
+            .filter(|&&b| b != header)
+            .any(|&b| cfg.succs(b).iter().any(|s| !body.contains(s)))
+        {
+            continue;
+        }
+
+        // Identify exact constant trip count from `header`'s branch condition.
+        let Some((cnt_phi, excl_bound)) = func.blocks[h_bi].insts.iter().find_map(|inst| {
+            let IrInst::BinOp {
+                dst, op, lhs, rhs, ..
+            } = inst
+            else {
+                return None;
+            };
+            if *dst != cond {
+                return None;
+            }
+            let bound_c = *const_ints.get(rhs)?;
+            match (op, then_in) {
+                (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => Some((*lhs, bound_c)),
+                (IrBinOp::Le, true) | (IrBinOp::Gt, false) => Some((*lhs, bound_c.checked_add(1)?)),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+
+        let Some((cnt_init_v, cnt_next_v)) = func.blocks[h_bi].insts.iter().find_map(|inst| {
+            let IrInst::Phi { dst, incoming, .. } = inst else {
+                return None;
+            };
+            if *dst != cnt_phi || incoming.len() != 2 {
+                return None;
+            }
+            let init_v = incoming.iter().find(|(p, _)| *p == preheader)?.1;
+            let next_v = incoming.iter().find(|(p, _)| *p == latch)?.1;
+            Some((init_v, next_v))
+        }) else {
+            continue;
+        };
+        let Some(&init_c) = const_ints.get(&cnt_init_v) else {
+            continue;
+        };
+        let Some(step_c) = body.iter().find_map(|&b_id| {
+            let bi = *bb_idx.get(&b_id)?;
+            if !cfg.dominates(b_id, latch) {
+                return None;
+            }
+            func.blocks[bi].insts.iter().find_map(|inst| {
+                let IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                else {
+                    return None;
+                };
+                if *dst != cnt_next_v {
+                    return None;
+                }
+                if *lhs == cnt_phi {
+                    const_ints.get(rhs).copied()
+                } else if *rhs == cnt_phi {
+                    const_ints.get(lhs).copied()
+                } else {
+                    None
+                }
+            })
+        }) else {
+            continue;
+        };
+        if step_c <= 0 || excl_bound <= init_c {
+            continue;
+        }
+        let span = excl_bound - init_c;
+        if span % step_c != 0 {
+            continue;
+        }
+        let trip_count = span / step_c;
+        if trip_count < 1 {
+            continue;
+        }
+
+        // Scan other Phis in `header` for dead constant-stride IVs.
+        let candidates: Vec<(ValueId, IntType, ValueId, ValueId)> = func.blocks[h_bi]
+            .insts
+            .iter()
+            .filter_map(|inst| {
+                let IrInst::Phi { dst, ty, incoming } = inst else {
+                    return None;
+                };
+                let IrType::Int(it) = *ty else {
+                    return None;
+                };
+                if *dst == cnt_phi || incoming.len() != 2 {
+                    return None;
+                }
+                let init_v = incoming.iter().find(|(p, _)| *p == preheader)?.1;
+                let next_v = incoming.iter().find(|(p, _)| *p == latch)?.1;
+                Some((*dst, it, init_v, next_v))
+            })
+            .collect();
+
+        for (dead_phi, it, init_v, next_v) in candidates {
+            let Some((upd_bi, upd_op, upd_mode, stride_c)) = body.iter().find_map(|&b_id| {
+                let bi = *bb_idx.get(&b_id)?;
+                if !cfg.dominates(b_id, latch) {
+                    return None;
+                }
+                func.blocks[bi].insts.iter().find_map(|inst| {
+                    let IrInst::BinOp {
+                        dst,
+                        op,
+                        mode,
+                        lhs,
+                        rhs,
+                        ..
+                    } = inst
+                    else {
+                        return None;
+                    };
+                    if *dst != next_v || !matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+                        return None;
+                    }
+                    if *mode != ArithMode::Wrapping && !is_release {
+                        return None;
+                    }
+                    let stride = if *lhs == dead_phi {
+                        const_ints.get(rhs).copied()?
+                    } else if *op == IrBinOp::Add && *rhs == dead_phi {
+                        const_ints.get(lhs).copied()?
+                    } else {
+                        return None;
+                    };
+                    Some((bi, *op, *mode, stride))
+                })
+            }) else {
+                continue;
+            };
+
+            let Some(total_delta) = stride_c.checked_mul(trip_count) else {
+                continue;
+            };
+            let bits = it.byte_size() * 8;
+            let fits = if it.is_signed() {
+                let min = -(1i128 << (bits - 1));
+                let max = (1i128 << (bits - 1)) - 1;
+                (min..=max).contains(&(total_delta as i128))
+            } else {
+                let max = (1i128 << bits) - 1;
+                (0..=max).contains(&(total_delta as i128))
+            };
+            if !fits {
+                continue;
+            }
+
+            // Verify `dead_phi` has no in-loop uses other than `next_v`, and `next_v` has no
+            // uses anywhere other than `dead_phi`'s Phi incoming edge.
+            let mut valid = true;
+            for b in &func.blocks {
+                let in_body = body.contains(&b.id);
+                for inst in &b.insts {
+                    if let IrInst::Phi { dst, incoming, .. } = inst {
+                        for &(_, v) in incoming {
+                            if v == next_v && *dst != dead_phi {
+                                valid = false;
+                            }
+                            if in_body && v == dead_phi {
+                                valid = false;
+                            }
+                        }
+                    } else {
+                        let is_upd = inst.dst() == Some(next_v);
+                        inst.for_each_use(|v| {
+                            if v == next_v {
+                                valid = false;
+                            }
+                            if in_body && v == dead_phi && !is_upd {
+                                valid = false;
+                            }
+                        });
+                    }
+                }
+                match b.term {
+                    Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                        if v == next_v || (in_body && v == dead_phi) {
+                            valid = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !valid {
+                continue;
+            }
+
+            let delta_v = func.next_val;
+            let exit_v = func.next_val + 1;
+            func.next_val += 2;
+            let ty = IrType::Int(it);
+            func.blocks[p_bi].insts.push(IrInst::ConstInt {
+                dst: delta_v,
+                val: total_delta,
+                ty: ty.clone(),
+            });
+            func.blocks[p_bi].insts.push(IrInst::BinOp {
+                dst: exit_v,
+                op: upd_op,
+                mode: upd_mode,
+                ty,
+                lhs: init_v,
+                rhs: delta_v,
+                site_id: 0,
+            });
+            for b in &mut func.blocks {
+                if body.contains(&b.id) {
+                    continue;
+                }
+                for inst in &mut b.insts {
+                    inst.for_each_use_mut(|v| {
+                        if *v == dead_phi {
+                            *v = exit_v;
+                        }
+                    });
+                }
+                match &mut b.term {
+                    Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                        if *v == dead_phi {
+                            *v = exit_v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            func.blocks[h_bi]
+                .insts
+                .retain(|inst| inst.dst() != Some(dead_phi));
+            func.blocks[upd_bi]
+                .insts
+                .retain(|inst| inst.dst() != Some(next_v));
+            changed = true;
+        }
+    }
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod dead_iv_tests {
+    use super::*;
+
+    #[test]
+    fn issue370_hoists_dead_counted_loop_phi_iv_to_preheader() {
+        let u32t = IrType::Int(IntType::U32);
+        let mut func = IrFunction {
+            id: 0,
+            name: "sdm_inner".into(),
+            param_count: 1,
+            is_pub: true,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: HashMap::new(),
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "pos0".into(),
+                ty: u32t.clone(),
+                mutable: false,
+            }],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            cycle_budget: None,
+            export_name: None,
+            mock_target: None,
+            owner_state: None,
+            overlay_state: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                // bb0 (preheader): v0 = pos0, v1 = 0
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                // bb1 (header): os_phi(v2) < 25, dead pos_phi(v3)
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 2,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 1), (2, 7)],
+                        },
+                        IrInst::Phi {
+                            dst: 3,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 0), (2, 9)],
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            val: 25,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Checked,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 4,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 5,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                // bb2 (latch): os += 5, pos += 10 (pos dead inside loop!)
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 6,
+                            val: 5,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 7,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 6,
+                            site_id: 0,
+                        },
+                        IrInst::ConstInt {
+                            dst: 8,
+                            val: 10,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 9,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 3,
+                            rhs: 8,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                // bb3 (exit): returns pos_phi (v3)
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(Some(3)),
+                },
+            ],
+            next_val: 10,
+        };
+
+        assert!(hoist_dead_counted_loop_phi_ivs(&mut func, true));
+        // Header should only have 1 Phi (os_phi), and preheader should compute pos0 + 50.
+        let header_phis = func.blocks[1]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::Phi { .. }))
+            .count();
+        assert_eq!(header_phis, 1, "dead pos_phi should be removed from header");
+        assert!(
+            func.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 50, .. })),
+            "preheader should compute stride * trip_count = 50"
+        );
+        let prog = IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        };
+        crate::verify::verify_program(&prog).expect("MIR must verify");
+    }
+}

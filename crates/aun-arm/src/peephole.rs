@@ -634,11 +634,12 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
     let it2 = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded));
     let sat3 = collapse_it_sat_clamps(&it2);
-    if sat3 != it2 {
+    let final_dsp = if sat3 != it2 {
         crate::peephole_dsp::fuse_cortex_m33_dsp(&sat3)
     } else {
         sat3
-    }
+    };
+    crate::peephole_post::fold_mov_before_store_and_alu(&final_dsp)
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {
@@ -1562,79 +1563,63 @@ fn fold_in_place_phi_add_sub(asm: &str) -> String {
     let mut i = 0usize;
     while i < n {
         if parse_uncond_branch(&lines[i]).is_some() {
-            // Collect trailing `mov` phi copies immediately before `b L`.
-            let mut mov_start = i;
-            while mov_start > 0 && parse_mov_reg(&lines[mov_start - 1]).is_some() {
-                mov_start -= 1;
+            // Collect trailing interleaved `mov` and `add/sub imm` phi updates before `b L` (#363, #370).
+            let mut region_start = i;
+            while region_start > 0
+                && (parse_mov_reg(&lines[region_start - 1]).is_some()
+                    || parse_add_sub_imm(&lines[region_start - 1], "add").is_some()
+                    || parse_add_sub_imm(&lines[region_start - 1], "sub").is_some())
+            {
+                region_start -= 1;
             }
-            if mov_start < i {
-                // Walk backward over immediately preceding `add/sub rT, rD, #imm` instructions.
-                let mut add_start = mov_start;
-                while add_start > 0
-                    && (parse_add_sub_imm(&lines[add_start - 1], "add").is_some()
-                        || parse_add_sub_imm(&lines[add_start - 1], "sub").is_some())
-                {
-                    add_start -= 1;
+            for a_idx in region_start..i {
+                let parsed = parse_add_sub_imm(&lines[a_idx], "add")
+                    .map(|(d, n, im)| ("add", d.to_string(), n.to_string(), im))
+                    .or_else(|| {
+                        parse_add_sub_imm(&lines[a_idx], "sub")
+                            .map(|(d, n, im)| ("sub", d.to_string(), n.to_string(), im))
+                    });
+                let Some((mn, rt, rn, imm)) = parsed else {
+                    continue;
+                };
+                if !is_caller_saved_temp(&rt) {
+                    continue;
                 }
-                for a_idx in add_start..mov_start {
-                    let parsed = parse_add_sub_imm(&lines[a_idx], "add")
-                        .map(|(d, n, im)| ("add", d.to_string(), n.to_string(), im))
-                        .or_else(|| {
-                            parse_add_sub_imm(&lines[a_idx], "sub")
-                                .map(|(d, n, im)| ("sub", d.to_string(), n.to_string(), im))
-                        });
-                    let Some((mn, rt, rn, imm)) = parsed else {
-                        continue;
-                    };
-                    if !is_caller_saved_temp(&rt) {
+                let match_info = lines[a_idx + 1..i]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(off, ml)| {
+                        let (md, ms) = parse_mov_reg(ml)?;
+                        (ms == rt && md != rt).then_some((a_idx + 1 + off, md.to_string()))
+                    });
+                let Some((m_idx, md)) = match_info else {
+                    continue;
+                };
+                let mut safe = true;
+                for (k, ml) in lines.iter().enumerate().take(i).skip(a_idx + 1) {
+                    if ml.is_empty() {
                         continue;
                     }
-                    // Find matching `mov md, rt` in `mov_start..i` (supports both in-place
-                    // `md == rn` and cross-reg `add r2, r11, #5; ...; mov r7, r2`, #363).
-                    let match_info =
-                        lines[mov_start..i]
-                            .iter()
-                            .enumerate()
-                            .find_map(|(off, ml)| {
-                                let (md, ms) = parse_mov_reg(ml)?;
-                                (ms == rt && md != rt).then_some((mov_start + off, md.to_string()))
-                            });
-                    let Some((m_idx, md)) = match_info else {
-                        continue;
+                    let rw = parse_mov_reg(ml)
+                        .or_else(|| parse_add_sub_imm(ml, "add").map(|(d, n, _)| (d, n)))
+                        .or_else(|| parse_add_sub_imm(ml, "sub").map(|(d, n, _)| (d, n)));
+                    let Some((od, os)) = rw else {
+                        safe = false;
+                        break;
                     };
-                    let mut safe = true;
-                    for (k, ml) in lines.iter().enumerate().take(i).skip(a_idx + 1) {
-                        if k < mov_start {
-                            let other = parse_add_sub_imm(ml, "add")
-                                .or_else(|| parse_add_sub_imm(ml, "sub"));
-                            if let Some((od, on, _)) = other {
-                                if od == md || on == md || od == rt || on == rt {
-                                    safe = false;
-                                    break;
-                                }
-                            } else {
-                                safe = false;
-                                break;
-                            }
-                        } else if k < m_idx {
-                            if let Some((od, os)) = parse_mov_reg(ml)
-                                && (od == md || os == md || od == rt || os == rt)
-                            {
-                                safe = false;
-                                break;
-                            }
-                        } else if k > m_idx
-                            && let Some((_, os)) = parse_mov_reg(ml)
-                            && os == rt
-                        {
+                    if k < m_idx {
+                        if od == md || os == md || od == rt || os == rt {
                             safe = false;
                             break;
                         }
+                    } else if k > m_idx && os == rt {
+                        safe = false;
+                        break;
                     }
-                    if safe {
-                        lines[a_idx] = format!("    {mn} {md}, {rn}, #{imm}");
-                        lines[m_idx].clear();
-                    }
+                }
+                if safe {
+                    lines[a_idx] = format!("    {mn} {md}, {rn}, #{imm}");
+                    lines[m_idx].clear();
                 }
             }
         }

@@ -2395,7 +2395,7 @@ impl<'a> Codegen<'a> {
                 }
                 if let Some((reg, dst_v, ty)) = dst {
                     let sz = type_size(self.program, ty);
-                    self.emit_store_val(reg, fid, *dst_v, sz);
+                    self.emit_inline_asm_dst(reg, fid, *dst_v, sz);
                 }
                 // Store outputs without clobbering any output register.
                 if outputs.len() == 1 && outputs[0].0 != "r1" && outputs[0].0 != "r12" {

@@ -2477,4 +2477,23 @@ impl<'a> Codegen<'a> {
         }
         order
     }
+
+    /// Commits a scalar `asm!` `dst` output through `alloc_dst_reg` so intra-block values can
+    /// reuse dead callee-saved registers instead of unconditionally spilling to `[r9]` (#371).
+    pub(super) fn emit_inline_asm_dst(&mut self, reg: &str, fid: u32, dst_v: ValueId, sz: u16) {
+        if matches!(sz, 1 | 2 | 4)
+            && (self.fn_val_regs.contains_key(&dst_v)
+                || self.reg.local_rem.contains_key(&dst_v)
+                || self.reg.bb_uses.get(&dst_v).copied().unwrap_or(0) > 0)
+        {
+            let dst_t = self.alloc_dst_reg(dst_v, sz, "r0");
+            if dst_t.reg != reg {
+                self.asm
+                    .push_str(&format!("    mov {}, {reg}\n", dst_t.reg));
+            }
+            self.commit_dst_reg(dst_t, fid, dst_v, sz, ValExt::Unknown);
+            return;
+        }
+        self.emit_store_val(reg, fid, dst_v, sz);
+    }
 }
