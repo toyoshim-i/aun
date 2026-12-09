@@ -136,16 +136,19 @@ impl<'a> Codegen<'a> {
                         c == 0 || c == 1 || c.is_power_of_two() || matches!(c, 3 | 5 | 9)
                     });
                     if let Some((var_v, c)) = reduced {
-                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                        let dr = dst_t.reg;
-                        if c == 0 {
+                        let dst_t = if c == 0 {
+                            let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                            let dr = dst_t.reg;
                             if is_low_arm_reg_name(dr) {
                                 let _ = writeln!(self.asm, "    movs {dr}, #0");
                             } else {
                                 let _ = writeln!(self.asm, "    movw {dr}, #0");
                             }
+                            dst_t
                         } else {
                             let vr = self.read_val_reg("r0", fid, var_v, sz, signed);
+                            let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                            let dr = dst_t.reg;
                             if c == 1 {
                                 if dr != vr {
                                     let _ = writeln!(self.asm, "    mov {dr}, {vr}");
@@ -162,7 +165,8 @@ impl<'a> Codegen<'a> {
                                 };
                                 let _ = writeln!(self.asm, "    add {dr}, {vr}, {vr}, lsl #{k}");
                             }
-                        }
+                            dst_t
+                        };
                         let ext = if sz >= 4 {
                             ValExt::Full
                         } else {

@@ -1589,3 +1589,144 @@ fn rp2350_e2e_issue300_reverb_sroa_sdm_unroll_and_rsb() {
     // ((200 << 8) - 512) >> 8 = 198
     assert_eq!(vm.read32(0x2001_1C08) as i32, 198);
 }
+
+#[test]
+fn rp2350_e2e_issue304_catmull_rom_high_pressure_regalloc() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: [u32; 8] @ 0x20011D00;
+
+        static PCM: [i16; 16] = [
+            1200i16, -3400i16, 7800i16, -2100i16,
+            5600i16, 9100i16, -6500i16, 4300i16,
+            -8200i16, 2700i16, 6100i16, -1500i16,
+            3900i16, -7200i16, 1800i16, 4900i16,
+        ];
+
+        type Q16 = fixed<i32, 16>;
+
+        fn sat16(x: i32) -> i16 {
+            if x > 32767i32 {
+                return 32767i16;
+            }
+            if x < -32768i32 {
+                return (-32768i32) as i16;
+            }
+            return x as i16;
+        }
+
+        fn mul_shr16_i32(x: i32, y: i32) -> i32 {
+            let fx: Q16 = x as Q16;
+            let fy: Q16 = y as Q16;
+            return (fx * fy) as i32;
+        }
+
+        #[inline(never)]
+        fn render_catmull_rom(count: u32, step: u32, base_phase: u32, extra_a: i32, extra_b: i32) -> i32 {
+            let mut phase: u32 = base_phase;
+            let mut acc: i32 = 0i32;
+            let mut k1: i32 = extra_a;
+            let mut k2: i32 = extra_b;
+            let mut k3: i32 = extra_a +% extra_b;
+            let mut n: u32 = 0u32;
+            while n < count {
+                let idx: u32 = (phase >> 16u32) & 7u32;
+                let t: i32 = ((phase & 65535u32) >> 1u32) as i32;
+                let a: i32 = PCM[idx] as i32;
+                let b: i32 = PCM[idx + 1u32] as i32;
+                let c: i32 = PCM[idx + 2u32] as i32;
+                let d: i32 = PCM[idx + 3u32] as i32;
+
+                let c1: i32 = c -% a;
+                let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+                let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+                let out_osc: i16 = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+                acc = acc +% (out_osc as i32) +% (k1 & 7i32) +% (k2 & 7i32) +% (k3 & 7i32);
+                k1 = k1 +% 1i32;
+                k2 = k2 +% 3i32;
+                k3 = k3 -% 1i32;
+                phase = phase +% step;
+                n = n + 1u32;
+            }
+            return acc;
+        }
+
+        pub fn main() {
+            OUT[0] = render_catmull_rom(8u32, 0x0001_4000u32, 0x0000_2000u32, 5i32, 9i32) as u32;
+            OUT[1] = render_catmull_rom(6u32, 0x0000_C000u32, 0x0002_6000u32, 11i32, -3i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #304");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #304");
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let pcm: [i16; 16] = [
+        1200, -3400, 7800, -2100, 5600, 9100, -6500, 4300, -8200, 2700, 6100, -1500, 3900, -7200,
+        1800, 4900,
+    ];
+    let ref_eval = |count: u32, step: u32, base_phase: u32, extra_a: i32, extra_b: i32| -> i32 {
+        let mut phase = base_phase;
+        let mut acc = 0i32;
+        let mut k1 = extra_a;
+        let mut k2 = extra_b;
+        let mut k3 = extra_a.wrapping_add(extra_b);
+        for _ in 0..count {
+            let idx = ((phase >> 16) & 7) as usize;
+            let t = ((phase & 65535) >> 1) as i32;
+            let a = pcm[idx] as i32;
+            let b = pcm[idx + 1] as i32;
+            let c = pcm[idx + 2] as i32;
+            let d = pcm[idx + 3] as i32;
+            let c1 = c.wrapping_sub(a);
+            let c2 = a
+                .wrapping_mul(2)
+                .wrapping_sub(b.wrapping_mul(5))
+                .wrapping_add(c.wrapping_mul(4))
+                .wrapping_sub(d);
+            let c3 = d
+                .wrapping_sub(a)
+                .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+            let mul_shr16 = |x: i32, y: i32| -> i32 { (((x as i64) * (y as i64)) >> 16) as i32 };
+            let u0 = mul_shr16(c3.wrapping_shl(1), t);
+            let u1 = mul_shr16(u0.wrapping_add(c2).wrapping_shl(1), t);
+            let raw = b.wrapping_add(mul_shr16(u1.wrapping_add(c1), t));
+            let out_osc = raw.clamp(-32768, 32767) as i16;
+            acc = acc
+                .wrapping_add(out_osc as i32)
+                .wrapping_add(k1 & 7)
+                .wrapping_add(k2 & 7)
+                .wrapping_add(k3 & 7);
+            k1 = k1.wrapping_add(1);
+            k2 = k2.wrapping_add(3);
+            k3 = k3.wrapping_sub(1);
+            phase = phase.wrapping_add(step);
+        }
+        acc
+    };
+
+    assert_eq!(
+        vm.read32(0x2001_1D00) as i32,
+        ref_eval(8, 0x0001_4000, 0x0000_2000, 5, 9),
+        "issue #304 case 0 mismatch:\n{}",
+        out.asm_listing
+    );
+    assert_eq!(
+        vm.read32(0x2001_1D04) as i32,
+        ref_eval(6, 0x0000_C000, 0x0002_6000, 11, -3),
+        "issue #304 case 1 mismatch:\n{}",
+        out.asm_listing
+    );
+}

@@ -294,7 +294,7 @@ impl<'a> Codegen<'a> {
             if let Some(rem) = self.reg.local_rem.get_mut(&v) {
                 *rem = rem.saturating_sub(1);
                 if *rem == 0 {
-                    self.reg.free_reg(c.reg_idx);
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
                 }
             }
             return;
@@ -336,6 +336,7 @@ impl<'a> Codegen<'a> {
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let src = ARM_REG_POOL[c.reg_idx as usize];
             let out_reg = if c.ext.satisfies(sz, signed) {
+                self.reg.inst_read_mask |= 1 << c.reg_idx;
                 src
             } else {
                 self.emit_ext_into(fallback, src, sz, signed);
@@ -344,7 +345,7 @@ impl<'a> Codegen<'a> {
             if let Some(rem) = self.reg.local_rem.get_mut(&v) {
                 *rem = rem.saturating_sub(1);
                 if *rem == 0 {
-                    self.reg.free_reg(c.reg_idx);
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
                 }
             }
             return out_reg;
@@ -393,10 +394,11 @@ impl<'a> Codegen<'a> {
         }
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let src = ARM_REG_POOL[c.reg_idx as usize];
+            self.reg.inst_read_mask |= 1 << c.reg_idx;
             if let Some(rem) = self.reg.local_rem.get_mut(&v) {
                 *rem = rem.saturating_sub(1);
                 if *rem == 0 {
-                    self.reg.free_reg(c.reg_idx);
+                    self.reg.pending_free_mask |= 1 << c.reg_idx;
                 }
             }
             return src;
@@ -421,6 +423,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn alloc_dst_reg(&mut self, dst: ValueId, sz: u16, fallback: &'static str) -> DstTarget {
+        self.reg.flush_pending_frees();
         if let Some(&r) = self.fn_val_regs.get(&dst) {
             return DstTarget {
                 reg: r,
@@ -472,6 +475,15 @@ impl<'a> Codegen<'a> {
             self.emit_store_reg(target.reg, addr, sz);
         }
         if let Some(reg_idx) = target.reg_idx {
+            if let Some(prev) = self.reg.reg_owner[reg_idx as usize]
+                && prev != dst
+            {
+                debug_assert!(
+                    false,
+                    "commit_dst_reg overwriting live reg_owner[{reg_idx}]={prev:?} with {dst:?}"
+                );
+                self.reg.val_to_reg.remove(&prev);
+            }
             self.reg.reg_owner[reg_idx as usize] = Some(dst);
             self.reg.val_to_reg.insert(
                 dst,
@@ -490,6 +502,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_store_val_ext(&mut self, src_reg: &str, fid: u32, dst: ValueId, sz: u16, ext: ValExt) {
+        self.reg.flush_pending_frees();
         if let Some(&r) = self.fn_val_regs.get(&dst) {
             if r != src_reg {
                 let _ = writeln!(self.asm, "    mov {r}, {src_reg}");
@@ -1166,7 +1179,7 @@ impl<'a> Codegen<'a> {
 
             let mut ii = 0usize;
             while ii < emit_end {
-                self.reg.cur_inst_idx = ii;
+                self.reg.begin_inst(ii);
                 if le16_skip.contains(&ii) {
                     ii += 1;
                     continue;
@@ -1532,6 +1545,7 @@ impl<'a> Codegen<'a> {
         is_isr: bool,
         fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
+        self.reg.begin_inst(usize::MAX);
         match term {
             Terminator::Goto(target) => {
                 self.emit_phi_edge(fid, cur_bb, *target, phi_copies);

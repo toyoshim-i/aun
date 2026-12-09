@@ -109,6 +109,11 @@ pub(super) struct BlockRegState {
     pub(super) cur_inst_idx: usize,
     /// Per-BB sorted instruction indices where each ValueId is used (#296).
     pub(super) val_use_pos: HashMap<ValueId, Vec<usize>>,
+    /// Bitmask of pool registers currently holding source operands of `cur_inst_idx` (#304).
+    pub(super) inst_read_mask: u16,
+    /// Bitmask of pool registers whose last use occurred in `cur_inst_idx`; freed only after
+    /// all operands of `cur_inst_idx` have been read (#304).
+    pub(super) pending_free_mask: u16,
 }
 
 impl BlockRegState {
@@ -121,6 +126,27 @@ impl BlockRegState {
         self.r12_intra_avail = false;
         self.cur_inst_idx = 0;
         self.val_use_pos.clear();
+        self.inst_read_mask = 0;
+        self.pending_free_mask = 0;
+    }
+
+    /// Frees any pool registers whose last use occurred in the current instruction (#304).
+    pub(super) fn flush_pending_frees(&mut self) {
+        let mut mask = self.pending_free_mask;
+        self.pending_free_mask = 0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            self.free_reg(idx);
+        }
+    }
+
+    /// Advances to a new instruction in the current basic block, releasing any deferred
+    /// last-use registers from the previous instruction and clearing operand pins (#304).
+    pub(super) fn begin_inst(&mut self, idx: usize) {
+        self.flush_pending_frees();
+        self.inst_read_mask = 0;
+        self.cur_inst_idx = idx;
     }
 
     /// Returns the earliest instruction index strictly after `idx` where `vid` is used,
@@ -141,7 +167,11 @@ impl BlockRegState {
             return None;
         }
         let mut best: Option<(u8, usize)> = None;
+        let pinned = self.inst_read_mask | self.pending_free_mask;
         let mut consider = |idx: usize| {
+            if (pinned & (1 << idx)) != 0 {
+                return;
+            }
             let Some(vid) = self.reg_owner[idx] else {
                 return;
             };
@@ -188,8 +218,10 @@ impl BlockRegState {
         if !matches!(sz, 1 | 2 | 4) || self.next_use_after(v, self.cur_inst_idx) == usize::MAX {
             return None;
         }
-        let reg_idx = self.alloc_reg()?;
+        let avoid = self.inst_read_mask | self.pending_free_mask;
+        let reg_idx = self.alloc_reg_avoiding(avoid)?;
         self.fn_used_mask |= 1 << reg_idx;
+        self.inst_read_mask |= 1 << reg_idx;
         self.reg_owner[reg_idx as usize] = Some(v);
         self.val_to_reg.insert(
             v,
@@ -204,24 +236,35 @@ impl BlockRegState {
     }
 
     pub(super) fn alloc_reg(&mut self) -> Option<u8> {
+        self.alloc_reg_avoiding(0)
+    }
+
+    pub(super) fn alloc_reg_avoiding(&mut self, avoid_mask: u16) -> Option<u8> {
         // Prefer caller-saved intra-block regs (r3, r2, and r12 when free) first:
         // zero prologue push/pop cost (#278, #293).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
-            if self.reg_owner[i].is_none() {
+            if (avoid_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
                 return Some(i as u8);
             }
         }
-        if self.r12_intra_avail && self.reg_owner[ARM_R12_IDX].is_none() {
+        if self.r12_intra_avail
+            && (avoid_mask & (1 << ARM_R12_IDX)) == 0
+            && self.reg_owner[ARM_R12_IDX].is_none()
+        {
             return Some(ARM_R12_IDX as u8);
         }
         for i in 0..self.pool_len {
-            if (self.cb_pool_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
+            if (avoid_mask & (1 << i)) == 0
+                && (self.cb_pool_mask & (1 << i)) == 0
+                && self.reg_owner[i].is_none()
+            {
                 return Some(i as u8);
             }
         }
         // Evict a read-through cached value that already lives in RAM (0-cost eviction).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
-            if let Some(vid) = self.reg_owner[i]
+            if (avoid_mask & (1 << i)) == 0
+                && let Some(vid) = self.reg_owner[i]
                 && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
             {
                 self.free_reg(i as u8);
@@ -229,6 +272,7 @@ impl BlockRegState {
             }
         }
         if self.r12_intra_avail
+            && (avoid_mask & (1 << ARM_R12_IDX)) == 0
             && let Some(vid) = self.reg_owner[ARM_R12_IDX]
             && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
         {
@@ -236,7 +280,8 @@ impl BlockRegState {
             return Some(ARM_R12_IDX as u8);
         }
         for i in 0..self.pool_len {
-            if (self.cb_pool_mask & (1 << i)) == 0
+            if (avoid_mask & (1 << i)) == 0
+                && (self.cb_pool_mask & (1 << i)) == 0
                 && let Some(vid) = self.reg_owner[i]
                 && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
             {
@@ -293,6 +338,7 @@ impl<'a> Codegen<'a> {
     }
 
     pub(super) fn flush_caller_saved_regs(&mut self, fid: u32) {
+        self.reg.flush_pending_frees();
         self.evict_reg_if_live(fid, ARM_R3_IDX, None);
         self.evict_reg_if_live(fid, ARM_R2_IDX, None);
         if self.reg.r12_intra_avail {
@@ -301,6 +347,7 @@ impl<'a> Codegen<'a> {
     }
 
     pub(super) fn flush_regs_to_ram(&mut self, fid: u32) {
+        self.reg.flush_pending_frees();
         for i in 0..ARM_REG_POOL.len() {
             if let Some(vid) = self.reg.reg_owner[i].take()
                 && let Some(c) = self.reg.val_to_reg.remove(&vid)
