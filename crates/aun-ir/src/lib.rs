@@ -4,6 +4,7 @@ pub mod bcd;
 pub mod call_graph;
 pub mod cfg;
 pub mod checks;
+pub mod cluster_osr;
 pub mod finite;
 pub mod frame_alloc;
 pub mod gvn;

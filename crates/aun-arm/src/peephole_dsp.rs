@@ -5,6 +5,9 @@
 //! - `movw rTmp, #65535` + `and rA, rN, rTmp` -> `uxth rA, rN`.
 //! - `uxth rA, rN` + `orr rD, rA, rM, lsl #16` -> `pkhbt rD, rN, rM, lsl #16`.
 //! - `lsl/lsr/asr rT, rM, #k` + `sub rD, rT, rN` -> `rsb rD, rN, rM, lsl/lsr/asr #k`.
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass scoped to Cortex-M33 DSP instruction
+//! fusions; put target-independent optimizations in `aun-ir`.
 
 fn is_arm_reg(s: &str) -> bool {
     matches!(

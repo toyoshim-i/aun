@@ -1,4 +1,7 @@
 //! Post-codegen peephole optimizer for `pi32v2` assembly listings.
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to `pi32v2` encoding
+//! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 /// Runs conservative line-level peephole passes on `pi32v2` assembly:
 /// 1. Removes self-moves (`rX = rX`).

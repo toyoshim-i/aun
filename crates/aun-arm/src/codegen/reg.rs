@@ -2372,112 +2372,6 @@ impl<'a> Codegen<'a> {
         out
     }
 
-    /// Computes a greedy trace-based basic-block emission order that places the hot
-    /// non-exit continuation immediately after each branch so taken branches become
-    /// 0-cycle fallthroughs (#327).
-    pub(super) fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
-        let n = func.blocks.len();
-        if n <= 2 {
-            return (0..n).collect();
-        }
-        let id_to_idx: HashMap<BlockId, usize> = func
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.id, i))
-            .collect();
-        let mut in_deg = vec![0usize; n];
-        for blk in &func.blocks {
-            match blk.term {
-                Terminator::Goto(t) => {
-                    if let Some(&ti) = id_to_idx.get(&t) {
-                        in_deg[ti] += 1;
-                    }
-                }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&ti) = id_to_idx.get(&then_bb) {
-                        in_deg[ti] += 1;
-                    }
-                    if let Some(&ei) = id_to_idx.get(&else_bb) {
-                        in_deg[ei] += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut placed = vec![false; n];
-        let mut order = Vec::with_capacity(n);
-        let mut seed = 0usize;
-        while order.len() < n {
-            while seed < n && placed[seed] {
-                seed += 1;
-            }
-            if seed >= n {
-                break;
-            }
-            let mut cur = seed;
-            while !placed[cur] {
-                placed[cur] = true;
-                order.push(cur);
-                let blk = &func.blocks[cur];
-                let next_cand = match blk.term {
-                    Terminator::Goto(t) => id_to_idx.get(&t).copied().filter(|&ti| !placed[ti]),
-                    Terminator::Branch {
-                        then_bb, else_bb, ..
-                    } => {
-                        let ti = id_to_idx.get(&then_bb).copied().filter(|&x| !placed[x]);
-                        let ei = id_to_idx.get(&else_bb).copied().filter(|&x| !placed[x]);
-                        match (ti, ei) {
-                            (Some(t), Some(e)) => {
-                                // 1. Explicit branch hints take top priority.
-                                if let Some(&hint) = func.branch_hints.get(&blk.id) {
-                                    match hint {
-                                        aun_ir::BranchHint::Likely => Some(t),
-                                        aun_ir::BranchHint::Unlikely => Some(e),
-                                    }
-                                } else {
-                                    // 2. If one arm immediately jumps to the other (e.g. cold
-                                    //    side-arm `bb26 -> Goto(bb27)`), fall through to the
-                                    //    continuation (`bb27`) and place the side-arm out of line.
-                                    let t_jumps_to_e = matches!(func.blocks[t].term, Terminator::Goto(g) if g == else_bb);
-                                    let e_jumps_to_t = matches!(func.blocks[e].term, Terminator::Goto(g) if g == then_bb);
-                                    if t_jumps_to_e && !e_jumps_to_t {
-                                        Some(e)
-                                    } else if e_jumps_to_t && !t_jumps_to_e {
-                                        Some(t)
-                                    } else {
-                                        // 3. Prefer single-predecessor forward continuations over
-                                        //    high-in-degree merge/loop-continue/exit blocks,
-                                        //    preserving natural `then`-first order on ties so
-                                        //    saturating-clamp patterns stay contiguous (#327).
-                                        if in_deg[e] <= 1 && in_deg[t] > 1 {
-                                            Some(e)
-                                        } else {
-                                            Some(t)
-                                        }
-                                    }
-                                }
-                            }
-                            (Some(t), None) => Some(t),
-                            (None, Some(e)) => Some(e),
-                            (None, None) => None,
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(nxt) = next_cand {
-                    cur = nxt;
-                } else {
-                    break;
-                }
-            }
-        }
-        order
-    }
-
     /// Commits a scalar `asm!` `dst` output through `alloc_dst_reg` so intra-block values can
     /// reuse dead callee-saved registers instead of unconditionally spilling to `[r9]` (#371).
     pub(super) fn emit_inline_asm_dst(&mut self, reg: &str, fid: u32, dst_v: ValueId, sz: u16) {
@@ -2496,4 +2390,20 @@ impl<'a> Codegen<'a> {
         }
         self.emit_store_val(reg, fid, dst_v, sz);
     }
+}
+
+pub(super) fn prepare_arm_mir(
+    program: &aun_ir::IrProgram,
+    opts: &super::CompileOptions,
+) -> aun_ir::pipeline::PreparedIr {
+    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        opts.release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
+    aun_ir::pipeline::prepare(program, aun_ir::TargetArch::Arm, &prep)
 }

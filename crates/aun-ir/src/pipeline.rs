@@ -4,6 +4,10 @@
 //! `&IrProgram` for layout and codegen, ensuring at compile time that every ISA — including
 //! newly added ones — runs through the full shared MIR optimization, check-lowering, loop-opt,
 //! ISR-splitting, and verification pipeline.
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Target-independent optimizations belong here in
+//! `aun-ir` (parameterized via [`TargetOptProfile`] with portable fallback lowering when needed),
+//! not in backend `peephole*.rs` passes.
 
 use crate::loop_opt::LoopOptPolicy;
 use crate::opt::OptConfig;

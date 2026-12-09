@@ -16,7 +16,6 @@
 //!   and optional `.uf2` (RP2350 ARM-S family `0xE48BFF59`).
 
 pub mod asm;
-mod cluster_osr;
 pub mod codegen;
 pub mod layout;
 mod peephole;

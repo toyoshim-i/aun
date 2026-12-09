@@ -1,4 +1,7 @@
 //! Lightweight ARM32 Thumb-2 assembly peephole optimizer (#267, #275, #281).
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to Thumb-2 encoding
+//! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 fn parse_arm_reg_idx(reg: &str) -> Option<usize> {
     match reg.trim() {

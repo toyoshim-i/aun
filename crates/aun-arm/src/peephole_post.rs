@@ -1,4 +1,7 @@
 //! Post-DSP ARM Thumb-2 peephole cleanups (#370, #371).
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to Thumb-2 encoding
+//! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 fn is_gp_reg(r: &str) -> bool {
     matches!(

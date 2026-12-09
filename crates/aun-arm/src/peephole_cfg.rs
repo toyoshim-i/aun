@@ -1,4 +1,7 @@
 //! CFG-liveness-backed ARM Thumb-2 post-DSP optimizations (#386, #387, #388, #389).
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Do not add new multi-BB CFG/loop rewrites on
+//! assembly text here; hoist target-independent CFG/loop optimizations into `aun-ir` instead.
 
 use std::collections::HashMap;
 

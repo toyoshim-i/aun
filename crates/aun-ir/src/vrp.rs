@@ -269,12 +269,12 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
                         Some(tb)
                     }
                 }
-                IrBinOp::Shr if l.lo >= 0 && r.lo == r.hi && r.lo >= 0 => {
+                IrBinOp::Shr if r.lo == r.hi && r.lo >= 0 => {
                     let bw = match ty {
                         IrType::Int(it) => it.bit_width() as i64,
                         _ => 64,
                     };
-                    if r.lo < bw {
+                    if r.lo < bw && (l.lo >= 0 || matches!(ty, IrType::Int(it) if it.is_signed())) {
                         Some(Interval {
                             lo: l.lo >> r.lo,
                             hi: l.hi >> r.lo,
@@ -283,7 +283,7 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
                         Some(tb)
                     }
                 }
-                IrBinOp::Shl if l.lo >= 0 && r.lo == r.hi && r.lo >= 0 => {
+                IrBinOp::Shl if r.lo == r.hi && r.lo >= 0 => {
                     let bw = match ty {
                         IrType::Int(it) => it.bit_width() as i64,
                         _ => 64,
@@ -683,6 +683,9 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
     let mut next_val = func.next_val;
     let u8_ty = IrType::Int(IntType::U8);
     let u16_ty = IrType::Int(IntType::U16);
+    // Maps non-overflowing `dst = x << k1` SSA values -> `(x, k1, int_type)` so a
+    // subsequent `dst >> k2` folds to `x >> (k2 - k1)`, `x`, or `x << (k1 - k2)`.
+    let mut shl_defs: HashMap<ValueId, (ValueId, i64, IntType)> = HashMap::new();
 
     for &bi in cfg.rpo_indices() {
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
@@ -758,6 +761,54 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                         remap.insert(*dst, *lhs);
                         dropped = true;
                         changed = true;
+                    }
+                    if !dropped
+                        && *op == IrBinOp::Shl
+                        && let IrType::Int(it) = *ty
+                        && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
+                        && r.lo == r.hi
+                        && r.lo >= 0
+                        && r.lo < it.bit_width() as i64
+                    {
+                        let s_lo = (l.lo as i128) << r.lo;
+                        let s_hi = (l.hi as i128) << r.lo;
+                        if s_lo >= it.min_i64() as i128 && s_hi <= it.max_i64() as i128 {
+                            shl_defs.insert(*dst, (*lhs, r.lo, it));
+                        }
+                    }
+                    if !dropped
+                        && *op == IrBinOp::Shr
+                        && let IrType::Int(it) = *ty
+                        && let Some(&(orig_x, k1, shl_it)) = shl_defs.get(lhs)
+                        && shl_it == it
+                        && let Some(&r) = env.get(rhs)
+                        && r.lo == r.hi
+                        && r.lo >= 0
+                        && r.lo < it.bit_width() as i64
+                    {
+                        let k2 = r.lo;
+                        if k2 == k1 {
+                            remap.insert(*dst, orig_x);
+                            dropped = true;
+                            changed = true;
+                        } else {
+                            let shift_amt = (k2 - k1).abs();
+                            let nv = next_val;
+                            next_val += 1;
+                            new_insts.push(IrInst::ConstInt {
+                                dst: nv,
+                                ty: IrType::Int(it),
+                                val: shift_amt,
+                            });
+                            env.insert(nv, Interval::const_val(shift_amt));
+                            *lhs = orig_x;
+                            *rhs = nv;
+                            if k1 > k2 {
+                                *op = IrBinOp::Shl;
+                                *mode = ArithMode::Wrapping;
+                            }
+                            changed = true;
+                        }
                     }
                     if !dropped
                         && matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
@@ -1332,5 +1383,135 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn make_i16_shift_pair_fn(k1: i64, k2: i64) -> IrFunction {
+        let i16t = IrType::Int(IntType::I16);
+        let i32t = IrType::Int(IntType::I32);
+        IrFunction {
+            id: 0,
+            name: "shift_pair".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: i16t.clone(),
+                mutable: false,
+            }],
+            ret_ty: i32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: i16t.clone(),
+                    },
+                    IrInst::Cast {
+                        dst: 1,
+                        val: 0,
+                        from_ty: i16t,
+                        to_ty: i32t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: i32t.clone(),
+                        val: k1,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Shl,
+                        mode: ArithMode::Wrapping,
+                        ty: i32t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: i32t.clone(),
+                        val: k2,
+                    },
+                    IrInst::BinOp {
+                        dst: 5,
+                        op: IrBinOp::Shr,
+                        mode: ArithMode::Wrapping,
+                        ty: i32t,
+                        lhs: 3,
+                        rhs: 4,
+                        site_id: 1,
+                    },
+                ],
+                term: Terminator::Return(Some(5)),
+            }],
+            next_val: 6,
+        }
+    }
+
+    #[test]
+    fn vrp_folds_non_overflowing_signed_shift_pair() {
+        // (i32(x: i16) << 8) >> 12 -> i32(x) >> 4
+        let mut f_shr = make_i16_shift_pair_fn(8, 12);
+        assert!(vrp(&mut f_shr));
+        assert!(f_shr.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                dst: 5,
+                op: IrBinOp::Shr,
+                lhs: 1,
+                ..
+            }
+        )));
+        assert!(
+            f_shr.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 4, .. }))
+        );
+
+        // (i32(x: i16) << 8) >> 8 -> i32(x)
+        let mut f_eq = make_i16_shift_pair_fn(8, 8);
+        assert!(vrp(&mut f_eq));
+        assert!(matches!(f_eq.blocks[0].term, Terminator::Return(Some(1))));
+
+        // (i32(x: i16) << 8) >> 3 -> i32(x) << 5
+        let mut f_shl = make_i16_shift_pair_fn(8, 3);
+        assert!(vrp(&mut f_shl));
+        assert!(f_shl.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                dst: 5,
+                op: IrBinOp::Shl,
+                lhs: 1,
+                ..
+            }
+        )));
+        assert!(
+            f_shl.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 5, .. }))
+        );
+
+        // (i32(x: i16) << 20) >> 24 overflows i32, so it must NOT fold.
+        let mut f_ovf = make_i16_shift_pair_fn(20, 24);
+        assert!(!vrp(&mut f_ovf));
     }
 }

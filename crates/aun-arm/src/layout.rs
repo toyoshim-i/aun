@@ -51,6 +51,19 @@ pub struct LayoutArm {
     pub irq_vectors: BTreeMap<u32, usize>,
 }
 
+impl LayoutArm {
+    /// Returns a map of static RAM global IDs to their assigned SRAM byte addresses.
+    pub fn ram_global_addrs(&self) -> HashMap<u32, u32> {
+        self.global_locs
+            .iter()
+            .filter_map(|(&gid, &loc)| match loc {
+                GlobalLoc::Ram(addr) => Some((gid as u32, addr)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 pub fn resolve_variant(program: &IrProgram) -> ArmVariant {
     if let Some(t) = &program.target
         && let Ok(TargetCpu::Arm(v)) = t.resolved_cpu()

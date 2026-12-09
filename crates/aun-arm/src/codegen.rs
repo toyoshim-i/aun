@@ -8,8 +8,7 @@
 use crate::asm::assemble_arm;
 use crate::layout::{CodeSpace, GlobalLoc, LayoutArm, compute_layout, type_size};
 use aun_ir::{
-    ArmVariant, BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, TargetArch,
-    Terminator, ValueId,
+    ArmVariant, BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, Terminator, ValueId,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -949,7 +948,7 @@ impl<'a> Codegen<'a> {
         let fn_deferred_off_addrs =
             self.compute_fn_deferred_off_addrs(func, &must_be_in_ram, &mut bb_cb_live_masks);
 
-        let emit_order = Self::compute_bb_emit_order(func);
+        let emit_order = aun_ir::cfg::compute_bb_emit_order(func);
         for (pos, &bi) in emit_order.iter().enumerate() {
             let blk = &func.blocks[bi];
             let next_bb = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
@@ -2446,24 +2445,16 @@ impl<'a> Codegen<'a> {
     }
 }
 
-fn prepare_arm_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {
-    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
-        opts.release,
-        opts.check_overflow,
-        opts.check_bounds,
-        opts.check_transitions,
-        opts.check_bank,
-        opts.check_asserts,
-        opts.check_range,
-    );
-    aun_ir::pipeline::prepare(program, TargetArch::Arm, &prep)
-}
-
 pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutput, String> {
-    let mut prog = prepare_arm_mir(program, &opts);
+    let mut prog = reg::prepare_arm_mir(program, &opts);
     let mut layout = compute_layout(&prog)?;
     if opts.release
-        && crate::cluster_osr::osr_adjacent_static_clusters(prog.as_program_mut(), &layout)
+        && aun_ir::cluster_osr::osr_adjacent_static_clusters(
+            prog.as_program_mut(),
+            &layout.ram_global_addrs(),
+            4095,
+            aun_ir::IntType::U32,
+        )
     {
         layout = compute_layout(&prog)?;
     }

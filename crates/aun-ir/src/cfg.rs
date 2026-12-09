@@ -1,7 +1,7 @@
 //! Control-flow graph, Cooper-Harvey-Kennedy dominator tree, dominance frontier,
 //! and natural loop detection for `aun-ir`.
 
-use crate::{BlockId, IrFunction, IrInst, SlotId, Terminator};
+use crate::{BlockId, BranchHint, IrFunction, IrInst, SlotId, Terminator};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A natural loop identified by a back-edge `latch -> header` where `header` dominates `latch`.
@@ -403,6 +403,121 @@ impl Cfg {
     }
 }
 
+/// Computes a greedy trace-based basic-block emission order that places the hot
+/// non-exit continuation immediately after each branch so taken branches become
+/// 0-cycle fallthroughs (#327).
+///
+/// Shared across backends (`aun-arm`, `aun-aarch64`, etc.) so branch hints,
+/// cold side-arm deferral, and single-predecessor fallthroughs work uniformly.
+pub fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
+    let n = func.blocks.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut in_deg = vec![0usize; n];
+    for blk in &func.blocks {
+        match blk.term {
+            Terminator::Goto(t) => {
+                if let Some(&ti) = id_to_idx.get(&t) {
+                    in_deg[ti] += 1;
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&ti) = id_to_idx.get(&then_bb) {
+                    in_deg[ti] += 1;
+                }
+                if let Some(&ei) = id_to_idx.get(&else_bb) {
+                    in_deg[ei] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut seed = 0usize;
+    while order.len() < n {
+        while seed < n && placed[seed] {
+            seed += 1;
+        }
+        if seed >= n {
+            break;
+        }
+        let mut cur = seed;
+        while !placed[cur] {
+            placed[cur] = true;
+            order.push(cur);
+            let blk = &func.blocks[cur];
+            let next_cand = match blk.term {
+                Terminator::Goto(t) => id_to_idx.get(&t).copied().filter(|&ti| !placed[ti]),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    let ti = id_to_idx.get(&then_bb).copied().filter(|&x| !placed[x]);
+                    let ei = id_to_idx.get(&else_bb).copied().filter(|&x| !placed[x]);
+                    match (ti, ei) {
+                        (Some(t), Some(e)) => {
+                            // 1. Explicit branch hints take top priority.
+                            if let Some(&hint) = func.branch_hints.get(&blk.id) {
+                                match hint {
+                                    BranchHint::Likely => Some(t),
+                                    BranchHint::Unlikely => Some(e),
+                                }
+                            } else {
+                                // 2. If one arm immediately jumps to the other (e.g. cold
+                                //    side-arm `bb26 -> Goto(bb27)`), fall through to the
+                                //    continuation (`bb27`) and place the side-arm out of line.
+                                let t_jumps_to_e = matches!(
+                                    func.blocks[t].term,
+                                    Terminator::Goto(g) if g == else_bb
+                                );
+                                let e_jumps_to_t = matches!(
+                                    func.blocks[e].term,
+                                    Terminator::Goto(g) if g == then_bb
+                                );
+                                if t_jumps_to_e && !e_jumps_to_t {
+                                    Some(e)
+                                } else if e_jumps_to_t && !t_jumps_to_e {
+                                    Some(t)
+                                } else {
+                                    // 3. Prefer single-predecessor forward continuations over
+                                    //    high-in-degree merge/loop-continue/exit blocks,
+                                    //    preserving natural `then`-first order on ties so
+                                    //    saturating-clamp patterns stay contiguous (#327).
+                                    if in_deg[e] <= 1 && in_deg[t] > 1 {
+                                        Some(e)
+                                    } else {
+                                        Some(t)
+                                    }
+                                }
+                            }
+                        }
+                        (Some(t), None) => Some(t),
+                        (None, Some(e)) => Some(e),
+                        (None, None) => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(nxt) = next_cand {
+                cur = nxt;
+            } else {
+                break;
+            }
+        }
+    }
+    order
+}
+
 /// Block-level backward liveness and occupancy analysis for a set of `LocalSlot`s (#252).
 ///
 /// Shared across backends (e.g., Z80 disjoint `IX`/`IY` pointer reuse) to query
@@ -749,5 +864,36 @@ mod tests {
         assert!(live.are_disjoint(0, 1));
         assert!(live.live_in[1].contains(&0));
         assert!(!live.live_in[4].contains(&0));
+    }
+
+    #[test]
+    fn bb_emit_order_respects_hints_and_defers_side_arm() {
+        // bb0 branches to side-arm bb1 (-> bb2) or continuation bb2 (-> ret).
+        let mut func = make_fn(vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Branch {
+                    cond: 0,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![],
+                term: Terminator::Goto(2),
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
+        ]);
+        // Without hint, side-arm bb1 is deferred after continuation bb2.
+        assert_eq!(compute_bb_emit_order(&func), vec![0, 2, 1]);
+        // With Likely hint on bb0, then_bb (bb1) comes first.
+        func.branch_hints.insert(0, BranchHint::Likely);
+        assert_eq!(compute_bb_emit_order(&func), vec![0, 1, 2]);
     }
 }

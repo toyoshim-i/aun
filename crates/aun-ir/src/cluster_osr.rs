@@ -1,50 +1,61 @@
-//! Post-layout co-strided adjacent static-array pointer OSR for ARM Cortex-M33 (#362).
+//! Post-layout co-strided adjacent static-array pointer OSR (`aun-ir::cluster_osr`, #362).
 //!
 //! When a loop indexes two or more adjacent static RAM arrays with the same induction variable
 //! and element stride (e.g. `BUS_L[i]`, `BUS_R[i]`, `BUS_M[i]` at `+0`, `+128`, `+256`),
 //! this pass replaces all of their `IndexAddr`s with a **single** running pointer
-//! (`r4 = &BUS_L[0]`, stepped by `add r4, r4, #stride` in the latch) plus constant
-//! `FieldAddr` displacements (`[r4, #0]`, `[r4, #128]`, `[r4, #256]`) within Thumb-2's
-//! 12-bit immediate range (`<= 4095`).
+//! (`ptr = &BUS_L[0]`, stepped by `step * elem_size` in the latch) plus constant
+//! `FieldAddr` displacements (`+0`, `+128`, `+256`) within the target's immediate
+//! base+offset addressing range (`0..=max_disp`).
 //!
-//! Compared to per-array OSR (which burns 3 callee-saved registers and 3 latch `add`s) or
-//! per-iteration `movw/movt + add base, idx, lsl #2` cluster materialization, this uses
-//! only 1 callee-saved register, 0 `movw/movt` in the loop body, and 1 latch `add`.
+//! Parameterized by `global_ram_addr`, `max_disp`, and `ptr_ty` so any backend with
+//! base+displacement addressing (ARM Thumb-2 `4095`, AArch64 `4095`, M68k `32767`,
+//! i8086 `32767`, pi32v2, etc.) can invoke it after static RAM layout.
 
-use crate::layout::{GlobalLoc, LayoutArm};
-use aun_ir::cfg::Cfg;
-use aun_ir::{
+use crate::cfg::Cfg;
+use crate::{
     ArithMode, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrProgram, IrType, LocalSlot, SlotId,
     Terminator, ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Rewrites co-strided adjacent static-array `IndexAddr` groups into a single running pointer
-/// plus `FieldAddr` displacements. Returns `true` if any function was modified.
-pub(crate) fn osr_adjacent_static_clusters(program: &mut IrProgram, layout: &LayoutArm) -> bool {
-    let mut global_ram_addr: HashMap<u32, u32> = HashMap::new();
-    for (&gid, loc) in &layout.global_locs {
-        if let GlobalLoc::Ram(addr) = *loc {
-            global_ram_addr.insert(gid as u32, addr);
-        }
-    }
+/// plus `FieldAddr` displacements within `0..=max_disp` bytes (clamped to `u16::MAX` because
+/// [`IrInst::FieldAddr::byte_offset`] is `u16`).
+///
+/// - `global_ram_addr`: post-layout byte addresses of static RAM globals (`global_id -> addr`).
+/// - `max_disp`: maximum byte displacement supported by the target's base+offset addressing mode.
+/// - `ptr_ty`: target pointer integer type (e.g. `IntType::U32` or `IntType::U16`).
+///
+/// Returns `true` if any function was modified.
+pub fn osr_adjacent_static_clusters(
+    program: &mut IrProgram,
+    global_ram_addr: &HashMap<u32, u32>,
+    max_disp: u32,
+    ptr_ty: IntType,
+) -> bool {
     if global_ram_addr.len() < 2 {
         return false;
     }
+    let effective_max_disp = max_disp.min(u32::from(u16::MAX));
 
     let mut any_changed = false;
     for func in &mut program.functions {
         if func.blocks.len() < 2 {
             continue;
         }
-        if rewrite_fn(func, &global_ram_addr) {
+        if rewrite_fn(func, global_ram_addr, effective_max_disp, ptr_ty) {
             any_changed = true;
         }
     }
     any_changed
 }
 
-fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> bool {
+fn rewrite_fn(
+    func: &mut IrFunction,
+    global_ram_addr: &HashMap<u32, u32>,
+    max_disp: u32,
+    ptr_ty: IntType,
+) -> bool {
     let mut any_changed = false;
     let mut processed_headers: HashSet<BlockId> = HashSet::new();
 
@@ -191,7 +202,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             {
                 // Verify IV starts at constant 0 in preheader (or immediate pred).
                 let init0 =
-                    aun_ir::loop_opt::find_loop_iv_init(func, &cfg, preheader_id, slot, &consts);
+                    crate::loop_opt::find_loop_iv_init(func, &cfg, preheader_id, slot, &consts);
                 if init0 == Some(0) {
                     iv_candidates.insert(slot, (s_ii, st));
                 }
@@ -298,7 +309,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
         }
 
         // Form clusters of `>= 2` distinct static arrays (globals or struct fields) within
-        // Thumb-2 `[rP, #0..4095]` immediate range.
+        // `0..=max_disp` bytes of the cluster anchor.
         struct Cluster {
             iv_slot: SlotId,
             elem_size: u16,
@@ -343,7 +354,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                 if let Some((_, _, a_addr)) = cur_anchor
                     && let Some(delta) = s.addr.checked_sub(a_addr)
                     && let Some(total_disp) = delta.checked_add(s.idx_byte_disp)
-                    && total_disp <= 4095
+                    && total_disp <= max_disp
                 {
                     cur_arrs.insert((s.gid, s.field_off));
                     cur_sites.push((s.bid, s.ii, s.dst, total_disp as u16));
@@ -352,7 +363,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                     cur_anchor = Some((s.gid, s.field_off, s.addr));
                     cur_arrs.clear();
                     cur_arrs.insert((s.gid, s.field_off));
-                    if s.idx_byte_disp <= 4095 {
+                    if s.idx_byte_disp <= max_disp {
                         cur_sites.push((s.bid, s.ii, s.dst, s.idx_byte_disp as u16));
                     }
                 }
@@ -367,7 +378,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
         clusters.sort_by_key(|c| std::cmp::Reverse(c.sites.len()));
         clusters.truncate(1);
 
-        let u32t = IrType::Int(IntType::U32);
+        let ptr_ir_ty = IrType::Int(ptr_ty);
         let mut next_slot: SlotId = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
         let mut next_val = func.next_val;
         let mut alloc_val = || {
@@ -385,8 +396,8 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             next_slot += 1;
             func.locals.push(LocalSlot {
                 id: ptr_slot,
-                name: format!("__arm_cptr_{ptr_slot}"),
-                ty: u32t.clone(),
+                name: format!("__cptr_{ptr_slot}"),
+                ty: ptr_ir_ty.clone(),
                 mutable: true,
             });
             let g_v = alloc_val();
@@ -408,7 +419,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             func.blocks[pre_idx].insts.push(IrInst::StoreLocal {
                 slot: ptr_slot,
                 val: base_v,
-                ty: u32t.clone(),
+                ty: ptr_ir_ty.clone(),
             });
 
             for (bid, ii, dst, disp) in c.sites {
@@ -425,18 +436,18 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             inc.push(IrInst::LoadLocal {
                 dst: cur_p,
                 slot: ptr_slot,
-                ty: u32t.clone(),
+                ty: ptr_ir_ty.clone(),
             });
             inc.push(IrInst::ConstInt {
                 dst: step_c,
-                ty: u32t.clone(),
+                ty: ptr_ir_ty.clone(),
                 val: c.step.wrapping_mul(i64::from(c.elem_size)),
             });
             inc.push(IrInst::BinOp {
                 dst: next_p,
                 op: IrBinOp::Add,
                 mode: ArithMode::Wrapping,
-                ty: u32t.clone(),
+                ty: ptr_ir_ty.clone(),
                 lhs: cur_p,
                 rhs: step_c,
                 site_id: 0,
@@ -444,7 +455,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
             inc.push(IrInst::StoreLocal {
                 slot: ptr_slot,
                 val: next_p,
-                ty: u32t.clone(),
+                ty: ptr_ir_ty.clone(),
             });
         }
 
@@ -468,7 +479,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                     func.blocks[bi].insts[ii] = IrInst::LoadLocal {
                         dst,
                         slot: ptr_slot,
-                        ty: u32t.clone(),
+                        ty: ptr_ir_ty.clone(),
                     };
                 } else {
                     let p_v = alloc_val();
@@ -482,7 +493,7 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
                         IrInst::LoadLocal {
                             dst: p_v,
                             slot: ptr_slot,
-                            ty: u32t.clone(),
+                            ty: ptr_ir_ty.clone(),
                         },
                     );
                 }
@@ -494,4 +505,169 @@ fn rewrite_fn(func: &mut IrFunction, global_ram_addr: &HashMap<u32, u32>) -> boo
     }
 
     any_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BasicBlock;
+
+    fn make_cluster_program() -> IrProgram {
+        let u32t = IrType::Int(IntType::U32);
+        let func = IrFunction {
+            id: 0,
+            name: "f".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 0,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "i".into(),
+                ty: u32t.clone(),
+                mutable: true,
+            }],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::AddrGlobal { dst: 2, global: 0 },
+                        IrInst::IndexAddr {
+                            dst: 3,
+                            base: 2,
+                            index: 1,
+                            elem_size: 4,
+                            len: 32,
+                            site_id: 0,
+                        },
+                        IrInst::AddrGlobal { dst: 4, global: 1 },
+                        IrInst::IndexAddr {
+                            dst: 5,
+                            base: 4,
+                            index: 1,
+                            elem_size: 4,
+                            len: 32,
+                            site_id: 0,
+                        },
+                        IrInst::ConstInt {
+                            dst: 6,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 7,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 1,
+                            rhs: 6,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 7,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 8,
+                            ty: u32t.clone(),
+                            val: 32,
+                        },
+                        IrInst::BinOp {
+                            dst: 9,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t,
+                            lhs: 7,
+                            rhs: 8,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 9,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 10,
+        };
+        IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clusters_within_max_disp_and_respects_limit() {
+        let addrs = HashMap::from([(0, 0x2000_0000), (1, 0x2000_0080)]);
+
+        // When max_disp < 0x80 (128), the two arrays cannot share a single pointer.
+        let mut p_small = make_cluster_program();
+        assert!(!osr_adjacent_static_clusters(
+            &mut p_small,
+            &addrs,
+            64,
+            IntType::U32
+        ));
+
+        // When max_disp >= 128, both IndexAddrs collapse to a single running pointer + FieldAddr(128).
+        let mut p_ok = make_cluster_program();
+        assert!(osr_adjacent_static_clusters(
+            &mut p_ok,
+            &addrs,
+            4095,
+            IntType::U32
+        ));
+        let body = &p_ok.functions[0].blocks[1].insts;
+        assert!(!body.iter().any(|i| matches!(i, IrInst::IndexAddr { .. })));
+        assert!(body.iter().any(|i| matches!(
+            i,
+            IrInst::FieldAddr {
+                byte_offset: 128,
+                ..
+            }
+        )));
+    }
 }

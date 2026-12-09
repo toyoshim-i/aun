@@ -1,4 +1,7 @@
 //! Lightweight AArch64 assembly peephole optimizer (#267, #275).
+//!
+//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to AArch64 encoding
+//! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 /// Lightweight peephole optimizer (#267, #275):
 /// - Drops self-moves (`mov xA, xA` / `mov wA, wA`).

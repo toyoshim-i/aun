@@ -1195,8 +1195,10 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        for (bi, bb) in f.blocks.iter().enumerate() {
-            let next_bb = f.blocks.get(bi + 1).map(|b| b.id);
+        let emit_order = aun_ir::cfg::compute_bb_emit_order(f);
+        for (pos, &bi) in emit_order.iter().enumerate() {
+            let bb = &f.blocks[bi];
+            let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
             self.reg.reset_block();
             for inst in &bb.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
