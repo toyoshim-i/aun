@@ -1459,34 +1459,73 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
         let Some(&init_c) = const_ints.get(&cnt_init_v) else {
             continue;
         };
-        let Some(step_c) = body.iter().find_map(|&b_id| {
-            let bi = *bb_idx.get(&b_id)?;
-            if !cfg.dominates(b_id, latch) {
-                return None;
+        // Trace a 1..=16 step constant Add/Sub chain inside `body` from `start_phi` to `end_v` (#377).
+        type ChainResult = (i64, ArithMode, Vec<(usize, ValueId)>);
+        let trace_chain = |blocks: &[BasicBlock],
+                           start_phi: ValueId,
+                           end_v: ValueId,
+                           require_wrapping: bool|
+         -> Option<ChainResult> {
+            let mut cur = end_v;
+            let mut total: i64 = 0;
+            let mut mode_out = ArithMode::Wrapping;
+            let mut chain: Vec<(usize, ValueId)> = Vec::new();
+            for _ in 0..16 {
+                if cur == start_phi {
+                    return (!chain.is_empty()).then_some((total, mode_out, chain));
+                }
+                let step = body.iter().find_map(|&b_id| {
+                    let bi = *bb_idx.get(&b_id)?;
+                    if !cfg.dominates(b_id, latch) {
+                        return None;
+                    }
+                    blocks[bi].insts.iter().find_map(|inst| {
+                        let IrInst::BinOp {
+                            dst,
+                            op,
+                            mode,
+                            lhs,
+                            rhs,
+                            ..
+                        } = inst
+                        else {
+                            return None;
+                        };
+                        if *dst != cur || !matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+                            return None;
+                        }
+                        if require_wrapping && *mode != ArithMode::Wrapping && !is_release {
+                            return None;
+                        }
+                        let (prev, delta) = if let Some(&c) = const_ints.get(rhs) {
+                            (
+                                *lhs,
+                                if *op == IrBinOp::Add {
+                                    c
+                                } else {
+                                    c.checked_neg()?
+                                },
+                            )
+                        } else if *op == IrBinOp::Add
+                            && let Some(&c) = const_ints.get(lhs)
+                        {
+                            (*rhs, c)
+                        } else {
+                            return None;
+                        };
+                        Some((bi, prev, delta, *mode))
+                    })
+                })?;
+                let (bi, prev, delta, m) = step;
+                total = total.checked_add(delta)?;
+                mode_out = m;
+                chain.push((bi, cur));
+                cur = prev;
             }
-            func.blocks[bi].insts.iter().find_map(|inst| {
-                let IrInst::BinOp {
-                    dst,
-                    op: IrBinOp::Add,
-                    lhs,
-                    rhs,
-                    ..
-                } = inst
-                else {
-                    return None;
-                };
-                if *dst != cnt_next_v {
-                    return None;
-                }
-                if *lhs == cnt_phi {
-                    const_ints.get(rhs).copied()
-                } else if *rhs == cnt_phi {
-                    const_ints.get(lhs).copied()
-                } else {
-                    None
-                }
-            })
-        }) else {
+            None
+        };
+
+        let Some((step_c, _, _)) = trace_chain(&func.blocks, cnt_phi, cnt_next_v, false) else {
             continue;
         };
         if step_c <= 0 || excl_bound <= init_c {
@@ -1522,40 +1561,18 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
             .collect();
 
         for (dead_phi, it, init_v, next_v) in candidates {
-            let Some((upd_bi, upd_op, upd_mode, stride_c)) = body.iter().find_map(|&b_id| {
-                let bi = *bb_idx.get(&b_id)?;
-                if !cfg.dominates(b_id, latch) {
-                    return None;
-                }
-                func.blocks[bi].insts.iter().find_map(|inst| {
-                    let IrInst::BinOp {
-                        dst,
-                        op,
-                        mode,
-                        lhs,
-                        rhs,
-                        ..
-                    } = inst
-                    else {
-                        return None;
-                    };
-                    if *dst != next_v || !matches!(op, IrBinOp::Add | IrBinOp::Sub) {
-                        return None;
-                    }
-                    if *mode != ArithMode::Wrapping && !is_release {
-                        return None;
-                    }
-                    let stride = if *lhs == dead_phi {
-                        const_ints.get(rhs).copied()?
-                    } else if *op == IrBinOp::Add && *rhs == dead_phi {
-                        const_ints.get(lhs).copied()?
-                    } else {
-                        return None;
-                    };
-                    Some((bi, *op, *mode, stride))
-                })
-            }) else {
+            let Some((signed_stride, upd_mode, chain)) =
+                trace_chain(&func.blocks, dead_phi, next_v, true)
+            else {
                 continue;
+            };
+            let (upd_op, stride_c) = if signed_stride >= 0 {
+                (IrBinOp::Add, signed_stride)
+            } else {
+                let Some(abs_s) = signed_stride.checked_neg() else {
+                    continue;
+                };
+                (IrBinOp::Sub, abs_s)
             };
 
             let Some(total_delta) = stride_c.checked_mul(trip_count) else {
@@ -1574,15 +1591,16 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
                 continue;
             }
 
-            // Verify `dead_phi` has no in-loop uses other than `next_v`, and `next_v` has no
-            // uses anywhere other than `dead_phi`'s Phi incoming edge.
+            let chain_vals: HashSet<ValueId> = chain.iter().map(|&(_, v)| v).collect();
+            // Verify `dead_phi` has no in-loop uses outside `chain_vals`, and `chain_vals`
+            // have no uses anywhere outside `chain_vals` and `dead_phi`'s Phi incoming edge.
             let mut valid = true;
             for b in &func.blocks {
                 let in_body = body.contains(&b.id);
                 for inst in &b.insts {
                     if let IrInst::Phi { dst, incoming, .. } = inst {
                         for &(_, v) in incoming {
-                            if v == next_v && *dst != dead_phi {
+                            if chain_vals.contains(&v) && (*dst != dead_phi || v != next_v) {
                                 valid = false;
                             }
                             if in_body && v == dead_phi {
@@ -1590,12 +1608,12 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
                             }
                         }
                     } else {
-                        let is_upd = inst.dst() == Some(next_v);
+                        let is_chain_inst = inst.dst().is_some_and(|d| chain_vals.contains(&d));
                         inst.for_each_use(|v| {
-                            if v == next_v {
+                            if chain_vals.contains(&v) && !is_chain_inst {
                                 valid = false;
                             }
-                            if in_body && v == dead_phi && !is_upd {
+                            if in_body && v == dead_phi && !is_chain_inst {
                                 valid = false;
                             }
                         });
@@ -1603,7 +1621,7 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
                 }
                 match b.term {
                     Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
-                        if v == next_v || (in_body && v == dead_phi) {
+                        if chain_vals.contains(&v) || (in_body && v == dead_phi) {
                             valid = false;
                         }
                     }
@@ -1655,9 +1673,9 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
             func.blocks[h_bi]
                 .insts
                 .retain(|inst| inst.dst() != Some(dead_phi));
-            func.blocks[upd_bi]
-                .insts
-                .retain(|inst| inst.dst() != Some(next_v));
+            for (bi, v) in chain {
+                func.blocks[bi].insts.retain(|inst| inst.dst() != Some(v));
+            }
             changed = true;
         }
     }

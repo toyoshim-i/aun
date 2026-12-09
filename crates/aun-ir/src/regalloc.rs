@@ -435,7 +435,9 @@ pub fn allocate_cross_block_regs(
         }
         let id = objs.len();
         objs.push(RegObj::Slot(sid));
-        obj_weight.push(slot_weight[s].saturating_mul(2)); // slightly favor slots (eliminates both ld+st)
+        // `slot_weight[s]` already sums `bb_weight` for every load and store, matching
+        // `val_weight[v]` units directly (1 memory op per weight unit, #375).
+        obj_weight.push(slot_weight[s]);
         slot_to_obj[s] = Some(id);
     }
 
@@ -727,6 +729,7 @@ pub fn allocate_cross_block_regs(
         }
     }
     let mut skip_cold_passthrough = vec![false; n_objs];
+    let mut deprioritize_passthrough = vec![false; n_objs];
     for (bi, bb) in func.blocks.iter().enumerate() {
         let d = loop_depth[bi];
         if d == 0 {
@@ -749,14 +752,21 @@ pub fn allocate_cross_block_regs(
         let bw = bb_weight[bi];
         let not_unlikely = !bb_has_unlikely[bi];
         live_in[bi].for_each_set(|o| {
-            if live_out[bi].contains(o)
-                && !bb_use[bi].contains(o)
-                && !bb_def[bi].contains(o)
-                && (max_use_bb_weight[o] < bw || (not_unlikely && max_use_loop_depth[o] < d))
-            {
-                skip_cold_passthrough[o] = true;
+            if live_out[bi].contains(o) && !bb_use[bi].contains(o) && !bb_def[bi].contains(o) {
+                if max_use_bb_weight[o] < bw || (not_unlikely && max_use_loop_depth[o] < d) {
+                    skip_cold_passthrough[o] = true;
+                } else if not_unlikely && val_insts >= 16 && max_use_bb_weight[o] <= bw {
+                    // Deprioritize sibling-branch loop passthroughs (e.g. cold phase-wrap bounds)
+                    // below values actively used in high-pressure loop bodies like `bb43` (#375).
+                    deprioritize_passthrough[o] = true;
+                }
             }
         });
+    }
+    for (o, &dep) in deprioritize_passthrough.iter().enumerate() {
+        if dep {
+            obj_weight[o] = (obj_weight[o] / 2).max(1);
+        }
     }
 
     // 7. Priority-ordered greedy graph coloring with Phi coalescing hints.

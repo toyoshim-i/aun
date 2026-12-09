@@ -241,9 +241,9 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    smulwb {dr}, {wr}, {hr}");
                     self.commit_dst_reg(dst_t, fid, dst, 4, ValExt::Full);
                 } else {
-                    self.emit_load_val("r0", fid, lhs, sz, signed);
-                    self.emit_load_val("r1", fid, rhs, sz, signed);
                     if sz <= 2 {
+                        self.emit_load_val("r0", fid, lhs, sz, signed);
+                        self.emit_load_val("r1", fid, rhs, sz, signed);
                         let _ = writeln!(self.asm, "    mul r0, r0, r1");
                         if signed && op == IrBinOp::MulFixedTrunc {
                             let pos_lbl = self.fresh_lbl("fx_trunc_pos");
@@ -263,9 +263,11 @@ impl<'a> Codegen<'a> {
                         }
                     } else {
                         // 32-bit fixed-point: 64-bit product in (r1:r0), shift right by frac_bits.
-                        // Using r1 as RdHi avoids evicting live intra-block temps in r2 (#297).
+                        // Read operands directly from regs (`smull r0, r1, r6, r3`, #376).
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                        let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
                         let mul_mn = if signed { "smull" } else { "umull" };
-                        let _ = writeln!(self.asm, "    {mul_mn} r0, r1, r0, r1");
+                        let _ = writeln!(self.asm, "    {mul_mn} r0, r1, {lr}, {rr}");
                         let hi_sh = 32u8.saturating_sub(frac_bits);
                         if signed && op == IrBinOp::MulFixedTrunc {
                             let pos_lbl = self.fresh_lbl("fx32_trunc_pos");

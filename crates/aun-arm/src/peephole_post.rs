@@ -83,6 +83,9 @@ fn is_reg_dead_in_bb(lines: &[String], start: usize, reg: &str) -> bool {
         let Some((mn, ops)) = split_insn(t) else {
             return false;
         };
+        if mn == "b" {
+            return matches!(reg, "r0" | "r1" | "r2" | "r3");
+        }
         if mn == "bx" && ops == "lr" {
             return matches!(reg, "r2" | "r3");
         }
@@ -257,11 +260,717 @@ pub(crate) fn fold_mov_before_store_and_alu(asm: &str) -> String {
             i += 2;
             continue;
         }
+        // Pattern 3 (#374): `mov rT, rS; ssat|usat rD, #imm, rT[, shift]` -> `ssat|usat rD, #imm, rS[, shift]`
+        if let Some((rt, rs)) = parse_mov_rr(&lines[i])
+            && is_scratch_temp(rt)
+            && rt != rs
+            && let Some((smn, sops)) = split_insn(&lines[i + 1])
+            && matches!(smn, "ssat" | "usat")
+        {
+            let parts: Vec<&str> = sops.split(',').map(str::trim).collect();
+            if parts.len() >= 3
+                && parts[2] == rt
+                && (parts[0] == rt || is_reg_dead_in_bb(&lines, i + 2, rt))
+            {
+                let tail = if parts.len() > 3 {
+                    format!(", {}", parts[3..].join(", "))
+                } else {
+                    String::new()
+                };
+                let new_sat = format!("    {smn} {}, {}, {rs}{tail}", parts[0], parts[1]);
+                lines[i].clear();
+                lines[i + 1] = new_sat;
+                i += 2;
+                continue;
+            }
+        }
         i += 1;
     }
     let mut out = String::with_capacity(asm.len());
     for l in lines {
         if !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn reg_idx_0_12(r: &str) -> Option<usize> {
+    match r {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        "r8" => Some(8),
+        "r9" => Some(9),
+        "r10" => Some(10),
+        "r11" => Some(11),
+        "r12" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_imm_u32_local(s: &str) -> Option<u32> {
+    let s = s.trim().strip_prefix('#')?;
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if let Some(neg) = s.strip_prefix('-') {
+        neg.parse::<i32>().ok().map(|v| (-v) as u32)
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Post-SAT / post-DSP cleanups:
+/// 1. Elides redundant `sxth rD, rD` after `ssat #16` / `ldrsh` / `sxth` (#374).
+/// 2. Folds `lsl rD, rN, #k1; asr rD2, rD, #k2` -> `asr rD2, rN, #(k2 - k1)` when `rN` is known
+///    signed 16-bit (`ldrsh`/`sxth`/`ssat #16`) and `1 <= k1 <= 15 && k2 > k1` (#376).
+/// 3. CSEs redundant `lsl rD, rN, #k` within a basic block (#376).
+/// 4. Folds `add rA, rBase, #imm` (`0 < imm <= 4095`) into `[rBase, #imm]` for `[rA, #0]`
+///    loads/stores in the same BB and deletes `add` if `rA` is dead afterwards (#374).
+pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
+    let pass1 = fold_mov_before_store_and_alu(asm);
+    let pass2 = elide_sxth_fold_shifts_and_cse_lsl(&pass1);
+    fold_add_imm_base_zero_mem(&pass2)
+}
+
+fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut sext16 = [false; 13];
+    let mut last_lsl: [Option<(usize, u32)>; 13] = [None; 13];
+    let mut it_skip = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let t = lines[i].trim().to_string();
+        if t.is_empty() || t.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            sext16 = [false; 13];
+            last_lsl = [None; 13];
+            it_skip = 0;
+            i += 1;
+            continue;
+        }
+        if it_skip > 0 {
+            it_skip -= 1;
+            sext16 = [false; 13];
+            last_lsl = [None; 13];
+            i += 1;
+            continue;
+        }
+        let Some((mn, ops)) = split_insn(&t) else {
+            i += 1;
+            continue;
+        };
+        if mn.starts_with("it") && mn.len() <= 4 {
+            it_skip = mn.len() - 1;
+            sext16 = [false; 13];
+            last_lsl = [None; 13];
+            i += 1;
+            continue;
+        }
+        if mn.starts_with('b') || mn == "cbz" || mn == "cbnz" || mn == "push" || mn == "pop" {
+            sext16 = [false; 13];
+            last_lsl = [None; 13];
+            i += 1;
+            continue;
+        }
+
+        // #374: redundant `sxth rd, rm` when `rm` is already sign-extended 16-bit.
+        if mn == "sxth"
+            && let Some((rd_s, rm_s)) = ops.split_once(',')
+            && let (Some(rd), Some(rm)) = (reg_idx_0_12(rd_s.trim()), reg_idx_0_12(rm_s.trim()))
+            && sext16[rm]
+        {
+            if rd == rm {
+                lines[i].clear();
+                i += 1;
+                continue;
+            }
+            lines[i] = format!("    mov {}, {}", rd_s.trim(), rm_s.trim());
+            sext16[rd] = true;
+            last_lsl[rd] = None;
+            for entry in &mut last_lsl {
+                if entry.is_some_and(|(src, _)| src == rd) {
+                    *entry = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // #376: `lsl rd, rn, #k1; asr rd2, rd, #k2` -> `asr rd2, rn, #(k2 - k1)` when `sext16[rn]`.
+        if mn == "lsl" && i + 1 < n {
+            let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+            if parts.len() == 3
+                && let (Some(rd), Some(rn), Some(k1)) = (
+                    reg_idx_0_12(parts[0]),
+                    reg_idx_0_12(parts[1]),
+                    parse_imm_u32_local(parts[2]),
+                )
+            {
+                // First check #376 CSE: `lsl rd, rn, #k1` already in `rd`!
+                if last_lsl[rd] == Some((rn, k1)) {
+                    lines[i].clear();
+                    i += 1;
+                    continue;
+                }
+                if sext16[rn]
+                    && (1..=15).contains(&k1)
+                    && let Some((mn2, ops2)) = split_insn(&lines[i + 1])
+                    && mn2 == "asr"
+                {
+                    let p2: Vec<&str> = ops2.split(',').map(str::trim).collect();
+                    if p2.len() == 3
+                        && p2[1] == parts[0]
+                        && let Some(rd2) = reg_idx_0_12(p2[0])
+                        && let Some(k2) = parse_imm_u32_local(p2[2])
+                        && k2 > k1
+                        && (p2[0] == parts[0] || is_reg_dead_in_bb(&lines, i + 2, parts[0]))
+                    {
+                        let net = k2 - k1;
+                        lines[i] = format!("    asr {}, {}, #{net}", p2[0], parts[1]);
+                        lines[i + 1].clear();
+                        sext16[rd2] = true; // shifting signed 16-bit right stays signed 16-bit
+                        last_lsl[rd2] = None;
+                        for entry in &mut last_lsl {
+                            if entry.is_some_and(|(src, _)| src == rd2) {
+                                *entry = None;
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Update `sext16` and `last_lsl` state.
+        let mov_src_sext = if mn == "mov"
+            && let Some((_, rs_s)) = ops.split_once(',')
+            && let Some(rs) = reg_idx_0_12(rs_s.trim())
+        {
+            sext16[rs]
+        } else {
+            false
+        };
+        let mut invalidate_reg = |r: usize, sext: bool, lsl_val: Option<(usize, u32)>| {
+            sext16[r] = sext;
+            last_lsl[r] = lsl_val;
+            for (idx, entry) in last_lsl.iter_mut().enumerate() {
+                if idx != r && entry.is_some_and(|(src, _)| src == r) {
+                    *entry = None;
+                }
+            }
+        };
+        match mn {
+            "str" | "strh" | "strb" | "cmp" | "cmn" | "tst" | "teq" => {}
+            "ldrsh" | "ldrsb" | "sxth" | "sxtb" => {
+                if let Some((rd_s, _)) = ops.split_once(',')
+                    && let Some(rd) = reg_idx_0_12(rd_s.trim())
+                {
+                    invalidate_reg(rd, true, None);
+                }
+            }
+            "ssat" => {
+                let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if parts.len() >= 2
+                    && let Some(rd) = reg_idx_0_12(parts[0])
+                {
+                    let w = parse_imm_u32_local(parts[1]).unwrap_or(32);
+                    invalidate_reg(rd, w <= 16, None);
+                }
+            }
+            "mov" => {
+                if let Some((rd_s, _)) = ops.split_once(',')
+                    && let Some(rd) = reg_idx_0_12(rd_s.trim())
+                {
+                    invalidate_reg(rd, mov_src_sext, None);
+                }
+            }
+            "lsl" => {
+                let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if parts.len() == 3
+                    && let (Some(rd), Some(rn), Some(k)) = (
+                        reg_idx_0_12(parts[0]),
+                        reg_idx_0_12(parts[1]),
+                        parse_imm_u32_local(parts[2]),
+                    )
+                {
+                    let tracked = if rd != rn { Some((rn, k)) } else { None };
+                    invalidate_reg(rd, false, tracked);
+                } else if let Some((rd_s, _)) = ops.split_once(',')
+                    && let Some(rd) = reg_idx_0_12(rd_s.trim())
+                {
+                    invalidate_reg(rd, false, None);
+                }
+            }
+            "smull" | "umull" | "smlal" | "umlal" => {
+                let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if parts.len() >= 2 {
+                    if let Some(r0) = reg_idx_0_12(parts[0]) {
+                        invalidate_reg(r0, false, None);
+                    }
+                    if let Some(r1) = reg_idx_0_12(parts[1]) {
+                        invalidate_reg(r1, false, None);
+                    }
+                }
+            }
+            _ => {
+                if let Some((rd_s, _)) = ops.split_once(',')
+                    && let Some(rd) = reg_idx_0_12(rd_s.trim())
+                {
+                    invalidate_reg(rd, false, None);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(asm.len());
+    for l in lines {
+        if !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Folds `add rA, rBase, #imm` (`0 < imm <= 4095`) into `[rBase, #imm]` for subsequent
+/// `[rA, #0]` loads/stores in the same BB, deleting `add` if `rA` is dead afterwards (#374).
+fn fold_add_imm_base_zero_mem(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut fn_start = 0usize;
+    while fn_start < n {
+        let mut fn_end = fn_start + 1;
+        while fn_end < n && !lines[fn_end].starts_with("// fn ") {
+            fn_end += 1;
+        }
+        let mut i = fn_start;
+        while i < fn_end {
+            if let Some((mn, ops)) = split_insn(&lines[i])
+                && mn == "add"
+            {
+                let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if parts.len() == 3
+                    && is_gp_reg(parts[0])
+                    && is_gp_reg(parts[1])
+                    && parts[0] != parts[1]
+                    && let Some(imm) = parse_imm_u32_local(parts[2])
+                    && imm > 0
+                    && imm <= 4095
+                {
+                    let ra = parts[0].to_string();
+                    let rbase = parts[1].to_string();
+                    let zero_pat = format!("[{ra}, #0]");
+                    let new_pat = format!("[{rbase}, #{imm}]");
+                    let mut rewritten: Vec<usize> = Vec::new();
+                    let mut ra_used_other = false;
+                    let mut ra_dead_in_bb = false;
+                    let mut j = i + 1;
+                    while j < fn_end {
+                        let tj = lines[j].trim();
+                        if tj.is_empty() || tj.starts_with("//") {
+                            j += 1;
+                            continue;
+                        }
+                        if tj.ends_with(':') || tj.starts_with('.') {
+                            break;
+                        }
+                        let Some((jmn, jops)) = split_insn(tj) else {
+                            break;
+                        };
+                        if jmn.starts_with('b')
+                            || jmn.starts_with("it")
+                            || jmn == "cbz"
+                            || jmn == "cbnz"
+                            || jmn == "push"
+                            || jmn == "pop"
+                        {
+                            break;
+                        }
+                        if matches!(
+                            jmn,
+                            "ldr" | "ldrh" | "ldrb" | "ldrsh" | "ldrsb" | "str" | "strh" | "strb"
+                        ) && let Some((val_r, mem)) = jops.split_once(',')
+                            && mem.trim() == zero_pat
+                            && val_r.trim() != ra
+                            && val_r.trim() != rbase
+                        {
+                            rewritten.push(j);
+                            j += 1;
+                            continue;
+                        }
+                        // Check if `j` overwrites `ra` without reading it.
+                        if !matches!(
+                            jmn,
+                            "str"
+                                | "strh"
+                                | "strb"
+                                | "cmp"
+                                | "cmn"
+                                | "tst"
+                                | "teq"
+                                | "smlal"
+                                | "umlal"
+                        ) && let Some((dst_r, rhs)) = jops.split_once(',')
+                            && dst_r.trim() == ra
+                            && !mentions_reg(rhs, &ra)
+                        {
+                            ra_dead_in_bb = true;
+                            break;
+                        }
+                        if mentions_reg(jops, &ra) {
+                            ra_used_other = true;
+                            break;
+                        }
+                        // Stop if `rbase` is written.
+                        if !matches!(jmn, "str" | "strh" | "strb" | "cmp" | "cmn" | "tst" | "teq")
+                            && let Some((dst_r, _)) = jops.split_once(',')
+                            && dst_r.trim() == rbase
+                        {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !rewritten.is_empty() {
+                        for &idx in &rewritten {
+                            lines[idx] = lines[idx].replacen(&zero_pat, &new_pat, 1);
+                        }
+                        let mut dead_in_fn = ra_dead_in_bb;
+                        if !dead_in_fn && !ra_used_other {
+                            // Check if `ra` is never read anywhere else in this function.
+                            let mut any_other_use = false;
+                            for (k, kl) in lines.iter().enumerate().take(fn_end).skip(fn_start) {
+                                if k == i || rewritten.contains(&k) {
+                                    continue;
+                                }
+                                let kt = kl.trim();
+                                if kt.is_empty()
+                                    || kt.starts_with("//")
+                                    || kt.ends_with(':')
+                                    || kt.starts_with("push ")
+                                    || kt.starts_with("pop ")
+                                {
+                                    continue;
+                                }
+                                if mentions_reg(kt, &ra) {
+                                    any_other_use = true;
+                                    break;
+                                }
+                            }
+                            dead_in_fn = !any_other_use;
+                        }
+                        if dead_in_fn {
+                            lines[i].clear();
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        fn_start = fn_end;
+    }
+    let mut out = String::with_capacity(asm.len());
+    for l in lines {
+        if !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Collapses fallthrough-arm1 + out-of-line-arm2 power-of-2 signed/unsigned clamps (including
+/// 32-bit `movw+movt` bounds like `[-0x40000000, +0x3FFFFFFF]` -> `ssat rD, #31, rX`) (#373).
+pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut label_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_pos.insert(lbl.to_string(), idx);
+        } else if let Some((mn, ops)) = split_insn(t)
+            && matches!(
+                mn,
+                "b" | "beq" | "bne" | "blt" | "ble" | "bgt" | "bge" | "blo" | "bls" | "bhi" | "bhs"
+            )
+            && !ops.contains(' ')
+        {
+            *ref_counts.entry(ops.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let parse_const_ld = |slice: &[&str]| -> Option<(String, u32, usize)> {
+        let (mn0, ops0) = split_insn(slice.first()?)?;
+        if mn0 == "movw"
+            && let Some((rd, imm_s)) = ops0.split_once(',')
+            && let Some(lo) = parse_imm_u32_local(imm_s)
+        {
+            let rd = rd.trim();
+            if slice.len() >= 2
+                && let Some((mn1, ops1)) = split_insn(slice[1])
+                && mn1 == "movt"
+                && let Some((rd1, hi_s)) = ops1.split_once(',')
+                && rd1.trim() == rd
+                && let Some(hi) = parse_imm_u32_local(hi_s)
+            {
+                return Some((rd.to_string(), (hi << 16) | (lo & 0xFFFF), 2));
+            }
+            return Some((rd.to_string(), lo & 0xFFFF, 1));
+        }
+        if matches!(mn0, "mov" | "movs")
+            && let Some((rd, imm_s)) = ops0.split_once(',')
+            && is_gp_reg(rd.trim())
+            && let Some(v) = parse_imm_u32_local(imm_s)
+        {
+            return Some((rd.trim().to_string(), v, 1));
+        }
+        None
+    };
+
+    let parse_cmp_const = |slice: &[&str]| -> Option<(String, i32, usize)> {
+        if let Some((mn, ops)) = split_insn(slice.first()?)
+            && mn == "cmp"
+            && let Some((rx, imm_s)) = ops.split_once(',')
+            && is_gp_reg(rx.trim())
+            && let Some(v) = parse_imm_u32_local(imm_s)
+        {
+            return Some((rx.trim().to_string(), v as i32, 1));
+        }
+        if let Some((rt, v, nld)) = parse_const_ld(slice)
+            && slice.len() > nld
+            && let Some((mn, ops)) = split_insn(slice[nld])
+            && mn == "cmp"
+            && let Some((rx, rm)) = ops.split_once(',')
+            && rm.trim() == rt
+            && is_gp_reg(rx.trim())
+            && rx.trim() != rt
+        {
+            return Some((rx.trim().to_string(), v as i32, nld + 1));
+        }
+        None
+    };
+
+    let parse_arm_assign = |slice: &[&str]| -> Option<(String, i32, usize)> {
+        let (ra, v, nld) = parse_const_ld(slice)?;
+        if slice.len() > nld
+            && let Some((rd, rs)) = parse_mov_rr(slice[nld])
+            && rs == ra
+        {
+            return Some((rd.to_string(), v as i32, nld + 1));
+        }
+        Some((ra, v as i32, nld))
+    };
+
+    let sat_bounds = |lo: i32, hi: i32| -> Option<(&'static str, u32)> {
+        if lo == 0 && hi >= 0 {
+            let span = (hi as u32).wrapping_add(1);
+            if span.is_power_of_two() && span.trailing_zeros() <= 31 {
+                return Some(("usat", span.trailing_zeros()));
+            }
+        }
+        if lo < 0 && hi > 0 && lo == -(hi + 1) {
+            let half = (hi as u32).wrapping_add(1);
+            if half.is_power_of_two() {
+                let k = half.trailing_zeros() + 1;
+                if (2..=31).contains(&k) {
+                    return Some(("ssat", k));
+                }
+            }
+        }
+        None
+    };
+
+    let mut dead = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        if dead[i] {
+            i += 1;
+            continue;
+        }
+        let s0: Vec<&str> = lines[i..n.min(i + 3)].iter().map(String::as_str).collect();
+        let Some((rx, b1, n1)) = parse_cmp_const(&s0) else {
+            i += 1;
+            continue;
+        };
+        if i + n1 >= n {
+            i += 1;
+            continue;
+        }
+        let Some((br1_mn, arm2_lbl)) = split_insn(&lines[i + n1]) else {
+            i += 1;
+            continue;
+        };
+        if !matches!(br1_mn, "bge" | "ble") || ref_counts.get(arm2_lbl).copied().unwrap_or(0) != 1 {
+            i += 1;
+            continue;
+        }
+        let Some(&arm2_pos) = label_pos.get(arm2_lbl) else {
+            i += 1;
+            continue;
+        };
+        if dead[arm2_pos] {
+            i += 1;
+            continue;
+        }
+        // Fallthrough arm1 (optional unreferenced label).
+        let mut a1 = i + n1 + 1;
+        if a1 < n
+            && let Some(lbl) = lines[a1].trim().strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                i += 1;
+                continue;
+            }
+            a1 += 1;
+        }
+        let s1: Vec<&str> = lines[a1..n.min(a1 + 3)]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let Some((rd1, v1, na1)) = parse_arm_assign(&s1) else {
+            i += 1;
+            continue;
+        };
+        if v1 != b1 {
+            i += 1;
+            continue;
+        }
+        let a1_term = a1 + na1;
+        let (join_lbl, a1_end) = if a1_term < n {
+            if let Some(("b", jl)) = split_insn(&lines[a1_term]) {
+                (jl.to_string(), a1_term + 1)
+            } else if let Some(jl) = lines[a1_term].trim().strip_suffix(':')
+                && !jl.contains(' ')
+            {
+                (jl.to_string(), a1_term)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        };
+
+        // Out-of-line arm2: `<cmp rx, b2>; ble/bge else_lbl`.
+        let a2 = arm2_pos + 1;
+        let s2: Vec<&str> = lines[a2..n.min(a2 + 3)]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let Some((rx2, b2, n2)) = parse_cmp_const(&s2) else {
+            i += 1;
+            continue;
+        };
+        let exp_br2 = if br1_mn == "bge" { "ble" } else { "bge" };
+        if rx2 != rx || a2 + n2 >= n {
+            i += 1;
+            continue;
+        }
+        let Some((br2_mn, else_lbl)) = split_insn(&lines[a2 + n2]) else {
+            i += 1;
+            continue;
+        };
+        if br2_mn != exp_br2 {
+            i += 1;
+            continue;
+        }
+        let (lo, hi) = if br1_mn == "bge" { (b1, b2) } else { (b2, b1) };
+        let Some((sat_mn, sat_w)) = sat_bounds(lo, hi) else {
+            i += 1;
+            continue;
+        };
+        let mut a2b = a2 + n2 + 1;
+        if a2b < n
+            && let Some(lbl) = lines[a2b].trim().strip_suffix(':')
+            && !lbl.contains(' ')
+            && ref_counts.get(lbl).copied().unwrap_or(0) == 0
+        {
+            a2b += 1;
+        }
+        let s2a: Vec<&str> = lines[a2b..n.min(a2b + 3)]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let Some((rd2, v2, na2)) = parse_arm_assign(&s2a) else {
+            i += 1;
+            continue;
+        };
+        if rd2 != rd1 || v2 != b2 {
+            i += 1;
+            continue;
+        }
+        let a2b_term = a2b + na2;
+        if a2b_term >= n || split_insn(&lines[a2b_term]) != Some(("b", join_lbl.as_str())) {
+            i += 1;
+            continue;
+        }
+        let a2_dead_end = a2b_term + 1;
+
+        // Check `else_lbl`: either `else_lbl == join_lbl && rd1 == rx`, or single-ref block `mov rd1, rx; b join_lbl`.
+        let mut else_dead_range: Option<(usize, usize)> = None;
+        let else_ok = if else_lbl == join_lbl {
+            rd1 == rx
+        } else if ref_counts.get(else_lbl).copied().unwrap_or(0) == 1
+            && let Some(&epos) = label_pos.get(else_lbl)
+            && !dead[epos]
+        {
+            let eb = epos + 1;
+            if rd1 == rx && eb < n && split_insn(&lines[eb]) == Some(("b", join_lbl.as_str())) {
+                else_dead_range = Some((epos, eb + 1));
+                true
+            } else if eb + 1 < n
+                && parse_mov_rr(&lines[eb]) == Some((rd1.as_str(), rx.as_str()))
+                && split_insn(&lines[eb + 1]) == Some(("b", join_lbl.as_str()))
+            {
+                else_dead_range = Some((epos, eb + 2));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !else_ok {
+            i += 1;
+            continue;
+        }
+
+        // Emit single-cycle `ssat`/`usat` and mark replaced + out-of-line blocks dead!
+        lines[i] = format!("    {sat_mn} {rd1}, #{sat_w}, {rx}");
+        for d in &mut dead[i + 1..a1_end] {
+            *d = true;
+        }
+        for d in &mut dead[arm2_pos..a2_dead_end] {
+            *d = true;
+        }
+        if let Some((es, ee)) = else_dead_range {
+            for d in &mut dead[es..ee] {
+                *d = true;
+            }
+        }
+        i = a1_end;
+    }
+
+    let mut out = String::with_capacity(asm.len());
+    for (idx, l) in lines.into_iter().enumerate() {
+        if !dead[idx] && !l.is_empty() {
             out.push_str(&l);
             out.push('\n');
         }
@@ -321,6 +1030,94 @@ __bb37:
         assert!(
             !out.contains("mov r8, r3") && !out.contains("mov r10, r2"),
             "issue #370: redundant phi movs should be eliminated:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue373_collapses_fallthrough_out_of_line_31bit_ssat_clamp() {
+        let asm = "\
+// fn svf_clamp [r9_vals: 0..0]
+svf_clamp:
+__bb5:
+    cmp r7, #3221225472
+    bge __bb9
+__bb8:
+    mov r0, #3221225472
+    mov r4, r0
+    b __bb12
+__bb12:
+    add r4, r4, #1
+    bx lr
+__bb9:
+    movw r1, #0xFFFF
+    movt r1, #0x3FFF
+    cmp r7, r1
+    ble __bb11
+__bb10:
+    movw r0, #0xFFFF
+    movt r0, #0x3FFF
+    mov r4, r0
+    b __bb12
+__bb11:
+    mov r4, r7
+    b __bb12
+";
+        let out = crate::peephole::peephole_arm(asm);
+        assert!(
+            out.contains("    ssat r4, #31, r7\n"),
+            "issue #373: expected single-cycle ssat r4, #31, r7:\n{out}"
+        );
+        assert!(
+            !out.contains("__bb9:") && !out.contains("__bb10:") && !out.contains("__bb11:"),
+            "issue #373: out-of-line clamp blocks should be removed:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue374_and_376_post_dsp_cleanups() {
+        let asm = "\
+// fn mix_and_reverb [r9_vals: 0..0]
+mix_and_reverb:
+    mov r0, r2
+    ssat r3, #16, r0
+    add r8, r4, #256
+    ldr r11, [r8, #0]
+    sxth r3, r3
+    add r3, r11, r3
+    str r3, [r8, #0]
+    ldrsh r3, [r6, #0]
+    lsl r5, r3, #3
+    asr r5, r5, #7
+    lsl r1, r4, #1
+    add r3, r10, r1
+    lsl r1, r4, #1
+    add r2, r11, r1
+    movs r0, #0
+    bx lr
+";
+        let out = post_dsp_cleanups(asm);
+        assert!(
+            out.contains("    ssat r3, #16, r2\n"),
+            "issue #374: expected mov+ssat folded:\n{out}"
+        );
+        assert!(
+            !out.contains("sxth r3, r3"),
+            "issue #374: expected redundant sxth after ssat #16 elided:\n{out}"
+        );
+        assert!(
+            out.contains("    ldr r11, [r4, #256]\n")
+                && out.contains("    str r3, [r4, #256]\n")
+                && !out.contains("add r8, r4, #256"),
+            "issue #374: expected add r8, r4, #256 folded into [r4, #256]:\n{out}"
+        );
+        assert!(
+            out.contains("    asr r5, r3, #4\n") && !out.contains("lsl r5, r3, #3"),
+            "issue #376: expected (ldrsh<<3)>>7 folded to asr #4:\n{out}"
+        );
+        assert_eq!(
+            out.matches("lsl r1, r4, #1").count(),
+            1,
+            "issue #376: expected duplicate lsl r1, r4, #1 CSE'd:\n{out}"
         );
     }
 }

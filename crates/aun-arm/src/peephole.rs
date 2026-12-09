@@ -619,7 +619,9 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296, #297),
     // Collapse sat clamps, IT if-conversion, frame CSE/DSE, loop rotation, and DSP fusion.
     let sat = collapse_power_of_2_sat_clamps(&out);
-    let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
+    let sat_ooo = crate::peephole_post::collapse_fallthrough_out_of_line_sat_clamps(
+        &collapse_out_of_order_sat_clamps(&sat),
+    );
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
     let it = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&merged));
     let sat2 = collapse_it_sat_clamps(&it);
@@ -639,7 +641,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     } else {
         sat3
     };
-    crate::peephole_post::fold_mov_before_store_and_alu(&final_dsp)
+    crate::peephole_post::post_dsp_cleanups(&final_dsp)
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {
