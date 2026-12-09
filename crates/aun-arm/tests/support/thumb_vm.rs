@@ -672,6 +672,22 @@ impl ThumbVm {
             };
             match hw1 & 0xFFF0 {
                 0xEB00 => self.r[rd] = self.r[rn].wrapping_add(shifted_rm),
+                0xEB10 => {
+                    let lhs = self.r[rn];
+                    let sum = u64::from(lhs) + u64::from(shifted_rm);
+                    let res = sum as u32;
+                    self.n = (res & 0x8000_0000) != 0;
+                    self.z = res == 0;
+                    self.c = sum > 0xFFFF_FFFF;
+                    self.v = ((lhs ^ res) & (shifted_rm ^ res) & 0x8000_0000) != 0;
+                    if rd != 15 {
+                        self.r[rd] = res;
+                    }
+                }
+                0xEB40 => {
+                    let carry = u32::from(self.c);
+                    self.r[rd] = self.r[rn].wrapping_add(shifted_rm).wrapping_add(carry);
+                }
                 0xEBA0 => self.r[rd] = self.r[rn].wrapping_sub(shifted_rm),
                 0xEBB0 => {
                     let lhs = self.r[rn];

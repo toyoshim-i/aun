@@ -562,13 +562,16 @@ fn encode_inst(
                 emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
             }
         }
-        "ADD" | "SUB" | "SUBS" => {
+        "ADD" | "ADDS" | "ADC" | "ADCS" | "SUB" | "SUBS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
                 let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
                 let hw1 = match base {
                     "ADD" => 0xEB00,
+                    "ADDS" => 0xEB10,
+                    "ADC" => 0xEB40,
+                    "ADCS" => 0xEB50,
                     "SUB" => 0xEBA0,
                     _ => 0xEBB0,
                 } | rn;
@@ -576,11 +579,17 @@ fn encode_inst(
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
-                if base == "SUBS" {
+                if matches!(base, "ADDS" | "ADC" | "ADCS" | "SUBS") {
                     let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
-                        format!("SUBS immediate {v} is not a valid Thumb-2 modified immediate")
+                        format!("{base} immediate {v} is not a valid Thumb-2 modified immediate")
                     })?;
-                    emit_mod_imm_dp(&mut out, 0xF1B0, rn, rd, imm12);
+                    let op_hi = match base {
+                        "ADDS" => 0xF110,
+                        "ADC" => 0xF140,
+                        "ADCS" => 0xF150,
+                        _ => 0xF1B0,
+                    };
+                    emit_mod_imm_dp(&mut out, op_hi, rn, rd, imm12);
                 } else if (0..=4095).contains(&v) {
                     let imm12 = v as u16;
                     let i = (imm12 >> 11) & 1;

@@ -326,6 +326,263 @@ fn parse_imm_u32_local(s: &str) -> Option<u32> {
     }
 }
 
+/// Collapses 3-BB unsigned 32-bit add-with-carry diamonds (`lo1 = lo + inc_lo;
+/// carry = if lo1 < lo { 1 } else { 0 }; hi = hi + inc_hi + carry`) into 2-cycle
+/// Thumb-2 `adds` + `adc` (#380).
+fn collapse_add_with_carry(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut label_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_pos.insert(lbl.to_string(), idx);
+        } else if let Some((mn, ops)) = split_insn(t)
+            && matches!(
+                mn,
+                "b" | "beq" | "bne" | "blt" | "ble" | "bgt" | "bge" | "blo" | "bls" | "bhi" | "bhs"
+            )
+            && !ops.contains(' ')
+        {
+            *ref_counts.entry(ops.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    fn parse_add_rrr(line: &str) -> Option<(&str, &str, &str)> {
+        let (mn, ops) = split_insn(line)?;
+        if mn != "add" {
+            return None;
+        }
+        let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+        if parts.len() == 3 && is_gp_reg(parts[0]) && is_gp_reg(parts[1]) && is_gp_reg(parts[2]) {
+            Some((parts[0], parts[1], parts[2]))
+        } else {
+            None
+        }
+    }
+
+    let parse_mov_imm01 = |slice: &[&str]| -> Option<(String, u32, usize)> {
+        let (mn, ops) = split_insn(slice.first()?)?;
+        if !matches!(mn, "mov" | "movs") {
+            return None;
+        }
+        let (rt, imm_s) = ops.split_once(',')?;
+        let rt = rt.trim();
+        if !is_gp_reg(rt) {
+            return None;
+        }
+        let v = parse_imm_u32_local(imm_s)?;
+        if v > 1 {
+            return None;
+        }
+        if slice.len() >= 2
+            && let Some((rd, rs)) = parse_mov_rr(slice[1])
+            && rs == rt
+        {
+            return Some((rd.to_string(), v, 2));
+        }
+        Some((rt.to_string(), v, 1))
+    };
+
+    let mut dead = vec![false; n];
+    let mut fn_start = 0usize;
+    while fn_start < n {
+        let mut fn_end = fn_start + 1;
+        while fn_end < n && !lines[fn_end].starts_with("// fn ") {
+            fn_end += 1;
+        }
+        let mut i = fn_start;
+        while i + 5 < fn_end {
+            if dead[i] {
+                i += 1;
+                continue;
+            }
+            // Match `add rSum, rA, rB; cmp rSum, rLo; bhs|blo L_other`.
+            let Some((rsum, ra, rb)) = parse_add_rrr(&lines[i]) else {
+                i += 1;
+                continue;
+            };
+            let (rsum, ra, rb) = (rsum.to_string(), ra.to_string(), rb.to_string());
+            let Some(("cmp", cmp_ops)) = split_insn(&lines[i + 1]) else {
+                i += 1;
+                continue;
+            };
+            let Some((c0, c1)) = cmp_ops.split_once(',') else {
+                i += 1;
+                continue;
+            };
+            let (c0, c1) = (c0.trim(), c1.trim());
+            let cmp_ok = c0 == rsum && (c1 == ra || c1 == rb);
+            if !cmp_ok {
+                i += 1;
+                continue;
+            }
+            let rlo = c1.to_string();
+            let rinclo = if rlo == ra { rb.clone() } else { ra.clone() };
+            let Some((br_mn, other_lbl)) = split_insn(&lines[i + 2]) else {
+                i += 1;
+                continue;
+            };
+            if !matches!(br_mn, "bhs" | "blo")
+                || ref_counts.get(other_lbl).copied().unwrap_or(0) != 1
+            {
+                i += 1;
+                continue;
+            }
+            let Some(&other_pos) = label_pos.get(other_lbl) else {
+                i += 1;
+                continue;
+            };
+            if other_pos < fn_start || other_pos >= fn_end || dead[other_pos] {
+                i += 1;
+                continue;
+            }
+            let (want_fall_val, want_other_val) =
+                if br_mn == "bhs" { (1u32, 0u32) } else { (0, 1) };
+
+            // Fallthrough arm (optional unreferenced label): `movs rT, #1; [mov rC, rT]`.
+            let mut a1 = i + 3;
+            if a1 < fn_end
+                && let Some(lbl) = lines[a1].trim().strip_suffix(':')
+                && !lbl.contains(' ')
+            {
+                if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                    i += 1;
+                    continue;
+                }
+                a1 += 1;
+            }
+            let s1: Vec<&str> = lines[a1..fn_end.min(a1 + 2)]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let Some((rc1, v1, na1)) = parse_mov_imm01(&s1) else {
+                i += 1;
+                continue;
+            };
+            if v1 != want_fall_val {
+                i += 1;
+                continue;
+            }
+            let join_pos = a1 + na1;
+            if join_pos + 2 >= fn_end {
+                i += 1;
+                continue;
+            }
+            let Some(join_lbl) = lines[join_pos].trim().strip_suffix(':') else {
+                i += 1;
+                continue;
+            };
+            if join_lbl.contains(' ') || ref_counts.get(join_lbl).copied().unwrap_or(0) != 1 {
+                i += 1;
+                continue;
+            }
+            let join_lbl = join_lbl.to_string();
+
+            // Verify out-of-line `L_other`: `movs rT2, #0; [mov rC, rT2]; b L_join`.
+            let o_body = other_pos + 1;
+            let so: Vec<&str> = lines[o_body..fn_end.min(o_body + 2)]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let Some((rc2, v2, nao)) = parse_mov_imm01(&so) else {
+                i += 1;
+                continue;
+            };
+            let o_term = o_body + nao;
+            if rc2 != rc1
+                || v2 != want_other_val
+                || o_term >= fn_end
+                || split_insn(&lines[o_term]) != Some(("b", join_lbl.as_str()))
+            {
+                i += 1;
+                continue;
+            }
+
+            // Inside `L_join`: `add rHtmp, rHi, rIncHi; add rHiDst, rHtmp, rC`.
+            let j0 = join_pos + 1;
+            let Some((rhtmp, rhi, rinchi)) = parse_add_rrr(&lines[j0]) else {
+                i += 1;
+                continue;
+            };
+            let (rhtmp, rhi, rinchi) = (rhtmp.to_string(), rhi.to_string(), rinchi.to_string());
+            let Some((rhidst, h_lhs, h_rhs)) = parse_add_rrr(&lines[j0 + 1]) else {
+                i += 1;
+                continue;
+            };
+            let rhidst = rhidst.to_string();
+            let carry_add_ok = (h_lhs == rhtmp && h_rhs == rc1) || (h_lhs == rc1 && h_rhs == rhtmp);
+            if !carry_add_ok
+                || rhi == rc1
+                || rinchi == rc1
+                || rhtmp == rc1
+                || (rhtmp != rhidst && !is_reg_dead_in_bb(&lines, j0 + 2, &rhtmp))
+            {
+                i += 1;
+                continue;
+            }
+
+            // Check optional trailing `mov rLo, rSum` right after `add rHiDst, rHtmp, rC`.
+            let trailing_mov = j0 + 2 < fn_end
+                && parse_mov_rr(&lines[j0 + 2]) == Some((rlo.as_str(), rsum.as_str()));
+            let rc_dead = rc1 == rhidst
+                || (trailing_mov && rc1 == rlo)
+                || is_reg_dead_in_bb(&lines, j0 + 2, &rc1);
+            if !rc_dead {
+                i += 1;
+                continue;
+            }
+
+            // Decide whether `adds` writes directly to `rlo` (folding trailing `mov rlo, rsum`)
+            // or to `rsum`.
+            let rsum_dead_after_mov = trailing_mov
+                && (is_reg_dead_in_bb(&lines, j0 + 3, &rsum)
+                    || !lines[fn_start..fn_end].iter().enumerate().any(|(off, kl)| {
+                        let abs = fn_start + off;
+                        abs != i + 1 && abs != j0 + 2 && !dead[abs] && insn_reads_reg(kl, &rsum)
+                    }));
+
+            if rsum_dead_after_mov && rlo != rhi && rlo != rinchi {
+                lines[i] = format!("    adds {rlo}, {rlo}, {rinclo}");
+                lines[i + 1] = format!("    adc {rhidst}, {rhi}, {rinchi}");
+                for d in &mut dead[i + 2..=j0 + 2] {
+                    *d = true;
+                }
+                for d in &mut dead[other_pos..=o_term] {
+                    *d = true;
+                }
+                i = j0 + 3;
+                continue;
+            } else if rsum != rhi && rsum != rinchi {
+                lines[i] = format!("    adds {rsum}, {rlo}, {rinclo}");
+                lines[i + 1] = format!("    adc {rhidst}, {rhi}, {rinchi}");
+                for d in &mut dead[i + 2..=j0 + 1] {
+                    *d = true;
+                }
+                for d in &mut dead[other_pos..=o_term] {
+                    *d = true;
+                }
+                i = j0 + 2;
+                continue;
+            }
+            i += 1;
+        }
+        fn_start = fn_end;
+    }
+
+    let mut out = String::with_capacity(asm.len());
+    for (idx, l) in lines.into_iter().enumerate() {
+        if !dead[idx] && !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Post-SAT / post-DSP cleanups:
 /// 1. Elides redundant `sxth rD, rD` after `ssat #16` / `ldrsh` / `sxth` (#374).
 /// 2. Folds `lsl rD, rN, #k1; asr rD2, rD, #k2` -> `asr rD2, rN, #(k2 - k1)` when `rN` is known
@@ -334,7 +591,8 @@ fn parse_imm_u32_local(s: &str) -> Option<u32> {
 /// 4. Folds `add rA, rBase, #imm` (`0 < imm <= 4095`) into `[rBase, #imm]` for `[rA, #0]`
 ///    loads/stores in the same BB and deletes `add` if `rA` is dead afterwards (#374).
 pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
-    let pass1 = fold_mov_before_store_and_alu(asm);
+    let pass0 = collapse_add_with_carry(asm);
+    let pass1 = fold_mov_before_store_and_alu(&pass0);
     let pass2 = elide_sxth_fold_shifts_and_cse_lsl(&pass1);
     let pass3 = fold_add_imm_base_zero_mem(&pass2);
     let pass4 = promote_bb_local_frame_spills(&pass3);
@@ -1402,5 +1660,40 @@ __bb20:
             out.contains("    mov r8, r3\n") && out.contains("    mov r2, r8\n"),
             "issue #379: expected mov r8, r3 / mov r2, r8:\n{out}"
         );
+    }
+
+    #[test]
+    fn issue380_collapses_u32_add_with_carry_diamond_to_adds_adc_and_assembles() {
+        let asm = "\
+// fn render_osc_16bit_fast [r9_vals: 0..0]
+render_osc_16bit_fast:
+    add r8, r6, r10
+    cmp r8, r6
+    bhs __bb6
+__bb5:
+    movs r0, #1
+    mov r6, r0
+__bb7:
+    add r3, r7, r11
+    add r7, r3, r6
+    mov r6, r8
+    bx lr
+__bb6:
+    movs r0, #0
+    mov r6, r0
+    b __bb7
+";
+        let out = post_dsp_cleanups(asm);
+        assert!(
+            out.contains("    adds r6, r6, r10\n    adc r7, r7, r11\n"),
+            "issue #380: expected 2-insn adds + adc:\n{out}"
+        );
+        assert!(
+            !out.contains("__bb5:") && !out.contains("__bb6:") && !out.contains("bhs __bb6"),
+            "issue #380: diamond blocks should be eliminated:\n{out}"
+        );
+        // Verify our Thumb-2 assembler encodes `adds` and `adc` cleanly.
+        crate::asm::assemble_arm(&out, 0x1000_0000, 0x2008_1000, None, None)
+            .expect("adds/adc should assemble cleanly");
     }
 }
