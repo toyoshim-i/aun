@@ -202,18 +202,123 @@ pub(super) fn inst_may_write_global(
     }
 }
 
-/// Identifies spilled single-def local slots whose sole `StoreLocal` copies a non-volatile
-/// constant-offset resident global that cannot be written while the slot is live (#148).
+/// Returns `true` if any instruction along a CFG path from `(def_bi, def_ii)` to any use
+/// in `uses` (without passing through `(def_bi, def_ii)` again) may write global `gid`.
+#[allow(clippy::too_many_arguments)]
+fn may_write_on_path_from_def_to_uses(
+    program: &IrProgram,
+    func: &IrFunction,
+    fn_bases: &HashMap<ValueId, u32>,
+    fn_local_addrs: &HashSet<ValueId>,
+    preds: &[Vec<usize>],
+    def_bi: usize,
+    def_ii: usize,
+    uses: &[(usize, usize)],
+    gid: u32,
+) -> bool {
+    let mut visited_pred = vec![false; func.blocks.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    for &(ubi, uii) in uses {
+        if ubi == def_bi && uii > def_ii {
+            if func.blocks[def_bi].insts[def_ii + 1..uii]
+                .iter()
+                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+            {
+                return true;
+            }
+        } else {
+            let end = uii.min(func.blocks[ubi].insts.len());
+            if func.blocks[ubi].insts[..end]
+                .iter()
+                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+            {
+                return true;
+            }
+            for &pbi in &preds[ubi] {
+                if !visited_pred[pbi] {
+                    visited_pred[pbi] = true;
+                    queue.push_back(pbi);
+                }
+            }
+        }
+    }
+
+    while let Some(pbi) = queue.pop_front() {
+        if pbi == def_bi {
+            if func.blocks[def_bi].insts[def_ii + 1..]
+                .iter()
+                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+            {
+                return true;
+            }
+            continue;
+        }
+        if func.blocks[pbi]
+            .insts
+            .iter()
+            .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+        {
+            return true;
+        }
+        for &ppbi in &preds[pbi] {
+            if !visited_pred[ppbi] {
+                visited_pred[ppbi] = true;
+                queue.push_back(ppbi);
+            }
+        }
+    }
+
+    false
+}
+
+pub(super) type RematGlobalResult = (
+    HashMap<SlotId, (u32, u16)>,
+    HashMap<ValueId, (u32, u16)>,
+    HashSet<ValueId>,
+);
+
+/// Identifies spilled single-def local slots (#148) AND spilled SSA `LoadPtr` values (#458)
+/// whose source is a non-volatile constant-offset resident global that cannot be written
+/// along any path from definition to use.
 pub(super) fn collect_remat_global_slots(
     program: &IrProgram,
     func: &IrFunction,
     fa: &FnAnalysis,
-) -> (HashMap<SlotId, (u32, u16)>, HashSet<ValueId>) {
+) -> RematGlobalResult {
     let mut remat_slots = HashMap::new();
+    let mut remat_vals = HashMap::new();
     let mut dead_loads = HashSet::new();
     let n_slots = func.locals.len();
-    if n_slots <= func.param_count || func.blocks.is_empty() {
-        return (remat_slots, dead_loads);
+    if func.blocks.is_empty() {
+        return (remat_slots, remat_vals, dead_loads);
+    }
+
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut push_succ = |tid: BlockId| {
+            if let Some(&ti) = id_to_idx.get(&tid)
+                && !preds[ti].contains(&bi)
+            {
+                preds[ti].push(bi);
+            }
+        };
+        match &bb.term {
+            Terminator::Goto(t) => push_succ(*t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                push_succ(*then_bb);
+                push_succ(*else_bb);
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
     }
 
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
@@ -359,23 +464,18 @@ pub(super) fn collect_remat_global_slots(
             continue;
         }
 
-        // Check whether any write to `gid` can occur between `load_ii` and any `LoadLocal(slot)`.
-        let all_in_def_bb_after = load_sites[s]
-            .iter()
-            .all(|&(lbi, lii)| lbi == def_bi && lii > def_ii);
-        let may_write = if all_in_def_bb_after {
-            let max_load_ii = load_sites[s].iter().map(|&(_, lii)| lii).max().unwrap();
-            func.blocks[def_bi].insts[load_ii + 1..max_load_ii]
-                .iter()
-                .any(|inst| inst_may_write_global(program, inst, &fn_bases, &fn_local_addrs, gid))
-        } else {
-            func.blocks.iter().any(|bb| {
-                bb.insts.iter().any(|inst| {
-                    inst_may_write_global(program, inst, &fn_bases, &fn_local_addrs, gid)
-                })
-            })
-        };
-        if may_write {
+        // Check whether any write to `gid` can occur along any path from `load_ii` to any `LoadLocal(slot)`.
+        if may_write_on_path_from_def_to_uses(
+            program,
+            func,
+            &fn_bases,
+            &fn_local_addrs,
+            &preds,
+            def_bi,
+            load_ii,
+            &load_sites[s],
+            gid,
+        ) {
             continue;
         }
 
@@ -385,7 +485,94 @@ pub(super) fn collect_remat_global_slots(
         }
     }
 
-    (remat_slots, dead_loads)
+    // #458: Also rematerialize spilled SSA `LoadPtr` values directly from non-volatile
+    // constant-offset resident globals instead of copying them into `__aun_ram` spill slots.
+    let mut val_uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::Phi { incoming, .. } = inst {
+                for &(pred_id, v) in incoming {
+                    if let Some(&pbi) = id_to_idx.get(&pred_id) {
+                        val_uses
+                            .entry(v)
+                            .or_default()
+                            .push((pbi, func.blocks[pbi].insts.len()));
+                    }
+                }
+            } else {
+                inst.for_each_use(|v| {
+                    val_uses.entry(v).or_default().push((bi, ii));
+                });
+            }
+        }
+        let term_ii = bb.insts.len();
+        match &bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                val_uses.entry(*v).or_default().push((bi, term_ii));
+            }
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let IrInst::LoadPtr {
+                dst,
+                addr,
+                ty,
+                volatile: false,
+            } = inst
+            else {
+                continue;
+            };
+            if dead_loads.contains(dst)
+                || fa.direct_reg_dsts.contains_key(dst)
+                || fa.fused_cmp_dsts.contains(dst)
+                || fa.iy_fn_ptr == Some(*dst)
+                || fa.iy_bb_ptrs.values().any(|&v| v == *dst)
+                || matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
+            {
+                continue;
+            }
+            let sz = program.type_size(ty);
+            if !matches!(sz, 1 | 2 | 4) {
+                continue;
+            }
+            let Some(&(gid, byte_off)) = const_global_addrs.get(addr) else {
+                continue;
+            };
+            let Some(uses) = val_uses.get(dst) else {
+                continue;
+            };
+            if uses.is_empty() {
+                continue;
+            }
+            if program
+                .functions
+                .iter()
+                .any(|f| program.is_isr_root(f) && callee_may_write_global(program, f.id, gid))
+            {
+                continue;
+            }
+            if may_write_on_path_from_def_to_uses(
+                program,
+                func,
+                &fn_bases,
+                &fn_local_addrs,
+                &preds,
+                bi,
+                ii,
+                uses,
+                gid,
+            ) {
+                continue;
+            }
+            remat_vals.insert(*dst, (gid, byte_off));
+            dead_loads.insert(*dst);
+        }
+    }
+
+    (remat_slots, remat_vals, dead_loads)
 }
 
 /// Identifies 1-byte register parameters (`A`, `E`, `C`, `B`, `D`) whose sole use in the

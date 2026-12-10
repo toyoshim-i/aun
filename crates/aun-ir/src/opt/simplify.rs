@@ -239,6 +239,27 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
         }
     }
 
+    // Track `dst = base +% c` (wrapping integer add with const RHS) for reassociation (#459).
+    let mut wrapping_add_const: HashMap<ValueId, (IntType, ValueId, i64)> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                ..
+            } = inst
+                && let Some(&(_, c)) = const_ints.get(rhs)
+                && !const_ints.contains_key(lhs)
+            {
+                wrapping_add_const.insert(*dst, (*it, *lhs, c));
+            }
+        }
+    }
+
     let mut changed = false;
     let mut next_val = func.next_val;
     for bb in &mut func.blocks {
@@ -446,6 +467,7 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     *inst = new_inst;
                     changed = true;
                 } else if let IrInst::BinOp {
+                    dst,
                     op,
                     mode,
                     ty: IrType::Int(it),
@@ -480,6 +502,27 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             }
                             _ => {}
                         }
+                    }
+                    // Reassociate wrapping `(x +% c1) +% c2` -> `x +% (c1 + c2)` (#459).
+                    if *op == IrBinOp::Add
+                        && *mode == ArithMode::Wrapping
+                        && let Some(&(_, c2)) = const_ints.get(rhs)
+                        && let Some(&(it1, base_x, c1)) = wrapping_add_const.get(lhs)
+                        && it1 == *it
+                    {
+                        let combined = truncate_int(c1.wrapping_add(c2), *it);
+                        let k_val = next_val;
+                        next_val += 1;
+                        const_ints.insert(k_val, (*it, combined));
+                        pre_insert = Some(IrInst::ConstInt {
+                            dst: k_val,
+                            ty: IrType::Int(*it),
+                            val: combined,
+                        });
+                        *lhs = base_x;
+                        *rhs = k_val;
+                        wrapping_add_const.insert(*dst, (*it, base_x, combined));
+                        changed = true;
                     }
                     // Unsigned power-of-two strength reduction: x *% 2^k -> x <<% k,
                     // x / 2^k -> x >> k, x % 2^k -> x & (2^k - 1).

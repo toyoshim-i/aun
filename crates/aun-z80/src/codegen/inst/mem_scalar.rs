@@ -1484,7 +1484,7 @@ impl<'a> EmitCtx<'a> {
                         )
                         .unwrap();
                     } else {
-                        let hi_mem = self.fmt_ram_mem(self.val_loc(src_v).wrapping_add(1));
+                        let hi_mem = self.fmt_val_addr_mem(src_v, 1);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_mem)).unwrap();
                     }
                     self.emit_store_dst_a(*dst);

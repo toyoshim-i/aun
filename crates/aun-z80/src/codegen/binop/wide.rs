@@ -780,7 +780,7 @@ impl<'a> EmitCtx<'a> {
             let is_shl = op == IrBinOp::Shl;
             if let Some(&k_raw) = self.const_vals.get(&rhs) {
                 let orig_k = k_raw.clamp(0, 16) as u8;
-                let can_cse = !self.const_addr_loads.contains_key(&lhs)
+                let can_cse = self.lookup_const_addr_load(lhs).is_none()
                     && !self.const_vals.contains_key(&lhs)
                     && !self.ix_val_loads.contains_key(&lhs);
                 let la_opt = if can_cse {

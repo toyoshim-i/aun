@@ -176,7 +176,11 @@ pub struct FnAnalysis {
     /// Spilled single-def scalar local slots rematerialized directly from a non-volatile
     /// constant-offset global `(global_id, byte_offset)` instead of spilled to Uchiguri RAM (#148).
     pub remat_global_slots: HashMap<SlotId, (u32, u16)>,
-    /// `LoadPtr` destination values whose sole consumer was a rematerialized `StoreLocal` (#148).
+    /// Spilled SSA values defined by a scalar `LoadPtr` from a non-volatile constant-offset
+    /// global `(global_id, byte_offset)` rematerialized directly at each use (#458).
+    pub remat_global_vals: HashMap<ValueId, (u32, u16)>,
+    /// `LoadPtr` destination values elided because their uses are rematerialized directly
+    /// from a global address (#148, #458).
     pub remat_dead_loads: HashSet<ValueId>,
     /// 1-byte register params consumed directly from their entry register in `bb0` without
     /// spilling to an Uchiguri parameter slot (#150).
@@ -819,6 +823,7 @@ impl ProgramAnalysis {
                 fused_cmp_dsts,
                 direct_reg_dsts: HashMap::new(),
                 remat_global_slots: HashMap::new(),
+                remat_global_vals: HashMap::new(),
                 remat_dead_loads: HashSet::new(),
                 entry_direct_params: HashMap::new(),
                 byte_copy_loops,
@@ -1382,9 +1387,10 @@ impl ProgramAnalysis {
         }
         for (i, func) in program.functions.iter().enumerate() {
             fns[i].direct_reg_dsts = collect_direct_reg_dsts(program, func, &fns[i].reg_alloc);
-            let (remat_slots, remat_dead_loads) =
+            let (remat_slots, remat_vals, remat_dead_loads) =
                 collect_remat_global_slots(program, func, &fns[i]);
             fns[i].remat_global_slots = remat_slots;
+            fns[i].remat_global_vals = remat_vals;
             fns[i].remat_dead_loads = remat_dead_loads;
             fns[i].entry_direct_params =
                 collect_entry_direct_params(program, func, &fns[i], &smc_self_dropped);

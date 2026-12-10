@@ -359,7 +359,7 @@ impl<'a> EmitCtx<'a> {
                                         emit_inst!(self.asm, Ld, b::arg(&d2), b::r16(Reg16::HL))
                                             .unwrap();
                                     } else {
-                                        self.emit_copy32(self.val_loc(*vid), true, dst_addr, true);
+                                        self.emit_copy32_from_val(*vid, dst_addr, true);
                                     }
                                 }
                                 _ => {}
@@ -819,9 +819,8 @@ impl<'a> EmitCtx<'a> {
                                     }
                                 }
                             } else {
-                                let va = self.val_loc(*vid);
-                                let m0 = self.fmt_ram_mem(va);
-                                let m2 = self.fmt_ram_mem(va.wrapping_add(2));
+                                let m0 = self.fmt_val_addr_mem(*vid, 0);
+                                let m2 = self.fmt_val_addr_mem(*vid, 2);
                                 emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&m0)).unwrap();
                                 emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::E))
                                     .unwrap();
@@ -1578,7 +1577,7 @@ impl<'a> EmitCtx<'a> {
                             emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::arg(&b3))
                                 .unwrap();
                         } else {
-                            let va_imm = self.fmt_ram_imm(self.val_loc(*val));
+                            let va_imm = self.fmt_val_addr_imm(*val, 0);
                             emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&va_imm)).unwrap();
                             emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::imm(0x0004)).unwrap();

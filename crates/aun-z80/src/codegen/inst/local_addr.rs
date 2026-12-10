@@ -1099,7 +1099,7 @@ impl<'a> EmitCtx<'a> {
                     {
                         Some(HlBase::RamPtr(fixed_addr))
                     } else if !self.const_vals.contains_key(base)
-                        && !self.const_addr_loads.contains_key(base)
+                        && self.lookup_const_addr_load(*base).is_none()
                         && !self.ix_val_loads.contains_key(base)
                         && !self.outer_ix_addrs.contains_key(base)
                     {
@@ -1369,7 +1369,7 @@ impl<'a> EmitCtx<'a> {
                 {
                     Some(IndexKey::Reg(r))
                 } else if !self.ix_val_loads.contains_key(&eff_index)
-                    && !self.const_addr_loads.contains_key(&eff_index)
+                    && self.lookup_const_addr_load(eff_index).is_none()
                 {
                     self.val_aliases
                         .get(&eff_index)

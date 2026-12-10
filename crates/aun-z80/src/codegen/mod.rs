@@ -699,15 +699,36 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    pub(super) fn lookup_const_addr_load(&self, v: ValueId) -> Option<(u16, bool)> {
+        if let Some(&entry) = self.const_addr_loads.get(&v) {
+            return Some(entry);
+        }
+        if let Some(&(gid, off)) = self.fa.remat_global_vals.get(&v) {
+            let g = &self.program.globals[gid as usize];
+            let ga = self.layout.global_addrs[&gid].wrapping_add(off);
+            let is_u = g.fixed_addr.is_none() && g.space.is_none();
+            return Some((ga, is_u));
+        }
+        None
+    }
+
     pub(super) fn fmt_val_mem(&self, v: ValueId) -> b::Arg {
         self.fmt_val_addr_mem(v, 0)
     }
 
     pub(super) fn fmt_val_addr_mem(&self, v: ValueId, byte_off: u16) -> b::Arg {
-        if let Some(&(addr, is_u)) = self.const_addr_loads.get(&v) {
+        if let Some((addr, is_u)) = self.lookup_const_addr_load(v) {
             self.fmt_addr_mem(addr.wrapping_add(byte_off), is_u)
         } else {
             self.fmt_ram_mem(self.val_loc(v).wrapping_add(byte_off))
+        }
+    }
+
+    pub(super) fn fmt_val_addr_imm(&self, v: ValueId, byte_off: u16) -> b::Arg {
+        if let Some((addr, is_u)) = self.lookup_const_addr_load(v) {
+            self.fmt_addr_imm(addr.wrapping_add(byte_off), is_u)
+        } else {
+            self.fmt_ram_imm(self.val_loc(v).wrapping_add(byte_off))
         }
     }
 
@@ -945,7 +966,7 @@ impl<'a> EmitCtx<'a> {
                 b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 3)), false)
             )
             .unwrap();
-        } else if let Some(&(va, is_u)) = self.const_addr_loads.get(&v) {
+        } else if let Some((va, is_u)) = self.lookup_const_addr_load(v) {
             let m0 = self.fmt_addr_mem(va, is_u);
             let m2 = self.fmt_addr_mem(va.wrapping_add(2), is_u);
             emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&m0)).unwrap();
@@ -996,7 +1017,7 @@ impl<'a> EmitCtx<'a> {
             )
             .unwrap();
             emit_inst!(self.asm, Ld, b::arg(&d2), b::r16(Reg16::HL)).unwrap();
-        } else if let Some(&(va, is_u)) = self.const_addr_loads.get(&v) {
+        } else if let Some((va, is_u)) = self.lookup_const_addr_load(v) {
             self.emit_copy32(va, is_u, dst, dst_uchiguri);
         } else {
             self.emit_copy32(self.val_loc(v), true, dst, dst_uchiguri);
