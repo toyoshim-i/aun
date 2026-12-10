@@ -43,6 +43,9 @@ pub(crate) fn is_val_clobbered_between(
         if v_reg == Some(3) && crate::regalloc::inst_clobbers_r3(cg.program, inst) {
             return true;
         }
+        if v_reg == Some(2) && crate::regalloc::inst_clobbers_r2(cg.program, inst) {
+            return true;
+        }
         if let IrInst::StoreLocal { slot, .. } = inst
             && let Some(vr) = v_reg
             && cg.cur_slot_regs.get(slot).copied() == Some(vr)
@@ -289,6 +292,149 @@ fn is_pure_rhs_for_rmw(inst: &IrInst) -> bool {
             | IrInst::AddrGlobal { .. }
             | IrInst::AddrLocal { .. }
     )
+}
+
+/// Shared base+index pointer plan for consecutive `CoalescedLe16` loads (#457):
+/// when `>= 2` `le16_emit` entries in a BB share `(base, root_idx)` with even constant
+/// offsets `0..=510` (e.g. `b0, b0+2, b0+4, b0+6` in Catmull-Rom) and `r14` is untouched
+/// across the span, compute `r14 = rBase + rRootIdx` once and emit `h[r14+off] (s)/(u)`.
+pub(crate) struct SharedLe16Plan {
+    /// `le16_idx -> (is_first_in_group, root_idx, const_byte_off)`
+    pub(crate) overrides: HashMap<usize, (bool, ValueId, u32)>,
+    /// 1-use `BinOp::Add(root_idx, const_off)` indices folded into `h[r14+off]` and skipped.
+    pub(crate) skip_adds: HashSet<usize>,
+}
+
+pub(crate) fn analyze_shared_le16_bases(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_emit: &HashMap<usize, crate::regalloc::CoalescedLe16>,
+    total_uses: &HashMap<ValueId, usize>,
+) -> SharedLe16Plan {
+    let mut plan = SharedLe16Plan {
+        overrides: HashMap::new(),
+        skip_adds: HashSet::new(),
+    };
+    if le16_emit.len() < 2 {
+        return plan;
+    }
+
+    // Map 1-use `BinOp::Add(root, const_even_off)` -> `(add_idx, root, off)`.
+    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    for (idx, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if let IrInst::BinOp {
+            dst,
+            op: IrBinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } = inst
+            && total_uses.get(dst).copied().unwrap_or(0) == 1
+        {
+            if let Some(&(c, _)) = cg.cur_consts.get(rhs) {
+                let off = c as u32;
+                if off <= 510 && off.is_multiple_of(2) {
+                    add_defs.insert(*dst, (idx, *lhs, off));
+                }
+            } else if let Some(&(c, _)) = cg.cur_consts.get(lhs) {
+                let off = c as u32;
+                if off <= 510 && off.is_multiple_of(2) {
+                    add_defs.insert(*dst, (idx, *rhs, off));
+                }
+            }
+        }
+    }
+
+    // Group dynamic `le16_emit` entries by `(base, root_idx)`.
+    type Le16Member = (usize, u32, Option<usize>);
+    let mut groups: HashMap<(ValueId, ValueId), Vec<Le16Member>> = HashMap::new();
+    let mut sorted_keys: Vec<usize> = le16_emit.keys().copied().collect();
+    sorted_keys.sort_unstable();
+    for ii in sorted_keys {
+        let le = le16_emit[&ii];
+        if le.byte_offset.is_some() {
+            continue;
+        }
+        if let Some(&(add_idx, root, off)) = add_defs.get(&le.index) {
+            groups
+                .entry((le.base, root))
+                .or_default()
+                .push((ii, off, Some(add_idx)));
+        } else {
+            groups
+                .entry((le.base, le.index))
+                .or_default()
+                .push((ii, 0, None));
+        }
+    }
+
+    // Check that `r14` is never clobbered between the first and last entry of a group
+    // (i.e. no calls/selects/inline-asm and every `[r15+off]` spill/reload fits immediate offset).
+    let r14_safe_in_span = |first_ii: usize, last_ii: usize| -> bool {
+        for inst in &bb.insts[first_ii..=last_ii] {
+            if matches!(
+                inst,
+                IrInst::Call { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::Select { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemSet { .. }
+                    | IrInst::MemFill { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::StateDispatch { .. }
+            ) {
+                return false;
+            }
+            if let Some(d) = inst.dst()
+                && !cg.cur_val_regs.contains_key(&d)
+                && !cg.cur_consts.contains_key(&d)
+                && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
+            {
+                let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                let fits = match sz {
+                    1 => off <= 255,
+                    2 => off <= 510 && off.is_multiple_of(2),
+                    _ => off <= 1020 && off.is_multiple_of(4),
+                };
+                if !fits {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Only keep non-overlapping groups (since `r14` holds one shared pointer at a time).
+    let mut active_end: Option<usize> = None;
+    let mut ordered_groups: Vec<((ValueId, ValueId), Vec<Le16Member>)> = groups
+        .into_iter()
+        .filter(|(_, entries)| entries.len() >= 2)
+        .collect();
+    ordered_groups.sort_unstable_by_key(|(_, entries)| entries[0].0);
+
+    for ((_, root_idx), entries) in ordered_groups {
+        let first_ii = entries[0].0;
+        let last_ii = entries[entries.len() - 1].0;
+        if active_end.is_some_and(|e| first_ii <= e) {
+            continue;
+        }
+        if !r14_safe_in_span(first_ii, last_ii) {
+            continue;
+        }
+        active_end = Some(last_ii);
+        for (pos, &(ii, off, add_idx)) in entries.iter().enumerate() {
+            plan.overrides.insert(ii, (pos == 0, root_idx, off));
+            if let Some(ai) = add_idx {
+                plan.skip_adds.insert(ai);
+            }
+        }
+    }
+
+    plan
 }
 
 impl CodegenPi32v2<'_> {
@@ -549,5 +695,98 @@ impl CodegenPi32v2<'_> {
             return Some((k, *sel2_dst, is_min2, bound2));
         }
         None
+    }
+
+    /// #450: Fold 1-use constant-offset pointer arithmetic (`FieldAddr`, `IndexAddr` with const
+    /// index, or 32-bit `BinOp::Add(base, const_imm)`) + scalar `LoadPtr`/`StorePtr` directly
+    /// into `[rBase+imm]` / `h[rBase+imm]` / `b[rBase+imm]`.
+    pub(crate) fn try_emit_const_offset_mem_op(
+        &mut self,
+        fid: u32,
+        bb: &BasicBlock,
+        ii: usize,
+        total_uses: &HashMap<ValueId, usize>,
+    ) -> bool {
+        let Some((addr_dst, base_val, byte_off)) = (match &bb.insts[ii] {
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+                ..
+            } => Some((*dst, *base, u32::from(*byte_offset))),
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } => self
+                .cur_consts
+                .get(index)
+                .and_then(|&(c, _)| (c as u32).checked_mul(u32::from(*elem_size)))
+                .map(|off| (*dst, *base, off)),
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if type_size(self.program, ty) == 4 => {
+                if let Some(&(c, _)) = self.cur_consts.get(rhs)
+                    && (c as u32) <= 1020
+                {
+                    Some((*dst, *lhs, c as u32))
+                } else if let Some(&(c, _)) = self.cur_consts.get(lhs)
+                    && (c as u32) <= 1020
+                {
+                    Some((*dst, *rhs, c as u32))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        if total_uses.get(&addr_dst).copied().unwrap_or(0) != 1 {
+            return false;
+        }
+        let fits_imm = |sz: u16, off: u32| -> bool {
+            match sz {
+                1 => off <= 255,
+                2 => off <= 510 && off.is_multiple_of(2),
+                4 => off <= 1020 && off.is_multiple_of(4),
+                _ => false,
+            }
+        };
+        match &bb.insts[ii + 1] {
+            IrInst::LoadPtr {
+                dst,
+                addr,
+                ty,
+                volatile: false,
+            } if *addr == addr_dst && fits_imm(type_size(self.program, ty), byte_off) => {
+                let sz = type_size(self.program, ty);
+                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                let dr = self.dst_reg_or(*dst, 0);
+                self.emit_load_mem(dr, br, byte_off, sz, is_signed_ty(ty), 14);
+                self.finish_dst(dr, fid, *dst, sz);
+                true
+            }
+            IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: false,
+            } if *addr == addr_dst && fits_imm(type_size(self.program, ty), byte_off) => {
+                let sz = type_size(self.program, ty);
+                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                self.emit_store_mem(vr, br, byte_off, sz, 14);
+                true
+            }
+            _ => false,
+        }
     }
 }

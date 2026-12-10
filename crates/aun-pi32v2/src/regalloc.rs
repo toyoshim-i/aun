@@ -34,6 +34,86 @@ pub(crate) fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
     }
 }
 
+pub(crate) fn inst_clobbers_r2(program: &IrProgram, inst: &IrInst) -> bool {
+    inst_clobbers_r3(program, inst)
+        || matches!(
+            inst,
+            IrInst::MemFill { .. }
+                | IrInst::StorePtr { .. }
+                | IrInst::Select { .. }
+                | IrInst::BinOp {
+                    op: IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
+                    ..
+                }
+        )
+        || matches!(inst, IrInst::LoadPtr { ty, .. } if type_size(program, ty) > 4)
+}
+
+/// Collects SSA values whose defining instruction is guaranteed to leave the value
+/// already sign- or zero-extended to 32 bits for its `(byte_size, signed)` type (#455, #456).
+pub(crate) fn collect_known_val_exts(
+    program: &IrProgram,
+    f: &IrFunction,
+) -> HashMap<ValueId, (u16, bool)> {
+    let mut out = HashMap::new();
+    let is_signed = |ty: &IrType| -> bool {
+        match ty {
+            IrType::Int(it) => it.is_signed(),
+            IrType::Fixed { base, .. } => base.is_signed(),
+            _ => false,
+        }
+    };
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadPtr { dst, ty, .. }
+                | IrInst::LoadLocal { dst, ty, .. }
+                | IrInst::Select { dst, ty, .. }
+                | IrInst::ConstInt { dst, ty, .. } => {
+                    let sz = type_size(program, ty);
+                    if sz < 4 {
+                        out.insert(*dst, (sz, is_signed(ty)));
+                    }
+                }
+                IrInst::Cast { dst, to_ty, .. } => {
+                    let sz = type_size(program, to_ty);
+                    if sz < 4 {
+                        out.insert(*dst, (sz, is_signed(to_ty)));
+                    }
+                }
+                IrInst::ConstBool { dst, .. }
+                | IrInst::BinOp {
+                    dst,
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                } => {
+                    out.insert(*dst, (1, false));
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Shr | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor,
+                    ty,
+                    ..
+                } => {
+                    let sz = type_size(program, ty);
+                    let signed = is_signed(ty);
+                    if sz < 4 && !signed {
+                        out.insert(*dst, (sz, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// Allocates intra-block SSA temporaries for every block in `f`, returning:
 /// - `per_bb_regs[bi]`: map of intra-block `ValueId -> reg` (`r3` or free `r4..r13`)
 /// - `max_callee_reg`: highest callee-saved register (`4..=13`) used by intra-block allocation (0 if none)
@@ -263,6 +343,7 @@ fn alloc_bb(
     let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();
     let mut r3_clobbers: Vec<usize> = Vec::new();
+    let mut r2_clobbers: Vec<usize> = Vec::new();
     // Track intra-BB `Cmp` operands and `Cast(i32 -> i16)` sources so that deferred `Cmp + Select`
     // (#446/#447) keeps `lhs`/`rhs`/`cast_val` live until the consuming `Select`.
     let mut bb_cmp_ops: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
@@ -271,6 +352,9 @@ fn alloc_bb(
     for (ii, inst) in bb.insts.iter().enumerate() {
         if inst_clobbers_r3(program, inst) {
             r3_clobbers.push(ii);
+        }
+        if inst_clobbers_r2(program, inst) {
+            r2_clobbers.push(ii);
         }
         inst.for_each_use(|v| {
             if def_pos.contains_key(&v) {
@@ -352,11 +436,16 @@ fn alloc_bb(
         // reused for the destination defined at `start`, since inputs are read before dst write).
         active.retain(|&(a_end, _)| a_end > start);
 
-        let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c < end);
+        // Include `c == end`: instructions like `InlineAsm` (outputs read after asm body) or
+        // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3` at `end`.
+        let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c <= end);
+        let crosses_r2 = r2_clobbers.iter().any(|&c| c > start && c <= end);
         let reg_in_use = |r: u8| active.iter().any(|&(_, ar)| ar == r);
 
         let chosen = if !crosses_r3 && !reg_in_use(3) {
             Some(3u8)
+        } else if !crosses_r2 && !reg_in_use(2) {
+            Some(2u8)
         } else {
             free_callee.iter().copied().find(|&r| !reg_in_use(r))
         };

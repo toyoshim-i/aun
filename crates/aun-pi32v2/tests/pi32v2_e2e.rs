@@ -560,9 +560,12 @@ pub fn sroa_unroll_mix(x: i32) -> i32 {
         .split(".size\t__aun_fn_0_dsp_mul_clamp")
         .next()
         .unwrap();
-    // 1. Fixed-point multiply is inlined (`r1_r0 = r0 * r1 (s)` + `r1_r0 >>>= 15`), zero helper call.
+    // 1. Fixed-point multiply is inlined (`r1_r0 = rA * rB (s)` + `r1_r0 >>>= 15`), zero helper call.
     assert!(
-        mul_body.contains("r1_r0 = r0 * r1 (s)") && mul_body.contains("r1_r0 >>>= 15"),
+        mul_body.contains("r1_r0 = r")
+            && mul_body.contains(" * r")
+            && mul_body.contains(" (s)\n")
+            && mul_body.contains("r1_r0 >>>= 15"),
         "issue #438: expected inline mul64 + shift in dsp_mul_clamp:\n{mul_body}"
     );
     assert!(
@@ -861,4 +864,113 @@ pub fn bus_rmw_fixed(bus: &mut [i32; 4], idx: u32, filt: fixed<i32, 16>, gain: f
     vm.call("bus_rmw_fixed", &[ctx, bus_addr, 2, 10 << 16, 1 << 15]);
     vm.call("bus_rmw_fixed", &[ctx, bus_addr, 2, 6 << 16, 1 << 15]);
     assert_eq!(vm.read_u32(bus_addr + 8) as i32, 8 << 16);
+}
+
+#[test]
+fn pi32v2_issues455_to_457_direct_regs_ext_elision_shared_le16_and_r2() {
+    let src = r#"
+pub fn direct_mul64(a: fixed<i32, 15>, b: fixed<i32, 15>) -> i32 {
+    return (a * b).raw();
+}
+
+pub fn reuse_u16_no_ext(buf: &[u16; 4], idx: u32) -> u32 {
+    let v: u16 = buf[idx & 3];
+    let mut acc: u32 = v as u32;
+    if v > 100 {
+        acc = acc + (v as u32) + ((v >> 2) as u32);
+    } else {
+        acc = acc + ((v << 1) as u32);
+    }
+    return acc;
+}
+
+pub fn four_tap_le16(pcm: &[u8; 32], pos: u32) -> i32 {
+    let b0: u32 = (pos & 7) << 1;
+    let s0: i32 = (((pcm[b0] as u16) | ((pcm[b0 + 1] as u16) << 8)) as i16) as i32;
+    let s1: i32 = (((pcm[b0 + 2] as u16) | ((pcm[b0 + 3] as u16) << 8)) as i16) as i32;
+    let s2: i32 = (((pcm[b0 + 4] as u16) | ((pcm[b0 + 5] as u16) << 8)) as i16) as i32;
+    let s3: i32 = (((pcm[b0 + 6] as u16) | ((pcm[b0 + 7] as u16) << 8)) as i16) as i32;
+    return s0 + s1 * 2 + s2 * 4 + s3;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let mul_body = out
+        .asm_listing
+        .split("__aun_fn_0_direct_mul64:\n")
+        .nth(1)
+        .expect("direct_mul64")
+        .split(".size\t__aun_fn_0_direct_mul64")
+        .next()
+        .unwrap();
+    // #455: Direct GPR multiply without `r0 = r...` / `r1 = r...` scratch copies before mul64.
+    assert!(
+        mul_body.contains("r1_r0 = r")
+            && !mul_body.contains("r1_r0 = r0 * r1")
+            && mul_body.contains("r1_r0 >>>= 15"),
+        "issue #455: expected direct-reg mul64 without r0/r1 scratch copies:\n{mul_body}"
+    );
+
+    let ext_body = out
+        .asm_listing
+        .split("__aun_fn_1_reuse_u16_no_ext:\n")
+        .nth(1)
+        .expect("reuse_u16_no_ext")
+        .split(".size\t__aun_fn_1_reuse_u16_no_ext")
+        .next()
+        .unwrap();
+    // #456: Loaded u16 is already zero-extended by `h[...] (u)`; no redundant `.l (u)` on uses.
+    assert!(
+        !ext_body.contains(".l (u)"),
+        "issue #456: expected zero redundant `.l (u)` extensions in reuse_u16_no_ext:\n{ext_body}"
+    );
+
+    let tap_body = out
+        .asm_listing
+        .split("__aun_fn_2_four_tap_le16:\n")
+        .nth(1)
+        .expect("four_tap_le16")
+        .split(".size\t__aun_fn_2_four_tap_le16")
+        .next()
+        .unwrap();
+    // #457: 4-tap le16 loads share one `r14 = rBase + rIdx` and use `h[r14+0/+2/+4/+6] (s)`.
+    assert!(
+        tap_body.contains("h[r14+0] (s)")
+            && tap_body.contains("h[r14+2] (s)")
+            && tap_body.contains("h[r14+4] (s)")
+            && tap_body.contains("h[r14+6] (s)"),
+        "issue #457: expected shared `r14` base for h[r14+0/+2/+4/+6] (s):\n{tap_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+
+    // 1.5 (0xC000) * 2.0 (0x10000) in Q16.15 = 3.0 (0x18000)
+    assert_eq!(
+        vm.call("direct_mul64", &[ctx, 0xC000, 0x10000]) as i32,
+        0x18000
+    );
+
+    let mut u16_bytes = Vec::new();
+    for v in [40u16, 200u16, 0x8004u16, 5u16] {
+        u16_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let u16_addr = vm.alloc_host_buf(&u16_bytes);
+    // idx=0: v=40 (<=100) -> 40 + 80 = 120
+    assert_eq!(vm.call("reuse_u16_no_ext", &[ctx, u16_addr, 0]), 120);
+    // idx=1: v=200 (>100) -> 200 + 200 + 50 = 450
+    assert_eq!(vm.call("reuse_u16_no_ext", &[ctx, u16_addr, 1]), 450);
+    // idx=2: v=0x8004 (>100, high bit set!) -> 32772 + 32772 + 8193 = 73737
+    assert_eq!(vm.call("reuse_u16_no_ext", &[ctx, u16_addr, 2]), 73737);
+
+    let mut pcm_bytes = Vec::new();
+    for v in [
+        10i16, -20, 30, -40, 100, 200, -300, 400, 1, 2, 3, 4, 5, 6, 7, 8,
+    ] {
+        pcm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let pcm_addr = vm.alloc_host_buf(&pcm_bytes);
+    // pos=2 -> b0=4 -> samples [30, -40, 100, 200] -> 30 + (-80) + 400 + 200 = 550
+    assert_eq!(vm.call("four_tap_le16", &[ctx, pcm_addr, 2]) as i32, 550);
 }

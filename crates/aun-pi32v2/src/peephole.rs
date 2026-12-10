@@ -820,6 +820,21 @@ fn peephole_loop_and_step(asm: &str) -> String {
             j += 2;
             continue;
         }
+        // #455: Fold `rT = rS; <use rT>` when `rT` is a scratch GPR (`r0`..`r3`), `rS` is a GPR,
+        // and `rT` is dead after the next instruction.
+        if j + 1 < step_out.len()
+            && let Some((rt, rs)) = parse_reg_mov(step_out[j].trim())
+            && is_scratch_gpr(rt)
+            && rt != rs
+            && let Some(folded) =
+                try_fold_scratch_copy_into_next(rt, rs, step_out[j + 1].trim(), &step_out[j + 2..])
+        {
+            if let Some(line) = folded {
+                out.push(line);
+            }
+            j += 2;
+            continue;
+        }
         out.push(step_out[j].clone());
         j += 1;
     }
@@ -916,11 +931,128 @@ fn try_fold_shift_into_load(shift_line: &str, load_line: &str) -> Option<String>
     None
 }
 
+/// #455: Folds `rT = rS; <next>` into `<next with rT replaced by rS>` when `rT` (`r0`/`r1`)
+/// is dead after `<next>` and `<next>` is a pure GPR/memory/mul64 instruction where `rS` is
+/// unconditionally valid in place of `rT`.
+///
+/// Returns `Some(Some(new_line))` to replace both lines, `Some(None)` if both lines cancel
+/// out (e.g. `r0 = r4; r4 = r0`), or `None` if folding is not safe.
+fn try_fold_scratch_copy_into_next(
+    rt: &str,
+    rs: &str,
+    next: &str,
+    rest: &[String],
+) -> Option<Option<String>> {
+    if next.is_empty()
+        || next.starts_with(';')
+        || next.starts_with('.')
+        || next.ends_with(':')
+        || next.starts_with("call ")
+        || next.starts_with("goto ")
+        || next.starts_with("if ")
+        || next.starts_with("ifs ")
+        || next.starts_with('{')
+        || next == "}"
+        || next == "rts"
+    {
+        return None;
+    }
+
+    // 1. `r1_r0 = rA * rB (s)/(u)`: overwrites both r0 and r1; for r2/r3 require dead after.
+    if let Some(rhs) = next.strip_prefix("r1_r0 = ") {
+        if !line_mentions_reg(rhs, rt) {
+            return None;
+        }
+        if !matches!(rt, "r0" | "r1") && !is_reg_dead_after(rest, rt) {
+            return None;
+        }
+        let new_rhs = replace_reg_token(rhs, rt, rs);
+        return Some(Some(format!("\tr1_r0 = {new_rhs}")));
+    }
+
+    // 2. Compound assignment `rD op= rT` where `rD != rT` and `rT` is dead after.
+    for op in [" += ", " -= ", " &= ", " |= ", " ^= "] {
+        if let Some((lhs, rhs)) = next.split_once(op) {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            if is_gpr(lhs) && lhs != rt && rhs == rt && is_reg_dead_after(rest, rt) {
+                return Some(Some(format!("\t{lhs}{op}{rs}")));
+            }
+            return None;
+        }
+    }
+
+    // 3. Plain assignment `lhs = rhs`.
+    let (lhs, rhs) = next.split_once(" = ")?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if rhs.contains("r1_r0") || lhs.contains("r1_r0") {
+        return None;
+    }
+
+    // 3a. GPR destination: `rD = <rhs>`.
+    if is_gpr(lhs) {
+        if !line_mentions_reg(rhs, rt) {
+            return None;
+        }
+        // `rD = smin(rD, rS)` / `rD = smax(rD, rS)` requires 1st arg == rD; don't rewrite 1st arg.
+        if (rhs.starts_with("smin(") || rhs.starts_with("smax(")) && lhs == rt {
+            return None;
+        }
+        if lhs != rt && !is_reg_dead_after(rest, rt) {
+            return None;
+        }
+        let new_rhs = replace_reg_token(rhs, rt, rs);
+        if lhs == new_rhs {
+            return Some(None);
+        }
+        return Some(Some(format!("\t{lhs} = {new_rhs}")));
+    }
+
+    // 3b. Memory store: `[...] = rV` / `h[...] = rV` / `b[...] = rV`.
+    let is_mem_store = (lhs.starts_with('[') || lhs.starts_with("h[") || lhs.starts_with("b["))
+        && lhs.ends_with(']')
+        && is_gpr(rhs);
+    if is_mem_store && (line_mentions_reg(lhs, rt) || rhs == rt) && is_reg_dead_after(rest, rt) {
+        let new_lhs = replace_reg_token(lhs, rt, rs);
+        let new_rhs = if rhs == rt { rs } else { rhs };
+        return Some(Some(format!("\t{new_lhs} = {new_rhs}")));
+    }
+
+    None
+}
+
+/// Replaces whole-token occurrences of register `from` (e.g. `"r0"`) with `to` (e.g. `"r4"`),
+/// never matching substrings of longer identifiers like `r10` or `r1_r0`.
+fn replace_reg_token(s: &str, from: &str, to: &str) -> String {
+    let bytes = s.as_bytes();
+    let fb = from.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(fb) {
+            let before_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + fb.len();
+            let after_ok = after_idx == bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                out.push_str(to);
+                i = after_idx;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// Conservative forward check: returns `true` if `reg` is definitely overwritten or
 /// unreachable before any read in the immediately following straight-line instructions.
-fn is_reg_dead_after(rest: &[&str], reg: &str) -> bool {
-    for &raw in rest.iter().take(6) {
-        let t = raw.trim();
+fn is_reg_dead_after<S: AsRef<str>>(rest: &[S], reg: &str) -> bool {
+    for raw in rest.iter().take(6) {
+        let t = raw.as_ref().trim();
         if t.is_empty() || t.starts_with(';') {
             continue;
         }

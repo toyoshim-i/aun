@@ -180,6 +180,7 @@ pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) cur_slot_regs: HashMap<SlotId, u8>,
     pub(crate) cur_val_regs: HashMap<ValueId, u8>,
     pub(crate) cur_consts: HashMap<ValueId, (u64, u16)>,
+    pub(crate) cur_val_ext: HashMap<ValueId, (u16, bool)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -215,6 +216,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_slot_regs: HashMap::new(),
             cur_val_regs: HashMap::new(),
             cur_consts: HashMap::new(),
+            cur_val_ext: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
             cur_num_callee_regs: 0,
@@ -291,7 +293,15 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Loads `sz` bytes (1, 2, or 4) from `[r{base} + off]` into `r{dst}`.
-    fn emit_load_mem(&mut self, dst: u8, base: u8, off: u32, sz: u16, signed: bool, scratch: u8) {
+    pub(crate) fn emit_load_mem(
+        &mut self,
+        dst: u8,
+        base: u8,
+        off: u32,
+        sz: u16,
+        signed: bool,
+        scratch: u8,
+    ) {
         let ext = if signed { "(s)" } else { "(u)" };
         let fits_imm = match sz {
             1 => off <= 255,
@@ -327,7 +337,7 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Stores `sz` bytes (1, 2, or 4) from `r{src}` to `[r{base} + off]`.
-    fn emit_store_mem(&mut self, src: u8, base: u8, off: u32, sz: u16, scratch: u8) {
+    pub(crate) fn emit_store_mem(&mut self, src: u8, base: u8, off: u32, sz: u16, scratch: u8) {
         let fits_imm = match sz {
             1 => off <= 255,
             2 => off <= 510 && off.is_multiple_of(2),
@@ -432,7 +442,7 @@ impl<'a> CodegenPi32v2<'a> {
             if reg != dst {
                 let _ = writeln!(self.asm, "\tr{dst} = r{reg}");
             }
-            if sz < 4 {
+            if sz < 4 && self.cur_val_ext.get(&vid).copied() != Some((sz, signed)) {
                 self.emit_extend_reg(dst, sz, signed);
             }
             return;
@@ -464,7 +474,7 @@ impl<'a> CodegenPi32v2<'a> {
         signed: bool,
     ) -> u8 {
         if let Some(&reg) = self.cur_val_regs.get(&vid)
-            && sz == 4
+            && (sz == 4 || self.cur_val_ext.get(&vid).copied() == Some((sz, signed)))
         {
             return reg;
         }
@@ -796,6 +806,7 @@ impl<'a> CodegenPi32v2<'a> {
             4,
             &std::collections::HashSet::new(),
         );
+        self.cur_val_ext = crate::regalloc::collect_known_val_exts(self.program, f);
         // #434: Allocate intra-block SSA temporaries to `r3` (zero prologue cost) and any
         // unused callee-saved registers in `avail_pool` so hot loops avoid `[r15]` spill/reload.
         let used_cross_regs: std::collections::HashSet<u8> = self
@@ -899,6 +910,15 @@ impl<'a> CodegenPi32v2<'a> {
                 &total_uses,
             );
 
+            let shared_le16 = crate::select_fuse::analyze_shared_le16_bases(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_emit,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
@@ -906,15 +926,24 @@ impl<'a> CodegenPi32v2<'a> {
                 if le16_skip.contains(&ii)
                     || select_plan.skip.contains(&ii)
                     || rmw_load_skip.contains(&ii)
+                    || shared_le16.skip_adds.contains(&ii)
                 {
                     ii += 1;
                     continue;
                 }
                 if let Some(&le) = le16_emit.get(&ii) {
                     let dr = self.dst_reg_or(le.dst, 0);
-                    if let Some(off) = le.byte_offset {
+                    if let Some(&(is_first, root_idx, off)) = shared_le16.overrides.get(&ii) {
+                        if is_first {
+                            let br = self.load_val_or_reg(0, fid, le.base, 4, false);
+                            let idx_sz = self.val_size(fid, root_idx);
+                            let ir = self.load_val_or_reg(1, fid, root_idx, idx_sz, false);
+                            let _ = writeln!(self.asm, "\tr14 = r{br} + r{ir}");
+                        }
+                        self.emit_load_mem(dr, 14, off, 2, le.signed, 14);
+                    } else if let Some(off) = le.byte_offset {
                         let br = self.load_val_or_reg(1, fid, le.base, 4, false);
-                        self.emit_load_mem(dr, br, u32::from(off), 2, le.signed, 2);
+                        self.emit_load_mem(dr, br, u32::from(off), 2, le.signed, 14);
                     } else {
                         let br = self.load_val_or_reg(0, fid, le.base, 4, false);
                         let idx_sz = self.val_size(fid, le.index);
@@ -961,98 +990,16 @@ impl<'a> CodegenPi32v2<'a> {
                     ii += 2;
                     continue;
                 }
-                // #450: Fold 1-use constant-offset pointer arithmetic (`FieldAddr`, `IndexAddr`
-                // with const index, or 32-bit `BinOp::Add(base, const_imm)`) + scalar
-                // `LoadPtr`/`StorePtr` directly into `[rBase+imm]` / `h[rBase+imm]` / `b[rBase+imm]`.
+                // #450: Fold 1-use constant-offset pointer arithmetic + scalar LoadPtr/StorePtr.
                 if ii + 1 < emit_end
                     && !le16_skip.contains(&(ii + 1))
                     && !le16_emit.contains_key(&(ii + 1))
                     && !select_plan.skip.contains(&(ii + 1))
                     && !rmw_load_skip.contains(&(ii + 1))
-                    && let Some((addr_dst, base_val, byte_off)) = match &bb.insts[ii] {
-                        IrInst::FieldAddr {
-                            dst,
-                            base,
-                            byte_offset,
-                            ..
-                        } => Some((*dst, *base, u32::from(*byte_offset))),
-                        IrInst::IndexAddr {
-                            dst,
-                            base,
-                            index,
-                            elem_size,
-                            ..
-                        } => self
-                            .cur_consts
-                            .get(index)
-                            .and_then(|&(c, _)| (c as u32).checked_mul(u32::from(*elem_size)))
-                            .map(|off| (*dst, *base, off)),
-                        IrInst::BinOp {
-                            dst,
-                            op: IrBinOp::Add,
-                            ty,
-                            lhs,
-                            rhs,
-                            ..
-                        } if type_size(self.program, ty) == 4 => {
-                            if let Some(&(c, _)) = self.cur_consts.get(rhs)
-                                && (c as u32) <= 1020
-                            {
-                                Some((*dst, *lhs, c as u32))
-                            } else if let Some(&(c, _)) = self.cur_consts.get(lhs)
-                                && (c as u32) <= 1020
-                            {
-                                Some((*dst, *rhs, c as u32))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                    && total_uses.get(&addr_dst).copied().unwrap_or(0) == 1
+                    && self.try_emit_const_offset_mem_op(fid, bb, ii, &total_uses)
                 {
-                    let fits_imm = |sz: u16, off: u32| -> bool {
-                        match sz {
-                            1 => off <= 255,
-                            2 => off <= 510 && off.is_multiple_of(2),
-                            4 => off <= 1020 && off.is_multiple_of(4),
-                            _ => false,
-                        }
-                    };
-                    match &bb.insts[ii + 1] {
-                        IrInst::LoadPtr {
-                            dst,
-                            addr,
-                            ty,
-                            volatile: false,
-                        } if *addr == addr_dst
-                            && fits_imm(type_size(self.program, ty), byte_off) =>
-                        {
-                            let sz = type_size(self.program, ty);
-                            let br = self.load_val_or_reg(1, fid, base_val, 4, false);
-                            let dr = self.dst_reg_or(*dst, 0);
-                            self.emit_load_mem(dr, br, byte_off, sz, is_signed_ty(ty), 14);
-                            self.finish_dst(dr, fid, *dst, sz);
-                            ii += 2;
-                            continue;
-                        }
-                        IrInst::StorePtr {
-                            addr,
-                            val,
-                            ty,
-                            volatile: false,
-                        } if *addr == addr_dst
-                            && fits_imm(type_size(self.program, ty), byte_off) =>
-                        {
-                            let sz = type_size(self.program, ty);
-                            let br = self.load_val_or_reg(1, fid, base_val, 4, false);
-                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
-                            self.emit_store_mem(vr, br, byte_off, sz, 14);
-                            ii += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                    ii += 2;
+                    continue;
                 }
                 // #438.3: Fuse 1-use `IndexAddr(base, idx, elem_size=1|2|4)` + scalar `LoadPtr`/`StorePtr`
                 // into scaled indexed addressing `h[rBase+rIdx<<1] (s)/(u)` or `[rBase+rIdx<<2]`.
@@ -1564,16 +1511,21 @@ impl<'a> CodegenPi32v2<'a> {
                 let from_sz = type_size(self.program, from_ty);
                 let to_sz = type_size(self.program, to_ty);
                 let from_signed = is_signed_ty(from_ty);
-                self.emit_load_val(0, fid, *val, from_sz, from_signed);
+                let to_signed = is_signed_ty(to_ty);
+                let dr = self.dst_reg_or(*dst, 0);
+                self.emit_load_val(dr, fid, *val, from_sz, from_signed);
                 if matches!(to_ty, IrType::Bool) {
                     let z_lbl = self.fresh_lbl("bool_z");
-                    let _ = writeln!(self.asm, "\tif (r0 == 0) goto {z_lbl}");
-                    let _ = writeln!(self.asm, "\tr0 = 1");
+                    let _ = writeln!(self.asm, "\tif (r{dr} == 0) goto {z_lbl}");
+                    let _ = writeln!(self.asm, "\tr{dr} = 1");
                     let _ = writeln!(self.asm, "{z_lbl}:");
-                } else if to_sz < 4 {
-                    self.emit_extend_reg(0, to_sz, is_signed_ty(to_ty));
+                } else if to_sz < 4
+                    && !((to_sz == from_sz && to_signed == from_signed)
+                        || (to_sz > from_sz && (!from_signed || to_signed)))
+                {
+                    self.emit_extend_reg(dr, to_sz, to_signed);
                 }
-                self.emit_store_val(0, fid, *dst, to_sz);
+                self.finish_dst(dr, fid, *dst, to_sz);
             }
             IrInst::UnOp {
                 dst, op, ty, val, ..
@@ -2108,6 +2060,18 @@ impl<'a> CodegenPi32v2<'a> {
                     self.finish_dst(dr, fid, dst, sz);
                     return;
                 }
+                if sz > 2 && op == IrBinOp::Mul {
+                    // #438.1 / #455: Inline 2-instruction 64-bit fixed-point multiply+shift using
+                    // operand registers directly (AC79 mul64 erratum spacing enforced in peephole).
+                    let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                    let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
+                    let sfx = if signed { "(s)" } else { "(u)" };
+                    let sh = if signed { ">>>=" } else { ">>=" };
+                    let _ = writeln!(self.asm, "\tr1_r0 = r{lr} * r{rr} {sfx}");
+                    let _ = writeln!(self.asm, "\tr1_r0 {sh} {frac_bits}");
+                    self.finish_dst(0, fid, dst, sz);
+                    return;
+                }
                 self.emit_load_val(0, fid, lhs, sz, signed);
                 self.emit_load_val(1, fid, rhs, sz, signed);
                 if sz <= 2 {
@@ -2128,13 +2092,6 @@ impl<'a> CodegenPi32v2<'a> {
                         let sh = if signed { ">>>" } else { ">>" };
                         let _ = writeln!(self.asm, "\tr0 = r0 {sh} {frac_bits}");
                     }
-                } else if op == IrBinOp::Mul {
-                    // #438.1: Inline 2-instruction 64-bit fixed-point multiply+shift (AC79 mul64
-                    // erratum spacing against adjacent `h[...]` loads is enforced in `peephole.rs`).
-                    let sfx = if signed { "(s)" } else { "(u)" };
-                    let sh = if signed { ">>>=" } else { ">>=" };
-                    let _ = writeln!(self.asm, "\tr1_r0 = r0 * r1 {sfx}");
-                    let _ = writeln!(self.asm, "\tr1_r0 {sh} {frac_bits}");
                 } else {
                     // Signed truncating 32-bit fixed-point multiply stays out-of-line.
                     if self.cur_code_space == CodeSpace::Sram {
