@@ -1401,4 +1401,47 @@ pub fn hud_update_time_like(force: u8) {
             "issue #458: expected zero global-to-__aun_ram spill copies:\n{asm}"
         );
     }
+
+    #[test]
+    fn issue469_rematerialize_global_across_disjoint_ptr_arg_call_and_sibling_field() {
+        let src = r#"
+struct State {
+    a: u16,
+    b: u16,
+}
+struct Win {
+    lo: u8,
+    hi: u8,
+}
+struct Hud {
+    win: Win,
+    out: u16,
+}
+static mut G_STATE: State @ 0xEC8C = State { a: 0, b: 0 };
+static mut G_HUD: Hud @ 0xF020 = Hud { win: Win { lo: 0, hi: 0 }, out: 0 };
+
+#[inline(never)]
+fn write_win(v: u16, w: &mut Win) {
+    w.lo = (v & 0xFF) as u8;
+    w.hi = (v >> 8) as u8;
+}
+
+pub fn hud_update_time_469(force: u8) {
+    let cur: u16 = G_STATE.a;
+    if force != 0 || cur != G_STATE.b {
+        write_win(cur, &mut G_HUD.win);
+        G_STATE.b = cur;
+        G_HUD.out = cur;
+    }
+}
+"#;
+        let mut program = aun_front::compile_str(0, src).expect("compile_str");
+        aun_ir::opt::optimize_program(&mut program);
+        let out = crate::compile_z80(&program).expect("compile_z80");
+        let asm = &out.asm_listing;
+        assert!(
+            !asm.contains("ld hl, (0xEC8C)\n    ld (__aun_ram"),
+            "issue #469: expected G_STATE.a (0xEC8C) to rematerialize across write_win(&mut G_HUD.win) and G_STATE.b write:\n{asm}"
+        );
+    }
 }

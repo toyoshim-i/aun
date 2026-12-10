@@ -987,6 +987,70 @@ impl CodegenPi32v2<'_> {
         true
     }
 
+    /// #470: Lower `IrInst::MemFill` for scalar elements (`elem_size` in `1|2|4`) to unrolled
+    /// direct stores (`count <= 16`, 0 branches) or a single scalar loop, falling back to a
+    /// byte-copy loop only for aggregate elements (`elem_size` not in `1|2|4`).
+    pub(crate) fn emit_memfill(&mut self, fid: u32, dst_addr: ValueId, elem_size: u16, count: u16) {
+        if count <= 1 || elem_size == 0 {
+            return;
+        }
+        if matches!(elem_size, 1 | 2 | 4) {
+            let br = self.load_val_or_reg(1, fid, dst_addr, 4, false);
+            self.emit_load_mem(0, br, 0, elem_size, false, 14);
+            let max_off = u32::from(count - 1) * u32::from(elem_size);
+            let fits_unroll = count <= 16
+                && match elem_size {
+                    1 => max_off <= 255,
+                    2 => max_off <= 510,
+                    _ => max_off <= 1020,
+                };
+            if fits_unroll {
+                for k in 1..count {
+                    let off = u32::from(k) * u32::from(elem_size);
+                    self.emit_store_mem(0, br, off, elem_size, 14);
+                }
+                return;
+            }
+            let lp = self.fresh_lbl("memfill_s");
+            if br != 1 {
+                let _ = writeln!(self.asm, "\tr1 = r{br}");
+            }
+            let _ = writeln!(self.asm, "\tr1 += {elem_size}");
+            self.emit_mov_u32(2, u32::from(count - 1));
+            let _ = writeln!(self.asm, "{lp}:");
+            match elem_size {
+                1 => {
+                    let _ = writeln!(self.asm, "\tb[r1++=1] = r0");
+                }
+                2 => {
+                    let _ = writeln!(self.asm, "\th[r1+0] = r0");
+                    let _ = writeln!(self.asm, "\tr1 += 2");
+                }
+                _ => {
+                    let _ = writeln!(self.asm, "\t[r1+0] = r0");
+                    let _ = writeln!(self.asm, "\tr1 += 4");
+                }
+            }
+            let _ = writeln!(self.asm, "\tif (--r2 != 0) goto {lp}");
+            return;
+        }
+
+        let outer = self.fresh_lbl("memfill_o");
+        let inner = self.fresh_lbl("memfill_i");
+        self.emit_load_val(1, fid, dst_addr, 4, false);
+        self.emit_add_imm(0, 1, u32::from(elem_size), 2);
+        self.emit_mov_u32(2, u32::from(count - 1));
+        let _ = writeln!(self.asm, "{outer}:");
+        self.emit_mov_u32(3, 0);
+        let _ = writeln!(self.asm, "{inner}:");
+        let _ = writeln!(self.asm, "\tr14 = b[r1+r3] (u)");
+        let _ = writeln!(self.asm, "\tb[r0++=1] = r14");
+        let _ = writeln!(self.asm, "\tr3 += 1");
+        self.emit_mov_u32(14, u32::from(elem_size));
+        let _ = writeln!(self.asm, "\tif (r3 < r14) goto {inner}");
+        let _ = writeln!(self.asm, "\tif (--r2 != 0) goto {outer}");
+    }
+
     pub(crate) fn emit_rodata_and_state(&mut self) {
         use crate::StateModel;
         use crate::layout::GlobalLoc;

@@ -224,7 +224,7 @@ impl<'a> CodegenPi32v2<'a> {
         }
     }
 
-    fn fresh_lbl(&mut self, prefix: &str) -> String {
+    pub(crate) fn fresh_lbl(&mut self, prefix: &str) -> String {
         let id = self.lbl_counter;
         self.lbl_counter += 1;
         format!(".L_{prefix}_{id}")
@@ -273,12 +273,12 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Emits `r{dst} = imm` (32-bit immediate in a single `pi32v2` instruction).
-    fn emit_mov_u32(&mut self, dst: u8, val: u32) {
+    pub(crate) fn emit_mov_u32(&mut self, dst: u8, val: u32) {
         let _ = writeln!(self.asm, "\tr{dst} = {val}");
     }
 
     /// Computes `r{dst} = r{base} + off` using `r{tmp}` if `off` does not fit in small immediate.
-    fn emit_add_imm(&mut self, dst: u8, base: u8, off: u32, tmp: u8) {
+    pub(crate) fn emit_add_imm(&mut self, dst: u8, base: u8, off: u32, tmp: u8) {
         if off == 0 {
             if dst != base {
                 let _ = writeln!(self.asm, "\tr{dst} = r{base}");
@@ -433,7 +433,7 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Loads an SSA value (from its constant, allocated callee-saved register, or Uchiguri state frame) into `r{dst}`.
-    fn emit_load_val(&mut self, dst: u8, fid: u32, vid: ValueId, sz: u16, signed: bool) {
+    pub(crate) fn emit_load_val(&mut self, dst: u8, fid: u32, vid: ValueId, sz: u16, signed: bool) {
         if let Some(c) = self.const_val_ext(vid, sz, signed) {
             self.emit_mov_u32(dst, c);
             return;
@@ -1562,23 +1562,7 @@ impl<'a> CodegenPi32v2<'a> {
                 elem_size,
                 count,
             } => {
-                if *count > 1 && *elem_size > 0 {
-                    let outer = self.fresh_lbl("memfill_o");
-                    let inner = self.fresh_lbl("memfill_i");
-                    // r0 = dst cursor (starts at base + elem_size), r1 = src base, r2 = count - 1
-                    self.emit_load_val(1, fid, *dst_addr, 4, false);
-                    self.emit_add_imm(0, 1, u32::from(*elem_size), 2);
-                    self.emit_mov_u32(2, u32::from(*count - 1));
-                    let _ = writeln!(self.asm, "{outer}:");
-                    self.emit_mov_u32(3, 0);
-                    let _ = writeln!(self.asm, "{inner}:");
-                    let _ = writeln!(self.asm, "\tr14 = b[r1+r3] (u)");
-                    let _ = writeln!(self.asm, "\tb[r0++=1] = r14");
-                    let _ = writeln!(self.asm, "\tr3 += 1");
-                    self.emit_mov_u32(14, u32::from(*elem_size));
-                    let _ = writeln!(self.asm, "\tif (r3 < r14) goto {inner}");
-                    let _ = writeln!(self.asm, "\tif (--r2 != 0) goto {outer}");
-                }
+                self.emit_memfill(fid, *dst_addr, *elem_size, *count);
             }
             IrInst::Cast {
                 dst,

@@ -1251,3 +1251,35 @@ pub fn svf_no_slot_spill(x: i32, a1: i32, a2: i32, n: u32) -> i32 {
         236
     );
 }
+
+#[test]
+fn pi32v2_issue470_array_zero_init_unrolled_word_stores_no_nested_loop() {
+    let src = r#"
+pub fn reverb_zero_init(x: i32, idx: u32) -> i32 {
+    let mut o: [i32; 8] = [0; 8];
+    o[idx & 7] = x;
+    return o[0] + o[3] + o[7];
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let body = out
+        .asm_listing
+        .split("__aun_fn_0_reverb_zero_init:\n")
+        .nth(1)
+        .expect("reverb_zero_init")
+        .split(".size\t__aun_fn_0_reverb_zero_init")
+        .next()
+        .unwrap();
+    // #470: `[0i32; 8]` must emit 0-branch unrolled word stores, not `.L_memfill_o` / `.L_memfill_i`.
+    assert!(
+        !body.contains("memfill_o") && !body.contains("memfill_i"),
+        "issue #470: expected zero nested byte-copy loop for [0i32; 8]:\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    assert_eq!(vm.call("reverb_zero_init", &[ctx, 42, 3]) as i32, 42);
+    assert_eq!(vm.call("reverb_zero_init", &[ctx, 99, 1]) as i32, 0);
+}

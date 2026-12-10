@@ -90,59 +90,290 @@ pub(super) fn collect_local_addrs(f: &IrFunction) -> HashSet<ValueId> {
     locals
 }
 
+/// Pointer provenance for alias analysis (#469):
+/// - `Local`: points into a function-local stack/Uchiguri slot (disjoint from all globals)
+/// - `Global { gid, off }`: points into global `gid`; `off == Some(byte_off)` when derived
+///   solely via constant `FieldAddr` / const-index `IndexAddr` from `AddrGlobal(gid)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PtrBase {
+    Local,
+    Global { gid: u32, off: Option<u16> },
+}
+
+fn collect_ptr_bases(
+    program: &IrProgram,
+    f: &IrFunction,
+    param_origins: &[Option<PtrBase>],
+) -> HashMap<ValueId, PtrBase> {
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut modified_params: HashSet<SlotId> = HashSet::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. }
+                    if (*slot as usize) < f.param_count =>
+                {
+                    modified_params.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut bases: HashMap<ValueId, PtrBase> = HashMap::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match inst {
+                IrInst::AddrGlobal { dst, global } => {
+                    bases.insert(
+                        *dst,
+                        PtrBase::Global {
+                            gid: *global,
+                            off: Some(0),
+                        },
+                    );
+                }
+                IrInst::AddrLocal { dst, .. } => {
+                    bases.insert(*dst, PtrBase::Local);
+                }
+                IrInst::LoadLocal { dst, slot, .. }
+                    if (*slot as usize) < f.param_count && !modified_params.contains(slot) =>
+                {
+                    if let Some(origin) = param_origins.get(*slot as usize).copied().flatten() {
+                        bases.insert(*dst, origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    loop {
+        let mut ch = false;
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        if !bases.contains_key(dst)
+                            && let Some(&pb) = bases.get(base)
+                        {
+                            let next = match pb {
+                                PtrBase::Local => PtrBase::Local,
+                                PtrBase::Global { gid, off } => PtrBase::Global {
+                                    gid,
+                                    off: off.and_then(|o| o.checked_add(*byte_offset)),
+                                },
+                            };
+                            bases.insert(*dst, next);
+                            ch = true;
+                        }
+                    }
+                    IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } => {
+                        if !bases.contains_key(dst)
+                            && let Some(&pb) = bases.get(base)
+                        {
+                            let next = match pb {
+                                PtrBase::Local => PtrBase::Local,
+                                PtrBase::Global { gid, off } => {
+                                    let next_off = off.and_then(|o| {
+                                        let &c = const_ints.get(index)?;
+                                        let delta = u16::try_from(c)
+                                            .ok()
+                                            .and_then(|idx| idx.checked_mul(*elem_size))?;
+                                        o.checked_add(delta)
+                                    });
+                                    PtrBase::Global { gid, off: next_off }
+                                }
+                            };
+                            bases.insert(*dst, next);
+                            ch = true;
+                        }
+                    }
+                    IrInst::Cast {
+                        dst,
+                        from_ty,
+                        to_ty,
+                        val,
+                    } => {
+                        if !bases.contains_key(dst)
+                            && program.type_size(from_ty) == 2
+                            && program.type_size(to_ty) == 2
+                            && let Some(&pb) = bases.get(val)
+                        {
+                            bases.insert(*dst, pb);
+                            ch = true;
+                        }
+                    }
+                    IrInst::Phi { dst, incoming, .. } => {
+                        if !bases.contains_key(dst) && !incoming.is_empty() {
+                            let mut merged: Option<PtrBase> = None;
+                            let mut ok = true;
+                            for &(_, v) in incoming {
+                                let Some(&pb) = bases.get(&v) else {
+                                    ok = false;
+                                    break;
+                                };
+                                merged = match (merged, pb) {
+                                    (None, b) => Some(b),
+                                    (Some(PtrBase::Local), PtrBase::Local) => Some(PtrBase::Local),
+                                    (
+                                        Some(PtrBase::Global { gid: g1, off: o1 }),
+                                        PtrBase::Global { gid: g2, off: o2 },
+                                    ) if g1 == g2 => Some(PtrBase::Global {
+                                        gid: g1,
+                                        off: if o1 == o2 { o1 } else { None },
+                                    }),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                };
+                            }
+                            if ok && let Some(pb) = merged {
+                                bases.insert(*dst, pb);
+                                ch = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ch {
+            break;
+        }
+    }
+    bases
+}
+
+fn write_addr_may_alias(
+    program: &IrProgram,
+    ptr_bases: &HashMap<ValueId, PtrBase>,
+    addr: ValueId,
+    write_sz: Option<u16>,
+    target_gid: u32,
+    target_range: Option<(u16, u16)>,
+) -> bool {
+    let Some(&pb) = ptr_bases.get(&addr) else {
+        return true;
+    };
+    match pb {
+        PtrBase::Local => false,
+        PtrBase::Global { gid: wg, off: woff } => {
+            if globals_disjoint(program, wg, target_gid) {
+                return false;
+            }
+            if wg == target_gid
+                && let Some((t_off, t_sz)) = target_range
+                && let Some(w_off) = woff
+                && let Some(w_sz) = write_sz
+            {
+                let t_end = u32::from(t_off) + u32::from(t_sz);
+                let w_end = u32::from(w_off) + u32::from(w_sz);
+                if w_end <= u32::from(t_off) || t_end <= u32::from(w_off) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn inst_write_target(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, Option<u16>)> {
+    match inst {
+        IrInst::StorePtr { addr, ty, .. } => Some((*addr, Some(program.type_size(ty)))),
+        IrInst::MemSet { dst_addr, len, .. } | IrInst::MemCopy { dst_addr, len, .. } => {
+            Some((*dst_addr, Some(*len)))
+        }
+        IrInst::MemFill {
+            dst_addr,
+            elem_size,
+            count,
+        } => Some((*dst_addr, elem_size.checked_mul(*count))),
+        IrInst::BcdFromInt { out, .. }
+        | IrInst::BcdRight { out, .. }
+        | IrInst::BcdChain { out, .. }
+        | IrInst::BcdChainConst { out, .. } => Some((*out, None)),
+        IrInst::PoolAlloc { pool_addr, .. } | IrInst::PoolFree { pool_addr, .. } => {
+            Some((*pool_addr, None))
+        }
+        IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
+            Some((*queue_addr, None))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn callee_may_write_global(
     program: &IrProgram,
     start_cid: u32,
     target_gid: u32,
 ) -> bool {
+    callee_may_write_global_range(program, start_cid, &[], target_gid, None)
+}
+
+fn callee_may_write_global_range(
+    program: &IrProgram,
+    start_cid: u32,
+    start_param_origins: &[Option<PtrBase>],
+    target_gid: u32,
+    target_range: Option<(u16, u16)>,
+) -> bool {
     let gdef = &program.globals[target_gid as usize];
     if gdef.volatile || gdef.owned_by_irq.is_some() {
         return true;
     }
-    let mut visited: HashSet<u32> = HashSet::new();
-    let mut stack: Vec<u32> = vec![start_cid];
-    while let Some(cid) = stack.pop() {
-        if !visited.insert(cid) {
+    let mut visited: HashSet<(u32, Vec<Option<PtrBase>>)> = HashSet::new();
+    let mut stack: Vec<(u32, Vec<Option<PtrBase>>)> =
+        vec![(start_cid, start_param_origins.to_vec())];
+    while let Some((cid, param_origins)) = stack.pop() {
+        if visited.len() >= 64 {
+            return true;
+        }
+        if !visited.insert((cid, param_origins.clone())) {
             continue;
         }
         let Some(cf) = program.functions.get(cid as usize) else {
             return true;
         };
-        let cbases = collect_global_bases(cf);
-        let clocals = collect_local_addrs(cf);
+        let c_ptr_bases = collect_ptr_bases(program, cf, &param_origins);
         for cbb in &cf.blocks {
             for cinst in &cbb.insts {
+                if let Some((addr, write_sz)) = inst_write_target(program, cinst) {
+                    if write_addr_may_alias(
+                        program,
+                        &c_ptr_bases,
+                        addr,
+                        write_sz,
+                        target_gid,
+                        target_range,
+                    ) {
+                        return true;
+                    }
+                    continue;
+                }
                 match cinst {
-                    IrInst::Call { func: next_cid, .. } => {
-                        stack.push(*next_cid);
-                    }
-                    IrInst::StorePtr { addr, .. }
-                    | IrInst::MemSet { dst_addr: addr, .. }
-                    | IrInst::MemCopy { dst_addr: addr, .. }
-                    | IrInst::MemFill { dst_addr: addr, .. }
-                    | IrInst::BcdFromInt { out: addr, .. }
-                    | IrInst::BcdRight { out: addr, .. }
-                    | IrInst::BcdChain { out: addr, .. }
-                    | IrInst::BcdChainConst { out: addr, .. }
-                    | IrInst::PoolAlloc {
-                        pool_addr: addr, ..
-                    }
-                    | IrInst::PoolFree {
-                        pool_addr: addr, ..
-                    }
-                    | IrInst::QueuePush {
-                        queue_addr: addr, ..
-                    }
-                    | IrInst::QueuePop {
-                        queue_addr: addr, ..
+                    IrInst::Call {
+                        func: next_cid,
+                        args,
+                        ..
                     } => {
-                        if !clocals.contains(addr)
-                            && !cbases
-                                .get(addr)
-                                .is_some_and(|&wg| globals_disjoint(program, wg, target_gid))
-                        {
-                            return true;
-                        }
+                        let next_origins: Vec<Option<PtrBase>> =
+                            args.iter().map(|a| c_ptr_bases.get(a).copied()).collect();
+                        stack.push((*next_cid, next_origins));
                     }
                     IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
@@ -157,40 +388,24 @@ pub(super) fn callee_may_write_global(
     false
 }
 
-pub(super) fn inst_may_write_global(
+fn inst_may_write_global_range(
     program: &IrProgram,
     inst: &IrInst,
-    fn_bases: &HashMap<ValueId, u32>,
-    fn_local_addrs: &HashSet<ValueId>,
+    fn_ptr_bases: &HashMap<ValueId, PtrBase>,
     gid: u32,
+    target_range: Option<(u16, u16)>,
 ) -> bool {
+    if let Some((addr, write_sz)) = inst_write_target(program, inst) {
+        return write_addr_may_alias(program, fn_ptr_bases, addr, write_sz, gid, target_range);
+    }
     match inst {
-        IrInst::StorePtr { addr, .. }
-        | IrInst::MemSet { dst_addr: addr, .. }
-        | IrInst::MemCopy { dst_addr: addr, .. }
-        | IrInst::MemFill { dst_addr: addr, .. }
-        | IrInst::BcdFromInt { out: addr, .. }
-        | IrInst::BcdRight { out: addr, .. }
-        | IrInst::BcdChain { out: addr, .. }
-        | IrInst::BcdChainConst { out: addr, .. }
-        | IrInst::PoolAlloc {
-            pool_addr: addr, ..
-        }
-        | IrInst::PoolFree {
-            pool_addr: addr, ..
-        }
-        | IrInst::QueuePush {
-            queue_addr: addr, ..
-        }
-        | IrInst::QueuePop {
-            queue_addr: addr, ..
+        IrInst::Call {
+            func: cid, args, ..
         } => {
-            !fn_local_addrs.contains(addr)
-                && !fn_bases
-                    .get(addr)
-                    .is_some_and(|&wg| globals_disjoint(program, wg, gid))
+            let arg_origins: Vec<Option<PtrBase>> =
+                args.iter().map(|a| fn_ptr_bases.get(a).copied()).collect();
+            callee_may_write_global_range(program, *cid, &arg_origins, gid, target_range)
         }
-        IrInst::Call { func: cid, .. } => callee_may_write_global(program, *cid, gid),
         IrInst::ExternCall { .. }
         | IrInst::CallIndirect { .. }
         | IrInst::StateDispatch { .. }
@@ -203,18 +418,18 @@ pub(super) fn inst_may_write_global(
 }
 
 /// Returns `true` if any instruction along a CFG path from `(def_bi, def_ii)` to any use
-/// in `uses` (without passing through `(def_bi, def_ii)` again) may write global `gid`.
+/// in `uses` (without passing through `(def_bi, def_ii)` again) may write `(gid, target_range)`.
 #[allow(clippy::too_many_arguments)]
 fn may_write_on_path_from_def_to_uses(
     program: &IrProgram,
     func: &IrFunction,
-    fn_bases: &HashMap<ValueId, u32>,
-    fn_local_addrs: &HashSet<ValueId>,
+    fn_ptr_bases: &HashMap<ValueId, PtrBase>,
     preds: &[Vec<usize>],
     def_bi: usize,
     def_ii: usize,
     uses: &[(usize, usize)],
     gid: u32,
+    target_range: Option<(u16, u16)>,
 ) -> bool {
     let mut visited_pred = vec![false; func.blocks.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -223,16 +438,17 @@ fn may_write_on_path_from_def_to_uses(
         if ubi == def_bi && uii > def_ii {
             if func.blocks[def_bi].insts[def_ii + 1..uii]
                 .iter()
-                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+                .any(|inst| {
+                    inst_may_write_global_range(program, inst, fn_ptr_bases, gid, target_range)
+                })
             {
                 return true;
             }
         } else {
             let end = uii.min(func.blocks[ubi].insts.len());
-            if func.blocks[ubi].insts[..end]
-                .iter()
-                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
-            {
+            if func.blocks[ubi].insts[..end].iter().any(|inst| {
+                inst_may_write_global_range(program, inst, fn_ptr_bases, gid, target_range)
+            }) {
                 return true;
             }
             for &pbi in &preds[ubi] {
@@ -246,10 +462,9 @@ fn may_write_on_path_from_def_to_uses(
 
     while let Some(pbi) = queue.pop_front() {
         if pbi == def_bi {
-            if func.blocks[def_bi].insts[def_ii + 1..]
-                .iter()
-                .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
-            {
+            if func.blocks[def_bi].insts[def_ii + 1..].iter().any(|inst| {
+                inst_may_write_global_range(program, inst, fn_ptr_bases, gid, target_range)
+            }) {
                 return true;
             }
             continue;
@@ -257,7 +472,7 @@ fn may_write_on_path_from_def_to_uses(
         if func.blocks[pbi]
             .insts
             .iter()
-            .any(|inst| inst_may_write_global(program, inst, fn_bases, fn_local_addrs, gid))
+            .any(|inst| inst_may_write_global_range(program, inst, fn_ptr_bases, gid, target_range))
         {
             return true;
         }
@@ -403,8 +618,7 @@ pub(super) fn collect_remat_global_slots(
         }
     }
 
-    let fn_bases = collect_global_bases(func);
-    let fn_local_addrs = collect_local_addrs(func);
+    let fn_ptr_bases = collect_ptr_bases(program, func, &[]);
 
     for s in func.param_count..n_slots {
         let slot = s as SlotId;
@@ -464,17 +678,18 @@ pub(super) fn collect_remat_global_slots(
             continue;
         }
 
-        // Check whether any write to `gid` can occur along any path from `load_ii` to any `LoadLocal(slot)`.
+        // Check whether any write to `(gid, byte_off..byte_off+slot_sz)` can occur along any
+        // path from `load_ii` to any `LoadLocal(slot)`.
         if may_write_on_path_from_def_to_uses(
             program,
             func,
-            &fn_bases,
-            &fn_local_addrs,
+            &fn_ptr_bases,
             &preds,
             def_bi,
             load_ii,
             &load_sites[s],
             gid,
+            Some((byte_off, slot_sz)),
         ) {
             continue;
         }
@@ -557,13 +772,13 @@ pub(super) fn collect_remat_global_slots(
             if may_write_on_path_from_def_to_uses(
                 program,
                 func,
-                &fn_bases,
-                &fn_local_addrs,
+                &fn_ptr_bases,
                 &preds,
                 bi,
                 ii,
                 uses,
                 gid,
+                Some((byte_off, sz)),
             ) {
                 continue;
             }
