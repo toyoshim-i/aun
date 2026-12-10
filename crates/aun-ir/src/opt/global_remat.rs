@@ -269,6 +269,11 @@ fn compute_global_addr_escapes(program: &IrProgram) -> Vec<bool> {
                         // Storing the pointer *value* into memory escapes it; `addr` does not.
                         mark_if_global(*val);
                     }
+                    IrInst::Call { .. } => {
+                        // Passing a global pointer to a direct Aun `Call` is tracked
+                        // call-site-specifically in `compute_global_mod_ref` and
+                        // `rematerialize_in_fn` (#411), rather than escaping globally.
+                    }
                     other => {
                         other.for_each_use(&mut mark_if_global);
                     }
@@ -308,6 +313,7 @@ fn compute_global_mod_ref(
     let mut may_write_any_ptr = vec![false; n_fns];
     let mut may_write_any_public = vec![false; n_fns];
     let mut call_edges: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
+    let mut call_global_args: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n_fns];
 
     for (fi, func) in program.functions.iter().enumerate() {
         let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
@@ -412,8 +418,15 @@ fn compute_global_mod_ref(
                     IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
                         mark_addr_write(*queue_addr, 0, &mut fn_any_ptr);
                     }
-                    IrInst::Call { func: callee, .. } => {
+                    IrInst::Call {
+                        func: callee, args, ..
+                    } => {
                         call_edges[fi].push(*callee as usize);
+                        for &a in args {
+                            if let Some(&(g, _)) = ptr_global.get(&a) {
+                                call_global_args[fi].push((*callee as usize, g));
+                            }
+                        }
                     }
                     IrInst::StateDispatch {
                         machine_id, method, ..
@@ -493,6 +506,18 @@ fn compute_global_mod_ref(
                             .entry(g)
                             .or_insert_with(|| GlobalWriteRange::Ranges(Vec::new()));
                         if entry.merge_from(&r) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !may_write_any_all[fi] {
+                for &(callee, g) in &call_global_args[fi] {
+                    if callee < n_fns && may_write_any_ptr[callee] {
+                        let entry = may_write[fi]
+                            .entry(g)
+                            .or_insert_with(|| GlobalWriteRange::Ranges(Vec::new()));
+                        if entry.insert_whole() {
                             changed = true;
                         }
                     }
@@ -806,7 +831,18 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
             IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
                 addr_writes_g(*queue_addr, 0)
             }
-            IrInst::Call { func: callee, .. } => fn_writes_g(*callee as usize),
+            IrInst::Call {
+                func: callee, args, ..
+            } => {
+                fn_writes_g(*callee as usize)
+                    || (fn_may_write_any_ptr
+                        .get(*callee as usize)
+                        .copied()
+                        .unwrap_or(true)
+                        && args
+                            .iter()
+                            .any(|&a| ptr_global_off.get(&a).is_some_and(|&(ag, _)| ag == g)))
+            }
             IrInst::StateDispatch {
                 machine_id, method, ..
             } => {

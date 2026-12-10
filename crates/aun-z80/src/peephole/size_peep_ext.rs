@@ -328,16 +328,15 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         i += 1;
     }
 
-    // Pattern E (#407.3): Fuse u32 compare-and-subtract across single-pred branch or fallthrough
-    // when `BC` is dead across the compare and destination stores:
+    // Pattern E (#407.3, #413): Fuse u32 compare-and-subtract across single-pred branch or fallthrough:
     //   ld hl, <a_lo>; ld de, <b_lo>; or a; sbc hl, de
     //   ld hl, <a_hi>; ld de, <b_hi>; sbc hl, de
     //   jr|jp c|nc, <other>
     // <lbl>: (single pred)
     //   ld hl, <a_lo>; ld de, <b_lo>; or a; sbc hl, de; ld <dst_lo>, hl
     //   ld hl, <a_hi>; ld de, <b_hi>; sbc hl, de; ld <dst_hi>, hl
-    // -> save low result in `BC` (`ld c, l; ld b, h`) after first `sbc hl, de`, and replace
-    // the 9-instruction body at `<lbl>:` with `ld <dst_lo>, bc; ld <dst_hi>, hl` (-15 B).
+    // - If `BC` is dead at the branch: save low diff in `BC` (`ld c, l; ld b, h`) and store `ld <dst_lo>, bc; ld <dst_hi>, hl` (-15 B, 0 stack).
+    // - Else if `DE` is dead at the branch (#413, e.g. `C` live for `inc c`): save low diff via `push hl` after low `sbc` and `pop de` after high `sbc` (both preserve flags & balance SP before the branch!), then store `ld <dst_lo>, de; ld <dst_hi>, hl` (-15 B).
     let label_preds2 = if changed {
         count_label_preds(&out)
     } else {
@@ -366,9 +365,17 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && let Some(i7) = next_real_idx(&out, i6 + 1)
             && let Some((_, cc, tgt)) = parse_cond_jump(&out[i7])
             && matches!(cc, "c" | "nc")
-            && is_reg8_dead_forward(&out, i7, "b")
-            && is_reg8_dead_forward(&out, i7, "c")
         {
+            let bc_dead =
+                is_reg8_dead_forward(&out, i7, "b") && is_reg8_dead_forward(&out, i7, "c");
+            let de_dead = !bc_dead
+                && is_reg8_dead_forward(&out, i7, "d")
+                && is_reg8_dead_forward(&out, i7, "e");
+            if !bc_dead && !de_dead {
+                i = i7 + 1;
+                continue;
+            }
+            let lo_reg = if bc_dead { "bc" } else { "de" };
             let (alo, blo, ahi, bhi, tgt_s) = (
                 a_lo.to_string(),
                 b_lo.to_string(),
@@ -401,8 +408,6 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     && let Some(b4) = next_real_idx(&out, b3 + 1)
                     && let Some((dst_lo, "hl")) = parse_ld_pair(&out[b4])
                     && dst_lo.starts_with('(')
-                    && dst_lo != alo.as_str()
-                    && dst_lo != blo.as_str()
                     && dst_lo != ahi.as_str()
                     && dst_lo != bhi.as_str()
                     && let Some(b5) = next_real_idx(&out, b4 + 1)
@@ -417,7 +422,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 {
                     let dst_lo_s = dst_lo.to_string();
                     let dst_hi_s = dst_hi.to_string();
-                    out[b0] = format!("    ld {dst_lo_s}, bc");
+                    out[b0] = format!("    ld {dst_lo_s}, {lo_reg}");
                     out[b1] = format!("    ld {dst_hi_s}, hl");
                     for slot in &mut out[b2..=b8] {
                         *slot = DELETED_LINE.to_string();
@@ -427,13 +432,253 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 }
             }
             if fused_here {
-                insertions.push((
-                    i3,
-                    vec!["    ld c, l".to_string(), "    ld b, h".to_string()],
-                ));
+                if bc_dead {
+                    insertions.push((
+                        i3,
+                        vec!["    ld c, l".to_string(), "    ld b, h".to_string()],
+                    ));
+                } else {
+                    insertions.push((i3, vec!["    push hl".to_string()]));
+                    insertions.push((i6, vec!["    pop de".to_string()]));
+                }
             }
             i = i7 + 1;
             continue;
+        }
+        i += 1;
+    }
+
+    // Pattern F (#414.2): Redundant `push hl; push ix; pop hl; ...; pop hl` around ldir setup:
+    //   push hl; pop ix; ld hl, <imm>; push hl; push ix; pop hl; ld de, <off>; add hl, de; ex de, hl; pop hl
+    // -> `push hl; pop ix; ld de, <off>; add hl, de; ex de, hl; ld hl, <imm>` (-5 B).
+    i = 0;
+    while i + 9 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if is_trimmed_inst(&out[i], "push hl")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && is_trimmed_inst(&out[i1], "pop ix")
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && let Some(("hl", imm_s)) = parse_ld_pair(&out[i2])
+            && !imm_s.starts_with('(')
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "push hl")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && is_trimmed_inst(&out[i4], "push ix")
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && is_trimmed_inst(&out[i5], "pop hl")
+            && let Some(i6) = next_real_idx(&out, i5 + 1)
+            && let Some(("de", off_s)) = parse_ld_pair(&out[i6])
+            && let Some(i7) = next_real_idx(&out, i6 + 1)
+            && is_trimmed_inst(&out[i7], "add hl, de")
+            && let Some(i8) = next_real_idx(&out, i7 + 1)
+            && is_trimmed_inst(&out[i8], "ex de, hl")
+            && let Some(i9) = next_real_idx(&out, i8 + 1)
+            && is_trimmed_inst(&out[i9], "pop hl")
+        {
+            let imm_owned = imm_s.to_string();
+            let off_owned = off_s.to_string();
+            out[i2] = format!("    ld de, {off_owned}");
+            out[i3] = "    add hl, de".to_string();
+            out[i4] = "    ex de, hl".to_string();
+            out[i5] = format!("    ld hl, {imm_owned}");
+            for slot in &mut out[i6..=i9] {
+                *slot = DELETED_LINE.to_string();
+            }
+            changed = true;
+            i = i9 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern G (#414.3a): `ld l, a; ld h, <HI>; ld (hl), <r>; inc a; ld l, a; ld h, <HI>`
+    // -> `inc l` when `a` is dead after `ld h, <HI>` (-3 B).
+    i = 0;
+    while i + 5 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if parse_ld_pair(&out[i]) == Some(("l", "a"))
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some(("h", h_imm)) = parse_ld_pair(&out[i1])
+            && parse_u8_imm(h_imm).is_some_and(|(v, _)| v != 0)
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && parse_ld_pair(&out[i2]).is_some_and(|(lhs, _)| lhs == "(hl)")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "inc a")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && parse_ld_pair(&out[i4]) == Some(("l", "a"))
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && parse_ld_pair(&out[i5]) == Some(("h", h_imm))
+            && is_reg8_dead_forward(&out, i5 + 1, "a")
+        {
+            out[i3] = "    inc l".to_string();
+            out[i4] = DELETED_LINE.to_string();
+            out[i5] = DELETED_LINE.to_string();
+            changed = true;
+            i = i5 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern H (#414.3b): `ld <r>, a; cp <imm>; jr|jp <cc>, <tgt>` -> delete redundant `ld a, <r>`
+    // at single-pred `<tgt>:` or single-pred fallthrough label (-1 B per site).
+    let label_preds3 = if changed {
+        count_label_preds(&out)
+    } else {
+        label_preds2
+    };
+    i = 0;
+    while i + 2 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if let Some((reg_r, "a")) = parse_ld_pair(&out[i])
+            && is_gpr8(reg_r)
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && out[i1].trim().starts_with("cp ")
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && let Some((_, _, tgt)) = parse_cond_jump(&out[i2])
+        {
+            let r_s = reg_r.to_string();
+            let tgt_s = tgt.to_string();
+            let mut cands = Vec::new();
+            if label_preds3.get(&tgt_s).copied().unwrap_or(0) == 1
+                && let Some(ti) = find_label_idx(&out, &tgt_s)
+            {
+                cands.push(ti);
+            }
+            if let Some(fi) = next_real_idx(&out, i2 + 1)
+                && let Some(flbl) = parse_label(&out[fi])
+                && label_preds3.get(flbl).copied().unwrap_or(0) == 1
+            {
+                cands.push(fi);
+            }
+            for lbl_idx in cands {
+                if let Some(b0) = next_real_idx(&out, lbl_idx + 1)
+                    && parse_ld_pair(&out[b0]) == Some(("a", r_s.as_str()))
+                {
+                    out[b0] = DELETED_LINE.to_string();
+                    changed = true;
+                }
+            }
+            i = i2 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern I (#414.4): `ld d, b; ld e, c; ld (hl), e; inc hl; ld (hl), d`
+    // -> `ld (hl), c; inc hl; ld (hl), b` when `d` and `e` are dead afterwards (-2 B).
+    i = 0;
+    while i + 4 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if parse_ld_pair(&out[i]) == Some(("d", "b"))
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("e", "c"))
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && parse_ld_pair(&out[i2]) == Some(("(hl)", "e"))
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "inc hl")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && parse_ld_pair(&out[i4]) == Some(("(hl)", "d"))
+            && is_reg8_dead_forward(&out, i4 + 1, "d")
+            && is_reg8_dead_forward(&out, i4 + 1, "e")
+        {
+            out[i] = DELETED_LINE.to_string();
+            out[i1] = DELETED_LINE.to_string();
+            out[i2] = "    ld (hl), c".to_string();
+            out[i4] = "    ld (hl), b".to_string();
+            changed = true;
+            i = i4 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern J (#415.2): When `HL` holds `0xVVVV` (identical high/low byte, e.g. `0xFFFF` or `0x0000`)
+    // and `A` holds `0xVV`, coalesce contiguous `ld (addr), a; ld (addr + 1), a` -> `ld (addr), hl` (-3 B).
+    let mut hl_rep_byte: Option<u8> = None;
+    let mut a_const_byte: Option<u8> = None;
+    i = 0;
+    while i < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        let t = out[i].split(';').next().unwrap_or("").trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(("hl", rhs)) = parse_ld_pair(&out[i]) {
+            if !rhs.starts_with('(')
+                && let Some(v) = parse_u16_lit(rhs)
+                && (v >> 8) == (v & 0xFF)
+            {
+                hl_rep_byte = Some((v & 0xFF) as u8);
+            } else {
+                hl_rep_byte = None;
+            }
+            i += 1;
+            continue;
+        }
+        if is_trimmed_inst(&out[i], "xor a") {
+            a_const_byte = Some(0);
+            i += 1;
+            continue;
+        }
+        if let Some(("a", rhs)) = parse_ld_pair(&out[i]) {
+            a_const_byte = if !rhs.starts_with('(') {
+                parse_u8_imm(rhs).map(|(v, _)| v)
+            } else {
+                None
+            };
+            i += 1;
+            continue;
+        }
+        if let Some(hb) = hl_rep_byte
+            && a_const_byte == Some(hb)
+            && let Some((m1, "a")) = parse_ld_pair(&out[i])
+            && let Some(a1) = m1
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(parse_u16_lit)
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some((m2, "a")) = parse_ld_pair(&out[i1])
+            && let Some(a2) = m2
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(parse_u16_lit)
+            && a2 == a1.wrapping_add(1)
+        {
+            let m1_s = m1.to_string();
+            out[i] = format!("    ld {m1_s}, hl");
+            out[i1] = DELETED_LINE.to_string();
+            changed = true;
+            i = i1 + 1;
+            continue;
+        }
+        if parse_label(t).is_some()
+            || t.starts_with("call ")
+            || t.starts_with("jp ")
+            || t.starts_with("jr ")
+            || t.starts_with("djnz ")
+            || t == "ret"
+            || (!matches!(parse_ld_pair(&out[i]), Some((lhs, "hl")) if lhs.starts_with('('))
+                && !matches!(parse_ld_pair(&out[i]), Some((lhs, "a")) if lhs.starts_with('(')))
+        {
+            hl_rep_byte = None;
+            a_const_byte = None;
         }
         i += 1;
     }
@@ -613,6 +858,142 @@ pub fn main() -> u8 {
         assert!(
             !asm.contains("ex (sp), hl"),
             "issue #408: 5-arg struct-field call should load directly from (ix + d) without ex (sp), hl:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issues413_414_415_417_peepholes_and_divrem_fusion() {
+        let asm = "\
+hud_ops:
+    ; #413: u32 while rem >= p10 { rem -= p10; c += 1 } with C live!
+hud_ops_bb5:
+    ld hl, (__aun_ram + 558)
+    ld de, (__aun_ram + 562)
+    or a
+    sbc hl, de
+    ld hl, (__aun_ram + 560)
+    ld de, (__aun_ram + 564)
+    sbc hl, de
+    jr nc, hud_ops_bb6
+    jr hud_ops_bb7
+hud_ops_bb6:
+    ld hl, (__aun_ram + 558)
+    ld de, (__aun_ram + 562)
+    or a
+    sbc hl, de
+    ld (__aun_ram + 558), hl
+    ld hl, (__aun_ram + 560)
+    ld de, (__aun_ram + 564)
+    sbc hl, de
+    ld (__aun_ram + 560), hl
+    inc c
+    jr hud_ops_bb5
+hud_ops_bb7:
+    ; #414.2: redundant push hl; push ix; pop hl; ...; pop hl
+    push hl
+    pop ix
+    ld hl, 0xF100
+    push hl
+    push ix
+    pop hl
+    ld de, 0x0024
+    add hl, de
+    ex de, hl
+    pop hl
+    ; #414.3a: ld l, a; ld h, 0xF1; ld (hl), b; inc a; ld l, a; ld h, 0xF1 -> inc l
+    ld l, a
+    ld h, 0xF1
+    ld (hl), b
+    inc a
+    ld l, a
+    ld h, 0xF1
+    ld (hl), c
+    ; #414.3b: ld c, a; cp 0x64; jr nc, hud_ops_bb8; hud_ops_bb8: ld a, c
+    ld a, b
+    ld c, a
+    cp 0x64
+    jr nc, hud_ops_bb8
+    ret ; @live=c
+hud_ops_bb8:
+    ld a, c
+    ; #414.4: ld d, b; ld e, c; ld (hl), e; inc hl; ld (hl), d
+    ld d, b
+    ld e, c
+    ld (hl), e
+    inc hl
+    ld (hl), d
+    ; #415.2: HL == 0xFFFF, A == 0xFF, contiguous byte stores -> ld (addr), hl
+    ld hl, 0xFFFF
+    ld (0xF154), hl
+    ld a, 0xFF
+    ld (0xF156), a
+    ld (0xF157), a
+    ld (0xF158), a
+    ret ; @live=a
+";
+        let opt = optimize_asm(asm);
+        assert_eq!(
+            opt.matches("sbc hl, de").count(),
+            2,
+            "issue #413: expected duplicate u32 sbc hl, de in bb6 fused via push hl/pop de:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld (__aun_ram + 558), de"),
+            "issue #413: expected ld (__aun_ram + 558), de:\n{opt}"
+        );
+        assert!(
+            !opt.contains("\n    push ix"),
+            "issue #414.2: expected push ix eliminated:\n{opt}"
+        );
+        assert!(
+            opt.contains("\n    inc l"),
+            "issue #414.3a: expected inc l:\n{opt}"
+        );
+        assert!(
+            !opt.contains("\n    ld a, c"),
+            "issue #414.3b: expected redundant ld a, c eliminated:\n{opt}"
+        );
+        assert!(
+            opt.contains("\n    ld (hl), c")
+                && opt.contains("\n    ld (hl), b")
+                && !opt.contains("\n    ld d, b"),
+            "issue #414.4: expected direct ld (hl), c / ld (hl), b:\n{opt}"
+        );
+        assert!(
+            opt.contains("\n    ld (0xF156), hl") && !opt.contains("\n    ld (0xF157), a"),
+            "issue #415.2: expected contiguous 0xFF pair coalesced to ld (0xF156), hl:\n{opt}"
+        );
+
+        // #417: u16 div + `rem_sec -% (mins as u16) *% 60` fused into single __aun_udiv16!
+        let src = r#"
+#[inline(never)]
+pub fn fmt_time(rem_sec: u16) -> u8 {
+    let mins: u8 = (rem_sec / 60u16) as u8;
+    let secs: u8 = (rem_sec -% (mins as u16) *% 60u16) as u8;
+    mins +% secs
+}
+pub fn main() -> u8 {
+    fmt_time(125u16)
+}
+"#;
+        let mut prog = aun_front::compile_str(0, src).expect("front");
+        prog.opt_goal = aun_ir::OptGoal::Size;
+        let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+            .expect("z80");
+        let fn_start = out.asm_listing.find("fmt_time:").unwrap();
+        let fn_end = out.asm_listing[fn_start..]
+            .find("\nmain:")
+            .map(|o| fn_start + o)
+            .unwrap();
+        let fn_asm = &out.asm_listing[fn_start..fn_end];
+        assert_eq!(
+            fn_asm.matches("call __aun_udivmod16").count(),
+            1,
+            "issue #417: expected single fused __aun_udivmod16 call:\n{fn_asm}"
+        );
+        assert!(
+            !fn_asm.contains("call __aun_udiv16") && !fn_asm.contains("call __aun_mul16"),
+            "issue #417: expected no separate div or multiply for remainder:\n{fn_asm}"
         );
     }
 }

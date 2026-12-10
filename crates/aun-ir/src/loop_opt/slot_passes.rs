@@ -805,6 +805,8 @@ pub fn promote_multi_use_ssa_to_slots(
 /// Moves matching 16-bit or 32-bit unsigned `(Div, Rem)` / `(Rem, Div)` instructions in the same
 /// basic block adjacent to each other so codegen can fuse both into a single `__aun_udivmod16` /
 /// `__aun_udivrem32` call.
+/// Also rewrites `x -% (x / c) *% c` (both full-width and `u8`-narrowed `(x as u8) -% ((x / C) as u8 *% C)`
+/// for `1 <= C <= 255`) into `Rem(x, c)` colocated with `Div(x, c)` (#417).
 pub fn colocate_div_rem(func: &mut IrFunction) {
     let escaped = func.escaped_locals();
     // Collect function-wide constants first so LICM-hoisted constants remain visible across blocks.
@@ -816,7 +818,12 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
             }
         }
     }
+    let mut next_val = func.next_val;
     for bb in &mut func.blocks {
+        // Pre-pass (#417): rewrite `x -% (x / c) *% c` and `(x as u8) -% ((x / C) as u8 *% C)`
+        // into `Rem(x, c)` so the colocation loop below fuses both into one divrem call.
+        rewrite_sub_mul_div_to_rem(bb, &escaped, &fn_consts, &mut next_val);
+
         let mut i = 0;
         while i < bb.insts.len() {
             let Some((op1, mode1, ty1, lhs1, rhs1)) = (match &bb.insts[i] {
@@ -919,6 +926,174 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
                 continue;
             }
             i += 1;
+        }
+    }
+    func.next_val = next_val;
+}
+
+/// Rewrites `x -% (x / c) *% c` (full-width `u16`/`u32`) and
+/// `(x as u8) -% (((x / C) as u8) *% (C as u8))` (`u16` with `1 <= C <= 255`) into `Rem(x, c)` (#417).
+#[allow(clippy::type_complexity)]
+fn rewrite_sub_mul_div_to_rem(
+    bb: &mut crate::BasicBlock,
+    escaped: &[bool],
+    fn_consts: &HashMap<ValueId, (IrType, i64)>,
+    next_val: &mut ValueId,
+) {
+    // Track unmodified non-escaped local loads, divs, casts, and muls in `bb`.
+    let mut val_slot: HashMap<ValueId, SlotId> = HashMap::new();
+    // div_dst -> (lhs, rhs, ty, mode, lhs_slot_opt, rhs_const_opt)
+    let mut divs: HashMap<
+        ValueId,
+        (
+            ValueId,
+            ValueId,
+            IrType,
+            ArithMode,
+            Option<SlotId>,
+            Option<i64>,
+        ),
+    > = HashMap::new();
+    // cast_u16_to_u8_dst -> src_u16
+    let mut trunc_u8: HashMap<ValueId, ValueId> = HashMap::new();
+    // mul_dst -> (div_dst, is_u8_narrow)
+    let mut mul_of_div: HashMap<ValueId, (ValueId, bool)> = HashMap::new();
+    let mut clobbered_slots: HashSet<SlotId> = HashSet::new();
+
+    // First scan to identify replacement sites: `(sub_idx, div_dst, is_u8_narrow)`.
+    let mut replacements: Vec<(usize, ValueId, bool)> = Vec::new();
+    for (idx, inst) in bb.insts.iter().enumerate() {
+        match inst {
+            IrInst::LoadLocal { dst, slot, .. } => {
+                if (*slot as usize) >= escaped.len() || !escaped[*slot as usize] {
+                    val_slot.insert(*dst, *slot);
+                }
+            }
+            IrInst::StoreLocal { slot, .. } => {
+                clobbered_slots.insert(*slot);
+                val_slot.retain(|_, s| s != slot);
+            }
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Div,
+                mode,
+                ty: ty @ (IrType::Int(IntType::U16) | IrType::Int(IntType::U32)),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let lhs_s = val_slot.get(lhs).copied();
+                let rhs_c = fn_consts.get(rhs).map(|(_, v)| *v);
+                divs.insert(*dst, (*lhs, *rhs, ty.clone(), *mode, lhs_s, rhs_c));
+            }
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty: IrType::Int(IntType::U16),
+                to_ty: IrType::Int(IntType::U8),
+            } => {
+                trunc_u8.insert(*dst, *val);
+            }
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Mul,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                // Full-width `q * c` or `c * q`
+                for &(a, b) in &[(*lhs, *rhs), (*rhs, *lhs)] {
+                    if let Some((_, div_rhs, div_ty, _, _, rhs_c)) = divs.get(&a)
+                        && ty == div_ty
+                        && (b == *div_rhs
+                            || (rhs_c.is_some() && fn_consts.get(&b).map(|(_, v)| *v) == *rhs_c))
+                    {
+                        mul_of_div.insert(*dst, (a, false));
+                        break;
+                    }
+                    // Narrowed `u8`: `(q as u8) * (C as u8)` for `1 <= C <= 255`
+                    if *ty == IrType::Int(IntType::U8)
+                        && let Some(&q_u16) = trunc_u8.get(&a)
+                        && let Some((_, _, IrType::Int(IntType::U16), _, _, Some(c_val))) =
+                            divs.get(&q_u16)
+                        && (1..=255).contains(c_val)
+                        && fn_consts.get(&b).is_some_and(|(_, v)| *v == *c_val)
+                    {
+                        mul_of_div.insert(*dst, (q_u16, true));
+                        break;
+                    }
+                }
+            }
+            IrInst::BinOp {
+                op: IrBinOp::Sub,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Some(&(div_dst, is_u8)) = mul_of_div.get(rhs)
+                    && let Some((div_lhs, _, div_ty, _, lhs_s, _)) = divs.get(&div_dst)
+                {
+                    let same_x = |cand_x: ValueId| -> bool {
+                        cand_x == *div_lhs
+                            || (lhs_s.is_some_and(|s| !clobbered_slots.contains(&s))
+                                && val_slot.get(&cand_x).copied() == *lhs_s)
+                    };
+                    if !is_u8 && ty == div_ty && same_x(*lhs) {
+                        replacements.push((idx, div_dst, false));
+                    } else if is_u8
+                        && *ty == IrType::Int(IntType::U8)
+                        && let Some(&x_u16) = trunc_u8.get(lhs)
+                        && same_x(x_u16)
+                    {
+                        replacements.push((idx, div_dst, true));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Apply in reverse order so instruction indices stay valid when inserting `Rem` for u8-narrowed sites.
+    for (sub_idx, div_dst, is_u8) in replacements.into_iter().rev() {
+        let Some((div_lhs, div_rhs, div_ty, div_mode, _, _)) = divs.get(&div_dst).cloned() else {
+            continue;
+        };
+        let Some(sub_dst) = bb.insts[sub_idx].dst() else {
+            continue;
+        };
+        if !is_u8 {
+            bb.insts[sub_idx] = IrInst::BinOp {
+                dst: sub_dst,
+                op: IrBinOp::Rem,
+                mode: div_mode,
+                ty: div_ty,
+                lhs: div_lhs,
+                rhs: div_rhs,
+                site_id: 0,
+            };
+        } else {
+            let rem_v = *next_val;
+            *next_val += 1;
+            bb.insts[sub_idx] = IrInst::Cast {
+                dst: sub_dst,
+                val: rem_v,
+                from_ty: IrType::Int(IntType::U16),
+                to_ty: IrType::Int(IntType::U8),
+            };
+            bb.insts.insert(
+                sub_idx,
+                IrInst::BinOp {
+                    dst: rem_v,
+                    op: IrBinOp::Rem,
+                    mode: div_mode,
+                    ty: IrType::Int(IntType::U16),
+                    lhs: div_lhs,
+                    rhs: div_rhs,
+                    site_id: 0,
+                },
+            );
         }
     }
 }
