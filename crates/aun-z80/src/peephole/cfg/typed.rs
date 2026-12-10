@@ -311,26 +311,30 @@ fn is_merge_terminator(inst: &LirInst) -> bool {
     )
 }
 
-pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
-    let mut pinned = HashSet::new();
-    for line in lines {
-        match &line.item {
-            LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Djnz(target)) => {
-                pinned.insert(target.clone());
-            }
-            LirItem::DataWords(words) => {
-                pinned.extend(words.iter().map(crate::lir::SymExpr::format_zilog));
-            }
-            _ => {}
-        }
+fn normalize_self_loop_inst(inst: &LirInst, self_label: &str) -> LirInst {
+    match inst {
+        LirInst::Jp { cond, target } if target == self_label => LirInst::Jp {
+            cond: *cond,
+            target: "__SELF__".to_string(),
+        },
+        LirInst::Jr { cond, target } if target == self_label => LirInst::Jr {
+            cond: *cond,
+            target: "__SELF__".to_string(),
+        },
+        LirInst::Djnz(target) if target == self_label => LirInst::Djnz("__SELF__".to_string()),
+        _ => inst.clone(),
     }
+}
+
+pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
     struct Block {
         prefix: String,
         label: String,
         start: usize,
         end: usize,
-        body: Vec<LirInst>,
-        removable: bool,
+        norm_body: Vec<LirInst>,
+        body_len: usize,
+        has_fallthrough: bool,
     }
     let mut blocks: Vec<Block> = Vec::new();
     let mut i = 0;
@@ -354,14 +358,18 @@ pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, 
             if body.last().is_some_and(is_merge_terminator)
                 && !body.iter().any(|inst| matches!(inst, LirInst::Raw(_)))
             {
+                let norm_body = body
+                    .iter()
+                    .map(|inst| normalize_self_loop_inst(inst, label))
+                    .collect();
                 blocks.push(Block {
                     prefix: prefix.to_string(),
                     label: label.clone(),
                     start: i,
                     end: k,
-                    body,
-                    removable: previous.is_some_and(is_unconditional_terminator)
-                        && !pinned.contains(label),
+                    norm_body,
+                    body_len: body.len(),
+                    has_fallthrough: !previous.is_some_and(is_unconditional_terminator),
                 });
             }
             i = k;
@@ -369,29 +377,293 @@ pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, 
             i += 1;
         }
     }
+    // Collect labels targeted by `jr`/`djnz` from *outside* the label's own block, or by data words.
+    let mut ext_pinned: HashSet<String> = HashSet::new();
+    let mut block_for_line: Vec<Option<&str>> = vec![None; lines.len()];
+    for b in &blocks {
+        for slot in &mut block_for_line[b.start..b.end] {
+            *slot = Some(b.label.as_str());
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        match &line.item {
+            LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Djnz(target)) => {
+                if block_for_line[idx] != Some(target.as_str()) {
+                    ext_pinned.insert(target.clone());
+                }
+            }
+            LirItem::DataWords(words) => {
+                ext_pinned.extend(words.iter().map(crate::lir::SymExpr::format_zilog));
+            }
+            _ => {}
+        }
+    }
     let mut canonical: Vec<usize> = Vec::new();
     let mut redirect = HashMap::new();
     let mut drop = vec![false; lines.len()];
+    let mut replace_with_jp: HashMap<usize, String> = HashMap::new();
     for (i, block) in blocks.iter().enumerate() {
         if let Some(&c) = canonical
             .iter()
-            .find(|&&c| blocks[c].prefix == block.prefix && blocks[c].body == block.body)
-            && block.removable
+            .find(|&&c| blocks[c].prefix == block.prefix && blocks[c].norm_body == block.norm_body)
             && block.label != blocks[c].label
         {
-            redirect.insert(block.label.clone(), blocks[c].label.clone());
-            drop[block.start..block.end].fill(true);
+            let target_lbl = blocks[c].label.clone();
+            if !block.has_fallthrough && !ext_pinned.contains(&block.label) {
+                redirect.insert(block.label.clone(), target_lbl);
+                drop[block.start..block.end].fill(true);
+            } else if block.body_len >= 3 && !ext_pinned.contains(&block.label) {
+                // #427.2: identical fallthrough tail block/loop (e.g. `djnz` carry loop):
+                // replace body with `jp <canonical>` (relaxed to 2-byte `jr` when in range).
+                redirect.insert(block.label.clone(), target_lbl.clone());
+                replace_with_jp.insert(block.start, target_lbl);
+                drop[(block.start + 1)..block.end].fill(true);
+            } else {
+                canonical.push(i);
+            }
         } else {
             canonical.push(i);
         }
     }
-    let changed = !redirect.is_empty();
+    let changed = !redirect.is_empty() || !replace_with_jp.is_empty();
     let out = lines
         .iter()
         .enumerate()
         .filter(|(i, _)| !drop[*i])
-        .map(|(_, line)| {
-            if let LirItem::Inst(LirInst::Jp { cond, target }) = &line.item
+        .map(|(i, line)| {
+            if let Some(target) = replace_with_jp.get(&i) {
+                LirLine::from(LirInst::Jp {
+                    cond: None,
+                    target: target.clone(),
+                })
+            } else if let LirItem::Inst(LirInst::Jp { cond, target }) = &line.item
+                && let Some(target) = redirect.get(target)
+            {
+                line.rewrite_instruction(LirInst::Jp {
+                    cond: *cond,
+                    target: target.clone(),
+                })
+            } else {
+                line.clone()
+            }
+        })
+        .collect();
+    (out, changed)
+}
+
+/// Deduplicates identical multi-block self-contained tail regions (e.g. `#427.2` identical
+/// carry-propagation loops `bb33` / `bb11` ending in `pop ix; ret` that contain internal
+/// forward/backward branches to region-private labels).
+pub(super) fn deduplicate_identical_tail_regions(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    #[derive(Clone, PartialEq, Eq)]
+    enum NormEntry {
+        Label(usize),
+        Inst(LirInst),
+    }
+    struct Region {
+        prefix: String,
+        entry: String,
+        start: usize,
+        end: usize, // exclusive
+        norm: Vec<NormEntry>,
+        inst_count: usize,
+        has_fallthrough: bool,
+    }
+    // Collect all references to every label with the line indices referencing it.
+    let mut label_refs: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut data_pinned: HashSet<String> = HashSet::new();
+    for (idx, line) in lines.iter().enumerate() {
+        match &line.item {
+            LirItem::Inst(
+                LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
+            ) => {
+                label_refs.entry(target.clone()).or_default().push(idx);
+            }
+            LirItem::DataWords(words) => {
+                data_pinned.extend(words.iter().map(crate::lir::SymExpr::format_zilog));
+            }
+            _ => {}
+        }
+    }
+    let mut regions: Vec<Region> = Vec::new();
+    for start in 0..lines.len() {
+        let LirItem::Label(entry) = &lines[start].item else {
+            continue;
+        };
+        if !is_bb_label(entry) {
+            continue;
+        }
+        let Some((prefix, _)) = entry.rsplit_once("_bb") else {
+            continue;
+        };
+        let previous = lines[..start].iter().rev().find(|line| !is_trivia(line));
+        let mut labels: Vec<String> = vec![entry.clone()];
+        let mut k = start + 1;
+        let mut inst_count = 0usize;
+        let mut ended_ret = false;
+        while k < lines.len() && inst_count <= 32 && labels.len() <= 5 {
+            if lines[k].is_legacy_directive() {
+                break;
+            }
+            match &lines[k].item {
+                LirItem::Label(lbl) => {
+                    if !lbl.starts_with(prefix) || lbl == prefix {
+                        break;
+                    }
+                    labels.push(lbl.clone());
+                }
+                LirItem::Inst(LirInst::Raw(_)) => break,
+                LirItem::Inst(inst) => {
+                    inst_count += 1;
+                    if matches!(inst, LirInst::Ret(None)) {
+                        k += 1;
+                        ended_ret = true;
+                        break;
+                    }
+                    if matches!(
+                        inst,
+                        LirInst::Reti
+                            | LirInst::Retn
+                            | LirInst::Halt
+                            | LirInst::Jp { cond: None, .. }
+                    ) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        // Only handle multi-block regions here (1-block regions are handled by `deduplicate_identical_blocks`).
+        if !ended_ret || labels.len() < 2 || inst_count < 3 {
+            continue;
+        }
+        let end = k;
+        // Every non-entry internal label must ONLY be referenced from inside `start..end`.
+        let internal_ok = labels[1..].iter().all(|lbl| {
+            !data_pinned.contains(lbl)
+                && label_refs
+                    .get(lbl)
+                    .is_none_or(|refs| refs.iter().all(|&r| r >= start && r < end))
+        });
+        if !internal_ok {
+            continue;
+        }
+        let lbl_map: HashMap<&str, usize> = labels
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.as_str(), idx))
+            .collect();
+        let mut norm = Vec::new();
+        for line in &lines[start..end] {
+            match &line.item {
+                LirItem::Label(lbl) => {
+                    if let Some(&id) = lbl_map.get(lbl.as_str()) {
+                        norm.push(NormEntry::Label(id));
+                    }
+                }
+                LirItem::Inst(inst) => {
+                    let mapped = match inst {
+                        LirInst::Jp { cond, target } => {
+                            if let Some(&id) = lbl_map.get(target.as_str()) {
+                                LirInst::Jp {
+                                    cond: *cond,
+                                    target: format!("__L{id}__"),
+                                }
+                            } else {
+                                inst.clone()
+                            }
+                        }
+                        LirInst::Jr { cond, target } => {
+                            if let Some(&id) = lbl_map.get(target.as_str()) {
+                                LirInst::Jr {
+                                    cond: *cond,
+                                    target: format!("__L{id}__"),
+                                }
+                            } else {
+                                inst.clone()
+                            }
+                        }
+                        LirInst::Djnz(target) => {
+                            if let Some(&id) = lbl_map.get(target.as_str()) {
+                                LirInst::Djnz(format!("__L{id}__"))
+                            } else {
+                                inst.clone()
+                            }
+                        }
+                        _ => inst.clone(),
+                    };
+                    norm.push(NormEntry::Inst(mapped));
+                }
+                _ => {}
+            }
+        }
+        regions.push(Region {
+            prefix: prefix.to_string(),
+            entry: entry.clone(),
+            start,
+            end,
+            norm,
+            inst_count,
+            has_fallthrough: !previous.is_some_and(is_unconditional_terminator),
+        });
+    }
+    let mut canonical: Vec<usize> = Vec::new();
+    let mut redirect: HashMap<String, String> = HashMap::new();
+    let mut drop = vec![false; lines.len()];
+    let mut replace_with_jp: HashMap<usize, String> = HashMap::new();
+    for (i, reg) in regions.iter().enumerate() {
+        // Skip if already dropped as part of an earlier region.
+        if drop[reg.start] {
+            continue;
+        }
+        if let Some(&c) = canonical.iter().find(|&&c| {
+            regions[c].prefix == reg.prefix
+                && regions[c].norm == reg.norm
+                && regions[c].end <= reg.start
+        }) && reg.entry != regions[c].entry
+        {
+            let target_lbl = regions[c].entry.clone();
+            let ext_jr_pinned = data_pinned.contains(&reg.entry)
+                || label_refs.get(&reg.entry).is_some_and(|refs| {
+                    refs.iter().any(|&r| {
+                        (r < reg.start || r >= reg.end)
+                            && matches!(
+                                lines[r].item,
+                                LirItem::Inst(LirInst::Jr { .. } | LirInst::Djnz(_))
+                            )
+                    })
+                });
+            if !reg.has_fallthrough && !ext_jr_pinned {
+                redirect.insert(reg.entry.clone(), target_lbl);
+                drop[reg.start..reg.end].fill(true);
+            } else if reg.inst_count >= 3 && !ext_jr_pinned {
+                redirect.insert(reg.entry.clone(), target_lbl.clone());
+                replace_with_jp.insert(reg.start, target_lbl);
+                drop[(reg.start + 1)..reg.end].fill(true);
+            } else if reg.inst_count >= 3 && ext_jr_pinned {
+                // Keep `reg.entry:` label so external `jr` stays valid, emit `jp <canonical>` right after.
+                replace_with_jp.insert(reg.start + 1, target_lbl);
+                drop[(reg.start + 2)..reg.end].fill(true);
+            } else {
+                canonical.push(i);
+            }
+        } else {
+            canonical.push(i);
+        }
+    }
+    let changed = !redirect.is_empty() || !replace_with_jp.is_empty();
+    let out = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(i, line)| {
+            if let Some(target) = replace_with_jp.get(&i) {
+                LirLine::from(LirInst::Jp {
+                    cond: None,
+                    target: target.clone(),
+                })
+            } else if let LirItem::Inst(LirInst::Jp { cond, target }) = &line.item
                 && let Some(target) = redirect.get(target)
             {
                 line.rewrite_instruction(LirInst::Jp {

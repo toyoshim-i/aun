@@ -606,8 +606,9 @@ pub fn hoist_diamond_temp_slot_copies(program: &mut IrProgram) -> bool {
             }
         }
 
-        // Collect hoisted rewrites: (pred_bi, store_ii, dst_slot, then_bi, then_st_ii, then_ld_ii, else_bi, else_st_ii, else_ld_ii).
-        let mut rewrites = Vec::new();
+        // Collect hoisted rewrites: (pred_bi, store_ii, dst_slot, Vec<(copy_bi, ld_ii, st_ii)>).
+        type HoistRewrite = (usize, usize, SlotId, Vec<(usize, usize, usize)>);
+        let mut rewrites: Vec<HoistRewrite> = Vec::new();
         let mut claimed_dsts: HashSet<SlotId> = HashSet::new();
         for (&tmp_slot, sts) in &slot_stores {
             if sts.len() != 1 || escaped.get(tmp_slot as usize).copied().unwrap_or(false) {
@@ -616,115 +617,150 @@ pub fn hoist_diamond_temp_slot_copies(program: &mut IrProgram) -> bool {
             let Some(lds) = slot_loads.get(&tmp_slot) else {
                 continue;
             };
-            if lds.len() != 2 {
+            if lds.len() < 2 {
                 continue;
             }
             let (pred_bid, store_ii, _) = sts[0];
             let Some(&pred_bi) = bb_idx.get(&pred_bid) else {
                 continue;
             };
-            let crate::Terminator::Branch {
-                then_bb, else_bb, ..
-            } = func.blocks[pred_bi].term
-            else {
-                continue;
-            };
-            if then_bb == else_bb
-                || cfg.preds(then_bb) != [pred_bid]
-                || cfg.preds(else_bb) != [pred_bid]
-            {
-                continue;
-            }
-            let (ld_then, ld_else) = if lds[0].0 == then_bb && lds[1].0 == else_bb {
-                (lds[0], lds[1])
-            } else if lds[0].0 == else_bb && lds[1].0 == then_bb {
-                (lds[1], lds[0])
-            } else {
-                continue;
-            };
-            if val_uses.get(&ld_then.2).copied().unwrap_or(0) != 1
-                || val_uses.get(&ld_else.2).copied().unwrap_or(0) != 1
-            {
-                continue;
-            }
-            let then_bi = bb_idx[&then_bb];
-            let else_bi = bb_idx[&else_bb];
-            let find_copy_store = |bi: usize, ld_val: ValueId| -> Option<(usize, SlotId)> {
-                func.blocks[bi]
+            // Every load of `tmp_slot` must be in a distinct block `copy_bid != pred_bid`,
+            // have a single use that stores directly into the same non-escaped `dst_slot`.
+            let mut copy_map: HashMap<BlockId, (usize, usize, usize)> = HashMap::new();
+            let mut dst_slot_opt: Option<SlotId> = None;
+            let mut valid = true;
+            for &(ld_bid, ld_ii, ld_val) in lds {
+                if ld_bid == pred_bid
+                    || copy_map.contains_key(&ld_bid)
+                    || val_uses.get(&ld_val).copied().unwrap_or(0) != 1
+                {
+                    valid = false;
+                    break;
+                }
+                let Some(&cbi) = bb_idx.get(&ld_bid) else {
+                    valid = false;
+                    break;
+                };
+                let copy_st = func.blocks[cbi]
                     .insts
                     .iter()
                     .enumerate()
                     .find_map(|(ii, inst)| match inst {
                         IrInst::StoreLocal { slot, val, .. } if *val == ld_val => Some((ii, *slot)),
                         _ => None,
-                    })
-            };
-            let Some((then_st_ii, dst_then)) = find_copy_store(then_bi, ld_then.2) else {
-                continue;
-            };
-            let Some((else_st_ii, dst_else)) = find_copy_store(else_bi, ld_else.2) else {
-                continue;
-            };
-            if dst_then != dst_else
-                || dst_then == tmp_slot
-                || claimed_dsts.contains(&dst_then)
-                || escaped.get(dst_then as usize).copied().unwrap_or(false)
-            {
-                continue;
+                    });
+                let Some((st_ii, dslot)) = copy_st else {
+                    valid = false;
+                    break;
+                };
+                if dslot == tmp_slot
+                    || claimed_dsts.contains(&dslot)
+                    || escaped.get(dslot as usize).copied().unwrap_or(false)
+                {
+                    valid = false;
+                    break;
+                }
+                if let Some(prev) = dst_slot_opt {
+                    if prev != dslot {
+                        valid = false;
+                        break;
+                    }
+                } else {
+                    dst_slot_opt = Some(dslot);
+                }
+                copy_map.insert(ld_bid, (cbi, ld_ii, st_ii));
             }
-            let dst_slot = dst_then;
-            // Verify `dst_slot` is untouched after `store_ii` in `pred_bi` and before `st_ii` in both arms.
+            let Some(dst_slot) = dst_slot_opt.filter(|_| valid) else {
+                continue;
+            };
             let touches_dst = |inst: &IrInst| {
                 matches!(
                     inst,
                     IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } if *slot == dst_slot
                 )
             };
+            // `dst_slot` must be untouched after `store_ii` in `pred_bi`.
             if func.blocks[pred_bi].insts[store_ii + 1..]
                 .iter()
                 .any(touches_dst)
-                || func.blocks[then_bi].insts[..then_st_ii]
-                    .iter()
-                    .any(touches_dst)
-                || func.blocks[else_bi].insts[..else_st_ii]
-                    .iter()
-                    .any(touches_dst)
             {
+                continue;
+            }
+            // BFS from `cfg.succs(pred_bid)` stopping at `copy_map` blocks (#409.1, #427.1):
+            // every path must reach a `copy_map` block without exiting, looping to `pred_bid`,
+            // or touching `dst_slot` in any intervening block (e.g. an intervening `if` diamond).
+            let succs0 = cfg.succs(pred_bid);
+            if succs0.is_empty() {
+                continue;
+            }
+            let mut work: Vec<BlockId> = succs0.to_vec();
+            let mut intervening: HashSet<BlockId> = HashSet::new();
+            let mut reached_copies: HashSet<BlockId> = HashSet::new();
+            let mut ok = true;
+            while let Some(bid) = work.pop() {
+                if bid == pred_bid {
+                    ok = false;
+                    break;
+                }
+                if let Some(&(cbi, _, st_ii)) = copy_map.get(&bid) {
+                    if reached_copies.insert(bid)
+                        && func.blocks[cbi].insts[..st_ii].iter().any(touches_dst)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if !intervening.insert(bid) {
+                    continue;
+                }
+                let Some(&bi) = bb_idx.get(&bid) else {
+                    ok = false;
+                    break;
+                };
+                if func.blocks[bi].insts.iter().any(touches_dst) {
+                    ok = false;
+                    break;
+                }
+                let succs = cfg.succs(bid);
+                if succs.is_empty() {
+                    ok = false;
+                    break;
+                }
+                work.extend(succs.iter().copied());
+            }
+            if !ok || reached_copies.len() != copy_map.len() {
+                continue;
+            }
+            // Every predecessor of every intervening or copy block must lie inside
+            // `{pred_bid} ∪ intervening` (strict dominance by `pred_bid`, no side entries).
+            let in_region = |p: BlockId| p == pred_bid || intervening.contains(&p);
+            let region_closed = intervening
+                .iter()
+                .chain(copy_map.keys())
+                .all(|&b| cfg.preds(b).iter().all(|&p| in_region(p)));
+            if !region_closed {
                 continue;
             }
             claimed_dsts.insert(dst_slot);
             rewrites.push((
-                pred_bi, store_ii, dst_slot, then_bi, then_st_ii, ld_then.1, else_bi, else_st_ii,
-                ld_else.1,
+                pred_bi,
+                store_ii,
+                dst_slot,
+                copy_map.into_values().collect(),
             ));
         }
         if rewrites.is_empty() {
             continue;
         }
         let mut remove_per_bb: HashMap<usize, HashSet<usize>> = HashMap::new();
-        for (
-            pred_bi,
-            store_ii,
-            dst_slot,
-            then_bi,
-            then_st_ii,
-            then_ld_ii,
-            else_bi,
-            else_st_ii,
-            else_ld_ii,
-        ) in rewrites
-        {
+        for (pred_bi, store_ii, dst_slot, copies) in rewrites {
             if let IrInst::StoreLocal { slot, .. } = &mut func.blocks[pred_bi].insts[store_ii] {
                 *slot = dst_slot;
             }
-            remove_per_bb
-                .entry(then_bi)
-                .or_default()
-                .extend([then_st_ii, then_ld_ii]);
-            remove_per_bb
-                .entry(else_bi)
-                .or_default()
-                .extend([else_st_ii, else_ld_ii]);
+            for (cbi, ld_ii, st_ii) in copies {
+                remove_per_bb.entry(cbi).or_default().extend([ld_ii, st_ii]);
+            }
         }
         for (bi, drops) in remove_per_bb {
             let old = std::mem::take(&mut func.blocks[bi].insts);
@@ -1136,6 +1172,220 @@ mod tests {
         assert!(
             f.blocks[2].insts.is_empty(),
             "else_bb should be empty after hoisting tmp -> cnt"
+        );
+    }
+
+    #[test]
+    fn issue427_1_hoists_temp_slot_across_intervening_if_diamond() {
+        let mut prog = IrProgram {
+            opt_goal: OptGoal::Size,
+            ..Default::default()
+        };
+        let u8t = IrType::Int(IntType::U8);
+        let boolt = IrType::Bool;
+        // bb0: tmp = cnt + 1; branch cond_tier -> bb1 / bb2
+        // bb1: flags |= 2; jump bb2 (intervening diamond!)
+        // bb2: branch cond_mask -> bb3 / bb4
+        // bb3: flags |= 1; cnt = tmp; jump bb5
+        // bb4: cnt = tmp; jump bb5
+        // bb5: return cnt
+        prog.functions.push(crate::IrFunction {
+            id: 0,
+            name: "hud_update_hand_chain".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "cond_tier".into(),
+                    ty: boolt.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "cond_mask".into(),
+                    ty: boolt.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "cnt".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 3,
+                    name: "flags".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 4,
+                    name: "tmp".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 4,
+                            val: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 3,
+                            slot: 0,
+                            ty: boolt.clone(),
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 3,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 4,
+                            val: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 3,
+                            val: 4,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 1,
+                        ty: boolt.clone(),
+                    }],
+                    term: Terminator::Branch {
+                        cond: 5,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 6,
+                            val: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 3,
+                            val: 6,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 7,
+                            slot: 4,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 7,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 8,
+                            slot: 4,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 8,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 9,
+                        slot: 2,
+                        ty: u8t.clone(),
+                    }],
+                    term: Terminator::Return(Some(9)),
+                },
+            ],
+            next_val: 10,
+        });
+        assert!(hoist_diamond_temp_slot_copies(&mut prog));
+        let f = &prog.functions[0];
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                IrInst::StoreLocal {
+                    slot: 2,
+                    val: 2,
+                    ..
+                }
+            )),
+            "issue #427.1: cnt = cnt + 1 should be hoisted across intervening diamond to bb0"
+        );
+        assert!(
+            !f.blocks[3]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 2, .. }))
+                && f.blocks[4].insts.is_empty(),
+            "issue #427.1: tmp -> cnt copies in bb3 and bb4 should be eliminated"
         );
     }
 }

@@ -791,11 +791,14 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 continue;
             }
         }
-        // Pattern M3 (#422.3): Leaf `ldir` wrapper spilling `(A=pos, DE=src, C=len)` to RAM
-        // and immediately reloading them for `ldir; ret` with zero calls in between:
+        // Pattern M3 (#422.3, #426): Leaf `ldir` wrapper spilling `(A=pos, DE=src, C=len)` to RAM
+        // and immediately reloading them for `ldir; ret` with zero calls in between (in either
+        // reload order: `pos` then `src`, or `src` then `pos`):
         //   ld (m_pos), a; ld (m_src), de; ld l, c; ld h, 0x00; ld (m_len), hl;
-        //   ld a, h; or l; ret z; ld a, (m_pos); ld d, 0xHH; ld e, a;
-        //   ld hl, (m_src); ld bc, (m_len); ldir; ret
+        //   ld a, h; or l; ret z;
+        //   { ld a, (m_pos); ld d, 0xHH; ld e, a; ld hl, (m_src)
+        //   | ld hl, (m_src); ld a, (m_pos); ld d, 0xHH; ld e, a };
+        //   ld bc, (m_len); ldir; ret
         //   -> ld b, 0x00; ld l, a; ld a, c; or a; ret z; ld h, 0xHH; ex de, hl; ldir; ret (14 B!)
         if let Some((m_pos, "a")) = parse_ld_pair(&out[i])
             && m_pos.starts_with("(__aun_ram")
@@ -816,14 +819,30 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && let Some(i7) = next_real_idx(&out, i6 + 1)
             && is_trimmed_inst(&out[i7], "ret z")
             && let Some(i8) = next_real_idx(&out, i7 + 1)
-            && parse_ld_pair(&out[i8]) == Some(("a", m_pos))
             && let Some(i9) = next_real_idx(&out, i8 + 1)
-            && let Some(("d", hi_imm)) = parse_ld_pair(&out[i9])
-            && parse_u8_imm(hi_imm).is_some()
             && let Some(i10) = next_real_idx(&out, i9 + 1)
-            && parse_ld_pair(&out[i10]) == Some(("e", "a"))
             && let Some(i11) = next_real_idx(&out, i10 + 1)
-            && parse_ld_pair(&out[i11]) == Some(("hl", m_src))
+            && let Some(hi_imm) = (|| {
+                // Order A: `ld a, (m_pos); ld d, 0xHH; ld e, a; ld hl, (m_src)`
+                if parse_ld_pair(&out[i8]) == Some(("a", m_pos))
+                    && let Some(("d", hi)) = parse_ld_pair(&out[i9])
+                    && parse_u8_imm(hi).is_some()
+                    && parse_ld_pair(&out[i10]) == Some(("e", "a"))
+                    && parse_ld_pair(&out[i11]) == Some(("hl", m_src))
+                {
+                    return Some(hi);
+                }
+                // Order B (#426): `ld hl, (m_src); ld a, (m_pos); ld d, 0xHH; ld e, a`
+                if parse_ld_pair(&out[i8]) == Some(("hl", m_src))
+                    && parse_ld_pair(&out[i9]) == Some(("a", m_pos))
+                    && let Some(("d", hi)) = parse_ld_pair(&out[i10])
+                    && parse_u8_imm(hi).is_some()
+                    && parse_ld_pair(&out[i11]) == Some(("e", "a"))
+                {
+                    return Some(hi);
+                }
+                None
+            })()
             && let Some(i12) = next_real_idx(&out, i11 + 1)
             && parse_ld_pair(&out[i12]) == Some(("bc", m_len))
             && let Some(i13) = next_real_idx(&out, i12 + 1)
@@ -1036,18 +1055,101 @@ fn inst_touches_reg_e_or_d(t: &str, reg: char) -> bool {
     false
 }
 
+fn inst_overwrites_a_without_reading(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    let code = low.split(';').next().unwrap_or("").trim();
+    if code.is_empty() || code.ends_with(':') {
+        return false;
+    }
+    if code == "xor a" {
+        return true;
+    }
+    if let Some(("a", src)) = parse_ld_pair(line) {
+        return !src.eq_ignore_ascii_case("a");
+    }
+    false
+}
+
+fn reg_a_dead_at_idx(out: &[String], start: usize, fn_e: usize) -> bool {
+    let mut k = start;
+    while k < fn_e {
+        let low = out[k].to_ascii_lowercase();
+        let code = low.split(';').next().unwrap_or("").trim();
+        if code.is_empty() || code == DELETED_LINE.trim() || code.ends_with(':') {
+            k += 1;
+            continue;
+        }
+        if inst_overwrites_a_without_reading(&out[k]) {
+            return true;
+        }
+        let op = code.split_whitespace().next().unwrap_or("");
+        if op == "ret" {
+            if let Some(live_part) = low.split("@live=").nth(1) {
+                return !live_part
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == "a" || tok == "af");
+            }
+            return false;
+        }
+        // Any instruction that might read A or branch conservatively stops the scan.
+        let args = code.strip_prefix(op).unwrap_or("").trim();
+        let reads_a = matches!(
+            op,
+            "and"
+                | "or"
+                | "xor"
+                | "cp"
+                | "add"
+                | "adc"
+                | "sub"
+                | "sbc"
+                | "inc"
+                | "dec"
+                | "rla"
+                | "rra"
+                | "rlca"
+                | "rrca"
+                | "cpl"
+                | "neg"
+                | "daa"
+                | "call"
+                | "jp"
+                | "jr"
+                | "djnz"
+                | "rst"
+                | "out"
+                | "push"
+        ) || args
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == "a" || tok == "af");
+        if reads_a {
+            return false;
+        }
+        k += 1;
+    }
+    false
+}
+
 fn promote_late_dead_reg_u8_reads(
     out: &mut [String],
     insertions: &mut Vec<(usize, Vec<String>)>,
 ) -> bool {
     let mut fn_bounds: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
+    let mut cur_name: Option<String> = None;
     for (idx, line) in out.iter().enumerate() {
         if is_top_level_fn_label(line) {
-            if let Some(s) = cur_start {
-                fn_bounds.push((s, idx));
+            let lbl = line.trim().trim_end_matches(':');
+            let is_intra = cur_name
+                .as_deref()
+                .is_some_and(|fn_n| super::is_intra_fn_label(lbl, Some(fn_n)));
+            if !is_intra {
+                if let Some(s) = cur_start {
+                    fn_bounds.push((s, idx));
+                }
+                cur_start = Some(idx);
+                cur_name = Some(lbl.to_string());
             }
-            cur_start = Some(idx);
         }
     }
     if let Some(s) = cur_start {
@@ -1087,43 +1189,51 @@ fn promote_late_dead_reg_u8_reads(
                 continue;
             }
             let first = reads[0];
-            // Check no jump in `[fn_s..first)` jumps past `first` into `(first..fn_e]`, and
-            // no jump in `[first..fn_e)` jumps back before `first`.
+            let last_read = *reads.last().unwrap();
+            // Compute the latest `cache_pos <= first` that dominates all reads (#410.1, #428):
+            // pull `cache_pos` backward over any jump `[fn_s..cache_pos)` that lands inside
+            // `(cache_pos..=last_read]` or any jump `[cache_pos..fn_e)` that jumps before `cache_pos`.
+            let mut cache_pos = first;
             let mut cfg_ok = true;
-            for (idx, line) in out.iter().enumerate().take(fn_e).skip(fn_s) {
-                let code = line.split(';').next().unwrap_or("").trim();
-                let target = if let Some(rest) = code.strip_prefix("jr ") {
-                    rest.rsplit(',').next().map(str::trim)
-                } else if let Some(rest) = code.strip_prefix("jp ") {
-                    rest.rsplit(',').next().map(str::trim)
-                } else {
-                    None
-                };
-                if let Some(lbl) = target {
-                    if let Some(&tidx) = label_idx.get(lbl) {
-                        if idx < first && tidx > first {
+            for _ in 0..16 {
+                let mut pulled = cache_pos;
+                for (idx, line) in out.iter().enumerate().take(fn_e).skip(fn_s) {
+                    let code = line.split(';').next().unwrap_or("").trim();
+                    let target = if let Some(rest) = code.strip_prefix("jr ") {
+                        rest.rsplit(',').next().map(str::trim)
+                    } else if let Some(rest) = code.strip_prefix("jp ") {
+                        rest.rsplit(',').next().map(str::trim)
+                    } else {
+                        code.strip_prefix("djnz ").map(str::trim)
+                    };
+                    if let Some(lbl) = target {
+                        if let Some(&tidx) = label_idx.get(lbl) {
+                            if idx < pulled && tidx > pulled && tidx <= last_read {
+                                pulled = idx;
+                            }
+                            if idx >= pulled && tidx < pulled {
+                                pulled = tidx;
+                            }
+                        } else if idx >= pulled {
+                            // External tail-call jump inside suffix: may read D/E as arguments.
                             cfg_ok = false;
                             break;
                         }
-                        if idx >= first && tidx < first {
-                            cfg_ok = false;
-                            break;
-                        }
-                    } else if idx >= first {
-                        // External tail-call jump inside suffix: may read D/E as arguments.
+                    }
+                    if idx >= pulled && line.contains("__aun_asm_") {
                         cfg_ok = false;
                         break;
                     }
                 }
-                if idx >= first && line.contains("__aun_asm_") {
-                    cfg_ok = false;
+                if !cfg_ok || pulled == cache_pos {
                     break;
                 }
+                cache_pos = pulled;
             }
-            if !cfg_ok {
+            if !cfg_ok || cache_pos <= fn_s {
                 continue;
             }
-            // Verify `mem` is never written or address-taken anywhere in `[first..fn_e]`.
+            // Verify `mem` is never written in `[cache_pos..fn_e)` or address-taken anywhere.
             let raw_sym = &mem[1..mem.len() - 1];
             let mem_modified_or_escaped = out[fn_s..fn_e].iter().enumerate().any(|(off, line)| {
                 let idx = fn_s + off;
@@ -1131,7 +1241,7 @@ fn promote_late_dead_reg_u8_reads(
                 if code.contains(raw_sym) && !code.contains(&mem) {
                     return true;
                 }
-                if idx >= first
+                if idx >= cache_pos
                     && let Some((dst, _)) = parse_ld_pair(line)
                     && dst == mem
                 {
@@ -1142,11 +1252,11 @@ fn promote_late_dead_reg_u8_reads(
             if mem_modified_or_escaped {
                 continue;
             }
-            // Pick a completely dead register (`e` or `d`) across `[first..fn_e)`.
+            // Pick a completely dead register (`e` or `d`) across `[cache_pos..fn_e)`.
             let mut chosen: Option<(usize, char)> = None;
             for (ri, rch) in [(0, 'e'), (1, 'd')] {
                 if !used_regs[ri]
-                    && !out[first..fn_e]
+                    && !out[cache_pos..fn_e]
                         .iter()
                         .any(|l| inst_touches_reg_e_or_d(l, rch))
                 {
@@ -1157,12 +1267,135 @@ fn promote_late_dead_reg_u8_reads(
             let Some((ri, rch)) = chosen else {
                 continue;
             };
-            used_regs[ri] = true;
-            insertions.push((first, vec![format!("    ld {rch}, a")]));
-            for &ridx in &reads[1..] {
-                out[ridx] = format!("    ld a, {rch}");
+            if cache_pos == first {
+                used_regs[ri] = true;
+                insertions.push((first, vec![format!("    ld {rch}, a")]));
+                for &ridx in &reads[1..] {
+                    out[ridx] = format!("    ld a, {rch}");
+                }
+                any_changed = true;
+            } else {
+                // #428: Find a safe point at or just before `cache_pos` (same basic block) where
+                // `A` is dead (so `ld a, (mem); ld {rch}, a` preserves all live registers & flags),
+                // or right after `ld (mem), a` (where `A` already holds `mem`, needing only `ld {rch}, a`).
+                let mut hoist_site: Option<(usize, Vec<String>)> = None;
+                let mut probe = cache_pos;
+                while probe > fn_s {
+                    if out[probe].trim().ends_with(':') {
+                        if reg_a_dead_at_idx(out, probe + 1, fn_e) {
+                            hoist_site = Some((
+                                probe,
+                                vec![format!("    ld a, {mem}"), format!("    ld {rch}, a")],
+                            ));
+                        }
+                        break;
+                    }
+                    if reg_a_dead_at_idx(out, probe, fn_e) {
+                        hoist_site = Some((
+                            probe - 1,
+                            vec![format!("    ld a, {mem}"), format!("    ld {rch}, a")],
+                        ));
+                        break;
+                    }
+                    let prev = probe - 1;
+                    if prev > fn_s
+                        && parse_ld_pair(&out[prev]) == Some((mem.as_str(), "a"))
+                        && !inst_touches_reg_e_or_d(&out[prev], rch)
+                    {
+                        hoist_site = Some((prev, vec![format!("    ld {rch}, a")]));
+                        break;
+                    }
+                    if prev <= fn_s
+                        || out[prev].trim().ends_with(':')
+                        || inst_touches_reg_e_or_d(&out[prev], rch)
+                    {
+                        break;
+                    }
+                    let pcode = out[prev].split(';').next().unwrap_or("").trim();
+                    if pcode.starts_with("jr ")
+                        || pcode.starts_with("jp ")
+                        || pcode.starts_with("ret")
+                    {
+                        break;
+                    }
+                    probe = prev;
+                }
+                let Some((ins_after, ins_lines)) = hoist_site else {
+                    continue;
+                };
+                used_regs[ri] = true;
+                insertions.push((ins_after, ins_lines));
+                for &ridx in reads {
+                    out[ridx] = format!("    ld a, {rch}");
+                }
+                any_changed = true;
             }
-            any_changed = true;
+            // Fold `ld a, {rch}; and (1<<bit); jr/jp/ret z|nz` -> `bit {bit}, {rch}` (-1 B each)
+            // whenever `A` is dead on both fallthrough and branch target.
+            for &ridx in reads {
+                if out[ridx].trim() != format!("ld a, {rch}") {
+                    continue;
+                }
+                let Some(i_and) = next_real_idx(out, ridx + 1) else {
+                    continue;
+                };
+                if i_and >= fn_e {
+                    continue;
+                }
+                let and_code = out[i_and].split(';').next().unwrap_or("").trim();
+                let Some(mask_s) = and_code.strip_prefix("and ") else {
+                    continue;
+                };
+                let Some((mask, _)) = parse_u8_imm(mask_s.trim()) else {
+                    continue;
+                };
+                if mask.count_ones() != 1 {
+                    continue;
+                }
+                let Some(i_br) = next_real_idx(out, i_and + 1) else {
+                    continue;
+                };
+                if i_br >= fn_e {
+                    continue;
+                }
+                let br_code = out[i_br].split(';').next().unwrap_or("").trim();
+                let br_target: Option<Option<&str>> =
+                    if let Some(rest) = br_code.strip_prefix("jr z,") {
+                        Some(Some(rest.trim()))
+                    } else if let Some(rest) = br_code.strip_prefix("jr nz,") {
+                        Some(Some(rest.trim()))
+                    } else if let Some(rest) = br_code.strip_prefix("jp z,") {
+                        Some(Some(rest.trim()))
+                    } else if let Some(rest) = br_code.strip_prefix("jp nz,") {
+                        Some(Some(rest.trim()))
+                    } else if br_code == "ret z" || br_code == "ret nz" {
+                        Some(None)
+                    } else {
+                        None
+                    };
+                let Some(target_opt) = br_target else {
+                    continue;
+                };
+                let fall_dead = reg_a_dead_at_idx(out, i_br + 1, fn_e);
+                let target_dead = match target_opt {
+                    None => {
+                        let low = out[i_br].to_ascii_lowercase();
+                        low.split("@live=").nth(1).is_some_and(|lp| {
+                            !lp.split(|c: char| !c.is_ascii_alphanumeric())
+                                .any(|tok| tok == "a" || tok == "af")
+                        })
+                    }
+                    Some(lbl) => label_idx
+                        .get(lbl)
+                        .is_some_and(|&tidx| reg_a_dead_at_idx(out, tidx + 1, fn_e)),
+                };
+                if fall_dead && target_dead {
+                    let bit = mask.trailing_zeros();
+                    out[ridx] = DELETED_LINE.to_string();
+                    out[i_and] = format!("    bit {bit}, {rch}");
+                    any_changed = true;
+                }
+            }
         }
     }
     any_changed
@@ -1537,6 +1770,145 @@ pub fn main() -> u8 {
         assert!(
             !fn_asm.contains("call __aun_udiv16") && !fn_asm.contains("call __aun_mul16"),
             "issue #417: expected no separate div or multiply for remainder:\n{fn_asm}"
+        );
+    }
+
+    #[test]
+    fn issues426_427_428_ldir_tail_loop_and_multi_block_joy_bit_cache() {
+        // #426: exact 32 B hud_put_str (src loaded before pos) collapses to 14 B with zero spills!
+        let asm426 = "\
+hud_put_str:
+    ld (__aun_ram + 556), a
+    ld (__aun_ram + 554), de
+    ld l, c
+    ld h, 0x00
+    ld (__aun_ram + 557), hl
+    ld a, h
+    or l
+    ret z
+    ld hl, (__aun_ram + 554)
+    ld a, (__aun_ram + 556)
+    ld d, 0xF1
+    ld e, a
+    ld bc, (__aun_ram + 557)
+    ldir
+    ret ; @live=
+";
+        let opt426 = optimize_asm(asm426);
+        assert!(
+            !opt426.contains("__aun_ram")
+                && opt426.contains("ld b, 0x00")
+                && opt426.contains("ld h, 0xF1")
+                && opt426.contains("ex de, hl")
+                && opt426.contains("ldir"),
+            "issue #426: expected zero-spill 14 B ldir:\n{opt426}"
+        );
+
+        // #427.2: identical multi-block carry loops (bb33 and bb11) merge via jr/jp!
+        let asm427 = "\
+hud_score_digits_add_u16:
+    or a
+    jr z, hud_score_digits_add_u16_bb10
+    ld b, 0x04
+hud_score_digits_add_u16_bb33:
+    ld a, (ix + 0)
+    add a, c
+    cp 0x0A
+    jr c, hud_score_digits_add_u16_bb34
+    sub 0x0A
+    ld c, 0x01
+    jr hud_score_digits_add_u16_bb35
+hud_score_digits_add_u16_bb34:
+    ld c, 0x00
+hud_score_digits_add_u16_bb35:
+    ld (ix + 0), a
+    dec ix
+    djnz hud_score_digits_add_u16_bb33
+    pop ix
+    ret ; @live=
+hud_score_digits_add_u16_bb10:
+    ld b, 0x08
+hud_score_digits_add_u16_bb11:
+    ld a, (ix + 0)
+    add a, c
+    cp 0x0A
+    jr c, hud_score_digits_add_u16_bb12
+    sub 0x0A
+    ld c, 0x01
+    jr hud_score_digits_add_u16_bb13
+hud_score_digits_add_u16_bb12:
+    ld c, 0x00
+hud_score_digits_add_u16_bb13:
+    ld (ix + 0), a
+    dec ix
+    djnz hud_score_digits_add_u16_bb11
+    pop ix
+    ret ; @live=
+";
+        let opt427 = optimize_asm(asm427);
+        assert_eq!(
+            opt427.matches("djnz ").count(),
+            1,
+            "issue #427.2: expected identical carry loops bb33/bb11 merged into a single loop:\n{opt427}"
+        );
+
+        // #428: multi-block if-else chain caches joy in dead E and folds 6x `bit N, e`!
+        let asm428 = "\
+_hud_poll_controls:
+    ld (__aun_ram + 556), a
+    call _read_pad
+    ld a, (0xF000)
+    or a
+    jr z, _hud_poll_controls_bb2
+    ld a, (__aun_ram + 556)
+    and 0x10
+    jr nz, _hud_poll_controls_bb9
+_hud_poll_controls_bb2:
+    ld a, (0xF001)
+    ld (0xF002), a
+    ld a, (__aun_ram + 556)
+    and 0x20
+    jr nz, _hud_poll_controls_bb9
+_hud_poll_controls_bb3:
+    ld a, (0xF003)
+    ld (0xF004), a
+    ld a, (__aun_ram + 556)
+    and 0x01
+    jr nz, _hud_poll_controls_bb9
+_hud_poll_controls_bb4:
+    ld a, (0xF005)
+    ld (0xF006), a
+    ld a, (__aun_ram + 556)
+    and 0x02
+    jr nz, _hud_poll_controls_bb9
+_hud_poll_controls_bb5:
+    ld a, (0xF007)
+    ld (0xF008), a
+    ld a, (__aun_ram + 556)
+    and 0x04
+    jr nz, _hud_poll_controls_bb9
+_hud_poll_controls_bb6:
+    ld a, (0xF009)
+    ld (0xF00A), a
+    ld a, (__aun_ram + 556)
+    and 0x08
+    jr nz, _hud_poll_controls_bb9
+    xor a
+    ret ; @live=a
+_hud_poll_controls_bb9:
+    ld a, 0x01
+    ret ; @live=a
+";
+        let opt428 = optimize_asm(asm428);
+        assert_eq!(
+            opt428.matches("ld a, (__aun_ram + 556)").count(),
+            1,
+            "issue #428: expected joy loaded only once from __aun_ram + 556:\n{opt428}"
+        );
+        assert_eq!(
+            opt428.matches("bit ").count(),
+            6,
+            "issue #428: expected all 6 bit tests lowered to `bit N, e`:\n{opt428}"
         );
     }
 }
