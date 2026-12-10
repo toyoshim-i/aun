@@ -7,11 +7,11 @@
 use super::buffer::LineBuffer;
 use crate::lir::LirLine;
 
-fn is_trimmed_inst(line: &str, expected: &str) -> bool {
+pub(super) fn is_trimmed_inst(line: &str, expected: &str) -> bool {
     line.trim().eq_ignore_ascii_case(expected)
 }
 
-fn parse_cond_jump(line: &str) -> Option<(&str, &str, &str)> {
+pub(super) fn parse_cond_jump(line: &str) -> Option<(&str, &str, &str)> {
     let t = line.trim();
     let (mn, rest) = t.split_once(' ')?;
     if !matches!(mn, "jr" | "jp") {
@@ -27,7 +27,7 @@ fn parse_cond_jump(line: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
-fn parse_uncond_jump(line: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_uncond_jump(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     let (mn, rest) = t.split_once(' ')?;
     if !matches!(mn, "jr" | "jp") || rest.contains(',') {
@@ -41,7 +41,7 @@ fn parse_uncond_jump(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_label(line: &str) -> Option<&str> {
+pub(super) fn parse_label(line: &str) -> Option<&str> {
     let t = line.trim();
     if t.ends_with(':') && !t.ends_with("::") && !t.contains(' ') {
         Some(&t[..t.len() - 1])
@@ -50,7 +50,7 @@ fn parse_label(line: &str) -> Option<&str> {
     }
 }
 
-const DELETED_LINE: &str = "\0";
+pub(super) const DELETED_LINE: &str = "\0";
 
 /// Collapses BCD equality/inequality compare tails that materialize `0/1` into `A` and
 /// immediately test `or a; jr/jp nz|z, target` into a direct branch from the compare loop (#306).
@@ -200,11 +200,11 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
     )
 }
 
-fn is_gpr8(s: &str) -> bool {
+pub(super) fn is_gpr8(s: &str) -> bool {
     matches!(s, "b" | "c" | "d" | "e" | "h" | "l")
 }
 
-fn parse_u8_imm(s: &str) -> Option<(u8, bool)> {
+pub(super) fn parse_u8_imm(s: &str) -> Option<(u8, bool)> {
     let t = s.trim();
     let (has_hash, body) = match t.strip_prefix('#') {
         Some(b) => (true, b.trim()),
@@ -224,7 +224,7 @@ fn parse_u8_imm(s: &str) -> Option<(u8, bool)> {
     }
 }
 
-fn parse_ld_pair(line: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_ld_pair(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     let rest = t.strip_prefix("ld ")?;
     let (dst, src) = rest.split_once(',')?;
@@ -242,7 +242,7 @@ fn pair_for_reg(r: &str) -> &'static str {
 
 /// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
 /// definitely overwritten before any read starting at `start_idx`.
-fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
+pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
     is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, true, false)
 }
@@ -554,7 +554,7 @@ fn parse_annot_reg_list<'a>(comment: &'a str, key: &str) -> Option<Vec<&'a str>>
     Some(token.split(',').filter(|s| !s.is_empty()).collect())
 }
 
-fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
+pub(super) fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
     is_reg8_dead_forward(lines, start_idx, "h") && is_reg8_dead_forward(lines, start_idx, "l")
 }
 
@@ -660,7 +660,7 @@ fn next_flag_consumer_is_z_only(lines: &[String], start_idx: usize) -> bool {
     false
 }
 
-fn find_label_idx(lines: &[String], lbl: &str) -> Option<usize> {
+pub(super) fn find_label_idx(lines: &[String], lbl: &str) -> Option<usize> {
     lines.iter().position(|l| parse_label(l) == Some(lbl))
 }
 
@@ -1417,16 +1417,34 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
                 hi = seq_end;
                 continue;
             }
-            // Variant B (#403.1): `#[align(256)]` page-aligned `ld l, a; ld h, <HI>` (`HI != 0`).
-            let page_end = next_k + 2;
-            if page_end <= n
-                && (next_k..page_end).all(|k| out[k] != DELETED_LINE)
+            // Variant B (#403.1, #409.3): `#[align(256)]` page-aligned `ld l, a; [ld h, <HI>]` (`HI != 0`).
+            // Also handles the case where `reg_cache` already removed the redundant `ld h, <HI>`
+            // when `hl_idx` already tracks the same page.
+            let has_explicit_h = next_k + 2 <= n
+                && out[next_k] != DELETED_LINE
+                && out[next_k + 1] != DELETED_LINE
                 && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
-                && let Some(("h", h_imm)) = parse_ld_pair(&out[next_k + 1])
-                && parse_u8_imm(h_imm).is_some_and(|(v, _)| v != 0)
-            {
+                && parse_ld_pair(&out[next_k + 1]).is_some_and(|(lhs, rhs)| {
+                    lhs == "h" && parse_u8_imm(rhs).is_some_and(|(v, _)| v != 0)
+                });
+            let has_implicit_h = !has_explicit_h
+                && next_k < n
+                && out[next_k] != DELETED_LINE
+                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
+                && matches!(hl_idx, Some((_, _, _, true)));
+            if has_explicit_h || has_implicit_h {
+                let page_end = if has_explicit_h {
+                    next_k + 2
+                } else {
+                    next_k + 1
+                };
                 let idx_s = idx_src.to_string();
-                let base_s = format!("PAGE:{h_imm}");
+                let base_s = if has_explicit_h {
+                    let (_, h_imm) = parse_ld_pair(&out[next_k + 1]).unwrap();
+                    format!("PAGE:{h_imm}")
+                } else {
+                    hl_idx.as_ref().unwrap().0.clone()
+                };
                 if let Some((ref prev_base, ref prev_idx, prev_off, true)) = hl_idx
                     && prev_base == &base_s
                     && prev_idx == &idx_s
@@ -1447,9 +1465,29 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
                 hi = page_end;
                 continue;
             }
+        } else if hi + 1 < n
+            && out[hi + 1] != DELETED_LINE
+            && let Some(("l", idx_reg)) = parse_ld_pair(&out[hi])
+            && is_gpr8(idx_reg)
+            && idx_reg != "a"
+            && let Some(("h", h_imm)) = parse_ld_pair(&out[hi + 1])
+            && parse_u8_imm(h_imm).is_some_and(|(v, _)| v != 0)
+        {
+            hl_idx = Some((format!("PAGE:{h_imm}"), idx_reg.to_string(), 0, true));
+            hi += 2;
+            continue;
         }
         // Invalidate `hl_idx` if `HL` or `idx_src` is clobbered, or at any control-flow barrier.
-        if let Some((_, ref idx_s, _, _)) = hl_idx {
+        if let Some((ref base_s, ref idx_s, prev_off, is_page)) = hl_idx.clone() {
+            if (is_page && th == "inc l") || (!is_page && th == "inc hl") {
+                if prev_off < 255 {
+                    hl_idx = Some((base_s.clone(), idx_s.clone(), prev_off + 1, is_page));
+                } else {
+                    hl_idx = None;
+                }
+                hi += 1;
+                continue;
+            }
             let kills_hl = line_touches_hl_or_barrier(th)
                 && !matches!(
                     parse_ld_pair(&out[hi]),
@@ -1513,7 +1551,7 @@ fn is_static_mem_overwritten_in_block(lines: &[String], start_idx: usize, mem: &
     false
 }
 
-fn parse_u16_lit(s: &str) -> Option<u16> {
+pub(super) fn parse_u16_lit(s: &str) -> Option<u16> {
     let raw = s.trim().strip_prefix('#').unwrap_or(s.trim());
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         u16::from_str_radix(hex, 16).ok()

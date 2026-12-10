@@ -746,6 +746,44 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    /// Matches unsigned 32-bit comparisons whose boundary lies on a 65536-element boundary,
+    /// so the result depends solely on the high 16-bit word (#407):
+    /// - `x <= 0xFFFF` / `x < 0x10000` -> `hi == 0` (`want_lt = true, hi_k = 1`)
+    /// - `x > 0xFFFF` / `x >= 0x10000` -> `hi != 0` (`want_lt = false, hi_k = 1`)
+    /// - general `x < (K << 16)` / `x <= ((K << 16) - 1)` -> `hi < K`
+    pub(super) fn match_unsigned_u32_high_word_cmp(
+        &self,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<(ValueId, bool, u16)> {
+        let (norm_op, var_v, c_raw) =
+            if self.const_vals.contains_key(&lhs) && !self.const_vals.contains_key(&rhs) {
+                let flipped = match op {
+                    IrBinOp::Eq => IrBinOp::Eq,
+                    IrBinOp::Ne => IrBinOp::Ne,
+                    IrBinOp::Lt => IrBinOp::Gt,
+                    IrBinOp::Le => IrBinOp::Ge,
+                    IrBinOp::Gt => IrBinOp::Lt,
+                    IrBinOp::Ge => IrBinOp::Le,
+                    _ => return None,
+                };
+                (flipped, rhs, *self.const_vals.get(&lhs)?)
+            } else {
+                (op, lhs, *self.const_vals.get(&rhs)?)
+            };
+        let c_u32 = u32::try_from(c_raw).ok()?;
+        match norm_op {
+            IrBinOp::Lt | IrBinOp::Ge if c_u32 & 0xFFFF == 0 && c_u32 != 0 => {
+                Some((var_v, norm_op == IrBinOp::Lt, (c_u32 >> 16) as u16))
+            }
+            IrBinOp::Le | IrBinOp::Gt if c_u32 & 0xFFFF == 0xFFFF && c_u32 != 0xFFFF_FFFF => {
+                Some((var_v, norm_op == IrBinOp::Le, ((c_u32 >> 16) + 1) as u16))
+            }
+            _ => None,
+        }
+    }
+
     fn emit_load_high_byte_to_a(&mut self, var_v: ValueId) {
         if let Some(&cv) = self.const_vals.get(&var_v) {
             let hb = ((cv as u16) >> 8) as u8;
@@ -1455,8 +1493,26 @@ impl<'a> EmitCtx<'a> {
             }
         }
 
-        // Fast idiom 2b: 32-bit `x == 0` / `x != 0`, or unsigned `x > 0` / `x <= 0`
+        // Fast idiom 2b: 32-bit `x == 0` / `x != 0`, or unsigned `x > 0` / `x <= 0`,
+        // and unsigned 32-bit high-word boundary compares like `x <= 0xFFFF` -> `hi == 0` (#407).
         if sz == 4 {
+            if !signed
+                && let Some((var_v, want_lt, hi_k)) =
+                    self.match_unsigned_u32_high_word_cmp(op, lhs, rhs)
+            {
+                self.emit_load_word32(var_v, true, "hl", false);
+                if hi_k == 1 {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                    emit_branch_cc(if want_lt { "z" } else { "nz" }, self.asm);
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&hi_k)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    emit_branch_cc(if want_lt { "c" } else { "nc" }, self.asm);
+                }
+                return;
+            }
             let zero_target = if self.const_vals.get(&rhs) == Some(&0)
                 && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
                     || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))

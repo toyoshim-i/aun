@@ -99,20 +99,85 @@ fn mark_global_write(
     }
 }
 
+fn type_contains_ptr(ty: &IrType, structs: &[crate::StructDef]) -> bool {
+    match ty {
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::Slice { .. } => true,
+        IrType::Array { elem, .. } => type_contains_ptr(elem, structs),
+        IrType::Struct(sid) => structs
+            .get(*sid as usize)
+            .is_some_and(|s| s.fields.iter().any(|f| type_contains_ptr(&f.1, structs))),
+        _ => false,
+    }
+}
+
 /// Computes which globals have their address escape (passed as a call/extern argument,
-/// stored into memory/locals, returned, cast to integer, or exposed via extern/fixed/export/volatile).
+/// stored into memory/locals, returned, cast to integer, or aliased by overlapping fixed
+/// addresses / volatile / IRQ ownership).
 /// A global with `escapes == false` cannot be aliased by an unknown-pointer `StorePtr` in pure
-/// Aun functions (e.g., `put_str` / `tvram_flush` writing through a slice/TVRAM pointer) (#347).
+/// Aun functions (e.g., `put_str` / `tvram_flush` writing through a slice/TVRAM pointer) (#347, #406).
 fn compute_global_addr_escapes(program: &IrProgram) -> Vec<bool> {
+    // If any pure Aun code forges a pointer via Cast, or any non-private global holds a pointer
+    // that external code could have initialized to a fixed/extern/exported global, conservatively
+    // treat all non-private globals as escaping.
+    let any_ptr_cast = program.functions.iter().any(|f| {
+        f.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    IrInst::Cast {
+                        to_ty: IrType::Ref { .. }
+                            | IrType::VolatileRef { .. }
+                            | IrType::Slice { .. },
+                        ..
+                    }
+                )
+            })
+        })
+    });
+    let any_non_priv_ptr_global = program.globals.iter().any(|g| {
+        (g.is_extern
+            || g.is_pub
+            || g.fixed_addr.is_some()
+            || g.export_name.is_some()
+            || g.export_asm_layout.is_some())
+            && type_contains_ptr(&g.ty, &program.structs)
+    });
+
+    // Check for overlapping fixed_addr globals: if two fixed_addr globals overlap, both escape.
+    let fixed_ranges: Vec<(usize, u32, u32)> = program
+        .globals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let start = g.fixed_addr?;
+            let sz = u32::from(program.type_size(&g.ty).max(1));
+            Some((i, start, start.saturating_add(sz)))
+        })
+        .collect();
+    let mut fixed_overlaps = vec![false; program.globals.len()];
+    for idx_a in 0..fixed_ranges.len() {
+        let (ga, sa, ea) = fixed_ranges[idx_a];
+        for &(gb, sb, eb) in &fixed_ranges[idx_a + 1..] {
+            if sa < eb && sb < ea {
+                fixed_overlaps[ga] = true;
+                fixed_overlaps[gb] = true;
+            }
+        }
+    }
+
     let mut escapes: Vec<bool> = program
         .globals
         .iter()
-        .map(|g| {
-            g.is_extern
-                || g.volatile
+        .enumerate()
+        .map(|(i, g)| {
+            let non_priv = g.is_extern
                 || g.fixed_addr.is_some()
                 || g.export_name.is_some()
-                || g.export_asm_layout.is_some()
+                || g.export_asm_layout.is_some();
+            g.volatile
+                || g.owned_by_irq.is_some()
+                || fixed_overlaps[i]
+                || (non_priv && (any_ptr_cast || any_non_priv_ptr_global))
         })
         .collect();
 
@@ -477,7 +542,11 @@ pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) ->
     let (fn_may_write, fn_may_write_any_all, fn_may_write_any_ptr, fn_may_write_any_public) =
         compute_global_mod_ref(program);
     let global_addr_escapes = compute_global_addr_escapes(program);
-    let global_is_volatile: Vec<bool> = program.globals.iter().map(|g| g.volatile).collect();
+    let global_is_volatile: Vec<bool> = program
+        .globals
+        .iter()
+        .map(|g| g.volatile || g.owned_by_irq.is_some())
+        .collect();
     let global_is_mutable: Vec<bool> = program.globals.iter().map(|g| g.mutable).collect();
     let global_is_private: Vec<bool> = program
         .globals
@@ -511,8 +580,12 @@ pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) ->
         if func.blocks.len() < 2 {
             continue;
         }
-        if rematerialize_in_fn(func, &env) {
-            any_changed = true;
+        for _ in 0..3 {
+            if rematerialize_in_fn(func, &env) {
+                any_changed = true;
+            } else {
+                break;
+            }
         }
     }
     any_changed
@@ -1520,6 +1593,110 @@ mod tests {
         assert!(
             rematerialize_unmodified_global_locals(&mut prog),
             "issue #347: non-escaping global should rematerialize across callee unknown-pointer store"
+        );
+    }
+
+    #[test]
+    fn issue406_rematerializes_fixed_addr_global_across_pure_callee_ptr_store() {
+        let mut prog = IrProgram::default();
+        let mut g_time = make_u8_global("G_TIME");
+        g_time.fixed_addr = Some(0xEC8C);
+        prog.globals.push(g_time);
+
+        // Pure Aun callee writing through a pointer param (e.g. hud_put_2d writing to TVRAM).
+        let mut callee = make_fn(0, "hud_put_2d", IrType::Unit);
+        callee.param_count = 1;
+        callee.locals.push(LocalSlot {
+            id: 0,
+            name: "dst".into(),
+            ty: IrType::Ref {
+                inner: Box::new(IrType::Int(IntType::U8)),
+                mutable: true,
+            },
+            mutable: false,
+        });
+        callee.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: IrType::Ref {
+                        inner: Box::new(IrType::Int(IntType::U8)),
+                        mutable: true,
+                    },
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    val: 0x30,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+            ],
+            term: Terminator::Return(None),
+        });
+        callee.next_val = 2;
+        prog.functions.push(callee);
+
+        let mut caller = make_fn(1, "hud_update_time", IrType::Int(IntType::U8));
+        caller.locals.push(LocalSlot {
+            id: 0,
+            name: "t".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        caller.locals.push(LocalSlot {
+            id: 1,
+            name: "buf".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: true,
+        });
+        caller.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        caller.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::AddrLocal { dst: 2, slot: 1 },
+                IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![2],
+                },
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Return(Some(3)),
+        });
+        caller.next_val = 4;
+        prog.functions.push(caller);
+
+        assert!(
+            rematerialize_unmodified_global_locals(&mut prog),
+            "issue #406: non-escaping fixed-addr global should rematerialize across pure callee ptr store"
         );
     }
 }

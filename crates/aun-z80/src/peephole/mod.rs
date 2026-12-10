@@ -20,6 +20,7 @@ mod index_copy;
 mod local;
 mod reg_cache;
 mod size_peep;
+mod size_peep_ext;
 mod spill;
 #[cfg(test)]
 mod tests;
@@ -147,7 +148,8 @@ fn optimize_lines(
         };
         let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3b);
         let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
-        let (next5, changed5) = optimize_cfg(&next4b);
+        let (next4c, changed4c) = size_peep_ext::optimize_z80_size_peepholes_ext(&next4b);
+        let (next5, changed5) = optimize_cfg(&next4c);
         lines = next5;
         if !changed1
             && !changed1a
@@ -162,6 +164,7 @@ fn optimize_lines(
             && !changed3b
             && !changed4
             && !changed4b
+            && !changed4c
             && !changed5
         {
             converged = true;

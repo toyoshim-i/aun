@@ -239,6 +239,7 @@ fn prepare_z80_mir<'a>(
     let excluded_for_hook = prep.excluded_private_fns.clone();
     let prepared =
         aun_ir::pipeline::prepare_with_hook(program, aun_ir::TargetArch::Z80, &prep, |prog| {
+            crate::loop_opt::optimize_z80_specific_mir(prog, is_release);
             if is_whole_program_bin
                 && analysis::internalize_whole_program_pub_fns(prog, &excluded_for_hook)
             {
@@ -246,7 +247,6 @@ fn prepare_z80_mir<'a>(
                 scfg.excluded_private_fns = excluded_for_hook.clone();
                 aun_ir::slice_params::split_slice_params(prog, &scfg);
             }
-            crate::loop_opt::optimize_z80_specific_mir(prog, is_release)
         });
     Ok((prepared, ext_idents))
 }

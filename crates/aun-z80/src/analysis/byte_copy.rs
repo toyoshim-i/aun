@@ -431,6 +431,7 @@ pub(crate) fn can_alias_ix_load(
                         (1, 1) | (1, 2) | (2, 1) | (2, 2) | (4, 1) | (4, 2) | (4, 4)
                     )
             }
+            IrInst::Call { .. } => true,
             IrInst::CallIndirect { addr, args, .. } => {
                 *addr == dst && !args.iter().any(|(a, _)| *a == dst)
             }

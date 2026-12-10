@@ -1,0 +1,618 @@
+//! Extended Z80 size & cross-block peepholes (#407, #409, #410).
+
+use super::buffer::LineBuffer;
+use super::size_peep::{
+    DELETED_LINE, find_label_idx, is_gpr8, is_hl_dead_forward, is_reg8_dead_forward,
+    is_trimmed_inst, parse_cond_jump, parse_label, parse_ld_pair, parse_u8_imm, parse_u16_lit,
+    parse_uncond_jump,
+};
+use crate::lir::LirLine;
+use std::collections::HashMap;
+
+fn next_real_idx(lines: &[String], mut i: usize) -> Option<usize> {
+    while i < lines.len() {
+        let l = &lines[i];
+        if l != DELETED_LINE {
+            let t = l.split(';').next().unwrap_or("").trim();
+            if !t.is_empty() {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_terminator(t: &str) -> bool {
+    t == "ret"
+        || t == "reti"
+        || t == "retn"
+        || t == "jp (hl)"
+        || t == "jp (ix)"
+        || t == "jp (iy)"
+        || parse_uncond_jump(t).is_some()
+}
+
+/// Counts incoming CFG edges (explicit jump/djnz references + fallthrough) for every label.
+fn count_label_preds(lines: &[String]) -> HashMap<String, usize> {
+    let mut preds: HashMap<String, usize> = HashMap::new();
+    let mut prev_falls_through = false;
+    for line in lines {
+        if line == DELETED_LINE {
+            continue;
+        }
+        let t = line.split(';').next().unwrap_or("").trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(lbl) = parse_label(t) {
+            if prev_falls_through {
+                *preds.entry(lbl.to_string()).or_default() += 1;
+            }
+            continue;
+        }
+        if let Some((_, _, tgt)) = parse_cond_jump(t) {
+            *preds.entry(tgt.to_string()).or_default() += 1;
+            prev_falls_through = true;
+        } else if let Some((_, tgt)) = parse_uncond_jump(t) {
+            *preds.entry(tgt.to_string()).or_default() += 1;
+            prev_falls_through = false;
+        } else if let Some(rest) = t.strip_prefix("djnz ") {
+            let tgt = rest.trim();
+            if !tgt.is_empty() {
+                *preds.entry(tgt.to_string()).or_default() += 1;
+            }
+            prev_falls_through = true;
+        } else if is_terminator(t) {
+            prev_falls_through = false;
+        } else {
+            // Conservatively count `call` or data references to labels as well so we never
+            // treat a called/table-referenced label as single-pred.
+            if let Some(rest) = t.strip_prefix("call ") {
+                let tgt = rest.split(',').next_back().unwrap_or("").trim();
+                if !tgt.is_empty() {
+                    *preds.entry(tgt.to_string()).or_default() += 2;
+                }
+            }
+            prev_falls_through = true;
+        }
+    }
+    preds
+}
+
+/// Counts explicit jump/branch references (excluding fallthrough) to each label.
+fn count_label_refs(lines: &[String]) -> HashMap<String, usize> {
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        if line == DELETED_LINE {
+            continue;
+        }
+        let t = line.split(';').next().unwrap_or("").trim();
+        if t.is_empty() || parse_label(t).is_some() {
+            continue;
+        }
+        if let Some((_, _, tgt)) = parse_cond_jump(t) {
+            *refs.entry(tgt.to_string()).or_default() += 1;
+        } else if let Some((_, tgt)) = parse_uncond_jump(t) {
+            *refs.entry(tgt.to_string()).or_default() += 1;
+        } else if let Some(rest) = t.strip_prefix("djnz ") {
+            let tgt = rest.trim();
+            if !tgt.is_empty() {
+                *refs.entry(tgt.to_string()).or_default() += 1;
+            }
+        }
+    }
+    refs
+}
+
+pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer, bool) {
+    let mut out: Vec<String> = LirLine::into_legacy_lines(lines.iter().cloned().collect());
+    let n = out.len();
+    let mut changed = false;
+
+    // Pattern A (#409.2): `ld hl, <imm16>; [inc hl | dec hl]*; push hl; pop ix` -> `ld ix, 0xNNNN`
+    // when `HL` is dead after `pop ix`.
+    let mut i = 0usize;
+    while i + 2 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if let Some(("hl", imm_s)) = parse_ld_pair(&out[i])
+            && !imm_s.starts_with('(')
+            && let Some(base_val) = parse_u16_lit(imm_s)
+        {
+            let mut k = i + 1;
+            let mut delta: i32 = 0;
+            let mut steps = 0usize;
+            while k < n && steps < 8 {
+                if out[k] == DELETED_LINE {
+                    k += 1;
+                    continue;
+                }
+                if is_trimmed_inst(&out[k], "inc hl") {
+                    delta += 1;
+                    steps += 1;
+                    k += 1;
+                } else if is_trimmed_inst(&out[k], "dec hl") {
+                    delta -= 1;
+                    steps += 1;
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(p_idx) = next_real_idx(&out, k)
+                && is_trimmed_inst(&out[p_idx], "push hl")
+                && let Some(pop_idx) = next_real_idx(&out, p_idx + 1)
+                && is_trimmed_inst(&out[pop_idx], "pop ix")
+                && is_hl_dead_forward(&out, pop_idx + 1)
+            {
+                let folded = (base_val as i32 + delta) as u16;
+                out[i] = format!("    ld ix, 0x{folded:04X}");
+                for slot in &mut out[i + 1..=pop_idx] {
+                    *slot = DELETED_LINE.to_string();
+                }
+                changed = true;
+                i = pop_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // Pattern B (#410.2): Redundant `ld hl, (<addr>)` right after `ld hl, (<addr>); push hl; pop ix`.
+    // `push hl; pop ix` preserves `HL`, so the second `ld hl, (<addr>)` is completely redundant.
+    i = 0;
+    while i + 3 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if let Some(("hl", mem1)) = parse_ld_pair(&out[i])
+            && mem1.starts_with('(')
+            && mem1.ends_with(')')
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && is_trimmed_inst(&out[i1], "push hl")
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "pop ix")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && parse_ld_pair(&out[i3]) == Some(("hl", mem1))
+        {
+            out[i3] = DELETED_LINE.to_string();
+            changed = true;
+            i = i3 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern C (#410.3): Collapse short-circuit `0/1` materialization next to existing
+    // `ld r, 0x00; jr merge` / `ld r, 0x01` blocks:
+    //   ld a, 0x01
+    //   jr <cc>, <cmp_lbl>
+    //   xor a
+    // <cmp_lbl>:
+    //   ld <r>, a
+    //   jr <merge_lbl>
+    // <false_lbl>:
+    //   ld <r>, 0x00
+    //   jr <merge_lbl>
+    // <true_lbl>:
+    //   ld <r>, 0x01
+    // -> `jr <cc>, <true_lbl>` (falling through directly into `<false_lbl>`) (-6 B).
+    let label_refs = count_label_refs(&out);
+    i = 0;
+    while i + 9 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        let ok = parse_ld_pair(&out[i])
+            .is_some_and(|(lhs, rhs)| lhs == "a" && parse_u8_imm(rhs).is_some_and(|(v, _)| v == 1));
+        if ok
+            && let Some(i_jr) = next_real_idx(&out, i + 1)
+            && let Some((mn, cc, cmp_lbl)) = parse_cond_jump(&out[i_jr])
+            && label_refs.get(cmp_lbl).copied().unwrap_or(0) == 1
+            && let Some(i_xor) = next_real_idx(&out, i_jr + 1)
+            && is_trimmed_inst(&out[i_xor], "xor a")
+            && let Some(i_clbl) = next_real_idx(&out, i_xor + 1)
+            && parse_label(&out[i_clbl]) == Some(cmp_lbl)
+            && let Some(i_ldr) = next_real_idx(&out, i_clbl + 1)
+            && let Some((reg_r, "a")) = parse_ld_pair(&out[i_ldr])
+            && is_gpr8(reg_r)
+            && let Some(i_jm) = next_real_idx(&out, i_ldr + 1)
+            && let Some((_, merge_lbl)) = parse_uncond_jump(&out[i_jm])
+            && let Some(i_flbl) = next_real_idx(&out, i_jm + 1)
+            && parse_label(&out[i_flbl]).is_some()
+            && let Some(i_ld0) = next_real_idx(&out, i_flbl + 1)
+            && parse_ld_pair(&out[i_ld0])
+                .is_some_and(|(l, r)| l == reg_r && parse_u8_imm(r).is_some_and(|(v, _)| v == 0))
+            && let Some(i_jf) = next_real_idx(&out, i_ld0 + 1)
+            && parse_uncond_jump(&out[i_jf]).is_some_and(|(_, m)| m == merge_lbl)
+            && let Some(i_tlbl) = next_real_idx(&out, i_jf + 1)
+            && let Some(true_lbl) = parse_label(&out[i_tlbl])
+            && let Some(i_ld1) = next_real_idx(&out, i_tlbl + 1)
+            && parse_ld_pair(&out[i_ld1])
+                .is_some_and(|(l, r)| l == reg_r && parse_u8_imm(r).is_some_and(|(v, _)| v == 1))
+            && let Some(merge_idx) = find_label_idx(&out, merge_lbl)
+            && is_reg8_dead_forward(&out, merge_idx + 1, "a")
+        {
+            // Verify `<true_lbl>` reaches `<merge_lbl>` immediately (fallthrough or jump).
+            let true_reaches_merge = next_real_idx(&out, i_ld1 + 1).is_some_and(|nx| {
+                parse_label(&out[nx]) == Some(merge_lbl)
+                    || parse_uncond_jump(&out[nx]).is_some_and(|(_, m)| m == merge_lbl)
+            });
+            if true_reaches_merge {
+                let replacement = format!("    {mn} {cc}, {true_lbl}");
+                out[i] = replacement;
+                for slot in &mut out[i + 1..=i_jm] {
+                    *slot = DELETED_LINE.to_string();
+                }
+                changed = true;
+                i = i_flbl;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // Pattern D (#407.2): Fuse u16 compare-and-subtract across single-pred branch or fallthrough:
+    //   ld hl, <m1>
+    //   ld de, <m2>
+    //   or a
+    //   sbc hl, de
+    //   jr|jp c|nc, <tgt>
+    // If `<lbl>:` (either `<tgt>` or immediate fallthrough label) has a single predecessor and
+    // begins with `ld hl, <m1>; [ld de, <m2>;] or a; sbc hl, de`, delete the duplicate subtract!
+    let label_preds = count_label_preds(&out);
+    i = 0;
+    while i + 4 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if let Some(("hl", m1)) = parse_ld_pair(&out[i])
+            && let Some(i_de) = next_real_idx(&out, i + 1)
+            && let Some(("de", m2)) = parse_ld_pair(&out[i_de])
+            && let Some(i_ora) = next_real_idx(&out, i_de + 1)
+            && is_trimmed_inst(&out[i_ora], "or a")
+            && let Some(i_sbc) = next_real_idx(&out, i_ora + 1)
+            && is_trimmed_inst(&out[i_sbc], "sbc hl, de")
+            && let Some(i_br) = next_real_idx(&out, i_sbc + 1)
+            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i_br])
+            && matches!(cc, "c" | "nc")
+        {
+            let m1_s = m1.to_string();
+            let m2_s = m2.to_string();
+            let tgt_s = tgt.to_string();
+            let mut candidates: Vec<usize> = Vec::new();
+            if label_preds.get(&tgt_s).copied().unwrap_or(0) == 1
+                && let Some(ti) = find_label_idx(&out, &tgt_s)
+            {
+                candidates.push(ti);
+            }
+            if let Some(fi) = next_real_idx(&out, i_br + 1)
+                && let Some(flbl) = parse_label(&out[fi])
+                && label_preds.get(flbl).copied().unwrap_or(0) == 1
+            {
+                candidates.push(fi);
+            }
+            for lbl_idx in candidates {
+                if let Some(b0) = next_real_idx(&out, lbl_idx + 1)
+                    && parse_ld_pair(&out[b0]) == Some(("hl", m1_s.as_str()))
+                    && let Some(b1) = next_real_idx(&out, b0 + 1)
+                {
+                    let (b_ora, b_sbc) = if parse_ld_pair(&out[b1]) == Some(("de", m2_s.as_str())) {
+                        (
+                            next_real_idx(&out, b1 + 1),
+                            next_real_idx(&out, b1 + 1).and_then(|x| next_real_idx(&out, x + 1)),
+                        )
+                    } else {
+                        (Some(b1), next_real_idx(&out, b1 + 1))
+                    };
+                    if let (Some(bo), Some(bs)) = (b_ora, b_sbc)
+                        && is_trimmed_inst(&out[bo], "or a")
+                        && is_trimmed_inst(&out[bs], "sbc hl, de")
+                    {
+                        for slot in &mut out[b0..=bs] {
+                            *slot = DELETED_LINE.to_string();
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            i = i_br + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pattern E (#407.3): Fuse u32 compare-and-subtract across single-pred branch or fallthrough
+    // when `BC` is dead across the compare and destination stores:
+    //   ld hl, <a_lo>; ld de, <b_lo>; or a; sbc hl, de
+    //   ld hl, <a_hi>; ld de, <b_hi>; sbc hl, de
+    //   jr|jp c|nc, <other>
+    // <lbl>: (single pred)
+    //   ld hl, <a_lo>; ld de, <b_lo>; or a; sbc hl, de; ld <dst_lo>, hl
+    //   ld hl, <a_hi>; ld de, <b_hi>; sbc hl, de; ld <dst_hi>, hl
+    // -> save low result in `BC` (`ld c, l; ld b, h`) after first `sbc hl, de`, and replace
+    // the 9-instruction body at `<lbl>:` with `ld <dst_lo>, bc; ld <dst_hi>, hl` (-15 B).
+    let label_preds2 = if changed {
+        count_label_preds(&out)
+    } else {
+        label_preds
+    };
+    let mut insertions: Vec<(usize, Vec<String>)> = Vec::new();
+    i = 0;
+    while i + 7 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if let Some(("hl", a_lo)) = parse_ld_pair(&out[i])
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some(("de", b_lo)) = parse_ld_pair(&out[i1])
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "or a")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "sbc hl, de")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && let Some(("hl", a_hi)) = parse_ld_pair(&out[i4])
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && let Some(("de", b_hi)) = parse_ld_pair(&out[i5])
+            && let Some(i6) = next_real_idx(&out, i5 + 1)
+            && is_trimmed_inst(&out[i6], "sbc hl, de")
+            && let Some(i7) = next_real_idx(&out, i6 + 1)
+            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i7])
+            && matches!(cc, "c" | "nc")
+            && is_reg8_dead_forward(&out, i7, "b")
+            && is_reg8_dead_forward(&out, i7, "c")
+        {
+            let (alo, blo, ahi, bhi, tgt_s) = (
+                a_lo.to_string(),
+                b_lo.to_string(),
+                a_hi.to_string(),
+                b_hi.to_string(),
+                tgt.to_string(),
+            );
+            let mut candidates: Vec<usize> = Vec::new();
+            if label_preds2.get(&tgt_s).copied().unwrap_or(0) == 1
+                && let Some(ti) = find_label_idx(&out, &tgt_s)
+            {
+                candidates.push(ti);
+            }
+            if let Some(fi) = next_real_idx(&out, i7 + 1)
+                && let Some(flbl) = parse_label(&out[fi])
+                && label_preds2.get(flbl).copied().unwrap_or(0) == 1
+            {
+                candidates.push(fi);
+            }
+            let mut fused_here = false;
+            for lbl_idx in candidates {
+                if let Some(b0) = next_real_idx(&out, lbl_idx + 1)
+                    && parse_ld_pair(&out[b0]) == Some(("hl", alo.as_str()))
+                    && let Some(b1) = next_real_idx(&out, b0 + 1)
+                    && parse_ld_pair(&out[b1]) == Some(("de", blo.as_str()))
+                    && let Some(b2) = next_real_idx(&out, b1 + 1)
+                    && is_trimmed_inst(&out[b2], "or a")
+                    && let Some(b3) = next_real_idx(&out, b2 + 1)
+                    && is_trimmed_inst(&out[b3], "sbc hl, de")
+                    && let Some(b4) = next_real_idx(&out, b3 + 1)
+                    && let Some((dst_lo, "hl")) = parse_ld_pair(&out[b4])
+                    && dst_lo.starts_with('(')
+                    && dst_lo != alo.as_str()
+                    && dst_lo != blo.as_str()
+                    && dst_lo != ahi.as_str()
+                    && dst_lo != bhi.as_str()
+                    && let Some(b5) = next_real_idx(&out, b4 + 1)
+                    && parse_ld_pair(&out[b5]) == Some(("hl", ahi.as_str()))
+                    && let Some(b6) = next_real_idx(&out, b5 + 1)
+                    && parse_ld_pair(&out[b6]) == Some(("de", bhi.as_str()))
+                    && let Some(b7) = next_real_idx(&out, b6 + 1)
+                    && is_trimmed_inst(&out[b7], "sbc hl, de")
+                    && let Some(b8) = next_real_idx(&out, b7 + 1)
+                    && let Some((dst_hi, "hl")) = parse_ld_pair(&out[b8])
+                    && dst_hi.starts_with('(')
+                {
+                    let dst_lo_s = dst_lo.to_string();
+                    let dst_hi_s = dst_hi.to_string();
+                    out[b0] = format!("    ld {dst_lo_s}, bc");
+                    out[b1] = format!("    ld {dst_hi_s}, hl");
+                    for slot in &mut out[b2..=b8] {
+                        *slot = DELETED_LINE.to_string();
+                    }
+                    fused_here = true;
+                    changed = true;
+                }
+            }
+            if fused_here {
+                insertions.push((
+                    i3,
+                    vec!["    ld c, l".to_string(), "    ld b, h".to_string()],
+                ));
+            }
+            i = i7 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !changed {
+        return (
+            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
+            false,
+        );
+    }
+
+    let mut final_lines: Vec<String> = Vec::with_capacity(out.len() + insertions.len() * 2);
+    let mut ins_map: HashMap<usize, Vec<String>> = HashMap::new();
+    for (idx, extra) in insertions {
+        ins_map.entry(idx).or_default().extend(extra);
+    }
+    for (idx, l) in out.into_iter().enumerate() {
+        if l != DELETED_LINE {
+            final_lines.push(l);
+        }
+        if let Some(extra) = ins_map.remove(&idx) {
+            final_lines.extend(extra);
+        }
+    }
+    (
+        LineBuffer::from(LirLine::parse_legacy_lines(&final_lines)),
+        true,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::optimize_asm;
+
+    #[test]
+    fn issues407_409_410_extended_z80_peepholes() {
+        let asm = "\
+test_fn:
+    ; #409.2: ld hl, imm; inc hl; inc hl; push hl; pop ix -> ld ix, imm+2
+    ld hl, 0xFE68
+    inc hl
+    inc hl
+    push hl
+    pop ix
+    ; #410.2: duplicate ld hl, (addr) right after push hl; pop ix
+    ld hl, (__aun_ram + 554)
+    push hl
+    pop ix
+    ld hl, (__aun_ram + 554)
+    ld (hl), b
+    ; #407.2: u16 compare-and-subtract fusion
+test_fn_bb20:
+    ld hl, (__aun_ram + 559)
+    ld de, (__aun_ram + 561)
+    or a
+    sbc hl, de
+    jr nc, test_fn_bb21
+    jr test_fn_bb22
+test_fn_bb21:
+    ld hl, (__aun_ram + 559)
+    or a
+    sbc hl, de
+    ld (__aun_ram + 559), hl
+    inc c
+    jp test_fn_bb20
+test_fn_bb22:
+    ; #410.3: short-circuit 0/1 materialization
+    ld a, (__aun_ram + 556)
+    and 0x10
+    ld a, 0x01
+    jr nz, test_fn_cmp_2
+    xor a
+test_fn_cmp_2:
+    ld b, a
+    jr test_fn_bb25
+test_fn_bb66:
+    ld b, 0x00
+    jr test_fn_bb25
+test_fn_bb65:
+    ld b, 0x01
+test_fn_bb25:
+    ld a, b
+    ret ; @live=a
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("ld ix, 0xFE6A"),
+            "issue #409.2: expected ld ix, 0xFE6A:\n{opt}"
+        );
+        assert_eq!(
+            opt.matches("ld hl, (__aun_ram + 554)").count(),
+            1,
+            "issue #410.2: expected redundant ld hl, (__aun_ram + 554) eliminated:\n{opt}"
+        );
+        assert_eq!(
+            opt.matches("sbc hl, de").count(),
+            1,
+            "issue #407.2: expected duplicate sbc hl, de in bb21 eliminated:\n{opt}"
+        );
+        assert!(
+            !opt.contains("test_fn_cmp_2"),
+            "issue #410.3: expected short-circuit cmp_2 label collapsed:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue409_3_page_aligned_inc_l_after_reg_cache_and_gpr_start() {
+        let asm = "\
+hand_bb36:
+    ld l, c
+    ld h, 0xF1
+    ld (hl), 0x5B
+    ld a, c
+    add a, 0x01
+    ld l, a
+    ld (hl), d
+    ld a, c
+    add a, 0x02
+    ld l, a
+    ld (hl), e
+    ld a, c
+    add a, 0x03
+    ld l, a
+    ld h, 0xF1
+    ld (hl), 0x5D
+    ret ; @live=
+";
+        let opt = optimize_asm(asm);
+        assert_eq!(
+            opt.matches("inc l").count(),
+            3,
+            "issue #409.3: expected 3 inc l steps across page-aligned stores:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues407_and_408_codegen_u32_hi_zero_and_direct_ix_5arg_call() {
+        let src = r#"
+#[inline(never)]
+fn fill_box(x: u8, y: u8, w: u8, h: u8, c: u8) -> u8 {
+    x +% y +% w +% h +% c
+}
+
+#[inline(never)]
+pub fn check_u32_small(v: u32) -> u8 {
+    if v <= 0xFFFFu32 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+#[inline(never)]
+pub fn draw_boxes(boxes: &[[u8; 5]; 5]) -> u8 {
+    let mut acc: u8 = 0u8;
+    for i in 0u8..5u8 {
+        let b = &boxes[i];
+        acc = acc +% fill_box(b[0], b[1], b[2], b[3], b[4]);
+    }
+    acc
+}
+
+pub fn main() -> u8 {
+    let boxes: [[u8; 5]; 5] = [[1, 2, 3, 4, 5]; 5];
+    check_u32_small(100u32) +% draw_boxes(&boxes)
+}
+"#;
+        let mut program = aun_front::compile_str(0, src).expect("compile");
+        program.opt_goal = aun_ir::OptGoal::Size;
+        let out = crate::compile_z80_with_options(&program, &[], crate::CompileOptions::release())
+            .expect("z80");
+        let asm = &out.asm_listing;
+        assert!(
+            !asm.contains("0xFFFF"),
+            "issue #407: u32 <= 0xFFFF should lower to hi == 0 without 0xFFFF literal:\n{asm}"
+        );
+        assert!(
+            !asm.contains("ex (sp), hl"),
+            "issue #408: 5-arg struct-field call should load directly from (ix + d) without ex (sp), hl:\n{asm}"
+        );
+    }
+}

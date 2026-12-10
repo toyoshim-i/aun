@@ -280,7 +280,15 @@ pub fn split_slice_params(program: &mut IrProgram, cfg: &OptConfig) {
     }
 
     for fi in touched {
-        run_cleanup_loop(&mut program.functions[fi], cfg);
+        let has_bcl = program.functions[fi]
+            .locals
+            .iter()
+            .any(|l| l.name.starts_with("__bcl_"));
+        if has_bcl {
+            crate::opt::dce(&mut program.functions[fi]);
+        } else {
+            run_cleanup_loop(&mut program.functions[fi], cfg);
+        }
     }
 }
 

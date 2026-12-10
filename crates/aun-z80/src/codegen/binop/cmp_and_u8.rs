@@ -195,6 +195,23 @@ impl<'a> EmitCtx<'a> {
             return;
         }
         if sz == 4 {
+            if !signed
+                && let Some((var_v, want_lt, hi_k)) =
+                    self.match_unsigned_u32_high_word_cmp(op, lhs, rhs)
+            {
+                self.emit_load_word32(var_v, true, "hl", false);
+                if hi_k == 1 {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                    self.emit_bool_from_cc(if want_lt { "z" } else { "nz" }, dst);
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&hi_k)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    self.emit_bool_from_cc(if want_lt { "c" } else { "nc" }, dst);
+                }
+                return;
+            }
             let zero_target = if self.const_vals.get(&rhs) == Some(&0)
                 && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
                     || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
