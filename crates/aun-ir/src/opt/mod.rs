@@ -525,7 +525,9 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     }
     if cfg.unroll_small_loops {
         for _ in 0..4 {
-            if !crate::loop_opt::unroll_small_constant_loops(func) {
+            let changed = crate::loop_opt::unroll_small_constant_loops(func)
+                || crate::loop_opt::unroll_hot_runtime_loops_2x(func);
+            if !changed {
                 break;
             }
             let _ = crate::sccp::sccp(func);

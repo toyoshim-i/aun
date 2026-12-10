@@ -622,7 +622,20 @@ impl ProgramAnalysis {
                     && pstats.only_entry_bb
                     && ((!pstats.has_store && pstats.access_count <= 4 && pstats.all_byte_reads)
                         || (pslot == 0 && pstats.access_count <= 1 && pstats.max_disp <= 3));
-                if drop_for_hotter_loop || drop_cold_prefix {
+                // #396: Even for private callees (`param_can_ix_in_reg`), a tiny single-block
+                // 2-arg read-only byte-pointer helper (e.g. `put_2ch(col: u8, s: &[u8; 2])`) is
+                // smaller when passed in `DE`/`HL` than forcing `push ix`/`pop ix` at call sites.
+                let drop_tiny_readonly_ptr = func.param_count <= 2
+                    && func.blocks.len() == 1
+                    && !pstats.in_loop
+                    && !pstats.in_call
+                    && pstats.only_entry_bb
+                    && !pstats.has_store
+                    && pstats.all_byte_reads
+                    && pstats.access_count <= 2
+                    && pstats.max_disp <= 1
+                    && ix_param_alias_slots.is_empty();
+                if drop_for_hotter_loop || drop_cold_prefix || drop_tiny_readonly_ptr {
                     ix_param_slot = None;
                     ix_param_alias_slots.clear();
                 }

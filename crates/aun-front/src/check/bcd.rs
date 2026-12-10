@@ -935,11 +935,6 @@ impl FnLowerer<'_> {
     fn bcd_store(&mut self, slot: SlotId, val: ValueId, ty: IrType) {
         self.emit(IrInst::StoreLocal { slot, val, ty });
     }
-    fn bcd_load(&mut self, slot: SlotId, ty: IrType) -> ValueId {
-        let dst = self.fresh_val();
-        self.emit(IrInst::LoadLocal { dst, slot, ty });
-        dst
-    }
     pub(super) fn lower_for_bcd(
         &mut self,
         var: &str,
@@ -1091,73 +1086,54 @@ impl FnLowerer<'_> {
         };
         let site_id = self.checker.program.intern_site(span);
         let u8ty = IrType::Int(IntType::U8);
-        let u16ty = IrType::Int(IntType::U16);
+        let n_bytes = u32::from(digits).div_ceil(2);
         self.scopes.push(HashMap::new());
-        let cursor = self.alloc_local_slot("__bcd_cursor".into(), u16ty.clone(), true);
-        let packed = self.alloc_local_slot("__bcd_packed".into(), u8ty.clone(), true);
-        let high = self.alloc_local_slot("__bcd_high".into(), u8ty.clone(), true);
-        let remaining = self.alloc_local_slot("__bcd_remaining".into(), u8ty.clone(), true);
+        // #355: Keep only a single `u8` digit index (`__bcd_idx`) across the loop instead of
+        // 4 iterator state locals (`cursor`, `packed`, `high`, `remaining`) so Z80 keeps the
+        // iterator in registers with zero static RAM spills.
+        let idx_slot = self.alloc_local_slot("__bcd_idx".into(), u8ty.clone(), true);
         let digit = self.alloc_local(var.to_string(), u8ty.clone(), false);
-        let one = self.emit_u8_const(1);
-        let last = self.emit_u8_op(IrBinOp::Sub, length, one, site_id);
-        let first = if msd {
+        let init_idx = if msd {
             let one = self.emit_u8_const(1);
-            let offset = self.emit_u8_op(IrBinOp::Shr, last, one, site_id);
-            let off = self.fresh_val();
-            self.emit(IrInst::Cast {
-                dst: off,
-                val: offset,
-                from_ty: u8ty.clone(),
-                to_ty: u16ty.clone(),
-            });
-            let p = self.fresh_val();
-            self.emit(IrInst::BinOp {
-                dst: p,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: u16ty.clone(),
-                lhs: ptr,
-                rhs: off,
-                site_id,
-            });
-            p
-        } else {
-            ptr
-        };
-        self.bcd_store(cursor, first, u16ty.clone());
-        let byte = self.fresh_val();
-        self.emit(IrInst::LoadPtr {
-            dst: byte,
-            addr: first,
-            ty: u8ty.clone(),
-            volatile: false,
-        });
-        self.bcd_store(packed, byte, u8ty.clone());
-        let initial_high = if msd {
-            let one = self.emit_u8_const(1);
-            self.emit_u8_op(IrBinOp::BitAnd, last, one, site_id)
+            self.emit_u8_op(IrBinOp::Sub, length, one, site_id)
         } else {
             self.emit_u8_const(0)
         };
-        self.bcd_store(high, initial_high, u8ty.clone());
-        self.bcd_store(remaining, length, u8ty.clone());
+        self.bcd_store(idx_slot, init_idx, u8ty.clone());
         let cond_bb = self.new_block();
         let high_bb = self.new_block();
         let low_bb = self.new_block();
         let body_bb = self.new_block();
         let step_bb = self.new_block();
-        let phase_bb = self.new_block();
-        let advance_bb = self.new_block();
-        let flip_bb = self.new_block();
         let exit_bb = self.new_block();
         self.func_mut()
             .loop_bounds
             .insert(cond_bb, max_iters.unwrap_or(u32::from(digits)));
         self.set_term(Terminator::Goto(cond_bb));
         self.cur_bb = cond_bb;
-        let h = self.emit_load_u8(high);
+        let cur_idx = self.emit_load_u8(idx_slot);
+        let one_shift = self.emit_u8_const(1);
+        let byte_off = self.emit_u8_op(IrBinOp::Shr, cur_idx, one_shift, site_id);
+        let byte_addr = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: byte_addr,
+            base: addr,
+            index: byte_off,
+            elem_size: 1,
+            len: n_bytes,
+            site_id,
+        });
+        let byte_val = self.fresh_val();
+        self.emit(IrInst::LoadPtr {
+            dst: byte_val,
+            addr: byte_addr,
+            ty: u8ty.clone(),
+            volatile: false,
+        });
+        let one_mask = self.emit_u8_const(1);
+        let nibble_bit = self.emit_u8_op(IrBinOp::BitAnd, cur_idx, one_mask, site_id);
         let zero = self.emit_u8_const(0);
-        let is_high = self.emit_u8_op(IrBinOp::Ne, h, zero, site_id);
+        let is_high = self.emit_u8_op(IrBinOp::Ne, nibble_bit, zero, site_id);
         self.set_term(Terminator::Branch {
             cond: is_high,
             then_bb: high_bb,
@@ -1165,9 +1141,8 @@ impl FnLowerer<'_> {
         });
         for (bb, op, k) in [(high_bb, IrBinOp::Shr, 4), (low_bb, IrBinOp::BitAnd, 15)] {
             self.cur_bb = bb;
-            let p = self.emit_load_u8(packed);
             let k = self.emit_u8_const(k);
-            let d = self.emit_u8_op(op, p, k, site_id);
+            let d = self.emit_u8_op(op, byte_val, k, site_id);
             self.bcd_store(digit, d, u8ty.clone());
             self.set_term(Terminator::Goto(body_bb));
         }
@@ -1179,60 +1154,32 @@ impl FnLowerer<'_> {
             self.set_term(Terminator::Goto(step_bb));
         }
         self.cur_bb = step_bb;
-        let r = self.emit_load_u8(remaining);
-        let one = self.emit_u8_const(1);
-        let next = self.emit_u8_op(IrBinOp::Sub, r, one, site_id);
-        self.bcd_store(remaining, next, u8ty.clone());
-        let zero = self.emit_u8_const(0);
-        let more = self.emit_u8_op(IrBinOp::Ne, next, zero, site_id);
-        self.set_term(Terminator::Branch {
-            cond: more,
-            then_bb: phase_bb,
-            else_bb: exit_bb,
-        });
-        self.cur_bb = phase_bb;
-        let h = self.emit_load_u8(high);
-        let trigger = self.emit_u8_const(i64::from(!msd));
-        let advance = self.emit_u8_op(IrBinOp::Eq, h, trigger, site_id);
-        self.set_term(Terminator::Branch {
-            cond: advance,
-            then_bb: advance_bb,
-            else_bb: flip_bb,
-        });
-        self.cur_bb = flip_bb;
-        let h = self.emit_u8_const(i64::from(!msd));
-        self.bcd_store(high, h, u8ty.clone());
-        self.set_term(Terminator::Goto(cond_bb));
-        self.cur_bb = advance_bb;
-        let p = self.bcd_load(cursor, u16ty.clone());
-        let one = self.fresh_val();
-        self.emit(IrInst::ConstInt {
-            dst: one,
-            ty: u16ty.clone(),
-            val: 1,
-        });
-        let next = self.fresh_val();
-        self.emit(IrInst::BinOp {
-            dst: next,
-            op: if msd { IrBinOp::Sub } else { IrBinOp::Add },
-            mode: ArithMode::Wrapping,
-            ty: u16ty.clone(),
-            lhs: p,
-            rhs: one,
-            site_id,
-        });
-        self.bcd_store(cursor, next, u16ty);
-        let byte = self.fresh_val();
-        self.emit(IrInst::LoadPtr {
-            dst: byte,
-            addr: next,
-            ty: u8ty.clone(),
-            volatile: false,
-        });
-        self.bcd_store(packed, byte, u8ty.clone());
-        let h = self.emit_u8_const(i64::from(msd));
-        self.bcd_store(high, h, u8ty);
-        self.set_term(Terminator::Goto(cond_bb));
+        let cur_step = self.emit_load_u8(idx_slot);
+        if msd {
+            let zero = self.emit_u8_const(0);
+            let more = self.emit_u8_op(IrBinOp::Ne, cur_step, zero, site_id);
+            let dec_bb = self.new_block();
+            self.set_term(Terminator::Branch {
+                cond: more,
+                then_bb: dec_bb,
+                else_bb: exit_bb,
+            });
+            self.cur_bb = dec_bb;
+            let one = self.emit_u8_const(1);
+            let next = self.emit_u8_op(IrBinOp::Sub, cur_step, one, site_id);
+            self.bcd_store(idx_slot, next, u8ty);
+            self.set_term(Terminator::Goto(cond_bb));
+        } else {
+            let one = self.emit_u8_const(1);
+            let next = self.emit_u8_op(IrBinOp::Add, cur_step, one, site_id);
+            self.bcd_store(idx_slot, next, u8ty);
+            let more = self.emit_u8_op(IrBinOp::Lt, next, length, site_id);
+            self.set_term(Terminator::Branch {
+                cond: more,
+                then_bb: cond_bb,
+                else_bb: exit_bb,
+            });
+        }
         self.scopes.pop();
         self.cur_bb = exit_bb;
     }

@@ -1496,6 +1496,12 @@ fn z80_e2e_issue60_dce_cmp_s16_and_cold_outliner() {
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xBFFF);
+        assert_ne!(
+            cpu.hl(),
+            0xDEAD,
+            "cold_cmp_classify failed (release={is_release}):\n{}",
+            out.asm_listing
+        );
         results.push(cpu.hl());
     }
     assert_eq!(results[0], results[1], "debug/release mismatch on #60");

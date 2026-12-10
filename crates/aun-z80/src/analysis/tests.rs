@@ -263,3 +263,103 @@ fn issue251_disjoint_loops_reuse_iy_stepped_slots() {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue396_tiny_2arg_readonly_ptr_helper_avoids_ix_abi_param() {
+    let src = r#"
+        static mut BUF: [u8; 40] = [0; 40];
+        static PAIR: [u8; 2] = [0x41, 0x42];
+
+        #[inline(never)]
+        fn put_2ch(col: u8, s: &[u8; 2]) {
+            BUF[col as u16] = s[0];
+            BUF[(col +% 1u8) as u16] = s[1];
+        }
+
+        pub fn main() {
+            put_2ch(4, &PAIR);
+            put_2ch(8, &PAIR);
+        }
+    "#;
+    let mut opt = aun_front::compile_str(0, src).expect("front");
+    aun_ir::opt::optimize_program(&mut opt);
+    crate::loop_opt::optimize_z80_program(&mut opt, true);
+    let an = ProgramAnalysis::analyze(&opt);
+    let idx = opt
+        .functions
+        .iter()
+        .position(|f| f.name == "put_2ch")
+        .expect("put_2ch");
+    assert_eq!(
+        an.fns[idx].ix_param_slot, None,
+        "issue #396: tiny 2-arg read-only &[u8; 2] helper should pass ptr in DE/HL, not IX"
+    );
+}
+
+#[test]
+fn issues394_and_355_strided_and_decrementing_osr_and_compact_bcd_loop() {
+    let src = r#"
+        static mut TVRAM: [u8; 80] = [0; 80];
+        static mut G_SCORE: bcd<10> = 0;
+
+        #[inline(never)]
+        pub fn fill_pairs(n: u8, ch: u8) {
+            let mut p: u8 = 0;
+            let mut i: u8 = 0;
+            while i < n {
+                TVRAM[p] = ch;
+                TVRAM[p +% 1u8] = 0x5D;
+                p = p +% 2u8;
+                i = i +% 1u8;
+            }
+        }
+
+        #[inline(never)]
+        pub fn put_score(dst: &mut [u8; 9]) {
+            let mut k: u8 = 8;
+            for d in G_SCORE.digits_lsd() {
+                dst[k] = 0x30 +% d;
+                k = k -% 1u8;
+            }
+            while k > 0u8 {
+                dst[k] = 0x20;
+                k = k -% 1u8;
+            }
+        }
+    "#;
+    let mut opt = aun_front::compile_str(0, src).expect("front");
+    aun_ir::opt::optimize_program(&mut opt);
+    crate::loop_opt::optimize_z80_program(&mut opt, true);
+
+    let fill_fn = opt
+        .functions
+        .iter()
+        .find(|f| f.name == "fill_pairs")
+        .unwrap();
+    assert!(
+        fill_fn
+            .locals
+            .iter()
+            .any(|l| l.name.starts_with("__osr_ptr_")),
+        "issue #394: expected strided p += 2 loop to promote TVRAM[p]/TVRAM[p+1] to __osr_ptr_*"
+    );
+
+    let score_fn = opt
+        .functions
+        .iter()
+        .find(|f| f.name == "put_score")
+        .unwrap();
+    assert!(
+        score_fn
+            .locals
+            .iter()
+            .any(|l| l.name.starts_with("__osr_ptr_")),
+        "issue #355: expected decrementing dst[k] (k -= 1) loop to promote to __osr_ptr_*"
+    );
+    assert!(
+        !score_fn.locals.iter().any(|l| l.name == "__bcd_packed"
+            || l.name == "__bcd_high"
+            || l.name == "__bcd_cursor"),
+        "issue #355: digits_lsd() should use single __bcd_idx instead of 4 spilled iterator locals"
+    );
+}

@@ -237,11 +237,11 @@ fn find_latch_iv_candidates(
             }
         }
     }
-    let mut add_defs: HashMap<ValueId, (IrType, ValueId, ValueId)> = HashMap::new();
+    let mut step_defs: HashMap<ValueId, (IrBinOp, IrType, ValueId, ValueId)> = HashMap::new();
     for inst in &latch_bb.insts {
         if let IrInst::BinOp {
             dst,
-            op: IrBinOp::Add,
+            op: op @ (IrBinOp::Add | IrBinOp::Sub),
             ty,
             lhs,
             rhs,
@@ -252,7 +252,7 @@ fn find_latch_iv_candidates(
                 IrType::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::I32)
             )
         {
-            add_defs.insert(*dst, (ty.clone(), *lhs, *rhs));
+            step_defs.insert(*dst, (*op, ty.clone(), *lhs, *rhs));
         }
     }
     for (&slot, stores) in slot_stores {
@@ -263,19 +263,33 @@ fn find_latch_iv_candidates(
         if s_bid != latch {
             continue;
         }
-        let Some((_, lhs, rhs)) = add_defs.get(&next_val) else {
+        let Some((op, _, lhs, rhs)) = step_defs.get(&next_val) else {
             continue;
         };
-        let step = if local_loads.get(lhs) == Some(&slot) {
-            consts.get(rhs).copied()
-        } else if local_loads.get(rhs) == Some(&slot) {
-            consts.get(lhs).copied()
-        } else {
-            None
+        let step = match *op {
+            IrBinOp::Add => {
+                if local_loads.get(lhs) == Some(&slot) {
+                    consts.get(rhs).copied().filter(|&s| s > 0)
+                } else if local_loads.get(rhs) == Some(&slot) {
+                    consts.get(lhs).copied().filter(|&s| s > 0)
+                } else {
+                    None
+                }
+            }
+            IrBinOp::Sub => {
+                if local_loads.get(lhs) == Some(&slot) {
+                    consts
+                        .get(rhs)
+                        .copied()
+                        .filter(|&s| s > 0)
+                        .and_then(|s| s.checked_neg())
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        if let Some(step) = step
-            && step > 0
-        {
+        if let Some(step) = step {
             iv_candidates.insert(slot, (s_ii, step));
         }
     }
@@ -801,7 +815,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         lhs,
                         rhs,
                         ..
-                    } if pointer_bytes >= 4 => {
+                    } if pointer_bytes >= 4 || is_release => {
                         let pair = if let Some(&(slot, 0)) = val_iv.get(lhs) {
                             consts.get(rhs).copied().map(|k| (slot, k))
                         } else if let Some(&(slot, 0)) = val_iv.get(rhs) {
@@ -809,8 +823,9 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         } else {
                             None
                         };
+                        let max_k = if pointer_bytes >= 4 { 16 } else { 4 };
                         if let Some((slot, k)) = pair
-                            && (1..=16).contains(&k)
+                            && (1..=max_k).contains(&k)
                         {
                             let (latch_store_ii, _) = iv_candidates[&slot];
                             if bid != latch || ii < latch_store_ii {
@@ -876,6 +891,9 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     else {
                         continue;
                     };
+                    if step < 0 && !is_release {
+                        continue;
+                    }
                     let init_opt = *init_cache.entry(iv_slot).or_insert_with(|| {
                         find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts)
                     });
@@ -895,9 +913,18 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                             });
                             let bounded_fixed_arr = is_release && *len > 0 && *len <= 255;
                             let wide_step_ok = pointer_bytes >= 4 && is_release && unsigned_iv;
-                            if (!wide_step_ok && step != 1)
+                            let strided_or_dec_ok = is_release
+                                && unsigned_iv
+                                && (step == -1
+                                    || ((2..=4).contains(&step)
+                                        && (bounded_fixed_arr
+                                            || loop_header_guards_iv_below(
+                                                func, header, &body, iv_slot,
+                                            ))));
+                            if (!wide_step_ok && !strided_or_dec_ok && step != 1)
                                 || !unsigned_iv
                                 || (!wide_step_ok
+                                    && !strided_or_dec_ok
                                     && !loop_header_guards_iv_below(func, header, &body, iv_slot)
                                     && !bounded_fixed_arr)
                             {
@@ -1366,14 +1393,19 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                 slot: ptr_slot,
                 ty: u16t.clone(),
             });
+            let (step_op, step_mag) = if g.step < 0 {
+                (IrBinOp::Sub, (-g.step).wrapping_mul(g.elem_size as i64))
+            } else {
+                (IrBinOp::Add, g.step.wrapping_mul(g.elem_size as i64))
+            };
             inc_insts.push(IrInst::ConstInt {
                 dst: step_c,
                 ty: u16t.clone(),
-                val: g.step.wrapping_mul(g.elem_size as i64),
+                val: step_mag,
             });
             inc_insts.push(IrInst::BinOp {
                 dst: next_p,
-                op: IrBinOp::Add,
+                op: step_op,
                 mode: ArithMode::Wrapping,
                 ty: u16t.clone(),
                 lhs: cur_p,

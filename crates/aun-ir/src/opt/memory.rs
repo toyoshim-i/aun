@@ -832,6 +832,9 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
         }
         drop_blocks.insert(bi, drops);
         out_states.insert(bb.id, state);
+        if layout.pointer_bytes <= 2 {
+            exact_state.retain(|_, (ty, _)| scalar_mem_size(ty, layout) <= 1);
+        }
         out_exact_states.insert(bb.id, exact_state);
     }
 

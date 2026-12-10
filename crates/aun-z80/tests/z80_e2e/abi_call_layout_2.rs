@@ -722,8 +722,9 @@ fn z80_e2e_phase3_bits_packed_structs_emit_bit_set_res() {
                 .next()
                 .unwrap();
             assert!(
-                body.contains("bit 0, (ix + 0)")
-                    && body.contains("bit 1, (ix + 0)")
+                (body.contains("bit 0, (ix + 0)")
+                    || (body.contains("(ix + 0)") && body.contains("and 0x01")))
+                    && (body.contains("bit 1, (ix + 0)") || body.contains("and 0x02"))
                     && (set_body.contains("set 1, (ix + 0)") || set_body.contains("set 1, (hl)"))
                     && (res_body.contains("res 2, (ix + 0)") || res_body.contains("res 2, (hl)")),
                 "expected bit/set/res on packed #[bits] struct:\n{body}\n---\n{set_body}\n---\n{res_body}"

@@ -244,14 +244,14 @@ fn pair_for_reg(r: &str) -> &'static str {
 /// definitely overwritten before any read starting at `start_idx`.
 fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, true)
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, true, false)
 }
 
 /// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
 /// elimination in functions with IPRA or inline-asm blocks).
 fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, false)
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, false, false)
 }
 
 fn is_reg8_dead_forward_rec(
@@ -261,6 +261,7 @@ fn is_reg8_dead_forward_rec(
     depth: u8,
     visited: &mut std::collections::HashSet<usize>,
     allow_unannotated_bc_ret: bool,
+    in_callee: bool,
 ) -> bool {
     if depth > 12 {
         return false;
@@ -330,6 +331,11 @@ fn is_reg8_dead_forward_rec(
             continue;
         }
         if is_trimmed_inst(t, "ret") {
+            // Inside a local callee scanned via `call`, returning without overwriting `reg`
+            // means the callee preserves `reg` for the caller — it is NOT dead!
+            if in_callee {
+                return false;
+            }
             if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
                 return !live_regs.contains(&reg);
             }
@@ -383,7 +389,11 @@ fn is_reg8_dead_forward_rec(
                     depth + 1,
                     visited,
                     allow_unannotated_bc_ret,
+                    in_callee,
                 );
+            }
+            if in_callee {
+                return false;
             }
             // Tail call with `@uses=` and `@live=` annotations: `reg` is dead iff neither
             // read by the callee nor live-out on return.
@@ -403,6 +413,7 @@ fn is_reg8_dead_forward_rec(
                 depth + 1,
                 visited,
                 allow_unannotated_bc_ret,
+                in_callee,
             ) && find_label_idx(lines, tgt).is_some_and(|ti| {
                 is_reg8_dead_forward_rec(
                     lines,
@@ -411,6 +422,7 @@ fn is_reg8_dead_forward_rec(
                     depth + 1,
                     visited,
                     allow_unannotated_bc_ret,
+                    in_callee,
                 )
             });
         }
@@ -425,13 +437,15 @@ fn is_reg8_dead_forward_rec(
                     // `reg` is dead here if either the local callee overwrites it or it is dead
                     // after the call (#395).
                     if find_label_idx(lines, op).is_some_and(|ti| {
+                        let mut callee_visited = std::collections::HashSet::new();
                         is_reg8_dead_forward_rec(
                             lines,
                             ti + 1,
                             reg,
                             depth + 1,
-                            visited,
+                            &mut callee_visited,
                             allow_unannotated_bc_ret,
+                            true,
                         )
                     }) {
                         return true;
@@ -449,6 +463,7 @@ fn is_reg8_dead_forward_rec(
                         depth + 1,
                         visited,
                         allow_unannotated_bc_ret,
+                        true,
                     )
                 });
             }
