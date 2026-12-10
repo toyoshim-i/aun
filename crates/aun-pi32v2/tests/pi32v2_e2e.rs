@@ -1283,3 +1283,37 @@ pub fn reverb_zero_init(x: i32, idx: u32) -> i32 {
     assert_eq!(vm.call("reverb_zero_init", &[ctx, 42, 3]) as i32, 42);
     assert_eq!(vm.call("reverb_zero_init", &[ctx, 99, 1]) as i32, 0);
 }
+
+#[test]
+fn pi32v2_issue471_indexed_store_does_not_clobber_r2_base_ptr() {
+    let src = r#"
+static mut MIRROR: [u8; 16] = [0; 16];
+
+pub fn update_voice_mirror_like(ch: u8, val: u8) -> u8 {
+    let idx: u8 = ch & 15;
+    MIRROR[idx] = val;
+    return MIRROR[idx];
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let body = out
+        .asm_listing
+        .split("__aun_fn_0_update_voice_mirror_like:\n")
+        .nth(1)
+        .expect("update_voice_mirror_like")
+        .split(".size\t__aun_fn_0_update_voice_mirror_like")
+        .next()
+        .unwrap();
+    // #471: Must NEVER emit `b[r2+r2] = ...` (base pointer in r2 clobbered by index load into r2).
+    assert!(
+        !body.contains("b[r2+r2]") && !body.contains("h[r2+r2") && !body.contains("[r2+r2"),
+        "issue #471: indexed store clobbered base ptr in r2:\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    assert_eq!(vm.call("update_voice_mirror_like", &[ctx, 5, 0xAB]), 0xAB);
+    assert_eq!(vm.call("update_voice_mirror_like", &[ctx, 13, 0x5C]), 0x5C);
+}

@@ -1130,8 +1130,12 @@ impl<'a> CodegenPi32v2<'a> {
                         {
                             let sz = *elem_size;
                             let br = self.load_val_or_reg(1, fid, *base, 4, false);
-                            let ir = self.load_val_or_reg(2, fid, *index, idx_sz, false);
-                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                            // #471: `r2` is in the intra-BB pool and `*base` may be in `r2`, so
+                            // pick an index scratch register guaranteed distinct from `br`.
+                            let idx_scratch = if br == 2 { 1 } else { 2 };
+                            let ir = self.load_val_or_reg(idx_scratch, fid, *index, idx_sz, false);
+                            let val_scratch = if br == 0 || ir == 0 { 14 } else { 0 };
+                            let vr = self.load_val_or_reg(val_scratch, fid, *val, sz, false);
                             match sz {
                                 1 => {
                                     let _ = writeln!(self.asm, "\tb[r{br}+r{ir}] = r{vr}");
@@ -1170,7 +1174,7 @@ impl<'a> CodegenPi32v2<'a> {
                             let signed = is_signed_ty(ty);
                             let br = self.load_val_or_reg(1, fid, *base, 4, false);
                             let dr = self.dst_reg_or(*dst, 0);
-                            self.emit_load_mem(dr, br, u32::from(*byte_offset), sz, signed, 2);
+                            self.emit_load_mem(dr, br, u32::from(*byte_offset), sz, signed, 14);
                             self.finish_dst(dr, fid, *dst, sz);
                             ii += 2;
                             continue;
@@ -1182,7 +1186,7 @@ impl<'a> CodegenPi32v2<'a> {
                             let sz = type_size(self.program, ty);
                             let br = self.load_val_or_reg(1, fid, *base, 4, false);
                             let vr = self.load_val_or_reg(0, fid, *val, sz, false);
-                            self.emit_store_mem(vr, br, u32::from(*byte_offset), sz, 2);
+                            self.emit_store_mem(vr, br, u32::from(*byte_offset), sz, 14);
                             ii += 2;
                             continue;
                         }
@@ -1473,8 +1477,9 @@ impl<'a> CodegenPi32v2<'a> {
                             let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 3");
                         }
                         n => {
-                            self.emit_mov_u32(2, u32::from(n));
-                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} * r2");
+                            let sz_scratch = if br == 2 { 14 } else { 2 };
+                            self.emit_mov_u32(sz_scratch, u32::from(n));
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} * r{sz_scratch}");
                         }
                     }
                     1
@@ -1487,12 +1492,12 @@ impl<'a> CodegenPi32v2<'a> {
                 let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
                     let dr = self.dst_reg_or(*dst, 0);
-                    self.emit_load_mem(dr, ar, 0, sz, is_signed_ty(ty), 2);
+                    self.emit_load_mem(dr, ar, 0, sz, is_signed_ty(ty), 14);
                     self.finish_dst(dr, fid, *dst, sz);
                 } else if sz > 0 {
                     let d_off = self.val_off(fid, *dst);
                     for i in 0..u32::from(sz) {
-                        self.emit_load_mem(0, ar, i, 1, false, 2);
+                        self.emit_load_mem(0, ar, i, 1, false, 14);
                         self.emit_store_state(0, d_off + i, 1);
                     }
                 }
@@ -1502,12 +1507,12 @@ impl<'a> CodegenPi32v2<'a> {
                 let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
                     let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
-                    self.emit_store_mem(vr, ar, 0, sz, 2);
+                    self.emit_store_mem(vr, ar, 0, sz, 14);
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
                     for i in 0..u32::from(sz) {
                         self.emit_load_state(0, s_off + i, 1, false);
-                        self.emit_store_mem(0, ar, i, 1, 2);
+                        self.emit_store_mem(0, ar, i, 1, 14);
                     }
                 }
             }

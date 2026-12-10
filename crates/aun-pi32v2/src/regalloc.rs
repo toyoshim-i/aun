@@ -51,11 +51,13 @@ pub(crate) fn inst_clobbers_r2(program: &IrProgram, inst: &IrInst) -> bool {
             IrInst::MemFill { .. }
                 | IrInst::StorePtr { .. }
                 | IrInst::Select { .. }
+                | IrInst::StateTag { .. }
                 | IrInst::BinOp {
                     op: IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
                     ..
                 }
         )
+        || matches!(inst, IrInst::IndexAddr { elem_size, .. } if !elem_size.is_power_of_two())
         || matches!(inst, IrInst::LoadPtr { ty, .. } if type_size(program, ty) > 4)
 }
 
