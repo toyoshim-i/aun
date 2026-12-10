@@ -365,7 +365,7 @@ pub(crate) fn try_emit_memfill_simd(
 // Part 2: Fixed-Trip-Count SoA Loop Auto-Vectorization
 // =============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LaneKind {
     I8,
     U8,
@@ -566,6 +566,210 @@ pub(crate) fn collect_struct_blocks(node: &crate::cfg_struct::StructNode, out: &
     }
 }
 
+/// Key for intra-iteration `v128.load*` CSE (#421).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LoadCseKey {
+    base_val: ValueId,
+    walk_ptr_idx: Option<usize>,
+    /// `0` = plain `v128.load`, `1` = `v128.load16x4_s`, `2` = `v128.load16x4_u`.
+    load_op: u8,
+    elem_bytes: u32,
+    extra_elems: u32,
+}
+
+/// Per-loop LICM/CSE/index-sharing state used during SIMD loop emission (#421).
+struct LoopEmitCache {
+    hoisted_splats: HashMap<(ValueId, LaneKind), u32>,
+    cse_loads: HashMap<LoadCseKey, u32>,
+    idx_b4: Option<u32>,
+    idx_b2: Option<u32>,
+}
+
+fn collect_expr_uses(
+    expr: &VecExpr,
+    extra_elems: u32,
+    splats: &mut Vec<(ValueId, LaneKind)>,
+    load_counts: &mut HashMap<LoadCseKey, usize>,
+    load_order: &mut Vec<LoadCseKey>,
+    idx_scale_counts: &mut [usize; 5],
+) {
+    match expr {
+        VecExpr::Splat { scalar_val, kind } => {
+            if !splats.contains(&(*scalar_val, *kind)) {
+                splats.push((*scalar_val, *kind));
+            }
+        }
+        VecExpr::Load {
+            base_val,
+            walk_ptr_idx,
+            kind,
+        } => {
+            let esz = kind.elem_bytes();
+            if walk_ptr_idx.is_none() {
+                idx_scale_counts[esz as usize] += 1;
+            }
+            let key = LoadCseKey {
+                base_val: *base_val,
+                walk_ptr_idx: *walk_ptr_idx,
+                load_op: 0,
+                elem_bytes: esz,
+                extra_elems,
+            };
+            let c = load_counts.entry(key).or_insert(0);
+            if *c == 0 {
+                load_order.push(key);
+            }
+            *c += 1;
+        }
+        VecExpr::ExtendLoadI16ToI32 {
+            signed,
+            base_val,
+            walk_ptr_idx,
+        } => {
+            if walk_ptr_idx.is_none() {
+                idx_scale_counts[2] += 1;
+            }
+            let key = LoadCseKey {
+                base_val: *base_val,
+                walk_ptr_idx: *walk_ptr_idx,
+                load_op: if *signed { 1 } else { 2 },
+                elem_bytes: 2,
+                extra_elems,
+            };
+            let c = load_counts.entry(key).or_insert(0);
+            if *c == 0 {
+                load_order.push(key);
+            }
+            *c += 1;
+        }
+        VecExpr::BinOp { lhs, rhs, .. }
+        | VecExpr::MinMax { lhs, rhs, .. }
+        | VecExpr::MulShrI32 { lhs, rhs, .. } => {
+            collect_expr_uses(
+                lhs,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+            collect_expr_uses(
+                rhs,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+        }
+        VecExpr::Shift { lhs, .. } => {
+            collect_expr_uses(
+                lhs,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+        }
+        VecExpr::UnOp { val, .. } => {
+            collect_expr_uses(
+                val,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+        }
+        VecExpr::ClampI32Const { src, .. } => {
+            collect_expr_uses(
+                src,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+        }
+        VecExpr::NarrowI32ToI16 { src, .. } => {
+            collect_expr_uses(
+                src,
+                extra_elems,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+            collect_expr_uses(
+                src,
+                extra_elems + 4,
+                splats,
+                load_counts,
+                load_order,
+                idx_scale_counts,
+            );
+        }
+    }
+}
+
+/// Emits the address operand for a `v128.load*` / `v128.store` and returns the effective `memarg.offset`.
+/// Folds `StaticBss` constant global base addresses into `memarg.offset` and reuses shared scaled
+/// indices (`i << 2`, `i << 1`) when available (#421).
+#[allow(clippy::too_many_arguments)]
+fn emit_vec_addr(
+    ctx: &mut ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    walk_ptrs: &[WalkPtr],
+    cache: &LoopEmitCache,
+    base_val: ValueId,
+    walk_ptr_idx: Option<usize>,
+    elem_bytes: u32,
+    idx_l: u32,
+    byte_off: u32,
+) -> u32 {
+    if let Some(wp_i) = walk_ptr_idx {
+        let wp_local = walk_ptrs[wp_i].wasm_local(locs).unwrap();
+        fb.local_get(wp_local);
+        return byte_off;
+    }
+    let emit_scaled_idx = |fb: &mut FuncBuilder| match elem_bytes {
+        4 => {
+            if let Some(b4) = cache.idx_b4 {
+                fb.local_get(b4);
+            } else {
+                fb.local_get(idx_l);
+                fb.i32_const(2);
+                fb.i32_shl();
+            }
+        }
+        2 => {
+            if let Some(b2) = cache.idx_b2 {
+                fb.local_get(b2);
+            } else {
+                fb.local_get(idx_l);
+                fb.i32_const(1);
+                fb.i32_shl();
+            }
+        }
+        _ => {
+            fb.local_get(idx_l);
+        }
+    };
+    if let Some(&const_base) = locs.const_addrs.get(&base_val)
+        && let Some(folded_off) = const_base.checked_add(byte_off)
+    {
+        emit_scaled_idx(fb);
+        return folded_off;
+    }
+    emit_val_read(ctx, fb, f, locs, base_val, 4, false);
+    emit_scaled_idx(fb);
+    fb.i32_add();
+    byte_off
+}
+
 /// Attempts to recognize and emit a `wasm32(simd128)` vectorized loop for a structured
 /// `StructNode::Loop`. Returns `Ok(true)` if emitted, `Ok(false)` to fall back to scalar codegen.
 #[allow(clippy::too_many_arguments)]
@@ -586,6 +790,96 @@ pub(crate) fn try_emit_simd_loop(
     collect_struct_blocks(body, &mut body_blocks);
     let Some(plan) = analyze_simd_loop(f, locs, bb_map, header, exit_bb, &body_blocks) else {
         return Ok(false);
+    };
+
+    // Analyze splats (for preheader LICM), repeated read-only loads (for intra-iteration CSE),
+    // and scaled index reuse (`i << 2`, `i << 1`) (#421).
+    let mut splats: Vec<(ValueId, LaneKind)> = Vec::new();
+    let mut load_counts: HashMap<LoadCseKey, usize> = HashMap::new();
+    let mut load_order: Vec<LoadCseKey> = Vec::new();
+    let mut idx_scale_counts = [0usize; 5];
+    let dst_base_vals: HashSet<ValueId> = plan.stores.iter().map(|s| s.dst_base_val).collect();
+    let dst_const_addrs: HashSet<u32> = plan
+        .stores
+        .iter()
+        .filter_map(|s| locs.const_addrs.get(&s.dst_base_val).copied())
+        .collect();
+    for st in &plan.stores {
+        let store_lanes = st.store_kind.lanes();
+        let chunks = plan.step_elems / store_lanes;
+        for chunk in 0..chunks {
+            if st.walk_ptr_idx.is_none() {
+                idx_scale_counts[st.store_kind.elem_bytes() as usize] += 1;
+            }
+            collect_expr_uses(
+                &st.expr,
+                chunk * store_lanes,
+                &mut splats,
+                &mut load_counts,
+                &mut load_order,
+                &mut idx_scale_counts,
+            );
+        }
+    }
+
+    let mut next_pool = 0u32;
+    let alloc_v128 = |next: &mut u32| -> Option<u32> {
+        let start = locs.tmp_v128_pool_start?;
+        if *next < locs.tmp_v128_pool_len {
+            let l = start + *next;
+            *next += 1;
+            Some(l)
+        } else {
+            None
+        }
+    };
+
+    // 1. Preheader LICM: hoist unique loop-invariant splats into `v128` pool locals (#421.1).
+    let mut hoisted_splats: HashMap<(ValueId, LaneKind), u32> = HashMap::new();
+    for &(scalar_val, kind) in &splats {
+        if let Some(vl) = alloc_v128(&mut next_pool) {
+            emit_val_read(
+                ctx,
+                fb,
+                f,
+                locs,
+                scalar_val,
+                kind.elem_bytes() as u16,
+                kind.is_signed(),
+            );
+            match kind {
+                LaneKind::I8 | LaneKind::U8 => fb.i8x16_splat(),
+                LaneKind::I16 | LaneKind::U16 => fb.i16x8_splat(),
+                LaneKind::I32 | LaneKind::U32 => fb.i32x4_splat(),
+            }
+            fb.local_set(vl);
+            hoisted_splats.insert((scalar_val, kind), vl);
+        }
+    }
+
+    // 2. Reserve `v128` pool locals for repeated read-only loads (`count >= 2`, #421.2).
+    let mut cse_load_list: Vec<(LoadCseKey, u32)> = Vec::new();
+    let mut cse_loads: HashMap<LoadCseKey, u32> = HashMap::new();
+    for key in load_order {
+        let is_written = dst_base_vals.contains(&key.base_val)
+            || locs
+                .const_addrs
+                .get(&key.base_val)
+                .is_some_and(|a| dst_const_addrs.contains(a));
+        if !is_written
+            && load_counts[&key] >= 2
+            && let Some(vl) = alloc_v128(&mut next_pool)
+        {
+            cse_load_list.push((key, vl));
+            cse_loads.insert(key, vl);
+        }
+    }
+
+    let cache = LoopEmitCache {
+        hoisted_splats,
+        cse_loads,
+        idx_b4: (idx_scale_counts[4] >= 2).then_some(locs.tmp0),
+        idx_b2: (idx_scale_counts[2] >= 2).then_some(locs.tmp1),
     };
 
     // Emit vectorized loop:
@@ -618,35 +912,82 @@ pub(crate) fn try_emit_simd_loop(
     fb.i32_ge_u();
     fb.br_if(1);
 
+    // 3. Compute shared scaled indices (`i << 2`, `i << 1`) once per iteration (#421.3).
+    if let Some(b4) = cache.idx_b4 {
+        fb.local_get(idx_l);
+        fb.i32_const(2);
+        fb.i32_shl();
+        fb.local_set(b4);
+    }
+    if let Some(b2) = cache.idx_b2 {
+        fb.local_get(idx_l);
+        fb.i32_const(1);
+        fb.i32_shl();
+        fb.local_set(b2);
+    }
+
+    // 4. Emit CSE'd read-only vector loads once at the start of the iteration (#421.2).
+    for &(key, vl) in &cse_load_list {
+        let off = emit_vec_addr(
+            ctx,
+            fb,
+            f,
+            locs,
+            &plan.walk_ptrs,
+            &cache,
+            key.base_val,
+            key.walk_ptr_idx,
+            key.elem_bytes,
+            idx_l,
+            key.extra_elems * key.elem_bytes,
+        );
+        match key.load_op {
+            0 => fb.v128_load(0, off),
+            1 => fb.v128_load16x4_s(0, off),
+            _ => fb.v128_load16x4_u(0, off),
+        }
+        fb.local_set(vl);
+    }
+
     for st in &plan.stores {
         let store_lanes = st.store_kind.lanes();
         let chunks = plan.step_elems / store_lanes;
         for chunk in 0..chunks {
             let extra_elems = chunk * store_lanes;
-            if let Some(wp_i) = st.walk_ptr_idx {
-                let wp_local = plan.walk_ptrs[wp_i].wasm_local(locs).unwrap();
-                fb.local_get(wp_local);
-            } else {
-                // Compute destination address: dst_base + i * store_kind.elem_bytes()
-                emit_val_read(ctx, fb, f, locs, st.dst_base_val, 4, false);
-                fb.local_get(idx_l);
-                let esz = st.store_kind.elem_bytes();
-                if esz > 1 {
-                    fb.i32_const(esz.trailing_zeros() as i32);
-                    fb.i32_shl();
-                }
-                fb.i32_add();
-            }
+            let store_off = emit_vec_addr(
+                ctx,
+                fb,
+                f,
+                locs,
+                &plan.walk_ptrs,
+                &cache,
+                st.dst_base_val,
+                st.walk_ptr_idx,
+                st.store_kind.elem_bytes(),
+                idx_l,
+                chunk * 16,
+            );
 
             if let VecExpr::NarrowI32ToI16 { signed, src } = &st.expr {
                 // Compute low 4 i32 lanes (extra_elems) and high 4 i32 lanes (extra_elems + 4), then narrow!
-                emit_vec_expr(ctx, fb, f, locs, &plan.walk_ptrs, src, idx_l, extra_elems);
                 emit_vec_expr(
                     ctx,
                     fb,
                     f,
                     locs,
                     &plan.walk_ptrs,
+                    &cache,
+                    src,
+                    idx_l,
+                    extra_elems,
+                );
+                emit_vec_expr(
+                    ctx,
+                    fb,
+                    f,
+                    locs,
+                    &plan.walk_ptrs,
+                    &cache,
                     src,
                     idx_l,
                     extra_elems + 4,
@@ -663,12 +1004,13 @@ pub(crate) fn try_emit_simd_loop(
                     f,
                     locs,
                     &plan.walk_ptrs,
+                    &cache,
                     &st.expr,
                     idx_l,
                     extra_elems,
                 );
             }
-            fb.v128_store(0, chunk * 16);
+            fb.v128_store(0, store_off);
         }
     }
 
@@ -708,6 +1050,7 @@ fn emit_vec_expr(
     f: &IrFunction,
     locs: &FnLocals,
     walk_ptrs: &[WalkPtr],
+    cache: &LoopEmitCache,
     expr: &VecExpr,
     idx_l: u32,
     extra_elems: u32,
@@ -718,49 +1061,73 @@ fn emit_vec_expr(
             walk_ptr_idx,
             kind,
         } => {
-            if let Some(wp_i) = *walk_ptr_idx {
-                let wp_local = walk_ptrs[wp_i].wasm_local(locs).unwrap();
-                fb.local_get(wp_local);
-            } else {
-                emit_val_read(ctx, fb, f, locs, *base_val, 4, false);
-                fb.local_get(idx_l);
-                let esz = kind.elem_bytes();
-                if esz > 1 {
-                    fb.i32_const(esz.trailing_zeros() as i32);
-                    fb.i32_shl();
-                }
-                fb.i32_add();
+            let key = LoadCseKey {
+                base_val: *base_val,
+                walk_ptr_idx: *walk_ptr_idx,
+                load_op: 0,
+                elem_bytes: kind.elem_bytes(),
+                extra_elems,
+            };
+            if let Some(&vl) = cache.cse_loads.get(&key) {
+                fb.local_get(vl);
+                return;
             }
-            fb.v128_load(0, extra_elems * kind.elem_bytes());
+            let off = emit_vec_addr(
+                ctx,
+                fb,
+                f,
+                locs,
+                walk_ptrs,
+                cache,
+                *base_val,
+                *walk_ptr_idx,
+                kind.elem_bytes(),
+                idx_l,
+                extra_elems * kind.elem_bytes(),
+            );
+            fb.v128_load(0, off);
         }
         VecExpr::ExtendLoadI16ToI32 {
             signed,
             base_val,
             walk_ptr_idx,
         } => {
-            if let Some(wp_i) = *walk_ptr_idx {
-                let wp_local = walk_ptrs[wp_i].wasm_local(locs).unwrap();
-                fb.local_get(wp_local);
-            } else {
-                emit_val_read(ctx, fb, f, locs, *base_val, 4, false);
-                fb.local_get(idx_l);
-                fb.i32_const(1);
-                fb.i32_shl();
-                fb.i32_add();
+            let key = LoadCseKey {
+                base_val: *base_val,
+                walk_ptr_idx: *walk_ptr_idx,
+                load_op: if *signed { 1 } else { 2 },
+                elem_bytes: 2,
+                extra_elems,
+            };
+            if let Some(&vl) = cache.cse_loads.get(&key) {
+                fb.local_get(vl);
+                return;
             }
-            let byte_off = extra_elems * 2;
+            let off = emit_vec_addr(
+                ctx,
+                fb,
+                f,
+                locs,
+                walk_ptrs,
+                cache,
+                *base_val,
+                *walk_ptr_idx,
+                2,
+                idx_l,
+                extra_elems * 2,
+            );
             if *signed {
-                fb.v128_load16x4_s(0, byte_off);
+                fb.v128_load16x4_s(0, off);
             } else {
-                fb.v128_load16x4_u(0, byte_off);
+                fb.v128_load16x4_u(0, off);
             }
         }
         VecExpr::MulShrI32 { lhs, rhs, shift } => {
             let va = locs.tmp_v128.expect("tmp_v128");
             let vb = locs.tmp_v128_b.expect("tmp_v128_b");
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, lhs, idx_l, extra_elems);
             fb.local_set(va);
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, rhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, rhs, idx_l, extra_elems);
             fb.local_set(vb);
             fb.local_get(va);
             fb.local_get(vb);
@@ -775,6 +1142,10 @@ fn emit_vec_expr(
             fb.i8x16_shuffle([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]);
         }
         VecExpr::Splat { scalar_val, kind } => {
+            if let Some(&vl) = cache.hoisted_splats.get(&(*scalar_val, *kind)) {
+                fb.local_get(vl);
+                return;
+            }
             emit_val_read(
                 ctx,
                 fb,
@@ -797,8 +1168,8 @@ fn emit_vec_expr(
             lhs,
             rhs,
         } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_elems);
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, rhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, lhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, rhs, idx_l, extra_elems);
             let sat = *mode == ArithMode::Saturating;
             match (op, kind, sat) {
                 (IrBinOp::Add, LaneKind::I8, true) => fb.i8x16_add_sat_s(),
@@ -829,7 +1200,7 @@ fn emit_vec_expr(
             lhs,
             shift_val,
         } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, lhs, idx_l, extra_elems);
             emit_val_read(ctx, fb, f, locs, *shift_val, 4, false);
             match (op, kind) {
                 (IrBinOp::Shl, LaneKind::I8 | LaneKind::U8) => fb.i8x16_shl(),
@@ -845,7 +1216,7 @@ fn emit_vec_expr(
             }
         }
         VecExpr::UnOp { op, kind, val } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, val, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, val, idx_l, extra_elems);
             match (op, kind) {
                 (IrUnOp::Neg, LaneKind::I8 | LaneKind::U8) => fb.i8x16_neg(),
                 (IrUnOp::Neg, LaneKind::I16 | LaneKind::U16) => fb.i16x8_neg(),
@@ -859,8 +1230,8 @@ fn emit_vec_expr(
             lhs,
             rhs,
         } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_elems);
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, rhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, lhs, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, rhs, idx_l, extra_elems);
             match (is_min, kind) {
                 (true, LaneKind::I8) => fb.i8x16_min_s(),
                 (true, LaneKind::U8) => fb.i8x16_min_u(),
@@ -877,7 +1248,7 @@ fn emit_vec_expr(
             }
         }
         VecExpr::ClampI32Const { src, lo, hi } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, src, idx_l, extra_elems);
+            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, cache, src, idx_l, extra_elems);
             let lo_b = lo.to_le_bytes();
             let hi_b = hi.to_le_bytes();
             let mut v_lo = [0u8; 16];

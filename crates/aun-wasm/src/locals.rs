@@ -38,9 +38,12 @@ pub(crate) struct FnLocals {
     pub(crate) tmp3: u32,
     /// Scratch `i64` local for fixed-point multiply/divide.
     pub(crate) tmp64: u32,
-    /// Scratch `v128` locals for `wasm32(simd128)` memory ops and vectorized loops (#400, #419).
+    /// Scratch `v128` locals for `wasm32(simd128)` memory ops and vectorized loops (#400, #419, #421).
     pub(crate) tmp_v128: Option<u32>,
     pub(crate) tmp_v128_b: Option<u32>,
+    /// Start index and count of extra `v128` pool locals for loop-invariant splat LICM & load CSE (#421).
+    pub(crate) tmp_v128_pool_start: Option<u32>,
+    pub(crate) tmp_v128_pool_len: u32,
     /// Extra locals declared after parameters: `(count, ValType)`.
     pub(crate) extra_locals: Vec<(u32, ValType)>,
 }
@@ -307,13 +310,15 @@ impl FnLocals {
             extra_locals.push((i32_extras, ValType::I32));
         }
         extra_locals.push((1, ValType::I64));
-        let (tmp_v128, tmp_v128_b) = if layout.variant == aun_ir::Wasm32Variant::Simd128 {
-            let idx = tmp64 + 1;
-            extra_locals.push((2, ValType::V128));
-            (Some(idx), Some(idx + 1))
-        } else {
-            (None, None)
-        };
+        let (tmp_v128, tmp_v128_b, tmp_v128_pool_start, tmp_v128_pool_len) =
+            if layout.variant == aun_ir::Wasm32Variant::Simd128 {
+                let idx = tmp64 + 1;
+                const POOL_LEN: u32 = 8;
+                extra_locals.push((2 + POOL_LEN, ValType::V128));
+                (Some(idx), Some(idx + 1), Some(idx + 2), POOL_LEN)
+            } else {
+                (None, None, None, 0)
+            };
 
         Self {
             ctx_local,
@@ -334,6 +339,8 @@ impl FnLocals {
             tmp64,
             tmp_v128,
             tmp_v128_b,
+            tmp_v128_pool_start,
+            tmp_v128_pool_len,
             extra_locals,
         }
     }

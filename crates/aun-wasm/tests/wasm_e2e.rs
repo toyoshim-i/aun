@@ -716,24 +716,36 @@ pub fn run_test(len: u32) -> i32 {
     let out_simd = compile_wasm(&prog_simd, CompileOptions::release()).expect("wasm simd #419");
     validate_with_wabt_if_installed(&out_simd.wasm_bytes, "issue419_simd128");
 
-    // Verify all three #419 SIMD128 features emitted real v128 instructions.
+    // Verify all three #419 SIMD128 features + #421 LICM/CSE/offset-folding emitted real v128 ops.
     assert!(
-        out_simd.wat_text.contains("v128.store offset=16"),
-        "expected mixed-width bus clear to emit chunked v128.store offset=16:\n{}",
+        out_simd.wat_text.contains("v128.store offset=1040"),
+        "expected mixed-width bus clear to fold constant base (1024+16=1040) into v128.store offset= (#419, #421):\n{}",
         out_simd.wat_text
     );
-    assert!(
-        out_simd.wat_text.contains("v128.load16x4_s"),
-        "expected i16 -> i32 sign-extending load to emit v128.load16x4_s:\n{}",
-        out_simd.wat_text
+    let mix_wat = out_simd
+        .wat_text
+        .split("(func $mix_voice ")
+        .nth(1)
+        .expect("mix_voice wat")
+        .split("\n  (func ")
+        .next()
+        .unwrap();
+    let mix_loop_wat = mix_wat.split("loop\n").nth(1).expect("mix_voice loop wat");
+    assert_eq!(
+        mix_loop_wat.matches("v128.load16x4_s offset=").count(),
+        1,
+        "expected #421 CSE + offset folding to emit exactly 1 v128.load16x4_s offset= in mix_voice loop:\n{mix_wat}"
     );
     assert!(
-        out_simd.wat_text.contains("i64x2.extmul_low_i32x4_s")
-            && out_simd.wat_text.contains("i64x2.extmul_high_i32x4_s")
-            && out_simd.wat_text.contains("i64x2.shr_s")
-            && out_simd.wat_text.contains("i8x16.shuffle"),
-        "expected widening fixed-point mul-shr to emit i64x2.extmul + shr_s + shuffle:\n{}",
-        out_simd.wat_text
+        !mix_loop_wat.contains("i32x4.splat"),
+        "expected #421 LICM to hoist all i32x4.splat out of mix_voice SIMD loop:\n{mix_wat}"
+    );
+    assert!(
+        mix_wat.contains("i64x2.extmul_low_i32x4_s")
+            && mix_wat.contains("i64x2.extmul_high_i32x4_s")
+            && mix_wat.contains("i64x2.shr_s")
+            && mix_wat.contains("i8x16.shuffle"),
+        "expected widening fixed-point mul-shr to emit i64x2.extmul + shr_s + shuffle:\n{mix_wat}"
     );
 
     // Verify bit-for-bit parity between MVP and SIMD128 across multiple, non-multiple, and tiny lengths!
