@@ -1,0 +1,229 @@
+//! Intra-block SSA register allocation and 16-bit LE load coalescing for `pi32v2`.
+//!
+//! Complements `aun_ir::regalloc::allocate_cross_block_regs` (which handles cross-block
+//! locals and SSA values in `r4..r13`) by assigning intra-block SSA temporaries to:
+//! 1. Caller-saved `r3` (zero prologue/epilogue cost) when the live interval does not
+//!    cross an `r3`-clobbering instruction (`Call`, `MemCopy`, 32-bit fixed mul/div, etc.).
+//! 2. Any unused callee-saved registers in `avail_pool` (`r4..r13`).
+
+use crate::layout::{LayoutPi32v2, type_size};
+use aun_ir::{BasicBlock, IrBinOp, IrFunction, IrInst, IrProgram, IrType, Terminator, ValueId};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) use aun_ir::le16::CoalescedLe16;
+
+fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
+    match inst {
+        IrInst::Call { .. }
+        | IrInst::ExternCall { .. }
+        | IrInst::CallIndirect { .. }
+        | IrInst::StateTransition { .. }
+        | IrInst::StateDispatch { .. }
+        | IrInst::InlineAsm { .. }
+        | IrInst::MemCopy { .. }
+        | IrInst::MemSet { .. } => true,
+        IrInst::BinOp { op, ty, .. } => {
+            matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
+                && matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
+                && type_size(program, ty) == 4
+        }
+        _ => false,
+    }
+}
+
+/// Allocates intra-block SSA temporaries for every block in `f`, returning:
+/// - `per_bb_regs[bi]`: map of intra-block `ValueId -> reg` (`r3` or free `r4..r13`)
+/// - `max_callee_reg`: highest callee-saved register (`4..=13`) used by intra-block allocation (0 if none)
+pub(crate) fn allocate_intra_block_regs(
+    program: &IrProgram,
+    f: &IrFunction,
+    fn_val_sizes: &HashMap<ValueId, u16>,
+    avail_pool: &[u8],
+    used_cross_regs: &HashSet<u8>,
+    cross_val_regs: &HashMap<ValueId, u8>,
+    cur_consts: &HashMap<ValueId, (u64, u16)>,
+) -> (Vec<HashMap<ValueId, u8>>, u8) {
+    // Identify all values used in >1 block (or in any Phi). Those are cross-block and excluded.
+    let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                def_block.insert(d, bi);
+            }
+        }
+    }
+    let mut cross_block_vals: HashSet<ValueId> = HashSet::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, incoming, .. } = inst {
+                cross_block_vals.insert(*dst);
+                for &(_, v) in incoming {
+                    cross_block_vals.insert(v);
+                }
+                continue;
+            }
+            inst.for_each_use(|v| {
+                if def_block.get(&v).copied() != Some(bi) {
+                    cross_block_vals.insert(v);
+                }
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                if def_block.get(&v).copied() != Some(bi) {
+                    cross_block_vals.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let free_callee: Vec<u8> = avail_pool
+        .iter()
+        .copied()
+        .filter(|r| !used_cross_regs.contains(r))
+        .collect();
+
+    let mut per_bb_regs: Vec<HashMap<ValueId, u8>> = Vec::with_capacity(f.blocks.len());
+    let mut max_callee_reg: u8 = 0;
+
+    for bb in &f.blocks {
+        let (bb_map, bb_max) = alloc_bb(
+            program,
+            bb,
+            fn_val_sizes,
+            &free_callee,
+            cross_val_regs,
+            cur_consts,
+            &cross_block_vals,
+        );
+        max_callee_reg = max_callee_reg.max(bb_max);
+        per_bb_regs.push(bb_map);
+    }
+
+    (per_bb_regs, max_callee_reg)
+}
+
+fn alloc_bb(
+    program: &IrProgram,
+    bb: &BasicBlock,
+    fn_val_sizes: &HashMap<ValueId, u16>,
+    free_callee: &[u8],
+    cross_val_regs: &HashMap<ValueId, u8>,
+    cur_consts: &HashMap<ValueId, (u64, u16)>,
+    cross_block_vals: &HashSet<ValueId>,
+) -> (HashMap<ValueId, u8>, u8) {
+    let n = bb.insts.len();
+    let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
+    let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+    let mut r3_clobbers: Vec<usize> = Vec::new();
+
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        if inst_clobbers_r3(program, inst) {
+            r3_clobbers.push(ii);
+        }
+        inst.for_each_use(|v| {
+            if def_pos.contains_key(&v) {
+                last_use.insert(v, ii);
+            }
+        });
+        if let Some(d) = inst.dst()
+            && !matches!(inst, IrInst::Phi { .. })
+            && !cross_val_regs.contains_key(&d)
+            && !cur_consts.contains_key(&d)
+            && !cross_block_vals.contains(&d)
+            && matches!(fn_val_sizes.get(&d).copied().unwrap_or(4), 1 | 2 | 4)
+        {
+            def_pos.insert(d, ii);
+        }
+    }
+    match bb.term {
+        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+            if def_pos.contains_key(&v) {
+                last_use.insert(v, n);
+            }
+        }
+        _ => {}
+    }
+
+    // Build sorted intervals `(start, end, vid)` for values actually used within this BB.
+    let mut intervals: Vec<(usize, usize, ValueId)> = def_pos
+        .into_iter()
+        .filter_map(|(v, s)| last_use.get(&v).map(|&e| (s, e, v)))
+        .collect();
+    intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
+
+    // Linear scan: track `active: Vec<(end, reg)>`.
+    let mut active: Vec<(usize, u8)> = Vec::new();
+    let mut bb_regs: HashMap<ValueId, u8> = HashMap::new();
+    let mut max_callee_reg: u8 = 0;
+
+    for (start, end, vid) in intervals {
+        // Expire intervals whose last use is `<= start` (a register freed at `start` can be
+        // reused for the destination defined at `start`, since inputs are read before dst write).
+        active.retain(|&(a_end, _)| a_end > start);
+
+        let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c < end);
+        let reg_in_use = |r: u8| active.iter().any(|&(_, ar)| ar == r);
+
+        let chosen = if !crosses_r3 && !reg_in_use(3) {
+            Some(3u8)
+        } else {
+            free_callee.iter().copied().find(|&r| !reg_in_use(r))
+        };
+
+        if let Some(r) = chosen {
+            bb_regs.insert(vid, r);
+            active.push((end, r));
+            if r >= 4 {
+                max_callee_reg = max_callee_reg.max(r);
+            }
+        }
+    }
+
+    (bb_regs, max_callee_reg)
+}
+
+/// Thin `pi32v2` wrapper around [`aun_ir::le16::detect_le16_loads`] (max immediate halfword
+/// offset 510 bytes).
+pub(crate) fn detect_le16_loads(
+    program: &IrProgram,
+    layout: &LayoutPi32v2,
+    fid: u32,
+    insts: &[IrInst],
+    total_uses: &HashMap<ValueId, usize>,
+    cur_consts: &HashMap<ValueId, (u64, u16)>,
+    cur_val_regs: &HashMap<ValueId, u8>,
+) -> (HashSet<usize>, HashMap<usize, CoalescedLe16>) {
+    let fn_consts32: HashMap<ValueId, (u32, u16)> = cur_consts
+        .iter()
+        .map(|(&v, &(c, sz))| (v, (c as u32, sz)))
+        .collect();
+    aun_ir::le16::detect_le16_loads(
+        program,
+        insts,
+        total_uses,
+        &fn_consts32,
+        510,
+        |d, target| {
+            let d_reg = cur_val_regs.get(&d).copied();
+            let t_reg = cur_val_regs.get(&target).copied();
+            if d_reg.is_some() && d_reg == t_reg {
+                return true;
+            }
+            if t_reg.is_none()
+                && let (Some(da), Some(ta)) = (
+                    layout.val_offs.get(&(fid, d)).copied(),
+                    layout.val_offs.get(&(fid, target)).copied(),
+                )
+            {
+                let dsz = u32::from(layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4));
+                let tsz = u32::from(layout.val_sizes.get(&(fid, target)).copied().unwrap_or(4));
+                if da < ta + tsz && ta < da + dsz {
+                    return true;
+                }
+            }
+            false
+        },
+    )
+}

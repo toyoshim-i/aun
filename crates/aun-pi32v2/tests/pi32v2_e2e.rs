@@ -443,3 +443,75 @@ pub fn cold_xip_caller(a: fixed<u32, 16>, b: fixed<u32, 16>) -> u32 {
         0x2_8000
     );
 }
+
+#[test]
+fn pi32v2_issue434_hot_osc_loop_eliminates_r15_spills_and_coalesces_le16() {
+    let src = r#"
+target fm1 : pi32v2(r3) {
+    space XipFlash : code @ 0x0200_0000..0x0240_0000;
+    space AppRam : sram_code @ 0x01C0_0000..0x01C2_0000;
+}
+
+static PCM: [u8; 16] = [
+    0x10, 0x01, 0x20, 0x02, 0x30, 0x03, 0x40, 0x04,
+    0xF0, 0xFE, 0xE0, 0xFD, 0xD0, 0xFC, 0xC0, 0xFB,
+];
+
+#[space(AppRam, recursive)]
+pub fn render_osc_fast(phase0: u32, step: u32, out: &mut [i32; 8]) -> i32 {
+    let mut phase: u32 = phase0;
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < 8 {
+        let idx: u32 = ((phase >> 17) & 7) << 1;
+        let lo: u16 = PCM[idx] as u16;
+        let hi: u16 = PCM[idx + 1] as u16;
+        let sample: i32 = ((lo | (hi << 8)) as i16) as i32;
+        out[i] = sample;
+        acc = acc + sample;
+        phase = phase + step;
+        i = i + 1;
+    }
+    return acc;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let fn_body = out
+        .asm_listing
+        .split("__aun_fn_0_render_osc_fast:\n")
+        .nth(1)
+        .expect("render_osc_fast")
+        .split(".size\t__aun_fn_0_render_osc_fast")
+        .next()
+        .unwrap();
+
+    // 1. Hot loop body should have zero `[r15+` SSA temp spills/reloads (only prologue param loads).
+    let loop_part = fn_body.split(".L_f0_bb1:").nth(1).unwrap_or(fn_body);
+    assert!(
+        !loop_part.contains("[r15+"),
+        "issue #434: expected zero [r15+] spills inside hot render_osc_fast loop:\n{fn_body}"
+    );
+    // 2. 16-bit LE byte-pair load coalesced into `h[...] (s)`.
+    assert!(
+        fn_body.contains("h[") && fn_body.contains("(s)"),
+        "issue #434: expected 16-bit LE load coalescing to `h[...]`:\n{fn_body}"
+    );
+    // 3. Immediate increment `+= 4` (OSR strided pointer) / `+= 1` used instead of `r1 = imm; r0 = r0 + r1`.
+    assert!(
+        fn_body.contains("+= 4") || fn_body.contains("+= 1"),
+        "issue #434: expected immediate `+=` increment in loop:\n{fn_body}"
+    );
+
+    // 4. Verify exact execution on the pi32v2 VM.
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let out_buf = vm.alloc_host_buf(&[0u8; 32]);
+    let acc = vm.call("render_osc_fast", &[ctx, 0, 1 << 17, out_buf]) as i32;
+    // Samples: 0x0110 (272) + 0x0220 (544) + 0x0330 (816) + 0x0440 (1088)
+    //        + 0xFEF0 (-272) + 0xFDE0 (-544) + 0xFCD0 (-816) + 0xFBC0 (-1088) = 0
+    assert_eq!(acc, 0, "render_osc_fast acc mismatch (#434):\n{fn_body}");
+    assert_eq!(vm.read_u32(out_buf) as i32, 0x0110);
+    assert_eq!(vm.read_u32(out_buf + 16) as i32, -0x0110);
+}

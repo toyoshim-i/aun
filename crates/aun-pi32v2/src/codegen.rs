@@ -152,7 +152,12 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
     let mut cg = CodegenPi32v2::new(&prepared, &layout, &opts);
     cg.emit_module()?;
     let raw_asm = cg.asm;
-    let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm);
+    let mut fn_ssa_offs: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
+    for (&(fid, _), &off) in &layout.val_offs {
+        let lbl = internal_fn_label(&prepared, fid);
+        fn_ssa_offs.entry(lbl).or_default().insert(off);
+    }
+    let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm, &fn_ssa_offs);
 
     Ok(Pi32v2Output {
         variant: layout.variant,
@@ -446,6 +451,37 @@ impl<'a> CodegenPi32v2<'a> {
         }
         let off = self.val_off(fid, vid);
         self.emit_store_state(src, off, sz);
+    }
+
+    /// Returns the register holding `vid` directly when no sign/zero extension is needed;
+    /// otherwise loads `vid` into `scratch` and returns `scratch`.
+    fn load_val_or_reg(
+        &mut self,
+        scratch: u8,
+        fid: u32,
+        vid: ValueId,
+        sz: u16,
+        signed: bool,
+    ) -> u8 {
+        if let Some(&reg) = self.cur_val_regs.get(&vid)
+            && sz == 4
+        {
+            return reg;
+        }
+        self.emit_load_val(scratch, fid, vid, sz, signed);
+        scratch
+    }
+
+    /// Returns the destination register for `dst` if register-allocated, else `fallback`.
+    fn dst_reg_or(&self, dst: ValueId, fallback: u8) -> u8 {
+        self.cur_val_regs.get(&dst).copied().unwrap_or(fallback)
+    }
+
+    /// Stores `reg` into `dst`'s Uchiguri slot if `dst` is not already allocated to `reg`.
+    fn finish_dst(&mut self, reg: u8, fid: u32, dst: ValueId, sz: u16) {
+        if self.cur_val_regs.get(&dst) != Some(&reg) {
+            self.emit_store_val(reg, fid, dst, sz);
+        }
     }
 
     /// Loads a local slot (from its allocated callee-saved register or Uchiguri state frame) into `r{dst}`.
@@ -760,6 +796,31 @@ impl<'a> CodegenPi32v2<'a> {
             4,
             &std::collections::HashSet::new(),
         );
+        // #434: Allocate intra-block SSA temporaries to `r3` (zero prologue cost) and any
+        // unused callee-saved registers in `avail_pool` so hot loops avoid `[r15]` spill/reload.
+        let used_cross_regs: std::collections::HashSet<u8> = self
+            .cur_slot_regs
+            .values()
+            .chain(self.cur_val_regs.values())
+            .copied()
+            .collect();
+        let (per_bb_intra_regs, intra_max_callee) = crate::regalloc::allocate_intra_block_regs(
+            self.program,
+            f,
+            &fn_val_sizes,
+            &avail_pool,
+            &used_cross_regs,
+            &self.cur_val_regs,
+            &self.cur_consts,
+        );
+        if intra_max_callee > max_saved_reg {
+            max_saved_reg = intra_max_callee;
+            self.cur_num_callee_regs = if max_saved_reg >= 4 {
+                max_saved_reg - 3
+            } else {
+                0
+            };
+        }
         let phi_copies = collect_phi_copies(self.program, f);
         let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
         for bb in &f.blocks {
@@ -796,6 +857,19 @@ impl<'a> CodegenPi32v2<'a> {
         for (pos, &bi) in emit_order.iter().enumerate() {
             let bb = &f.blocks[bi];
             let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
+            let intra_regs = &per_bb_intra_regs[bi];
+            for (&vid, &reg) in intra_regs {
+                self.cur_val_regs.insert(vid, reg);
+            }
+            let (le16_skip, le16_emit) = crate::regalloc::detect_le16_loads(
+                self.program,
+                self.layout,
+                fid,
+                &bb.insts,
+                &total_uses,
+                &self.cur_consts,
+                &self.cur_val_regs,
+            );
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
             let emit_end = if fused_cmp.is_some() {
                 bb.insts.len() - 1
@@ -806,9 +880,31 @@ impl<'a> CodegenPi32v2<'a> {
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
             while ii < emit_end {
+                if le16_skip.contains(&ii) {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&le) = le16_emit.get(&ii) {
+                    let dr = self.dst_reg_or(le.dst, 0);
+                    if let Some(off) = le.byte_offset {
+                        let br = self.load_val_or_reg(1, fid, le.base, 4, false);
+                        self.emit_load_mem(dr, br, u32::from(off), 2, le.signed, 2);
+                    } else {
+                        let br = self.load_val_or_reg(0, fid, le.base, 4, false);
+                        let idx_sz = self.val_size(fid, le.index);
+                        let ir = self.load_val_or_reg(1, fid, le.index, idx_sz, false);
+                        let _ = writeln!(self.asm, "\tr1 = r{br} + r{ir}");
+                        self.emit_load_mem(dr, 1, 0, 2, le.signed, 2);
+                    }
+                    self.finish_dst(dr, fid, le.dst, le.dst_sz);
+                    ii += 1;
+                    continue;
+                }
                 // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr`
                 // directly into `[rBase + byte_offset]`.
                 if ii + 1 < emit_end
+                    && !le16_skip.contains(&(ii + 1))
+                    && !le16_emit.contains_key(&(ii + 1))
                     && let IrInst::FieldAddr {
                         dst: fa_dst,
                         base,
@@ -823,9 +919,10 @@ impl<'a> CodegenPi32v2<'a> {
                         {
                             let sz = type_size(self.program, ty);
                             let signed = is_signed_ty(ty);
-                            self.emit_load_val(1, fid, *base, 4, false);
-                            self.emit_load_mem(0, 1, u32::from(*byte_offset), sz, signed, 2);
-                            self.emit_store_val(0, fid, *dst, sz);
+                            let br = self.load_val_or_reg(1, fid, *base, 4, false);
+                            let dr = self.dst_reg_or(*dst, 0);
+                            self.emit_load_mem(dr, br, u32::from(*byte_offset), sz, signed, 2);
+                            self.finish_dst(dr, fid, *dst, sz);
                             ii += 2;
                             continue;
                         }
@@ -834,9 +931,9 @@ impl<'a> CodegenPi32v2<'a> {
                                 && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
                         {
                             let sz = type_size(self.program, ty);
-                            self.emit_load_val(1, fid, *base, 4, false);
-                            self.emit_load_val(0, fid, *val, sz, false);
-                            self.emit_store_mem(0, 1, u32::from(*byte_offset), sz, 2);
+                            let br = self.load_val_or_reg(1, fid, *base, 4, false);
+                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                            self.emit_store_mem(vr, br, u32::from(*byte_offset), sz, 2);
                             ii += 2;
                             continue;
                         }
@@ -847,6 +944,9 @@ impl<'a> CodegenPi32v2<'a> {
                 ii += 1;
             }
             self.emit_terminator(fid, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp)?;
+            for &vid in intra_regs.keys() {
+                self.cur_val_regs.remove(&vid);
+            }
         }
 
         let _ = writeln!(self.asm, "\t.size\t{lbl}, .-{lbl}\n");
@@ -948,33 +1048,42 @@ impl<'a> CodegenPi32v2<'a> {
                     .is_some_and(|v| !v.is_empty());
                 let then_lbl = self.bb_lbl(fid, *then_bb);
                 let else_lbl = self.bb_lbl(fid, *else_bb);
-                let cond_true = if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                let (cond_true, cond_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
                     let signed = is_signed_ty(ty);
                     let l_sz = self.val_size(fid, lhs);
-                    self.emit_load_val(0, fid, lhs, l_sz, signed);
-                    self.emit_load_val(1, fid, rhs, l_sz, signed);
+                    let lr = self.load_val_or_reg(0, fid, lhs, l_sz, signed);
+                    let rr = self.load_val_or_reg(1, fid, rhs, l_sz, signed);
                     let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                         "ifs"
                     } else {
                         "if"
                     };
-                    let sym = match op {
-                        IrBinOp::Eq => "==",
-                        IrBinOp::Ne => "!=",
-                        IrBinOp::Lt => "<",
-                        IrBinOp::Le => "<=",
-                        IrBinOp::Gt => ">",
-                        IrBinOp::Ge => ">=",
+                    let (sym, inv_sym) = match op {
+                        IrBinOp::Eq => ("==", "!="),
+                        IrBinOp::Ne => ("!=", "=="),
+                        IrBinOp::Lt => ("<", ">="),
+                        IrBinOp::Le => ("<=", ">"),
+                        IrBinOp::Gt => (">", "<="),
+                        IrBinOp::Ge => (">=", "<"),
                         _ => unreachable!(),
                     };
-                    format!("{kw} (r0 {sym} r1)")
+                    (
+                        format!("{kw} (r{lr} {sym} r{rr})"),
+                        format!("{kw} (r{lr} {inv_sym} r{rr})"),
+                    )
                 } else {
-                    self.emit_load_val(0, fid, *cond, 1, false);
-                    "if (r0 != 0)".to_string()
+                    let cr = self.load_val_or_reg(0, fid, *cond, 1, false);
+                    (format!("if (r{cr} != 0)"), format!("if (r{cr} == 0)"))
                 };
                 if !has_then_phi && !has_else_phi {
-                    let _ = writeln!(self.asm, "\t{cond_true} goto {then_lbl}");
-                    let _ = writeln!(self.asm, "\tgoto {else_lbl}");
+                    if next_bb == Some(*then_bb) {
+                        let _ = writeln!(self.asm, "\t{cond_false} goto {else_lbl}");
+                    } else if next_bb == Some(*else_bb) {
+                        let _ = writeln!(self.asm, "\t{cond_true} goto {then_lbl}");
+                    } else {
+                        let _ = writeln!(self.asm, "\t{cond_true} goto {then_lbl}");
+                        let _ = writeln!(self.asm, "\tgoto {else_lbl}");
+                    }
                 } else {
                     let edge_then = self.fresh_lbl("br_then");
                     let _ = writeln!(self.asm, "\t{cond_true} goto {edge_then}");
@@ -1020,8 +1129,9 @@ impl<'a> CodegenPi32v2<'a> {
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
                 if matches!(sz, 1 | 2 | 4) {
-                    self.emit_load_slot(0, fid, *slot, sz, is_signed_ty(ty));
-                    self.emit_store_val(0, fid, *dst, sz);
+                    let dr = self.dst_reg_or(*dst, 0);
+                    self.emit_load_slot(dr, fid, *slot, sz, is_signed_ty(ty));
+                    self.finish_dst(dr, fid, *dst, sz);
                 } else if sz > 0 {
                     let s_off = self.slot_off(fid, *slot);
                     let d_off = self.val_off(fid, *dst);
@@ -1031,8 +1141,8 @@ impl<'a> CodegenPi32v2<'a> {
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
                 if matches!(sz, 1 | 2 | 4) {
-                    self.emit_load_val(0, fid, *val, sz, is_signed_ty(ty));
-                    self.emit_store_slot(0, fid, *slot, sz);
+                    let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
+                    self.emit_store_slot(vr, fid, *slot, sz);
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
                     let d_off = self.slot_off(fid, *slot);
@@ -1073,9 +1183,21 @@ impl<'a> CodegenPi32v2<'a> {
                 base,
                 byte_offset,
             } => {
-                self.emit_load_val(0, fid, *base, 4, false);
-                self.emit_add_imm(0, 0, u32::from(*byte_offset), 1);
-                self.emit_store_val(0, fid, *dst, 4);
+                let br = self.load_val_or_reg(0, fid, *base, 4, false);
+                let dr = self.dst_reg_or(*dst, 0);
+                if *byte_offset == 0 {
+                    if dr != br {
+                        let _ = writeln!(self.asm, "\tr{dr} = r{br}");
+                    }
+                } else if *byte_offset <= 127 {
+                    if dr != br {
+                        let _ = writeln!(self.asm, "\tr{dr} = r{br}");
+                    }
+                    let _ = writeln!(self.asm, "\tr{dr} += {}", *byte_offset);
+                } else {
+                    self.emit_add_imm(dr, br, u32::from(*byte_offset), 1);
+                }
+                self.finish_dst(dr, fid, *dst, 4);
             }
             IrInst::IndexAddr {
                 dst,
@@ -1085,52 +1207,58 @@ impl<'a> CodegenPi32v2<'a> {
                 ..
             } => {
                 let idx_sz = self.val_size(fid, *index);
-                self.emit_load_val(0, fid, *base, 4, false);
-                self.emit_load_val(1, fid, *index, idx_sz, false);
-                match *elem_size {
-                    1 => {}
-                    2 => {
-                        let _ = writeln!(self.asm, "\tr1 = r1 << 1");
+                let br = self.load_val_or_reg(0, fid, *base, 4, false);
+                let dr = self.dst_reg_or(*dst, 0);
+                let ir = if *elem_size == 1 {
+                    self.load_val_or_reg(1, fid, *index, idx_sz, false)
+                } else {
+                    let raw_ir = self.load_val_or_reg(1, fid, *index, idx_sz, false);
+                    match *elem_size {
+                        2 => {
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 1");
+                        }
+                        4 => {
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 2");
+                        }
+                        8 => {
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 3");
+                        }
+                        n => {
+                            self.emit_mov_u32(2, u32::from(n));
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} * r2");
+                        }
                     }
-                    4 => {
-                        let _ = writeln!(self.asm, "\tr1 = r1 << 2");
-                    }
-                    8 => {
-                        let _ = writeln!(self.asm, "\tr1 = r1 << 3");
-                    }
-                    n => {
-                        self.emit_mov_u32(2, u32::from(n));
-                        let _ = writeln!(self.asm, "\tr1 = r1 * r2");
-                    }
-                }
-                let _ = writeln!(self.asm, "\tr0 = r0 + r1");
-                self.emit_store_val(0, fid, *dst, 4);
+                    1
+                };
+                let _ = writeln!(self.asm, "\tr{dr} = r{br} + r{ir}");
+                self.finish_dst(dr, fid, *dst, 4);
             }
             IrInst::LoadPtr { dst, addr, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                self.emit_load_val(1, fid, *addr, 4, false);
+                let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
-                    self.emit_load_mem(0, 1, 0, sz, is_signed_ty(ty), 2);
-                    self.emit_store_val(0, fid, *dst, sz);
+                    let dr = self.dst_reg_or(*dst, 0);
+                    self.emit_load_mem(dr, ar, 0, sz, is_signed_ty(ty), 2);
+                    self.finish_dst(dr, fid, *dst, sz);
                 } else if sz > 0 {
                     let d_off = self.val_off(fid, *dst);
                     for i in 0..u32::from(sz) {
-                        self.emit_load_mem(0, 1, i, 1, false, 2);
+                        self.emit_load_mem(0, ar, i, 1, false, 2);
                         self.emit_store_state(0, d_off + i, 1);
                     }
                 }
             }
             IrInst::StorePtr { addr, val, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                self.emit_load_val(1, fid, *addr, 4, false);
+                let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
-                    self.emit_load_val(0, fid, *val, sz, is_signed_ty(ty));
-                    self.emit_store_mem(0, 1, 0, sz, 2);
+                    let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
+                    self.emit_store_mem(vr, ar, 0, sz, 2);
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
                     for i in 0..u32::from(sz) {
                         self.emit_load_state(0, s_off + i, 1, false);
-                        self.emit_store_mem(0, 1, i, 1, 2);
+                        self.emit_store_mem(0, ar, i, 1, 2);
                     }
                 }
             }
@@ -1624,8 +1752,30 @@ impl<'a> CodegenPi32v2<'a> {
 
         match op {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
-                self.emit_load_val(0, fid, lhs, sz, signed);
-                self.emit_load_val(1, fid, rhs, sz, signed);
+                let dr = self.dst_reg_or(dst, 0);
+                // Use 1-instruction `rD += imm` for small signed constant add/sub (-128..=127).
+                if matches!(op, IrBinOp::Add | IrBinOp::Sub)
+                    && let Some(&(rc, _)) = self.cur_consts.get(&rhs)
+                {
+                    let delta_i64 = if op == IrBinOp::Add {
+                        (rc as i32) as i64
+                    } else {
+                        -((rc as i32) as i64)
+                    };
+                    if (-128..=127).contains(&delta_i64) {
+                        let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                        if dr != lr {
+                            let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
+                        }
+                        if delta_i64 != 0 {
+                            let _ = writeln!(self.asm, "\tr{dr} += {delta_i64}");
+                        }
+                        self.finish_dst(dr, fid, dst, sz);
+                        return;
+                    }
+                }
+                let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
                 let sym = match op {
                     IrBinOp::Add => "+",
                     IrBinOp::Sub => "-",
@@ -1634,8 +1784,8 @@ impl<'a> CodegenPi32v2<'a> {
                     IrBinOp::BitXor => "^",
                     _ => unreachable!(),
                 };
-                let _ = writeln!(self.asm, "\tr0 = r0 {sym} r1");
-                self.emit_store_val(0, fid, dst, sz);
+                let _ = writeln!(self.asm, "\tr{dr} = r{lr} {sym} r{rr}");
+                self.finish_dst(dr, fid, dst, sz);
             }
             IrBinOp::Shl | IrBinOp::Shr => {
                 let r_sz = self.val_size(fid, rhs);
@@ -1651,29 +1801,38 @@ impl<'a> CodegenPi32v2<'a> {
                 } else {
                     ">>"
                 };
-                self.emit_load_val(0, fid, lhs, sz, signed);
+                let dr = self.dst_reg_or(dst, 0);
+                let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
                 if let Some(&(rc, _)) = self.cur_consts.get(&rhs) {
                     let sh = (rc as u32) & mask;
                     if sh != 0 {
-                        let _ = writeln!(self.asm, "\tr0 = r0 {sym} {sh}");
+                        let _ = writeln!(self.asm, "\tr{dr} = r{lr} {sym} {sh}");
+                    } else if dr != lr {
+                        let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
                     }
                 } else {
-                    self.emit_load_val(1, fid, rhs, r_sz, false);
-                    let _ = writeln!(self.asm, "\tr1 = r1 & 0x{mask:X}");
-                    let _ = writeln!(self.asm, "\tr0 = r0 {sym} r1");
+                    let rr = self.load_val_or_reg(1, fid, rhs, r_sz, false);
+                    let _ = writeln!(self.asm, "\tr1 = r{rr} & 0x{mask:X}");
+                    let _ = writeln!(self.asm, "\tr{dr} = r{lr} {sym} r1");
                 }
-                self.emit_store_val(0, fid, dst, sz);
+                self.finish_dst(dr, fid, dst, sz);
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
+                if frac_bits == 0 {
+                    let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                    let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
+                    let dr = self.dst_reg_or(dst, 0);
+                    let _ = writeln!(self.asm, "\tr{dr} = r{lr} * r{rr}");
+                    self.finish_dst(dr, fid, dst, sz);
+                    return;
+                }
                 self.emit_load_val(0, fid, lhs, sz, signed);
                 self.emit_load_val(1, fid, rhs, sz, signed);
-                if frac_bits == 0 {
-                    let _ = writeln!(self.asm, "\tr0 = r0 * r1");
-                } else if sz <= 2 {
+                if sz <= 2 {
                     // 8/16-bit fixed-point products fit cleanly in 32 bits without 64-bit mul.
                     let _ = writeln!(self.asm, "\tr0 = r0 * r1");
                     if signed && op == IrBinOp::MulFixedTrunc {
