@@ -142,12 +142,25 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<LirChunk> {
         raw_chunks.push(cur);
     }
 
-    // 2. Build label -> chunk_idx map and merge any chunks coupled by `jr`/`djnz` targets.
-    let mut lbl_to_chunk: HashMap<String, usize> = HashMap::new();
+    // 2. Build label -> chunk_idx map (preserving all defining chunks for local labels) and merge
+    //    only genuinely adjacent chunks coupled by `jr`/`djnz` targets (max ±128B displacement).
+    let mut lbl_to_chunks: HashMap<String, Vec<usize>> = HashMap::new();
+    let chunk_byte_lens: Vec<usize> = raw_chunks
+        .iter()
+        .map(|c| c.iter().map(LirItem::byte_len).sum())
+        .collect();
+    let mut chunk_offsets: Vec<usize> = Vec::with_capacity(raw_chunks.len() + 1);
+    let mut acc_off = 0usize;
+    for &len in &chunk_byte_lens {
+        chunk_offsets.push(acc_off);
+        acc_off += len;
+    }
+    chunk_offsets.push(acc_off);
+
     for (ci, chunk) in raw_chunks.iter().enumerate() {
         for item in chunk {
             if let LirItem::Label(lbl) = item {
-                lbl_to_chunk.insert(lbl.clone(), ci);
+                lbl_to_chunks.entry(lbl.clone()).or_default().push(ci);
             }
         }
     }
@@ -162,13 +175,25 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<LirChunk> {
                 _ => None,
             };
             if let Some(tgt) = target
-                && let Some(&ti) = lbl_to_chunk.get(tgt)
-                && ti != ci
+                && let Some(def_chunks) = lbl_to_chunks.get(tgt)
             {
-                let lo = ci.min(ti);
-                let hi = ci.max(ti);
-                if merge_end[lo] < hi {
-                    merge_end[lo] = hi;
+                // If the target label is defined in the same chunk, no cross-chunk merge is needed
+                // (prevents duplicate local labels like `1$` from merging distant chunks, #442).
+                if def_chunks.contains(&ci) {
+                    continue;
+                }
+                // Pick the nearest defining chunk within Z80 `jr`/`djnz` range (~140B slack).
+                let ci_off = chunk_offsets[ci];
+                if let Some(&ti) = def_chunks
+                    .iter()
+                    .min_by_key(|&&cand| chunk_offsets[cand].abs_diff(ci_off))
+                {
+                    let lo = ci.min(ti);
+                    let hi = ci.max(ti);
+                    let span_bytes = chunk_offsets[hi].saturating_sub(chunk_offsets[lo + 1]);
+                    if span_bytes <= 140 && merge_end[lo] < hi {
+                        merge_end[lo] = hi;
+                    }
                 }
             }
         }
@@ -432,6 +457,13 @@ fn pack_listing(
     }
 
     if aligned_blocks.is_empty() {
+        if has_lir_bndry {
+            warnings.push(
+                "alignment gap backfill skipped: aligned Aun LIR chunk(s) could not be isolated \
+                 as measurable blocks"
+                    .to_string(),
+            );
+        }
         return None;
     }
 
@@ -689,6 +721,53 @@ fn_b:
             out.alignment_pads.is_empty(),
             "issue #436: expected 0 bytes of alignment padding, got {:?}",
             out.alignment_pads
+        );
+    }
+
+    #[test]
+    fn issue442_duplicate_local_label_across_bndry256_does_not_merge_aligned_lut() {
+        // An early function with inline asm (`Raw`) + local label `1$` and a late helper also
+        // defining `1$` must NOT merge the intervening `#[align(256)]` LUT into a non-measurable chunk.
+        let body = vec![
+            LirItem::Label("_early_asm_fn".to_string()),
+            LirItem::Inst(LirInst::Raw("nop".to_string())),
+            LirItem::Label("1$".to_string()),
+            LirItem::Inst(LirInst::Jr {
+                cond: Some(crate::lir::Cond::NZ),
+                target: "1$".to_string(),
+            }),
+            LirItem::Inst(LirInst::Ret(None)),
+            LirItem::Label("DEBUG_FPS_ATTR".to_string()),
+            LirItem::DataBytes(vec![0x88, 0x48]),
+            LirItem::Blank,
+            LirItem::Bndry(256),
+            LirItem::Label("_QSQ_LO0".to_string()),
+            LirItem::DataBytes(vec![0x11; 256]),
+            LirItem::Label("_late_helper".to_string()),
+            LirItem::Label("1$".to_string()),
+            LirItem::Inst(LirInst::Jr {
+                cond: Some(crate::lir::Cond::NZ),
+                target: "1$".to_string(),
+            }),
+            LirItem::Inst(LirInst::Ret(None)),
+            LirItem::Label("_filler".to_string()),
+            LirItem::DataBytes(vec![0xAA; 200]),
+        ];
+        let startup = AssemblyInput::external("    jp _early_asm_fn\n");
+        let packed = pack_resident_sections(0x0100, &startup, &body, &[], &[]);
+        assert!(
+            packed.listing.is_some() && packed.warnings.is_empty(),
+            "issue #442: expected _QSQ_LO0 to be packed despite duplicate `1$` labels: {packed:?}"
+        );
+        let mut full = startup.clone();
+        full.append(packed.listing.as_ref().unwrap());
+        let out = asm::assemble_input(&full, 0x0100, 0xC000, &std::collections::HashSet::new())
+            .expect("assemble packed");
+        assert_eq!(out.symbols.get("_QSQ_LO0").copied(), Some(0x0200));
+        let total_pad: usize = out.alignment_pads.iter().map(|&(_, p)| p as usize).sum();
+        assert!(
+            total_pad < 60,
+            "issue #442: expected filler to backfill most of 253B gap, got {total_pad}B pad"
         );
     }
 }

@@ -212,7 +212,9 @@ impl DupSpillState {
     }
 
     fn kill_addr_byte(&mut self, byte_a: MemAddr) {
-        if let Some(partners) = self.equiv.remove(&byte_a) {
+        if !self.equiv.is_empty()
+            && let Some(partners) = self.equiv.remove(&byte_a)
+        {
             for p in partners {
                 if let Some(pset) = self.equiv.get_mut(&p) {
                     pset.remove(&byte_a);
@@ -223,11 +225,15 @@ impl DupSpillState {
             }
         }
         for r in &mut self.reg_bytes {
-            r.remove(&byte_a);
+            if !r.is_empty() {
+                r.remove(&byte_a);
+            }
         }
     }
 
     fn link_equiv(&mut self, a: MemAddr, b: MemAddr) {
+        // Cap equivalence class size so large zero-init chains never form O(K^2) BTreeSet cliques (#443).
+        const MAX_EQUIV_CLASS: usize = 8;
         if a == b {
             return;
         }
@@ -240,6 +246,9 @@ impl DupSpillState {
         if let Some(sb) = self.equiv.get(&b) {
             class.extend(sb.iter().copied());
         }
+        if class.len() > MAX_EQUIV_CLASS {
+            return;
+        }
         for &x in &class {
             let mut others = class.clone();
             others.remove(&x);
@@ -249,13 +258,17 @@ impl DupSpillState {
 
     fn step(
         &mut self,
-        line: &LirLine,
         kind: &RuleKind,
         uchiguri_base: Option<u16>,
         ranges: &[(u16, u16)],
         fn_name: Option<&str>,
     ) {
-        let RuleKind::Inst { mnemonic, ops, .. } = kind else {
+        let RuleKind::Inst {
+            mnemonic,
+            ops,
+            inst,
+        } = kind
+        else {
             return;
         };
         if mnemonic == "ld" && ops.len() == 2 {
@@ -272,12 +285,14 @@ impl DupSpillState {
                 {
                     for (off, r_idx) in r_bytes {
                         let ba = addr.add(off);
-                        let existing: Vec<MemAddr> =
-                            self.reg_bytes[r_idx].iter().copied().collect();
-                        for other in existing {
-                            self.link_equiv(ba, other);
+                        // All addresses already in `reg_bytes[r_idx]` are mutually equivalent, so
+                        // linking `ba` to the first element suffices instead of O(K) redundant calls (#443).
+                        if let Some(&first) = self.reg_bytes[r_idx].iter().next() {
+                            self.link_equiv(ba, first);
                         }
-                        self.reg_bytes[r_idx].insert(ba);
+                        if self.reg_bytes[r_idx].len() < 8 {
+                            self.reg_bytes[r_idx].insert(ba);
+                        }
                     }
                 }
                 return;
@@ -297,7 +312,7 @@ impl DupSpillState {
                         }
                     }
                 } else {
-                    self.clear_regs_written_by(line);
+                    self.clear_regs_written_by_inst(inst);
                 }
                 return;
             }
@@ -308,7 +323,7 @@ impl DupSpillState {
                 }
                 return;
             }
-            self.clear_regs_written_by(line);
+            self.clear_regs_written_by_inst(inst);
             return;
         }
         if mnemonic == "ex"
@@ -337,13 +352,26 @@ impl DupSpillState {
             self.clear_all();
             return;
         }
-        self.clear_regs_written_by(line);
+        self.clear_regs_written_by_inst(inst);
     }
 
-    fn clear_regs_written_by(&mut self, line: &LirLine) {
-        const REGS: [char; 7] = ['a', 'b', 'c', 'd', 'e', 'h', 'l'];
+    fn clear_regs_written_by_inst(&mut self, inst: &crate::lir::LirInst) {
+        use crate::lir::{Reg8, RegSet};
+        let written = inst.effects().writes;
+        if written == RegSet::NONE {
+            return;
+        }
+        const REGS: [Reg8; 7] = [
+            Reg8::A,
+            Reg8::B,
+            Reg8::C,
+            Reg8::D,
+            Reg8::E,
+            Reg8::H,
+            Reg8::L,
+        ];
         for (idx, r) in REGS.into_iter().enumerate() {
-            if inst_reads_writes_reg8(&rule_view(line), r).1 {
+            if !self.reg_bytes[idx].is_empty() && written.intersects(RegSet::r8(r)) {
                 self.reg_bytes[idx].clear();
             }
         }
@@ -423,22 +451,17 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                     let Some(s) = acc else { continue };
                     s
                 };
-                if in_states[b].as_ref() != Some(&st_in) {
-                    in_states[b] = Some(st_in.clone());
+                if out_states[b].is_some() && in_states[b].as_ref() == Some(&st_in) {
+                    continue;
                 }
+                in_states[b] = Some(st_in.clone());
                 let mut cur = st_in;
                 let (bs, _) = cfg.blk_ranges[b];
                 for idx in bs..cfg.eff_ends[b] {
                     if guarded[idx - start] {
                         cur.clear_all();
                     } else {
-                        cur.step(
-                            &lines[idx],
-                            &kinds[idx],
-                            uchiguri_base,
-                            safe_ranges,
-                            fn_name,
-                        );
+                        cur.step(&kinds[idx], uchiguri_base, safe_ranges, fn_name);
                     }
                 }
                 if out_states[b].as_ref() != Some(&cur) {
@@ -508,13 +531,7 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                         must_keep.insert((addr, w));
                     }
                 }
-                cur.step(
-                    &lines[idx],
-                    &kinds[idx],
-                    uchiguri_base,
-                    safe_ranges,
-                    fn_name,
-                );
+                cur.step(&kinds[idx], uchiguri_base, safe_ranges, fn_name);
             }
         }
 
