@@ -166,8 +166,194 @@ fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
 /// preserving exact memory/register loads inside the helper body so sites sharing an identical
 /// memory load are not merged with unrelated sites that load a different address.
 /// Returns `(hoist_offsets, sink_offsets, normalized_key, used_extended)`.
+/// Precomputed metadata for a single outlinable `LirInst` inside a contiguous run,
+/// avoiding repeated `LirInst` matching and heap allocations in the inner window loop (#420).
+#[derive(Clone, Copy)]
+struct InstMeta {
+    is_imm_load: bool,
+    hoist_spec: Option<(u16, u16, bool)>,
+    sink_spec: Option<(u16, u16, bool)>,
+    reg_mem: (u16, u16, bool, bool),
+    /// `None` if stack effect is Assign/Unknown/ConditionalAdjust (disqualifies any window).
+    stack_delta: Option<i32>,
+    exact_id: u32,
+    hoist_id: u32,
+    sink_id: u32,
+}
+
+fn normalize_hoist_inst(inst: &LirInst) -> LirInst {
+    match inst {
+        LirInst::Ld8 { dst, .. } | LirInst::LdMem8 { dst, .. } => LirInst::Ld8 {
+            dst: *dst,
+            src: Op8::Imm(0),
+        },
+        LirInst::Ld16Imm { dst, .. } | LirInst::Ld16Mem { dst, .. } => LirInst::Ld16Imm {
+            dst: *dst,
+            val: SymExpr::Addr(0),
+        },
+        _ => inst.clone(),
+    }
+}
+
+fn normalize_sink_inst(inst: &LirInst) -> LirInst {
+    match inst {
+        LirInst::StMem8 { src, .. }
+        | LirInst::Ld8 {
+            src: Op8::Reg(src), ..
+        }
+        | LirInst::LdInd8 {
+            src: Op8::Reg(src), ..
+        } => LirInst::StMem8 {
+            addr: SymExpr::Addr(0),
+            src: *src,
+        },
+        LirInst::St16Mem { src, .. } => LirInst::St16Mem {
+            addr: SymExpr::Addr(0),
+            src: *src,
+        },
+        LirInst::LdInd8 { reg, src, .. } => LirInst::LdInd8 {
+            reg: *reg,
+            disp: 0,
+            src: if matches!(src, Op8::Imm(_)) {
+                Op8::Imm(0)
+            } else {
+                *src
+            },
+        },
+        _ => inst.clone(),
+    }
+}
+
+/// Zero-allocation bitmask version of parameterized window key computation (#420).
+/// Returns `(hoist_mask, sink_mask, key_len, key_ids, used_extended)`.
+fn param_window_key_fast(
+    metas: &[InstMeta],
+    imm_only: bool,
+) -> Option<(u16, u16, [u32; 16], bool)> {
+    let w = metas.len();
+    debug_assert!(w <= 16);
+    let mut hoist_mask = 0u16;
+    let mut hoist_cnt = 0usize;
+    let mut prefix_fp = 0u16;
+    let mut prefix_defs = 0u16;
+    let mut hoisted_defs = 0u16;
+    let mut prefix_writes_mem = false;
+    let mut hoist_crosses = false;
+    let mut used_extended = false;
+    for (j, m) in metas.iter().enumerate() {
+        let spec = if imm_only {
+            if m.is_imm_load { m.hoist_spec } else { None }
+        } else {
+            m.hoist_spec
+        };
+        if let Some((dst_fp, use_fp, reads_mem)) = spec
+            && (prefix_fp & dst_fp) == 0
+            && (prefix_defs & use_fp) == 0
+            && (hoisted_defs & dst_fp) == 0
+            && (hoisted_defs & use_fp) == 0
+            && (!reads_mem || !prefix_writes_mem)
+        {
+            if j != hoist_cnt {
+                hoist_crosses = true;
+            }
+            if !m.is_imm_load {
+                used_extended = true;
+            }
+            hoist_mask |= 1u16 << j;
+            hoist_cnt += 1;
+            hoisted_defs |= dst_fp;
+        } else {
+            let (uses, defs, _, writes_mem) = m.reg_mem;
+            prefix_fp |= uses | defs;
+            prefix_defs |= defs;
+            prefix_writes_mem |= writes_mem;
+        }
+    }
+    if !hoist_crosses && (imm_only || hoist_cnt < 2) {
+        hoist_mask = 0;
+        hoist_cnt = 0;
+    }
+
+    let mut sink_mask = 0u16;
+    let mut sink_cnt = 0usize;
+    let mut sink_crosses = false;
+    if !imm_only {
+        let mut suffix_fp = 0u16;
+        let mut suffix_defs = 0u16;
+        let mut sunk_uses = 0u16;
+        let mut sunk_defs = 0u16;
+        let mut suffix_touches_mem = false;
+        for (j, m) in metas.iter().enumerate().rev() {
+            if (hoist_mask & (1u16 << j)) != 0 {
+                continue;
+            }
+            if let Some((dst_fp, use_fp, writes_mem)) = m.sink_spec
+                && (!writes_mem || !suffix_touches_mem)
+                && (suffix_defs & use_fp) == 0
+                && (suffix_fp & dst_fp) == 0
+                && (sunk_uses & dst_fp) == 0
+                && (sunk_defs & dst_fp) == 0
+                && (sunk_defs & use_fp) == 0
+            {
+                if j + 1 + sink_cnt != w {
+                    sink_crosses = true;
+                }
+                sink_mask |= 1u16 << j;
+                sink_cnt += 1;
+                sunk_uses |= use_fp;
+                sunk_defs |= dst_fp;
+            } else {
+                let (uses, defs, reads_mem, writes_mem) = m.reg_mem;
+                suffix_fp |= uses | defs;
+                suffix_defs |= defs;
+                suffix_touches_mem |= reads_mem || writes_mem;
+            }
+        }
+        if !sink_crosses && sink_cnt < 2 {
+            sink_mask = 0;
+            sink_cnt = 0;
+        }
+        if sink_cnt > 0 {
+            used_extended = true;
+        }
+    }
+
+    if (hoist_cnt == 0 && sink_cnt == 0) || w - hoist_cnt - sink_cnt < 2 {
+        return None;
+    }
+    let mut key = [0u32; 16];
+    for (j, m) in metas.iter().enumerate() {
+        let bit = 1u16 << j;
+        key[j] = if (hoist_mask & bit) != 0 {
+            m.hoist_id
+        } else if (sink_mask & bit) != 0 {
+            m.sink_id
+        } else {
+            m.exact_id
+        };
+    }
+    Some((hoist_mask, sink_mask, key, used_extended))
+}
+
+fn mask_to_offsets(mask: u16, len: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    for j in 0..len {
+        if (mask & (1u16 << j)) != 0 {
+            out.push(j);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>)> {
+    param_window_key_mode(slice, false).map(|(h, s, k, _)| (h, s, k))
+}
+
+#[cfg(test)]
 type ParamWindowKey = (Vec<usize>, Vec<usize>, Vec<LirInst>, bool);
 
+#[cfg(test)]
 fn param_window_key_mode(slice: &[LirInst], imm_only: bool) -> Option<ParamWindowKey> {
     let mut hoist: Vec<usize> = Vec::new();
     let mut prefix_fp = 0u16;
@@ -321,33 +507,6 @@ fn param_window_key_mode(slice: &[LirInst], imm_only: bool) -> Option<ParamWindo
         })
         .collect();
     Some((hoist, sink, key, used_extended))
-}
-
-#[cfg(test)]
-fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>)> {
-    param_window_key_mode(slice, false).map(|(h, s, k, _)| (h, s, k))
-}
-
-fn is_stack_balanced(slice: &[LirInst]) -> bool {
-    let mut depth: i32 = 0;
-    for inst in slice {
-        let effects = inst.effects();
-        if effects.flow != ControlFlow::Next {
-            // Calls return to the caller's SP; their ABI restrictions are
-            // checked separately by is_outlinable.
-            continue;
-        }
-        match effects.stack {
-            StackEffect::Adjust(delta) => depth -= i32::from(delta),
-            StackEffect::Assign | StackEffect::Unknown | StackEffect::ConditionalAdjust(_) => {
-                return false;
-            }
-        }
-        if depth < 0 {
-            return false;
-        }
-    }
-    depth == 0
 }
 
 /// A natural loop, merging all back edges to the same header.
@@ -763,8 +922,30 @@ pub fn outline_lir_with_goal_and_annots(
 
     for _ in 0..MAX_ITERS {
         let hot = analyze_hotness(items);
-        // Partition `items` into contiguous runs of outlinable `LirItem::Inst` elements.
-        let mut runs: Vec<(usize, Vec<LirInst>)> = Vec::new();
+        let is_eligible = |i: usize| -> bool {
+            if size_mode {
+                !hot.in_loop[i]
+                    && !hot.item_fn[i].is_some_and(|fid| hot_fns.contains(&hot.fn_names[fid]))
+            } else {
+                !hot.is_hot(i)
+            }
+        };
+
+        // Intern distinct `LirInst`s once per iteration so window keys are stack `[u32; 16]`
+        // arrays with zero per-window `Vec`/`String` allocations (#420).
+        let mut intern_map: HashMap<LirInst, u32> = HashMap::new();
+        let mut intern_id = |inst: LirInst| -> u32 {
+            if let Some(&id) = intern_map.get(&inst) {
+                id
+            } else {
+                let id = intern_map.len() as u32;
+                intern_map.insert(inst, id);
+                id
+            }
+        };
+
+        // Partition eligible `items` into contiguous runs of outlinable `LirItem::Inst` elements.
+        let mut runs: Vec<(usize, Vec<InstMeta>)> = Vec::new();
         let mut idx = 0usize;
         let mut in_inline_asm = false;
         while idx < items.len() {
@@ -776,20 +957,61 @@ pub fn outline_lir_with_goal_and_annots(
                 }
                 idx += 1;
             } else if !in_inline_asm
+                && is_eligible(idx)
                 && let LirItem::Inst(inst) = &items[idx]
                 && is_outlinable(inst, forbidden_calls)
             {
                 let start = idx;
-                let mut seq = Vec::new();
+                let mut metas: Vec<InstMeta> = Vec::new();
                 while idx < items.len()
+                    && is_eligible(idx)
                     && let LirItem::Inst(i2) = &items[idx]
                     && is_outlinable(i2, forbidden_calls)
                 {
-                    seq.push(i2.clone());
+                    let effects = i2.effects();
+                    let stack_delta = if effects.flow != ControlFlow::Next {
+                        Some(0)
+                    } else {
+                        match effects.stack {
+                            StackEffect::Adjust(d) => Some(-i32::from(d)),
+                            StackEffect::Assign
+                            | StackEffect::Unknown
+                            | StackEffect::ConditionalAdjust(_) => None,
+                        }
+                    };
+                    let hoist_spec = hoistable_load_spec(i2);
+                    let sink_spec = sinkable_store_spec(i2);
+                    let exact_id = intern_id(i2.clone());
+                    let hoist_id = if hoist_spec.is_some() {
+                        intern_id(normalize_hoist_inst(i2))
+                    } else {
+                        exact_id
+                    };
+                    let sink_id = if sink_spec.is_some() {
+                        intern_id(normalize_sink_inst(i2))
+                    } else {
+                        exact_id
+                    };
+                    metas.push(InstMeta {
+                        is_imm_load: matches!(
+                            i2,
+                            LirInst::Ld8 {
+                                src: Op8::Imm(_),
+                                ..
+                            } | LirInst::Ld16Imm { .. }
+                        ),
+                        hoist_spec,
+                        sink_spec,
+                        reg_mem: inst_reg_mem_info(i2),
+                        stack_delta,
+                        exact_id,
+                        hoist_id,
+                        sink_id,
+                    });
                     idx += 1;
                 }
-                if seq.len() >= MIN_LEN {
-                    runs.push((start, seq));
+                if metas.len() >= MIN_LEN {
+                    runs.push((start, metas));
                 }
             } else {
                 idx += 1;
@@ -801,37 +1023,54 @@ pub fn outline_lir_with_goal_and_annots(
         }
 
         // Count non-overlapping occurrences of each sub-slice of length `MIN_LEN..=MAX_LEN`.
-        let mut occs: HashMap<&[LirInst], Vec<usize>> = HashMap::new();
-        // Parameterized windows: normalized key -> (hoisted offsets, sunk offsets, positions).
-        type ParamOccValue = (Vec<usize>, Vec<usize>, Vec<usize>);
-        let mut pocc: HashMap<Vec<LirInst>, ParamOccValue> = HashMap::new();
-        for (run_start, run_insts) in &runs {
-            let rlen = run_insts.len();
-            let max_w = MAX_LEN.min(rlen);
-            for w in MIN_LEN..=max_w {
-                for off in 0..=(rlen - w) {
-                    let slice = &run_insts[off..(off + w)];
-                    if !is_stack_balanced(slice) {
+        // Keys are `(len as u8, [u32; 16])` (stack-allocated, zero heap cloning per window).
+        type WinKey = (u8, [u32; 16]);
+        let mut occs: HashMap<WinKey, Vec<usize>> = HashMap::new();
+        // Parameterized windows: normalized key -> (hoist_mask, sink_mask, positions).
+        let mut pocc: HashMap<WinKey, (u16, u16, Vec<usize>)> = HashMap::new();
+        for (run_start, run_metas) in &runs {
+            let rlen = run_metas.len();
+            for off in 0..rlen {
+                let max_w = MAX_LEN.min(rlen - off);
+                if max_w < MIN_LEN {
+                    break;
+                }
+                let item_pos = *run_start + off;
+                let mut depth: i32 = 0;
+                let mut exact_key = [0u32; 16];
+                for w in 1..=max_w {
+                    let m = run_metas[off + w - 1];
+                    let Some(delta) = m.stack_delta else {
+                        break;
+                    };
+                    depth += delta;
+                    if depth < 0 {
+                        break;
+                    }
+                    exact_key[w - 1] = m.exact_id;
+                    if w < MIN_LEN || depth != 0 {
                         continue;
                     }
-                    let item_pos = *run_start + off;
-                    let entry = occs.entry(slice).or_default();
+                    let entry = occs.entry((w as u8, exact_key)).or_default();
                     if entry.last().is_none_or(|&prev| prev + w <= item_pos) {
                         entry.push(item_pos);
                     }
-                    if let Some((hoist, sink, key, used_extended)) =
-                        param_window_key_mode(slice, false)
+                    let win_metas = &run_metas[off..(off + w)];
+                    if let Some((hoist_m, sink_m, key, used_extended)) =
+                        param_window_key_fast(win_metas, false)
                     {
-                        let entry = pocc.entry(key).or_insert_with(|| (hoist, sink, Vec::new()));
+                        let entry = pocc
+                            .entry((w as u8, key))
+                            .or_insert_with(|| (hoist_m, sink_m, Vec::new()));
                         if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
                             entry.2.push(item_pos);
                         }
                         if used_extended
                             && let Some((hoist_imm, sink_imm, key_imm, _)) =
-                                param_window_key_mode(slice, true)
+                                param_window_key_fast(win_metas, true)
                         {
                             let entry = pocc
-                                .entry(key_imm)
+                                .entry((w as u8, key_imm))
                                 .or_insert_with(|| (hoist_imm, sink_imm, Vec::new()));
                             if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
                                 entry.2.push(item_pos);
@@ -859,34 +1098,15 @@ pub fn outline_lir_with_goal_and_annots(
 
         let exact = occs
             .into_iter()
-            .map(|(slice, positions)| (slice.to_vec(), Vec::new(), Vec::new(), positions));
+            .filter(|(_, positions)| positions.len() >= 2)
+            .map(|((w, _), positions)| (w as usize, 0u16, 0u16, positions));
         let param = pocc
             .into_iter()
-            .map(|(key, (hoist, sink, positions))| (key, hoist, sink, positions));
-        for (window, mut hoist, mut sink, positions) in exact.chain(param) {
-            let len = window.len();
-            // Never outline occurrences inside detected loops. In speed mode, also skip
-            // callees transitively reachable from loops; in `--opt=size` mode (#308), allow
-            // outlining non-`#[hot]` callees (like once-per-frame `tvram_update`) while still
-            // skipping inner loop bodies and explicit `#[hot]` functions.
-            let positions: Vec<usize> = positions
-                .into_iter()
-                .filter(|&p| {
-                    let end = (p + len).min(hot.in_loop.len());
-                    !(p..end).any(|i| {
-                        if size_mode {
-                            hot.in_loop[i]
-                                || hot.item_fn[i]
-                                    .is_some_and(|fid| hot_fns.contains(&hot.fn_names[fid]))
-                        } else {
-                            hot.is_hot(i)
-                        }
-                    })
-                })
-                .collect();
-            if positions.len() < 2 {
-                continue;
-            }
+            .filter(|(_, (_, _, positions))| positions.len() >= 2)
+            .map(|((w, _), (hoist_m, sink_m, positions))| (w as usize, hoist_m, sink_m, positions));
+        for (len, hoist_m, sink_m, positions) in exact.chain(param) {
+            let mut hoist = mask_to_offsets(hoist_m, len);
+            let mut sink = mask_to_offsets(sink_m, len);
             let is_param = !hoist.is_empty() || !sink.is_empty();
             if is_param {
                 // Fold back any hoisted load / sunk store that is identical across all sites
@@ -972,20 +1192,17 @@ pub fn outline_lir_with_goal_and_annots(
                     continue;
                 }
             }
-            let slice: Vec<LirInst> = if is_param {
-                let p0 = positions[0];
+            let p0 = positions[0];
+            let slice: Vec<LirInst> = {
                 let mut body = Vec::with_capacity(len - hoist.len() - sink.len());
                 for j in 0..len {
-                    if !hoist.contains(&j)
-                        && !sink.contains(&j)
+                    if (!is_param || (!hoist.contains(&j) && !sink.contains(&j)))
                         && let LirItem::Inst(inst) = &items[p0 + j]
                     {
                         body.push(inst.clone());
                     }
                 }
                 body
-            } else {
-                window
             };
             let seq_bytes: usize = slice.iter().map(LirInst::byte_len).sum();
             // Suppress tiny <= 5 B fragments in default/speed mode; under `--opt=size` (#308),

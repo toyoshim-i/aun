@@ -621,3 +621,28 @@ pub fn run_all() -> i32 {
         "expected `+simd128` entry in `target_features` section"
     );
 }
+
+#[test]
+fn wasm32_e2e_issue418_memfill_simd_balanced_stack() {
+    let src = r#"
+target dsp : wasm32(simd128) {}
+
+pub fn test_memfill(seed: i32) -> i32 {
+    let mut a: [i32; 8] = [seed; 8];
+    let mut b: [i32; 8] = [0i32; 8];
+    let mut s: i32 = 0i32;
+    for i in 0u32..8u32 {
+        b[i] = a[i] +% (i as i32);
+        s = s +% b[i];
+    }
+    s
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #418");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm #418");
+    validate_with_wabt_if_installed(&out.wasm_bytes, "issue418_memfill_simd");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("vm #418");
+    let res = vm.call_export("test_memfill", &[10]).unwrap().unwrap();
+    // sum_{i=0..8} (10 + i) = 80 + 28 = 108
+    assert_eq!(res, 108);
+}

@@ -1000,7 +1000,7 @@ fn emit_inst(
             if esz > 0 && cnt > 1 {
                 // Element 0 is already at dst_addr; replicate to elements 1..cnt.
                 emit_val_read(ctx, fb, f, locs, *dst_addr, 4, false);
-                fb.local_tee(locs.tmp1);
+                fb.local_set(locs.tmp1);
                 if let Some(v128_l) = locs.tmp_v128
                     && crate::simd::try_emit_memfill_simd(
                         fb, locs.tmp0, locs.tmp1, locs.tmp2, v128_l, esz, cnt,
@@ -1008,6 +1008,7 @@ fn emit_inst(
                 {
                     return Ok(());
                 }
+                fb.local_get(locs.tmp1);
                 fb.i32_const(esz as i32);
                 fb.i32_add();
                 fb.local_set(locs.tmp0);

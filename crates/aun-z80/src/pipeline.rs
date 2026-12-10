@@ -524,6 +524,13 @@ fn effective_fn_alias_for(
     None
 }
 
+type ResidentAsmOut = (
+    asm::AssemblyInput,
+    asm::AsmOutput,
+    Vec<String>,
+    Vec<lir::LirItem>,
+);
+
 impl<'a> PipelineEnv<'a> {
     fn new(
         program: &'a IrProgram,
@@ -624,15 +631,8 @@ impl<'a> PipelineEnv<'a> {
         resolved_syms: &HashMap<String, u16>,
         resolved_spans: &[(u16, u16)],
         pass1: bool,
-    ) -> Result<
-        (
-            asm::AssemblyInput,
-            asm::AsmOutput,
-            Vec<String>,
-            Vec<lir::LirItem>,
-        ),
-        String,
-    > {
+        skip_outliner: bool,
+    ) -> Result<ResidentAsmOut, String> {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
             if let Some(g) = self.program.globals.get(entry.global_id as usize)
@@ -664,15 +664,17 @@ impl<'a> PipelineEnv<'a> {
             false,
             Some(&mut lir_annots),
         );
-        outliner::outline_lir_for_program(
-            self.program,
-            &mut lir_items,
-            &self.forbidden_calls,
-            "__aun_out_",
-            Some(&mut lir_annots),
-        );
-        superopt::optimize_lir(&mut lir_items, &mut lir_annots);
-        lir::relax_jp_to_jr(&mut lir_items);
+        if !skip_outliner {
+            outliner::outline_lir_for_program(
+                self.program,
+                &mut lir_items,
+                &self.forbidden_calls,
+                "__aun_out_",
+                Some(&mut lir_annots),
+            );
+            superopt::optimize_lir(&mut lir_items, &mut lir_annots);
+            lir::relax_jp_to_jr(&mut lir_items);
+        }
 
         let mut aliased_items = Vec::with_capacity(
             lir_items.len() + self.fn_aliases.len() + self.rom_global_aliases.len(),
@@ -874,6 +876,7 @@ impl<'a> PipelineEnv<'a> {
             &empty_syms,
             &[],
             true,
+            true,
         )?;
         let ext_ram_bytes = probe_assembled.ram_end.saturating_sub(probe_layout.ram_end) as u32;
         let uchiguri_bytes = probe_layout.ram_end.saturating_sub(probe_layout.ram_base) as u32;
@@ -948,6 +951,7 @@ pub fn compile_z80_with_external_asms(
             &empty_syms,
             &[],
             true,
+            false,
         )?;
     let OverlayLinkResult {
         overlays,
@@ -1159,15 +1163,7 @@ fn link_overlays(
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
-     -> Result<
-        (
-            asm::AssemblyInput,
-            asm::AsmOutput,
-            Vec<String>,
-            Vec<lir::LirItem>,
-        ),
-        String,
-    > {
+     -> Result<ResidentAsmOut, String> {
         env.assemble_resident(
             cur_plan,
             layout,
@@ -1177,6 +1173,7 @@ fn link_overlays(
             resolved_syms,
             resolved_spans,
             pass1,
+            false,
         )
     };
     let mut overlays = Vec::new();
