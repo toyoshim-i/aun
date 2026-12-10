@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub enum Val {
     I32(i32),
     I64(i64),
+    V128([u8; 16]),
 }
 
 impl Val {
@@ -14,6 +15,7 @@ impl Val {
         match self {
             Self::I32(v) => v,
             Self::I64(v) => panic!("expected i32, got i64({v})"),
+            Self::V128(_) => panic!("expected i32, got v128"),
         }
     }
 
@@ -21,6 +23,15 @@ impl Val {
         match self {
             Self::I64(v) => v,
             Self::I32(v) => panic!("expected i64, got i32({v})"),
+            Self::V128(_) => panic!("expected i64, got v128"),
+        }
+    }
+
+    pub fn as_v128(self) -> [u8; 16] {
+        match self {
+            Self::V128(v) => v,
+            Self::I32(v) => panic!("expected v128, got i32({v})"),
+            Self::I64(v) => panic!("expected v128, got i64({v})"),
         }
     }
 }
@@ -436,7 +447,11 @@ impl WasmVm {
             locals.push(Val::I32(a));
         }
         for &vt in &def.local_types {
-            locals.push(if vt == 0x7E { Val::I64(0) } else { Val::I32(0) });
+            locals.push(match vt {
+                0x7E => Val::I64(0),
+                0x7B => Val::V128([0; 16]),
+                _ => Val::I32(0),
+            });
         }
 
         // Precompute matching `else` and `end` offsets for structured control flow.
@@ -733,6 +748,9 @@ impl WasmVm {
                     let a = stack.pop().unwrap().as_i32();
                     stack.push(Val::I64(i64::from(a as u32)));
                 }
+                0xFD => {
+                    exec_simd_op(&def.code, &mut pc, &mut self.memory, &mut stack)?;
+                }
                 other => {
                     return Err(format!(
                         "WasmVm: unimplemented opcode 0x{other:02X} at pc={op_pc}"
@@ -844,8 +862,251 @@ fn precompute_block_targets(code: &[u8]) -> Result<BlockTargetMaps, String> {
             0x42 => {
                 let _ = read_sleb64_at(code, &mut pc)?;
             }
+            0xFD => {
+                let simd_op = read_uleb32_at(code, &mut pc)?;
+                match simd_op {
+                    // v128.load* / v128.store (memarg: align + offset)
+                    0x00..=0x0B => {
+                        let _ = read_uleb32_at(code, &mut pc)?;
+                        let _ = read_uleb32_at(code, &mut pc)?;
+                    }
+                    // v128.const / i8x16.shuffle (16 immediate bytes)
+                    0x0C | 0x0D => {
+                        pc += 16;
+                    }
+                    // extract_lane / replace_lane (1 laneidx byte)
+                    0x15..=0x22 => {
+                        pc += 1;
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
     Ok((end_map, else_map))
+}
+
+fn lanes_i16(v: [u8; 16]) -> [i16; 8] {
+    std::array::from_fn(|i| i16::from_le_bytes([v[i * 2], v[i * 2 + 1]]))
+}
+
+fn pack_i16(l: [i16; 8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, &x) in l.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn lanes_i32(v: [u8; 16]) -> [i32; 4] {
+    std::array::from_fn(|i| {
+        i32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]])
+    })
+}
+
+fn pack_i32(l: [i32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, &x) in l.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn exec_simd_op(
+    code: &[u8],
+    pc: &mut usize,
+    memory: &mut [u8],
+    stack: &mut Vec<Val>,
+) -> Result<(), String> {
+    let simd_op = read_uleb32_at(code, pc)?;
+    match simd_op {
+        0x00 => {
+            let _align = read_uleb32_at(code, pc)?;
+            let off = read_uleb32_at(code, pc)? as usize;
+            let base = stack.pop().unwrap().as_i32() as u32 as usize;
+            let ea = base + off;
+            let mut buf = [0u8; 16];
+            buf.copy_from_slice(&memory[ea..ea + 16]);
+            stack.push(Val::V128(buf));
+        }
+        0x03 | 0x04 => {
+            let _align = read_uleb32_at(code, pc)?;
+            let off = read_uleb32_at(code, pc)? as usize;
+            let base = stack.pop().unwrap().as_i32() as u32 as usize;
+            let ea = base + off;
+            let mut lanes = [0i32; 4];
+            for (i, slot) in lanes.iter_mut().enumerate() {
+                let raw = u16::from_le_bytes([memory[ea + i * 2], memory[ea + i * 2 + 1]]);
+                *slot = if simd_op == 0x03 {
+                    i32::from(raw as i16)
+                } else {
+                    i32::from(raw)
+                };
+            }
+            stack.push(Val::V128(pack_i32(lanes)));
+        }
+        0x0B => {
+            let _align = read_uleb32_at(code, pc)?;
+            let off = read_uleb32_at(code, pc)? as usize;
+            let v = stack.pop().unwrap().as_v128();
+            let base = stack.pop().unwrap().as_i32() as u32 as usize;
+            let ea = base + off;
+            memory[ea..ea + 16].copy_from_slice(&v);
+        }
+        0x0C => {
+            let mut buf = [0u8; 16];
+            buf.copy_from_slice(&code[*pc..*pc + 16]);
+            *pc += 16;
+            stack.push(Val::V128(buf));
+        }
+        0x0F => {
+            let b = stack.pop().unwrap().as_i32() as u8;
+            stack.push(Val::V128([b; 16]));
+        }
+        0x10 => {
+            let x = stack.pop().unwrap().as_i32() as i16;
+            stack.push(Val::V128(pack_i16([x; 8])));
+        }
+        0x11 => {
+            let x = stack.pop().unwrap().as_i32();
+            stack.push(Val::V128(pack_i32([x; 4])));
+        }
+        0x1B => {
+            let lane = code[*pc] as usize;
+            *pc += 1;
+            let v = lanes_i32(stack.pop().unwrap().as_v128());
+            stack.push(Val::I32(v[lane]));
+        }
+        0x4D => {
+            let a = stack.pop().unwrap().as_v128();
+            stack.push(Val::V128(std::array::from_fn(|i| !a[i])));
+        }
+        0x4E | 0x50 | 0x51 => {
+            let b = stack.pop().unwrap().as_v128();
+            let a = stack.pop().unwrap().as_v128();
+            let r = std::array::from_fn(|i| match simd_op {
+                0x4E => a[i] & b[i],
+                0x50 => a[i] | b[i],
+                _ => a[i] ^ b[i],
+            });
+            stack.push(Val::V128(r));
+        }
+        0x61 => {
+            let a = stack.pop().unwrap().as_v128();
+            stack.push(Val::V128(std::array::from_fn(|i| {
+                (a[i] as i8).wrapping_neg() as u8
+            })));
+        }
+        0x6B..=0x6D => {
+            let sh = (stack.pop().unwrap().as_i32() as u32) & 7;
+            let a = stack.pop().unwrap().as_v128();
+            let r = std::array::from_fn(|i| match simd_op {
+                0x6B => a[i].wrapping_shl(sh),
+                0x6C => ((a[i] as i8).wrapping_shr(sh)) as u8,
+                _ => a[i].wrapping_shr(sh),
+            });
+            stack.push(Val::V128(r));
+        }
+        0x6E..=0x73 | 0x76..=0x79 => {
+            let b = stack.pop().unwrap().as_v128();
+            let a = stack.pop().unwrap().as_v128();
+            let r = std::array::from_fn(|i| match simd_op {
+                0x6E => a[i].wrapping_add(b[i]),
+                0x6F => (a[i] as i8).saturating_add(b[i] as i8) as u8,
+                0x70 => a[i].saturating_add(b[i]),
+                0x71 => a[i].wrapping_sub(b[i]),
+                0x72 => (a[i] as i8).saturating_sub(b[i] as i8) as u8,
+                0x73 => a[i].saturating_sub(b[i]),
+                0x76 => (a[i] as i8).min(b[i] as i8) as u8,
+                0x77 => a[i].min(b[i]),
+                0x78 => (a[i] as i8).max(b[i] as i8) as u8,
+                _ => a[i].max(b[i]),
+            });
+            stack.push(Val::V128(r));
+        }
+        0x81 => {
+            let a = lanes_i16(stack.pop().unwrap().as_v128());
+            stack.push(Val::V128(pack_i16(std::array::from_fn(|i| {
+                a[i].wrapping_neg()
+            }))));
+        }
+        0x85 | 0x86 => {
+            let b = lanes_i32(stack.pop().unwrap().as_v128());
+            let a = lanes_i32(stack.pop().unwrap().as_v128());
+            let r = std::array::from_fn(|i| {
+                let x = if i < 4 { a[i] } else { b[i - 4] };
+                if simd_op == 0x85 {
+                    x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                } else {
+                    x.clamp(0, i32::from(u16::MAX)) as u16 as i16
+                }
+            });
+            stack.push(Val::V128(pack_i16(r)));
+        }
+        0x8B..=0x8D => {
+            let sh = (stack.pop().unwrap().as_i32() as u32) & 15;
+            let a = lanes_i16(stack.pop().unwrap().as_v128());
+            let r = std::array::from_fn(|i| match simd_op {
+                0x8B => a[i].wrapping_shl(sh),
+                0x8C => a[i].wrapping_shr(sh),
+                _ => ((a[i] as u16).wrapping_shr(sh)) as i16,
+            });
+            stack.push(Val::V128(pack_i16(r)));
+        }
+        0x8E..=0x93 | 0x95..=0x99 => {
+            let b = lanes_i16(stack.pop().unwrap().as_v128());
+            let a = lanes_i16(stack.pop().unwrap().as_v128());
+            let r = std::array::from_fn(|i| match simd_op {
+                0x8E => a[i].wrapping_add(b[i]),
+                0x8F => a[i].saturating_add(b[i]),
+                0x90 => (a[i] as u16).saturating_add(b[i] as u16) as i16,
+                0x91 => a[i].wrapping_sub(b[i]),
+                0x92 => a[i].saturating_sub(b[i]),
+                0x93 => (a[i] as u16).saturating_sub(b[i] as u16) as i16,
+                0x95 => a[i].wrapping_mul(b[i]),
+                0x96 => a[i].min(b[i]),
+                0x97 => (a[i] as u16).min(b[i] as u16) as i16,
+                0x98 => a[i].max(b[i]),
+                _ => (a[i] as u16).max(b[i] as u16) as i16,
+            });
+            stack.push(Val::V128(pack_i16(r)));
+        }
+        0xA1 => {
+            let a = lanes_i32(stack.pop().unwrap().as_v128());
+            stack.push(Val::V128(pack_i32(std::array::from_fn(|i| {
+                a[i].wrapping_neg()
+            }))));
+        }
+        0xAB..=0xAD => {
+            let sh = (stack.pop().unwrap().as_i32() as u32) & 31;
+            let a = lanes_i32(stack.pop().unwrap().as_v128());
+            let r = std::array::from_fn(|i| match simd_op {
+                0xAB => a[i].wrapping_shl(sh),
+                0xAC => a[i].wrapping_shr(sh),
+                _ => ((a[i] as u32).wrapping_shr(sh)) as i32,
+            });
+            stack.push(Val::V128(pack_i32(r)));
+        }
+        0xAE | 0xB1 | 0xB5..=0xB9 => {
+            let b = lanes_i32(stack.pop().unwrap().as_v128());
+            let a = lanes_i32(stack.pop().unwrap().as_v128());
+            let r = std::array::from_fn(|i| match simd_op {
+                0xAE => a[i].wrapping_add(b[i]),
+                0xB1 => a[i].wrapping_sub(b[i]),
+                0xB5 => a[i].wrapping_mul(b[i]),
+                0xB6 => a[i].min(b[i]),
+                0xB7 => (a[i] as u32).min(b[i] as u32) as i32,
+                0xB8 => a[i].max(b[i]),
+                _ => (a[i] as u32).max(b[i] as u32) as i32,
+            });
+            stack.push(Val::V128(pack_i32(r)));
+        }
+        other => {
+            return Err(format!(
+                "WasmVm: unimplemented SIMD opcode 0xFD 0x{other:X}"
+            ));
+        }
+    }
+    Ok(())
 }

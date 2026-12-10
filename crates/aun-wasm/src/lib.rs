@@ -22,6 +22,7 @@ pub(crate) mod cfg_struct;
 pub mod codegen;
 pub mod layout;
 pub(crate) mod locals;
+pub(crate) mod simd;
 pub mod vm;
 pub mod wasm_enc;
 

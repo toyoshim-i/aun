@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 pub enum ValType {
     I32,
     I64,
+    V128,
 }
 
 impl ValType {
@@ -15,6 +16,7 @@ impl ValType {
         match self {
             Self::I32 => 0x7F,
             Self::I64 => 0x7E,
+            Self::V128 => 0x7B,
         }
     }
 
@@ -22,6 +24,7 @@ impl ValType {
         match self {
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::V128 => "v128",
         }
     }
 }
@@ -142,6 +145,7 @@ pub struct FuncBuilder {
     pub wat: String,
     pub relocs: Vec<BodyReloc>,
     pub relocatable: bool,
+    pub simd128: bool,
     indent: usize,
     /// Tracks an immediately preceding `local.set idx` so a back-to-back `local.get idx`
     /// can be folded into `local.tee idx` (multi-use) or elided completely (single-use, #381).
@@ -150,11 +154,16 @@ pub struct FuncBuilder {
 
 impl FuncBuilder {
     pub fn new(relocatable: bool) -> Self {
+        Self::new_with_simd(relocatable, false)
+    }
+
+    pub fn new_with_simd(relocatable: bool, simd128: bool) -> Self {
         Self {
             code: Vec::with_capacity(256),
             wat: String::with_capacity(512),
             relocs: Vec::new(),
             relocatable,
+            simd128,
             indent: 2,
             last_local_set: None,
         }
@@ -587,6 +596,209 @@ impl FuncBuilder {
         self.code.push(0xAD);
         self.wat_line("i64.extend_i32_u");
     }
+
+    // -------------------------------------------------------------------------
+    // WebAssembly Fixed-Width SIMD (`simd128` / `v128`, `0xFD` prefix) (#400)
+    // -------------------------------------------------------------------------
+
+    fn emit_simd_op(&mut self, op: u32, wat: &str) {
+        self.code.push(0xFD);
+        write_uleb32(&mut self.code, op);
+        self.wat_line(wat);
+    }
+
+    fn emit_simd_mem(&mut self, op: u32, wat: &str, align_log2: u32, offset: u32) {
+        self.code.push(0xFD);
+        write_uleb32(&mut self.code, op);
+        write_uleb32(&mut self.code, align_log2);
+        write_uleb32(&mut self.code, offset);
+        if offset == 0 {
+            self.wat_line(wat);
+        } else {
+            self.wat_line(&format!("{wat} offset={offset}"));
+        }
+    }
+
+    pub fn v128_load(&mut self, align_log2: u32, offset: u32) {
+        self.emit_simd_mem(0x00, "v128.load", align_log2, offset);
+    }
+    pub fn v128_load16x4_s(&mut self, align_log2: u32, offset: u32) {
+        self.emit_simd_mem(0x03, "v128.load16x4_s", align_log2, offset);
+    }
+    pub fn v128_load16x4_u(&mut self, align_log2: u32, offset: u32) {
+        self.emit_simd_mem(0x04, "v128.load16x4_u", align_log2, offset);
+    }
+    pub fn v128_store(&mut self, align_log2: u32, offset: u32) {
+        self.emit_simd_mem(0x0B, "v128.store", align_log2, offset);
+    }
+    pub fn v128_const(&mut self, bytes: [u8; 16]) {
+        self.code.push(0xFD);
+        write_uleb32(&mut self.code, 0x0C);
+        self.code.extend_from_slice(&bytes);
+        let lanes: [i32; 4] = [
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        ];
+        self.wat_line(&format!(
+            "v128.const i32x4 {} {} {} {}",
+            lanes[0], lanes[1], lanes[2], lanes[3]
+        ));
+    }
+    pub fn i8x16_splat(&mut self) {
+        self.emit_simd_op(0x0F, "i8x16.splat");
+    }
+    pub fn i16x8_splat(&mut self) {
+        self.emit_simd_op(0x10, "i16x8.splat");
+    }
+    pub fn i32x4_splat(&mut self) {
+        self.emit_simd_op(0x11, "i32x4.splat");
+    }
+    pub fn i32x4_extract_lane(&mut self, lane: u8) {
+        self.code.push(0xFD);
+        write_uleb32(&mut self.code, 0x1B);
+        self.code.push(lane);
+        self.wat_line(&format!("i32x4.extract_lane {lane}"));
+    }
+    pub fn v128_not(&mut self) {
+        self.emit_simd_op(0x4D, "v128.not");
+    }
+    pub fn v128_and(&mut self) {
+        self.emit_simd_op(0x4E, "v128.and");
+    }
+    pub fn v128_or(&mut self) {
+        self.emit_simd_op(0x50, "v128.or");
+    }
+    pub fn v128_xor(&mut self) {
+        self.emit_simd_op(0x51, "v128.xor");
+    }
+    pub fn i8x16_neg(&mut self) {
+        self.emit_simd_op(0x61, "i8x16.neg");
+    }
+    pub fn i8x16_shl(&mut self) {
+        self.emit_simd_op(0x6B, "i8x16.shl");
+    }
+    pub fn i8x16_shr_s(&mut self) {
+        self.emit_simd_op(0x6C, "i8x16.shr_s");
+    }
+    pub fn i8x16_shr_u(&mut self) {
+        self.emit_simd_op(0x6D, "i8x16.shr_u");
+    }
+    pub fn i8x16_add(&mut self) {
+        self.emit_simd_op(0x6E, "i8x16.add");
+    }
+    pub fn i8x16_add_sat_s(&mut self) {
+        self.emit_simd_op(0x6F, "i8x16.add_sat_s");
+    }
+    pub fn i8x16_add_sat_u(&mut self) {
+        self.emit_simd_op(0x70, "i8x16.add_sat_u");
+    }
+    pub fn i8x16_sub(&mut self) {
+        self.emit_simd_op(0x71, "i8x16.sub");
+    }
+    pub fn i8x16_sub_sat_s(&mut self) {
+        self.emit_simd_op(0x72, "i8x16.sub_sat_s");
+    }
+    pub fn i8x16_sub_sat_u(&mut self) {
+        self.emit_simd_op(0x73, "i8x16.sub_sat_u");
+    }
+    pub fn i8x16_min_s(&mut self) {
+        self.emit_simd_op(0x76, "i8x16.min_s");
+    }
+    pub fn i8x16_min_u(&mut self) {
+        self.emit_simd_op(0x77, "i8x16.min_u");
+    }
+    pub fn i8x16_max_s(&mut self) {
+        self.emit_simd_op(0x78, "i8x16.max_s");
+    }
+    pub fn i8x16_max_u(&mut self) {
+        self.emit_simd_op(0x79, "i8x16.max_u");
+    }
+    pub fn i16x8_neg(&mut self) {
+        self.emit_simd_op(0x81, "i16x8.neg");
+    }
+    pub fn i16x8_narrow_i32x4_s(&mut self) {
+        self.emit_simd_op(0x85, "i16x8.narrow_i32x4_s");
+    }
+    pub fn i16x8_narrow_i32x4_u(&mut self) {
+        self.emit_simd_op(0x86, "i16x8.narrow_i32x4_u");
+    }
+    pub fn i16x8_shl(&mut self) {
+        self.emit_simd_op(0x8B, "i16x8.shl");
+    }
+    pub fn i16x8_shr_s(&mut self) {
+        self.emit_simd_op(0x8C, "i16x8.shr_s");
+    }
+    pub fn i16x8_shr_u(&mut self) {
+        self.emit_simd_op(0x8D, "i16x8.shr_u");
+    }
+    pub fn i16x8_add(&mut self) {
+        self.emit_simd_op(0x8E, "i16x8.add");
+    }
+    pub fn i16x8_add_sat_s(&mut self) {
+        self.emit_simd_op(0x8F, "i16x8.add_sat_s");
+    }
+    pub fn i16x8_add_sat_u(&mut self) {
+        self.emit_simd_op(0x90, "i16x8.add_sat_u");
+    }
+    pub fn i16x8_sub(&mut self) {
+        self.emit_simd_op(0x91, "i16x8.sub");
+    }
+    pub fn i16x8_sub_sat_s(&mut self) {
+        self.emit_simd_op(0x92, "i16x8.sub_sat_s");
+    }
+    pub fn i16x8_sub_sat_u(&mut self) {
+        self.emit_simd_op(0x93, "i16x8.sub_sat_u");
+    }
+    pub fn i16x8_mul(&mut self) {
+        self.emit_simd_op(0x95, "i16x8.mul");
+    }
+    pub fn i16x8_min_s(&mut self) {
+        self.emit_simd_op(0x96, "i16x8.min_s");
+    }
+    pub fn i16x8_min_u(&mut self) {
+        self.emit_simd_op(0x97, "i16x8.min_u");
+    }
+    pub fn i16x8_max_s(&mut self) {
+        self.emit_simd_op(0x98, "i16x8.max_s");
+    }
+    pub fn i16x8_max_u(&mut self) {
+        self.emit_simd_op(0x99, "i16x8.max_u");
+    }
+    pub fn i32x4_neg(&mut self) {
+        self.emit_simd_op(0xA1, "i32x4.neg");
+    }
+    pub fn i32x4_shl(&mut self) {
+        self.emit_simd_op(0xAB, "i32x4.shl");
+    }
+    pub fn i32x4_shr_s(&mut self) {
+        self.emit_simd_op(0xAC, "i32x4.shr_s");
+    }
+    pub fn i32x4_shr_u(&mut self) {
+        self.emit_simd_op(0xAD, "i32x4.shr_u");
+    }
+    pub fn i32x4_add(&mut self) {
+        self.emit_simd_op(0xAE, "i32x4.add");
+    }
+    pub fn i32x4_sub(&mut self) {
+        self.emit_simd_op(0xB1, "i32x4.sub");
+    }
+    pub fn i32x4_mul(&mut self) {
+        self.emit_simd_op(0xB5, "i32x4.mul");
+    }
+    pub fn i32x4_min_s(&mut self) {
+        self.emit_simd_op(0xB6, "i32x4.min_s");
+    }
+    pub fn i32x4_min_u(&mut self) {
+        self.emit_simd_op(0xB7, "i32x4.min_u");
+    }
+    pub fn i32x4_max_s(&mut self) {
+        self.emit_simd_op(0xB8, "i32x4.max_s");
+    }
+    pub fn i32x4_max_u(&mut self) {
+        self.emit_simd_op(0xB9, "i32x4.max_u");
+    }
 }
 
 /// Imported function from `"env"`.
@@ -646,6 +858,7 @@ pub struct WasmModule {
     pub initial_pages: u32,
     pub data_segs: Vec<WasmDataSeg>,
     pub relocatable: bool,
+    pub simd128: bool,
     pub link_syms: Vec<LinkSym>,
 }
 
@@ -905,6 +1118,15 @@ impl WasmModule {
                     }
                 }
                 write_section(&mut bin, 0, &reloc);
+            }
+
+            if self.simd128 {
+                let mut tf = Vec::new();
+                write_str(&mut tf, "target_features");
+                write_uleb32(&mut tf, 1);
+                tf.push(b'+');
+                write_str(&mut tf, "simd128");
+                write_section(&mut bin, 0, &tf);
             }
         }
 

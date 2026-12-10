@@ -38,6 +38,8 @@ pub(crate) struct FnLocals {
     pub(crate) tmp3: u32,
     /// Scratch `i64` local for fixed-point multiply/divide.
     pub(crate) tmp64: u32,
+    /// Scratch `v128` local for `wasm32(simd128)` memory ops and vectorized loops (#400).
+    pub(crate) tmp_v128: Option<u32>,
     /// Extra locals declared after parameters: `(count, ValType)`.
     pub(crate) extra_locals: Vec<(u32, ValType)>,
 }
@@ -299,12 +301,18 @@ impl FnLocals {
 
         let i32_extras = next_idx - extra_start;
         let tmp64 = next_idx;
-
         let mut extra_locals = Vec::new();
         if i32_extras > 0 {
             extra_locals.push((i32_extras, ValType::I32));
         }
         extra_locals.push((1, ValType::I64));
+        let tmp_v128 = if layout.variant == aun_ir::Wasm32Variant::Simd128 {
+            let idx = tmp64 + 1;
+            extra_locals.push((1, ValType::V128));
+            Some(idx)
+        } else {
+            None
+        };
 
         Self {
             ctx_local,
@@ -323,6 +331,7 @@ impl FnLocals {
             tmp2,
             tmp3,
             tmp64,
+            tmp_v128,
             extra_locals,
         }
     }

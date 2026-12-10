@@ -667,6 +667,8 @@ pub enum Pi32v2Variant {
 pub enum Wasm32Variant {
     /// Core WebAssembly 1.0 MVP (32-bit linear memory).
     Mvp,
+    /// WebAssembly Fixed-Width SIMD (`simd128` / `v128`, `0xFD` prefix).
+    Simd128,
 }
 
 /// Fully resolved target architecture and CPU variant.
@@ -719,6 +721,7 @@ impl TargetCpu {
             Self::Aarch64(Aarch64Variant::Armv8A) => "armv8a",
             Self::Pi32v2(Pi32v2Variant::R3) => "r3",
             Self::Wasm32(Wasm32Variant::Mvp) => "mvp",
+            Self::Wasm32(Wasm32Variant::Simd128) => "simd128",
         }
     }
 
@@ -803,9 +806,12 @@ impl TargetCpu {
             (TargetArch::Wasm32, None | Some("mvp") | Some("wasm32")) => {
                 Ok(Self::Wasm32(Wasm32Variant::Mvp))
             }
-            (TargetArch::Wasm32, Some(v)) => {
-                Err(format!("unknown wasm32 variant `{v}` (supported: mvp)"))
+            (TargetArch::Wasm32, Some("simd128") | Some("simd")) => {
+                Ok(Self::Wasm32(Wasm32Variant::Simd128))
             }
+            (TargetArch::Wasm32, Some(v)) => Err(format!(
+                "unknown wasm32 variant `{v}` (supported: mvp, simd128)"
+            )),
         }
     }
 }

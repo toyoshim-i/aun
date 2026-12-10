@@ -7,6 +7,7 @@
 use crate::bindings::{emit_c_header, emit_dts, emit_rust_ffi};
 use crate::layout::{GlobalLoc, LayoutWasm, compute_layout, is_scalar_i32_ty, type_size};
 use crate::locals::FnLocals;
+use crate::simd::emit_copy_bytes_locals;
 use crate::wasm_enc::{
     FuncBuilder, FuncType, LinkSym, ValType, WasmDataSeg, WasmDefFn, WasmImportFn, WasmModule,
 };
@@ -128,7 +129,7 @@ fn is_signed_ty(ty: &IrType) -> bool {
 
 type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, IrType)>>;
 
-struct ModuleCtx<'a> {
+pub(crate) struct ModuleCtx<'a> {
     program: &'a IrProgram,
     layout: &'a LayoutWasm,
     state_model: StateModel,
@@ -317,64 +318,7 @@ fn emit_store_scalar(fb: &mut FuncBuilder, sz: u16, offset: u32) {
     }
 }
 
-/// Emits a byte-copy loop copying `sz` bytes from `src_local` to `dst_local` using `cnt_local`.
-fn emit_copy_bytes_locals(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    src_local: u32,
-    cnt_local: u32,
-    sz: u32,
-) {
-    if sz == 0 {
-        return;
-    }
-    if sz <= 16 {
-        let mut off = 0u32;
-        while off + 4 <= sz {
-            fb.local_get(dst_local);
-            fb.local_get(src_local);
-            fb.i32_load(0, off);
-            fb.i32_store(0, off);
-            off += 4;
-        }
-        while off < sz {
-            fb.local_get(dst_local);
-            fb.local_get(src_local);
-            fb.i32_load8_u(off);
-            fb.i32_store8(off);
-            off += 1;
-        }
-        return;
-    }
-    fb.i32_const(sz as i32);
-    fb.local_set(cnt_local);
-    fb.block_void();
-    fb.loop_void();
-    fb.local_get(cnt_local);
-    fb.i32_eqz();
-    fb.br_if(1);
-    fb.local_get(dst_local);
-    fb.local_get(src_local);
-    fb.i32_load8_u(0);
-    fb.i32_store8(0);
-    fb.local_get(dst_local);
-    fb.i32_const(1);
-    fb.i32_add();
-    fb.local_set(dst_local);
-    fb.local_get(src_local);
-    fb.i32_const(1);
-    fb.i32_add();
-    fb.local_set(src_local);
-    fb.local_get(cnt_local);
-    fb.i32_const(1);
-    fb.i32_sub();
-    fb.local_set(cnt_local);
-    fb.br(0);
-    fb.end();
-    fb.end();
-}
-
-fn emit_val_read(
+pub(crate) fn emit_val_read(
     ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
@@ -636,6 +580,10 @@ fn emit_inst(
             fb.local_set(locs.tmp0);
             emit_val_read(ctx, fb, f, locs, *val, 1, false);
             fb.local_set(locs.tmp1);
+            if let Some(v128_l) = locs.tmp_v128 {
+                crate::simd::emit_memset_simd(fb, locs.tmp0, locs.tmp1, locs.tmp2, v128_l, l);
+                return Ok(());
+            }
             fb.i32_const(l as i32);
             fb.local_set(locs.tmp2);
             fb.block_void();
@@ -1053,6 +1001,13 @@ fn emit_inst(
                 // Element 0 is already at dst_addr; replicate to elements 1..cnt.
                 emit_val_read(ctx, fb, f, locs, *dst_addr, 4, false);
                 fb.local_tee(locs.tmp1);
+                if let Some(v128_l) = locs.tmp_v128
+                    && crate::simd::try_emit_memfill_simd(
+                        fb, locs.tmp0, locs.tmp1, locs.tmp2, v128_l, esz, cnt,
+                    )
+                {
+                    return Ok(());
+                }
                 fb.i32_const(esz as i32);
                 fb.i32_add();
                 fb.local_set(locs.tmp0);
@@ -2018,6 +1973,11 @@ fn emit_structured_node(
             fb.end();
         }
         StructNode::Loop { header, exit, body } => {
+            if fb.simd128
+                && crate::simd::try_emit_simd_loop(ctx, fb, f, locs, bb_map, *header, *exit, body)?
+            {
+                return Ok(());
+            }
             fb.block_void();
             labels.push(WasmLabel::LoopBreak(*exit));
             fb.loop_void();
@@ -2045,7 +2005,10 @@ fn emit_structured_node(
 fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
     let program = ctx.program;
     let locs = FnLocals::build(program, ctx.layout, ctx.state_model, ctx.relocatable, f);
-    let mut fb = FuncBuilder::new(ctx.relocatable);
+    let mut fb = FuncBuilder::new_with_simd(
+        ctx.relocatable,
+        ctx.layout.variant == Wasm32Variant::Simd128,
+    );
 
     // Prologue: spill escaped scalar params, slice params, and aggregate params into Uchiguri frame.
     let escaped = &ctx.layout.fn_escaped_locals[&f.id];
@@ -2223,11 +2186,13 @@ fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn
 
 /// Emits `aun_state_init(ctx: i32)` for `StateModel::Context`.
 fn compile_state_init(ctx: &mut ModuleCtx<'_>) -> WasmDefFn {
-    let mut fb = FuncBuilder::new(ctx.relocatable);
+    let simd = ctx.layout.variant == Wasm32Variant::Simd128;
+    let mut fb = FuncBuilder::new_with_simd(ctx.relocatable, simd);
     let ctx_l = 0u32;
     let dst_l = 1u32;
     let src_l = 2u32;
     let cnt_l = 3u32;
+    let v128_l = 4u32;
 
     let init_len = ctx.layout.init_bytes.len() as u32;
     let total_len = ctx.layout.total_ram_bytes;
@@ -2246,38 +2211,46 @@ fn compile_state_init(ctx: &mut ModuleCtx<'_>) -> WasmDefFn {
             fb.i32_add();
         }
         fb.local_set(dst_l);
-        fb.i32_const(bss_len as i32);
-        fb.local_set(cnt_l);
-        fb.block_void();
-        fb.loop_void();
-        fb.local_get(cnt_l);
-        fb.i32_eqz();
-        fb.br_if(1);
-        fb.local_get(dst_l);
-        fb.i32_const(0);
-        fb.i32_store8(0);
-        fb.local_get(dst_l);
-        fb.i32_const(1);
-        fb.i32_add();
-        fb.local_set(dst_l);
-        fb.local_get(cnt_l);
-        fb.i32_const(1);
-        fb.i32_sub();
-        fb.local_set(cnt_l);
-        fb.br(0);
-        fb.end();
-        fb.end();
+        if simd {
+            crate::simd::emit_memzero_simd(&mut fb, dst_l, cnt_l, v128_l, bss_len);
+        } else {
+            fb.i32_const(bss_len as i32);
+            fb.local_set(cnt_l);
+            fb.block_void();
+            fb.loop_void();
+            fb.local_get(cnt_l);
+            fb.i32_eqz();
+            fb.br_if(1);
+            fb.local_get(dst_l);
+            fb.i32_const(0);
+            fb.i32_store8(0);
+            fb.local_get(dst_l);
+            fb.i32_const(1);
+            fb.i32_add();
+            fb.local_set(dst_l);
+            fb.local_get(cnt_l);
+            fb.i32_const(1);
+            fb.i32_sub();
+            fb.local_set(cnt_l);
+            fb.br(0);
+            fb.end();
+            fb.end();
+        }
     }
 
     let type_idx = ctx.intern_type(FuncType {
         params: vec![ValType::I32],
         results: vec![],
     });
+    let mut extra_locals = vec![(3, ValType::I32)];
+    if simd {
+        extra_locals.push((1, ValType::V128));
+    }
     WasmDefFn {
         name: "aun_state_init".to_string(),
         export_name: Some("aun_state_init".to_string()),
         type_idx,
-        extra_locals: vec![(3, ValType::I32)],
+        extra_locals,
         code: fb.code,
         wat_body: fb.wat,
         relocs: fb.relocs,
@@ -2455,6 +2428,7 @@ pub fn compile_wasm(program: &IrProgram, opts: CompileOptions) -> Result<WasmOut
         initial_pages: layout.initial_pages,
         data_segs,
         relocatable,
+        simd128: layout.variant == Wasm32Variant::Simd128,
         link_syms,
     };
     let (wasm_bytes, wat_text) = module.encode();

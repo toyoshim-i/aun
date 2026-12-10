@@ -484,3 +484,140 @@ pub fn multi_exit_and_short_circuit(n: u32, limit: u32) -> u32 {
         Some(1004)
     );
 }
+
+#[test]
+fn wasm32_e2e_issue400_simd128_memory_soa_loops_and_target_features() {
+    let body = r#"
+static mut PHASE: [i32; 16] = [0; 16];
+static mut STEP: [i32; 16] = [0; 16];
+static mut OUT32: [i32; 16] = [0; 16];
+static mut SAT16_A: [i16; 16] = [0; 16];
+static mut SAT16_B: [i16; 16] = [0; 16];
+static mut PCM16: [i16; 16] = [0; 16];
+
+pub fn seed_arrays() {
+    for i in 0u32..16u32 {
+        let s: i32 = ((i as i32) -% 7i32) *% 8000i32;
+        PHASE[i] = s;
+        STEP[i] = ((i as i32) +% 1i32) *% 300i32;
+        SAT16_A[i] = ((i as i16) -% 8i16) *% 3000i16;
+        SAT16_B[i] = 20000i16;
+    }
+}
+
+#[inline(never)]
+pub fn step_voices(gain: i32) {
+    for i in 0u32..16u32 {
+        let p: i32 = PHASE[i] +% STEP[i];
+        PHASE[i] = p;
+        OUT32[i] = (p *% gain) >> 4;
+    }
+}
+
+#[inline(never)]
+pub fn mix_i16() {
+    for i in 0u32..16u32 {
+        SAT16_A[i] = SAT16_A[i] +% SAT16_B[i];
+    }
+}
+
+#[inline(never)]
+pub fn clamp_narrow_i32_to_i16() {
+    for i in 0u32..16u32 {
+        let x: i32 = OUT32[i];
+        let c1: i32 = if x < -32768i32 { -32768i32 } else { x };
+        let c2: i32 = if c1 > 32767i32 { 32767i32 } else { c1 };
+        PCM16[i] = c2 as i16;
+    }
+}
+
+#[inline(never)]
+pub fn copy_and_checksum() -> i32 {
+    let copy_buf: [i32; 16] = OUT32;
+    let mut sum: i32 = 0i32;
+    for i in 0u32..16u32 {
+        sum = sum +% copy_buf[i] +% (SAT16_A[i] as i32) +% (PCM16[i] as i32);
+    }
+    sum
+}
+
+pub fn run_all() -> i32 {
+    seed_arrays();
+    step_voices(3i32);
+    mix_i16();
+    clamp_narrow_i32_to_i16();
+    copy_and_checksum()
+}
+"#;
+    let mvp_src = format!("target web : wasm32(mvp) {{}}\n{body}");
+    let simd_src = format!("target web : wasm32(simd128) {{}}\n{body}");
+
+    let prog_mvp = aun_front::compile_str(0, &mvp_src).expect("compile mvp");
+    let prog_simd = aun_front::compile_str(0, &simd_src).expect("compile simd128");
+
+    let mut opts = CompileOptions::release();
+    opts.state_model = StateModel::Context;
+    let out_mvp = compile_wasm(&prog_mvp, opts.clone()).expect("wasm mvp");
+    let out_simd = compile_wasm(&prog_simd, opts).expect("wasm simd128");
+
+    assert_eq!(out_mvp.variant, aun_ir::Wasm32Variant::Mvp);
+    assert_eq!(out_simd.variant, aun_ir::Wasm32Variant::Simd128);
+    assert!(
+        !out_mvp.wat_text.contains("v128"),
+        "MVP output must not contain v128 instructions:\n{}",
+        out_mvp.wat_text
+    );
+
+    // Verify SIMD128 emitted vectorized memory ops & SoA loops.
+    for op in [
+        "v128.const",
+        "v128.load",
+        "v128.store",
+        "i32x4.add",
+        "i32x4.mul",
+        "i32x4.shr_s",
+        "i16x8.add",
+        "i16x8.narrow_i32x4_s",
+    ] {
+        assert!(
+            out_simd.wat_text.contains(op),
+            "expected `{op}` in wasm32(simd128) WAT:\n{}",
+            out_simd.wat_text
+        );
+    }
+
+    validate_with_wabt_if_installed(&out_simd.wasm_bytes, "issue400_simd128");
+
+    // Verify bit-for-bit identical execution between MVP and SIMD128 on WasmVm!
+    let mut vm_mvp = WasmVm::instantiate(&out_mvp.wasm_bytes).expect("vm mvp");
+    let mut vm_simd = WasmVm::instantiate(&out_simd.wasm_bytes).expect("vm simd128");
+    vm_mvp.call_export("aun_state_init", &[1024]).unwrap();
+    vm_simd.call_export("aun_state_init", &[1024]).unwrap();
+    let res_mvp = vm_mvp.call_export("run_all", &[1024]).unwrap();
+    let res_simd = vm_simd.call_export("run_all", &[1024]).unwrap();
+    assert_eq!(
+        res_simd, res_mvp,
+        "SIMD128 execution result must match MVP bit-for-bit"
+    );
+
+    // Verify relocatable `.o` emits `target_features` custom section with `+simd128`.
+    let mut obj_opts = CompileOptions::release();
+    obj_opts.format = WasmOutputFormat::RelocatableObj;
+    let out_obj = compile_wasm(&prog_simd, obj_opts).expect("wasm-o simd128");
+    let tf_needle = b"target_features";
+    assert!(
+        out_obj
+            .wasm_bytes
+            .windows(tf_needle.len())
+            .any(|w| w == tf_needle),
+        "expected `target_features` custom section in relocatable simd128 `.o`"
+    );
+    let feat_bin = b"+\x07simd128";
+    assert!(
+        out_obj
+            .wasm_bytes
+            .windows(feat_bin.len())
+            .any(|w| w == feat_bin),
+        "expected `+simd128` entry in `target_features` section"
+    );
+}
