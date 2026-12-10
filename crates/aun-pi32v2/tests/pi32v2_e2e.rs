@@ -1139,3 +1139,115 @@ pub fn clear_quad(buf: &mut [i32; 8]) {
     }
     assert_eq!(vm.read_u32(buf_addr + 4), 0xFFFF_FFFF);
 }
+
+#[test]
+fn pi32v2_issues467_and_468_slot_alias_no_spill_and_shared_read_le16() {
+    let src = r#"
+target fm1 : pi32v2(r3) {
+    space XipFlash : code @ 0x0200_0000..0x0240_0000;
+}
+
+#[inline(always)]
+fn read_i16_le(buf: &[u8; 32], p: u32) -> i32 {
+    let lo: u16 = buf[p] as u16;
+    let hi: u16 = buf[p + 1] as u16;
+    return ((lo | (hi << 8)) as i16) as i32;
+}
+
+pub fn osc_4tap_shared_le16(pcm: &[u8; 32], pos0: u32, n: u32) -> i32 {
+    let mut pos: u32 = pos0;
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < n {
+        let b0: u32 = (pos & 7) << 1;
+        let s0: i32 = read_i16_le(pcm, b0);
+        let s1: i32 = read_i16_le(pcm, b0 + 2);
+        let s2: i32 = read_i16_le(pcm, b0 + 4);
+        let s3: i32 = read_i16_le(pcm, b0 + 6);
+        acc = acc + s0 + s1 + s2 + s3;
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn svf_no_slot_spill(x: i32, a1: i32, a2: i32, n: u32) -> i32 {
+    let mut ic1eq: i32 = 10;
+    let mut ic2eq: i32 = 20;
+    let mut i: u32 = 0;
+    while i < n {
+        let v3: i32 = x - ic2eq;
+        let mut t1: i32 = 0;
+        unsafe {
+            asm!(
+                "r0 = r1 + r2",
+                in("r1") ic1eq,
+                in("r2") a1,
+                out("r0") t1,
+                clobbers(r0, r1, r2, r3),
+            );
+        }
+        let v1: i32 = t1 + v3 + a2;
+        ic1eq = v1 + ic1eq;
+        ic2eq = ic2eq + ic1eq;
+        i = i + 1;
+    }
+    return ic1eq + ic2eq;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    // #467: 4-tap `read_i16_le(pcm, b0 + 0/2/4/6)` shares `r14 = rBase + rIdx` -> `h[r14+0/+2/+4/+6] (s)`.
+    let osc_body = out
+        .asm_listing
+        .split("__aun_fn_1_osc_4tap_shared_le16:\n")
+        .nth(1)
+        .expect("osc_4tap_shared_le16")
+        .split(".size\t__aun_fn_1_osc_4tap_shared_le16")
+        .next()
+        .unwrap();
+    assert!(
+        osc_body.contains("h[r14+0] (s)")
+            && osc_body.contains("h[r14+2] (s)")
+            && osc_body.contains("h[r14+4] (s)")
+            && osc_body.contains("h[r14+6] (s)"),
+        "issue #467: expected shared r14 base for read_i16_le(b0+0/2/4/6):\n{osc_body}"
+    );
+
+    // #468: `ic1eq`/`ic2eq` live in callee-saved regs with zero `[r15+...]` spills in loop body.
+    let svf_body = out
+        .asm_listing
+        .split("__aun_fn_2_svf_no_slot_spill:\n")
+        .nth(1)
+        .expect("svf_no_slot_spill")
+        .split(".size\t__aun_fn_2_svf_no_slot_spill")
+        .next()
+        .unwrap();
+    assert!(
+        !svf_body.contains("[r15+"),
+        "issue #468: expected zero [r15+] spills for callee-saved locals in svf_no_slot_spill:\n{svf_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+
+    let mut pcm_bytes = Vec::new();
+    for v in [
+        10i16, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 1, 2, 3, 4,
+    ] {
+        pcm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let pcm_addr = vm.alloc_host_buf(&pcm_bytes);
+    // pos=0: 10+20+30+40=100; pos=1: 20+30+40+50=140 -> 240
+    assert_eq!(
+        vm.call("osc_4tap_shared_le16", &[ctx, pcm_addr, 0, 2]) as i32,
+        240
+    );
+
+    // n=1: v3=100-20=80, t1=10+5=15, v1=15+80+3=98, ic1eq=108, ic2eq=128 -> 236
+    assert_eq!(
+        vm.call("svf_no_slot_spill", &[ctx, 100, 5, 3, 1]) as i32,
+        236
+    );
+}

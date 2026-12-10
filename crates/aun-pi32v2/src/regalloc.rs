@@ -200,6 +200,7 @@ pub(crate) fn allocate_intra_block_regs(
             bb,
             fn_val_sizes,
             &bb_free_callee,
+            cross_slot_regs,
             cross_val_regs,
             cur_consts,
             &cross_block_vals,
@@ -340,11 +341,13 @@ fn compute_busy_cross_regs(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alloc_bb(
     program: &IrProgram,
     bb: &BasicBlock,
     fn_val_sizes: &HashMap<ValueId, u16>,
     free_callee: &[u8],
+    cross_slot_regs: &HashMap<SlotId, u8>,
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
     cross_block_vals: &HashSet<ValueId>,
@@ -430,15 +433,36 @@ fn alloc_bb(
     }
 
     // Build sorted intervals `(start, end, vid)` for values actually used within this BB.
-    let mut intervals: Vec<(usize, usize, ValueId)> = def_pos
-        .into_iter()
-        .filter_map(|(v, s)| last_use.get(&v).map(|&e| (s, e, v)))
-        .collect();
+    // #467 / #468: If an intra-BB `LoadLocal(slot)` loads a register-allocated local
+    // (`cross_slot_regs[slot] = sreg`) and no `StoreLocal(slot, ...)` overwrites `slot`
+    // strictly before `last_use`, alias `vid -> sreg` directly (0 copy, 0 spill, 0 pool reg!).
+    let mut bb_regs: HashMap<ValueId, u8> = HashMap::new();
+    let mut intervals: Vec<(usize, usize, ValueId)> = Vec::with_capacity(def_pos.len());
+    for (v, s) in def_pos {
+        let Some(&e) = last_use.get(&v) else {
+            continue;
+        };
+        if let IrInst::LoadLocal { slot, .. } = &bb.insts[s]
+            && let Some(&sreg) = cross_slot_regs.get(slot)
+        {
+            let store_end = e.min(bb.insts.len());
+            let sreg_overwritten = bb.insts[(s + 1)..store_end].iter().any(|inst| {
+                matches!(inst, IrInst::StoreLocal { slot: st, .. } if cross_slot_regs.get(st) == Some(&sreg))
+                    || inst
+                        .dst()
+                        .is_some_and(|d| cross_val_regs.get(&d) == Some(&sreg))
+            });
+            if !sreg_overwritten {
+                bb_regs.insert(v, sreg);
+                continue;
+            }
+        }
+        intervals.push((s, e, v));
+    }
     intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
 
     // Linear scan: track `active: Vec<(end, reg)>`.
     let mut active: Vec<(usize, u8)> = Vec::new();
-    let mut bb_regs: HashMap<ValueId, u8> = HashMap::new();
     let mut max_callee_reg: u8 = 0;
 
     for (start, end, vid) in intervals {

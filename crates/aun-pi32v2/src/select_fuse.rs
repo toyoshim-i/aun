@@ -346,11 +346,13 @@ pub(crate) struct SharedLe16Plan {
     pub(crate) skip_adds: HashSet<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_shared_le16_bases(
     cg: &CodegenPi32v2<'_>,
     fid: u32,
     bb: &BasicBlock,
     emit_end: usize,
+    le16_skip: &HashSet<usize>,
     le16_emit: &HashMap<usize, crate::regalloc::CoalescedLe16>,
     total_uses: &HashMap<ValueId, usize>,
 ) -> SharedLe16Plan {
@@ -362,9 +364,22 @@ pub(crate) fn analyze_shared_le16_bases(
         return plan;
     }
 
-    // Map 1-use `BinOp::Add(root, const_even_off)` -> `(add_idx, root, off)`.
-    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    // #467: Count uses of each ValueId inside `le16_skip` instructions (e.g. `p = b0 + 2` is
+    // used by BOTH `IndexAddr(pcm, p)` and `p + 1` for `pcm[p + 1]`, so `total_uses[p] == 2`
+    // even though ALL uses disappear once `le16` coalescing + base sharing fold them!).
+    let mut skipped_uses: HashMap<ValueId, usize> = HashMap::new();
+    for &si in le16_skip {
+        if si < bb.insts.len() {
+            bb.insts[si].for_each_use(|v| *skipped_uses.entry(v).or_default() += 1);
+        }
+    }
+
+    // Map `BinOp::Add(root, const_even_off)` -> `(add_idx, root, off, can_skip)`.
+    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32, bool)> = HashMap::new();
     for (idx, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&idx) {
+            continue;
+        }
         if let IrInst::BinOp {
             dst,
             op: IrBinOp::Add,
@@ -372,17 +387,19 @@ pub(crate) fn analyze_shared_le16_bases(
             rhs,
             ..
         } = inst
-            && total_uses.get(dst).copied().unwrap_or(0) == 1
         {
+            let total = total_uses.get(dst).copied().unwrap_or(0);
+            let sk = skipped_uses.get(dst).copied().unwrap_or(0);
+            let can_skip = total <= sk + 1;
             if let Some(&(c, _)) = cg.cur_consts.get(rhs) {
                 let off = c as u32;
                 if off <= 510 && off.is_multiple_of(2) {
-                    add_defs.insert(*dst, (idx, *lhs, off));
+                    add_defs.insert(*dst, (idx, *lhs, off, can_skip));
                 }
             } else if let Some(&(c, _)) = cg.cur_consts.get(lhs) {
                 let off = c as u32;
                 if off <= 510 && off.is_multiple_of(2) {
-                    add_defs.insert(*dst, (idx, *rhs, off));
+                    add_defs.insert(*dst, (idx, *rhs, off, can_skip));
                 }
             }
         }
@@ -398,11 +415,11 @@ pub(crate) fn analyze_shared_le16_bases(
         if le.byte_offset.is_some() {
             continue;
         }
-        if let Some(&(add_idx, root, off)) = add_defs.get(&le.index) {
+        if let Some(&(add_idx, root, off, can_skip)) = add_defs.get(&le.index) {
             groups
                 .entry((le.base, root))
                 .or_default()
-                .push((ii, off, Some(add_idx)));
+                .push((ii, off, can_skip.then_some(add_idx)));
         } else {
             groups
                 .entry((le.base, le.index))
@@ -412,9 +429,12 @@ pub(crate) fn analyze_shared_le16_bases(
     }
 
     // Check that `r14` is never clobbered between the first and last entry of a group
-    // (i.e. no calls/selects/inline-asm and every `[r15+off]` spill/reload fits immediate offset).
+    // (i.e. no calls/selects/inline-asm and every emitted `[r15+off]` spill/reload fits imm).
     let r14_safe_in_span = |first_ii: usize, last_ii: usize| -> bool {
-        for inst in &bb.insts[first_ii..=last_ii] {
+        for (idx, inst) in bb.insts.iter().enumerate().take(last_ii + 1).skip(first_ii) {
+            if le16_skip.contains(&idx) {
+                continue;
+            }
             if matches!(
                 inst,
                 IrInst::Call { .. }
@@ -1214,8 +1234,8 @@ pub(crate) fn analyze_shared_indexed_loads(
         }
     };
 
-    // 1. Collect 1-use `idx_k = BinOp::Add(root_idx, const_off)` definitions.
-    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    // 1. Collect `idx_k = BinOp::Add(root_idx, const_off)` definitions (`can_skip` iff 1-use).
+    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32, bool)> = HashMap::new();
     for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
         if let IrInst::BinOp {
             dst,
@@ -1224,16 +1244,16 @@ pub(crate) fn analyze_shared_indexed_loads(
             rhs,
             ..
         } = inst
-            && total_uses.get(dst).copied().unwrap_or(0) == 1
         {
+            let can_skip = total_uses.get(dst).copied().unwrap_or(0) == 1;
             if let Some(&(c, _)) = cg.cur_consts.get(rhs)
                 && (c as u32) <= 1020
             {
-                add_defs.insert(*dst, (ii, *lhs, c as u32));
+                add_defs.insert(*dst, (ii, *lhs, c as u32, can_skip));
             } else if let Some(&(c, _)) = cg.cur_consts.get(lhs)
                 && (c as u32) <= 1020
             {
-                add_defs.insert(*dst, (ii, *rhs, c as u32));
+                add_defs.insert(*dst, (ii, *rhs, c as u32, can_skip));
             }
         }
     }
@@ -1309,11 +1329,11 @@ pub(crate) fn analyze_shared_indexed_loads(
             continue;
         }
         let (root_idx, add_ii_opt, byte_off) =
-            if let Some(&(add_ii, root, off)) = add_defs.get(&idx_val) {
+            if let Some(&(add_ii, root, off, can_skip)) = add_defs.get(&idx_val) {
                 let Some(bo) = off.checked_mul(u32::from(elem_sz)) else {
                     continue;
                 };
-                (root, Some(add_ii), bo)
+                (root, can_skip.then_some(add_ii), bo)
             } else {
                 (idx_val, None, 0)
             };

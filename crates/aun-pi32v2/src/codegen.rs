@@ -952,6 +952,7 @@ impl<'a> CodegenPi32v2<'a> {
                 fid,
                 bb,
                 emit_end,
+                &le16_skip,
                 &le16_emit,
                 &total_uses,
             );
