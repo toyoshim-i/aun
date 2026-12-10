@@ -569,10 +569,10 @@ pub fn sroa_unroll_mix(x: i32) -> i32 {
         !mul_body.contains("call __aun_mul64_shr_s"),
         "issue #438: expected zero out-of-line mul64 call:\n{mul_body}"
     );
-    // 2. Clamp uses branchless `smin`/`smax`.
+    // 2. Clamp uses branchless `rX = smin(rX, rY)` / `rX = smax(rX, rY)` (#439).
     assert!(
-        mul_body.contains("smin(") && mul_body.contains("smax("),
-        "issue #438: expected branchless smin/smax in dsp_mul_clamp:\n{mul_body}"
+        mul_body.contains("= smin(") && mul_body.contains("= smax("),
+        "issue #438/#439: expected branchless `rX = smin/smax(...)` in dsp_mul_clamp:\n{mul_body}"
     );
 
     let rmw_body = out
@@ -643,4 +643,40 @@ pub fn sroa_unroll_mix(x: i32) -> i32 {
 
     // sum_{i=0..8} (10 + i) = 80 + 28 = 108
     assert_eq!(vm.call("sroa_unroll_mix", &[ctx, 10]) as i32, 108);
+}
+
+#[test]
+fn pi32v2_issue440_select_does_not_clobber_false_val_or_cond() {
+    let src = r#"
+pub fn delay_tap_read(buf: &[i16; 16], pos: u16, tap: u16, len: u16) -> i32 {
+    let idx: u16 = if pos >= tap { pos - tap } else { (pos + len) - tap };
+    return buf[idx & 15] as i32;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let mut buf_bytes = Vec::new();
+    for i in 0i16..16 {
+        buf_bytes.extend_from_slice(&((i + 1) * 100).to_le_bytes());
+    }
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let buf_addr = vm.alloc_host_buf(&buf_bytes);
+
+    // True branch: pos=10 >= tap=3 -> idx = 7 -> buf[7] = 800
+    assert_eq!(
+        vm.call("delay_tap_read", &[ctx, buf_addr, 10, 3, 16]) as i32,
+        800
+    );
+    // False branch (wrap-around): pos=2 < tap=5 -> idx = (2 + 16) - 5 = 13 -> buf[13] = 1400
+    assert_eq!(
+        vm.call("delay_tap_read", &[ctx, buf_addr, 2, 5, 16]) as i32,
+        1400
+    );
+    // Boundary: pos=0 < tap=1 -> idx = (0 + 16) - 1 = 15 -> buf[15] = 1600
+    assert_eq!(
+        vm.call("delay_tap_read", &[ctx, buf_addr, 0, 1, 16]) as i32,
+        1600
+    );
 }

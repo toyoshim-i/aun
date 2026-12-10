@@ -940,12 +940,12 @@ impl<'a> CodegenPi32v2<'a> {
                     let lr = self.load_val_or_reg(0, fid, *lhs, 4, true);
                     let rr = self.load_val_or_reg(1, fid, *rhs, 4, true);
                     if dr == rr && dr != lr {
-                        let _ = writeln!(self.asm, "\t{mn}(r{dr}, r{lr})");
+                        let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{lr})");
                     } else {
                         if dr != lr {
                             let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
                         }
-                        let _ = writeln!(self.asm, "\t{mn}(r{dr}, r{rr})");
+                        let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{rr})");
                     }
                     self.finish_dst(dr, fid, *sel_dst, 4);
                     ii += 2;
@@ -1894,14 +1894,17 @@ impl<'a> CodegenPi32v2<'a> {
             } => {
                 let sz = type_size(self.program, ty);
                 let signed = is_signed_ty(ty);
+                let false_lbl = self.fresh_lbl("sel_fl");
                 let done_lbl = self.fresh_lbl("sel_dn");
                 let dr = self.dst_reg_or(*dst, 0);
                 let cr = self.load_val_or_reg(2, fid, *cond, 1, false);
+                let _ = writeln!(self.asm, "\tif (r{cr} == 0) goto {false_lbl}");
                 let tr = self.load_val_or_reg(0, fid, *true_val, sz, signed);
                 if dr != tr {
                     let _ = writeln!(self.asm, "\tr{dr} = r{tr}");
                 }
-                let _ = writeln!(self.asm, "\tif (r{cr} != 0) goto {done_lbl}");
+                let _ = writeln!(self.asm, "\tgoto {done_lbl}");
+                let _ = writeln!(self.asm, "{false_lbl}:");
                 let fr = self.load_val_or_reg(1, fid, *false_val, sz, signed);
                 if dr != fr {
                     let _ = writeln!(self.asm, "\tr{dr} = r{fr}");

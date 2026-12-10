@@ -350,26 +350,6 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 word_stores.clear();
                 last_r14_store = None;
             }
-        } else if let Some(args) = trimmed
-            .strip_prefix("smin(")
-            .and_then(|s| s.strip_suffix(')'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix("smax(")
-                    .and_then(|s| s.strip_suffix(')'))
-            })
-        {
-            if let Some((dst, _)) = args.split_once(',') {
-                let dst = dst.trim();
-                word_stores.retain(|_, v| v != dst);
-                reg_ext.remove(dst);
-                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == dst) {
-                    last_r14_store = None;
-                }
-                if dst == "r14" {
-                    last_r14_imm = None;
-                }
-            }
         } else if trimmed.starts_with("r1_r0 >>>=") || trimmed.starts_with("r1_r0 >>=") {
             word_stores.retain(|_, v| v != "r0" && v != "r1");
             reg_ext.remove("r0");
