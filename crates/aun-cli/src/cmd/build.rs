@@ -36,6 +36,7 @@ struct BuildArgs {
     release: bool,
     output_format: OutputFormat,
     context_mode: bool,
+    sram_section: Option<String>,
     memory_report: bool,
     memory_report_full: bool,
     opts: aun_z80::CompileOptions,
@@ -115,6 +116,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut explicit_checks: Option<String> = None;
     let mut output_format = OutputFormat::Bin;
     let mut context_mode = false;
+    let mut sram_section: Option<String> = None;
     let mut memory_report = false;
     let mut memory_report_full = false;
 
@@ -276,6 +278,20 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 context_mode = true;
                 i += 1;
             }
+            "--sram-section" => {
+                sram_section = Some(
+                    next_flag_val(args, &mut i, "an ELF section name (e.g. `.app_ram`)")?
+                        .to_string(),
+                );
+            }
+            a if a.starts_with("--sram-section=") => {
+                let sec = &a["--sram-section=".len()..];
+                if sec.is_empty() {
+                    return Err("`--sram-section=` requires a section name".to_string());
+                }
+                sram_section = Some(sec.to_string());
+                i += 1;
+            }
             "--memory-report" => {
                 memory_report = true;
                 i += 1;
@@ -377,6 +393,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
         release,
         output_format,
         context_mode,
+        sram_section,
         memory_report,
         memory_report_full,
         opts,
@@ -919,12 +936,14 @@ fn build_aarch64(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pi32v2(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
     release: bool,
     output_format: OutputFormat,
     context_mode: bool,
+    sram_section: Option<&str>,
     out_dir: &Path,
     stem: &str,
 ) -> ExitCode {
@@ -947,6 +966,7 @@ fn build_pi32v2(
         release,
         state_model,
         module_name: stem.to_string(),
+        sram_section: sram_section.map(str::to_string),
         check_overflow: opts.check_overflow,
         check_bounds: opts.check_bounds,
         check_transitions: opts.check_transitions,
@@ -1592,6 +1612,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.output_format,
             parsed.context_mode,
+            parsed.sram_section.as_deref(),
             &parsed.out_dir,
             stem,
         ),

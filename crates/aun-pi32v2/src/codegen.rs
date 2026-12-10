@@ -26,6 +26,7 @@ pub struct CompileOptions {
     pub release: bool,
     pub state_model: StateModel,
     pub module_name: String,
+    pub sram_section: Option<String>,
     pub check_overflow: bool,
     pub check_bounds: bool,
     pub check_transitions: bool,
@@ -40,6 +41,7 @@ impl CompileOptions {
             release: false,
             state_model: StateModel::StaticBss,
             module_name: "module".to_string(),
+            sram_section: None,
             check_overflow: true,
             check_bounds: true,
             check_transitions: true,
@@ -54,6 +56,7 @@ impl CompileOptions {
             release: true,
             state_model: StateModel::StaticBss,
             module_name: "module".to_string(),
+            sram_section: None,
             check_overflow: false,
             check_bounds: false,
             check_transitions: false,
@@ -133,7 +136,7 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
     );
     let mut prepared = aun_ir::pipeline::prepare(program, TargetArch::Pi32v2, &prep_opts);
 
-    let mut layout = compute_layout(&prepared)?;
+    let mut layout = compute_layout(&prepared, opts.sram_section.as_deref())?;
     if opts.release
         && aun_ir::cluster_osr::osr_adjacent_static_clusters(
             prepared.as_program_mut(),
@@ -142,7 +145,7 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
             aun_ir::IntType::U32,
         )
     {
-        layout = compute_layout(&prepared)?;
+        layout = compute_layout(&prepared, opts.sram_section.as_deref())?;
     }
     let c_header = generate_c_header(&prepared, &layout, opts.state_model, &opts.module_name);
 
@@ -180,13 +183,30 @@ struct CodegenPi32v2<'a> {
 
 impl<'a> CodegenPi32v2<'a> {
     fn new(program: &'a IrProgram, layout: &'a LayoutPi32v2, opts: &'a CompileOptions) -> Self {
+        let helpers_in_sram = program.functions.iter().enumerate().any(|(fi, f)| {
+            !f.is_test
+                && layout.fn_code_space.get(fi).copied() == Some(CodeSpace::Sram)
+                && f.blocks.iter().any(|b| {
+                    b.insts.iter().any(|inst| match inst {
+                        IrInst::BinOp {
+                            op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div,
+                            ty: IrType::Fixed { base, frac_bits },
+                            ..
+                        } => *frac_bits > 0 && base.byte_size() == 4,
+                        _ => false,
+                    })
+                })
+        });
         Self {
             program,
             layout,
             opts,
             asm: String::with_capacity(8192),
             lbl_counter: 0,
-            helpers: HelperTracker::default(),
+            helpers: HelperTracker {
+                in_sram: helpers_in_sram,
+                ..Default::default()
+            },
             cur_slot_regs: HashMap::new(),
             cur_val_regs: HashMap::new(),
             cur_consts: HashMap::new(),
@@ -225,8 +245,23 @@ impl<'a> CodegenPi32v2<'a> {
                 let _ = writeln!(self.asm, "\t.text");
             }
             CodeSpace::Sram => {
-                let _ = writeln!(self.asm, "\t.section\t.ram_text,\"ax\",@progbits");
+                let _ = writeln!(
+                    self.asm,
+                    "\t.section\t{},\"ax\",@progbits",
+                    self.layout.sram_section
+                );
             }
+        }
+    }
+
+    /// Emits a direct `call` within the same `CodeSpace`, or an indirect `r14 = sym; call r14`
+    /// when crossing between XIP Flash (`0x0200_0000`) and SRAM (`0x01C0_0000`) (#433.3).
+    fn emit_call_in_space(&mut self, target: &str, callee_space: CodeSpace) {
+        if self.cur_code_space == callee_space {
+            let _ = writeln!(self.asm, "\tcall {target}");
+        } else {
+            let _ = writeln!(self.asm, "\tr14 = {target}");
+            let _ = writeln!(self.asm, "\tcall r14");
         }
     }
 
@@ -1233,7 +1268,13 @@ impl<'a> CodegenPi32v2<'a> {
                     }
                 }
                 let target = internal_fn_label(self.program, *func);
-                let _ = writeln!(self.asm, "\tcall {target}");
+                let callee_space = self
+                    .layout
+                    .fn_code_space
+                    .get(*func as usize)
+                    .copied()
+                    .unwrap_or(CodeSpace::Xip);
+                self.emit_call_in_space(&target, callee_space);
                 if let Some(d_vid) = dst {
                     let ret_sz = type_size(self.program, &callee.ret_ty);
                     if matches!(ret_sz, 1 | 2 | 4) {
@@ -1357,7 +1398,13 @@ impl<'a> CodegenPi32v2<'a> {
                         let self_dst = self.slot_off(exit_fn, 0);
                         self.emit_copy_state(self_dst, p, 4);
                         let lbl = internal_fn_label(self.program, exit_fn);
-                        let _ = writeln!(self.asm, "\tcall {lbl}");
+                        let callee_space = self
+                            .layout
+                            .fn_code_space
+                            .get(exit_fn as usize)
+                            .copied()
+                            .unwrap_or(CodeSpace::Xip);
+                        self.emit_call_in_space(&lbl, callee_space);
                         let _ = writeln!(self.asm, "\tgoto {exit_done}\n{next_lbl}:");
                     }
                     let _ = writeln!(self.asm, "{exit_done}:");
@@ -1391,7 +1438,13 @@ impl<'a> CodegenPi32v2<'a> {
                     let self_dst = self.slot_off(enter_fn, 0);
                     self.emit_copy_state(self_dst, p, 4);
                     let lbl = internal_fn_label(self.program, enter_fn);
-                    let _ = writeln!(self.asm, "\tcall {lbl}");
+                    let callee_space = self
+                        .layout
+                        .fn_code_space
+                        .get(enter_fn as usize)
+                        .copied()
+                        .unwrap_or(CodeSpace::Xip);
+                    self.emit_call_in_space(&lbl, callee_space);
                 }
             }
             IrInst::StateDispatch {
@@ -1435,7 +1488,13 @@ impl<'a> CodegenPi32v2<'a> {
                         }
                     }
                     let lbl = internal_fn_label(self.program, target_fn);
-                    let _ = writeln!(self.asm, "\tcall {lbl}");
+                    let callee_space = self
+                        .layout
+                        .fn_code_space
+                        .get(target_fn as usize)
+                        .copied()
+                        .unwrap_or(CodeSpace::Xip);
+                    self.emit_call_in_space(&lbl, callee_space);
                     if let Some(d_vid) = dst {
                         let ret_sz = type_size(self.program, &callee.ret_ty);
                         if matches!(ret_sz, 1 | 2 | 4) {
@@ -1637,16 +1696,21 @@ impl<'a> CodegenPi32v2<'a> {
                     if self.cur_code_space == CodeSpace::Sram {
                         self.helpers.in_sram = true;
                     }
+                    let helper_space = if self.helpers.in_sram {
+                        CodeSpace::Sram
+                    } else {
+                        CodeSpace::Xip
+                    };
                     self.emit_mov_u32(2, u32::from(frac_bits));
                     if signed && op == IrBinOp::MulFixedTrunc {
                         self.helpers.need_mul64_trunc_s = true;
-                        let _ = writeln!(self.asm, "\tcall __aun_mul64_trunc_s");
+                        self.emit_call_in_space("__aun_mul64_trunc_s", helper_space);
                     } else if signed {
                         self.helpers.need_mul64_shr_s = true;
-                        let _ = writeln!(self.asm, "\tcall __aun_mul64_shr_s");
+                        self.emit_call_in_space("__aun_mul64_shr_s", helper_space);
                     } else {
                         self.helpers.need_mul64_shr_u = true;
-                        let _ = writeln!(self.asm, "\tcall __aun_mul64_shr_u");
+                        self.emit_call_in_space("__aun_mul64_shr_u", helper_space);
                     }
                 }
                 self.emit_store_val(0, fid, dst, sz);
@@ -1664,14 +1728,19 @@ impl<'a> CodegenPi32v2<'a> {
                         if self.cur_code_space == CodeSpace::Sram {
                             self.helpers.in_sram = true;
                         }
+                        let helper_space = if self.helpers.in_sram {
+                            CodeSpace::Sram
+                        } else {
+                            CodeSpace::Xip
+                        };
                         let _ = writeln!(self.asm, "\tr2 = {frac_bits}");
                         if signed {
                             self.helpers.need_div_fixed_s32 = true;
                             self.helpers.need_div_fixed_u32 = true;
-                            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_s32");
+                            self.emit_call_in_space("__aun_div_fixed_s32", helper_space);
                         } else {
                             self.helpers.need_div_fixed_u32 = true;
-                            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_u32");
+                            self.emit_call_in_space("__aun_div_fixed_u32", helper_space);
                         }
                     } else {
                         if frac_bits > 0 {
@@ -1825,16 +1894,16 @@ impl<'a> CodegenPi32v2<'a> {
             let _ = writeln!(self.asm, "\tr4 = r0 << r2");
             let _ = writeln!(self.asm, "\tr3 = 32");
             let _ = writeln!(self.asm, "\tr3 = r3 - r2");
-            let _ = writeln!(self.asm, "\tr5 = r0 >> r3 (u)");
+            let _ = writeln!(self.asm, "\tr5 = r0 >> r3");
             let _ = writeln!(self.asm, "\tr3 = r5 / r6 (u)");
             let _ = writeln!(self.asm, "\tr3 = r3 * r6");
             let _ = writeln!(self.asm, "\tr5 = r5 - r3");
             let _ = writeln!(self.asm, "\tr7 = 0");
             let _ = writeln!(self.asm, "\tr2 = 32");
             let _ = writeln!(self.asm, ".L_dfu_lp:");
-            let _ = writeln!(self.asm, "\tr3 = r5 >> 31 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r5 >> 31");
             let _ = writeln!(self.asm, "\tr5 = r5 << 1");
-            let _ = writeln!(self.asm, "\tr0 = r4 >> 31 (u)");
+            let _ = writeln!(self.asm, "\tr0 = r4 >> 31");
             let _ = writeln!(self.asm, "\tr5 = r5 | r0");
             let _ = writeln!(self.asm, "\tr4 = r4 << 1");
             let _ = writeln!(self.asm, "\tr7 = r7 << 1");

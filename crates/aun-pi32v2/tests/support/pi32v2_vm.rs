@@ -62,7 +62,7 @@ impl Pi32v2Vm {
                 continue;
             }
             if line.starts_with(".section") {
-                if line.contains(".ram_text") {
+                if line.contains(".ram_text") || line.contains(".app_ram") {
                     cur_sec = Section::RamText;
                 } else if line.contains(".rodata") {
                     cur_sec = Section::Rodata;

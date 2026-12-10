@@ -36,8 +36,10 @@ pub struct LayoutPi32v2 {
     /// Per-SSA value offsets (relative to `r15`).
     pub val_offs: HashMap<(u32, ValueId), u32>,
     pub val_sizes: HashMap<(u32, ValueId), u16>,
-    /// Per-function XIP (`.text`) vs SRAM (`.ram_text`) placement.
+    /// Per-function XIP (`.text`) vs SRAM (`.ram_text` / `.app_ram`) placement.
     pub fn_code_space: Vec<CodeSpace>,
+    /// Target ELF section name for `CodeSpace::Sram` (default `.ram_text`, or `.app_ram` for `AppRam` / `--sram-section`).
+    pub sram_section: String,
     /// Static return buffer offset (relative to `r15`) for aggregate returns (`sz == 3 || sz > 4`).
     pub ret_buf_off: u32,
     /// Worst-case hardware stack usage (bytes, 4-byte aligned).
@@ -107,6 +109,8 @@ fn space_is_sram_code(name: &str) -> bool {
         || l == "ram_code"
         || l == "ramtext"
         || l == "ram_text"
+        || l == "appram"
+        || l == "app_ram"
 }
 
 fn space_is_xip_code(name: &str) -> bool {
@@ -115,7 +119,10 @@ fn space_is_xip_code(name: &str) -> bool {
         && !space_is_sram_code(name)
 }
 
-pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutPi32v2, String> {
+pub fn compute_layout(
+    program: &aun_ir::pipeline::PreparedIr,
+    sram_section_override: Option<&str>,
+) -> Result<LayoutPi32v2, String> {
     let variant = resolve_variant(program);
 
     // Reject bare-metal-only hardware features on linkable pi32v2 module targets.
@@ -331,6 +338,20 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutPi
     // Exported C wrapper saves `{rets, r15, r14}` (12 bytes) + max internal call depth.
     let max_stack_bytes = 12 + max_call_stack;
     let total_state_size = align_up(globals_end.max(4), 4);
+    let sram_section = if let Some(ov) = sram_section_override {
+        if ov.starts_with('.') {
+            ov.to_string()
+        } else {
+            format!(".{ov}")
+        }
+    } else if sram_code_space_name
+        .as_deref()
+        .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "appram" | "app_ram"))
+    {
+        ".app_ram".to_string()
+    } else {
+        ".ram_text".to_string()
+    };
 
     Ok(LayoutPi32v2 {
         variant,
@@ -342,6 +363,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutPi
         val_offs,
         val_sizes,
         fn_code_space,
+        sram_section,
         ret_buf_off,
         max_stack_bytes,
     })

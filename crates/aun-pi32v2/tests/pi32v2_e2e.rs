@@ -371,3 +371,75 @@ pub fn test_fn_ptr() -> u32 {
     // AddrFn emits a C-ABI thunk `__aun_thunk_0` that forwards r0/r1 to Uchiguri param slots.
     assert_ne!(vm.call("test_fn_ptr", &[]), 0);
 }
+
+#[test]
+fn pi32v2_issue433_div_fixed_u32_app_ram_and_cross_space_indirect_call() {
+    let src = r#"
+target fm1 : pi32v2(r3) {
+    space XipFlash : code @ 0x0200_0000..0x0240_0000;
+    space AppRam : sram_code @ 0x01C0_0000..0x01C2_0000;
+}
+
+#[inline(never)]
+fn shared_helper(a: fixed<u32, 16>, b: fixed<u32, 16>) -> u32 {
+    return (a / b).raw();
+}
+
+#[space(AppRam, recursive)]
+pub fn hot_entry(a: fixed<u32, 16>, b: fixed<u32, 16>) -> u32 {
+    return shared_helper(a, b);
+}
+
+pub fn cold_xip_caller(a: fixed<u32, 16>, b: fixed<u32, 16>) -> u32 {
+    return shared_helper(a, b);
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    // 1. No invalid `(u)` suffix on logical right shifts in `__aun_div_fixed_u32`.
+    assert!(
+        !out.asm_listing.contains(">> r3 (u)") && !out.asm_listing.contains(">> 31 (u)"),
+        "issue #433.1: logical right shift must not emit `(u)`:\n{}",
+        out.asm_listing
+    );
+    // 2. `space AppRam: sram_code` emits `.section .app_ram,"ax",@progbits`.
+    assert!(
+        out.asm_listing
+            .contains("\t.section\t.app_ram,\"ax\",@progbits\n"),
+        "issue #433.2: expected `.app_ram` section for `AppRam` space:\n{}",
+        out.asm_listing
+    );
+    // 3. Cold XIP caller invoking SRAM `shared_helper` uses indirect `r14 = ...; call r14`.
+    let cold_body = out
+        .asm_listing
+        .split("__aun_fn_2_cold_xip_caller:\n")
+        .nth(1)
+        .expect("cold_xip_caller")
+        .split(".size\t__aun_fn_2_cold_xip_caller")
+        .next()
+        .unwrap();
+    assert!(
+        cold_body.contains("r14 = __aun_fn_0_shared_helper\n\tcall r14"),
+        "issue #433.3: cross-space XIP->SRAM call must use indirect `call r14`:\n{cold_body}"
+    );
+    // 4. Also verify explicit `CompileOptions::sram_section` override works.
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let mut opts = CompileOptions::release();
+    opts.state_model = StateModel::Context;
+    opts.sram_section = Some(".custom_ram".to_string());
+    let out_ov = compile_pi32v2(&prog, opts).expect("compile_pi32v2 override");
+    assert!(
+        out_ov
+            .asm_listing
+            .contains("\t.section\t.custom_ram,\"ax\",@progbits\n")
+    );
+
+    // 5. Execute both hot SRAM and cold XIP callers on the pi32v2 VM.
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    assert_eq!(vm.call("hot_entry", &[ctx, 0x5_0000, 0x2_0000]), 0x2_8000);
+    assert_eq!(
+        vm.call("cold_xip_caller", &[ctx, 0x5_0000, 0x2_0000]),
+        0x2_8000
+    );
+}
