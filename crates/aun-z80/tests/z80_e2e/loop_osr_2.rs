@@ -1879,3 +1879,106 @@ custom_fmul_q88::
         out_h.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue416_dual_coindexed_predec_loop_promotes_ptrs_and_djnz() {
+    // #416: `while j > 0 { j = j -% 1; let idx = j +% 4; G_HUD.score_digits[idx] = ... + tmp[j] + carry }`
+    // should OSR both arrays into decrementing walking pointers (IX + IY) with `field_disp == 0`,
+    // sink `j -= 1` to the latch for `djnz`, and avoid spilling the loop counter / pointers to RAM.
+    let src = r#"
+        struct HudState {
+            score_digits: [u8; 9],
+        }
+        static mut G_HUD: HudState = HudState { score_digits: [0u8; 9] };
+
+        #[inline(never)]
+        fn hud_score_digits_add_u16(delta_in: u16) {
+            let mut delta: u16 = delta_in;
+            let mut tmp: [u8; 5] = [0u8; 5];
+            let mut k: u8 = 5u8;
+            while k > 0u8 {
+                k = k -% 1u8;
+                let q: u16 = delta / 10u16;
+                tmp[k] = (delta -% (q *% 10u16)) as u8;
+                delta = q;
+            }
+            let mut carry: u8 = 0u8;
+            let mut j: u8 = 5u8;
+            while j > 0u8 {
+                j = j -% 1u8;
+                let idx: u8 = j +% 4u8;
+                let mut s: u8 = G_HUD.score_digits[idx] +% tmp[j] +% carry;
+                if s >= 10u8 {
+                    s = s -% 10u8;
+                    carry = 1u8;
+                } else {
+                    carry = 0u8;
+                }
+                G_HUD.score_digits[idx] = s;
+            }
+        }
+
+        pub fn main() -> u16 {
+            G_HUD.score_digits[4] = 1u8;
+            G_HUD.score_digits[5] = 2u8;
+            G_HUD.score_digits[6] = 3u8;
+            G_HUD.score_digits[7] = 4u8;
+            G_HUD.score_digits[8] = 5u8;
+            hud_score_digits_add_u16(9876u16);
+            // 12345 + 9876 = 22221
+            let mut acc: u16 = 0u16;
+            for i in 4u8..9u8 {
+                acc = acc *% 10u16 +% (G_HUD.score_digits[i] as u16);
+            }
+            acc
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #416");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #416");
+
+    let fn_asm = out
+        .asm_listing
+        .split("hud_score_digits_add_u16:\n")
+        .nth(1)
+        .expect("hud_score_digits_add_u16 asm")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        fn_asm.contains("dec ix") && fn_asm.contains("dec iy"),
+        "expected #416 dual co-indexed pre-decrement loop to promote both pointers to IX/IY with dec ix + dec iy:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("djnz "),
+        "expected #416 pre-decrement countdown loop to sink j -= 1 and emit djnz:\n{fn_asm}"
+    );
+    let loop2_asm = fn_asm
+        .split("hud_score_digits_add_u16_bb5:\n")
+        .nth(1)
+        .expect("loop2 asm");
+    assert!(
+        !loop2_asm.contains("__aun_ram"),
+        "expected #416 dual-pointer loop body to have zero RAM spills:\n{loop2_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #416");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(
+        cpu.hl(),
+        22221,
+        "12345 + 9876 must equal 22221 on Z80 (#416):\n{fn_asm}"
+    );
+}

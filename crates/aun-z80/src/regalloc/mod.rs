@@ -754,17 +754,26 @@ pub fn allocate_fn_regs_full(
                 }
                 IrInst::BinOp {
                     dst,
-                    op: IrBinOp::Add,
+                    op: op @ (IrBinOp::Add | IrBinOp::Sub),
                     mode,
                     ty,
                     lhs,
                     rhs,
                     ..
                 } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => {
-                    let small_step = (ix_vals.get(lhs) == Some(&0)
-                        && const_ints.get(rhs).is_some_and(|&c| (-2..=2).contains(&c)))
-                        || (ix_vals.get(rhs) == Some(&0)
-                            && const_ints.get(lhs).is_some_and(|&c| (-2..=2).contains(&c)));
+                    let small_step = match op {
+                        IrBinOp::Add => {
+                            (ix_vals.get(lhs) == Some(&0)
+                                && const_ints.get(rhs).is_some_and(|&c| (-2..=2).contains(&c)))
+                                || (ix_vals.get(rhs) == Some(&0)
+                                    && const_ints.get(lhs).is_some_and(|&c| (-2..=2).contains(&c)))
+                        }
+                        IrBinOp::Sub => {
+                            ix_vals.get(lhs) == Some(&0)
+                                && const_ints.get(rhs).is_some_and(|&c| (-2..=2).contains(&c))
+                        }
+                        _ => false,
+                    };
                     if small_step {
                         ix_step_de_clean.insert(*dst);
                     }

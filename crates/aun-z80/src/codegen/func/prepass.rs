@@ -894,13 +894,15 @@ pub(crate) fn detect_countdown_latch(
     };
 
     // Walk backwards from end of `bb.insts`, ignoring ConstInt definitions,
-    // expecting: [LoadLocal(slot) -> v_cur, BinOp(Sub, u8, v_cur, 1) -> v_dec,
-    //             StoreLocal(slot, v_dec), BinOp(Ne, u8, v_dec, 0) -> cond].
-    let mut non_const: Vec<usize> = Vec::with_capacity(4);
+    // expecting either:
+    //   [LoadLocal(slot) -> v_cur, BinOp(Sub, u8/u16, v_cur, 1) -> v_dec,
+    //    StoreLocal(slot, v_dec), BinOp(Ne|unsigned Gt, v_dec, 0) -> cond]
+    // or with an intervening `LoadLocal(slot) -> v_reload` before the compare (#416).
+    let mut non_const: Vec<usize> = Vec::with_capacity(5);
     for idx in (0..bb.insts.len()).rev() {
         if !matches!(bb.insts[idx], IrInst::ConstInt { .. }) {
             non_const.push(idx);
-            if non_const.len() == 4 {
+            if non_const.len() == 5 {
                 break;
             }
         }
@@ -909,13 +911,22 @@ pub(crate) fn detect_countdown_latch(
         return None;
     }
     let idx_ne = non_const[0];
-    let idx_store = non_const[1];
-    let idx_sub = non_const[2];
-    let idx_load = non_const[3];
+    let (reload_dst_opt, idx_store, idx_sub, idx_load) = if let IrInst::LoadLocal {
+        dst: r_dst,
+        slot: r_slot,
+        ..
+    } = &bb.insts[non_const[1]]
+        && non_const.len() == 5
+        && matches!(&bb.insts[non_const[2]], IrInst::StoreLocal { slot, .. } if slot == r_slot)
+    {
+        (Some(*r_dst), non_const[2], non_const[3], non_const[4])
+    } else {
+        (None, non_const[1], non_const[2], non_const[3])
+    };
 
     let IrInst::BinOp {
         dst: ne_dst,
-        op: IrBinOp::Ne,
+        op: ne_op,
         ty: ne_ty,
         lhs: ne_lhs,
         rhs: ne_rhs,
@@ -924,6 +935,11 @@ pub(crate) fn detect_countdown_latch(
     else {
         return None;
     };
+    let is_unsigned_gt =
+        *ne_op == IrBinOp::Gt && matches!(ne_ty, IrType::Int(IntType::U8 | IntType::U16));
+    if *ne_op != IrBinOp::Ne && !is_unsigned_gt {
+        return None;
+    }
     let ne_sz = program.type_size(ne_ty);
     if *ne_dst != cond || !matches!(ne_sz, 1 | 2) || *ne_ty == IrType::Bool {
         return None;
@@ -961,14 +977,21 @@ pub(crate) fn detect_countdown_latch(
     if *load_slot != *slot || *sub_lhs != *load_dst || fn_consts.get(sub_rhs) != Some(&1) {
         return None;
     }
-    let ne_ok = (*ne_lhs == *sub_dst && fn_consts.get(ne_rhs) == Some(&0))
-        || (*ne_rhs == *sub_dst && fn_consts.get(ne_lhs) == Some(&0));
+    let cmp_val = reload_dst_opt.unwrap_or(*sub_dst);
+    let ne_ok = if is_unsigned_gt {
+        *ne_lhs == cmp_val && fn_consts.get(ne_rhs) == Some(&0)
+    } else {
+        (*ne_lhs == cmp_val && fn_consts.get(ne_rhs) == Some(&0))
+            || (*ne_rhs == cmp_val && fn_consts.get(ne_lhs) == Some(&0))
+    };
     if !ne_ok {
         return None;
     }
+    let expected_sub_uses = if reload_dst_opt.is_some() { 1 } else { 2 };
     if count_val_uses(func, *load_dst) != 1
-        || count_val_uses(func, *sub_dst) != 2
+        || count_val_uses(func, *sub_dst) != expected_sub_uses
         || count_val_uses(func, *ne_dst) != 1
+        || reload_dst_opt.is_some_and(|r| count_val_uses(func, r) != 1)
     {
         return None;
     }

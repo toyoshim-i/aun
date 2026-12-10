@@ -160,24 +160,43 @@ pub(super) fn emit_function(
                     }
                     IrInst::BinOp {
                         dst,
-                        op: IrBinOp::Add,
+                        op: op @ (IrBinOp::Add | IrBinOp::Sub),
+                        mode,
                         ty,
                         lhs,
                         rhs,
                         ..
-                    } if program.type_size(ty) == 2 && count_val_uses(func, *dst) == 1 => {
-                        let step_k = if blk_ix_loads.contains(lhs)
-                            && let Some(&k) = blk_consts.get(rhs)
-                            && (-32768..=32767).contains(&k)
-                        {
-                            Some(k as i16)
-                        } else if blk_ix_loads.contains(rhs)
-                            && let Some(&k) = blk_consts.get(lhs)
-                            && (-32768..=32767).contains(&k)
-                        {
-                            Some(k as i16)
-                        } else {
-                            None
+                    } if *mode != ArithMode::Saturating
+                        && program.type_size(ty) == 2
+                        && count_val_uses(func, *dst) == 1 =>
+                    {
+                        let step_k = match op {
+                            IrBinOp::Add => {
+                                if blk_ix_loads.contains(lhs)
+                                    && let Some(&k) = blk_consts.get(rhs)
+                                    && (-32768..=32767).contains(&k)
+                                {
+                                    Some(k as i16)
+                                } else if blk_ix_loads.contains(rhs)
+                                    && let Some(&k) = blk_consts.get(lhs)
+                                    && (-32768..=32767).contains(&k)
+                                {
+                                    Some(k as i16)
+                                } else {
+                                    None
+                                }
+                            }
+                            IrBinOp::Sub => {
+                                if blk_ix_loads.contains(lhs)
+                                    && let Some(&k) = blk_consts.get(rhs)
+                                    && (-32767..=32768).contains(&k)
+                                {
+                                    Some((-k) as i16)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
                         };
                         if let Some(k) = step_k {
                             blk_steps.insert(*dst, (ii, k));

@@ -445,20 +445,32 @@ pub(super) fn detect_ix_local(
                     }
                     IrInst::BinOp {
                         dst,
-                        op: IrBinOp::Add,
+                        op: op @ (IrBinOp::Add | IrBinOp::Sub),
+                        mode,
                         ty,
                         lhs,
                         rhs,
                         ..
-                    } if program.type_size(ty) == 2 => {
-                        let is_step = (ix_vals.get(lhs) == Some(&(0, bi, epoch))
-                            && const_ints
-                                .get(rhs)
-                                .is_some_and(|&k| (-32768..=32767).contains(&k)))
-                            || (ix_vals.get(rhs) == Some(&(0, bi, epoch))
-                                && const_ints
-                                    .get(lhs)
-                                    .is_some_and(|&k| (-32768..=32767).contains(&k)));
+                    } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => {
+                        let is_step = match op {
+                            IrBinOp::Add => {
+                                (ix_vals.get(lhs) == Some(&(0, bi, epoch))
+                                    && const_ints
+                                        .get(rhs)
+                                        .is_some_and(|&k| (-32768..=32767).contains(&k)))
+                                    || (ix_vals.get(rhs) == Some(&(0, bi, epoch))
+                                        && const_ints
+                                            .get(lhs)
+                                            .is_some_and(|&k| (-32768..=32767).contains(&k)))
+                            }
+                            IrBinOp::Sub => {
+                                ix_vals.get(lhs) == Some(&(0, bi, epoch))
+                                    && const_ints
+                                        .get(rhs)
+                                        .is_some_and(|&k| (-32767..=32768).contains(&k))
+                            }
+                            _ => false,
+                        };
                         if is_step {
                             step_vals.insert(*dst, (bi, epoch));
                         }

@@ -384,21 +384,32 @@ pub(super) fn detect_iy_stepped_slot(
                     }
                     IrInst::BinOp {
                         dst,
-                        op: IrBinOp::Add,
+                        op: op @ (IrBinOp::Add | IrBinOp::Sub),
                         mode,
                         ty,
                         lhs,
                         rhs,
                         ..
                     } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => {
-                        let is_step = (iy_vals.get(lhs) == Some(&(0, bi, epoch))
-                            && const_ints
-                                .get(rhs)
-                                .is_some_and(|&k| (-32768..=32767).contains(&k)))
-                            || (iy_vals.get(rhs) == Some(&(0, bi, epoch))
-                                && const_ints
-                                    .get(lhs)
-                                    .is_some_and(|&k| (-32768..=32767).contains(&k)));
+                        let is_step = match op {
+                            IrBinOp::Add => {
+                                (iy_vals.get(lhs) == Some(&(0, bi, epoch))
+                                    && const_ints
+                                        .get(rhs)
+                                        .is_some_and(|&k| (-32768..=32767).contains(&k)))
+                                    || (iy_vals.get(rhs) == Some(&(0, bi, epoch))
+                                        && const_ints
+                                            .get(lhs)
+                                            .is_some_and(|&k| (-32768..=32767).contains(&k)))
+                            }
+                            IrBinOp::Sub => {
+                                iy_vals.get(lhs) == Some(&(0, bi, epoch))
+                                    && const_ints
+                                        .get(rhs)
+                                        .is_some_and(|&k| (-32767..=32768).contains(&k))
+                            }
+                            _ => false,
+                        };
                         if is_step {
                             step_vals.insert(*dst, (bi, epoch));
                         }
@@ -436,9 +447,12 @@ pub(super) fn detect_iy_stepped_slot(
         let mut score = 0usize;
         let mut deref_count = 0usize;
         let mut has_nonzero_field = false;
+        let mut in_loop_deref = false;
+        let mut in_loop_step = false;
         let mut est_savings = 0usize;
         for (bi, bb) in func.blocks.iter().enumerate() {
-            let weight = if in_loop.contains(&bb.id) { 8 } else { 1 };
+            let is_loop_bb = in_loop.contains(&bb.id);
+            let weight = if is_loop_bb { 8 } else { 1 };
             let mut epoch = 0u32;
             for inst in &bb.insts {
                 for (&v, &(def_bi, def_ep)) in &step_vals {
@@ -452,6 +466,10 @@ pub(super) fn detect_iy_stepped_slot(
                         if !ok {
                             bad = true;
                             break;
+                        }
+                        if is_loop_bb {
+                            in_loop_step = true;
+                            est_savings += 3;
                         }
                     }
                 }
@@ -494,6 +512,9 @@ pub(super) fn detect_iy_stepped_slot(
                                 {
                                     score += weight;
                                     deref_count += 1;
+                                    if is_loop_bb {
+                                        in_loop_deref = true;
+                                    }
                                     est_savings += if disp == 0 { 2 } else { 5 };
                                     true
                                 } else {
@@ -514,6 +535,9 @@ pub(super) fn detect_iy_stepped_slot(
                                 {
                                     score += weight;
                                     deref_count += 1;
+                                    if is_loop_bb {
+                                        in_loop_deref = true;
+                                    }
                                     est_savings += if disp == 0 { 2 } else { 5 };
                                     true
                                 } else {
@@ -548,9 +572,10 @@ pub(super) fn detect_iy_stepped_slot(
                 break;
             }
         }
+        let dual_loop_ptr_ok =
+            in_loop_deref && in_loop_step && deref_count >= 1 && !ix_slots.is_empty();
         if !bad
-            && has_nonzero_field
-            && deref_count >= 2
+            && ((has_nonzero_field && deref_count >= 2) || dual_loop_ptr_ok)
             && est_savings > iy_save_overhead
             && !is_scan_loop_ptr_slot(program, func, &cfg, cslot)
         {
