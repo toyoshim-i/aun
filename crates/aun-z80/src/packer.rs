@@ -32,6 +32,41 @@ struct AlignedExt<'a> {
     prefix_bytes: usize,
 }
 
+#[derive(Debug, Clone)]
+enum AlignedBlock<'a> {
+    Ext(AlignedExt<'a>),
+    Lir {
+        items: Vec<LirItem>,
+        align: usize,
+        prefix_bytes: usize,
+    },
+}
+
+impl AlignedBlock<'_> {
+    fn align(&self) -> usize {
+        match self {
+            Self::Ext(e) => e.align,
+            Self::Lir { align, .. } => *align,
+        }
+    }
+
+    fn prefix_bytes(&self) -> usize {
+        match self {
+            Self::Ext(e) => e.prefix_bytes,
+            Self::Lir { prefix_bytes, .. } => *prefix_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LirChunk {
+    measurable: bool,
+    size: usize,
+    /// `(align, prefix_bytes)` of the first `LirItem::Bndry(a)` with `a > 1` in this chunk, if any.
+    first_align: Option<(usize, usize)>,
+    items: Vec<LirItem>,
+}
+
 /// Returns true if `item` terminates fallthrough control flow (or is pure data).
 fn is_split_barrier(item: &LirItem) -> bool {
     match item {
@@ -71,23 +106,26 @@ fn is_splittable_top_label(lbl: &str) -> bool {
 /// - Merges any chunks connected by a relative branch (`jr` / `djnz`) target.
 /// - Marks any chunk containing `LirInst::Raw(_)` as non-measurable so it is never
 ///   used for gap-filling where exact byte length is required.
-fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<(bool, usize, Vec<LirItem>)> {
+fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<LirChunk> {
     if body_items.is_empty() {
         return Vec::new();
     }
 
-    // 1. Initial split at candidate top-level labels after a barrier.
+    // 1. Initial split at candidate top-level labels or `.bndry N` (`N > 1`) after a barrier.
     let mut raw_chunks: Vec<Vec<LirItem>> = Vec::new();
     let mut cur: Vec<LirItem> = Vec::new();
     let mut cur_bytes = 0usize;
     let mut last_meaningful_was_barrier = false;
 
     for item in body_items {
-        if let LirItem::Label(lbl) = item
-            && cur_bytes > 0
+        let starts_new_chunk = cur_bytes > 0
             && last_meaningful_was_barrier
-            && is_splittable_top_label(lbl)
-        {
+            && match item {
+                LirItem::Label(lbl) => is_splittable_top_label(lbl),
+                LirItem::Bndry(align) => *align > 1,
+                _ => false,
+            };
+        if starts_new_chunk {
             raw_chunks.push(std::mem::take(&mut cur));
             cur_bytes = 0;
             last_meaningful_was_barrier = false;
@@ -137,7 +175,7 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<(bool, usize, Vec<LirIte
     }
 
     // Flatten overlapping [lo..=hi] merge intervals into final chunks.
-    let mut final_chunks: Vec<(bool, usize, Vec<LirItem>)> = Vec::new();
+    let mut final_chunks: Vec<LirChunk> = Vec::new();
     let mut i = 0usize;
     while i < n {
         let mut end = merge_end[i];
@@ -155,8 +193,26 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<(bool, usize, Vec<LirIte
         let has_raw = merged
             .iter()
             .any(|it| matches!(it, LirItem::Inst(LirInst::Raw(_))));
+        let mut first_align: Option<(usize, usize)> = None;
+        let mut prefix = 0usize;
+        for it in &merged {
+            if first_align.is_none() {
+                if let LirItem::Bndry(a) = it
+                    && *a > 1
+                {
+                    first_align = Some((*a as usize, prefix));
+                } else {
+                    prefix += it.byte_len();
+                }
+            }
+        }
         let total_len: usize = merged.iter().map(LirItem::byte_len).sum();
-        final_chunks.push((!has_raw && total_len > 0, total_len, merged));
+        final_chunks.push(LirChunk {
+            measurable: !has_raw && total_len > 0,
+            size: total_len,
+            first_align,
+            items: merged,
+        });
         i = end + 1;
     }
 
@@ -294,12 +350,8 @@ fn pack_listing(
     resident_others: &[(usize, &ExternalAsm)],
     warnings: &mut Vec<String>,
 ) -> Option<AssemblyInput> {
-    if resident_others.is_empty() {
-        return None;
-    }
-
-    // Check whether any resident external module has a `_CODE` `.align`/`.bndry` > 1.
-    let mut aligned_exts: Vec<AlignedExt<'_>> = Vec::new();
+    // Check whether any resident external module or Aun LIR chunk has an alignment > 1.
+    let mut aligned_blocks: Vec<AlignedBlock<'_>> = Vec::new();
     let mut reloc_pool: Vec<RelocBlock> = Vec::new();
     let mut unmeasured_tail: Vec<AssemblyInput> = Vec::new();
 
@@ -308,12 +360,12 @@ fn pack_listing(
             && !prof.has_org
         {
             if let Some(align) = prof.first_align {
-                aligned_exts.push(AlignedExt {
+                aligned_blocks.push(AlignedBlock::Ext(AlignedExt {
                     ext_idx: ei,
                     ext,
                     align,
                     prefix_bytes: prof.prefix_bytes,
-                });
+                }));
             } else {
                 reloc_pool.push(RelocBlock {
                     asm: format_ext_block(ei, ext),
@@ -333,7 +385,10 @@ fn pack_listing(
         }
     }
 
-    if aligned_exts.is_empty() {
+    let has_lir_bndry = body_items
+        .iter()
+        .any(|it| matches!(it, LirItem::Bndry(a) if *a > 1));
+    if aligned_blocks.is_empty() && !has_lir_bndry {
         return None;
     }
 
@@ -347,15 +402,25 @@ fn pack_listing(
     };
     let mut cur_pc = startup_end as usize;
 
-    // Partition Aun LIR body into indivisible relocatable chunks.
+    // Partition Aun LIR body into indivisible relocatable or aligned chunks.
     let chunks = split_lir_into_chunks(body_items);
-    for (is_measurable, sz, items) in chunks {
+    for chunk in chunks {
+        if let Some((align, prefix_bytes)) = chunk.first_align
+            && chunk.measurable
+        {
+            aligned_blocks.push(AlignedBlock::Lir {
+                items: chunk.items,
+                align,
+                prefix_bytes,
+            });
+            continue;
+        }
         let mut formatted = AssemblyInput::new();
-        formatted.push_items(&items);
-        if is_measurable {
+        formatted.push_items(&chunk.items);
+        if chunk.measurable && chunk.first_align.is_none() {
             reloc_pool.push(RelocBlock {
                 asm: formatted,
-                size: sz,
+                size: chunk.size,
                 is_external: false,
             });
         } else {
@@ -364,6 +429,10 @@ fn pack_listing(
             block.append(&formatted);
             unmeasured_tail.push(block);
         }
+    }
+
+    if aligned_blocks.is_empty() {
+        return None;
     }
 
     // Add `__aun_startup_init` and `__aun_init_rom` to the relocatable pool.
@@ -386,7 +455,7 @@ fn pack_listing(
     }
 
     // Place largest-alignment blocks first (stable sort preserves original order on ties).
-    aligned_exts.sort_by(|a, b| b.align.cmp(&a.align));
+    aligned_blocks.sort_by_key(|b| std::cmp::Reverse(b.align()));
 
     let mut used = vec![false; reloc_pool.len()];
     let mut out = AssemblyInput::new();
@@ -405,10 +474,10 @@ fn pack_listing(
         }
     };
 
-    for aext in &aligned_exts {
-        let pre_align_pc = cur_pc + aext.prefix_bytes;
-        let rem = pre_align_pc % aext.align;
-        let gap = if rem == 0 { 0 } else { aext.align - rem };
+    for ablock in &aligned_blocks {
+        let pre_align_pc = cur_pc + ablock.prefix_bytes();
+        let rem = pre_align_pc % ablock.align();
+        let gap = if rem == 0 { 0 } else { ablock.align() - rem };
 
         let fillers = select_gap_fillers(&reloc_pool, &used, gap);
         for idx in fillers {
@@ -417,16 +486,38 @@ fn pack_listing(
             cur_pc += reloc_pool[idx].size;
         }
 
-        out.append(&format_ext_block(aext.ext_idx, aext.ext));
-        need_code_area = true;
-        let Some(end) = asm::measure_code_advance(&aext.ext.source, cur_pc as u16) else {
-            warnings.push(format!(
-                "alignment gap backfill skipped: the size of `{}` cannot be determined",
-                aext.ext.name
-            ));
-            return None;
-        };
-        cur_pc = end as usize;
+        match ablock {
+            AlignedBlock::Ext(aext) => {
+                out.append(&format_ext_block(aext.ext_idx, aext.ext));
+                need_code_area = true;
+                let Some(end) = asm::measure_code_advance(&aext.ext.source, cur_pc as u16) else {
+                    warnings.push(format!(
+                        "alignment gap backfill skipped: the size of `{}` cannot be determined",
+                        aext.ext.name
+                    ));
+                    return None;
+                };
+                cur_pc = end as usize;
+            }
+            AlignedBlock::Lir { items, .. } => {
+                if need_code_area {
+                    out.push_code_area();
+                    need_code_area = false;
+                }
+                let mut tmp = AssemblyInput::new();
+                tmp.push_items(items);
+                let Some(end) = asm::measure_input_advance(&tmp, cur_pc as u16) else {
+                    warnings.push(
+                        "alignment gap backfill skipped: aligned Aun section size cannot be \
+                         determined"
+                            .to_string(),
+                    );
+                    return None;
+                };
+                out.append(&tmp);
+                cur_pc = end as usize;
+            }
+        }
     }
 
     // Emit remaining relocatable blocks in deterministic order.
@@ -557,7 +648,47 @@ fn_b:
         // 3. Game_disp_base + Game_disp_a + Game_disp_b (contiguous SMC table)
         // 4. fn_b
         assert_eq!(chunks.len(), 4, "chunks: {chunks:#?}");
-        assert!(chunks.iter().all(|(m, _, _)| *m));
-        assert_eq!(chunks[2].1, 6); // 2 * 3B JP
+        assert!(chunks.iter().all(|c| c.measurable));
+        assert_eq!(chunks[2].size, 6); // 2 * 3B JP
+    }
+
+    #[test]
+    fn issue436_backfills_aun_lir_bndry_256_gap_with_small_functions() {
+        // Startup is 3 bytes at 0x0100 -> PC = 0x0103, leaving 253 bytes before 0x0200.
+        // Without backfilling Aun `LirItem::Bndry(256)`, `_QSQ_LO0` would incur 253 bytes of dead pad.
+        // With backfilling, small unaligned functions/data fill the gap so pad drops dramatically.
+        let body = vec![
+            // A 256B-aligned Aun LUT placed first in body_items:
+            LirItem::Bndry(256),
+            LirItem::Label("_QSQ_LO0".to_string()),
+            LirItem::DataBytes(vec![0x11; 32]),
+            // Follow with unaligned small functions/data totaling 252 bytes (+ 1B __aun_startup_init = 253B exact!):
+            LirItem::Label("_fn_fill_a".to_string()),
+            LirItem::DataBytes(vec![0xAA; 128]),
+            LirItem::Label("_fn_fill_b".to_string()),
+            LirItem::DataBytes(vec![0xBB; 124]),
+        ];
+
+        let startup = AssemblyInput::external("    jp _fn_fill_a\n");
+        let packed = pack_resident_sections(0x0100, &startup, &body, &[], &[]);
+        assert!(
+            packed.listing.is_some() && packed.warnings.is_empty(),
+            "expected Aun LIR `.bndry 256` packing to succeed: {packed:?}"
+        );
+
+        let mut full = startup.clone();
+        full.append(packed.listing.as_ref().unwrap());
+        let out = asm::assemble_input(&full, 0x0100, 0xC000, &std::collections::HashSet::new())
+            .expect("assemble packed");
+        assert_eq!(
+            out.symbols.get("_QSQ_LO0").copied(),
+            Some(0x0200),
+            "_QSQ_LO0 must be 256-byte aligned"
+        );
+        assert!(
+            out.alignment_pads.is_empty(),
+            "issue #436: expected 0 bytes of alignment padding, got {:?}",
+            out.alignment_pads
+        );
     }
 }

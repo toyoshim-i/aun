@@ -399,8 +399,8 @@ pub(super) enum RuleKind {
     Label(String),
     Directive,
     Inst {
-        mnemonic: String,
-        ops: Vec<Operand>,
+        mnemonic: view::Mnemonic,
+        ops: view::Ops,
         inst: crate::lir::LirInst,
     },
 }
