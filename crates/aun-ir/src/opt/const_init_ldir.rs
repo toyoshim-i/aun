@@ -7,7 +7,7 @@
 //! inline stores, this pass outlines the constant byte image into an immutable ROM global
 //! and replaces the stores with a single `IrInst::MemCopy`.
 
-use crate::{IntType, IrGlobal, IrInst, IrProgram, IrType, OptGoal, ValueId};
+use crate::{BlockId, IntType, IrGlobal, IrInst, IrProgram, IrType, OptGoal, SlotId, ValueId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn outline_const_static_init_tables(program: &mut IrProgram) -> bool {
@@ -550,10 +550,200 @@ pub(super) fn hoist_param_stores_to_local_structs(program: &mut IrProgram) -> bo
     any_changed
 }
 
+/// IR-First diamond temp-slot copy hoisting (#409.1):
+/// When `ssa_out` / `demote_cross_block_ssa` lowers an update before an `if/else`
+/// (`cnt = cnt +% 1u8; if cond { flags |= 1; }`) into:
+/// - `pred`: `StoreLocal(tmp, val); Branch(cond, then_bb, else_bb)`
+/// - `then_bb`: `...; t1 = LoadLocal(tmp); StoreLocal(dst, t1); ...`
+/// - `else_bb`: `...; t2 = LoadLocal(tmp); StoreLocal(dst, t2); ...`
+///
+/// Where `tmp` is a single-store non-escaped slot whose only two loads feed those two
+/// `StoreLocal(dst, ...)` instructions, `then_bb`/`else_bb` have unique predecessor `pred`,
+/// and `dst` is non-escaped and untouched between `StoreLocal(tmp, val)` and each arm's store,
+/// hoist `StoreLocal(dst, val)` directly into `pred` (replacing `StoreLocal(tmp, val)`) and
+/// delete both arm copies. This lets `cnt += 1` lower to `inc (hl)` and unblocks `set 0, (hl)`
+/// in the `then` arm.
+pub fn hoist_diamond_temp_slot_copies(program: &mut IrProgram) -> bool {
+    let mut any_changed = false;
+    for func in &mut program.functions {
+        if func.blocks.len() < 3 {
+            continue;
+        }
+        let cfg = crate::cfg::Cfg::build(func);
+        let escaped = func.escaped_locals();
+        let bb_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+
+        // Count all stores and loads per local slot, plus SSA value use counts.
+        let mut slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+        let mut slot_loads: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+        let mut val_uses: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &func.blocks {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                inst.for_each_use(|v| *val_uses.entry(v).or_insert(0) += 1);
+                match inst {
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        slot_stores
+                            .entry(*slot)
+                            .or_default()
+                            .push((bb.id, ii, *val));
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        slot_loads.entry(*slot).or_default().push((bb.id, ii, *dst));
+                    }
+                    _ => {}
+                }
+            }
+            match bb.term {
+                crate::Terminator::Return(Some(v)) | crate::Terminator::Branch { cond: v, .. } => {
+                    *val_uses.entry(v).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // Collect hoisted rewrites: (pred_bi, store_ii, dst_slot, then_bi, then_st_ii, then_ld_ii, else_bi, else_st_ii, else_ld_ii).
+        let mut rewrites = Vec::new();
+        let mut claimed_dsts: HashSet<SlotId> = HashSet::new();
+        for (&tmp_slot, sts) in &slot_stores {
+            if sts.len() != 1 || escaped.get(tmp_slot as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(lds) = slot_loads.get(&tmp_slot) else {
+                continue;
+            };
+            if lds.len() != 2 {
+                continue;
+            }
+            let (pred_bid, store_ii, _) = sts[0];
+            let Some(&pred_bi) = bb_idx.get(&pred_bid) else {
+                continue;
+            };
+            let crate::Terminator::Branch {
+                then_bb, else_bb, ..
+            } = func.blocks[pred_bi].term
+            else {
+                continue;
+            };
+            if then_bb == else_bb
+                || cfg.preds(then_bb) != [pred_bid]
+                || cfg.preds(else_bb) != [pred_bid]
+            {
+                continue;
+            }
+            let (ld_then, ld_else) = if lds[0].0 == then_bb && lds[1].0 == else_bb {
+                (lds[0], lds[1])
+            } else if lds[0].0 == else_bb && lds[1].0 == then_bb {
+                (lds[1], lds[0])
+            } else {
+                continue;
+            };
+            if val_uses.get(&ld_then.2).copied().unwrap_or(0) != 1
+                || val_uses.get(&ld_else.2).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            let then_bi = bb_idx[&then_bb];
+            let else_bi = bb_idx[&else_bb];
+            let find_copy_store = |bi: usize, ld_val: ValueId| -> Option<(usize, SlotId)> {
+                func.blocks[bi]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ii, inst)| match inst {
+                        IrInst::StoreLocal { slot, val, .. } if *val == ld_val => Some((ii, *slot)),
+                        _ => None,
+                    })
+            };
+            let Some((then_st_ii, dst_then)) = find_copy_store(then_bi, ld_then.2) else {
+                continue;
+            };
+            let Some((else_st_ii, dst_else)) = find_copy_store(else_bi, ld_else.2) else {
+                continue;
+            };
+            if dst_then != dst_else
+                || dst_then == tmp_slot
+                || claimed_dsts.contains(&dst_then)
+                || escaped.get(dst_then as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let dst_slot = dst_then;
+            // Verify `dst_slot` is untouched after `store_ii` in `pred_bi` and before `st_ii` in both arms.
+            let touches_dst = |inst: &IrInst| {
+                matches!(
+                    inst,
+                    IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } if *slot == dst_slot
+                )
+            };
+            if func.blocks[pred_bi].insts[store_ii + 1..]
+                .iter()
+                .any(touches_dst)
+                || func.blocks[then_bi].insts[..then_st_ii]
+                    .iter()
+                    .any(touches_dst)
+                || func.blocks[else_bi].insts[..else_st_ii]
+                    .iter()
+                    .any(touches_dst)
+            {
+                continue;
+            }
+            claimed_dsts.insert(dst_slot);
+            rewrites.push((
+                pred_bi, store_ii, dst_slot, then_bi, then_st_ii, ld_then.1, else_bi, else_st_ii,
+                ld_else.1,
+            ));
+        }
+        if rewrites.is_empty() {
+            continue;
+        }
+        let mut remove_per_bb: HashMap<usize, HashSet<usize>> = HashMap::new();
+        for (
+            pred_bi,
+            store_ii,
+            dst_slot,
+            then_bi,
+            then_st_ii,
+            then_ld_ii,
+            else_bi,
+            else_st_ii,
+            else_ld_ii,
+        ) in rewrites
+        {
+            if let IrInst::StoreLocal { slot, .. } = &mut func.blocks[pred_bi].insts[store_ii] {
+                *slot = dst_slot;
+            }
+            remove_per_bb
+                .entry(then_bi)
+                .or_default()
+                .extend([then_st_ii, then_ld_ii]);
+            remove_per_bb
+                .entry(else_bi)
+                .or_default()
+                .extend([else_st_ii, else_ld_ii]);
+        }
+        for (bi, drops) in remove_per_bb {
+            let old = std::mem::take(&mut func.blocks[bi].insts);
+            func.blocks[bi].insts = old
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, inst)| (!drops.contains(&i)).then_some(inst))
+                .collect();
+        }
+        super::dce(func);
+        any_changed = true;
+    }
+    any_changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BasicBlock, LocalSlot, Terminator};
+    use crate::{ArithMode, BasicBlock, IrBinOp, LocalSlot, Terminator};
 
     #[test]
     fn issue415_outlines_contiguous_const_static_init_to_rom_memcopy() {
@@ -762,6 +952,190 @@ mod tests {
         assert!(
             store_pos < call_pos,
             "expected param StorePtr hoisted before Call"
+        );
+    }
+
+    #[test]
+    fn issue409_1_hoists_diamond_temp_slot_copy_to_pred() {
+        let mut prog = IrProgram {
+            opt_goal: OptGoal::Size,
+            ..Default::default()
+        };
+        let u8t = IrType::Int(IntType::U8);
+        prog.functions.push(crate::IrFunction {
+            id: 0,
+            name: "hud_update_hand".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "cond".into(),
+                    ty: IrType::Bool,
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "cnt".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "tmp".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 3,
+                    name: "flags".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 3,
+                            slot: 0,
+                            ty: IrType::Bool,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 3,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 4,
+                            slot: 3,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::BitOr,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 4,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 6,
+                            slot: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 6,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 3,
+                            val: 5,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 7,
+                            slot: 2,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 7,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 8,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    }],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            next_val: 9,
+        });
+        assert!(hoist_diamond_temp_slot_copies(&mut prog));
+        let f = &prog.functions[0];
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 2,
+                    ..
+                }
+            )),
+            "cnt = cnt + 1 should be stored directly in bb0"
+        );
+        assert!(
+            !f.blocks[1]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 1, .. })),
+            "then_bb should no longer copy tmp -> cnt"
+        );
+        assert!(
+            f.blocks[2].insts.is_empty(),
+            "else_bb should be empty after hoisting tmp -> cnt"
         );
     }
 }

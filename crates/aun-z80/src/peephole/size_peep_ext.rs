@@ -735,6 +735,15 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         i += 1;
     }
 
+    // Pattern L (#410.1): Late dead-register caching of repeatedly read spilled `u8` locals.
+    // When `E` or `D` is completely untouched from the first `ld a, (__aun_ram + X)` read to
+    // the end of a function (no calls, no jumps bypassing the first read, no writes or address-
+    // taking of `(__aun_ram + X)`), insert `ld e, a` (1 B) after the first read and rewrite
+    // all subsequent `ld a, (__aun_ram + X)` (3 B) to `ld a, e` (1 B), enabling `bit N, e`.
+    if promote_late_dead_reg_u8_reads(&mut out, &mut insertions) {
+        changed = true;
+    }
+
     if !changed {
         return (
             LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
@@ -759,6 +768,188 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         LineBuffer::from(LirLine::parse_legacy_lines(&final_lines)),
         true,
     )
+}
+
+fn is_top_level_fn_label(line: &str) -> bool {
+    let t = line.trim();
+    if !t.ends_with(':') || line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let name = &t[..t.len() - 1];
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("_bb")
+        && !name.contains("_cmp_")
+        && !name.contains("_ovf_")
+        && !name.contains("_tail")
+}
+
+fn inst_touches_reg_e_or_d(t: &str, reg: char) -> bool {
+    let low = t.to_ascii_lowercase();
+    let code = low.split(';').next().unwrap_or("").trim();
+    if code.is_empty() || code.ends_with(':') {
+        return false;
+    }
+    let mut parts = code.splitn(2, char::is_whitespace);
+    let op = parts.next().unwrap_or("");
+    let args = parts.next().unwrap_or("").trim();
+    if matches!(
+        op,
+        "call" | "rst" | "exx" | "ldir" | "lddr" | "ldi" | "ldd" | "cpir" | "cpdr" | "djnz"
+    ) {
+        return true;
+    }
+    if op == "ex" && args.contains("de") {
+        return true;
+    }
+    if op == "ret" {
+        // Check `@live=` annotation if present.
+        if let Some(live_part) = low.split("@live=").nth(1) {
+            return live_part
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == "de" || tok.len() == 1 && tok.starts_with(reg));
+        }
+        return false;
+    }
+    // Check all register tokens in `args`.
+    for tok in args.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if tok == "de" || (tok.len() == 1 && tok.starts_with(reg)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn promote_late_dead_reg_u8_reads(
+    out: &mut [String],
+    insertions: &mut Vec<(usize, Vec<String>)>,
+) -> bool {
+    let mut fn_bounds: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, line) in out.iter().enumerate() {
+        if is_top_level_fn_label(line) {
+            if let Some(s) = cur_start {
+                fn_bounds.push((s, idx));
+            }
+            cur_start = Some(idx);
+        }
+    }
+    if let Some(s) = cur_start {
+        fn_bounds.push((s, out.len()));
+    }
+
+    let mut any_changed = false;
+    for (fn_s, fn_e) in fn_bounds {
+        // Map every label inside this function to its line index.
+        let mut label_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, line) in out.iter().enumerate().take(fn_e).skip(fn_s) {
+            let t = line.trim();
+            if let Some(lbl) = t.strip_suffix(':') {
+                label_idx.insert(lbl.to_string(), idx);
+            }
+        }
+        // Collect `ld a, (__aun_ram...)` read positions grouped by memory operand.
+        let mut mem_reads: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut mem_order: Vec<String> = Vec::new();
+        for (idx, line) in out.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let Some(("a", mem)) = parse_ld_pair(line)
+                && mem.starts_with("(__aun_ram")
+                && mem.ends_with(')')
+            {
+                let entry = mem_reads.entry(mem.to_string()).or_default();
+                if entry.is_empty() {
+                    mem_order.push(mem.to_string());
+                }
+                entry.push(idx);
+            }
+        }
+
+        let mut used_regs = [false; 2]; // [e, d]
+        for mem in mem_order {
+            let reads = &mem_reads[&mem];
+            if reads.len() < 3 {
+                continue;
+            }
+            let first = reads[0];
+            // Check no jump in `[fn_s..first)` jumps past `first` into `(first..fn_e]`, and
+            // no jump in `[first..fn_e)` jumps back before `first`.
+            let mut cfg_ok = true;
+            for (idx, line) in out.iter().enumerate().take(fn_e).skip(fn_s) {
+                let code = line.split(';').next().unwrap_or("").trim();
+                let target = if let Some(rest) = code.strip_prefix("jr ") {
+                    rest.rsplit(',').next().map(str::trim)
+                } else if let Some(rest) = code.strip_prefix("jp ") {
+                    rest.rsplit(',').next().map(str::trim)
+                } else {
+                    None
+                };
+                if let Some(lbl) = target {
+                    if let Some(&tidx) = label_idx.get(lbl) {
+                        if idx < first && tidx > first {
+                            cfg_ok = false;
+                            break;
+                        }
+                        if idx >= first && tidx < first {
+                            cfg_ok = false;
+                            break;
+                        }
+                    } else if idx >= first {
+                        // External tail-call jump inside suffix: may read D/E as arguments.
+                        cfg_ok = false;
+                        break;
+                    }
+                }
+                if idx >= first && line.contains("__aun_asm_") {
+                    cfg_ok = false;
+                    break;
+                }
+            }
+            if !cfg_ok {
+                continue;
+            }
+            // Verify `mem` is never written or address-taken anywhere in `[first..fn_e]`.
+            let raw_sym = &mem[1..mem.len() - 1];
+            let mem_modified_or_escaped = out[fn_s..fn_e].iter().enumerate().any(|(off, line)| {
+                let idx = fn_s + off;
+                let code = line.split(';').next().unwrap_or("").trim();
+                if code.contains(raw_sym) && !code.contains(&mem) {
+                    return true;
+                }
+                if idx >= first
+                    && let Some((dst, _)) = parse_ld_pair(line)
+                    && dst == mem
+                {
+                    return true;
+                }
+                false
+            });
+            if mem_modified_or_escaped {
+                continue;
+            }
+            // Pick a completely dead register (`e` or `d`) across `[first..fn_e)`.
+            let mut chosen: Option<(usize, char)> = None;
+            for (ri, rch) in [(0, 'e'), (1, 'd')] {
+                if !used_regs[ri]
+                    && !out[first..fn_e]
+                        .iter()
+                        .any(|l| inst_touches_reg_e_or_d(l, rch))
+                {
+                    chosen = Some((ri, rch));
+                    break;
+                }
+            }
+            let Some((ri, rch)) = chosen else {
+                continue;
+            };
+            used_regs[ri] = true;
+            insertions.push((first, vec![format!("    ld {rch}, a")]));
+            for &ridx in &reads[1..] {
+                out[ridx] = format!("    ld a, {rch}");
+            }
+            any_changed = true;
+        }
+    }
+    any_changed
 }
 
 #[cfg(test)]
@@ -833,6 +1024,47 @@ test_fn_bb25:
         assert!(
             !opt.contains("test_fn_cmp_2"),
             "issue #410.3: expected short-circuit cmp_2 label collapsed:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue410_1_promotes_late_dead_e_for_repeated_spilled_u8_reads() {
+        let asm = "\
+_hud_poll_controls:
+    ld (__aun_ram + 556), a
+    call some_early_helper
+_hud_poll_controls_bb5:
+    ld a, (__aun_ram + 556)
+    and 0x01
+    jr z, _hud_poll_controls_bb6
+    ld b, 0x01
+_hud_poll_controls_bb6:
+    ld a, (__aun_ram + 556)
+    and 0x02
+    jr z, _hud_poll_controls_bb7
+    ld c, 0x01
+_hud_poll_controls_bb7:
+    ld a, (__aun_ram + 556)
+    and 0x04
+    jr z, _hud_poll_controls_bb8
+    ld (ix + 0), b
+_hud_poll_controls_bb8:
+    ld a, (__aun_ram + 556)
+    and 0x08
+    jr z, _hud_poll_controls_bb9
+    ld (ix + 1), c
+_hud_poll_controls_bb9:
+    ret ; @live=a
+";
+        let opt = optimize_asm(asm);
+        assert_eq!(
+            opt.matches("ld a, (__aun_ram + 556)").count(),
+            1,
+            "issue #410.1: expected only 1 RAM load of (__aun_ram + 556) after caching in E:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld e, a"),
+            "issue #410.1: expected ld e, a after first load:\n{opt}"
         );
     }
 

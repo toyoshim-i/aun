@@ -426,6 +426,7 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     }
     const_init_ldir::outline_const_static_init_tables(program);
     const_init_ldir::hoist_param_stores_to_local_structs(program);
+    const_init_ldir::hoist_diamond_temp_slot_copies(program);
     if !cfg.demote_cross_block_ssa {
         for func in &mut program.functions {
             sink::sink_pure_defs(func, true);
