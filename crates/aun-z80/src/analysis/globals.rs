@@ -151,6 +151,7 @@ fn collect_ptr_bases(
         }
     }
 
+    let mut local_ptr_bases: HashMap<SlotId, Option<PtrBase>> = HashMap::new();
     loop {
         let mut ch = false;
         for b in &f.blocks {
@@ -202,6 +203,24 @@ fn collect_ptr_bases(
                             ch = true;
                         }
                     }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add | IrBinOp::Sub,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if !bases.contains_key(dst)
+                            && let Some(&pb) = bases.get(lhs).or_else(|| bases.get(rhs))
+                        {
+                            let next = match pb {
+                                PtrBase::Local => PtrBase::Local,
+                                PtrBase::Global { gid, .. } => PtrBase::Global { gid, off: None },
+                            };
+                            bases.insert(*dst, next);
+                            ch = true;
+                        }
+                    }
                     IrInst::Cast {
                         dst,
                         from_ty,
@@ -212,6 +231,60 @@ fn collect_ptr_bases(
                             && program.type_size(from_ty) == 2
                             && program.type_size(to_ty) == 2
                             && let Some(&pb) = bases.get(val)
+                        {
+                            bases.insert(*dst, pb);
+                            ch = true;
+                        }
+                    }
+                    IrInst::Select {
+                        dst,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        if !bases.contains_key(dst)
+                            && let (Some(&pb1), Some(&pb2)) =
+                                (bases.get(true_val), bases.get(false_val))
+                        {
+                            let merged = match (pb1, pb2) {
+                                (PtrBase::Local, PtrBase::Local) => Some(PtrBase::Local),
+                                (
+                                    PtrBase::Global { gid: g1, off: o1 },
+                                    PtrBase::Global { gid: g2, off: o2 },
+                                ) if g1 == g2 => Some(PtrBase::Global {
+                                    gid: g1,
+                                    off: if o1 == o2 { o1 } else { None },
+                                }),
+                                _ => None,
+                            };
+                            if let Some(pb) = merged {
+                                bases.insert(*dst, pb);
+                                ch = true;
+                            }
+                        }
+                    }
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        if (*slot as usize) >= f.param_count
+                            && let Some(&pb) = bases.get(val)
+                        {
+                            let entry = local_ptr_bases.entry(*slot).or_insert(Some(pb));
+                            if let Some(prev) = *entry
+                                && prev != pb
+                            {
+                                *entry = match (prev, pb) {
+                                    (
+                                        PtrBase::Global { gid: g1, .. },
+                                        PtrBase::Global { gid: g2, .. },
+                                    ) if g1 == g2 => Some(PtrBase::Global { gid: g1, off: None }),
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        if (*slot as usize) >= f.param_count
+                            && !bases.contains_key(dst)
+                            && let Some(Some(pb)) = local_ptr_bases.get(slot).copied()
                         {
                             bases.insert(*dst, pb);
                             ch = true;
@@ -340,7 +413,7 @@ fn callee_may_write_global_range(
     let mut stack: Vec<(u32, Vec<Option<PtrBase>>)> =
         vec![(start_cid, start_param_origins.to_vec())];
     while let Some((cid, param_origins)) = stack.pop() {
-        if visited.len() >= 64 {
+        if visited.len() >= 512 {
             return true;
         }
         if !visited.insert((cid, param_origins.clone())) {

@@ -44,6 +44,25 @@ pub(crate) fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
     }
 }
 
+/// Returns `true` if `inst` may use `r14` as a scratch register (for `c > start && c <= end`),
+/// or is a `LoadPtr` (which may require `r14` for `shared_le16`/`shared_idx` or large offsets).
+pub(crate) fn inst_clobbers_r14(program: &IrProgram, inst: &IrInst) -> bool {
+    inst_clobbers_r2(program, inst)
+        || matches!(
+            inst,
+            IrInst::LoadPtr { .. }
+                | IrInst::BinOp {
+                    op: IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                }
+        )
+}
+
 pub(crate) fn inst_clobbers_r2(program: &IrProgram, inst: &IrInst) -> bool {
     inst_clobbers_r3(program, inst)
         || matches!(
@@ -359,6 +378,7 @@ fn alloc_bb(
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();
     let mut r3_clobbers: Vec<usize> = Vec::new();
     let mut r2_clobbers: Vec<usize> = Vec::new();
+    let mut r14_clobbers: Vec<usize> = Vec::new();
     // Track intra-BB `Cmp` operands and `Cast(i32 -> i16)` sources so that deferred `Cmp + Select`
     // (#446/#447) keeps `lhs`/`rhs`/`cast_val` live until the consuming `Select`.
     let mut bb_cmp_ops: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
@@ -370,6 +390,9 @@ fn alloc_bb(
         }
         if inst_clobbers_r2(program, inst) {
             r2_clobbers.push(ii);
+        }
+        if inst_clobbers_r14(program, inst) {
+            r14_clobbers.push(ii);
         }
         inst.for_each_use(|v| {
             if def_pos.contains_key(&v) {
@@ -473,17 +496,23 @@ fn alloc_bb(
         active.retain(|&(a_end, _)| a_end > start);
 
         // Include `c == end`: instructions like `InlineAsm` (outputs read after asm body) or
-        // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3` at `end`.
+        // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3`/`r14` at `end`.
         let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c <= end);
         let crosses_r2 = r2_clobbers.iter().any(|&c| c > start && c <= end);
+        let crosses_r14 = r14_clobbers.iter().any(|&c| c > start && c <= end);
         let reg_in_use = |r: u8| active.iter().any(|&(_, ar)| ar == r);
 
         let chosen = if !crosses_r3 && !reg_in_use(3) {
             Some(3u8)
         } else if !crosses_r2 && !reg_in_use(2) {
             Some(2u8)
+        } else if let Some(r) = free_callee.iter().copied().find(|&r| !reg_in_use(r)) {
+            Some(r)
+        } else if !crosses_r14 && !reg_in_use(14) {
+            // #476: Use caller-saved `r14` as last-resort intra-BB temporary when `r2..r13` are full.
+            Some(14u8)
         } else {
-            free_callee.iter().copied().find(|&r| !reg_in_use(r))
+            None
         };
 
         if let Some(r) = chosen {

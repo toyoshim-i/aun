@@ -105,7 +105,7 @@ pub(crate) fn is_signed_ty(ty: &IrType) -> bool {
     }
 }
 
-type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
+pub(crate) type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
 
 /// Callee-saved `pi32v2` register pool (`r4..r13`) used by `aun_ir::regalloc` for
 /// function-wide cross-block locals and SSA values.
@@ -859,7 +859,7 @@ impl<'a> CodegenPi32v2<'a> {
                 0
             };
         }
-        let phi_copies = collect_phi_copies(self.program, f);
+        let phi_copies = crate::select_fuse::collect_phi_copies(self.program, f);
         let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
         for bb in &f.blocks {
             for inst in &bb.insts {
@@ -983,6 +983,23 @@ impl<'a> CodegenPi32v2<'a> {
                 &total_uses,
             );
 
+            let scaled_idx_plan = crate::select_fuse::analyze_scaled_idx_mem_ops(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_skip,
+                &le16_emit,
+                &select_plan.skip,
+                &rmw_load_skip,
+                &rmw_add_map,
+                &const_off_plan.skip_addrs,
+                &const_off_plan.mem_overrides,
+                &shared_idx.skip_insts,
+                &shared_idx.overrides,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
@@ -993,6 +1010,7 @@ impl<'a> CodegenPi32v2<'a> {
                     || shared_le16.skip_adds.contains(&ii)
                     || const_off_plan.skip_addrs.contains(&ii)
                     || shared_idx.skip_insts.contains(&ii)
+                    || scaled_idx_plan.skip_addrs.contains(&ii)
                 {
                     ii += 1;
                     continue;
@@ -1075,6 +1093,13 @@ impl<'a> CodegenPi32v2<'a> {
                         elem_sz,
                         byte_off,
                     )
+                {
+                    ii += 1;
+                    continue;
+                }
+                // #475: Non-adjacent scaled-indexed addressing fusion (`h[rBase+rIdx<<1]`, `[rBase+rIdx<<2]`).
+                if let Some(&(base, index, elem_sz)) = scaled_idx_plan.mem_overrides.get(&ii)
+                    && self.emit_scaled_idx_mem_override(fid, &bb.insts[ii], base, index, elem_sz)
                 {
                     ii += 1;
                     continue;
@@ -2438,19 +2463,6 @@ impl<'a> CodegenPi32v2<'a> {
             );
         }
     }
-
-    pub(crate) fn emit_byte_lines(out: &mut String, bytes: &[u8]) {
-        for chunk in bytes.chunks(16) {
-            let _ = write!(out, "\t.byte\t");
-            for (i, b) in chunk.iter().enumerate() {
-                if i > 0 {
-                    let _ = write!(out, ", ");
-                }
-                let _ = write!(out, "0x{b:02X}");
-            }
-            let _ = writeln!(out);
-        }
-    }
 }
 
 fn parse_pi32v2_reg(reg: &str) -> Result<u8, String> {
@@ -2464,21 +2476,4 @@ fn parse_pi32v2_reg(reg: &str) -> Result<u8, String> {
         ));
     }
     Ok(rnum)
-}
-
-fn collect_phi_copies(program: &IrProgram, func: &aun_ir::IrFunction) -> PhiCopyMap {
-    let mut map: PhiCopyMap = HashMap::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, ty, incoming } = inst {
-                let sz = type_size(program, ty);
-                for &(pred_bb, val) in incoming {
-                    map.entry((pred_bb, bb.id))
-                        .or_default()
-                        .push((*dst, val, sz));
-                }
-            }
-        }
-    }
-    map
 }

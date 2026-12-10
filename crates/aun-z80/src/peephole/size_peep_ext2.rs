@@ -59,6 +59,9 @@ fn optimize_lines(lines: &mut Vec<String>) -> bool {
     if fold_dead_xor_a_and_ex_de_hl_call(lines) {
         any_changed = true;
     }
+    if fold_hoist_ptr_inc_across_gap(lines) {
+        any_changed = true;
+    }
 
     any_changed
 }
@@ -1199,6 +1202,83 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
     changed
 }
 
+// ---------------------------------------------------------------------------
+// Pattern 9 (#473.5): Hoist `inc hl; ld (MEM), hl` right after `ld hl, (MEM); ld a, (hl)`
+// when `HL` and `MEM` are unused in the intervening gap (`-3 B`), and fold
+// `ld a, IMM; ld (ADDR), a; ...; ld a, IMM; ld (ADDR+1), a` -> `ld hl, ADDR; ld (hl), IMM; ...; inc hl; ld (hl), IMM`
+// ---------------------------------------------------------------------------
+
+fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
+    let label_pos = build_label_map(lines);
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let c0 = strip_comment(&lines[i]);
+        if let Some(mem) = c0
+            .strip_prefix("ld hl, ")
+            .and_then(parse_direct_mem)
+            .map(str::to_string)
+            && let Some(i1) = next_code(lines, i + 1)
+            && strip_comment(&lines[i1]) == "ld a, (hl)"
+        {
+            // Scan forward up to 8 instructions that don't touch HL or `mem` for `ld hl, (mem); inc hl; ld (mem), hl`.
+            let mut k = i1 + 1;
+            let mut steps = 0usize;
+            let mut found = None;
+            while steps < 8
+                && let Some(cur) = next_code(lines, k)
+            {
+                let ck = strip_comment(&lines[cur]);
+                if is_label(ck).is_some() || is_directive(ck) {
+                    break;
+                }
+                if ck == format!("ld hl, ({mem})")
+                    && let Some(c_inc) = next_code(lines, cur + 1)
+                    && strip_comment(&lines[c_inc]) == "inc hl"
+                    && let Some(c_st) = next_code(lines, c_inc + 1)
+                    && strip_comment(&lines[c_st]) == format!("ld ({mem}), hl")
+                {
+                    found = Some((cur, c_inc, c_st));
+                    break;
+                }
+                if inst_writes_hl(ck)
+                    || inst_reads_kills_reg(ck, "hl").0
+                    || ck.contains(&mem)
+                    || ck.starts_with("call ")
+                    || ck.starts_with("jp ")
+                    || ck.starts_with("jr ")
+                    || ck.starts_with("ret")
+                {
+                    break;
+                }
+                k = cur + 1;
+                steps += 1;
+            }
+            if let Some((cur, c_inc, c_st)) = found
+                && reg_dead_after(lines, &label_pos, c_st + 1, "hl")
+            {
+                lines[i1] = format!("    ld a, (hl)\n    inc hl\n    ld ({mem}), hl");
+                mark_deleted(&mut lines[cur]);
+                mark_deleted(&mut lines[c_inc]);
+                mark_deleted(&mut lines[c_st]);
+                changed = true;
+                let expanded: Vec<String> = lines
+                    .iter()
+                    .filter(|l| l.as_str() != DELETED)
+                    .flat_map(|l| l.split('\n').map(String::from))
+                    .collect();
+                *lines = expanded;
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::optimize_lines;
@@ -1442,6 +1522,60 @@ pub fn hud_update_time_469(force: u8) {
         assert!(
             !asm.contains("ld hl, (0xEC8C)\n    ld (__aun_ram"),
             "issue #469: expected G_STATE.a (0xEC8C) to rematerialize across write_win(&mut G_HUD.win) and G_STATE.b write:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issue472_rematerialize_global_across_osr_and_index_calls() {
+        let src = r#"
+struct CampaignState {
+    fev_mult: u8,
+}
+struct HudWork {
+    line: [u8; 44],
+}
+static mut G_CAMPAIGN: CampaignState @ 0xF020 = CampaignState { fev_mult: 0 };
+#[align(256)]
+static mut G_HUD: HudWork = HudWork { line: [0; 44] };
+
+#[inline(never)]
+pub fn hud_fill_blank() {
+    G_HUD.line = [b' '; 44];
+}
+
+#[inline(never)]
+pub fn hud_put_str(pos: u8, s: &const [u8]) {
+    let mut p: u8 = pos;
+    for i in 0u16..s.len() {
+        G_HUD.line[p] = s[i];
+        p = p +% 1u8;
+    }
+}
+
+#[inline(never)]
+pub fn hud_put_2d(pos: u8, val: u8) {
+    let tens: u8 = (val / 10u8) +% b'0';
+    let ones: u8 = (val % 10u8) +% b'0';
+    G_HUD.line[pos] = tens;
+    G_HUD.line[pos +% 1u8] = ones;
+}
+
+pub fn hud_update_hand_472() -> u8 {
+    let fm: u8 = G_CAMPAIGN.fev_mult;
+    hud_fill_blank();
+    hud_put_str(1u8, b"FEVER x .0   s");
+    hud_put_2d(8u8, fm >> 1u8);
+    let half: u8 = if (fm & 1u8) != 0u8 { b'5' } else { b'0' };
+    return half;
+}
+"#;
+        let mut program = aun_front::compile_str(0, src).expect("compile_str");
+        aun_ir::opt::optimize_program(&mut program);
+        let out = crate::compile_z80(&program).expect("compile_z80");
+        let asm = &out.asm_listing;
+        assert!(
+            !asm.contains("ld a, (0xF020)\n    ld (__aun_ram"),
+            "issue #472: expected G_CAMPAIGN.fev_mult (0xF020) to rematerialize without __aun_ram spill:\n{asm}"
         );
     }
 }

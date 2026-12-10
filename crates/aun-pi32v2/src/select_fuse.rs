@@ -450,19 +450,23 @@ pub(crate) fn analyze_shared_le16_bases(
             ) {
                 return false;
             }
-            if let Some(d) = inst.dst()
-                && !cg.cur_val_regs.contains_key(&d)
-                && !cg.cur_consts.contains_key(&d)
-                && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
-            {
-                let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
-                let fits = match sz {
-                    1 => off <= 255,
-                    2 => off <= 510 && off.is_multiple_of(2),
-                    _ => off <= 1020 && off.is_multiple_of(4),
-                };
-                if !fits {
+            if let Some(d) = inst.dst() {
+                if cg.cur_val_regs.get(&d) == Some(&14) {
                     return false;
+                }
+                if !cg.cur_val_regs.contains_key(&d)
+                    && !cg.cur_consts.contains_key(&d)
+                    && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
+                {
+                    let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                    let fits = match sz {
+                        1 => off <= 255,
+                        2 => off <= 510 && off.is_multiple_of(2),
+                        _ => off <= 1020 && off.is_multiple_of(4),
+                    };
+                    if !fits {
+                        return false;
+                    }
                 }
             }
         }
@@ -496,6 +500,163 @@ pub(crate) fn analyze_shared_le16_bases(
     }
 
     plan
+}
+
+/// #475: Non-adjacent 1-use `IndexAddr(base, idx, elem_size=1|2|4) + LoadPtr/StorePtr`
+/// scaled-indexed addressing fusion (`h[rBase+rIdx<<1]`, `[rBase+rIdx<<2]`, `b[rBase+rIdx]`).
+pub(crate) struct ScaledIdxMemPlan {
+    pub(crate) skip_addrs: HashSet<usize>,
+    /// `mem_ii -> (base_val, idx_val, elem_size)`
+    pub(crate) mem_overrides: HashMap<usize, (ValueId, ValueId, u16)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_scaled_idx_mem_ops(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_skip: &HashSet<usize>,
+    le16_emit: &HashMap<usize, crate::regalloc::CoalescedLe16>,
+    select_skip: &HashSet<usize>,
+    rmw_load_skip: &HashSet<usize>,
+    rmw_add_map: &HashMap<usize, (ValueId, ValueId)>,
+    const_off_skip: &HashSet<usize>,
+    const_off_overrides: &HashMap<usize, (ValueId, u32)>,
+    shared_idx_skip: &HashSet<usize>,
+    shared_idx_overrides: &HashMap<usize, (bool, ValueId, ValueId, u16, u32)>,
+    total_uses: &HashMap<ValueId, usize>,
+) -> ScaledIdxMemPlan {
+    let mut ia_defs: HashMap<ValueId, (usize, ValueId, ValueId, u16)> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii)
+            || le16_emit.contains_key(&ii)
+            || select_skip.contains(&ii)
+            || rmw_load_skip.contains(&ii)
+            || rmw_add_map.contains_key(&ii)
+            || const_off_skip.contains(&ii)
+            || shared_idx_skip.contains(&ii)
+        {
+            continue;
+        }
+        if let IrInst::IndexAddr {
+            dst,
+            base,
+            index,
+            elem_size,
+            ..
+        } = inst
+            && matches!(*elem_size, 1 | 2 | 4)
+            && !cg.cur_consts.contains_key(index)
+            && total_uses.get(dst).copied().unwrap_or(0) == 1
+        {
+            ia_defs.insert(*dst, (ii, *base, *index, *elem_size));
+        }
+    }
+
+    let mut mem_overrides: HashMap<usize, (ValueId, ValueId, u16)> = HashMap::new();
+    let mut skip_addrs: HashSet<usize> = HashSet::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii)
+            || le16_emit.contains_key(&ii)
+            || select_skip.contains(&ii)
+            || rmw_load_skip.contains(&ii)
+            || rmw_add_map.contains_key(&ii)
+            || (ii > 0 && rmw_add_map.contains_key(&(ii - 1)))
+            || const_off_overrides.contains_key(&ii)
+            || shared_idx_overrides.contains_key(&ii)
+        {
+            continue;
+        }
+        let (addr, sz) = match inst {
+            IrInst::LoadPtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } => (*addr, type_size(cg.program, ty)),
+            IrInst::StorePtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } => (*addr, type_size(cg.program, ty)),
+            _ => continue,
+        };
+        if let Some(&(def_ii, base, index, elem_sz)) = ia_defs.get(&addr)
+            && def_ii < ii
+            && sz == elem_sz
+            && !is_val_clobbered_between(cg, fid, bb, def_ii, ii, base)
+            && !is_val_clobbered_between(cg, fid, bb, def_ii, ii, index)
+        {
+            mem_overrides.insert(ii, (base, index, elem_sz));
+            skip_addrs.insert(def_ii);
+        }
+    }
+
+    ScaledIdxMemPlan {
+        skip_addrs,
+        mem_overrides,
+    }
+}
+
+impl CodegenPi32v2<'_> {
+    pub(crate) fn emit_scaled_idx_mem_override(
+        &mut self,
+        fid: u32,
+        inst: &IrInst,
+        base: ValueId,
+        index: ValueId,
+        elem_size: u16,
+    ) -> bool {
+        let idx_sz = self.val_size(fid, index);
+        let scale = match elem_size {
+            1 => "",
+            2 => "<<1",
+            _ => "<<2",
+        };
+        match inst {
+            IrInst::LoadPtr { dst, ty, .. } => {
+                let ext = if is_signed_ty(ty) { "(s)" } else { "(u)" };
+                let br = self.load_val_or_reg(0, fid, base, 4, false);
+                let ir = self.load_val_or_reg(1, fid, index, idx_sz, false);
+                let dr = self.dst_reg_or(*dst, 0);
+                match elem_size {
+                    1 => {
+                        let _ = writeln!(self.asm, "\tr{dr} = b[r{br}+r{ir}] {ext}");
+                    }
+                    2 => {
+                        let _ = writeln!(self.asm, "\tr{dr} = h[r{br}+r{ir}{scale}] {ext}");
+                    }
+                    _ => {
+                        let _ = writeln!(self.asm, "\tr{dr} = [r{br}+r{ir}{scale}]");
+                    }
+                }
+                self.finish_dst(dr, fid, *dst, elem_size);
+                true
+            }
+            IrInst::StorePtr { val, .. } => {
+                let br = self.load_val_or_reg(1, fid, base, 4, false);
+                let idx_scratch = if br == 2 { 1 } else { 2 };
+                let ir = self.load_val_or_reg(idx_scratch, fid, index, idx_sz, false);
+                let val_scratch = if br == 0 || ir == 0 { 14 } else { 0 };
+                let vr = self.load_val_or_reg(val_scratch, fid, *val, elem_size, false);
+                match elem_size {
+                    1 => {
+                        let _ = writeln!(self.asm, "\tb[r{br}+r{ir}] = r{vr}");
+                    }
+                    2 => {
+                        let _ = writeln!(self.asm, "\th[r{br}+r{ir}{scale}] = r{vr}");
+                    }
+                    _ => {
+                        let _ = writeln!(self.asm, "\t[r{br}+r{ir}{scale}] = r{vr}");
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl CodegenPi32v2<'_> {
@@ -1427,19 +1588,23 @@ pub(crate) fn analyze_shared_indexed_loads(
             ) {
                 return false;
             }
-            if let Some(d) = inst.dst()
-                && !cg.cur_val_regs.contains_key(&d)
-                && !cg.cur_consts.contains_key(&d)
-                && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
-            {
-                let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
-                let fits = match sz {
-                    1 => off <= 255,
-                    2 => off <= 510 && off.is_multiple_of(2),
-                    _ => off <= 1020 && off.is_multiple_of(4),
-                };
-                if !fits {
+            if let Some(d) = inst.dst() {
+                if cg.cur_val_regs.get(&d) == Some(&14) {
                     return false;
+                }
+                if !cg.cur_val_regs.contains_key(&d)
+                    && !cg.cur_consts.contains_key(&d)
+                    && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
+                {
+                    let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                    let fits = match sz {
+                        1 => off <= 255,
+                        2 => off <= 510 && off.is_multiple_of(2),
+                        _ => off <= 1020 && off.is_multiple_of(4),
+                    };
+                    if !fits {
+                        return false;
+                    }
                 }
             }
         }
@@ -1474,4 +1639,39 @@ pub(crate) fn analyze_shared_indexed_loads(
     }
 
     plan
+}
+
+impl CodegenPi32v2<'_> {
+    pub(crate) fn emit_byte_lines(out: &mut String, bytes: &[u8]) {
+        for chunk in bytes.chunks(16) {
+            let _ = write!(out, "\t.byte\t");
+            for (i, b) in chunk.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(out, ", ");
+                }
+                let _ = write!(out, "0x{b:02X}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+}
+
+pub(crate) fn collect_phi_copies(
+    program: &aun_ir::IrProgram,
+    func: &aun_ir::IrFunction,
+) -> crate::codegen::PhiCopyMap {
+    let mut map = crate::codegen::PhiCopyMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, ty, incoming } = inst {
+                let sz = type_size(program, ty);
+                for &(pred_bb, val) in incoming {
+                    map.entry((pred_bb, bb.id))
+                        .or_default()
+                        .push((*dst, val, sz));
+                }
+            }
+        }
+    }
+    map
 }

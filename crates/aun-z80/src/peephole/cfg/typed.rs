@@ -307,8 +307,50 @@ pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
 fn is_merge_terminator(inst: &LirInst) -> bool {
     matches!(
         inst,
-        LirInst::Ret(None) | LirInst::Jp { cond: None, .. } | LirInst::JpInd(_)
+        LirInst::Ret(None)
+            | LirInst::Jp { cond: None, .. }
+            | LirInst::Jr { cond: None, .. }
+            | LirInst::JpInd(_)
     )
+}
+
+fn insts_merge_eq(a: &LirInst, b: &LirInst) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (
+            LirInst::Jp {
+                cond: None,
+                target: t1,
+            },
+            LirInst::Jr {
+                cond: None,
+                target: t2,
+            },
+        )
+        | (
+            LirInst::Jr {
+                cond: None,
+                target: t1,
+            },
+            LirInst::Jp {
+                cond: None,
+                target: t2,
+            },
+        ) => t1 == t2,
+        _ => false,
+    }
+}
+
+fn fn_prefix_from_label(label: &str) -> Option<String> {
+    if !is_bb_label(label) {
+        return None;
+    }
+    label
+        .rsplit_once("_bb")
+        .or_else(|| label.rsplit_once("_tail"))
+        .map(|(p, _)| p.to_string())
 }
 
 fn normalize_self_loop_inst(inst: &LirInst, self_label: &str) -> LirInst {
@@ -696,10 +738,7 @@ pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                 LirItem::Label(label) => {
                     labels.insert(label.clone());
                     insts.clear();
-                    prefix = label
-                        .rsplit_once("_bb")
-                        .filter(|_| is_bb_label(label))
-                        .map(|(p, _)| p.to_string());
+                    prefix = fn_prefix_from_label(label);
                 }
                 LirItem::Inst(LirInst::Raw(_)) | LirItem::Equ(..) => {
                     prefix = None;
@@ -709,13 +748,7 @@ pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                     insts.push(i);
                     if is_merge_terminator(inst) {
                         tails.push((prefix.take().unwrap(), std::mem::take(&mut insts)));
-                    } else if matches!(
-                        inst,
-                        LirInst::Jr { cond: None, .. }
-                            | LirInst::Reti
-                            | LirInst::Retn
-                            | LirInst::Halt
-                    ) {
+                    } else if matches!(inst, LirInst::Reti | LirInst::Retn | LirInst::Halt) {
                         prefix = None;
                         insts.clear();
                     }
@@ -736,7 +769,7 @@ pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                         &current[ia[ia.len() - 1 - n]].item,
                         &current[ib[ib.len() - 1 - n]].item,
                     ) {
-                        (LirItem::Inst(a), LirItem::Inst(b)) if a == b => {
+                        (LirItem::Inst(a), LirItem::Inst(b)) if insts_merge_eq(a, b) => {
                             bytes += a.byte_len();
                             n += 1;
                         }
@@ -797,6 +830,254 @@ pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
     (current, changed)
 }
 
+/// #473.2 / #473.3: Sinks common suffixes shared between a block `A` ending in `jp/jr L`
+/// and a block `B` falling straight through into `L:` (saving `bytes` with 0 extra jumps).
+pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    let mut current = lines.to_vec();
+    let mut changed = false;
+
+    for _ in 0..64 {
+        let mut labels = HashSet::new();
+        // Collect blocks: `(fn_prefix, inst_indices, term_target_if_uncond_jump, fallthrough_label)`.
+        struct BlockInfo {
+            prefix: String,
+            insts: Vec<usize>,
+            jump_target: Option<String>,
+            fallthrough_target: Option<String>,
+        }
+        let mut blocks: Vec<BlockInfo> = Vec::new();
+        let mut cur_prefix: Option<String> = None;
+        let mut cur_insts: Vec<usize> = Vec::new();
+        let mut cur_terminated = false;
+
+        for (i, line) in current.iter().enumerate() {
+            if line.is_legacy_directive() {
+                cur_prefix = None;
+                cur_insts.clear();
+                cur_terminated = false;
+                continue;
+            }
+            match &line.item {
+                LirItem::Label(label) => {
+                    labels.insert(label.clone());
+                    if let Some(p) = cur_prefix.take()
+                        && !cur_terminated
+                        && !cur_insts.is_empty()
+                    {
+                        blocks.push(BlockInfo {
+                            prefix: p,
+                            insts: std::mem::take(&mut cur_insts),
+                            jump_target: None,
+                            fallthrough_target: Some(label.clone()),
+                        });
+                    }
+                    cur_insts.clear();
+                    cur_terminated = false;
+                    cur_prefix = fn_prefix_from_label(label);
+                }
+                LirItem::Inst(LirInst::Raw(_)) | LirItem::Equ(..) => {
+                    cur_prefix = None;
+                    cur_insts.clear();
+                    cur_terminated = false;
+                }
+                LirItem::Inst(inst) if cur_prefix.is_some() => match inst {
+                    LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
+                        let p = cur_prefix.take().unwrap();
+                        let mut insts = std::mem::take(&mut cur_insts);
+                        insts.push(i);
+                        blocks.push(BlockInfo {
+                            prefix: p,
+                            insts,
+                            jump_target: Some(target.clone()),
+                            fallthrough_target: None,
+                        });
+                        cur_terminated = true;
+                    }
+                    LirInst::Ret(None)
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::Halt
+                    | LirInst::JpInd(_) => {
+                        cur_prefix = None;
+                        cur_insts.clear();
+                        cur_terminated = true;
+                    }
+                    _ => {
+                        cur_insts.push(i);
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Find best `(jump_block_a, fallthrough_block_b, matched_body_count, bytes)`.
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..blocks.len() {
+            let Some(ref tgt_a) = blocks[a].jump_target else {
+                continue;
+            };
+            if blocks[a].insts.len() < 2 {
+                continue;
+            }
+            for b in 0..blocks.len() {
+                if a == b || blocks[a].prefix != blocks[b].prefix {
+                    continue;
+                }
+                if blocks[b].fallthrough_target.as_ref() != Some(tgt_a) {
+                    continue;
+                }
+                let ia = &blocks[a].insts;
+                let ib = &blocks[b].insts;
+                // `ia` ends with `jp/jr tgt_a` at `ia[ia.len() - 1]`; compare `ia[..len-1]` suffix vs `ib` suffix.
+                let a_body_len = ia.len() - 1;
+                let mut n = 0usize;
+                let mut bytes = 0usize;
+                while n < a_body_len && n < ib.len() {
+                    match (
+                        &current[ia[a_body_len - 1 - n]].item,
+                        &current[ib[ib.len() - 1 - n]].item,
+                    ) {
+                        (LirItem::Inst(la), LirItem::Inst(lb)) if la == lb => {
+                            bytes += la.byte_len();
+                            n += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if n >= 1
+                    && bytes >= 3
+                    && best.is_none_or(|(_, _, old_n, old_b)| (bytes, n) > (old_b, old_n))
+                {
+                    best = Some((a, b, n, bytes));
+                }
+            }
+        }
+
+        let Some((a, b, n, _)) = best else {
+            break;
+        };
+        let ia = &blocks[a].insts;
+        let ib = &blocks[b].insts;
+        let a_drop_start = ia[ia.len() - 1 - n];
+        let a_jump_idx = ia[ia.len() - 1];
+        let b_sink_start = ib[ib.len() - n];
+        let sink_label = (9000..)
+            .map(|k| format!("{}_tail{k}", blocks[b].prefix))
+            .find(|s| !labels.contains(s))
+            .unwrap();
+
+        let mut next = Vec::with_capacity(current.len() + 1);
+        for (i, line) in current.iter().enumerate() {
+            if i == b_sink_start {
+                next.push(line.insert_label(sink_label.clone()));
+            }
+            if i >= a_drop_start && i < a_jump_idx {
+                continue;
+            }
+            if i == a_jump_idx {
+                next.push(line.rewrite_instruction(LirInst::Jp {
+                    cond: None,
+                    target: sink_label.clone(),
+                }));
+            } else {
+                next.push(line.clone());
+            }
+        }
+        current = next;
+        changed = true;
+    }
+
+    (current, changed)
+}
+
+/// #473.4: Eliminates duplicate `pop ix; ret` (or `ret`) tails when a `ret` block is immediately
+/// followed by another block starting with the exact same `ret` sequence (`-3 B`).
+pub(super) fn merge_adjacent_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    let mut out = lines.to_vec();
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < out.len() {
+        let LirItem::Inst(LirInst::Ret(None)) = out[i].item else {
+            i += 1;
+            continue;
+        };
+        // Find immediately following label + instruction(s).
+        let mut j = i + 1;
+        while j < out.len() && is_trivia(&out[j]) {
+            j += 1;
+        }
+        if j >= out.len() || !matches!(out[j].item, LirItem::Label(_)) {
+            i += 1;
+            continue;
+        }
+        let mut k = j + 1;
+        while k < out.len() && (is_trivia(&out[k]) || matches!(out[k].item, LirItem::Label(_))) {
+            k += 1;
+        }
+        // Collect `out[k..]` up to `Ret(None)`.
+        let mut next_insts = Vec::new();
+        let mut m = k;
+        while m < out.len() {
+            if is_trivia(&out[m]) {
+                m += 1;
+                continue;
+            }
+            if let LirItem::Inst(inst) = &out[m].item {
+                next_insts.push(inst.clone());
+                if matches!(inst, LirInst::Ret(None)) {
+                    break;
+                }
+                if next_insts.len() > 6 {
+                    break;
+                }
+                m += 1;
+            } else {
+                next_insts.clear();
+                break;
+            }
+        }
+        if next_insts.is_empty() || !matches!(next_insts.last(), Some(LirInst::Ret(None))) {
+            i += 1;
+            continue;
+        }
+        // Match `next_insts` backwards from `i`.
+        let mut matched_indices = Vec::with_capacity(next_insts.len());
+        let mut p = i as isize;
+        let mut ok = true;
+        for expected in next_insts.iter().rev() {
+            while p >= 0 && is_trivia(&out[p as usize]) {
+                p -= 1;
+            }
+            if p < 0 {
+                ok = false;
+                break;
+            }
+            if let LirItem::Inst(actual) = &out[p as usize].item
+                && actual == expected
+            {
+                matched_indices.push(p as usize);
+                p -= 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !matched_indices.is_empty() {
+            matched_indices.sort_unstable();
+            for &idx in matched_indices.iter().rev() {
+                out.remove(idx);
+            }
+            changed = true;
+            i = 0;
+            continue;
+        }
+        i += 1;
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,6 +1119,85 @@ mod tests {
         assert_eq!(out[0].item, LirItem::Inst(LirInst::Ret(Some(Cond::Z))));
         assert_eq!(out[4].annotations.live, Some(vec![Reg8::A]));
         assert!(text(out).contains(" jp f_bb2"));
+    }
+
+    #[test]
+    fn issue473_merges_jr_tails_sinks_fallthrough_and_drops_adjacent_ret_tail() {
+        // #473.1: jr-terminated switch-arm tails + _tail9000 label reuse
+        let sw_src = "\
+hud_bb0:
+    ld de, __aun_str_112
+    call __aun_out_9
+    ld a, 0xA8
+    jr hud_bb48
+hud_bb52:
+    ld de, __aun_str_110
+    call __aun_out_9
+    ld a, 0xC8
+    ld (__aun_ram + 719), a
+    jr hud_bb48
+hud_bb49:
+    ld de, __aun_str_109
+    call __aun_out_9
+    ld a, 0xC8
+    ld (__aun_ram + 719), a
+    jr hud_bb48
+hud_bb48:
+    ret";
+        let (out1, changed1) = merge_ret_tails(&lines(sw_src));
+        assert!(changed1);
+        let s1 = text(out1);
+        assert_eq!(
+            s1.matches("call __aun_out_9").count(),
+            2,
+            "issue #473.1: expected hud_bb52 & hud_bb49 to share 1 call __aun_out_9:\n{s1}"
+        );
+        assert!(
+            s1.contains("hud_tail9000:"),
+            "issue #473.1: expected hud_tail9000 label:\n{s1}"
+        );
+
+        // #473.2 / #473.3: Fallthrough-to-merge tail sinking
+        let ft_src = "\
+seq_bb18:
+    ld de, __aun_str_99
+    ld a, 0x08
+    ld c, 0x06
+    call hud_put_str
+    jr seq_bb17
+seq_bb15:
+    ld de, __aun_str_98
+    ld a, 0x08
+    ld c, 0x06
+    call hud_put_str
+seq_bb17:
+    ret";
+        let (out2, changed2) = sink_fallthrough_merge_tails(&lines(ft_src));
+        assert!(changed2);
+        let s2 = text(out2);
+        assert_eq!(
+            s2.matches("call hud_put_str").count(),
+            1,
+            "issue #473.2: expected shared sunk tail:\n{s2}"
+        );
+
+        // #473.4: Adjacent `pop ix; ret` tail elimination
+        let adj_src = "\
+hud_bb1:
+    ld a, 0x01
+    pop ix
+    ret
+hud_bb21:
+    pop ix
+    ret";
+        let (out3, changed3) = merge_adjacent_ret_tails(&lines(adj_src));
+        assert!(changed3);
+        let s3 = text(out3);
+        assert_eq!(
+            s3.matches("pop ix").count(),
+            1,
+            "issue #473.4: expected single pop ix:\n{s3}"
+        );
     }
 
     #[test]

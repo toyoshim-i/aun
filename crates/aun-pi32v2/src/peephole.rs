@@ -24,11 +24,12 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     enforce_ac79_mul64_erratum(&pass3)
 }
 
-/// #466: Tracks known immediate constants per GPR within each basic block and elides
-/// redundant `rX = imm` reloads (e.g. repeated `r0 = 0` in buffer-clear loops).
+/// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
+/// per GPR within each basic block and elides redundant reloads/recomputations.
 fn peephole_const_reg_tracking(asm: &str) -> String {
     let mut out: Vec<&str> = Vec::with_capacity(asm.lines().count());
     let mut reg_const: [Option<u32>; 16] = [None; 16];
+    let mut reg_shift: [Option<(usize, u8)>; 16] = [None; 16];
     let mut in_pred_block = false;
 
     for line in asm.lines() {
@@ -40,12 +41,14 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         if t == "}" {
             in_pred_block = false;
             reg_const = [None; 16];
+            reg_shift = [None; 16];
             out.push(line);
             continue;
         }
         if t.ends_with('{') {
             in_pred_block = true;
             reg_const = [None; 16];
+            reg_shift = [None; 16];
             out.push(line);
             continue;
         }
@@ -63,6 +66,7 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             // Stores `[rB+...] = rV` do not modify GPRs; everything else clears tracking.
             if !(t.starts_with('[') && t.contains(" = ")) {
                 reg_const = [None; 16];
+                reg_shift = [None; 16];
             }
             out.push(line);
             continue;
@@ -75,6 +79,13 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         if t.starts_with("r1_r0") {
             reg_const[0] = None;
             reg_const[1] = None;
+            for rs in &mut reg_shift {
+                if rs.is_some_and(|(s, _)| s == 0 || s == 1) {
+                    *rs = None;
+                }
+            }
+            reg_shift[0] = None;
+            reg_shift[1] = None;
             out.push(line);
             continue;
         }
@@ -87,10 +98,28 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                         continue;
                     }
                     reg_const[rn] = Some(imm);
+                    reg_shift[rn] = None;
                 } else if let Some(sn) = parse_gpr_idx(rhs) {
                     reg_const[rn] = reg_const[sn];
+                    reg_shift[rn] = reg_shift[sn];
+                } else if let Some((sreg, sh_s)) = rhs.split_once(" << ")
+                    && let Some(sn) = parse_gpr_idx(sreg.trim())
+                    && let Ok(sh) = sh_s.trim().parse::<u8>()
+                    && rn != sn
+                {
+                    if reg_shift[rn] == Some((sn, sh)) {
+                        continue;
+                    }
+                    reg_const[rn] = None;
+                    reg_shift[rn] = Some((sn, sh));
                 } else {
                     reg_const[rn] = None;
+                    reg_shift[rn] = None;
+                }
+                for rs in &mut reg_shift {
+                    if rs.is_some_and(|(s, _)| s == rn) {
+                        *rs = None;
+                    }
                 }
             }
             out.push(line);
@@ -101,6 +130,12 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             && let Some(rn) = parse_gpr_idx(lhs)
         {
             reg_const[rn] = None;
+            reg_shift[rn] = None;
+            for rs in &mut reg_shift {
+                if rs.is_some_and(|(s, _)| s == rn) {
+                    *rs = None;
+                }
+            }
         }
         out.push(line);
     }
@@ -125,6 +160,8 @@ fn peephole_forward_and_local(asm: &str) -> String {
     // Per-BB store cache: (width, offset) -> src_reg (only for 32-bit word stores, or matching
     // byte/halfword unsigned loads when no intervening instruction clobbers src_reg or memory).
     let mut word_stores: HashMap<u32, String> = HashMap::new();
+    // Per-BB subword store cache: `(width_bytes, offset) -> src_reg` (#474).
+    let mut subword_stores: HashMap<(u8, u32), String> = HashMap::new();
     // Per-BB known register width/sign extension: `reg -> (width_bytes, signed)`.
     let mut reg_ext: HashMap<String, (u8, bool)> = HashMap::new();
     let mut last_r14_imm: Option<u32> = None;
@@ -166,6 +203,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             }
             prev_mov = None;
             word_stores.clear();
+            subword_stores.clear();
             reg_ext.clear();
             last_r14_imm = None;
             last_r14_store = None;
@@ -348,6 +386,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 && is_gpr(rhs)
             {
                 word_stores.retain(|&wo, _| off + 4 <= wo || wo + 4 <= off);
+                subword_stores.retain(|&(_, so), _| off + 4 <= so || so + 2 <= off);
                 word_stores.insert(off, rhs.to_string());
                 last_r14_store = None;
                 prev_mov = None;
@@ -356,9 +395,14 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 continue;
             }
 
-            // Direct Uchiguri 8/16-bit store invalidates overlapping word cache entries.
+            // Direct Uchiguri 8/16-bit store: cache for forwarding & invalidate overlapping entries (#474).
             if let Some((w, off)) = parse_r15_imm_subword(lhs) {
                 word_stores.retain(|&wo, _| off + u32::from(w) <= wo || wo + 4 <= off);
+                subword_stores
+                    .retain(|&(sw, so), _| off + u32::from(w) <= so || so + u32::from(sw) <= off);
+                if is_gpr(rhs) {
+                    subword_stores.insert((w, off), rhs.to_string());
+                }
                 last_r14_store = None;
                 prev_mov = None;
                 out.push(lines[i].to_string());
@@ -369,6 +413,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             // Arbitrary non-r15 memory store conservatively invalidates word cache.
             if lhs.starts_with('[') || lhs.starts_with("h[") || lhs.starts_with("b[") {
                 word_stores.clear();
+                subword_stores.clear();
                 last_r14_store = None;
                 prev_mov = None;
                 out.push(lines[i].to_string());
@@ -386,6 +431,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                     continue;
                 }
                 word_stores.retain(|_, v| v != lhs);
+                subword_stores.retain(|_, v| v != lhs);
                 propagate_reg_ext(&mut reg_ext, lhs, &sreg);
                 if lhs == "r14" {
                     last_r14_imm = None;
@@ -397,9 +443,39 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 continue;
             }
 
+            // 3c (#474). Direct Uchiguri 8/16-bit reload forwarding:
+            // `b[r15+off] = rS; ...; rD = b[r15+off] (u)/(s)` -> `rD = rS.b0 (u)/(s)` (or `rD = rS` / drop!)
+            if is_gpr(lhs)
+                && let Some((w, off, signed)) = parse_r15_imm_subword_rhs_ext(rhs)
+                && let Some(sreg) = subword_stores.get(&(w, off)).cloned()
+            {
+                word_stores.retain(|_, v| v != lhs);
+                subword_stores.retain(|_, v| v != lhs);
+                last_r14_store = None;
+                if lhs == "r14" {
+                    last_r14_imm = None;
+                }
+                if ext_already_satisfied(reg_ext.get(&sreg).copied(), w, signed) {
+                    if lhs != sreg {
+                        propagate_reg_ext(&mut reg_ext, lhs, &sreg);
+                        prev_mov = Some((lhs, ""));
+                        out.push(format!("\t{lhs} = {sreg}"));
+                    }
+                } else {
+                    let kind = if w == 1 { "b0" } else { "l" };
+                    let sfx = if signed { "(s)" } else { "(u)" };
+                    reg_ext.insert(lhs.to_string(), (w, signed));
+                    prev_mov = None;
+                    out.push(format!("\t{lhs} = {sreg}.{kind} {sfx}"));
+                }
+                i += 1;
+                continue;
+            }
+
             // General register write `rD = ...`: invalidate cached entries using `rD`.
             if is_gpr(lhs) {
                 word_stores.retain(|_, v| v != lhs);
+                subword_stores.retain(|_, v| v != lhs);
                 if let Some((w, signed)) = parse_subword_load_rhs(rhs) {
                     reg_ext.insert(lhs.to_string(), (w, signed));
                 } else {
@@ -647,7 +723,59 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
             }
         }
 
+        // #476: Track which BBs reference each `off` in `ssa_offs`, and whether the BB writes
+        // all 4 bytes of `off` before any read (`def_before_use`). If `off` is only ever
+        // accessed in 1 BB AND that BB writes `off` before reading it, `off` is dead at BB exit
+        // even inside loops!
+        let mut off_bbs: HashMap<u32, HashSet<usize>> = HashMap::new();
+        let mut bb_read_seen: HashSet<(usize, u32)> = HashSet::new();
+        let mut bb_def_before_use: HashSet<(usize, u32)> = HashSet::new();
+        let mut cur_bb_id = 0usize;
+        for &line in &lines[start..end] {
+            let t = line.trim();
+            if t.ends_with(':') {
+                cur_bb_id += 1;
+                continue;
+            }
+            if let Some((lhs, rhs)) = t.split_once(" = ") {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if let Some(off) = parse_r15_imm_word(rhs)
+                    .or_else(|| parse_r15_imm_subword_rhs(rhs).map(|(_, o)| o))
+                    && ssa_offs.contains(&off)
+                {
+                    off_bbs.entry(off).or_default().insert(cur_bb_id);
+                    bb_read_seen.insert((cur_bb_id, off));
+                }
+                if let Some(off) = parse_r15_imm_word(lhs)
+                    && ssa_offs.contains(&off)
+                {
+                    off_bbs.entry(off).or_default().insert(cur_bb_id);
+                    if !bb_read_seen.contains(&(cur_bb_id, off)) {
+                        bb_def_before_use.insert((cur_bb_id, off));
+                    }
+                } else if let Some((_, off)) = parse_r15_imm_subword(lhs)
+                    && ssa_offs.contains(&off)
+                {
+                    off_bbs.entry(off).or_default().insert(cur_bb_id);
+                }
+            }
+        }
+        let bb_dead_at_exit: HashSet<(usize, u32)> = off_bbs
+            .into_iter()
+            .filter_map(|(off, bbs)| {
+                if bbs.len() == 1 {
+                    let b = *bbs.iter().next().unwrap();
+                    if bb_def_before_use.contains(&(b, off)) {
+                        return Some((b, off));
+                    }
+                }
+                None
+            })
+            .collect();
+
         let mut killed_bytes: HashSet<u32> = HashSet::new();
+        let mut rev_bb_id = cur_bb_id;
         for idx in (start..end).rev() {
             if drop[idx] {
                 continue;
@@ -656,17 +784,35 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
             if t.is_empty() || t.starts_with(';') {
                 continue;
             }
-            if t.ends_with(':')
-                || t.starts_with("call ")
+            if t.ends_with(':') {
+                killed_bytes.clear();
+                rev_bb_id = rev_bb_id.saturating_sub(1);
+                continue;
+            }
+            if t == "rts" || t.starts_with("{pc") {
+                killed_bytes.clear();
+                for &off in ssa_offs {
+                    for b in 0..4 {
+                        killed_bytes.insert(off + b);
+                    }
+                }
+                continue;
+            }
+            if t.starts_with("call ")
                 || t.starts_with("goto ")
                 || t.starts_with("if ")
                 || t.starts_with("ifs ")
                 || t == "}"
-                || t == "rts"
-                || t.starts_with("{pc")
                 || t.starts_with('.')
             {
                 killed_bytes.clear();
+                for &(b_id, off) in &bb_dead_at_exit {
+                    if b_id == rev_bb_id {
+                        for b in 0..4 {
+                            killed_bytes.insert(off + b);
+                        }
+                    }
+                }
                 continue;
             }
             if let Some((lhs, rhs)) = t.split_once(" = ") {
@@ -777,6 +923,18 @@ fn parse_r15_imm_subword(s: &str) -> Option<(u8, u32)> {
         return rest.parse::<u32>().ok().map(|o| (2, o));
     }
     None
+}
+
+fn parse_r15_imm_subword_rhs_ext(s: &str) -> Option<(u8, u32, bool)> {
+    let (base, signed) = if let Some(b) = s.strip_suffix(" (s)") {
+        (b.trim(), true)
+    } else if let Some(b) = s.strip_suffix(" (u)") {
+        (b.trim(), false)
+    } else {
+        return None;
+    };
+    let (w, off) = parse_r15_imm_subword(base)?;
+    Some((w, off, signed))
 }
 
 fn parse_r15_imm_subword_rhs(s: &str) -> Option<(u8, u32)> {
@@ -915,6 +1073,15 @@ fn peephole_loop_and_step(asm: &str) -> String {
             j += 2;
             continue;
         }
+        // #474: Fold `rD = b[...] (u); rD = rD.b0 (s)` -> `rD = b[...] (s)` (and `h[...] (u)` + `.l (s)`).
+        if j + 1 < step_out.len()
+            && let Some(folded) =
+                try_fold_unsigned_load_to_signed(step_out[j].trim(), step_out[j + 1].trim())
+        {
+            out.push(folded);
+            j += 2;
+            continue;
+        }
         // #455: Fold `rT = rS; <use rT>` when `rT` is a scratch GPR (`r0`..`r3`), `rS` is a GPR,
         // and `rT` is dead after the next instruction.
         if j + 1 < step_out.len()
@@ -1024,6 +1191,36 @@ fn try_fold_shift_into_load(shift_line: &str, load_line: &str) -> Option<String>
         }
     }
     None
+}
+
+/// #474: Folds `rD = b[...] (u); rD = rD.b0 (s)` -> `rD = b[...] (s)` and
+/// `rD = h[...] (u); rD = rD.l (s)` -> `rD = h[...] (s)`.
+fn try_fold_unsigned_load_to_signed(load_line: &str, ext_line: &str) -> Option<String> {
+    let (dlhs, drhs) = load_line.split_once(" = ")?;
+    let rd = dlhs.trim();
+    if !is_gpr(rd) {
+        return None;
+    }
+    let body = drhs.trim().strip_suffix(" (u)")?.trim();
+    let is_byte = body.starts_with("b[") && body.ends_with(']');
+    let is_half = body.starts_with("h[") && body.ends_with(']');
+    if !is_byte && !is_half {
+        return None;
+    }
+    let (elhs, erhs) = ext_line.split_once(" = ")?;
+    if elhs.trim() != rd {
+        return None;
+    }
+    let expected = if is_byte {
+        format!("{rd}.b0 (s)")
+    } else {
+        format!("{rd}.l (s)")
+    };
+    if erhs.trim() == expected {
+        Some(format!("\t{rd} = {body} (s)"))
+    } else {
+        None
+    }
 }
 
 /// #455: Folds `rT = rS; <next>` into `<next with rT replaced by rS>` when `rT` (`r0`/`r1`)

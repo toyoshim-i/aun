@@ -1317,3 +1317,104 @@ pub fn update_voice_mirror_like(ch: u8, val: u8) -> u8 {
     assert_eq!(vm.call("update_voice_mirror_like", &[ctx, 5, 0xAB]), 0xAB);
     assert_eq!(vm.call("update_voice_mirror_like", &[ctx, 13, 0x5C]), 0x5C);
 }
+
+#[test]
+fn pi32v2_issues474_to_476_pcm8_sext_nonadj_scaled_u16_and_r14_temps() {
+    let src = r#"
+pub fn fetch_pcm8_signed(pcm: &[u8; 16], pos: u32) -> i32 {
+    let s: i8 = pcm[pos & 15] as i8;
+    return (s as i32) << 8;
+}
+
+pub fn consecutive_scaled_u16(
+    d0: &[u16; 16],
+    d1: &[u16; 16],
+    d2: &[u16; 16],
+    pos: u32,
+) -> u32 {
+    let idx: u32 = pos & 15;
+    let a: u32 = d0[idx] as u32;
+    let b: u32 = d1[idx] as u32;
+    let c: u32 = d2[idx] as u32;
+    return a + b + c;
+}
+
+pub fn catmull_temps_high_pressure(
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    t0: i32,
+    t1: i32,
+    t2: i32,
+    t3: i32,
+) -> i32 {
+    let c1: i32 = c - a;
+    let c2: i32 = (a << 1) - (b * 5) + (c << 2) - d;
+    return (c1 + t0 + t1) + (c2 + t2 + t3);
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    // #474: `pcm[pos & 15] as i8` fuses directly to `b[...] (s)` without `.b0 (s)` or `[r15]` chain.
+    let pcm_body = out
+        .asm_listing
+        .split("__aun_fn_0_fetch_pcm8_signed:\n")
+        .nth(1)
+        .expect("fetch_pcm8_signed")
+        .split(".size\t__aun_fn_0_fetch_pcm8_signed")
+        .next()
+        .unwrap();
+    assert!(
+        pcm_body.contains("(s)") && !pcm_body.contains(".b0 (s)"),
+        "issue #474: expected direct b[...] (s) load without .b0 (s):\n{pcm_body}"
+    );
+
+    // #475: Consecutive `u16` loads emit `h[r...+r...<<1] (u)` without repeating `r1 = idx << 1`.
+    let tap_body = out
+        .asm_listing
+        .split("__aun_fn_1_consecutive_scaled_u16:\n")
+        .nth(1)
+        .expect("consecutive_scaled_u16")
+        .split(".size\t__aun_fn_1_consecutive_scaled_u16")
+        .next()
+        .unwrap();
+    assert_eq!(
+        tap_body.matches("<<1] (u)").count(),
+        3,
+        "issue #475: expected 3 fused h[base+idx<<1] (u) loads:\n{tap_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+
+    let pcm_bytes: Vec<u8> = (0..16u8).map(|i| if i == 3 { 0xFE } else { i }).collect();
+    let pcm_addr = vm.alloc_host_buf(&pcm_bytes);
+    // 0xFE as i8 = -2, << 8 = -512
+    assert_eq!(
+        vm.call("fetch_pcm8_signed", &[ctx, pcm_addr, 3]) as i32,
+        -512
+    );
+    assert_eq!(
+        vm.call("fetch_pcm8_signed", &[ctx, pcm_addr, 5]) as i32,
+        5 << 8
+    );
+
+    let mut d0 = Vec::new();
+    let mut d1 = Vec::new();
+    let mut d2 = Vec::new();
+    for i in 0..16u16 {
+        d0.extend_from_slice(&(100 + i).to_le_bytes());
+        d1.extend_from_slice(&(200 + i).to_le_bytes());
+        d2.extend_from_slice(&(300 + i).to_le_bytes());
+    }
+    let a0 = vm.alloc_host_buf(&d0);
+    let a1 = vm.alloc_host_buf(&d1);
+    let a2 = vm.alloc_host_buf(&d2);
+    // idx = 4 -> 104 + 204 + 304 = 612
+    assert_eq!(
+        vm.call("consecutive_scaled_u16", &[ctx, a0, a1, a2, 4]),
+        612
+    );
+}
