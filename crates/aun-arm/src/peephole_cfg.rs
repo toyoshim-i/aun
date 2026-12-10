@@ -87,6 +87,16 @@ fn parse_mov_rr(line: &str) -> Option<(&str, &str)> {
     (reg_bit(rd).is_some() && reg_bit(rs).is_some()).then_some((rd, rs))
 }
 
+fn parse_ret_live_mask(line: &str) -> u16 {
+    if line.contains("[ret: none]") {
+        0
+    } else if line.contains("[ret: r0]") {
+        0b0001
+    } else {
+        0b0011
+    }
+}
+
 fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
     let idx = line.find("[r9_vals: ")?;
     let rest = &line[idx + 10..];
@@ -162,6 +172,30 @@ fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
     if matches!(mn, "smlal" | "umlal") {
         return (all_mentioned_mask(ops), 0);
     }
+    if matches!(mn, "ldr" | "ldrh" | "ldrb" | "ldrsh" | "ldrsb")
+        && let Some((dst, rhs)) = ops.split_once(',')
+    {
+        let u = all_mentioned_mask(rhs);
+        let mut d = reg_mask(dst.trim());
+        if rhs.contains("],") || rhs.contains("]!") {
+            d |= u;
+        }
+        return (u, d);
+    }
+    if matches!(mn, "str" | "strh" | "strb") && (ops.contains("],") || ops.contains("]!")) {
+        let u = all_mentioned_mask(ops);
+        let base_m = ops
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map_or(u, |(inner, _)| all_mentioned_mask(inner));
+        return (u, base_m);
+    }
+    if mn == "movt"
+        && let Some((dst, rhs)) = ops.split_once(',')
+    {
+        let dm = reg_mask(dst.trim());
+        return (dm | all_mentioned_mask(rhs), dm);
+    }
     if matches!(
         mn,
         "mov"
@@ -212,11 +246,6 @@ fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
             | "ssat"
             | "ubfx"
             | "sbfx"
-            | "ldr"
-            | "ldrh"
-            | "ldrb"
-            | "ldrsh"
-            | "ldrsb"
     ) && let Some((dst, rhs)) = ops.split_once(',')
     {
         return (all_mentioned_mask(rhs), reg_mask(dst.trim()));
@@ -269,6 +298,7 @@ fn compute_fn_liveness(lines: &[String], fn_start: usize, fn_end: usize) -> (Vec
     let mut bb_exit_live = vec![0u16; n_bbs];
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
 
+    let ret_live_mask = parse_ret_live_mask(&lines[fn_start]);
     for bi in 0..n_bbs {
         let s = bb_starts[bi];
         let e = bb_starts[bi + 1];
@@ -293,7 +323,10 @@ fn compute_fn_liveness(lines: &[String], fn_start: usize, fn_end: usize) -> (Vec
                     it_rem = mn.len() - 1;
                     continue;
                 }
-                let (u, d) = insn_use_def(t, false);
+                let (mut u, d) = insn_use_def(t, false);
+                if (mn == "bx" && ops == "lr") || (mn == "pop" && ops.contains("pc")) {
+                    u = ret_live_mask;
+                }
                 line_ud[off] = (u, d);
                 u_mask |= u & !d_mask;
                 d_mask |= d;
@@ -859,8 +892,8 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
     if len == 0 {
         return;
     }
-    // Pass 1: CFG-backed peepholes (#386, #387, #388).
-    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    // Pass 1: CFG-backed peepholes (#386, #387, #388, #398, #399).
+    let (_live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
     let mut it_rem = 0usize;
     let mut off = 0usize;
     while off < len {
@@ -898,27 +931,50 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             }
         }
 
-        // #386 item 1: `adds rSum, rLo, rInc; adc rHi, rHi, rIncHi; mov rLo, rSum` -> `adds rLo, rLo, rInc; adc rHi, rHi, rIncHi`
+        // #386 item 1 (+ #399): `adds rSum, rLo, rInc; [ldr rTmp, ...]; adc rHi, rHi, rIncHi; mov rLo, rSum`
+        //   -> `adds rLo, rLo, rInc; [ldr rTmp, ...]; adc rHi, rHi, rIncHi`
         if off + 2 < len
             && let Some(("adds", aops)) = split_insn(&lines[abs])
-            && let Some(("adc", cops)) = split_insn(&lines[abs + 1])
-            && let Some((md, ms)) = parse_mov_rr(&lines[abs + 2])
         {
             let ap: Vec<&str> = aops.split(',').map(str::trim).collect();
-            let cp: Vec<&str> = cops.split(',').map(str::trim).collect();
-            if ap.len() == 3
-                && cp.len() == 3
-                && ap[0] == ms
-                && (ap[1] == md || ap[2] == md)
-                && md != cp[1]
-                && md != cp[2]
-                && reg_bit(ms).is_some_and(|b| (live_after[off + 2] & (1u16 << b)) == 0)
+            let (adc_step, mov_step) = if off + 3 < len
+                && split_insn(&lines[abs + 1]).is_some_and(|(m, _)| m == "ldr")
+                && split_insn(&lines[abs + 2]).is_some_and(|(m, _)| m == "adc")
+                && parse_mov_rr(&lines[abs + 3]).is_some()
             {
-                let new_adds = format!("    adds {md}, {}, {}", ap[1], ap[2]);
-                lines[abs] = new_adds;
-                lines[abs + 2].clear();
-                off += 3;
-                continue;
+                (2usize, 3usize)
+            } else if split_insn(&lines[abs + 1]).is_some_and(|(m, _)| m == "adc")
+                && parse_mov_rr(&lines[abs + 2]).is_some()
+            {
+                (1usize, 2usize)
+            } else {
+                (0usize, 0usize)
+            };
+            if adc_step > 0
+                && let Some(("adc", cops)) = split_insn(&lines[abs + adc_step])
+                && let Some((md, ms)) = parse_mov_rr(&lines[abs + mov_step])
+            {
+                let cp: Vec<&str> = cops.split(',').map(str::trim).collect();
+                let mid_ok = adc_step == 1 || {
+                    let (u, d) = insn_use_def(&lines[abs + 1], false);
+                    let m = reg_mask(md) | reg_mask(ms);
+                    ((u | d) & m) == 0
+                };
+                if mid_ok
+                    && ap.len() == 3
+                    && cp.len() == 3
+                    && ap[0] == ms
+                    && (ap[1] == md || ap[2] == md)
+                    && md != cp[1]
+                    && md != cp[2]
+                    && reg_bit(ms).is_some_and(|b| (live_after[off + mov_step] & (1u16 << b)) == 0)
+                {
+                    let new_adds = format!("    adds {md}, {}, {}", ap[1], ap[2]);
+                    lines[abs] = new_adds;
+                    lines[abs + mov_step].clear();
+                    off += mov_step + 1;
+                    continue;
+                }
             }
         }
 
@@ -1014,16 +1070,17 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             }
         }
 
-        // #387 item 2: `mov rT, rS; <0..=2 indep insns>; smull|umull rLo, rHi, rA, rB`
-        //   -> forward `rS` directly into `smull`/`umull` and delete `mov rT, rS`.
+        // #387 item 2 & #398: `mov rT, rS; <0..=4 indep insns>; <smull|umull|smulwb|smlawb|cmp|...>`
+        //   -> forward `rS` directly into the consumer's operands and delete `mov rT, rS`.
         if let Some((rt, rs)) = parse_mov_rr(&t)
-            && matches!(rt, "r0" | "r1" | "r2" | "r3")
+            && matches!(rt, "r0" | "r1" | "r2" | "r3" | "r12")
             && rt != rs
+            && reg_bit(rs).is_some()
         {
             let (rt, rs) = (rt.to_string(), rs.to_string());
             let rt_m = reg_mask(&rt);
             let rs_m = reg_mask(&rs);
-            for step in 1..=3usize {
+            for step in 1..=5usize {
                 if off + step >= len {
                     break;
                 }
@@ -1050,6 +1107,49 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                     }
                     break;
                 }
+                if matches!(lmn, "smulwb" | "smulbb" | "smulbt" | "smultb" | "smultt") {
+                    let p: Vec<&str> = lops.split(',').map(str::trim).collect();
+                    if p.len() == 3
+                        && (p[1] == rt || p[2] == rt)
+                        && (p[0] == rt || (live_after[off + step] & rt_m) == 0)
+                    {
+                        let na = if p[1] == rt { rs.as_str() } else { p[1] };
+                        let nb = if p[2] == rt { rs.as_str() } else { p[2] };
+                        lines[abs + step] = format!("    {lmn} {}, {na}, {nb}", p[0]);
+                        lines[abs].clear();
+                    }
+                    break;
+                }
+                if matches!(
+                    lmn,
+                    "smlawb" | "smlabb" | "smlabt" | "smlatb" | "smlatt" | "mla" | "mls"
+                ) {
+                    let p: Vec<&str> = lops.split(',').map(str::trim).collect();
+                    if p.len() == 4
+                        && (p[1] == rt || p[2] == rt || p[3] == rt)
+                        && (p[0] == rt || (live_after[off + step] & rt_m) == 0)
+                    {
+                        let na = if p[1] == rt { rs.as_str() } else { p[1] };
+                        let nb = if p[2] == rt { rs.as_str() } else { p[2] };
+                        let nc = if p[3] == rt { rs.as_str() } else { p[3] };
+                        lines[abs + step] = format!("    {lmn} {}, {na}, {nb}, {nc}", p[0]);
+                        lines[abs].clear();
+                    }
+                    break;
+                }
+                if matches!(lmn, "cmp" | "cmn" | "tst") {
+                    let p: Vec<&str> = lops.split(',').map(str::trim).collect();
+                    if p.len() == 2
+                        && (p[0] == rt || p[1] == rt)
+                        && (live_after[off + step] & rt_m) == 0
+                    {
+                        let na = if p[0] == rt { rs.as_str() } else { p[0] };
+                        let nb = if p[1] == rt { rs.as_str() } else { p[1] };
+                        lines[abs + step] = format!("    {lmn} {na}, {nb}");
+                        lines[abs].clear();
+                    }
+                    break;
+                }
                 if lmn.starts_with('b') || lmn.starts_with("it") || lmn == "cbz" || lmn == "cbnz" {
                     break;
                 }
@@ -1063,8 +1163,148 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
         off += 1;
     }
 
-    // Pass 2 (#388 item 2): promote BB-local private `[r9, #off]` spill+reload pairs into any
-    // free scratch register (`r1`, `r12`, `r2`, `r3`) unused across the pair span!
+    // Pass 1b (#398): Eliminate redundant 2-hop `mov rA, rSrc; <span where rA untouched>; mov rB, rA`
+    // copy chains by routing `rSrc` straight into a free scratch register (`r0`/`r12`/`r1`/`r2`/`r3`).
+    let (live_before_1b, live_after_1b) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut it_rem_1b = 0usize;
+    let mut off1b = 0usize;
+    while off1b + 1 < len {
+        let abs = fn_start + off1b;
+        if let Some((mn, _)) = split_insn(&lines[abs]) {
+            if it_rem_1b > 0 {
+                it_rem_1b -= 1;
+                off1b += 1;
+                continue;
+            }
+            if mn.starts_with("it")
+                && mn.len() <= 4
+                && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+            {
+                it_rem_1b = mn.len() - 1;
+                off1b += 1;
+                continue;
+            }
+        }
+        if let Some((ra, rsrc)) = parse_mov_rr(&lines[abs])
+            && matches!(ra, "r0" | "r1" | "r2" | "r3" | "r12")
+            && ra != rsrc
+            && reg_bit(rsrc).is_some()
+        {
+            let (ra, rsrc) = (ra.to_string(), rsrc.to_string());
+            let ra_m = reg_mask(&ra);
+            let mut mov2_off: Option<(usize, String)> = None;
+            let mut span1_touched = 0u16;
+            for step in 1..=6usize {
+                if off1b + step >= len {
+                    break;
+                }
+                let lt = lines[abs + step].trim();
+                if lt.is_empty() || lt.starts_with("//") {
+                    continue;
+                }
+                if lt.ends_with(':') || lt.starts_with('.') {
+                    break;
+                }
+                if let Some((rb, rs2)) = parse_mov_rr(lt)
+                    && rs2 == ra
+                    && rb != ra
+                    && matches!(rb, "r0" | "r1" | "r2" | "r3" | "r12")
+                    && (live_after_1b[off1b + step] & ra_m) == 0
+                {
+                    mov2_off = Some((off1b + step, rb.to_string()));
+                    break;
+                }
+                let Some((lmn, _)) = split_insn(lt) else {
+                    break;
+                };
+                if lmn.starts_with('b')
+                    || lmn.starts_with("it")
+                    || lmn == "cbz"
+                    || lmn == "cbnz"
+                    || lmn == "push"
+                    || lmn == "pop"
+                {
+                    break;
+                }
+                let (u, d) = insn_use_def(lt, false);
+                if ((u | d) & ra_m) != 0 {
+                    break;
+                }
+                span1_touched |= u | d;
+            }
+            if let Some((m2_off, rb)) = mov2_off {
+                let rb_m = reg_mask(&rb);
+                let mut end_off: Option<usize> = None;
+                let mut span2_touched = 0u16;
+                for cur in (m2_off + 1)..len {
+                    let lt = lines[fn_start + cur].trim();
+                    if lt.is_empty() || lt.starts_with("//") {
+                        continue;
+                    }
+                    if lt.ends_with(':') || lt.starts_with('.') {
+                        break;
+                    }
+                    let Some((lmn, lops)) = split_insn(lt) else {
+                        break;
+                    };
+                    if lmn.starts_with('b')
+                        || lmn.starts_with("it")
+                        || lmn == "cbz"
+                        || lmn == "cbnz"
+                        || lmn == "push"
+                        || lmn == "pop"
+                        || lmn == "smull"
+                        || lmn == "umull"
+                        || lmn == "smlal"
+                        || lmn == "umlal"
+                        || lops.contains("],")
+                        || lops.contains("]!")
+                    {
+                        break;
+                    }
+                    let (u, d) = insn_use_def(lt, false);
+                    span2_touched |= u | d;
+                    if (d & rb_m) != 0 || (live_after_1b[cur] & rb_m) == 0 {
+                        end_off = Some(cur);
+                        break;
+                    }
+                }
+                if let Some(e_off) = end_off {
+                    let total_touched = span1_touched | span2_touched;
+                    let free_reg = ["r0", "r12", "r1", "r2", "r3"].into_iter().find(|&cand| {
+                        let cm = reg_mask(cand);
+                        cand != rsrc
+                            && (total_touched & cm) == 0
+                            && (live_before_1b[off1b] & cm) == 0
+                            && (live_after_1b[e_off] & cm) == 0
+                    });
+                    if let Some(rfree) = free_reg {
+                        lines[abs] = format!("    mov {rfree}, {rsrc}");
+                        lines[fn_start + m2_off].clear();
+                        for cur in (m2_off + 1)..=e_off {
+                            let idx = fn_start + cur;
+                            if let Some((cmn, cops)) = split_insn(&lines[idx]) {
+                                if matches!(cmn, "str" | "strh" | "strb" | "cmp" | "cmn" | "tst") {
+                                    let new_ops = replace_reg_token(cops, &rb, rfree);
+                                    lines[idx] = format!("    {cmn} {new_ops}");
+                                } else if let Some((dst, rhs)) = cops.split_once(',') {
+                                    let new_rhs = replace_reg_token(rhs, &rb, rfree);
+                                    lines[idx] = format!("    {cmn} {},{new_rhs}", dst.trim());
+                                }
+                            }
+                        }
+                        off1b = e_off + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        off1b += 1;
+    }
+
+    // Pass 2 (#388 item 2 & #399): rematerialize pure 1-insn ALU spills or promote BB-local
+    // private `[r9, #off]` spill+reload pairs into a free scratch register.
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
     if let Some((v_lo, v_hi)) = parse_r9_vals_range(&lines[fn_start])
         && v_lo < v_hi
     {
@@ -1134,6 +1374,82 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             }
             let s_off = si - fn_start;
             let l_off = li - fn_start;
+
+            // #399: Rematerialize pure 1-instruction ALU shift/imm op (e.g. `lsr r3, r6, #17`)
+            // across `[r9, #off]` spill+reload when `rsrc` is dead after `str` and source `r6`
+            // is untouched through `ldr`. Eliminates both `str` and `ldr` (4c) with 0 regs.
+            let rsrc_m = reg_mask(&rsrc);
+            let mut remat_done = false;
+            if (live_after[s_off] & rsrc_m) == 0 {
+                let mut di = si;
+                while di > fn_start {
+                    di -= 1;
+                    let dt = lines[di].trim();
+                    if dt.is_empty() || dt.starts_with("//") {
+                        continue;
+                    }
+                    if dt.ends_with(':') || dt.starts_with('.') {
+                        break;
+                    }
+                    let Some((dmn, dops)) = split_insn(dt) else {
+                        break;
+                    };
+                    if dmn.starts_with('b')
+                        || dmn.starts_with("it")
+                        || dmn == "cbz"
+                        || dmn == "cbnz"
+                        || dmn == "push"
+                        || dmn == "pop"
+                    {
+                        break;
+                    }
+                    let (du, dd) = insn_use_def(dt, false);
+                    if (dd & rsrc_m) != 0 {
+                        if matches!(
+                            dmn,
+                            "lsr"
+                                | "lsl"
+                                | "asr"
+                                | "add"
+                                | "sub"
+                                | "rsb"
+                                | "and"
+                                | "orr"
+                                | "eor"
+                                | "bic"
+                        ) {
+                            let dp: Vec<&str> = dops.split(',').map(str::trim).collect();
+                            if dp.len() == 3
+                                && dp[0] == rsrc
+                                && dp[1] != rsrc
+                                && reg_bit(dp[1]).is_some()
+                                && parse_imm_u32(dp[2]).is_some()
+                            {
+                                let src_m = reg_mask(dp[1]);
+                                let src_clobbered = lines[di + 1..li]
+                                    .iter()
+                                    .any(|l| (insn_use_def(l, false).1 & src_m) != 0);
+                                if !src_clobbered {
+                                    let new_insn =
+                                        format!("    {dmn} {rdst}, {}, {}", dp[1], dp[2]);
+                                    lines[di].clear();
+                                    lines[si].clear();
+                                    lines[li] = new_insn;
+                                    remat_done = true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (du & rsrc_m) != 0 {
+                        break;
+                    }
+                }
+            }
+            if remat_done {
+                continue;
+            }
+
             let mut mid_touched = 0u16;
             for line in &lines[si + 1..li] {
                 let (u, d) = insn_use_def(line, false);
@@ -1414,6 +1730,111 @@ __bb3:
         assert!(
             out.contains("    blo __bb4\n") && !out.contains("    b __bb4\n"),
             "issue #392: expected bottom-tested loop rotation (cmp + blo __bb4):\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue398_render_voice_mix_mov_forwarding_and_copy_chain() {
+        let asm = "\
+// fn render_voice_mix [ret: none] [r9_vals: 300..360]
+render_voice_mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__bb15:
+    ldr r1, [r9, #352]
+    ldrsh r3, [r1, r5, lsl #1]
+    mov r0, r11
+    smulwb r2, r0, r3
+    mov r1, r3
+    ssat r3, #16, r2
+    ldr r6, [r4, #0]
+    mov r0, r8
+    mov r2, r1
+    smlawb r12, r0, r2, r6
+    str r12, [r4, #0]
+    ldr r1, [r4, #128]
+    mov r0, r10
+    smlawb r2, r0, r2, r1
+    str r2, [r4, #128]
+    ldr r1, [r4, #256]
+    add r3, r1, r3
+    str r3, [r4, #256]
+    add r5, r5, #1
+    add r4, r4, #4
+    mov r1, r7
+    cmp r5, r1
+    blo __bb15
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    smulwb r2, r11, r3\n")
+                && out.contains("    smlawb r12, r8, r0, r12\n")
+                && out.contains("    smlawb r2, r10, r0, r1\n")
+                && out.contains("    cmp r5, r7\n")
+                && !out.contains("mov r0, r11")
+                && !out.contains("mov r0, r8")
+                && !out.contains("mov r0, r10")
+                && !out.contains("mov r1, r7")
+                && !out.contains("mov r2, r1"),
+            "issue #398: expected mov forwarding into smulwb/smlawb/cmp and copy-chain elimination:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue399_rematerialize_lsr_across_r9_spill_and_adds_ldr_adc() {
+        let asm = "\
+// fn render_osc_16bit_fast [ret: none] [r9_vals: 340..368]
+render_osc_16bit_fast:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__bb2:
+    lsr r3, r6, #17
+    sub r2, r7, #1
+    add r2, r4, r2, lsl #1
+    ldrsh r12, [r2, #0]
+    ldrsh r10, [r2, #2]
+    ldrsh r11, [r2, #4]
+    ldrsh r8, [r2, #6]
+    sub r1, r11, r12
+    lsl r2, r12, #1
+    str r3, [r9, #344]
+    add r3, r10, r10, lsl #2
+    sub r3, r2, r3
+    add r3, r3, r11, lsl #2
+    sub r3, r3, r8
+    sub r8, r8, r12
+    sub r11, r10, r11
+    add r2, r11, r11, lsl #1
+    add r8, r8, r2
+    lsl r2, r8, #1
+    ldr r12, [r9, #344]
+    smlawb r3, r2, r12, r3
+    lsl r3, r3, #1
+    smlawb r3, r3, r12, r1
+    smlawb r0, r3, r12, r10
+    ssat r3, #16, r0
+    strh r3, [r5, #0]
+    ldr r1, [r9, #356]
+    adds r8, r6, r1
+    ldr r1, [r9, #352]
+    adc r7, r7, r1
+    mov r6, r8
+    add r5, r5, #2
+    ldr r1, [r9, #364]
+    cmp r5, r1
+    blo __bb2
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    lsr r12, r6, #17\n")
+                && !out.contains("str r3, [r9, #344]")
+                && !out.contains("ldr r12, [r9, #344]")
+                && !out.contains("lsr r3, r6, #17"),
+            "issue #399: expected lsr r3, r6, #17 rematerialized as lsr r12, r6, #17 without [r9, #344] spill:\n{out}"
+        );
+        assert!(
+            out.contains("    adds r6, r6, r1\n") && !out.contains("mov r6, r8"),
+            "issue #399 bonus: expected adds+ldr+adc+mov folded to adds r6, r6, r1:\n{out}"
         );
     }
 }

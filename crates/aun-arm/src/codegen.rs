@@ -1416,24 +1416,25 @@ impl<'a> Codegen<'a> {
 
         let body = std::mem::replace(&mut self.asm, saved_asm);
         let _ = writeln!(self.asm, "\n.align 2");
-        let mut val_r9_range: Option<(u32, u32)> = None;
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
         for (&(f, vid), &addr) in &self.layout.val_addrs {
             if f == fid
                 && let Some(off) = self.frame_offset(addr)
             {
                 let sz = u32::from(self.layout.val_sizes.get(&(f, vid)).copied().unwrap_or(4));
-                let end = off.saturating_add(sz);
-                val_r9_range = Some(match val_r9_range {
-                    Some((lo, hi)) => (lo.min(off), hi.max(end)),
-                    None => (off, end),
-                });
+                lo = lo.min(off);
+                hi = hi.max(off.saturating_add(sz));
             }
         }
-        if let Some((lo, hi)) = val_r9_range {
-            let _ = writeln!(self.asm, "// fn {} [r9_vals: {}..{}]", func.name, lo, hi);
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (0, 0) };
+        let rt = if func.ret_ty == IrType::Unit {
+            " [ret: none]"
+        } else if self.program.type_size(&func.ret_ty) <= 4 {
+            " [ret: r0]"
         } else {
-            let _ = writeln!(self.asm, "// fn {} [r9_vals: 0..0]", func.name);
-        }
+            ""
+        };
+        let _ = writeln!(self.asm, "// fn {}{rt} [r9_vals: {lo}..{hi}]", func.name);
         let _ = writeln!(self.asm, "{label}:");
         if is_isr {
             // Hardware already stacked r0-r3, r12, lr, pc, xpsr; preserve r4-r7, r9, lr (EXC_RETURN)
