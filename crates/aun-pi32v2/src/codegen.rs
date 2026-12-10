@@ -194,7 +194,7 @@ impl<'a> CodegenPi32v2<'a> {
                 && f.blocks.iter().any(|b| {
                     b.insts.iter().any(|inst| match inst {
                         IrInst::BinOp {
-                            op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div,
+                            op: IrBinOp::MulFixedTrunc | IrBinOp::Div,
                             ty: IrType::Fixed { base, frac_bits },
                             ..
                         } => *frac_bits > 0 && base.byte_size() == 4,
@@ -780,7 +780,7 @@ impl<'a> CodegenPi32v2<'a> {
                 | IrInst::StateTransition { .. }
                 | IrInst::StateDispatch { .. } => true,
                 IrInst::BinOp { op, ty, .. }
-                    if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
+                    if matches!(op, IrBinOp::MulFixedTrunc | IrBinOp::Div)
                         && matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
                         && type_size(self.program, ty) == 4 =>
                 {
@@ -893,12 +893,172 @@ impl<'a> CodegenPi32v2<'a> {
                         let br = self.load_val_or_reg(0, fid, le.base, 4, false);
                         let idx_sz = self.val_size(fid, le.index);
                         let ir = self.load_val_or_reg(1, fid, le.index, idx_sz, false);
-                        let _ = writeln!(self.asm, "\tr1 = r{br} + r{ir}");
-                        self.emit_load_mem(dr, 1, 0, 2, le.signed, 2);
+                        let ext = if le.signed { "(s)" } else { "(u)" };
+                        let _ = writeln!(self.asm, "\tr{dr} = h[r{br}+r{ir}] {ext}");
                     }
                     self.finish_dst(dr, fid, le.dst, le.dst_sz);
                     ii += 1;
                     continue;
+                }
+                // #438.2: Fuse 1-use signed 32-bit `Cmp(Lt/Le/Gt/Ge)` + `Select` into branchless
+                // `smin(rd, rs)` / `smax(rd, rs)`.
+                if ii + 1 < emit_end
+                    && let IrInst::BinOp {
+                        dst: cmp_dst,
+                        op: cmp_op,
+                        ty: cmp_ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } = &bb.insts[ii]
+                    && matches!(
+                        cmp_op,
+                        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+                    )
+                    && is_signed_ty(cmp_ty)
+                    && type_size(self.program, cmp_ty) == 4
+                    && total_uses.get(cmp_dst).copied().unwrap_or(0) == 1
+                    && let IrInst::Select {
+                        dst: sel_dst,
+                        cond,
+                        true_val,
+                        false_val,
+                        ty: sel_ty,
+                    } = &bb.insts[ii + 1]
+                    && *cond == *cmp_dst
+                    && is_signed_ty(sel_ty)
+                    && type_size(self.program, sel_ty) == 4
+                    && ((*true_val == *lhs && *false_val == *rhs)
+                        || (*true_val == *rhs && *false_val == *lhs))
+                {
+                    let is_min = matches!(
+                        (cmp_op, *true_val == *lhs),
+                        (IrBinOp::Lt | IrBinOp::Le, true) | (IrBinOp::Gt | IrBinOp::Ge, false)
+                    );
+                    let mn = if is_min { "smin" } else { "smax" };
+                    let dr = self.dst_reg_or(*sel_dst, 0);
+                    let lr = self.load_val_or_reg(0, fid, *lhs, 4, true);
+                    let rr = self.load_val_or_reg(1, fid, *rhs, 4, true);
+                    if dr == rr && dr != lr {
+                        let _ = writeln!(self.asm, "\t{mn}(r{dr}, r{lr})");
+                    } else {
+                        if dr != lr {
+                            let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
+                        }
+                        let _ = writeln!(self.asm, "\t{mn}(r{dr}, r{rr})");
+                    }
+                    self.finish_dst(dr, fid, *sel_dst, 4);
+                    ii += 2;
+                    continue;
+                }
+                // #438.3: Fuse 1-use `LoadPtr(addr, 4)` + `BinOp::Add(ld, delta, 4)` + `StorePtr(addr, sum, 4)`
+                // into a single pi32v2 memory RMW accumulate `[rAddr+0] += rDelta`.
+                if ii + 2 < emit_end
+                    && let IrInst::LoadPtr {
+                        dst: ld_dst,
+                        addr: ld_addr,
+                        ty: ld_ty,
+                        volatile: false,
+                    } = &bb.insts[ii]
+                    && type_size(self.program, ld_ty) == 4
+                    && total_uses.get(ld_dst).copied().unwrap_or(0) == 1
+                    && let IrInst::BinOp {
+                        dst: add_dst,
+                        op: IrBinOp::Add,
+                        ty: add_ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } = &bb.insts[ii + 1]
+                    && type_size(self.program, add_ty) == 4
+                    && total_uses.get(add_dst).copied().unwrap_or(0) == 1
+                    && (*lhs == *ld_dst || *rhs == *ld_dst)
+                    && let IrInst::StorePtr {
+                        addr: st_addr,
+                        val: st_val,
+                        ty: st_ty,
+                        volatile: false,
+                    } = &bb.insts[ii + 2]
+                    && *st_addr == *ld_addr
+                    && *st_val == *add_dst
+                    && type_size(self.program, st_ty) == 4
+                {
+                    let delta = if *lhs == *ld_dst { *rhs } else { *lhs };
+                    let ar = self.load_val_or_reg(1, fid, *ld_addr, 4, false);
+                    let vr = self.load_val_or_reg(0, fid, delta, 4, false);
+                    let _ = writeln!(self.asm, "\t[r{ar}+0] += r{vr}");
+                    ii += 3;
+                    continue;
+                }
+                // #438.3: Fuse 1-use `IndexAddr(base, idx, elem_size=1|2|4)` + scalar `LoadPtr`/`StorePtr`
+                // into scaled indexed addressing `h[rBase+rIdx<<1] (s)/(u)` or `[rBase+rIdx<<2]`.
+                if ii + 1 < emit_end
+                    && !le16_skip.contains(&(ii + 1))
+                    && !le16_emit.contains_key(&(ii + 1))
+                    && let IrInst::IndexAddr {
+                        dst: ia_dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } = &bb.insts[ii]
+                    && matches!(*elem_size, 1 | 2 | 4)
+                    && total_uses.get(ia_dst).copied().unwrap_or(0) == 1
+                {
+                    let idx_sz = self.val_size(fid, *index);
+                    let scale = match *elem_size {
+                        1 => "",
+                        2 => "<<1",
+                        _ => "<<2",
+                    };
+                    match &bb.insts[ii + 1] {
+                        IrInst::LoadPtr { dst, addr, ty, .. }
+                            if *addr == *ia_dst && type_size(self.program, ty) == *elem_size =>
+                        {
+                            let sz = *elem_size;
+                            let ext = if is_signed_ty(ty) { "(s)" } else { "(u)" };
+                            let br = self.load_val_or_reg(0, fid, *base, 4, false);
+                            let ir = self.load_val_or_reg(1, fid, *index, idx_sz, false);
+                            let dr = self.dst_reg_or(*dst, 0);
+                            match sz {
+                                1 => {
+                                    let _ = writeln!(self.asm, "\tr{dr} = b[r{br}+r{ir}] {ext}");
+                                }
+                                2 => {
+                                    let _ =
+                                        writeln!(self.asm, "\tr{dr} = h[r{br}+r{ir}{scale}] {ext}");
+                                }
+                                _ => {
+                                    let _ = writeln!(self.asm, "\tr{dr} = [r{br}+r{ir}{scale}]");
+                                }
+                            }
+                            self.finish_dst(dr, fid, *dst, sz);
+                            ii += 2;
+                            continue;
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. }
+                            if *addr == *ia_dst && type_size(self.program, ty) == *elem_size =>
+                        {
+                            let sz = *elem_size;
+                            let br = self.load_val_or_reg(1, fid, *base, 4, false);
+                            let ir = self.load_val_or_reg(2, fid, *index, idx_sz, false);
+                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                            match sz {
+                                1 => {
+                                    let _ = writeln!(self.asm, "\tb[r{br}+r{ir}] = r{vr}");
+                                }
+                                2 => {
+                                    let _ = writeln!(self.asm, "\th[r{br}+r{ir}{scale}] = r{vr}");
+                                }
+                                _ => {
+                                    let _ = writeln!(self.asm, "\t[r{br}+r{ir}{scale}] = r{vr}");
+                                }
+                            }
+                            ii += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr`
                 // directly into `[rBase + byte_offset]`.
@@ -1725,6 +1885,30 @@ impl<'a> CodegenPi32v2<'a> {
                 let _ = writeln!(self.asm, "{trap}:\n\tgoto {trap}");
                 let _ = writeln!(self.asm, "{ok_lbl}:");
             }
+            IrInst::Select {
+                dst,
+                cond,
+                true_val,
+                false_val,
+                ty,
+            } => {
+                let sz = type_size(self.program, ty);
+                let signed = is_signed_ty(ty);
+                let done_lbl = self.fresh_lbl("sel_dn");
+                let dr = self.dst_reg_or(*dst, 0);
+                let cr = self.load_val_or_reg(2, fid, *cond, 1, false);
+                let tr = self.load_val_or_reg(0, fid, *true_val, sz, signed);
+                if dr != tr {
+                    let _ = writeln!(self.asm, "\tr{dr} = r{tr}");
+                }
+                let _ = writeln!(self.asm, "\tif (r{cr} != 0) goto {done_lbl}");
+                let fr = self.load_val_or_reg(1, fid, *false_val, sz, signed);
+                if dr != fr {
+                    let _ = writeln!(self.asm, "\tr{dr} = r{fr}");
+                }
+                let _ = writeln!(self.asm, "{done_lbl}:");
+                self.finish_dst(dr, fid, *dst, sz);
+            }
             IrInst::Panic { .. } => {
                 let trap = self.fresh_lbl("panic");
                 let _ = writeln!(self.asm, "{trap}:\n\tgoto {trap}");
@@ -1850,8 +2034,15 @@ impl<'a> CodegenPi32v2<'a> {
                         let sh = if signed { ">>>" } else { ">>" };
                         let _ = writeln!(self.asm, "\tr0 = r0 {sh} {frac_bits}");
                     }
+                } else if op == IrBinOp::Mul {
+                    // #438.1: Inline 2-instruction 64-bit fixed-point multiply+shift (AC79 mul64
+                    // erratum spacing against adjacent `h[...]` loads is enforced in `peephole.rs`).
+                    let sfx = if signed { "(s)" } else { "(u)" };
+                    let sh = if signed { ">>>=" } else { ">>=" };
+                    let _ = writeln!(self.asm, "\tr1_r0 = r0 * r1 {sfx}");
+                    let _ = writeln!(self.asm, "\tr1_r0 {sh} {frac_bits}");
                 } else {
-                    // 32-bit fixed-point: call out-of-line leaf helper to avoid AC79 mul64 erratum.
+                    // Signed truncating 32-bit fixed-point multiply stays out-of-line.
                     if self.cur_code_space == CodeSpace::Sram {
                         self.helpers.in_sram = true;
                     }
@@ -1861,16 +2052,8 @@ impl<'a> CodegenPi32v2<'a> {
                         CodeSpace::Xip
                     };
                     self.emit_mov_u32(2, u32::from(frac_bits));
-                    if signed && op == IrBinOp::MulFixedTrunc {
-                        self.helpers.need_mul64_trunc_s = true;
-                        self.emit_call_in_space("__aun_mul64_trunc_s", helper_space);
-                    } else if signed {
-                        self.helpers.need_mul64_shr_s = true;
-                        self.emit_call_in_space("__aun_mul64_shr_s", helper_space);
-                    } else {
-                        self.helpers.need_mul64_shr_u = true;
-                        self.emit_call_in_space("__aun_mul64_shr_u", helper_space);
-                    }
+                    self.helpers.need_mul64_trunc_s = true;
+                    self.emit_call_in_space("__aun_mul64_trunc_s", helper_space);
                 }
                 self.emit_store_val(0, fid, dst, sz);
             }

@@ -8,13 +8,19 @@ use std::collections::{HashMap, HashSet};
 /// Runs conservative line-level peephole passes on `pi32v2` assembly:
 /// 1. Removes self-moves (`rX = rX`) and back-to-back ping-pong moves (`rA = rB; rB = rA`).
 /// 2. Forwards Uchiguri `[r15+off]` / `h[r15+off]` / `b[r15+off]` / `r14 = off; b[r15+r14]`
-///    store-to-reload within a basic block.
+///    store-to-reload within a basic block and drops redundant `.b0`/`.l` extensions.
 /// 3. Eliminates provably dead stores to function-private SSA temporary offsets (`fn_ssa_offs`)
 ///    that are never read anywhere in that function (along with dead `r14 = off` setup).
-/// 4. Removes unconditional `goto .L` immediately followed by `.L:`.
+/// 4. Folds 3-instruction scratch register steps (`rT = rX; rT += imm; rX = rT` -> `rX += imm`)
+///    and countdown loops (`rX += -1; if (rX != 0) goto L` -> `if (--rX != 0) goto L`).
+/// 5. Removes unconditional `goto .L` immediately followed by `.L:`.
+/// 6. Enforces the AC79 `mul64` pipeline erratum by inserting `nop` whenever `r1_r0 = ... * ...`
+///    is immediately adjacent to a 16-bit halfword load `h[...]`.
 pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
     let pass1 = peephole_forward_and_local(asm);
-    peephole_dead_ssa_stores(&pass1, fn_ssa_offs)
+    let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
+    let pass3 = peephole_loop_and_step(&pass2);
+    enforce_ac79_mul64_erratum(&pass3)
 }
 
 fn peephole_forward_and_local(asm: &str) -> String {
@@ -24,6 +30,8 @@ fn peephole_forward_and_local(asm: &str) -> String {
     // Per-BB store cache: (width, offset) -> src_reg (only for 32-bit word stores, or matching
     // byte/halfword unsigned loads when no intervening instruction clobbers src_reg or memory).
     let mut word_stores: HashMap<u32, String> = HashMap::new();
+    // Per-BB known register width/sign extension: `reg -> (width_bytes, signed)`.
+    let mut reg_ext: HashMap<String, (u8, bool)> = HashMap::new();
     let mut last_r14_imm: Option<u32> = None;
     let mut last_r14_store: Option<(u8, u32, String)> = None; // (width, off, src_reg)
 
@@ -54,6 +62,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             {
                 prev_mov = None;
                 word_stores.clear();
+                reg_ext.clear();
                 last_r14_imm = None;
                 last_r14_store = None;
                 i += 1;
@@ -61,6 +70,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             }
             prev_mov = None;
             word_stores.clear();
+            reg_ext.clear();
             last_r14_imm = None;
             last_r14_store = None;
             out.push(lines[i].to_string());
@@ -90,6 +100,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 if ld_dst != sreg.as_str() && ld_w == 4 {
                     out.push(format!("\t{ld_dst} = {sreg}"));
                     word_stores.retain(|_, v| v != ld_dst);
+                    propagate_reg_ext(&mut reg_ext, ld_dst, sreg);
                     last_r14_store = None;
                     last_r14_imm = Some(off);
                     i += 2;
@@ -97,16 +108,34 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 }
                 if ld_w == 1 {
                     // Zero-extend low byte from `sreg` instead of reloading `b[r15+r14] (u)`.
-                    out.push(format!("\t{ld_dst} = {sreg}.b0 (u)"));
-                    word_stores.retain(|_, v| v != ld_dst);
+                    if ext_already_satisfied(reg_ext.get(sreg.as_str()).copied(), 1, false) {
+                        if ld_dst != sreg.as_str() {
+                            out.push(format!("\t{ld_dst} = {sreg}"));
+                            word_stores.retain(|_, v| v != ld_dst);
+                            propagate_reg_ext(&mut reg_ext, ld_dst, sreg);
+                        }
+                    } else {
+                        out.push(format!("\t{ld_dst} = {sreg}.b0 (u)"));
+                        word_stores.retain(|_, v| v != ld_dst);
+                        reg_ext.insert(ld_dst.to_string(), (1, false));
+                    }
                     last_r14_store = None;
                     last_r14_imm = Some(off);
                     i += 2;
                     continue;
                 }
                 if ld_w == 2 {
-                    out.push(format!("\t{ld_dst} = {sreg}.l (u)"));
-                    word_stores.retain(|_, v| v != ld_dst);
+                    if ext_already_satisfied(reg_ext.get(sreg.as_str()).copied(), 2, false) {
+                        if ld_dst != sreg.as_str() {
+                            out.push(format!("\t{ld_dst} = {sreg}"));
+                            word_stores.retain(|_, v| v != ld_dst);
+                            propagate_reg_ext(&mut reg_ext, ld_dst, sreg);
+                        }
+                    } else {
+                        out.push(format!("\t{ld_dst} = {sreg}.l (u)"));
+                        word_stores.retain(|_, v| v != ld_dst);
+                        reg_ext.insert(ld_dst.to_string(), (2, false));
+                    }
                     last_r14_store = None;
                     last_r14_imm = Some(off);
                     i += 2;
@@ -119,6 +148,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 continue;
             }
             last_r14_imm = Some(off);
+            reg_ext.remove("r14");
             prev_mov = None;
             out.push(lines[i].to_string());
             i += 1;
@@ -144,6 +174,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 }
                 prev_mov = Some((lhs, rhs));
                 word_stores.retain(|_, v| v != lhs);
+                propagate_reg_ext(&mut reg_ext, lhs, rhs);
                 if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
                     last_r14_store = None;
                 }
@@ -154,6 +185,42 @@ fn peephole_forward_and_local(asm: &str) -> String {
                     word_stores.clear();
                     last_r14_store = None;
                 }
+                out.push(lines[i].to_string());
+                i += 1;
+                continue;
+            }
+
+            // 2b. Redundant sign/zero-extension elimination: `rD = rS.l (s)` / `rD = rS.b0 (u)`
+            if is_gpr(lhs)
+                && let Some((src, w, signed)) = parse_reg_ext_rhs(rhs)
+            {
+                if ext_already_satisfied(reg_ext.get(src).copied(), w, signed) {
+                    if lhs == src {
+                        i += 1;
+                        continue;
+                    }
+                    word_stores.retain(|_, v| v != lhs);
+                    propagate_reg_ext(&mut reg_ext, lhs, src);
+                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                        last_r14_store = None;
+                    }
+                    if lhs == "r14" {
+                        last_r14_imm = None;
+                    }
+                    prev_mov = Some((lhs, src));
+                    out.push(format!("\t{lhs} = {src}"));
+                    i += 1;
+                    continue;
+                }
+                word_stores.retain(|_, v| v != lhs);
+                reg_ext.insert(lhs.to_string(), (w, signed));
+                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                    last_r14_store = None;
+                }
+                if lhs == "r14" {
+                    last_r14_imm = None;
+                }
+                prev_mov = None;
                 out.push(lines[i].to_string());
                 i += 1;
                 continue;
@@ -223,6 +290,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
                     continue;
                 }
                 word_stores.retain(|_, v| v != lhs);
+                propagate_reg_ext(&mut reg_ext, lhs, &sreg);
                 if lhs == "r14" {
                     last_r14_imm = None;
                 }
@@ -236,6 +304,11 @@ fn peephole_forward_and_local(asm: &str) -> String {
             // General register write `rD = ...`: invalidate cached entries using `rD`.
             if is_gpr(lhs) {
                 word_stores.retain(|_, v| v != lhs);
+                if let Some((w, signed)) = parse_subword_load_rhs(rhs) {
+                    reg_ext.insert(lhs.to_string(), (w, signed));
+                } else {
+                    reg_ext.remove(lhs);
+                }
                 if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
                     last_r14_store = None;
                 }
@@ -244,6 +317,16 @@ fn peephole_forward_and_local(asm: &str) -> String {
                 }
                 if lhs == "r15" {
                     word_stores.clear();
+                    last_r14_store = None;
+                }
+            } else if lhs == "r1_r0" {
+                word_stores.retain(|_, v| v != "r0" && v != "r1");
+                reg_ext.remove("r0");
+                reg_ext.remove("r1");
+                if last_r14_store
+                    .as_ref()
+                    .is_some_and(|(_, _, r)| r == "r0" || r == "r1")
+                {
                     last_r14_store = None;
                 }
             }
@@ -251,6 +334,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             let lhs = lhs.trim();
             if is_gpr(lhs) {
                 word_stores.retain(|_, v| v != lhs);
+                reg_ext.remove(lhs);
                 if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
                     last_r14_store = None;
                 }
@@ -261,9 +345,44 @@ fn peephole_forward_and_local(asm: &str) -> String {
                     word_stores.clear();
                     last_r14_store = None;
                 }
+            } else {
+                // Memory RMW (`[rA+0] += rV`) or `sp += imm`: conservatively clear memory cache.
+                word_stores.clear();
+                last_r14_store = None;
+            }
+        } else if let Some(args) = trimmed
+            .strip_prefix("smin(")
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("smax(")
+                    .and_then(|s| s.strip_suffix(')'))
+            })
+        {
+            if let Some((dst, _)) = args.split_once(',') {
+                let dst = dst.trim();
+                word_stores.retain(|_, v| v != dst);
+                reg_ext.remove(dst);
+                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == dst) {
+                    last_r14_store = None;
+                }
+                if dst == "r14" {
+                    last_r14_imm = None;
+                }
+            }
+        } else if trimmed.starts_with("r1_r0 >>>=") || trimmed.starts_with("r1_r0 >>=") {
+            word_stores.retain(|_, v| v != "r0" && v != "r1");
+            reg_ext.remove("r0");
+            reg_ext.remove("r1");
+            if last_r14_store
+                .as_ref()
+                .is_some_and(|(_, _, r)| r == "r0" || r == "r1")
+            {
+                last_r14_store = None;
             }
         } else {
             word_stores.clear();
+            reg_ext.clear();
             last_r14_imm = None;
             last_r14_store = None;
         }
@@ -487,5 +606,377 @@ fn parse_r15_r14_load(line: &str) -> Option<(&str, u8, bool)> {
         "b[r15+r14] (u)" => Some((lhs, 1, false)),
         "b[r15+r14] (s)" => Some((lhs, 1, true)),
         _ => None,
+    }
+}
+
+fn propagate_reg_ext(reg_ext: &mut HashMap<String, (u8, bool)>, dst: &str, src: &str) {
+    if let Some(&ext) = reg_ext.get(src) {
+        reg_ext.insert(dst.to_string(), ext);
+    } else {
+        reg_ext.remove(dst);
+    }
+}
+
+fn ext_already_satisfied(known: Option<(u8, bool)>, req_w: u8, req_signed: bool) -> bool {
+    let Some((kw, ksigned)) = known else {
+        return false;
+    };
+    (kw == req_w && ksigned == req_signed) || (kw < req_w && (!ksigned || req_signed))
+}
+
+fn parse_reg_ext_rhs(rhs: &str) -> Option<(&str, u8, bool)> {
+    let (base, signed) = if let Some(b) = rhs.strip_suffix(" (s)") {
+        (b.trim(), true)
+    } else if let Some(b) = rhs.strip_suffix(" (u)") {
+        (b.trim(), false)
+    } else {
+        return None;
+    };
+    let (src, kind) = base.split_once('.')?;
+    if !is_gpr(src) {
+        return None;
+    }
+    match kind {
+        "b0" => Some((src, 1, signed)),
+        "l" => Some((src, 2, signed)),
+        _ => None,
+    }
+}
+
+fn parse_subword_load_rhs(rhs: &str) -> Option<(u8, bool)> {
+    let (base, signed) = if let Some(b) = rhs.strip_suffix(" (s)") {
+        (b.trim(), true)
+    } else if let Some(b) = rhs.strip_suffix(" (u)") {
+        (b.trim(), false)
+    } else {
+        return None;
+    };
+    if base.starts_with("b[") && base.ends_with(']') {
+        Some((1, signed))
+    } else if base.starts_with("h[") && base.ends_with(']') {
+        Some((2, signed))
+    } else {
+        None
+    }
+}
+
+/// Folds 3-instruction scratch register steps (`rT = rX; rT += imm; rX = rT` -> `rX += imm`)
+/// when `rT` is a scratch register (`r0`–`r3`) dead immediately after, and folds countdown
+/// loops (`rX += -1; if (rX != 0) goto L` -> `if (--rX != 0) goto L`).
+fn peephole_loop_and_step(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut step_out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if i + 2 < lines.len()
+            && let Some((rt, rx)) = parse_reg_mov(lines[i].trim())
+            && rt != rx
+            && is_scratch_gpr(rt)
+            && let Some((rt2, imm)) = parse_reg_add_imm(lines[i + 1].trim())
+            && rt2 == rt
+            && let Some((rx2, rt3)) = parse_reg_mov(lines[i + 2].trim())
+            && rx2 == rx
+            && rt3 == rt
+            && is_reg_dead_after(&lines[i + 3..], rt)
+        {
+            step_out.push(format!("\t{rx} += {imm}"));
+            i += 3;
+            continue;
+        }
+        step_out.push(lines[i].to_string());
+        i += 1;
+    }
+
+    // Second sweep: fold `rX += -1; if (rX != 0) goto L` -> `if (--rX != 0) goto L`,
+    // and `rI = rI << 1; rI = h[rB+rI] (s)/(u)` -> `rI = h[rB+rI<<1] (s)/(u)`
+    // (and `rI = rI << 2; rI = [rB+rI]` -> `rI = [rB+rI<<2]`).
+    let mut out: Vec<String> = Vec::with_capacity(step_out.len());
+    let mut j = 0;
+    while j < step_out.len() {
+        if j + 1 < step_out.len()
+            && let Some((rx, imm)) = parse_reg_add_imm(step_out[j].trim())
+            && imm == -1
+            && let Some((br_reg, tgt)) = parse_if_ne_zero(step_out[j + 1].trim())
+            && br_reg == rx
+        {
+            out.push(format!("\tif (--{rx} != 0) goto {tgt}"));
+            j += 2;
+            continue;
+        }
+        if j + 1 < step_out.len()
+            && let Some(folded) =
+                try_fold_shift_into_load(step_out[j].trim(), step_out[j + 1].trim())
+        {
+            out.push(folded);
+            j += 2;
+            continue;
+        }
+        out.push(step_out[j].clone());
+        j += 1;
+    }
+
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn is_scratch_gpr(r: &str) -> bool {
+    matches!(r, "r0" | "r1" | "r2" | "r3")
+}
+
+fn parse_reg_mov(line: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = line.split_once(" = ")?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    (is_gpr(lhs) && is_gpr(rhs)).then_some((lhs, rhs))
+}
+
+fn parse_reg_add_imm(line: &str) -> Option<(&str, i32)> {
+    if let Some((lhs, rhs)) = line.split_once(" += ") {
+        let lhs = lhs.trim();
+        if is_gpr(lhs)
+            && let Ok(imm) = rhs.trim().parse::<i32>()
+        {
+            return Some((lhs, imm));
+        }
+    }
+    if let Some((lhs, rhs)) = line.split_once(" = ") {
+        let lhs = lhs.trim();
+        if is_gpr(lhs)
+            && let Some(rest) = rhs.trim().strip_prefix(lhs)
+            && let Some(imm_s) = rest.strip_prefix(" + ")
+            && let Ok(imm) = imm_s.trim().parse::<i32>()
+        {
+            return Some((lhs, imm));
+        }
+    }
+    None
+}
+
+fn parse_if_ne_zero(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("if (")?;
+    let (cond, tgt) = rest.split_once(") goto ")?;
+    let reg = cond.trim().strip_suffix(" != 0")?.trim();
+    is_gpr(reg).then_some((reg, tgt.trim()))
+}
+
+/// Folds `rI = rS << 1; rI = h[rB+rI] (s)/(u)` -> `rI = h[rB+rS<<1] (s)/(u)`
+/// and `rI = rS << 2; rI = [rB+rI]` -> `rI = [rB+rS<<2]` when `rI` is overwritten by the load.
+fn try_fold_shift_into_load(shift_line: &str, load_line: &str) -> Option<String> {
+    let (slhs, srhs) = shift_line.split_once(" = ")?;
+    let ri = slhs.trim();
+    if !is_gpr(ri) {
+        return None;
+    }
+    let (src, sh_s) = srhs.trim().split_once(" << ")?;
+    let src = src.trim();
+    if !is_gpr(src) {
+        return None;
+    }
+    let sh: u8 = sh_s.trim().parse().ok()?;
+    if sh != 1 && sh != 2 {
+        return None;
+    }
+    let (llhs, lrhs) = load_line.split_once(" = ")?;
+    if llhs.trim() != ri {
+        return None;
+    }
+    let lrhs = lrhs.trim();
+    if sh == 1 {
+        let (body, sfx) = if let Some(b) = lrhs.strip_suffix(" (s)") {
+            (b.trim(), " (s)")
+        } else if let Some(b) = lrhs.strip_suffix(" (u)") {
+            (b.trim(), " (u)")
+        } else {
+            return None;
+        };
+        let inner = body.strip_prefix("h[")?.strip_suffix(']')?;
+        let (base, idx) = inner.split_once('+')?;
+        if is_gpr(base.trim()) && idx.trim() == ri && base.trim() != ri {
+            return Some(format!("\t{ri} = h[{}+{src}<<1]{sfx}", base.trim()));
+        }
+    } else if sh == 2 {
+        let inner = lrhs.strip_prefix('[')?.strip_suffix(']')?;
+        let (base, idx) = inner.split_once('+')?;
+        if is_gpr(base.trim()) && idx.trim() == ri && base.trim() != ri {
+            return Some(format!("\t{ri} = [{}+{src}<<2]", base.trim()));
+        }
+    }
+    None
+}
+
+/// Conservative forward check: returns `true` if `reg` is definitely overwritten or
+/// unreachable before any read in the immediately following straight-line instructions.
+fn is_reg_dead_after(rest: &[&str], reg: &str) -> bool {
+    for &raw in rest.iter().take(6) {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with(';') {
+            continue;
+        }
+        if t == "rts" || t.starts_with("{pc") {
+            // Note: `r0` is the return value at `rts` / `{pc,...}`, so never treat `r0` as dead there.
+            return reg != "r0";
+        }
+        if t.starts_with("goto .L_f") || t.starts_with(".L_f") {
+            // In generated Aun functions, `r0..r3` are strictly intra-BB scratch registers
+            // and are never live across block boundaries.
+            return is_scratch_gpr(reg);
+        }
+        if t.starts_with("goto ") || t.ends_with(':') {
+            return false;
+        }
+        if t.starts_with("if ") || t.starts_with("ifs ") {
+            if line_mentions_reg(t, reg) {
+                return false;
+            }
+            // Branch target might read `reg`; only continue if it's a conditional branch?
+            // Be conservative: stop at branches unless we know `reg` isn't live.
+            return false;
+        }
+        if let Some((lhs, rhs)) = t.split_once(" = ") {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            if line_mentions_reg(rhs, reg) {
+                return false;
+            }
+            if lhs == reg {
+                return true;
+            }
+            if line_mentions_reg(lhs, reg) {
+                return false;
+            }
+            continue;
+        }
+        if line_mentions_reg(t, reg) {
+            return false;
+        }
+    }
+    false
+}
+
+fn line_mentions_reg(text: &str, reg: &str) -> bool {
+    let bytes = text.as_bytes();
+    let rbytes = reg.as_bytes();
+    let mut pos = 0;
+    while let Some(idx) = text[pos..].find(reg) {
+        let abs = pos + idx;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after = abs + rbytes.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
+}
+
+/// Enforces the JieLi AC79 `mul64` hardware pipeline erratum: `r1_r0 = rA * rB (s)/(u)` must
+/// never be immediately adjacent to a 16-bit halfword load (`h[...]`). Inserts `\tnop` between
+/// them only when adjacent.
+fn enforce_ac79_mul64_erratum(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
+    let mut prev_was_hload = false;
+    let mut prev_was_mul64 = false;
+
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') {
+            out.push(line.to_string());
+            continue;
+        }
+        if t.starts_with('.') {
+            prev_was_hload = false;
+            prev_was_mul64 = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if t.ends_with(':') {
+            // Preserve `prev_was_*` across labels in case of fall-through from the preceding BB.
+            out.push(line.to_string());
+            continue;
+        }
+        let is_mul64 = t.starts_with("r1_r0 = ") && t.contains(" * ");
+        let is_hload = t
+            .split_once(" = ")
+            .is_some_and(|(_, rhs)| rhs.trim().starts_with("h["));
+
+        if (prev_was_hload && is_mul64) || (prev_was_mul64 && is_hload) {
+            out.push("\tnop".to_string());
+        }
+
+        out.push(line.to_string());
+
+        if t == "rts" || t.starts_with("goto ") || t.starts_with("call ") || t.starts_with("{pc") {
+            prev_was_hload = false;
+            prev_was_mul64 = false;
+        } else {
+            prev_was_hload = is_hload;
+            prev_was_mul64 = is_mul64;
+        }
+    }
+
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ac79_mul64_erratum_inserts_nop_only_when_adjacent_to_halfword_load() {
+        let asm = "\
+\tr0 = h[r5+r2<<1] (s)
+\tr1_r0 = r0 * r1 (s)
+\tr2 = h[r5+r3<<1] (s)
+\tr1_r0 >>>= 15
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert_eq!(
+            out,
+            "\
+\tr0 = h[r5+r2<<1] (s)
+\tnop
+\tr1_r0 = r0 * r1 (s)
+\tnop
+\tr2 = h[r5+r3<<1] (s)
+\tr1_r0 >>>= 15
+"
+        );
+    }
+
+    #[test]
+    fn folds_3insn_step_countdown_and_redundant_ext() {
+        let asm = "\
+.L_f0_bb1:
+\tr0 = h[r5+r2<<1] (s)
+\tr0 = r0.l (s)
+\tr3 = r4
+\tr3 += -1
+\tr4 = r3
+\tr3 = 0
+\tr6 += -1
+\tif (r6 != 0) goto .L_f0_bb1
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert!(
+            !out.contains("r0 = r0.l (s)"),
+            "expected redundant .l (s) dropped:\n{out}"
+        );
+        assert!(
+            out.contains("r4 += -1"),
+            "expected 3-insn step folded:\n{out}"
+        );
+        assert!(
+            out.contains("if (--r6 != 0) goto .L_f0_bb1"),
+            "expected countdown loop folded:\n{out}"
+        );
     }
 }

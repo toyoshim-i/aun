@@ -23,7 +23,7 @@ fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
         | IrInst::MemCopy { .. }
         | IrInst::MemSet { .. } => true,
         IrInst::BinOp { op, ty, .. } => {
-            matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
+            matches!(op, IrBinOp::MulFixedTrunc | IrBinOp::Div)
                 && matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
                 && type_size(program, ty) == 4
         }

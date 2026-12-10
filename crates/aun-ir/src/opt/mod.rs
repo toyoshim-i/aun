@@ -314,7 +314,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
-            unroll_small_loops: false,
+            unroll_small_loops: true,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }

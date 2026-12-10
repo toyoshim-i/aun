@@ -53,8 +53,42 @@ fn is_pure_cheap_select_inst(inst: &IrInst) -> bool {
 pub fn form_selects(program: &mut IrProgram, max_scalar_bytes: u16) -> bool {
     let mut any_changed = false;
     for func in &mut program.functions {
-        if form_selects_fn(func, max_scalar_bytes) {
+        if form_selects_fn(func, max_scalar_bytes, false) {
             any_changed = true;
+        }
+    }
+    any_changed
+}
+
+/// Folds pure scalar branch diamonds (including 2-arm return diamonds) into `IrInst::Select`
+/// on post-`destruct_ssa` functions by temporarily promoting locals to SSA, folding diamonds,
+/// and re-running `destruct_ssa` only when at least one diamond was folded.
+pub fn form_selects_with_ssa_repromote(program: &mut IrProgram, max_scalar_bytes: u16) -> bool {
+    let mut any_changed = false;
+    for func in &mut program.functions {
+        let has_branch = func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::Branch { .. }));
+        if !has_branch {
+            continue;
+        }
+        let has_phi = func
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Phi { .. })));
+        if has_phi {
+            if form_selects_fn(func, max_scalar_bytes, true) {
+                any_changed = true;
+            }
+        } else {
+            let mut cand = func.clone();
+            crate::ssa::mem2reg(&mut cand);
+            if form_selects_fn(&mut cand, max_scalar_bytes, true) {
+                crate::ssa::destruct_ssa_with_options(&mut cand, true, false);
+                *func = cand;
+                any_changed = true;
+            }
         }
     }
     any_changed
@@ -114,7 +148,7 @@ fn arm_defs_only_used_in_arm_or_merge_phis(
     true
 }
 
-fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16) -> bool {
+fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_return: bool) -> bool {
     let mut any_changed = false;
 
     loop {
@@ -141,6 +175,15 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16) -> bool {
                 then_bb: BlockId,
                 else_bb: BlockId,
                 merge_bb: BlockId,
+            },
+            TwoReturn {
+                cond_bb: BlockId,
+                cond: ValueId,
+                then_bb: BlockId,
+                else_bb: BlockId,
+                then_val: ValueId,
+                else_val: ValueId,
+                ret_ty: IrType,
             },
         }
 
@@ -287,6 +330,34 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16) -> bool {
                     }
                 }
             }
+
+            // Check 2-return: `then_bb` -> `Return(Some(tv))` and `else_bb` -> `Return(Some(ev))`.
+            if allow_two_return
+                && cfg.preds(then_bb) == [bb.id]
+                && cfg.preds(else_bb) == [bb.id]
+                && let Terminator::Return(Some(tv)) = func.blocks[ti].term
+                && let Terminator::Return(Some(ev)) = func.blocks[ei].term
+                && scalar_type_size(&func.ret_ty).is_some_and(|sz| sz > 0 && sz <= max_scalar_bytes)
+            {
+                let t_insts = &func.blocks[ti].insts;
+                let e_insts = &func.blocks[ei].insts;
+                if t_insts.len() <= MAX_ARM_INSTS
+                    && e_insts.len() <= MAX_ARM_INSTS
+                    && t_insts.iter().all(is_pure_cheap_select_inst)
+                    && e_insts.iter().all(is_pure_cheap_select_inst)
+                {
+                    found = Some(Candidate::TwoReturn {
+                        cond_bb: bb.id,
+                        cond,
+                        then_bb,
+                        else_bb,
+                        then_val: tv,
+                        else_val: ev,
+                        ret_ty: func.ret_ty.clone(),
+                    });
+                    break;
+                }
+            }
         }
 
         let Some(cand) = found else {
@@ -351,7 +422,7 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16) -> bool {
                 }
                 func.blocks[ci].insts.extend(selects);
                 func.blocks[ci].term = Terminator::Goto(merge_bb);
-                merge_bb
+                Some(merge_bb)
             }
             Candidate::TwoArm {
                 cond_bb,
@@ -403,13 +474,48 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16) -> bool {
                 }
                 func.blocks[ci].insts.extend(selects);
                 func.blocks[ci].term = Terminator::Goto(merge_bb);
-                merge_bb
+                Some(merge_bb)
+            }
+            Candidate::TwoReturn {
+                cond_bb,
+                cond,
+                then_bb,
+                else_bb,
+                then_val,
+                else_val,
+                ret_ty,
+            } => {
+                let ci = bb_idx[&cond_bb];
+                let ti = bb_idx[&then_bb];
+                let ei = bb_idx[&else_bb];
+                let hoisted_t = std::mem::take(&mut func.blocks[ti].insts);
+                let hoisted_e = std::mem::take(&mut func.blocks[ei].insts);
+                func.blocks[ci].insts.extend(hoisted_t);
+                func.blocks[ci].insts.extend(hoisted_e);
+                let res_v = if then_val == else_val {
+                    then_val
+                } else {
+                    let sel_dst = next_val;
+                    next_val += 1;
+                    func.blocks[ci].insts.push(IrInst::Select {
+                        dst: sel_dst,
+                        ty: ret_ty,
+                        cond,
+                        true_val: then_val,
+                        false_val: else_val,
+                    });
+                    sel_dst
+                };
+                func.blocks[ci].term = Terminator::Return(Some(res_v));
+                None
             }
         };
 
         func.next_val = next_val;
         crate::loop_opt::remove_dead_unreachable_blocks(func);
-        merge_single_pred_block(func, merge_bb_id);
+        if let Some(merge_bb_id) = merge_bb_id {
+            merge_single_pred_block(func, merge_bb_id);
+        }
         any_changed = true;
     }
 

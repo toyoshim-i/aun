@@ -498,9 +498,9 @@ pub fn render_osc_fast(phase0: u32, step: u32, out: &mut [i32; 8]) -> i32 {
         fn_body.contains("h[") && fn_body.contains("(s)"),
         "issue #434: expected 16-bit LE load coalescing to `h[...]`:\n{fn_body}"
     );
-    // 3. Immediate increment `+= 4` (OSR strided pointer) / `+= 1` used instead of `r1 = imm; r0 = r0 + r1`.
+    // 3. Immediate increment `+=` (OSR strided pointer / unrolled counter) used instead of `r1 = imm; r0 = r0 + r1`.
     assert!(
-        fn_body.contains("+= 4") || fn_body.contains("+= 1"),
+        fn_body.contains("+= "),
         "issue #434: expected immediate `+=` increment in loop:\n{fn_body}"
     );
 
@@ -514,4 +514,133 @@ pub fn render_osc_fast(phase0: u32, step: u32, out: &mut [i32; 8]) -> i32 {
     assert_eq!(acc, 0, "render_osc_fast acc mismatch (#434):\n{fn_body}");
     assert_eq!(vm.read_u32(out_buf) as i32, 0x0110);
     assert_eq!(vm.read_u32(out_buf + 16) as i32, -0x0110);
+}
+
+#[test]
+fn pi32v2_issue438_inline_mul64_smin_smax_rmw_scaled_and_sroa() {
+    let src = r#"
+pub fn dsp_mul_clamp(a: fixed<i32, 15>, b: fixed<i32, 15>) -> fixed<i32, 15> {
+    let prod: fixed<i32, 15> = a * b;
+    let hi: fixed<i32, 15> = if prod > 1.0 { 1.0 } else { prod };
+    let lo: fixed<i32, 15> = if hi < -1.0 { -1.0 } else { hi };
+    return lo;
+}
+
+pub fn scaled_rmw_sum(table: &[i16; 8], acc: &mut [i32; 4], idx: i32) -> i32 {
+    let s: i32 = table[idx & 7] as i32;
+    let slot: i32 = idx & 3;
+    acc[slot] = acc[slot] + s;
+    return s;
+}
+
+pub fn sroa_unroll_mix(x: i32) -> i32 {
+    let mut o: [i32; 8] = [0; 8];
+    let mut i: u32 = 0;
+    while i < 8 {
+        o[i] = x + (i as i32);
+        i = i + 1;
+    }
+    let mut sum: i32 = 0;
+    let mut j: u32 = 0;
+    while j < 8 {
+        sum = sum + o[j];
+        j = j + 1;
+    }
+    return sum;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let mul_body = out
+        .asm_listing
+        .split("__aun_fn_0_dsp_mul_clamp:\n")
+        .nth(1)
+        .expect("dsp_mul_clamp")
+        .split(".size\t__aun_fn_0_dsp_mul_clamp")
+        .next()
+        .unwrap();
+    // 1. Fixed-point multiply is inlined (`r1_r0 = r0 * r1 (s)` + `r1_r0 >>>= 15`), zero helper call.
+    assert!(
+        mul_body.contains("r1_r0 = r0 * r1 (s)") && mul_body.contains("r1_r0 >>>= 15"),
+        "issue #438: expected inline mul64 + shift in dsp_mul_clamp:\n{mul_body}"
+    );
+    assert!(
+        !mul_body.contains("call __aun_mul64_shr_s"),
+        "issue #438: expected zero out-of-line mul64 call:\n{mul_body}"
+    );
+    // 2. Clamp uses branchless `smin`/`smax`.
+    assert!(
+        mul_body.contains("smin(") && mul_body.contains("smax("),
+        "issue #438: expected branchless smin/smax in dsp_mul_clamp:\n{mul_body}"
+    );
+
+    let rmw_body = out
+        .asm_listing
+        .split("__aun_fn_1_scaled_rmw_sum:\n")
+        .nth(1)
+        .expect("scaled_rmw_sum")
+        .split(".size\t__aun_fn_1_scaled_rmw_sum")
+        .next()
+        .unwrap();
+    // 3. Scaled halfword load `h[r...+r...<<1] (s)` and 32-bit RMW `[r...+0] += r...`.
+    assert!(
+        rmw_body.contains("h[") && rmw_body.contains("<<1] (s)"),
+        "issue #438: expected scaled halfword load in scaled_rmw_sum:\n{rmw_body}"
+    );
+    assert!(
+        rmw_body.contains("+0] += "),
+        "issue #438: expected 32-bit memory RMW `+=` in scaled_rmw_sum:\n{rmw_body}"
+    );
+
+    let sroa_body = out
+        .asm_listing
+        .split("__aun_fn_2_sroa_unroll_mix:\n")
+        .nth(1)
+        .expect("sroa_unroll_mix")
+        .split(".size\t__aun_fn_2_sroa_unroll_mix")
+        .next()
+        .unwrap();
+    // 4. Small local array `[i32; 8]` loops are unrolled (`+= 8`) and use 32-bit pointers
+    //    (zero 16-bit `.l (u)` pointer truncation).
+    assert!(
+        sroa_body.contains("+= 8"),
+        "issue #438: expected unrolled loop in sroa_unroll_mix:\n{sroa_body}"
+    );
+    assert!(
+        !sroa_body.contains(".l (u)"),
+        "issue #438: expected 32-bit pointers with no `.l (u)` truncation:\n{sroa_body}"
+    );
+
+    // 5. Verify exact execution on the pi32v2 VM.
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    // 1.5 (49152) * 0.5 (16384) = 0.75 (24576)
+    assert_eq!(vm.call("dsp_mul_clamp", &[ctx, 49152, 16384]) as i32, 24576);
+    // 2.0 (65536) * 2.0 (65536) = 4.0 (131072) -> clamped to 1.0 (32768)
+    assert_eq!(vm.call("dsp_mul_clamp", &[ctx, 65536, 65536]) as i32, 32768);
+    // -2.0 (-65536) * 2.0 (65536) = -4.0 (-131072) -> clamped to -1.0 (-32768)
+    assert_eq!(
+        vm.call("dsp_mul_clamp", &[ctx, (-65536i32) as u32, 65536]) as i32,
+        -32768
+    );
+
+    let mut tbl_bytes = Vec::new();
+    for v in [10i16, -20, 30, -40, 50, -60, 70, -80] {
+        tbl_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let tbl_addr = vm.alloc_host_buf(&tbl_bytes);
+    let acc_addr = vm.alloc_host_buf(&[0u8; 16]);
+    assert_eq!(
+        vm.call("scaled_rmw_sum", &[ctx, tbl_addr, acc_addr, 2]) as i32,
+        30
+    );
+    assert_eq!(
+        vm.call("scaled_rmw_sum", &[ctx, tbl_addr, acc_addr, 6]) as i32,
+        70
+    );
+    assert_eq!(vm.read_u32(acc_addr + 8) as i32, 100);
+
+    // sum_{i=0..8} (10 + i) = 80 + 28 = 108
+    assert_eq!(vm.call("sroa_unroll_mix", &[ctx, 10]) as i32, 108);
 }

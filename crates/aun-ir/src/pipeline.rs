@@ -178,7 +178,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
-                max_native_select_bytes: 0,
+                max_native_select_bytes: 4,
             },
             TargetArch::Wasm32 => TargetOptProfile {
                 opt_config: OptConfig::wasm32(),
@@ -303,6 +303,21 @@ where
 {
     let profile = arch.opt_profile();
     let mut prog = program.clone();
+    if prog.target.is_none() && arch == TargetArch::Pi32v2 {
+        prog.target = Some(crate::TargetDef {
+            name: "pi32v2".to_string(),
+            arch: "pi32v2".to_string(),
+            variant: Some("r3".to_string()),
+            spaces: Vec::new(),
+            stacks: Vec::new(),
+            bank_groups: Vec::new(),
+            interrupt_controllers: Vec::new(),
+            overlay_slots: Vec::new(),
+            on_swap_fn: None,
+            reserved_regs: Vec::new(),
+            allow_regs: Vec::new(),
+        });
+    }
 
     crate::bcd::retain_checks(&mut prog, |k| match k {
         CheckKind::Overflow => opts.check_overflow,
@@ -361,7 +376,14 @@ where
     crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
 
     if opts.release && profile.max_native_select_bytes > 0 {
-        crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
+        if arch == TargetArch::Pi32v2 {
+            crate::select::form_selects_with_ssa_repromote(
+                &mut prog,
+                profile.max_native_select_bytes,
+            );
+        } else {
+            crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
+        }
     }
 
     post_loop_hook(&mut prog);

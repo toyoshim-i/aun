@@ -393,7 +393,23 @@ impl Pi32v2Vm {
             self.r[1] = (res >> 32) as u32;
             return pc + 1;
         }
-        // `sp += imm` / `rX += imm`
+        // `smin(rD, rS)` / `smax(rD, rS)`
+        if let Some(args) = ins
+            .strip_prefix("smin(")
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| ins.strip_prefix("smax(").and_then(|s| s.strip_suffix(')')))
+        {
+            let is_min = ins.starts_with("smin(");
+            let (d_str, s_str) = args
+                .split_once(',')
+                .unwrap_or_else(|| panic!("bad smin/smax `{ins}`"));
+            let d = parse_reg(d_str.trim()).unwrap_or_else(|| panic!("bad dst `{d_str}`"));
+            let a = self.r[d] as i32;
+            let b = self.eval_operand(s_str.trim()) as i32;
+            self.r[d] = (if is_min { a.min(b) } else { a.max(b) }) as u32;
+            return pc + 1;
+        }
+        // `sp += imm` / `rX += imm` / `[addr] += rV`
         if let Some((lhs, rhs)) = ins.split_once(" += ") {
             let lhs = lhs.trim();
             let rhs = rhs.trim();
@@ -402,6 +418,10 @@ impl Pi32v2Vm {
                 self.sp = self.sp.wrapping_add(v);
             } else if let Some(r) = parse_reg(lhs) {
                 self.r[r] = self.r[r].wrapping_add(v);
+            } else if let Some(inner) = lhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let addr = self.eval_addr(inner);
+                let cur = self.read_u32(addr);
+                self.write_u32(addr, cur.wrapping_add(v));
             } else {
                 panic!("unsupported += `{ins}`");
             }
@@ -547,7 +567,13 @@ impl Pi32v2Vm {
         }
         if let Some((base, off)) = s.split_once('+') {
             let b = self.eval_operand(base.trim());
-            let o = self.eval_operand(off.trim());
+            let o = if let Some((idx, sh)) = off.trim().split_once("<<") {
+                let iv = self.eval_operand(idx.trim());
+                let sv = parse_u32(sh.trim()) & 31;
+                iv.wrapping_shl(sv)
+            } else {
+                self.eval_operand(off.trim())
+            };
             return b.wrapping_add(o);
         }
         self.eval_operand(s)
