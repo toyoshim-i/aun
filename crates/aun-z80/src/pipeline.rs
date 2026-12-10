@@ -189,6 +189,7 @@ fn prepare_z80_mir<'a>(
     program: &IrProgram,
     opts: &CompileOptions,
     external_asms: &'a [ExternalAsm],
+    is_whole_program_bin: bool,
 ) -> Result<(aun_ir::pipeline::PreparedIr, HashSet<&'a str>), String> {
     validate_fixed32_arithmetic(program)?;
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
@@ -235,8 +236,16 @@ fn prepare_z80_mir<'a>(
             }
         }
     }
+    let excluded_for_hook = prep.excluded_private_fns.clone();
     let prepared =
         aun_ir::pipeline::prepare_with_hook(program, aun_ir::TargetArch::Z80, &prep, |prog| {
+            if is_whole_program_bin
+                && analysis::internalize_whole_program_pub_fns(prog, &excluded_for_hook)
+            {
+                let mut scfg = aun_ir::opt::OptConfig::for_target(prog.target.as_ref());
+                scfg.excluded_private_fns = excluded_for_hook.clone();
+                aun_ir::slice_params::split_slice_params(prog, &scfg);
+            }
             crate::loop_opt::optimize_z80_specific_mir(prog, is_release)
         });
     Ok((prepared, ext_idents))
@@ -247,7 +256,7 @@ pub fn collect_sdasz80_layout_equates(
     program: &IrProgram,
     opts: &CompileOptions,
 ) -> Result<Vec<(String, u16)>, String> {
-    let (opt_prog, _) = prepare_z80_mir(program, opts, &[])?;
+    let (opt_prog, _) = prepare_z80_mir(program, opts, &[], false)?;
     let analysis = analysis::ProgramAnalysis::analyze(&opt_prog);
     let layout = uchiguri::allocate_uchiguri_with_analysis(&opt_prog, &analysis, opts.ram_base)?;
     Ok(collect_asm_layout_equates(
@@ -352,7 +361,7 @@ pub fn compile_z80_sdasz80(
     mut opts: CompileOptions,
 ) -> Result<(String, u16, stack_depth::StackAnalysis), String> {
     opts.relocatable_ram = true;
-    let (opt_prog, _) = prepare_z80_mir(program, &opts, &[])?;
+    let (opt_prog, _) = prepare_z80_mir(program, &opts, &[], false)?;
     let program = &opt_prog;
     let analysis = analysis::ProgramAnalysis::analyze(program);
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
@@ -913,7 +922,7 @@ pub fn compile_z80_with_external_asms(
         ));
     }
     let ovl_align = opts.overlay_load_align.max(1);
-    let (opt_prog, ext_idents) = prepare_z80_mir(program, &opts, external_asms)?;
+    let (opt_prog, ext_idents) = prepare_z80_mir(program, &opts, external_asms, true)?;
     let program = &opt_prog;
 
     let mut plan = overlay::partition_program(program, external_asms)?;

@@ -863,16 +863,20 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             }
         }
 
-        // Pattern 7 (#325.3): `ld a, r; ld (hl), a` -> `ld (hl), r` for `r in {b,c,d,e}`
-        // when `A` is dead afterward.
+        // Pattern 7 (#325.3, #401.3): `ld a, r; ld (hl)|(ix±d)|(iy±d), a` -> `ld (dst), r`
+        // for `r in {b,c,d,e}` (and `h,l` when dst is `(ix±d)`/`(iy±d)`) when `A` is dead afterward.
         if i + 1 < n
             && let Some(("a", r)) = parse_ld_pair(&out[i])
-            && matches!(r, "b" | "c" | "d" | "e")
-            && let Some(("(hl)", "a")) = parse_ld_pair(&out[i + 1])
+            && is_gpr8(r)
+            && let Some((mem_dst, "a")) = parse_ld_pair(&out[i + 1])
+            && (mem_dst == "(hl)" && matches!(r, "b" | "c" | "d" | "e")
+                || ((mem_dst.starts_with("(ix ") || mem_dst.starts_with("(iy "))
+                    && mem_dst.ends_with(')')))
             && is_reg8_dead_forward(&out, i + 2, "a")
         {
             let r_s = r.to_string();
-            out[i] = format!("    ld (hl), {r_s}");
+            let dst_s = mem_dst.to_string();
+            out[i] = format!("    ld {dst_s}, {r_s}");
             out[i + 1] = DELETED_LINE.to_string();
             changed = true;
             i += 2;
@@ -1097,6 +1101,44 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             }
         }
 
+        // Pattern 15 (#403.2): Drop useless `push hl; <1..=8 insns not touching hl/sp/cf>; pop hl` (-2 B).
+        if is_trimmed_inst(&out[i], "push hl") {
+            let mut pop_idx: Option<usize> = None;
+            let mut k = i + 1;
+            let mut steps = 0usize;
+            while k < n && steps < 8 {
+                if out[k] == DELETED_LINE {
+                    k += 1;
+                    continue;
+                }
+                let tk = out[k].split(';').next().unwrap_or("").trim();
+                if tk.is_empty() {
+                    k += 1;
+                    continue;
+                }
+                if tk == "pop hl" {
+                    pop_idx = Some(k);
+                    break;
+                }
+                if line_touches_hl_or_barrier(tk)
+                    || tk.starts_with("push ")
+                    || tk.starts_with("pop ")
+                    || tk.contains("sp")
+                {
+                    break;
+                }
+                steps += 1;
+                k += 1;
+            }
+            if let Some(pidx) = pop_idx {
+                out[i] = DELETED_LINE.to_string();
+                out[pidx] = DELETED_LINE.to_string();
+                changed = true;
+                i += 1;
+                continue;
+            }
+        }
+
         i += 1;
     }
 
@@ -1301,9 +1343,10 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         zi += 1;
     }
 
-    // Pattern 14 (#394): Reuse `HL` via `inc hl` (-9 to -10 B) when consecutive static/fixed
-    // base+index calculations compute `base + (idx + k)` and `base + (idx + k + 1)`.
-    let mut hl_idx: Option<(String, String, u8)> = None;
+    // Pattern 14 (#394, #403.1): Reuse `HL` via `inc hl` / `inc l` when consecutive static/fixed
+    // or `#[align(256)]` page-aligned base+index calculations compute `base + (idx + k)` and
+    // `base + (idx + k + 1)`.
+    let mut hl_idx: Option<(String, String, u8, bool)> = None; // (base_key, idx_src, off, is_page_aligned)
     let mut hi = 0usize;
     while hi < n {
         if out[hi] == DELETED_LINE {
@@ -1315,29 +1358,33 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             hi += 1;
             continue;
         }
-        // Try matching 5- or 6-instruction `ld a, <idx>; [add a, K | inc a]; ld l, a; ld h, 0x00; ld de, <base>; add hl, de`.
         if let Some(("a", idx_src)) = parse_ld_pair(&out[hi])
-            && is_gpr8(idx_src)
+            && (is_gpr8(idx_src) || parse_static_addr_mem(idx_src).is_some())
         {
             let mut next_k = hi + 1;
             let mut off = 0u8;
-            let mut has_off_inst = false;
-            if next_k < n && out[next_k] != DELETED_LINE {
+            let mut inc_count = 0u8;
+            while next_k < n && out[next_k] != DELETED_LINE && inc_count < 3 {
                 let tn = out[next_k].split(';').next().unwrap_or("").trim();
                 if tn == "inc a" {
-                    off = 1;
-                    has_off_inst = true;
+                    off = off.wrapping_add(1);
+                    inc_count += 1;
                     next_k += 1;
-                } else if let Some(imm_s) = tn.strip_prefix("add a,")
+                } else if inc_count == 0
+                    && let Some(imm_s) = tn.strip_prefix("add a,")
                     && let Some((v, _)) = parse_u8_imm(imm_s.trim())
                 {
                     off = v;
-                    has_off_inst = true;
                     next_k += 1;
+                    break;
+                } else {
+                    break;
                 }
             }
+            // Variant A (#394): `ld l, a; ld h, 0x00; ld de, <base>; add hl, de` (GPR idx only).
             let seq_end = next_k + 4;
-            if seq_end <= n
+            if is_gpr8(idx_src)
+                && seq_end <= n
                 && (next_k..seq_end).all(|k| out[k] != DELETED_LINE)
                 && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
                 && let Some(("h", h_imm)) = parse_ld_pair(&out[next_k + 1])
@@ -1348,10 +1395,11 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             {
                 let idx_s = idx_src.to_string();
                 let base_s = base_expr.to_string();
-                if let Some((ref prev_base, ref prev_idx, prev_off)) = hl_idx
+                if let Some((ref prev_base, ref prev_idx, prev_off, false)) = hl_idx
                     && prev_base == &base_s
                     && prev_idx == &idx_s
-                    && off == prev_off.wrapping_add(1)
+                    && prev_off < 255
+                    && off == prev_off + 1
                     && is_reg8_dead_forward(&out, seq_end, "a")
                     && is_reg8_dead_forward(&out, seq_end, "d")
                     && is_reg8_dead_forward(&out, seq_end, "e")
@@ -1360,19 +1408,48 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
                     for slot in &mut out[hi + 1..seq_end] {
                         *slot = DELETED_LINE.to_string();
                     }
-                    hl_idx = Some((base_s, idx_s, off));
+                    hl_idx = Some((base_s, idx_s, off, false));
                     changed = true;
                     hi = seq_end;
                     continue;
                 }
-                let _ = has_off_inst;
-                hl_idx = Some((base_s, idx_s, off));
+                hl_idx = Some((base_s, idx_s, off, false));
                 hi = seq_end;
+                continue;
+            }
+            // Variant B (#403.1): `#[align(256)]` page-aligned `ld l, a; ld h, <HI>` (`HI != 0`).
+            let page_end = next_k + 2;
+            if page_end <= n
+                && (next_k..page_end).all(|k| out[k] != DELETED_LINE)
+                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
+                && let Some(("h", h_imm)) = parse_ld_pair(&out[next_k + 1])
+                && parse_u8_imm(h_imm).is_some_and(|(v, _)| v != 0)
+            {
+                let idx_s = idx_src.to_string();
+                let base_s = format!("PAGE:{h_imm}");
+                if let Some((ref prev_base, ref prev_idx, prev_off, true)) = hl_idx
+                    && prev_base == &base_s
+                    && prev_idx == &idx_s
+                    && prev_off < 255
+                    && off == prev_off + 1
+                    && is_reg8_dead_forward(&out, page_end, "a")
+                {
+                    out[hi] = "    inc l".to_string();
+                    for slot in &mut out[hi + 1..page_end] {
+                        *slot = DELETED_LINE.to_string();
+                    }
+                    hl_idx = Some((base_s, idx_s, off, true));
+                    changed = true;
+                    hi = page_end;
+                    continue;
+                }
+                hl_idx = Some((base_s, idx_s, off, true));
+                hi = page_end;
                 continue;
             }
         }
         // Invalidate `hl_idx` if `HL` or `idx_src` is clobbered, or at any control-flow barrier.
-        if let Some((_, ref idx_s, _)) = hl_idx {
+        if let Some((_, ref idx_s, _, _)) = hl_idx {
             let kills_hl = line_touches_hl_or_barrier(th)
                 && !matches!(
                     parse_ld_pair(&out[hi]),
@@ -2070,6 +2147,55 @@ hud_test:
         assert!(
             !opt.contains("or d") && !opt.contains("ld d, a"),
             "issue #397.3: expected known-zero or d and dead ld d, a removed:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues401_and_403_ix_store_page_aligned_inc_l_and_push_pop_hl() {
+        let asm = "\
+hud_draw_relics_row:
+    ; #401.3: ld a, b; ld (ix + 1), a -> ld (ix + 1), b
+    ld a, b
+    ld (ix + 1), a
+    ; #403.1: page-aligned 0xF100 array
+    ld a, (__aun_ram + 601)
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 0)
+    ld (hl), a
+    ld a, (__aun_ram + 601)
+    inc a
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 1)
+    ld (hl), a
+    ld a, (__aun_ram + 601)
+    inc a
+    inc a
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 2)
+    ld (hl), a
+    ; #403.2: redundant save/restore around bc/d loads
+    push hl
+    ld bc, 0x0000
+    ld d, 0x00
+    pop hl
+    ret ; @live=h,l
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("ld (ix + 1), b"),
+            "issue #401.3: expected ld (ix + 1), b:\n{opt}"
+        );
+        assert_eq!(
+            opt.matches("inc l").count(),
+            2,
+            "issue #403.1: expected two `inc l` steps for page-aligned array:\n{opt}"
+        );
+        assert!(
+            !opt.contains("push hl") && !opt.contains("pop hl"),
+            "issue #403.2: expected useless push hl / pop hl removed:\n{opt}"
         );
     }
 }

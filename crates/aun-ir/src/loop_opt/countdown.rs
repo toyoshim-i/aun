@@ -6,6 +6,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Rotates top-tested natural loops whose header contains only pure compare instructions
 /// into bottom-tested do-while form by cloning the exit test into the single latch.
 pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
+    rotate_counted_loops_with_options(func, false)
+}
+
+/// Size-aware variant of [`rotate_counted_loops`]: when `size_mode` is `true`, skips
+/// duplicating 16/32-bit header comparisons unless the pre-header guard is statically
+/// known to enter the loop (`entry_ok`, #402).
+pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -421,7 +428,7 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
             }
             if let Some(IrInst::BinOp {
                 dst,
-                op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le),
+                op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::Ne),
                 ty: IrType::Int(IntType::U8 | IntType::U16),
                 lhs,
                 rhs,
@@ -432,15 +439,28 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
                 && let Some(bound) = consts.get(rhs).copied()
                 && let Some(init) = find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts)
             {
-                entry_ok = if *cmp_op == IrBinOp::Lt {
-                    init >= 0 && init < bound
-                } else {
-                    init >= 0 && init <= bound
+                entry_ok = match *cmp_op {
+                    IrBinOp::Lt => init >= 0 && init < bound,
+                    IrBinOp::Le => init >= 0 && init <= bound,
+                    IrBinOp::Gt => init >= 0 && init > bound,
+                    IrBinOp::Ge => init >= 0 && init >= bound,
+                    IrBinOp::Ne => init != bound,
+                    _ => false,
                 };
             }
         }
+        // Under `--opt=size` (#402), avoid duplicating 16/32-bit header comparisons when
+        // the pre-header guard cannot be statically eliminated (`!entry_ok`).
+        let is_wide_cmp = matches!(
+            hdr_insts.last(),
+            Some(IrInst::BinOp {
+                ty: IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32),
+                ..
+            })
+        );
         let should_rotate = !hdr_nonconst_used_outside
-            && ((!hdr_any_used_outside && entry_ok) || (hdr_insts.len() <= 3 && body.len() <= 3));
+            && ((!hdr_any_used_outside && entry_ok)
+                || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp)));
         if !should_rotate {
             continue;
         }

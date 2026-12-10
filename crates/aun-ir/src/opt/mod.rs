@@ -496,6 +496,159 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
     }
 }
 
+/// Folds pure 2-arm `if cond { 1 } else { 0 }` (and `{ 0 } else { 1 }`) SSA diamonds into
+/// `Cast(cond: Bool -> Int)` (with `UnOp::Not` when inverted), eliminating branch + constant
+/// materialization on every ISA (#401).
+fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
+    let cfg = crate::cfg::Cfg::build(func);
+    let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
+    for (i, bb) in func.blocks.iter().enumerate() {
+        id_to_idx.insert(bb.id, i);
+    }
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+        }
+    }
+
+    let mut any_changed = false;
+    let mut dead_arms: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
+    for ci in 0..func.blocks.len() {
+        let cond_id = func.blocks[ci].id;
+        if dead_arms.contains(&cond_id) {
+            continue;
+        }
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[ci].term
+        else {
+            continue;
+        };
+        if then_bb == else_bb || dead_arms.contains(&then_bb) || dead_arms.contains(&else_bb) {
+            continue;
+        }
+        let (Some(&ti), Some(&ei)) = (id_to_idx.get(&then_bb), id_to_idx.get(&else_bb)) else {
+            continue;
+        };
+        if cfg.reachable_preds(then_bb) != [cond_id] || cfg.reachable_preds(else_bb) != [cond_id] {
+            continue;
+        }
+        let (&Terminator::Goto(t_tgt), &Terminator::Goto(e_tgt)) =
+            (&func.blocks[ti].term, &func.blocks[ei].term)
+        else {
+            continue;
+        };
+        if t_tgt != e_tgt {
+            continue;
+        }
+        let merge_id = t_tgt;
+        let Some(&mi) = id_to_idx.get(&merge_id) else {
+            continue;
+        };
+        let m_preds = cfg.reachable_preds(merge_id);
+        if m_preds.len() != 2 || !m_preds.contains(&then_bb) || !m_preds.contains(&else_bb) {
+            continue;
+        }
+        // Arms may only contain `ConstInt` definitions.
+        let arm_only_consts = |bi: usize| {
+            func.blocks[bi]
+                .insts
+                .iter()
+                .all(|i| matches!(i, IrInst::ConstInt { .. }))
+        };
+        if !arm_only_consts(ti) || !arm_only_consts(ei) {
+            continue;
+        }
+        // Every Phi in `merge_bb` must be an integer `0`/`1` (or `1`/`0`) select.
+        let phi_count = func.blocks[mi]
+            .insts
+            .iter()
+            .take_while(|i| matches!(i, IrInst::Phi { .. }))
+            .count();
+        if phi_count == 0 {
+            continue;
+        }
+        let mut replacements: Vec<(ValueId, IrType, bool)> = Vec::with_capacity(phi_count);
+        let mut all_ok = true;
+        for inst in &func.blocks[mi].insts[..phi_count] {
+            let IrInst::Phi {
+                dst, ty, incoming, ..
+            } = inst
+            else {
+                all_ok = false;
+                break;
+            };
+            if !matches!(ty, IrType::Int(_)) {
+                all_ok = false;
+                break;
+            }
+            let tv = incoming
+                .iter()
+                .find(|&&(p, _)| p == then_bb)
+                .map(|&(_, v)| v);
+            let ev = incoming
+                .iter()
+                .find(|&&(p, _)| p == else_bb)
+                .map(|&(_, v)| v);
+            match (
+                tv.and_then(|v| const_ints.get(&v).copied()),
+                ev.and_then(|v| const_ints.get(&v).copied()),
+            ) {
+                (Some(1), Some(0)) => replacements.push((*dst, ty.clone(), false)),
+                (Some(0), Some(1)) => replacements.push((*dst, ty.clone(), true)),
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+
+        let mut next_val = func.next_val;
+        let mut new_insts = Vec::with_capacity(replacements.len() * 2);
+        for (dst, ty, inverted) in replacements {
+            let src_bool = if inverted {
+                let nv = next_val;
+                next_val += 1;
+                new_insts.push(IrInst::UnOp {
+                    dst: nv,
+                    op: IrUnOp::Not,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Bool,
+                    val: cond,
+                    site_id: 0,
+                });
+                nv
+            } else {
+                cond
+            };
+            new_insts.push(IrInst::Cast {
+                dst,
+                val: src_bool,
+                from_ty: IrType::Bool,
+                to_ty: ty,
+            });
+        }
+        func.next_val = next_val;
+        func.blocks[mi].insts.splice(0..phi_count, new_insts);
+        func.blocks[ci].term = Terminator::Goto(merge_id);
+        dead_arms.insert(then_bb);
+        dead_arms.insert(else_bb);
+        any_changed = true;
+    }
+    if any_changed {
+        func.blocks.retain(|b| !dead_arms.contains(&b.id));
+    }
+    any_changed
+}
+
 /// Promotes promotable locals to Pruned SSA, runs SCCP + GVN + LICM + OSR + DCE to
 /// fixed point, and destructs SSA form back to non-`Phi` MIR.
 pub fn optimize_function_ssa(func: &mut IrFunction) {
@@ -513,6 +666,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::sccp::sccp(func);
         changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
         changed |= thread_phi_branches(func);
+        changed |= fold_bool_select_diamonds(func);
         changed |= narrow_index_addr_u8_casts(func);
         changed |= crate::gvn::gvn(func);
         changed |= forward_memory_loads(func, cfg.data_layout);

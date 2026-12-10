@@ -363,3 +363,104 @@ fn issues394_and_355_strided_and_decrementing_osr_and_compact_bcd_loop() {
         "issue #355: digits_lsd() should use single __bcd_idx instead of 4 spilled iterator locals"
     );
 }
+
+#[test]
+fn issues401_402_404_405_ir_and_z80_fixes() {
+    let src = r#"
+        static mut DIGITS: [u8; 9] = [0; 9];
+
+        #[inline(never)]
+        pub fn bool_to_u8(x: u8) -> u8 {
+            let b: bool = (x & 0x04u8) != 0u8;
+            if b { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        pub fn predec_fill() {
+            let mut k: u8 = 4u8;
+            while k > 0u8 {
+                k = k -% 1u8;
+                DIGITS[k] = 0x20u8;
+            }
+        }
+
+        #[inline(never)]
+        pub fn flush4(a: u8, b: u8, c: u8, d: u8) -> u8 {
+            a +% b +% c +% d
+        }
+
+        pub fn main() -> u8 {
+            predec_fill();
+            let v: u8 = bool_to_u8(4u8);
+            flush4(v, 1u8, 2u8, 3u8) +% flush4(v, 4u8, 5u8, 6u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+        .expect("compile_z80");
+    let bool_start = out.asm_listing.find("bool_to_u8:").unwrap();
+    let bool_end = out.asm_listing[bool_start..]
+        .find("\npredec_fill:")
+        .map(|o| bool_start + o)
+        .unwrap();
+    let bool_asm = &out.asm_listing[bool_start..bool_end];
+    assert!(
+        !bool_asm.contains("ld b, 0x01"),
+        "issue #401: expected bool_to_u8 without redundant branch/1/0 materialization:\n{bool_asm}"
+    );
+    let pre_start = out.asm_listing.find("predec_fill:").unwrap();
+    let pre_end = out.asm_listing[pre_start..]
+        .find("\nflush4:")
+        .map(|o| pre_start + o)
+        .unwrap();
+    let pre_asm = &out.asm_listing[pre_start..pre_end];
+    assert!(
+        !pre_asm.contains("jr z,") && !pre_asm.contains("jp z,"),
+        "issue #402: expected dead k=4 > 0 pre-header guard eliminated:\n{pre_asm}"
+    );
+
+    let ov_src = r#"
+        machine Game {
+            state Boot {}
+            #[overlay(OvSlot)]
+            state Stage {}
+        }
+
+        #[overlay(Game::Stage)]
+        const S5_DATA: [u8; 4] = [1, 2, 3, 4];
+
+        #[overlay(Game::Stage)]
+        #[naked]
+        fn draw_naked() clobbers(D, E) {
+            unsafe {
+                asm!(
+                    "ld de, {S5_DATA}",
+                    "ret",
+                );
+            }
+        }
+
+        pub fn main() {}
+    "#;
+    let ov_prog = aun_front::compile_str(0, ov_src).expect("ov front");
+    let g = ov_prog
+        .globals
+        .iter()
+        .find(|g| g.name == "S5_DATA")
+        .expect("S5_DATA");
+    assert!(
+        g.owner_state.is_some(),
+        "issue #405: #[overlay(Game::Stage)] const must record owner_state"
+    );
+    let part = aun_ir::overlay::partition_program(&ov_prog, &[]).expect("partition_program");
+    let gid = ov_prog
+        .globals
+        .iter()
+        .position(|g| g.name == "S5_DATA")
+        .unwrap();
+    assert_ne!(
+        part.rom_global_owner[gid],
+        aun_ir::overlay::OverlayOwner::Resident,
+        "issue #405: S5_DATA must be placed in Game::Stage overlay, not Resident"
+    );
+}

@@ -1079,6 +1079,12 @@ impl Checker {
                     ) {
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
                             let export_name = self.parse_export_name(&c.attrs, "const");
+                            let owner_state = c
+                                .attrs
+                                .iter()
+                                .find(|a| a.name == "overlay")
+                                .and_then(|a| a.args.first().map(String::as_str))
+                                .and_then(|arg| self.resolve_overlay_owner_state(arg, c.span));
                             let id = self.program.globals.len() as u32;
                             self.global_ids
                                 .insert(c.name.clone(), (id, ty.clone(), false));
@@ -1094,7 +1100,7 @@ impl Checker {
                                 align: 1,
                                 soa: false,
                                 space: None,
-                                owner_state: None,
+                                owner_state,
                                 owned_by_irq: None,
                                 export_name,
                                 zero_on_enter: false,
@@ -1223,6 +1229,12 @@ impl Checker {
                         storage_ty = bty;
                         storage_init = binit;
                     }
+                    let owner_state = st
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "overlay")
+                        .and_then(|a| a.args.first().map(String::as_str))
+                        .and_then(|arg| self.resolve_overlay_owner_state(arg, st.span));
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty: storage_ty,
@@ -1235,7 +1247,7 @@ impl Checker {
                         align,
                         soa,
                         space: effective_space.clone(),
-                        owner_state: None,
+                        owner_state,
                         owned_by_irq: owned_by_irq.clone(),
                         export_name,
                         zero_on_enter: false,

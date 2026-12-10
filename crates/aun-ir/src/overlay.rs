@@ -607,8 +607,36 @@ pub fn partition_program(
         }
     }
 
-    // 6. Partition ROM constants / strings by LCA across referencing functions.
+    // 6. Partition ROM constants / strings by explicit `#[overlay(State)]` owner and LCA across
+    //    referencing functions (including `asm!("{CONST}")` symbol references, #405).
     let mut rom_global_owner_opt: Vec<Option<OverlayOwner>> = vec![None; program.globals.len()];
+    let mut rom_sym_to_gid: HashMap<&str, usize> = HashMap::new();
+    for (gid, g) in program.globals.iter().enumerate() {
+        if g.in_rom && !g.is_extern {
+            if let Some((mid, sid)) = g.owner_state {
+                let b = to_boundary_owner(program, Some((mid, sid)));
+                if b != OverlayOwner::Resident {
+                    rom_global_owner_opt[gid] = Some(b);
+                }
+            }
+            rom_sym_to_gid.insert(g.name.as_str(), gid);
+            if let Some(ref exp) = g.export_name {
+                rom_sym_to_gid.insert(exp.as_str(), gid);
+            }
+        }
+    }
+    let mut record_rom_ref = |gid: usize, u_owner: OverlayOwner| {
+        if gid < program.globals.len()
+            && program.globals[gid].in_rom
+            && !program.globals[gid].is_extern
+        {
+            let next = match rom_global_owner_opt[gid] {
+                None => u_owner,
+                Some(prev) => owner_lca(program, prev, u_owner),
+            };
+            rom_global_owner_opt[gid] = Some(next);
+        }
+    };
     for (u, f) in program.functions.iter().enumerate() {
         if f.is_test || f.blocks.is_empty() {
             continue;
@@ -616,18 +644,19 @@ pub fn partition_program(
         let u_owner = fn_owner[u];
         for bb in &f.blocks {
             for inst in &bb.insts {
-                if let IrInst::AddrGlobal { global, .. } = inst {
-                    let gid = *global as usize;
-                    if gid < program.globals.len()
-                        && program.globals[gid].in_rom
-                        && !program.globals[gid].is_extern
-                    {
-                        let next = match rom_global_owner_opt[gid] {
-                            None => u_owner,
-                            Some(prev) => owner_lca(program, prev, u_owner),
-                        };
-                        rom_global_owner_opt[gid] = Some(next);
+                match inst {
+                    IrInst::AddrGlobal { global, .. } => {
+                        record_rom_ref(*global as usize, u_owner);
                     }
+                    IrInst::InlineAsm { template, .. } if !rom_sym_to_gid.is_empty() => {
+                        for tok in template.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        {
+                            if let Some(&gid) = rom_sym_to_gid.get(tok) {
+                                record_rom_ref(gid, u_owner);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

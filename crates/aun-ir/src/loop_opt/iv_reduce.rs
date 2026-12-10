@@ -784,9 +784,10 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             }
         };
 
-        // Map SSA index values in `body` -> `(iv_slot, const_elem_offset)` so unrolled accesses
-        // like `buf[i]`, `buf[i + 1]`, ..., `buf[i + 4]` share one running pointer (#359).
-        let mut val_iv: HashMap<ValueId, (SlotId, u16)> = HashMap::new();
+        // Map SSA index values in `body` -> `(iv_slot, const_elem_offset, after_latch_store)` so
+        // unrolled accesses (`buf[i]`, `buf[i + 1]`, #359) and pre-decrementing loops
+        // (`while k > 0 { k -= 1; arr[k] = ... }`, #402) share one running pointer.
+        let mut val_iv: HashMap<ValueId, (SlotId, u16, bool)> = HashMap::new();
         for &bid in &body {
             let Some(&bi) = bb_idx_map.get(&bid) else {
                 continue;
@@ -794,9 +795,19 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
             for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
                 match inst {
                     IrInst::LoadLocal { dst, slot, .. } if iv_candidates.contains_key(slot) => {
-                        let (latch_store_ii, _) = iv_candidates[slot];
+                        let (latch_store_ii, step) = iv_candidates[slot];
                         if bid != latch || ii < latch_store_ii {
-                            val_iv.insert(*dst, (*slot, 0));
+                            val_iv.insert(*dst, (*slot, 0, false));
+                        } else if step == -1 && body.len() == 2 && ii > latch_store_ii {
+                            val_iv.insert(*dst, (*slot, 0, true));
+                        }
+                    }
+                    IrInst::StoreLocal { slot, val, .. }
+                        if bid == latch && body.len() == 2 && iv_candidates.contains_key(slot) =>
+                    {
+                        let (latch_store_ii, step) = iv_candidates[slot];
+                        if ii == latch_store_ii && step == -1 {
+                            val_iv.insert(*val, (*slot, 0, true));
                         }
                     }
                     IrInst::Cast {
@@ -816,9 +827,9 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         rhs,
                         ..
                     } if pointer_bytes >= 4 || is_release => {
-                        let pair = if let Some(&(slot, 0)) = val_iv.get(lhs) {
+                        let pair = if let Some(&(slot, 0, false)) = val_iv.get(lhs) {
                             consts.get(rhs).copied().map(|k| (slot, k))
-                        } else if let Some(&(slot, 0)) = val_iv.get(rhs) {
+                        } else if let Some(&(slot, 0, false)) = val_iv.get(rhs) {
                             consts.get(lhs).copied().map(|k| (slot, k))
                         } else {
                             None
@@ -829,7 +840,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         {
                             let (latch_store_ii, _) = iv_candidates[&slot];
                             if bid != latch || ii < latch_store_ii {
-                                val_iv.insert(*dst, (slot, k as u16));
+                                val_iv.insert(*dst, (slot, k as u16, false));
                             }
                         }
                     }
@@ -855,7 +866,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                 } = inst
                     && *elem_size >= 1
                 {
-                    let Some(&(iv_slot, idx_off)) = val_iv.get(index) else {
+                    let Some(&(iv_slot, idx_off, after_store)) = val_iv.get(index) else {
                         continue;
                     };
                     let Some(idx_byte_disp) = idx_off.checked_mul(*elem_size) else {
@@ -865,7 +876,8 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         continue;
                     }
                     let (latch_store_ii, step) = iv_candidates[&iv_slot];
-                    if bid == latch && ii >= latch_store_ii {
+                    let site_after_store = bid == latch && ii > latch_store_ii;
+                    if site_after_store != after_store || (bid == latch && ii == latch_store_ii) {
                         continue;
                     }
                     // Peel constant `FieldAddr` offsets (`<= 127` bytes so they fit Z80 `(ix+d)`)

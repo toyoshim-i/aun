@@ -145,6 +145,7 @@ pub fn optimize_mir_loops_with_policy(
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
+    let size_mode = program.opt_goal == OptGoal::Size;
     for func in &mut program.functions {
         if func.blocks.is_empty() {
             continue;
@@ -171,7 +172,7 @@ pub fn optimize_mir_loops_with_policy(
             sink_cold_loads_with_context(func, structs, machines, globals);
         }
         if policy.rotate_counted_loops {
-            rotate_counted_loops(func);
+            rotate_counted_loops_with_options(func, size_mode);
         }
         if policy.narrow_u16_to_u8 {
             narrow_u16_countdown_locals(func);
