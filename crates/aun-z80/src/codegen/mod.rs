@@ -180,6 +180,7 @@ pub(super) struct RuntimeNeeds {
     pub memzero: bool,
     pub memzero8: bool,
     pub mul8: bool,
+    pub mul16: bool,
     pub mul32: bool,
     pub mulu16_32: bool,
     pub muls16_32: bool,
@@ -209,9 +210,51 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub shared_muls: &'a BTreeSet<u16>,
     pub use_cmp_s16_helper: bool,
     pub use_memzero_helper: bool,
+    pub use_mul16_helper: bool,
     pub plan: &'a OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,
     pub pass1_placeholders: bool,
+}
+
+fn count_size_mul16_sites(program: &IrProgram) -> usize {
+    let mut sites = 0usize;
+    for f in &program.functions {
+        if f.is_test
+            || f.blocks.is_empty()
+            || program.fn_opt_goal(f.id) != aun_ir::OptGoal::Size
+            || f.cycle_budget.is_some()
+        {
+            continue;
+        }
+        let consts: HashSet<ValueId> = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|inst| match inst {
+                IrInst::ConstInt { dst, .. } => Some(*dst),
+                _ => None,
+            })
+            .collect();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let IrInst::BinOp {
+                    op: IrBinOp::Mul,
+                    mode,
+                    ty: IrType::Int(IntType::U16 | IntType::I16),
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                    && *mode != ArithMode::Saturating
+                    && !consts.contains(lhs)
+                    && !consts.contains(rhs)
+                {
+                    sites += 1;
+                }
+            }
+        }
+    }
+    sites
 }
 
 fn count_size_memzero_sites(program: &IrProgram, layout: &RamLayout) -> (usize, usize) {
@@ -465,7 +508,7 @@ pub(super) struct EmitCtx<'a> {
     pub ix_val_loads: HashMap<ValueId, (i8, u16)>,
     pub iy_addrs: HashMap<ValueId, i8>,
     pub iy_bb_ptr_target: Option<ValueId>,
-    pub aligned256_addrs: HashMap<ValueId, (u8, ValueId)>,
+    pub aligned256_addrs: HashMap<ValueId, (u8, u8, ValueId)>,
     pub val_in_reg: HashMap<ValueId, RegLoc>,
     pub shift_cse: HashMap<(u16, bool, bool), (u8, u16)>,
     pub index_cse: HashMap<(String, IndexKey, u16), u16>,
@@ -480,6 +523,7 @@ pub(super) struct EmitCtx<'a> {
     pub cur_bb_inst_len: usize,
     pub use_cmp_s16_helper: bool,
     pub use_memzero_helper: bool,
+    pub use_mul16_helper: bool,
     pub tail_jumped_trampoline: bool,
     pub tail_cold_stubs: LirEmission,
     pub runtime_needs: &'a mut RuntimeNeeds,
@@ -1239,6 +1283,7 @@ pub fn emit_z80_lir_with_overlays(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1247,6 +1292,7 @@ pub fn emit_z80_lir_with_overlays(
         shared_muls: &shared_muls,
         use_cmp_s16_helper,
         use_memzero_helper,
+        use_mul16_helper,
         plan,
         resolved_overlay_syms,
         pass1_placeholders,
@@ -1332,6 +1378,9 @@ pub fn emit_z80_lir_with_overlays(
     }
     if runtime_needs.mul8 {
         runtime::emit_mul8_helper(&mut asm);
+    }
+    if runtime_needs.mul16 || (use_mul16_helper && !plan.blobs.is_empty()) {
+        runtime::emit_mul16_helper(&mut asm);
     }
     if runtime_needs.mul32 {
         runtime::emit_mul32_helper(&mut asm);
@@ -1721,6 +1770,7 @@ pub fn emit_overlay_blob_z80_lir(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1729,6 +1779,7 @@ pub fn emit_overlay_blob_z80_lir(
         shared_muls: &empty_muls,
         use_cmp_s16_helper,
         use_memzero_helper,
+        use_mul16_helper,
         plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -1833,6 +1884,9 @@ pub fn emit_overlay_blob_z80_lir(
     }
     if runtime_needs.mul8 && !visible_syms.contains_key("__aun_mul8") {
         runtime::emit_mul8_helper(&mut asm);
+    }
+    if runtime_needs.mul16 && !visible_syms.contains_key("__aun_mul16") {
+        runtime::emit_mul16_helper(&mut asm);
     }
     if runtime_needs.mul32 && !visible_syms.contains_key("__aun_mul32") {
         runtime::emit_mul32_helper(&mut asm);
@@ -2036,6 +2090,7 @@ pub fn emit_overlay_z80_lir(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -2044,6 +2099,7 @@ pub fn emit_overlay_z80_lir(
         shared_muls: &empty_muls,
         use_cmp_s16_helper,
         use_memzero_helper,
+        use_mul16_helper,
         plan: &plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -2073,6 +2129,9 @@ pub fn emit_overlay_z80_lir(
     }
     if runtime_needs.mul8 && !resident_symbols.contains_key("__aun_mul8") {
         runtime::emit_mul8_helper(&mut asm);
+    }
+    if runtime_needs.mul16 && !resident_symbols.contains_key("__aun_mul16") {
+        runtime::emit_mul16_helper(&mut asm);
     }
     if runtime_needs.mul32 && !resident_symbols.contains_key("__aun_mul32") {
         runtime::emit_mul32_helper(&mut asm);

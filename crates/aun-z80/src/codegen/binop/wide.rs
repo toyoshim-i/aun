@@ -655,6 +655,35 @@ impl<'a> EmitCtx<'a> {
             } else if let Some(&c) = self.const_vals.get(&lhs) {
                 self.emit_load_hl_from(rhs);
                 emit_mul_hl_const(c as u16, self.asm);
+            } else if self.use_mul16_helper {
+                // #423: outline non-constant 16-bit multiplies (`mul16` / `mul16x8`) to the
+                // shared 19-byte `__aun_mul16` helper under `--opt=size` (3 B/site vs 13–18 B).
+                self.emit_load_de_from(lhs);
+                self.emit_load_hl_from(rhs);
+                self.clear_hl_tracking();
+                self.val_in_reg.retain(|_, &mut vr| {
+                    !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        && !crate::regalloc::RegMask::DE.intersects(vr.mask())
+                });
+                self.runtime_needs.mul16 = true;
+                emit_inst!(self.asm, Call, b::symbol("__aun_mul16".to_string())).unwrap();
+            } else if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+                && self.func.cycle_budget.is_none()
+                && self.runtime_needs.mulu16_32
+            {
+                // #423: single-site `--opt=size` multiply when `__aun_mulu16_32` is already linked:
+                // reuse its low-16-bit `DE` result (6 B vs 13–18 B, 0 extra helper bytes).
+                self.emit_load_de_from(lhs);
+                self.emit_load_hl_from(rhs);
+                self.clear_hl_tracking();
+                self.val_in_reg.retain(|_, &mut vr| {
+                    !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        && !crate::regalloc::RegMask::DE.intersects(vr.mask())
+                });
+                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                emit_inst!(self.asm, Call, b::symbol("__aun_mulu16_32".to_string())).unwrap();
+                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
             } else if (self.possible_bits(lhs) & 0xFF00) == 0
                 || (self.possible_bits(rhs) & 0xFF00) == 0
             {

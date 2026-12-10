@@ -1827,6 +1827,9 @@ pub(super) fn emit_function(
         use_memzero_helper: env.use_memzero_helper
             && program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
             && func.cycle_budget.is_none(),
+        use_mul16_helper: env.use_mul16_helper
+            && program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
+            && func.cycle_budget.is_none(),
         tail_jumped_trampoline: false,
         tail_cold_stubs: LirEmission::new(),
         runtime_needs,

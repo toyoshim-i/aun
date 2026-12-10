@@ -2367,3 +2367,70 @@ keep_copy:
         "issue #250: `push iy; pop ix` must be preserved when `iy` is modified before `(ix + d)`:\n{got_neg}"
     );
 }
+
+#[test]
+fn issue424_mixed_width_spill_copy_and_u32_global_add_direct_store() {
+    // Part 1: mixed-width reused scratch slot (__aun_ram + 752 used as 16-bit in bb0 and 8-bit in bb1)
+    let mut priv_r = HashMap::new();
+    priv_r.insert("tvram_fn".to_string(), vec![(0xC200u16, 0xC320u16)]);
+    let mut sb_r = HashMap::new();
+    sb_r.insert("tvram_fn".to_string(), (0xC2F0u16, 0xC300u16));
+    let mixed_asm = [
+        "__aun_ram = 0xC000",
+        "tvram_fn:",
+        "tvram_fn_bb0:",
+        "    ld hl, (__aun_ram + 736)",
+        "    ld (__aun_ram + 752), hl",
+        "    call helper_fn",
+        "    ld hl, (__aun_ram + 752)",
+        "    ld (0xE000), hl",
+        "    jp tvram_fn_bb39",
+        "tvram_fn_bb39:",
+        "    ld a, (__aun_ram + 735)",
+        "    ld (__aun_ram + 752), a",
+        "    call helper_fn",
+        "    ld a, (__aun_ram + 752)",
+        "    ld (0xE002), a",
+        "    ret ; @live=",
+    ]
+    .join("\n");
+    let opt_mixed = super::optimize_asm_full(&mixed_asm, &priv_r, &sb_r, &HashSet::new());
+    assert!(
+        !opt_mixed.contains("__aun_ram + 752"),
+        "issue #424.1: mixed-width spill-to-spill copies into __aun_ram + 752 must be eliminated:\n{opt_mixed}"
+    );
+
+    // Part 2: u32 global add direct-stores to (0xF04F) / (0xF051) without __aun_ram + 572/574 round-trips
+    let mut priv_u32 = HashMap::new();
+    priv_u32.insert("add_score".to_string(), vec![(0xC200u16, 0xC260u16)]);
+    let mut sb_u32 = HashMap::new();
+    sb_u32.insert("add_score".to_string(), (0xC23Cu16, 0xC244u16));
+    let u32_asm = [
+        "__aun_ram = 0xC000",
+        "add_score:",
+        "    ld hl, (0xF04F)",
+        "    ld de, (__aun_ram + 580)",
+        "    add hl, de",
+        "    ld (__aun_ram + 572), hl",
+        "    ld hl, (0xF051)",
+        "    pop de",
+        "    adc hl, de",
+        "    ld (__aun_ram + 574), hl",
+        "    ld hl, (__aun_ram + 572)",
+        "    ld (0xF04F), hl",
+        "    ld hl, (__aun_ram + 574)",
+        "    ld (0xF051), hl",
+        "    ret ; @live=",
+    ]
+    .join("\n");
+    let opt_u32 = super::optimize_asm_full(&u32_asm, &priv_u32, &sb_u32, &HashSet::new());
+    assert!(
+        !opt_u32.contains("__aun_ram + 572") && !opt_u32.contains("__aun_ram + 574"),
+        "issue #424.2: u32 global add should store directly to (0xF04F)/(0xF051) without spills:\n{opt_u32}"
+    );
+    assert!(
+        opt_u32.contains("add hl, de\n    ld (0xF04F), hl")
+            && opt_u32.contains("adc hl, de\n    ld (0xF051), hl"),
+        "issue #424.2: expected direct stores right after add/adc:\n{opt_u32}"
+    );
+}

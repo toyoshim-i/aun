@@ -2079,3 +2079,174 @@ fn z80_e2e_issue422_hud_put_str_ldir_no_ram_spills() {
         "hud_put_str result mismatch (#422):\n{reloc_asm}\n---\n{fixed_asm}"
     );
 }
+
+#[test]
+fn z80_e2e_issue423_mul16_outlines_shared_helper_under_size() {
+    let src = r#"
+        #[inline(never)]
+        fn mul_a(x: u16, y: u16) -> u16 { x *% y }
+        #[inline(never)]
+        fn mul_b(x: u16, y: u8) -> u16 { x *% (y as u16) }
+        #[inline(never)]
+        fn mul_c(x: u16, y: u16) -> u16 { (x +% 1u16) *% y }
+
+        pub fn main() -> u16 {
+            mul_a(300u16, 45u16) +% mul_b(1234u16, 17u8) +% mul_c(200u16, 19u16)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #423");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #423");
+
+    assert!(
+        out.asm_listing.contains("__aun_mul16:")
+            && (out.asm_listing.contains("call __aun_mul16")
+                || out.asm_listing.contains("jp __aun_mul16")),
+        "expected #423 --opt=size to outline mul16/mul16x8 to shared __aun_mul16:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("_mul16_lp_") && !out.asm_listing.contains("_mul16x8_lp_"),
+        "expected #423 zero inline mul16/mul16x8 loops under --opt=size:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #423");
+        cpu.step(&mut hal);
+    }
+    let expected = 300u16
+        .wrapping_mul(45)
+        .wrapping_add(1234u16.wrapping_mul(17))
+        .wrapping_add(201u16.wrapping_mul(19));
+    assert_eq!(cpu.hl(), expected, "mul16 helper result mismatch (#423)");
+}
+
+#[test]
+fn z80_e2e_issue424_u32_global_add_direct_store() {
+    let src = r#"
+        static mut G_SCORE: u32 @ 0xF04Fu16;
+        static mut G_DELTA: u32 @ 0xF053u16;
+
+        #[inline(never)]
+        fn add_score() {
+            G_SCORE = G_SCORE +% G_DELTA;
+        }
+
+        pub fn main() -> u16 {
+            G_SCORE = 0x0001_FFFEu32;
+            G_DELTA = 0x0002_0005u32;
+            add_score();
+            ((G_SCORE >> 16u32) as u16) +% (G_SCORE as u16)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #424");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #424");
+
+    let fn_asm = out
+        .asm_listing
+        .split("add_score:\n")
+        .nth(1)
+        .expect("add_score asm")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !fn_asm.contains("__aun_ram"),
+        "expected #424 add_score to direct-store u32 add results without __aun_ram spills:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #424");
+        cpu.step(&mut hal);
+    }
+    // 0x0001_FFFE + 0x0002_0005 = 0x0004_0003 -> hi (0x0004) + lo (0x0003) = 7
+    assert_eq!(cpu.hl(), 7, "u32 global add mismatch (#424):\n{fn_asm}");
+}
+
+#[test]
+fn z80_e2e_issue425_aligned256_struct_subarray_low_byte_add() {
+    let src = r#"
+        struct HudWork {
+            pad: [u8; 44],
+            score_digits: [u8; 9],
+        }
+        static mut G_HUD: HudWork @ 0xF100u16;
+
+        #[inline(never)]
+        fn write_digit(idx: u8, val: u8) {
+            G_HUD.score_digits[idx] = val;
+        }
+
+        #[inline(never)]
+        fn read_digit(idx: u8) -> u8 {
+            G_HUD.score_digits[idx]
+        }
+
+        pub fn main() -> u8 {
+            write_digit(0u8, 3u8);
+            write_digit(8u8, 9u8);
+            read_digit(0u8) +% read_digit(8u8)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #425");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #425");
+
+    for name in ["write_digit", "read_digit"] {
+        let marker = format!("{name}:\n");
+        let fn_asm = out
+            .asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(
+            fn_asm.contains("add a, 0x2C") && fn_asm.contains("ld h, 0xF1"),
+            "expected #425 {name} to use 8-bit add a, 0x2C + ld h, 0xF1:\n{fn_asm}"
+        );
+        assert!(
+            !fn_asm.contains("add hl, de") && !fn_asm.contains("0xF12C"),
+            "expected #425 {name} not to emit 16-bit ld de, 0xF12C; add hl, de:\n{fn_asm}"
+        );
+    }
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #425");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 12, "aligned256 sub-array result mismatch (#425)");
+}

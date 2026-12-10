@@ -451,47 +451,12 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
             }
         }
 
-        // Collect private slot bases `(addr, width)` and check for overlapping byte accesses.
-        let mut slot_access_widths: HashMap<MemAddr, BTreeSet<u16>> = HashMap::new();
-        for kind in &kinds[start..end] {
-            if let RuleKind::Inst { mnemonic, ops, .. } = kind
-                && mnemonic == "ld"
-                && ops.len() == 2
-            {
-                if let Some(a) = memory_address(&ops[0])
-                    && in_private_ranges(a, uchiguri_base, safe_ranges)
-                {
-                    slot_access_widths
-                        .entry(a)
-                        .or_default()
-                        .insert(reg_byte_width(&ops[1]));
-                }
-                if let Some(a) = memory_address(&ops[1])
-                    && in_private_ranges(a, uchiguri_base, safe_ranges)
-                {
-                    slot_access_widths
-                        .entry(a)
-                        .or_default()
-                        .insert(reg_byte_width(&ops[0]));
-                }
-            }
-        }
-        let clean_slot = |addr: MemAddr, w: u16| -> bool {
-            let Some(ws) = slot_access_widths.get(&addr) else {
-                return false;
-            };
-            if ws.len() != 1 || !ws.contains(&w) {
-                return false;
-            }
-            if w == 2 {
-                !slot_access_widths.contains_key(&addr.add(1))
-                    && addr.sub_one().is_none_or(|p| {
-                        !slot_access_widths.get(&p).is_some_and(|pw| pw.contains(&2))
-                    })
-            } else {
-                addr.sub_one()
-                    .is_none_or(|p| !slot_access_widths.get(&p).is_some_and(|pw| pw.contains(&2)))
-            }
+        // #424.1: Byte-exact equivalence in `DupSpillState` is sound even for reused scratch
+        // slots accessed as 1-byte in one BB and 2-byte in another; only require every accessed
+        // byte to stay inside the function's verified `safe_ranges`.
+        let in_safe = |addr: MemAddr, w: u16| -> bool {
+            in_private_ranges(addr, uchiguri_base, safe_ranges)
+                && (w == 1 || in_private_ranges(addr.add(1), uchiguri_base, safe_ranges))
         };
 
         // At each private read `ld dst, (X)`, compute equivalent partner bases `Y`.
@@ -515,23 +480,21 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                     && reg_byte_indices(&ops[0]).is_some()
                 {
                     let w = reg_byte_width(&ops[0]);
-                    if clean_slot(addr, w) {
+                    if in_safe(addr, w) {
                         let partners: Vec<MemAddr> = if w == 1 {
                             cur.equiv
                                 .get(&addr)
                                 .into_iter()
                                 .flatten()
                                 .copied()
-                                .filter(|&y| y != addr && clean_slot(y, 1))
+                                .filter(|&y| y != addr && in_safe(y, 1))
                                 .collect()
                         } else if let (Some(s0), Some(s1)) =
                             (cur.equiv.get(&addr), cur.equiv.get(&addr.add(1)))
                         {
                             s0.iter()
                                 .copied()
-                                .filter(|&y| {
-                                    y != addr && s1.contains(&y.add(1)) && clean_slot(y, 2)
-                                })
+                                .filter(|&y| y != addr && s1.contains(&y.add(1)) && in_safe(y, 2))
                                 .collect()
                         } else {
                             Vec::new()
@@ -1026,7 +989,90 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
     (out, true)
 }
 
+fn safe_to_reorder_before_global_store(
+    kind: &RuleKind,
+    s2: MemAddr,
+    sz: u16,
+    uchiguri_base: Option<u16>,
+    priv_ranges: &[(u16, u16)],
+) -> bool {
+    match kind {
+        RuleKind::EmptyOrComment => true,
+        RuleKind::Label(_) | RuleKind::Directive => false,
+        RuleKind::Inst { mnemonic, ops, .. } => {
+            if matches!(
+                mnemonic.as_str(),
+                "call"
+                    | "rst"
+                    | "in"
+                    | "out"
+                    | "jp"
+                    | "jr"
+                    | "djnz"
+                    | "ret"
+                    | "reti"
+                    | "retn"
+                    | "halt"
+                    | "di"
+                    | "ei"
+                    | "ldir"
+                    | "lddr"
+                    | "ldi"
+                    | "ldd"
+                    | "cpir"
+                    | "cpdr"
+                    | "cpi"
+                    | "cpd"
+                    | "push"
+            ) {
+                return false;
+            }
+            if mnemonic == "pop" {
+                return true;
+            }
+            if !ops.iter().any(|op| op.as_str().contains('(')) {
+                return true;
+            }
+            if mnemonic == "ld" && ops.len() == 2 {
+                if let Some(dst_a) = memory_address(&ops[0]) {
+                    let w = reg_byte_width(&ops[1]);
+                    return in_private_ranges(dst_a, uchiguri_base, priv_ranges)
+                        && (w == 1 || in_private_ranges(dst_a.add(1), uchiguri_base, priv_ranges))
+                        && !mem_ranges_overlap(dst_a, w, s2, sz);
+                }
+                if let Some(src_a) = memory_address(&ops[1]) {
+                    let w = reg_byte_width(&ops[0]);
+                    return !mem_ranges_overlap(src_a, w, s2, sz);
+                }
+            }
+            false
+        }
+    }
+}
+
 pub(in crate::peephole) fn coalesce_forward_store_copies(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    let (mut cur, mut any_changed) =
+        coalesce_forward_store_copies_once(lines, fn_private_ranges, fn_sb_ranges);
+    if !any_changed {
+        return (cur, false);
+    }
+    for _ in 0..7 {
+        let (next, changed) =
+            coalesce_forward_store_copies_once(&cur, fn_private_ranges, fn_sb_ranges);
+        cur = next;
+        if !changed {
+            break;
+        }
+        any_changed = true;
+    }
+    (cur, any_changed)
+}
+
+fn coalesce_forward_store_copies_once(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
@@ -1092,11 +1138,12 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
     let mut changed = false;
 
     for (start, end, sb_opt, priv_opt) in fn_spans {
-        let Some((sb_lo, sb_hi)) = sb_opt else {
+        let priv_ranges = priv_opt.unwrap_or(&[]);
+        if sb_opt.is_none() && priv_ranges.is_empty() {
             out.extend_from_slice(&lines[start..end]);
             continue;
-        };
-        let priv_ranges = priv_opt.unwrap_or(&[]);
+        }
+        let (sb_lo, sb_hi) = sb_opt.unwrap_or((0, 0));
 
         let mut replace: HashMap<usize, Option<LirLine>> = HashMap::new();
         let mut touched: HashSet<usize> = HashSet::new();
@@ -1131,7 +1178,10 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
             let Some(s1) = memory_address(&ops[0]) else {
                 continue;
             };
-            if !addr_in_sb(s1, uchiguri_base, sz, sb_lo, sb_hi) {
+            let s1_is_private = addr_in_sb(s1, uchiguri_base, sz, sb_lo, sb_hi)
+                || (in_private_ranges(s1, uchiguri_base, priv_ranges)
+                    && (sz == 1 || in_private_ranges(s1.add(1), uchiguri_base, priv_ranges)));
+            if !s1_is_private {
                 continue;
             }
 
@@ -1210,14 +1260,27 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
                 continue;
             };
 
-            // Restrict S2 to function-private RAM (never reorder stores to external globals/MMIO).
-            if !in_private_ranges(s2, uchiguri_base, priv_ranges) {
-                continue;
-            }
-            let s2_touched =
-                ((idx + 1)..load_idx).any(|k| inst_touches_mem_range_sz(&kinds[k], s2, sz));
-            if s2_touched {
-                continue;
+            // Allow S2 in function-private RAM, OR a non-volatile global store when every
+            // intervening instruction is provably disjoint from S2 (e.g. #424 u32 global add).
+            let s2_is_private = in_private_ranges(s2, uchiguri_base, priv_ranges);
+            if !s2_is_private {
+                if !((idx + 1)..load_idx).all(|k| {
+                    safe_to_reorder_before_global_store(
+                        &kinds[k],
+                        s2,
+                        sz,
+                        uchiguri_base,
+                        priv_ranges,
+                    )
+                }) {
+                    continue;
+                }
+            } else {
+                let s2_touched =
+                    ((idx + 1)..load_idx).any(|k| inst_touches_mem_range_sz(&kinds[k], s2, sz));
+                if s2_touched {
+                    continue;
+                }
             }
 
             // Verify S1 is dead after `load_idx` in this BB AND not read in any other BB
@@ -1247,11 +1310,13 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
                 continue;
             }
 
-            let reg_dead = if sz == 1 {
-                reg_a_dead_after(&kinds, &label_pos, copy_idx + 1)
-            } else {
-                reg_hl_dead_after(&kinds, &label_pos, copy_idx + 1)
-            };
+            let adjacent = next_non_comment(&kinds, idx + 1) == Some(load_idx);
+            let reg_dead = adjacent
+                || if sz == 1 {
+                    reg_a_dead_after(&kinds, &label_pos, copy_idx + 1)
+                } else {
+                    reg_hl_dead_after(&kinds, &label_pos, copy_idx + 1)
+                };
 
             for k in idx..=copy_idx {
                 touched.insert(k);

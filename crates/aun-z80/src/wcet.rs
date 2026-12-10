@@ -37,6 +37,7 @@ const KNOWN_RUNTIME_SYMS: &[&str] = &[
     "__aun_memzero",
     "__aun_noop_ret",
     "__aun_mul8",
+    "__aun_mul16",
     "__aun_mul32",
     "__aun_mulu16_32",
     "__aun_muls16_32",
@@ -89,6 +90,7 @@ const BUILTIN_RUNTIME_LOOP_BOUNDS: &[(&str, u32)] = &[
     ("__aun_udiv16_lp", 16),
     ("__aun_udiv8_lp", 8),
     ("__aun_mul8_lp", 8),
+    ("__aun_mul16_lp", 16),
     ("__aun_udivrem32_8_lp", 32),
 ];
 

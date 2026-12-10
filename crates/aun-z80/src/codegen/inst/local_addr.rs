@@ -1416,7 +1416,11 @@ impl<'a> EmitCtx<'a> {
                     && *elem_size == 1
                     && !need_bounds_check
                     && self.const_addrs.get(base).is_some_and(|&(baddr, is_u)| {
-                        (!is_u || !self.opts.relocatable_ram) && (baddr & 0xFF) == 0
+                        if is_u && self.opts.relocatable_ram {
+                            return false;
+                        }
+                        let lo = (baddr & 0xFF) as u32;
+                        lo == 0 || (*len > 0 && lo + *len <= 256)
                     });
                 if aligned256_fixed_byte
                     && !is_ix_static_elem
@@ -1440,8 +1444,10 @@ impl<'a> EmitCtx<'a> {
                         &self.fa.escaped_locals,
                     )
                 {
-                    let hi = (self.const_addrs[base].0 >> 8) as u8;
-                    self.aligned256_addrs.insert(*dst, (hi, eff_index));
+                    let baddr = self.const_addrs[base].0;
+                    let hi = (baddr >> 8) as u8;
+                    let lo = (baddr & 0xFF) as u8;
+                    self.aligned256_addrs.insert(*dst, (hi, lo, eff_index));
                     return Ok(());
                 }
                 if compact_ix_byte {
@@ -1454,11 +1460,25 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                     emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                 } else if aligned256_fixed_byte {
-                    let hi = (self.const_addrs[base].0 >> 8) as u8;
-                    if let Some(r) = reg_idx {
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::arg(&r.reg8_name())).unwrap();
+                    let baddr = self.const_addrs[base].0;
+                    let hi = (baddr >> 8) as u8;
+                    let lo = (baddr & 0xFF) as u8;
+                    if lo == 0 {
+                        if let Some(r) = reg_idx {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::arg(&r.reg8_name()))
+                                .unwrap();
+                        } else {
+                            self.emit_load_a_from(eff_index);
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        }
                     } else {
-                        self.emit_load_a_from(eff_index);
+                        if let Some(r) = reg_idx {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r.reg8_name()))
+                                .unwrap();
+                        } else {
+                            self.emit_load_a_from(eff_index);
+                        }
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                     }
                     emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
