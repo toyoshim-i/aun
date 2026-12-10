@@ -2250,3 +2250,96 @@ fn z80_e2e_issue425_aligned256_struct_subarray_low_byte_add() {
     }
     assert_eq!(cpu.a, 12, "aligned256 sub-array result mismatch (#425)");
 }
+
+#[test]
+fn z80_e2e_issues429_430_431_432_mul16_dec16z_zero_init_rla_and_page_fold() {
+    let src = r#"
+        static mut T1: u16 @ 0xEC8Au16;
+        static mut T2: u16 @ 0xEC8Cu16;
+        static mut T3: u16 @ 0xEC8Eu16;
+        static mut FIRED: u8 @ 0xEC90u16;
+        static mut BUF: [u8; 16] @ 0xEC00u16;
+
+        #[inline(never)]
+        fn mul_balanced_a(a: u16, b: u16) -> u16 { a *% b }
+        #[inline(never)]
+        fn mul_balanced_b(a: u16, b: u16) -> u16 { (a +% 1u16) *% b }
+
+        #[inline(never)]
+        fn tick_timers() {
+            if T1 != 0u16 {
+                T1 = T1 -% 1u16;
+                if T1 == 0u16 { FIRED = FIRED | 1u8; }
+            }
+            if T2 != 0u16 {
+                T2 = T2 -% 1u16;
+                if T2 == 0u16 { FIRED = FIRED | 2u8; }
+            }
+            if T3 != 0u16 {
+                T3 = T3 -% 1u16;
+                if T3 == 0u16 { FIRED = FIRED | 4u8; }
+            }
+        }
+
+        #[inline(never)]
+        fn shr4_u8(x: u16) -> u8 { (x >> 4u16) as u8 }
+
+        #[inline(never)]
+        fn read_buf(i: u8) -> u8 { BUF[i] }
+
+        pub fn main() -> u16 {
+            T1 = 0u16;
+            T2 = 1u16;
+            T3 = 2u16;
+            FIRED = 0u8;
+            tick_timers();
+            BUF[3u8] = shr4_u8(0x0AB0u16);
+            let m = mul_balanced_a(20u16, 30u16) +% mul_balanced_b(10u16, 5u16);
+            m +% (FIRED as u16) +% (read_buf(3u8) as u16) +% T3
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #429-#432");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #429-#432");
+
+    // #429.1: balanced mode outlines mul16 to shared `__aun_mul16`
+    assert!(
+        out.asm_listing.contains("__aun_mul16:") && !out.asm_listing.contains("_mul16_lp_"),
+        "issue #429.1: expected balanced mode to share __aun_mul16:\n{}",
+        out.asm_listing
+    );
+    // #430: 3x 16-bit countdowns outline to `__aun_dec16_z`
+    assert!(
+        out.asm_listing.contains("__aun_dec16_z:")
+            && out.asm_listing.matches("call __aun_dec16_z").count() == 3,
+        "issue #430: expected 3x 16-bit countdowns outlined to __aun_dec16_z:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #429-#432");
+        cpu.step(&mut hal);
+    }
+    // T1=0 (stays 0, no fire), T2=1->0 (fires bit 1 => FIRED=2), T3=2->1 (no fire, T3=1)
+    // shr4_u8(0x0AB0) = 0xAB (171), m = 600 + 55 = 655
+    // total = 655 + 2 + 171 + 1 = 829
+    assert_eq!(
+        cpu.hl(),
+        829,
+        "result mismatch on #429-#432:\n{}",
+        out.asm_listing
+    );
+    assert_eq!(cpu.read16(0xEC8A), 0);
+    assert_eq!(cpu.read16(0xEC8C), 0);
+    assert_eq!(cpu.read16(0xEC8E), 1);
+    assert_eq!(cpu.read8(0xEC90), 2);
+}

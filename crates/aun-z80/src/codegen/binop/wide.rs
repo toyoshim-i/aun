@@ -667,7 +667,7 @@ impl<'a> EmitCtx<'a> {
                 });
                 self.runtime_needs.mul16 = true;
                 emit_inst!(self.asm, Call, b::symbol("__aun_mul16".to_string())).unwrap();
-            } else if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+            } else if self.program.fn_opt_goal(self.func.id) != aun_ir::OptGoal::Speed
                 && self.func.cycle_budget.is_none()
                 && self.runtime_needs.mulu16_32
             {

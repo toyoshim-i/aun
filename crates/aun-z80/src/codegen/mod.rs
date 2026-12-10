@@ -216,13 +216,15 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub pass1_placeholders: bool,
 }
 
-fn count_size_mul16_sites(program: &IrProgram) -> usize {
+fn count_size_mul16_sites(program: &IrProgram, analysis: &ProgramAnalysis) -> usize {
     let mut sites = 0usize;
-    for f in &program.functions {
+    for (fi, f) in program.functions.iter().enumerate() {
+        let size_goal =
+            program.fn_opt_goal(f.id) == aun_ir::OptGoal::Size && f.cycle_budget.is_none();
         if f.is_test
             || f.blocks.is_empty()
-            || program.fn_opt_goal(f.id) != aun_ir::OptGoal::Size
             || f.cycle_budget.is_some()
+            || (!size_goal && analysis.fns.get(fi).is_some_and(|fa| fa.is_loop_hot))
         {
             continue;
         }
@@ -1283,7 +1285,7 @@ pub fn emit_z80_lir_with_overlays(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1770,7 +1772,7 @@ pub fn emit_overlay_blob_z80_lir(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -2090,7 +2092,7 @@ pub fn emit_overlay_z80_lir(
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program) >= 2;
+    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,

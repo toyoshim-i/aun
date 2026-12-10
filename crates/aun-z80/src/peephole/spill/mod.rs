@@ -636,10 +636,6 @@ pub(super) fn promote_single_block_spills_to_bc(
             continue;
         };
         let is_no_bc = matches!(&kinds[start], RuleKind::Label(l) if no_bc_fns.contains(l));
-        if is_no_bc {
-            out.extend_from_slice(&lines[start..end]);
-            continue;
-        }
         let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_sb_ranges.get(lbl).copied()
         } else {
@@ -747,6 +743,7 @@ pub(super) fn promote_single_block_spills_to_bc(
                         }
                     }
                     if let Some((j, load_dst)) = found_read
+                        && (load_dst == "bc" || !is_no_bc)
                         && (is_fn_unique
                             || sb_slot_dead_after_load(&kinds, &label_pos, j, end, addr, 2))
                         && (load_dst == "bc"

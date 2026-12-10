@@ -872,6 +872,194 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             i = i14 + 1;
             continue;
         }
+        // Pattern N1 (#432.3): Page-aligned base `0xXX00 + u8` folding:
+        //   ld l, r; ld h, 0x00; ld de, 0xXX00; add hl, de  (when DE is dead after)
+        //   -> ld l, r; ld h, 0xXX  (-4 B, preserves DE!)
+        if let Some(("l", r)) = parse_ld_pair(&out[i])
+            && matches!(r, "a" | "b" | "c" | "d" | "e")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("h", "0x00"))
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && let Some(("de", base_s)) = parse_ld_pair(&out[i2])
+            && let Some(base_u16) = parse_u16_lit(base_s)
+            && (base_u16 & 0x00FF) == 0
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "add hl, de")
+            && is_reg8_dead_forward(&out, i3 + 1, "d")
+            && is_reg8_dead_forward(&out, i3 + 1, "e")
+        {
+            let hi = (base_u16 >> 8) as u8;
+            out[i1] = format!("    ld h, 0x{hi:02X}");
+            out[i2] = DELETED_LINE.to_string();
+            out[i3] = DELETED_LINE.to_string();
+            changed = true;
+            i = i3 + 1;
+            continue;
+        }
+        // Pattern N2 (#432.2): Dead upper-byte `xor a` / 4x `rla` [/ `ld l, h; ld h, a`] in `(u16 >> 4) as u8`:
+        if is_trimmed_inst(&out[i], "xor a")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && is_trimmed_inst(&out[i1], "add hl, hl")
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "rla")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "add hl, hl")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && is_trimmed_inst(&out[i4], "rla")
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && is_trimmed_inst(&out[i5], "add hl, hl")
+            && let Some(i6) = next_real_idx(&out, i5 + 1)
+            && is_trimmed_inst(&out[i6], "rla")
+            && let Some(i7) = next_real_idx(&out, i6 + 1)
+            && is_trimmed_inst(&out[i7], "add hl, hl")
+            && let Some(i8) = next_real_idx(&out, i7 + 1)
+            && is_trimmed_inst(&out[i8], "rla")
+            && let Some(i9) = next_real_idx(&out, i8 + 1)
+        {
+            if parse_ld_pair(&out[i9]) == Some(("a", "h")) {
+                // `xor a; (add hl, hl; rla)x4; ld a, h` -> `(add hl, hl)x4; ld a, h` (-5 B)
+                out[i] = DELETED_LINE.to_string();
+                out[i2] = DELETED_LINE.to_string();
+                out[i4] = DELETED_LINE.to_string();
+                out[i6] = DELETED_LINE.to_string();
+                out[i8] = DELETED_LINE.to_string();
+                changed = true;
+                i = i9 + 1;
+                continue;
+            }
+            if parse_ld_pair(&out[i9]) == Some(("l", "h"))
+                && let Some(i10) = next_real_idx(&out, i9 + 1)
+                && parse_ld_pair(&out[i10]) == Some(("h", "a"))
+                && let Some(i11) = next_real_idx(&out, i10 + 1)
+                && let Some((dst_r, "l")) = parse_ld_pair(&out[i11])
+                && matches!(dst_r, "a" | "b" | "c" | "d" | "e")
+                && (dst_r == "a" || is_reg8_dead_forward(&out, i11 + 1, "a"))
+                && is_reg8_dead_forward(&out, i11 + 1, "h")
+                && is_reg8_dead_forward(&out, i11 + 1, "l")
+            {
+                let dst_owned = dst_r.to_string();
+                out[i] = DELETED_LINE.to_string();
+                out[i2] = DELETED_LINE.to_string();
+                out[i4] = DELETED_LINE.to_string();
+                out[i6] = DELETED_LINE.to_string();
+                out[i8] = DELETED_LINE.to_string();
+                out[i9] = DELETED_LINE.to_string();
+                out[i10] = DELETED_LINE.to_string();
+                out[i11] = format!("    ld {dst_owned}, h");
+                changed = true;
+                i = i11 + 1;
+                continue;
+            }
+        }
+        // Pattern N3 (#432.1): Contiguous zero-init `xor a; ld hl, BASE; (ld (hl), a; inc hl) x N; ld (hl), a`
+        // plus optional trailing `ld hl, 0x0000; ld (BASE + N + 1), hl` -> 10 B `djnz` loop when >= 6 bytes!
+        if is_trimmed_inst(&out[i], "xor a")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some(("hl", base_expr)) = parse_ld_pair(&out[i1])
+            && !base_expr.starts_with('(')
+            && let Some(mut cur) = next_real_idx(&out, i1 + 1)
+            && parse_ld_pair(&out[cur]) == Some(("(hl)", "a"))
+        {
+            let base_owned = base_expr.to_string();
+            let mut count: u16 = 1;
+            let mut last_idx = cur;
+            loop {
+                let Some(ni) = next_real_idx(&out, cur + 1) else {
+                    break;
+                };
+                if !is_trimmed_inst(&out[ni], "inc hl") {
+                    break;
+                }
+                let Some(ns) = next_real_idx(&out, ni + 1) else {
+                    break;
+                };
+                if parse_ld_pair(&out[ns]) != Some(("(hl)", "a")) {
+                    break;
+                }
+                count += 1;
+                cur = ns;
+                last_idx = ns;
+            }
+            // Check optional trailing `ld hl, 0x0000; ld (BASE + count), hl`!
+            let mut merged_word = false;
+            if let Some(base_parsed) = parse_sym_plus_off(&base_owned)
+                && let Some(w0) = next_real_idx(&out, last_idx + 1)
+                && parse_ld_pair(&out[w0]) == Some(("hl", "0x0000"))
+                && let Some(w1) = next_real_idx(&out, w0 + 1)
+                && let Some((w_mem, "hl")) = parse_ld_pair(&out[w1])
+                && let Some(inner) = w_mem.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                && let Some((wsym, woff)) = parse_sym_plus_off(inner)
+                && wsym == base_parsed.0
+                && woff == base_parsed.1.wrapping_add(count)
+            {
+                count += 2;
+                last_idx = w1;
+                merged_word = true;
+            }
+            if (6..=255).contains(&count)
+                && is_reg8_dead_forward(&out, last_idx + 1, "b")
+                && (!merged_word
+                    || (is_reg8_dead_forward(&out, last_idx + 1, "h")
+                        && is_reg8_dead_forward(&out, last_idx + 1, "l")))
+            {
+                let lbl = format!("__aun_zrun_{i}");
+                for line in out.iter_mut().take(last_idx + 1).skip(i1 + 1) {
+                    *line = DELETED_LINE.to_string();
+                }
+                insertions.push((
+                    i1,
+                    vec![
+                        format!("    ld b, 0x{count:02X}"),
+                        format!("{lbl}:"),
+                        "    ld (hl), a".to_string(),
+                        "    inc hl".to_string(),
+                        format!("    djnz {lbl}"),
+                    ],
+                ));
+                changed = true;
+                i = last_idx + 1;
+                continue;
+            }
+        }
+        // Pattern N4 (#431.2): Redundant `ld (hl), a; <1..3 non-A/HL/mem ops>; ld a, (hl)` -> drop reload (-1 B).
+        if parse_ld_pair(&out[i]) == Some(("(hl)", "a")) {
+            let mut k = i + 1;
+            let mut steps = 0usize;
+            while steps < 4 {
+                let Some(nk) = next_real_idx(&out, k) else {
+                    break;
+                };
+                if parse_ld_pair(&out[nk]) == Some(("a", "(hl)")) {
+                    out[nk] = DELETED_LINE.to_string();
+                    changed = true;
+                    break;
+                }
+                // Only allow pure register ops on b/c/d/e that do not touch A, HL, or memory.
+                let code = out[nk].split(';').next().unwrap_or("").trim();
+                let safe_mid = if let Some((dst, src)) = parse_ld_pair(&out[nk]) {
+                    matches!(dst, "b" | "c" | "d" | "e")
+                        && (matches!(src, "a" | "b" | "c" | "d" | "e" | "h" | "l")
+                            || parse_u8_imm(src).is_some())
+                } else {
+                    matches!(
+                        code,
+                        "inc b"
+                            | "dec b"
+                            | "inc c"
+                            | "dec c"
+                            | "inc d"
+                            | "dec d"
+                            | "inc e"
+                            | "dec e"
+                    )
+                };
+                if !safe_mid {
+                    break;
+                }
+                k = nk + 1;
+                steps += 1;
+            }
+        }
         // Pattern M3b (#422.3): Leaf `ldir` wrapper when `len` is already in `C` (not spilled):
         //   ld (m_pos), a; ld a, c; or a; ret z; ld (m_src), de; ld a, (m_pos);
         //   (ld d, 0xHH; ld e, a  OR  ld l, a; ld h, 0x00; ex de, hl; ld hl, BASE; add hl, de; ex de, hl);
@@ -978,6 +1166,13 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
     if promote_late_dead_reg_u8_reads(&mut out, &mut insertions) {
         changed = true;
     }
+    if strip_unused_push_pop_ix(&mut out) {
+        changed = true;
+    }
+    let mut appended_helpers: Vec<String> = Vec::new();
+    if outline_countdown_to_zero_helpers(&mut out, &mut appended_helpers) {
+        changed = true;
+    }
 
     if !changed {
         return (
@@ -986,7 +1181,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         );
     }
 
-    let mut final_lines: Vec<String> = Vec::with_capacity(out.len() + insertions.len() * 2);
+    let mut final_lines: Vec<String> =
+        Vec::with_capacity(out.len() + insertions.len() * 2 + appended_helpers.len());
     let mut ins_map: HashMap<usize, Vec<String>> = HashMap::new();
     for (idx, extra) in insertions {
         ins_map.entry(idx).or_default().extend(extra);
@@ -999,10 +1195,396 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             final_lines.extend(extra);
         }
     }
+    if !appended_helpers.is_empty() {
+        // Insert right after the last `ret` so helpers always land in the code section
+        // (before any trailing `.db`/`.dw` ROM data) and are unreachable by fallthrough.
+        if let Some(last_ret) = final_lines
+            .iter()
+            .rposition(|l| l.split(';').next().unwrap_or("").trim() == "ret")
+        {
+            final_lines.splice((last_ret + 1)..(last_ret + 1), appended_helpers);
+        } else {
+            final_lines.extend(appended_helpers);
+        }
+    }
     (
         LineBuffer::from(LirLine::parse_legacy_lines(&final_lines)),
         true,
     )
+}
+
+fn parse_sym_plus_off(expr: &str) -> Option<(String, u16)> {
+    let t = expr.trim();
+    if let Some((sym, off_s)) = t.split_once('+') {
+        let sym = sym.trim();
+        let off = off_s.trim().parse::<u16>().ok().or_else(|| {
+            off_s
+                .trim()
+                .strip_prefix("0x")
+                .and_then(|h| u16::from_str_radix(h, 16).ok())
+        })?;
+        return Some((sym.to_string(), off));
+    }
+    if let Some(v) = parse_u16_lit(t) {
+        return Some((String::new(), v));
+    }
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Some((t.to_string(), 0));
+    }
+    None
+}
+
+/// #431.3: Removes unused `push ix` / `pop ix` pairs from functions that never touch `ix`/`ixh`/`ixl`
+/// and have no inline asm, stack-pointer arithmetic, or external calls.
+fn strip_unused_push_pop_ix(out: &mut [String]) -> bool {
+    let mut fn_bounds: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_name: Option<String> = None;
+    for (idx, line) in out.iter().enumerate() {
+        if is_top_level_fn_label(line) {
+            let lbl = line.trim().trim_end_matches(':');
+            let is_intra = cur_name
+                .as_deref()
+                .is_some_and(|fn_n| super::is_intra_fn_label(lbl, Some(fn_n)));
+            if !is_intra {
+                if let Some(s) = cur_start {
+                    fn_bounds.push((s, idx));
+                }
+                cur_start = Some(idx);
+                cur_name = Some(lbl.to_string());
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        fn_bounds.push((s, out.len()));
+    }
+    let mut any_changed = false;
+    for (fn_s, fn_e) in fn_bounds {
+        let Some(first_i) = next_real_idx(out, fn_s + 1) else {
+            continue;
+        };
+        if first_i >= fn_e || !is_trimmed_inst(&out[first_i], "push ix") {
+            continue;
+        }
+        let mut pop_idxs: Vec<usize> = Vec::new();
+        let mut ok = true;
+        for (idx, line) in out.iter().enumerate().take(fn_e).skip(first_i + 1) {
+            let low = line.to_ascii_lowercase();
+            let code = low.split(';').next().unwrap_or("").trim();
+            if code.is_empty() || code == DELETED_LINE.trim() || code.ends_with(':') {
+                continue;
+            }
+            if code == "pop ix" {
+                pop_idxs.push(idx);
+                continue;
+            }
+            if code.contains("ix")
+                || code.contains("sp")
+                || code.contains("__aun_asm_")
+                || code.starts_with("call ")
+                || code.starts_with("rst ")
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || pop_idxs.is_empty() {
+            continue;
+        }
+        out[first_i] = DELETED_LINE.to_string();
+        for pi in pop_idxs {
+            out[pi] = DELETED_LINE.to_string();
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+/// #430: Outlines repeated 16-bit and 8-bit countdown-to-zero idioms
+/// (`if t != 0 { t -= 1; if t == 0 { ... } }`) to shared `__aun_dec16_z` (15 B) and
+/// `__aun_dec8_z` (8 B) helpers when net code size strictly decreases.
+fn outline_countdown_to_zero_helpers(
+    out: &mut [String],
+    appended_helpers: &mut Vec<String>,
+) -> bool {
+    let mut label_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, line) in out.iter().enumerate() {
+        if let Some(lbl) = line.trim().strip_suffix(':') {
+            label_idx.insert(lbl.to_string(), idx);
+        }
+    }
+    let has_dec16 = label_idx.contains_key("__aun_dec16_z");
+    let has_dec8 = label_idx.contains_key("__aun_dec8_z");
+
+    // Map each line index to its enclosing function span `(fn_s, fn_e)` to check DE/HL liveness.
+    let mut fn_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cur_s: Option<usize> = None;
+    let mut cur_n: Option<String> = None;
+    for (idx, line) in out.iter().enumerate() {
+        if is_top_level_fn_label(line) {
+            let lbl = line.trim().trim_end_matches(':');
+            if !cur_n
+                .as_deref()
+                .is_some_and(|fn_n| super::is_intra_fn_label(lbl, Some(fn_n)))
+            {
+                if let Some(s) = cur_s {
+                    fn_spans.push((s, idx));
+                }
+                cur_s = Some(idx);
+                cur_n = Some(lbl.to_string());
+            }
+        }
+    }
+    if let Some(s) = cur_s {
+        fn_spans.push((s, out.len()));
+    }
+    let de_dead_in_enclosing_fn = |pos: usize| -> bool {
+        fn_spans
+            .iter()
+            .find(|&&(s, e)| pos >= s && pos < e)
+            .is_some_and(|&(s, e)| {
+                !out[s..e]
+                    .iter()
+                    .any(|l| inst_touches_reg_e_or_d(l, 'd') || inst_touches_reg_e_or_d(l, 'e'))
+            })
+    };
+
+    // 1. Find all 16-bit countdown sites:
+    //    ld hl, (ADDR); ld a, h; or l; (jr z, L | ret z); dec hl; ld (ADDR), hl; ld a, h; or l; (jr nz, L | ret nz)
+    let mut dec16_sites: Vec<([usize; 9], String, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < out.len() {
+        if let Some(("hl", mem)) = parse_ld_pair(&out[i])
+            && let Some(addr_inner) = mem.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            && !matches!(addr_inner, "hl" | "de" | "bc")
+            && !addr_inner.starts_with("ix")
+            && !addr_inner.starts_with("iy")
+            && let Some(i1) = next_real_idx(out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("a", "h"))
+            && let Some(i2) = next_real_idx(out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "or l")
+            && let Some(i3) = next_real_idx(out, i2 + 1)
+            && let Some(br_kind) = {
+                let c = out[i3].split(';').next().unwrap_or("").trim();
+                if let Some(lbl) = c
+                    .strip_prefix("jr z,")
+                    .or_else(|| c.strip_prefix("jp z,"))
+                    .map(str::trim)
+                {
+                    Some(Some(lbl.to_string()))
+                } else if c == "ret z" {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            && let Some(i4) = next_real_idx(out, i3 + 1)
+            && is_trimmed_inst(&out[i4], "dec hl")
+            && let Some(i5) = next_real_idx(out, i4 + 1)
+            && parse_ld_pair(&out[i5]) == Some((mem, "hl"))
+            && let Some(i6) = next_real_idx(out, i5 + 1)
+            && parse_ld_pair(&out[i6]) == Some(("a", "h"))
+            && let Some(i7) = next_real_idx(out, i6 + 1)
+            && is_trimmed_inst(&out[i7], "or l")
+            && let Some(i8) = next_real_idx(out, i7 + 1)
+            && (match &br_kind {
+                Some(lbl1) => out[i8]
+                    .split(';')
+                    .next()
+                    .and_then(|c| {
+                        let t = c.trim();
+                        t.strip_prefix("jr nz,")
+                            .or_else(|| t.strip_prefix("jp nz,"))
+                    })
+                    .is_some_and(|l| l.trim() == lbl1),
+                None => out[i8]
+                    .split(';')
+                    .next()
+                    .is_some_and(|c| c.trim() == "ret nz"),
+            })
+            && (de_dead_in_enclosing_fn(i)
+                || (is_reg8_dead_forward(out, i8 + 1, "d")
+                    && is_reg8_dead_forward(out, i8 + 1, "e")
+                    && br_kind.as_deref().is_none_or(|lbl1| {
+                        label_idx.get(lbl1).is_some_and(|&tidx| {
+                            is_reg8_dead_forward(out, tidx + 1, "d")
+                                && is_reg8_dead_forward(out, tidx + 1, "e")
+                        })
+                    })))
+        {
+            let tail_inst = match br_kind {
+                Some(lbl1) => format!("    jp nz, {lbl1}"),
+                None => "    ret nz".to_string(),
+            };
+            dec16_sites.push((
+                [i, i1, i2, i3, i4, i5, i6, i7, i8],
+                addr_inner.to_string(),
+                tail_inst,
+            ));
+            i = i8 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // 2. Find all 8-bit countdown sites:
+    //    Form A (12 B): ld a, (ADDR); or a; jr z, L; dec a; ld (ADDR), a; jr nz, L (saves 4 B)
+    //    Form B (10 B): ld hl, ADDR; ld a, (hl); or a; jr z, L; dec (hl); jr nz, L (saves 2 B)
+    let mut dec8_sites: Vec<(Vec<usize>, String, String, usize)> = Vec::new();
+    let mut j = 0usize;
+    while j < out.len() {
+        if let Some(("a", mem)) = parse_ld_pair(&out[j])
+            && let Some(addr_inner) = mem.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            && !matches!(addr_inner, "hl" | "de" | "bc")
+            && !addr_inner.starts_with("ix")
+            && !addr_inner.starts_with("iy")
+            && let Some(j1) = next_real_idx(out, j + 1)
+            && is_trimmed_inst(&out[j1], "or a")
+            && let Some(j2) = next_real_idx(out, j1 + 1)
+            && let Some(lbl1) = out[j2]
+                .split(';')
+                .next()
+                .and_then(|c| {
+                    let t = c.trim();
+                    t.strip_prefix("jr z,").or_else(|| t.strip_prefix("jp z,"))
+                })
+                .map(str::trim)
+            && let Some(j3) = next_real_idx(out, j2 + 1)
+            && is_trimmed_inst(&out[j3], "dec a")
+            && let Some(j4) = next_real_idx(out, j3 + 1)
+            && parse_ld_pair(&out[j4]) == Some((mem, "a"))
+            && let Some(j5) = next_real_idx(out, j4 + 1)
+            && let Some(lbl2) = out[j5]
+                .split(';')
+                .next()
+                .and_then(|c| {
+                    let t = c.trim();
+                    t.strip_prefix("jr nz,")
+                        .or_else(|| t.strip_prefix("jp nz,"))
+                })
+                .map(str::trim)
+            && lbl1 == lbl2
+            && is_reg8_dead_forward(out, j5 + 1, "h")
+            && is_reg8_dead_forward(out, j5 + 1, "l")
+            && label_idx.get(lbl1).is_some_and(|&tidx| {
+                is_reg8_dead_forward(out, tidx + 1, "h") && is_reg8_dead_forward(out, tidx + 1, "l")
+            })
+        {
+            dec8_sites.push((
+                vec![j, j1, j2, j3, j4, j5],
+                addr_inner.to_string(),
+                lbl1.to_string(),
+                4,
+            ));
+            j = j5 + 1;
+            continue;
+        }
+        if let Some(("hl", addr_expr)) = parse_ld_pair(&out[j])
+            && !addr_expr.starts_with('(')
+            && let Some(j1) = next_real_idx(out, j + 1)
+            && parse_ld_pair(&out[j1]) == Some(("a", "(hl)"))
+            && let Some(j2) = next_real_idx(out, j1 + 1)
+            && is_trimmed_inst(&out[j2], "or a")
+            && let Some(j3) = next_real_idx(out, j2 + 1)
+            && let Some(lbl1) = out[j3]
+                .split(';')
+                .next()
+                .and_then(|c| {
+                    let t = c.trim();
+                    t.strip_prefix("jr z,").or_else(|| t.strip_prefix("jp z,"))
+                })
+                .map(str::trim)
+            && let Some(j4) = next_real_idx(out, j3 + 1)
+            && is_trimmed_inst(&out[j4], "dec (hl)")
+            && let Some(j5) = next_real_idx(out, j4 + 1)
+            && let Some(lbl2) = out[j5]
+                .split(';')
+                .next()
+                .and_then(|c| {
+                    let t = c.trim();
+                    t.strip_prefix("jr nz,")
+                        .or_else(|| t.strip_prefix("jp nz,"))
+                })
+                .map(str::trim)
+            && lbl1 == lbl2
+        {
+            dec8_sites.push((
+                vec![j, j1, j2, j3, j4, j5],
+                addr_expr.to_string(),
+                lbl1.to_string(),
+                2,
+            ));
+            j = j5 + 1;
+            continue;
+        }
+        j += 1;
+    }
+
+    let mut changed = false;
+    // 16-bit helper is 15 B; each site saves 7 B -> profitable at >= 3 sites (or >= 1 if already present).
+    if dec16_sites.len() >= if has_dec16 { 1 } else { 3 } {
+        for (idxs, addr, tail_inst) in dec16_sites {
+            out[idxs[0]] = format!("    ld hl, {addr}");
+            out[idxs[1]] = "    call __aun_dec16_z".to_string();
+            out[idxs[2]] = tail_inst;
+            for &k in &idxs[3..] {
+                out[k] = DELETED_LINE.to_string();
+            }
+        }
+        if !has_dec16 {
+            appended_helpers.extend([
+                String::new(),
+                "__aun_dec16_z:".to_string(),
+                "    ld e, (hl)".to_string(),
+                "    inc hl".to_string(),
+                "    ld d, (hl)".to_string(),
+                "    ld a, d".to_string(),
+                "    or e".to_string(),
+                "    jr z, __aun_dec16_nz".to_string(),
+                "    dec de".to_string(),
+                "    ld (hl), d".to_string(),
+                "    dec hl".to_string(),
+                "    ld (hl), e".to_string(),
+                "    ld a, d".to_string(),
+                "    or e".to_string(),
+                "    ret".to_string(),
+                "__aun_dec16_nz:".to_string(),
+                "    inc a".to_string(),
+                "    ret".to_string(),
+            ]);
+        }
+        changed = true;
+    }
+
+    // 8-bit helper is 8 B; outline when total byte savings > 8 (or >= 1 site if already present).
+    let dec8_savings: usize = dec8_sites.iter().map(|s| s.3).sum();
+    if (!has_dec8 && dec8_savings > 8) || (has_dec8 && !dec8_sites.is_empty()) {
+        for (idxs, addr, lbl, _) in dec8_sites {
+            out[idxs[0]] = format!("    ld hl, {addr}");
+            out[idxs[1]] = "    call __aun_dec8_z".to_string();
+            out[idxs[2]] = format!("    jp nz, {lbl}");
+            for &k in &idxs[3..] {
+                out[k] = DELETED_LINE.to_string();
+            }
+        }
+        if !has_dec8 {
+            appended_helpers.extend([
+                String::new(),
+                "__aun_dec8_z:".to_string(),
+                "    ld a, (hl)".to_string(),
+                "    or a".to_string(),
+                "    jr z, __aun_dec8_nz".to_string(),
+                "    dec (hl)".to_string(),
+                "    ret".to_string(),
+                "__aun_dec8_nz:".to_string(),
+                "    inc a".to_string(),
+                "    ret".to_string(),
+            ]);
+        }
+        changed = true;
+    }
+
+    changed
 }
 
 fn is_top_level_fn_label(line: &str) -> bool {

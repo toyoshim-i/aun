@@ -1828,8 +1828,8 @@ pub(super) fn emit_function(
             && program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
             && func.cycle_budget.is_none(),
         use_mul16_helper: env.use_mul16_helper
-            && program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
-            && func.cycle_budget.is_none(),
+            && func.cycle_budget.is_none()
+            && (program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size || !fa.is_loop_hot),
         tail_jumped_trampoline: false,
         tail_cold_stubs: LirEmission::new(),
         runtime_needs,
