@@ -19,8 +19,103 @@ use std::collections::{HashMap, HashSet};
 pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
     let pass1 = peephole_forward_and_local(asm);
     let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
-    let pass3 = peephole_loop_and_step(&pass2);
+    let pass2b = peephole_const_reg_tracking(&pass2);
+    let pass3 = peephole_loop_and_step(&pass2b);
     enforce_ac79_mul64_erratum(&pass3)
+}
+
+/// #466: Tracks known immediate constants per GPR within each basic block and elides
+/// redundant `rX = imm` reloads (e.g. repeated `r0 = 0` in buffer-clear loops).
+fn peephole_const_reg_tracking(asm: &str) -> String {
+    let mut out: Vec<&str> = Vec::with_capacity(asm.lines().count());
+    let mut reg_const: [Option<u32>; 16] = [None; 16];
+    let mut in_pred_block = false;
+
+    for line in asm.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') {
+            out.push(line);
+            continue;
+        }
+        if t == "}" {
+            in_pred_block = false;
+            reg_const = [None; 16];
+            out.push(line);
+            continue;
+        }
+        if t.ends_with('{') {
+            in_pred_block = true;
+            reg_const = [None; 16];
+            out.push(line);
+            continue;
+        }
+        if in_pred_block
+            || t.ends_with(':')
+            || t.starts_with('.')
+            || t.starts_with("call ")
+            || t.starts_with("goto ")
+            || t.starts_with("if ")
+            || t.starts_with("ifs ")
+            || t == "rts"
+            || t.starts_with('{')
+            || t.starts_with('[')
+        {
+            // Stores `[rB+...] = rV` do not modify GPRs; everything else clears tracking.
+            if !(t.starts_with('[') && t.contains(" = ")) {
+                reg_const = [None; 16];
+            }
+            out.push(line);
+            continue;
+        }
+        if t.starts_with("b[") || t.starts_with("h[") {
+            // Subword stores do not modify GPRs.
+            out.push(line);
+            continue;
+        }
+        if t.starts_with("r1_r0") {
+            reg_const[0] = None;
+            reg_const[1] = None;
+            out.push(line);
+            continue;
+        }
+        if let Some((lhs, rhs)) = t.split_once(" = ") {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            if let Some(rn) = parse_gpr_idx(lhs) {
+                if let Ok(imm) = rhs.parse::<u32>() {
+                    if reg_const[rn] == Some(imm) {
+                        continue;
+                    }
+                    reg_const[rn] = Some(imm);
+                } else if let Some(sn) = parse_gpr_idx(rhs) {
+                    reg_const[rn] = reg_const[sn];
+                } else {
+                    reg_const[rn] = None;
+                }
+            }
+            out.push(line);
+            continue;
+        }
+        // Compound updates (`rX += ...`, `rX -= ...`, etc.) invalidate `rX`.
+        if let Some(lhs) = t.split_whitespace().next()
+            && let Some(rn) = parse_gpr_idx(lhs)
+        {
+            reg_const[rn] = None;
+        }
+        out.push(line);
+    }
+
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn parse_gpr_idx(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix('r')?;
+    let n = rest.parse::<usize>().ok()?;
+    (n <= 15).then_some(n)
 }
 
 fn peephole_forward_and_local(asm: &str) -> String {

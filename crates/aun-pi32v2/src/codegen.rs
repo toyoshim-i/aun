@@ -172,7 +172,7 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
 pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) program: &'a IrProgram,
     pub(crate) layout: &'a LayoutPi32v2,
-    opts: &'a CompileOptions,
+    pub(crate) opts: &'a CompileOptions,
     pub(crate) asm: String,
     lbl_counter: u32,
     helpers: HelperTracker,
@@ -242,7 +242,7 @@ impl<'a> CodegenPi32v2<'a> {
         self.layout.val_offs[&(fid, vid)]
     }
 
-    fn val_size(&self, fid: u32, vid: ValueId) -> u16 {
+    pub(crate) fn val_size(&self, fid: u32, vid: ValueId) -> u16 {
         self.layout.val_sizes.get(&(fid, vid)).copied().unwrap_or(4)
     }
 
@@ -601,25 +601,41 @@ impl<'a> CodegenPi32v2<'a> {
         let f = &self.program.functions[fid as usize];
         let thunk_lbl = format!("__aun_thunk_{fid}");
         let internal = internal_fn_label(self.program, fid);
+        let n_reg = crate::regalloc::internal_reg_param_count(self.program, f);
         self.emit_section_for_space(space);
         let _ = writeln!(self.asm, "\t.p2align\t1");
         let _ = writeln!(self.asm, "\t.type\t{thunk_lbl},@function");
         let _ = writeln!(self.asm, "{thunk_lbl}:");
         let _ = writeln!(self.asm, "\t[--sp] = {{rets, r14}}");
-        for i in 0..f.param_count.min(4) {
+        for i in n_reg..f.param_count.min(4) {
             let p_sz = type_size(self.program, &f.locals[i].ty);
             let p_off = self.slot_off(fid, i as SlotId);
             if matches!(p_sz, 1 | 2 | 4) {
                 self.emit_store_state(i as u8, p_off, p_sz);
             }
         }
-        for i in 4..f.param_count {
+        if f.param_count > 4 {
+            if n_reg > 0 {
+                let _ = writeln!(self.asm, "\t[--sp] = {{r0}}");
+            }
+            let base_sp = if n_reg > 0 { 12u32 } else { 8u32 };
+            for i in 4..f.param_count {
+                let p_sz = type_size(self.program, &f.locals[i].ty);
+                let p_off = self.slot_off(fid, i as SlotId);
+                let sp_off = base_sp + ((i - 4) as u32) * 4;
+                if matches!(p_sz, 1 | 2 | 4) {
+                    let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
+                    self.emit_store_state(0, p_off, p_sz);
+                }
+            }
+            if n_reg > 0 {
+                let _ = writeln!(self.asm, "\t{{r0}} = [sp++]");
+            }
+        }
+        for i in 0..n_reg {
             let p_sz = type_size(self.program, &f.locals[i].ty);
-            let p_off = self.slot_off(fid, i as SlotId);
-            let sp_off = 8u32 + ((i - 4) as u32) * 4;
-            if matches!(p_sz, 1 | 2 | 4) {
-                let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
-                self.emit_store_state(0, p_off, p_sz);
+            if p_sz < 4 {
+                self.emit_extend_reg(i as u8, p_sz, is_signed_ty(&f.locals[i].ty));
             }
         }
         let _ = writeln!(self.asm, "\tcall {internal}");
@@ -630,57 +646,67 @@ impl<'a> CodegenPi32v2<'a> {
 
     fn emit_pub_wrapper(&mut self, fid: u32, space: CodeSpace) -> Result<(), String> {
         let f = &self.program.functions[fid as usize];
-        let export = f.export_name.as_deref().unwrap_or(&f.name);
-        let internal = internal_fn_label(self.program, fid);
-
-        self.emit_section_for_space(space);
-        let _ = writeln!(self.asm, "\t.globl\t{export}");
-        let _ = writeln!(self.asm, "\t.p2align\t1");
-        let _ = writeln!(self.asm, "\t.type\t{export},@function");
-        let _ = writeln!(self.asm, "{export}:");
-        // Save return address, caller's r15 (Uchiguri base), and r14 (scratch) (12 bytes on stack).
-        let _ = writeln!(self.asm, "\t[--sp] = {{rets, r15, r14}}");
-
-        let is_ctx = self.opts.state_model == StateModel::Context;
-        if is_ctx {
-            let _ = writeln!(self.asm, "\tr15 = r0");
-        } else {
-            let _ = writeln!(self.asm, "\tr15 = __aun_ram");
-        }
-
-        // Copy C ABI parameters into the callee's Uchiguri parameter slots.
-        // In StaticBss mode: param 0..3 are in r0..r3, param 4+ at [sp + 12 + (i-4)*4].
-        // In Context mode:   ctx is in r0, param 0..2 are in r1..r3, param 3+ at [sp + 12 + (i-3)*4].
-        let reg_base = if is_ctx { 1usize } else { 0usize };
-        let max_reg_params = 4 - reg_base;
-
-        // First copy register args while r0..r3 are still live.
-        for i in 0..f.param_count.min(max_reg_params) {
+        for i in 0..f.param_count {
             let p_sz = type_size(self.program, &f.locals[i].ty);
-            let p_off = self.slot_off(fid, i as SlotId);
-            let reg = (reg_base + i) as u8;
-            if matches!(p_sz, 1 | 2 | 4) {
-                self.emit_store_state(reg, p_off, p_sz);
-            } else {
+            if !matches!(p_sz, 1 | 2 | 4) {
                 return Err(format!(
                     "pi32v2 exported `pub fn {}` parameter `{}` has unsupported aggregate C ABI size {p_sz}",
                     f.name, f.locals[i].name
                 ));
             }
         }
-        // Then copy stack args (if any).
-        for i in max_reg_params..f.param_count {
-            let p_sz = type_size(self.program, &f.locals[i].ty);
-            let p_off = self.slot_off(fid, i as SlotId);
-            let sp_off = 12u32 + ((i - max_reg_params) as u32) * 4;
-            if matches!(p_sz, 1 | 2 | 4) {
+        let export = f.export_name.as_deref().unwrap_or(&f.name);
+        let internal = internal_fn_label(self.program, fid);
+        let n_reg = crate::regalloc::internal_reg_param_count(self.program, f);
+
+        self.emit_section_for_space(space);
+        let _ = writeln!(self.asm, "\t.globl\t{export}");
+        let _ = writeln!(self.asm, "\t.p2align\t1");
+        let _ = writeln!(self.asm, "\t.type\t{export},@function");
+        let _ = writeln!(self.asm, "{export}:");
+        let _ = writeln!(self.asm, "\t[--sp] = {{rets, r15, r14}}");
+
+        let is_ctx = self.opts.state_model == StateModel::Context;
+        if is_ctx {
+            let _ = writeln!(self.asm, "\tr15 = r0");
+            // Spill stack args `n_reg.max(3)..` into Uchiguri slots using `r0` (r1..r3 live).
+            for i in n_reg.max(3)..f.param_count {
+                let p_sz = type_size(self.program, &f.locals[i].ty);
+                let p_off = self.slot_off(fid, i as SlotId);
+                let sp_off = 12u32 + ((i - 3) as u32) * 4;
                 let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
                 self.emit_store_state(0, p_off, p_sz);
-            } else {
-                return Err(format!(
-                    "pi32v2 exported `pub fn {}` parameter `{}` has unsupported aggregate C ABI size {p_sz}",
-                    f.name, f.locals[i].name
-                ));
+            }
+            // Shift C ABI r1..r3 -> internal r0..r2, and load 4th reg param from [sp+12].
+            for i in 0..n_reg.min(3) {
+                let _ = writeln!(self.asm, "\tr{i} = r{}", i + 1);
+            }
+            if n_reg == 4 {
+                let _ = writeln!(self.asm, "\tr3 = [sp+12]");
+            }
+        } else {
+            let _ = writeln!(self.asm, "\tr15 = __aun_ram");
+            if f.param_count > 4 {
+                if n_reg > 0 {
+                    let _ = writeln!(self.asm, "\t[--sp] = {{r0}}");
+                }
+                let base_sp = if n_reg > 0 { 16u32 } else { 12u32 };
+                for i in 4..f.param_count {
+                    let p_sz = type_size(self.program, &f.locals[i].ty);
+                    let p_off = self.slot_off(fid, i as SlotId);
+                    let sp_off = base_sp + ((i - 4) as u32) * 4;
+                    let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
+                    self.emit_store_state(0, p_off, p_sz);
+                }
+                if n_reg > 0 {
+                    let _ = writeln!(self.asm, "\t{{r0}} = [sp++]");
+                }
+            }
+        }
+        for i in 0..n_reg {
+            let p_sz = type_size(self.program, &f.locals[i].ty);
+            if p_sz < 4 {
+                self.emit_extend_reg(i as u8, p_sz, is_signed_ty(&f.locals[i].ty));
             }
         }
 
@@ -853,8 +879,19 @@ impl<'a> CodegenPi32v2<'a> {
         let _ = writeln!(self.asm, "{lbl}:");
         self.emit_prologue();
 
-        // Any parameter allocated to a callee-saved register is seeded from its Uchiguri slot.
-        for i in 0..f.param_count {
+        // #465: Leading <=4 scalar params arrive in `r0..r3`; remaining params are in Uchiguri slots.
+        let n_reg = crate::regalloc::internal_reg_param_count(self.program, f);
+        for i in 0..n_reg {
+            let slot = i as SlotId;
+            if let Some(&reg) = self.cur_slot_regs.get(&slot) {
+                let _ = writeln!(self.asm, "\tr{reg} = r{i}");
+            } else {
+                let sz = type_size(self.program, &f.locals[i].ty);
+                let off = self.slot_off(fid, slot);
+                self.emit_store_state(i as u8, off, sz);
+            }
+        }
+        for i in n_reg..f.param_count {
             let slot = i as SlotId;
             if let Some(&reg) = self.cur_slot_regs.get(&slot) {
                 let ty = &f.locals[i].ty;
@@ -919,6 +956,32 @@ impl<'a> CodegenPi32v2<'a> {
                 &total_uses,
             );
 
+            let const_off_plan = crate::select_fuse::analyze_const_off_mem_ops(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_skip,
+                &le16_emit,
+                &select_plan.skip,
+                &rmw_load_skip,
+                &rmw_add_map,
+                &total_uses,
+            );
+
+            let shared_idx = crate::select_fuse::analyze_shared_indexed_loads(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_skip,
+                &le16_emit,
+                &const_off_plan.skip_addrs,
+                &const_off_plan.mem_overrides,
+                &shared_le16,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
@@ -927,6 +990,8 @@ impl<'a> CodegenPi32v2<'a> {
                     || select_plan.skip.contains(&ii)
                     || rmw_load_skip.contains(&ii)
                     || shared_le16.skip_adds.contains(&ii)
+                    || const_off_plan.skip_addrs.contains(&ii)
+                    || shared_idx.skip_insts.contains(&ii)
                 {
                     ii += 1;
                     continue;
@@ -990,15 +1055,27 @@ impl<'a> CodegenPi32v2<'a> {
                     ii += 2;
                     continue;
                 }
-                // #450: Fold 1-use constant-offset pointer arithmetic + scalar LoadPtr/StorePtr.
-                if ii + 1 < emit_end
-                    && !le16_skip.contains(&(ii + 1))
-                    && !le16_emit.contains_key(&(ii + 1))
-                    && !select_plan.skip.contains(&(ii + 1))
-                    && !rmw_load_skip.contains(&(ii + 1))
-                    && self.try_emit_const_offset_mem_op(fid, bb, ii, &total_uses)
+                // #450 / #464: Fold constant-offset LoadPtr/StorePtr directly into `[rBase+imm]`.
+                if let Some(&(base_val, byte_off)) = const_off_plan.mem_overrides.get(&ii)
+                    && self.emit_const_off_mem_override(fid, &bb.insts[ii], base_val, byte_off)
                 {
-                    ii += 2;
+                    ii += 1;
+                    continue;
+                }
+                // #463: Shared `r14 = rBase + rRootIdx` across sibling indexed scalar loads.
+                if let Some(&(is_first, base_val, root_idx, elem_sz, byte_off)) =
+                    shared_idx.overrides.get(&ii)
+                    && self.emit_shared_idx_load_override(
+                        fid,
+                        &bb.insts[ii],
+                        is_first,
+                        base_val,
+                        root_idx,
+                        elem_sz,
+                        byte_off,
+                    )
+                {
+                    ii += 1;
                     continue;
                 }
                 // #438.3: Fuse 1-use `IndexAddr(base, idx, elem_size=1|2|4)` + scalar `LoadPtr`/`StorePtr`
@@ -1560,7 +1637,9 @@ impl<'a> CodegenPi32v2<'a> {
             }
             IrInst::Call { dst, func, args } => {
                 let callee = &self.program.functions[*func as usize];
-                for (i, &arg) in args.iter().enumerate() {
+                let n_reg = crate::regalloc::internal_reg_param_count(self.program, callee);
+                // Store overflow/aggregate args (`n_reg..`) to Uchiguri slots first (r0..r3 free).
+                for (i, &arg) in args.iter().enumerate().skip(n_reg) {
                     let p_sz = type_size(self.program, &callee.locals[i].ty);
                     let p_off = self.slot_off(*func, i as SlotId);
                     if matches!(p_sz, 1 | 2 | 4) {
@@ -1570,6 +1649,13 @@ impl<'a> CodegenPi32v2<'a> {
                         let a_off = self.val_off(fid, arg);
                         self.emit_copy_state(p_off, a_off, p_sz);
                     }
+                }
+                // #465: Load leading <=4 scalar args directly into `r0..r3` (clobber-safe because
+                // intra-BB regalloc excludes `r2`/`r3` across `Call`).
+                for (i, &arg) in args.iter().enumerate().take(n_reg) {
+                    let ty = &callee.locals[i].ty;
+                    let p_sz = type_size(self.program, ty);
+                    self.emit_load_val(i as u8, fid, arg, p_sz, is_signed_ty(ty));
                 }
                 let target = internal_fn_label(self.program, *func);
                 let callee_space = self
@@ -1699,8 +1785,7 @@ impl<'a> CodegenPi32v2<'a> {
                         self.emit_load_mem(0, 1, tag_off, 1, false, 2);
                         self.emit_mov_u32(2, u32::from(st_id));
                         let _ = writeln!(self.asm, "\tif (r0 != r2) goto {next_lbl}");
-                        let self_dst = self.slot_off(exit_fn, 0);
-                        self.emit_copy_state(self_dst, p, 4);
+                        self.emit_load_state(0, p, 4, false);
                         let lbl = internal_fn_label(self.program, exit_fn);
                         let callee_space = self
                             .layout
@@ -1739,8 +1824,7 @@ impl<'a> CodegenPi32v2<'a> {
                     .get(*to_state as usize)
                     .and_then(|st| st.on_enter)
                 {
-                    let self_dst = self.slot_off(enter_fn, 0);
-                    self.emit_copy_state(self_dst, p, 4);
+                    self.emit_load_state(0, p, 4, false);
                     let lbl = internal_fn_label(self.program, enter_fn);
                     let callee_space = self
                         .layout
@@ -1777,10 +1861,12 @@ impl<'a> CodegenPi32v2<'a> {
                     let _ = writeln!(self.asm, "\tif (r0 != r2) goto {next_lbl}");
 
                     let callee = &self.program.functions[target_fn as usize];
-                    let self_dst = self.slot_off(target_fn, 0);
-                    self.emit_copy_state(self_dst, p, 4);
+                    let n_reg = crate::regalloc::internal_reg_param_count(self.program, callee);
                     for (i, &arg) in args.iter().enumerate() {
                         let p_idx = i + 1;
+                        if p_idx < n_reg {
+                            continue;
+                        }
                         let p_sz = type_size(self.program, &callee.locals[p_idx].ty);
                         let p_off = self.slot_off(target_fn, p_idx as SlotId);
                         if matches!(p_sz, 1 | 2 | 4) {
@@ -1790,6 +1876,20 @@ impl<'a> CodegenPi32v2<'a> {
                             let a_off = self.val_off(fid, arg);
                             self.emit_copy_state(p_off, a_off, p_sz);
                         }
+                    }
+                    for (i, &arg) in args.iter().enumerate() {
+                        let p_idx = i + 1;
+                        if p_idx < n_reg {
+                            let ty = &callee.locals[p_idx].ty;
+                            let p_sz = type_size(self.program, ty);
+                            self.emit_load_val(p_idx as u8, fid, arg, p_sz, is_signed_ty(ty));
+                        }
+                    }
+                    if n_reg > 0 {
+                        self.emit_load_state(0, p, 4, false);
+                    } else {
+                        let self_dst = self.slot_off(target_fn, 0);
+                        self.emit_copy_state(self_dst, p, 4);
                     }
                     let lbl = internal_fn_label(self.program, target_fn);
                     let callee_space = self
@@ -2149,8 +2249,10 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
-                self.emit_load_val(0, fid, lhs, sz, signed);
-                self.emit_load_val(1, fid, rhs, sz, signed);
+                // #462: 0-branch predicated bool (`rD = 0; if/ifs (rL op rR) { rD = 1 }`).
+                let dr = self.dst_reg_or(dst, 0);
+                let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
                 let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                     "ifs"
                 } else {
@@ -2165,14 +2267,19 @@ impl<'a> CodegenPi32v2<'a> {
                     IrBinOp::Ge => ">=",
                     _ => unreachable!(),
                 };
-                let t_lbl = self.fresh_lbl("cmp_t");
-                let d_lbl = self.fresh_lbl("cmp_d");
-                let _ = writeln!(self.asm, "\t{kw} (r0 {cmp_sym} r1) goto {t_lbl}");
-                let _ = writeln!(self.asm, "\tr0 = 0");
-                let _ = writeln!(self.asm, "\tgoto {d_lbl}\n{t_lbl}:");
-                let _ = writeln!(self.asm, "\tr0 = 1");
-                let _ = writeln!(self.asm, "{d_lbl}:");
-                self.emit_store_val(0, fid, dst, 1);
+                if dr != lr && dr != rr {
+                    let _ = writeln!(self.asm, "\tr{dr} = 0");
+                    let _ = writeln!(self.asm, "\t{kw} (r{lr} {cmp_sym} r{rr}) {{");
+                    let _ = writeln!(self.asm, "\t\tr{dr} = 1");
+                    let _ = writeln!(self.asm, "\t}}");
+                } else {
+                    let _ = writeln!(self.asm, "\tr14 = 0");
+                    let _ = writeln!(self.asm, "\t{kw} (r{lr} {cmp_sym} r{rr}) {{");
+                    let _ = writeln!(self.asm, "\t\tr14 = 1");
+                    let _ = writeln!(self.asm, "\t}}");
+                    let _ = writeln!(self.asm, "\tr{dr} = r14");
+                }
+                self.finish_dst(dr, fid, dst, 1);
             }
         }
     }
@@ -2342,69 +2449,16 @@ impl<'a> CodegenPi32v2<'a> {
         }
     }
 
-    fn emit_rodata_and_state(&mut self) {
-        // 1. Read-only globals (`static` / `const` tables).
-        let mut ro_globals: Vec<usize> = self
-            .layout
-            .global_locs
-            .iter()
-            .filter_map(|(&idx, &loc)| match loc {
-                GlobalLoc::Rom(_) => Some(idx),
-                GlobalLoc::Ram(_) => None,
-            })
-            .collect();
-        ro_globals.sort_unstable();
-
-        if !ro_globals.is_empty()
-            || (self.opts.state_model == StateModel::Context && !self.layout.ram_inits.is_empty())
-        {
-            let _ = writeln!(self.asm, "\t.section\t.rodata,\"a\",@progbits");
-            for idx in ro_globals {
-                let g = &self.program.globals[idx];
-                let sz = self.program.type_size_u32(&g.ty).max(1) as usize;
-                let mut raw = vec![0u8; sz];
-                let n = g.init.len().min(sz);
-                raw[..n].copy_from_slice(&g.init[..n]);
-                let _ = writeln!(self.asm, "\t.p2align\t2");
-                let _ = writeln!(self.asm, "\t.type\t__aun_ro_{idx},@object");
-                let _ = writeln!(self.asm, "__aun_ro_{idx}:");
-                emit_byte_lines(&mut self.asm, &raw);
-                let _ = writeln!(self.asm, "\t.size\t__aun_ro_{idx}, {sz}\n");
-            }
-            if self.opts.state_model == StateModel::Context {
-                for (i, (_off, bytes)) in self.layout.ram_inits.iter().enumerate() {
-                    let _ = writeln!(self.asm, "\t.p2align\t2");
-                    let _ = writeln!(self.asm, "__aun_init_{i}:");
-                    emit_byte_lines(&mut self.asm, bytes);
-                    let _ = writeln!(self.asm, "\t.size\t__aun_init_{i}, {}\n", bytes.len());
+    pub(crate) fn emit_byte_lines(out: &mut String, bytes: &[u8]) {
+        for chunk in bytes.chunks(16) {
+            let _ = write!(out, "\t.byte\t");
+            for (i, b) in chunk.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(out, ", ");
                 }
+                let _ = write!(out, "0x{b:02X}");
             }
-        }
-
-        // 2. Static state buffer `__aun_ram` in `StaticBss` mode.
-        if self.opts.state_model == StateModel::StaticBss {
-            let total = self.layout.total_state_size as usize;
-            if self.layout.ram_inits.is_empty() {
-                let _ = writeln!(self.asm, "\t.bss");
-                let _ = writeln!(self.asm, "\t.p2align\t2");
-                let _ = writeln!(self.asm, "\t.type\t__aun_ram,@object");
-                let _ = writeln!(self.asm, "__aun_ram:");
-                let _ = writeln!(self.asm, "\t.zero\t{total}");
-                let _ = writeln!(self.asm, "\t.size\t__aun_ram, {total}");
-            } else {
-                let mut img = vec![0u8; total];
-                for (off, bytes) in &self.layout.ram_inits {
-                    let start = *off as usize;
-                    let end = (start + bytes.len()).min(total);
-                    img[start..end].copy_from_slice(&bytes[..end - start]);
-                }
-                let _ = writeln!(self.asm, "\t.data");
-                let _ = writeln!(self.asm, "\t.p2align\t2");
-                let _ = writeln!(self.asm, "\t.type\t__aun_ram,@object");
-                let _ = writeln!(self.asm, "__aun_ram:");
-                emit_byte_lines(&mut self.asm, &img);
-                let _ = writeln!(self.asm, "\t.size\t__aun_ram, {total}");
-            }
+            let _ = writeln!(out);
         }
     }
 }
@@ -2420,19 +2474,6 @@ fn parse_pi32v2_reg(reg: &str) -> Result<u8, String> {
         ));
     }
     Ok(rnum)
-}
-
-fn emit_byte_lines(out: &mut String, bytes: &[u8]) {
-    for chunk in bytes.chunks(16) {
-        let _ = write!(out, "\t.byte\t");
-        for (i, b) in chunk.iter().enumerate() {
-            if i > 0 {
-                let _ = write!(out, ", ");
-            }
-            let _ = write!(out, "0x{b:02X}");
-        }
-        let _ = writeln!(out);
-    }
 }
 
 fn collect_phi_copies(program: &IrProgram, func: &aun_ir::IrFunction) -> PhiCopyMap {

@@ -974,3 +974,168 @@ pub fn four_tap_le16(pcm: &[u8; 32], pos: u32) -> i32 {
     // pos=2 -> b0=4 -> samples [30, -40, 100, 200] -> 30 + (-80) + 400 + 200 = 550
     assert_eq!(vm.call("four_tap_le16", &[ctx, pcm_addr, 2]) as i32, 550);
 }
+
+#[test]
+fn pi32v2_issues461_to_466_clamp_bool_shared_idx_const_off_reg_abi_and_const_track() {
+    let src = r#"
+pub fn two_sided_clamp(x: i32) -> i32 {
+    let hi: i32 = if x > 1073741823 { 1073741823 } else { x };
+    let res: i32 = if x < -1073741824 { -1073741824 } else { hi };
+    return res;
+}
+
+pub fn carry_bool(pos_lo: u32, step: u32) -> u32 {
+    let lo1: u32 = pos_lo +% step;
+    let c: bool = lo1 < pos_lo;
+    return c as u32;
+}
+
+pub fn four_tap_i16_direct(pcm: &[i16; 16], pos: u32) -> i32 {
+    let b0: u32 = pos & 7;
+    let s0: i32 = pcm[b0] as i32;
+    let s1: i32 = pcm[b0 + 1] as i32;
+    let s2: i32 = pcm[b0 + 2] as i32;
+    let s3: i32 = pcm[b0 + 3] as i32;
+    return s0 + s1 * 2 + s2 * 4 + s3;
+}
+
+#[inline(never)]
+fn helper_4args(a: u8, b: i32, c: u32, d: u8) -> i32 {
+    return (a as i32) + b + (c as i32) + (d as i32);
+}
+
+pub fn call_4args_reg_abi(a: u8, b: i32, c: u32, d: u8) -> i32 {
+    return helper_4args(a, b, c, d) + helper_4args(d, c as i32, b as u32, a);
+}
+
+pub fn clear_quad(buf: &mut [i32; 8]) {
+    buf[0] = 0;
+    buf[2] = 0;
+    buf[5] = 0;
+    buf[7] = 0;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    // #461: Two-sided clamp lowers to `smin` + `smax` with zero `ifs (` branches.
+    let clamp_body = out
+        .asm_listing
+        .split("__aun_fn_0_two_sided_clamp:\n")
+        .nth(1)
+        .expect("two_sided_clamp")
+        .split(".size\t__aun_fn_0_two_sided_clamp")
+        .next()
+        .unwrap();
+    assert!(
+        clamp_body.contains("= smin(")
+            && clamp_body.contains("= smax(")
+            && !clamp_body.contains("ifs ("),
+        "issue #461: expected smin+smax with zero ifs in two_sided_clamp:\n{clamp_body}"
+    );
+
+    // #462: Standalone bool compare uses 0-branch predicated `if (...) { ... }`, no `.L_cmp_t`.
+    let bool_body = out
+        .asm_listing
+        .split("__aun_fn_1_carry_bool:\n")
+        .nth(1)
+        .expect("carry_bool")
+        .split(".size\t__aun_fn_1_carry_bool")
+        .next()
+        .unwrap();
+    assert!(
+        bool_body.contains("{\n") && !bool_body.contains(".L_cmp_t"),
+        "issue #462: expected 0-branch predicated bool in carry_bool:\n{bool_body}"
+    );
+
+    // #463: Direct 16-bit 4-tap loads share `r14` base (`h[r14+0/+2/+4/+6] (s)`).
+    let tap_body = out
+        .asm_listing
+        .split("__aun_fn_2_four_tap_i16_direct:\n")
+        .nth(1)
+        .expect("four_tap_i16_direct")
+        .split(".size\t__aun_fn_2_four_tap_i16_direct")
+        .next()
+        .unwrap();
+    assert!(
+        tap_body.contains("h[r14+0] (s)")
+            && tap_body.contains("h[r14+2] (s)")
+            && tap_body.contains("h[r14+4] (s)")
+            && tap_body.contains("h[r14+6] (s)"),
+        "issue #463: expected shared r14 base for direct i16 loads:\n{tap_body}"
+    );
+
+    // #465: Internal 4-arg call passes args in r0..r3 with zero `[r15+...]` marshaling.
+    let helper_body = out
+        .asm_listing
+        .split("__aun_fn_3_helper_4args:\n")
+        .nth(1)
+        .expect("helper_4args")
+        .split(".size\t__aun_fn_3_helper_4args")
+        .next()
+        .unwrap();
+    assert!(
+        !helper_body.contains("[r15+"),
+        "issue #465: expected zero [r15+] param loads in helper_4args:\n{helper_body}"
+    );
+
+    // #464 + #466: Constant offsets `[r...+0/+4/+8/+12]` and `r0 = 0` emitted only once.
+    let clear_body = out
+        .asm_listing
+        .split("__aun_fn_5_clear_quad:\n")
+        .nth(1)
+        .expect("clear_quad")
+        .split(".size\t__aun_fn_5_clear_quad")
+        .next()
+        .unwrap();
+    assert_eq!(
+        clear_body.matches("= 0\n").count(),
+        1,
+        "issue #466: expected single `= 0` load in clear_quad:\n{clear_body}"
+    );
+    assert!(
+        clear_body.contains("+8]") && clear_body.contains("+20]") && clear_body.contains("+28]"),
+        "issue #464: expected folded +8/+20/+28 stores in clear_quad:\n{clear_body}"
+    );
+
+    // VM functional verification for all functions.
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+
+    assert_eq!(vm.call("two_sided_clamp", &[ctx, 500]) as i32, 500);
+    assert_eq!(
+        vm.call("two_sided_clamp", &[ctx, 0x7FFF_0000]) as i32,
+        1073741823
+    );
+    assert_eq!(
+        vm.call("two_sided_clamp", &[ctx, (-2000000000i32) as u32]) as i32,
+        -1073741824
+    );
+
+    assert_eq!(vm.call("carry_bool", &[ctx, 0xFFFF_FFF0, 0x20]), 1);
+    assert_eq!(vm.call("carry_bool", &[ctx, 0x0000_0010, 0x20]), 0);
+
+    let mut pcm_bytes = Vec::new();
+    for v in [
+        10i16, -20, 30, -40, 100, 200, -300, 400, 1, 2, 3, 4, 5, 6, 7, 8,
+    ] {
+        pcm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let pcm_addr = vm.alloc_host_buf(&pcm_bytes);
+    assert_eq!(
+        vm.call("four_tap_i16_direct", &[ctx, pcm_addr, 2]) as i32,
+        550
+    );
+
+    assert_eq!(
+        vm.call("call_4args_reg_abi", &[ctx, 10, 20, 30, 40]) as i32,
+        200
+    );
+
+    let buf_addr = vm.alloc_host_buf(&[0xFFu8; 32]);
+    vm.call("clear_quad", &[ctx, buf_addr]);
+    for k in [0u32, 2, 5, 7] {
+        assert_eq!(vm.read_u32(buf_addr + k * 4), 0);
+    }
+    assert_eq!(vm.read_u32(buf_addr + 4), 0xFFFF_FFFF);
+}

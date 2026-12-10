@@ -15,6 +15,16 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) use aun_ir::le16::CoalescedLe16;
 
+/// Returns the number of leading scalar parameters (`<= 4` bytes, up to 4) passed in `r0..r3`
+/// under the internal `pi32v2` register ABI (#465).
+pub(crate) fn internal_reg_param_count(program: &IrProgram, f: &IrFunction) -> usize {
+    f.locals
+        .iter()
+        .take(f.param_count.min(4))
+        .take_while(|l| matches!(type_size(program, &l.ty), 1 | 2 | 4))
+        .count()
+}
+
 pub(crate) fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
     match inst {
         IrInst::Call { .. }

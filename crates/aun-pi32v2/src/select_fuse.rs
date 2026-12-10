@@ -13,6 +13,9 @@ use std::fmt::Write;
 pub(crate) struct SelectFusionPlan {
     pub(crate) deferred_cmps: HashMap<ValueId, (IrBinOp, IrType, ValueId, ValueId)>,
     pub(crate) cast_i32_to_i16: HashMap<ValueId, (usize, ValueId)>,
+    /// #461: Tracks signed 32-bit `smin(x, bound)` / `smax(x, bound)` Select outputs so a
+    /// subsequent `Select(x < lo, lo, smin(x, hi))` (with `lo <= hi`) lowers directly to `smax`.
+    pub(crate) smin_smax_defs: HashMap<ValueId, (bool, ValueId, i32)>,
     pub(crate) skip: HashSet<usize>,
 }
 
@@ -188,9 +191,47 @@ impl SelectFusionPlan {
             }
         }
 
+        // #461: Record signed 32-bit `smin(x, bound)` / `smax(x, bound)` Select outputs so a
+        // subsequent `Select(x < lo, lo, smin(x, hi))` (with `lo <= hi`) lowers directly to `smax`.
+        let mut smin_smax_defs: HashMap<ValueId, (bool, ValueId, i32)> = HashMap::new();
+        for inst in &bb.insts[..emit_end] {
+            if let IrInst::Select {
+                dst,
+                cond,
+                true_val,
+                false_val,
+                ty: sel_ty,
+            } = inst
+                && is_signed_ty(sel_ty)
+                && type_size(cg.program, sel_ty) == 4
+                && let Some(&(cmp_op, ref cmp_ty, lhs, rhs)) = deferred_cmps.get(cond)
+                && matches!(
+                    cmp_op,
+                    IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+                )
+                && is_signed_ty(cmp_ty)
+                && type_size(cg.program, cmp_ty) == 4
+                && ((cg.vals_match_s32(*true_val, lhs, None)
+                    && cg.vals_match_s32(*false_val, rhs, None))
+                    || (cg.vals_match_s32(*true_val, rhs, None)
+                        && cg.vals_match_s32(*false_val, lhs, None)))
+            {
+                let is_min = matches!(
+                    (cmp_op, cg.vals_match_s32(*true_val, lhs, None)),
+                    (IrBinOp::Lt | IrBinOp::Le, true) | (IrBinOp::Gt | IrBinOp::Ge, false)
+                );
+                if let Some(&(c, _)) = cg.cur_consts.get(&rhs) {
+                    smin_smax_defs.insert(*dst, (is_min, lhs, c as i32));
+                } else if let Some(&(c, _)) = cg.cur_consts.get(&lhs) {
+                    smin_smax_defs.insert(*dst, (is_min, rhs, c as i32));
+                }
+            }
+        }
+
         Self {
             deferred_cmps,
             cast_i32_to_i16,
+            smin_smax_defs,
             skip,
         }
     }
@@ -554,6 +595,41 @@ impl CodegenPi32v2<'_> {
                 return ii2 + 1;
             }
 
+            // #461: Check for 2-bound 32-bit clamp `s1 = smin(x, hi); s2 = Select(x < lo, lo, s1)`
+            // (or symmetric `s1 = smax(x, lo); s2 = Select(x > hi, hi, s1)`) with `lo <= hi`.
+            if sel_sz == 4
+                && total_uses.get(&sel_dst).copied().unwrap_or(0) == 1
+                && let Some(&(is_min1, x_i32, b1_val)) = plan.smin_smax_defs.get(&sel_dst)
+                && let Some((ii2, sel_dst2, is_min2, bound2)) = self.find_paired_i32_clamp(
+                    bb,
+                    ii + 1,
+                    emit_end,
+                    sel_dst,
+                    x_i32,
+                    is_min1,
+                    b1_val,
+                    plan,
+                )
+            {
+                let dr = self.dst_reg_or(sel_dst2, 0);
+                let lr = self.load_val_or_reg(0, fid, lhs, 4, true);
+                let rr = self.load_val_or_reg(1, fid, rhs, 4, true);
+                if dr == rr && dr != lr {
+                    let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{lr})");
+                } else {
+                    if dr != lr {
+                        let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
+                    }
+                    let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{rr})");
+                }
+                let mn2 = if is_min2 { "smin" } else { "smax" };
+                let b2_scratch = if dr == 1 { 0 } else { 1 };
+                let b2r = self.load_val_or_reg(b2_scratch, fid, bound2, 4, true);
+                let _ = writeln!(self.asm, "\tr{dr} = {mn2}(r{dr}, r{b2r})");
+                self.finish_dst(dr, fid, sel_dst2, 4);
+                return ii2 + 1;
+            }
+
             let dr = self.dst_reg_or(sel_dst, 0);
             let lr = self.load_val_or_reg(0, fid, lhs, 4, true);
             let rr = self.load_val_or_reg(1, fid, rhs, 4, true);
@@ -570,6 +646,35 @@ impl CodegenPi32v2<'_> {
                 let _ = writeln!(self.asm, "\tr{dr} = r{dr}.l (s)");
             }
             self.finish_dst(dr, fid, sel_dst, sel_sz);
+            return ii + 1;
+        }
+
+        // 1b. #461: Standalone second half of a 2-sided 32-bit clamp:
+        // `Select(x < lo, lo, y)` where `y = smin(x, hi)` and `lo <= hi` -> `rD = smax(y, lo)`
+        // (and symmetric `Select(x > hi, hi, y)` where `y = smax(x, lo)` and `lo <= hi` -> `rD = smin(y, hi)`).
+        if matches!(
+            cmp_op,
+            IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+        ) && cmp_signed
+            && cmp_sz == 4
+            && sel_signed
+            && sel_sz == 4
+            && let Some((y_val, bound_val, is_min2)) =
+                self.match_chained_i32_clamp(cmp_op, lhs, rhs, true_val, false_val, plan)
+        {
+            let mn2 = if is_min2 { "smin" } else { "smax" };
+            let dr = self.dst_reg_or(sel_dst, 0);
+            let yr = self.load_val_or_reg(0, fid, y_val, 4, true);
+            let br = self.load_val_or_reg(1, fid, bound_val, 4, true);
+            if dr == br && dr != yr {
+                let _ = writeln!(self.asm, "\tr{dr} = {mn2}(r{dr}, r{yr})");
+            } else {
+                if dr != yr {
+                    let _ = writeln!(self.asm, "\tr{dr} = r{yr}");
+                }
+                let _ = writeln!(self.asm, "\tr{dr} = {mn2}(r{dr}, r{br})");
+            }
+            self.finish_dst(dr, fid, sel_dst, 4);
             return ii + 1;
         }
 
@@ -697,17 +802,281 @@ impl CodegenPi32v2<'_> {
         None
     }
 
-    /// #450: Fold 1-use constant-offset pointer arithmetic (`FieldAddr`, `IndexAddr` with const
-    /// index, or 32-bit `BinOp::Add(base, const_imm)`) + scalar `LoadPtr`/`StorePtr` directly
-    /// into `[rBase+imm]` / `h[rBase+imm]` / `b[rBase+imm]`.
-    pub(crate) fn try_emit_const_offset_mem_op(
+    /// #461: Matches `Select(x < lo, lo, y)` where `y = smin(x, hi)` and `lo <= hi` (returning
+    /// `(y, lo, false)` -> `smax(y, lo)`), or symmetric `Select(x > hi, hi, y)` where
+    /// `y = smax(x, lo)` and `lo <= hi` (returning `(y, hi, true)` -> `smin(y, hi)`).
+    fn match_chained_i32_clamp(
+        &self,
+        cmp_op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+        plan: &SelectFusionPlan,
+    ) -> Option<(ValueId, ValueId, bool)> {
+        let (x_on_lhs, x_val, bound_val, bound_c) = if let Some(&(c, _)) = self.cur_consts.get(&rhs)
+        {
+            (true, lhs, rhs, c as i32)
+        } else if let Some(&(c, _)) = self.cur_consts.get(&lhs) {
+            (false, rhs, lhs, c as i32)
+        } else {
+            return None;
+        };
+        let (y_val, y_is_true) = if self.vals_match_s32(true_val, bound_val, None) {
+            (false_val, false)
+        } else if self.vals_match_s32(false_val, bound_val, None) {
+            (true_val, true)
+        } else {
+            return None;
+        };
+        let &(is_min1, x1, b1) = plan.smin_smax_defs.get(&y_val)?;
+        if x1 != x_val {
+            return None;
+        }
+        let is_min2 = matches!(
+            (cmp_op, x_on_lhs, y_is_true),
+            (IrBinOp::Lt | IrBinOp::Le, true, true)
+                | (IrBinOp::Gt | IrBinOp::Ge, true, false)
+                | (IrBinOp::Gt | IrBinOp::Ge, false, true)
+                | (IrBinOp::Lt | IrBinOp::Le, false, false)
+        );
+        if is_min2 == is_min1 {
+            return None;
+        }
+        // Require `lo <= hi`: if `s1` is `smin(x, hi)` (`is_min1`), then `bound_c` is `lo <= hi`.
+        let valid_bounds = if is_min1 {
+            bound_c <= b1
+        } else {
+            b1 <= bound_c
+        };
+        valid_bounds.then_some((y_val, bound_val, is_min2))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_paired_i32_clamp(
+        &self,
+        bb: &BasicBlock,
+        start: usize,
+        emit_end: usize,
+        sel1_dst: ValueId,
+        x_i32: ValueId,
+        is_min1: bool,
+        b1_val: i32,
+        plan: &SelectFusionPlan,
+    ) -> Option<(usize, ValueId, bool, ValueId)> {
+        let mut k = start;
+        while k < emit_end {
+            if plan.skip.contains(&k) || matches!(bb.insts[k], IrInst::ConstInt { .. }) {
+                k += 1;
+                continue;
+            }
+            let IrInst::Select {
+                dst: sel2_dst,
+                cond: cond2,
+                true_val: tv2,
+                false_val: fv2,
+                ty: sel2_ty,
+            } = &bb.insts[k]
+            else {
+                return None;
+            };
+            if !is_signed_ty(sel2_ty) || type_size(self.program, sel2_ty) != 4 {
+                return None;
+            }
+            let &(op2, ref ty2, lhs2, rhs2) = plan.deferred_cmps.get(cond2)?;
+            if !matches!(op2, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
+                || !is_signed_ty(ty2)
+                || type_size(self.program, ty2) != 4
+            {
+                return None;
+            }
+            let (y_val, bound2, is_min2) =
+                self.match_chained_i32_clamp(op2, lhs2, rhs2, *tv2, *fv2, plan)?;
+            if y_val != sel1_dst {
+                return None;
+            }
+            let _ = (x_i32, is_min1, b1_val);
+            return Some((k, *sel2_dst, is_min2, bound2));
+        }
+        None
+    }
+
+    pub(crate) fn emit_const_off_mem_override(
         &mut self,
         fid: u32,
-        bb: &BasicBlock,
-        ii: usize,
-        total_uses: &HashMap<ValueId, usize>,
+        inst: &IrInst,
+        base_val: ValueId,
+        byte_off: u32,
     ) -> bool {
-        let Some((addr_dst, base_val, byte_off)) = (match &bb.insts[ii] {
+        match inst {
+            IrInst::LoadPtr { dst, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                let dr = self.dst_reg_or(*dst, 0);
+                self.emit_load_mem(dr, br, byte_off, sz, is_signed_ty(ty), 14);
+                self.finish_dst(dr, fid, *dst, sz);
+                true
+            }
+            IrInst::StorePtr { val, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                self.emit_store_mem(vr, br, byte_off, sz, 14);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_shared_idx_load_override(
+        &mut self,
+        fid: u32,
+        inst: &IrInst,
+        is_first: bool,
+        base_val: ValueId,
+        root_idx: ValueId,
+        elem_sz: u16,
+        byte_off: u32,
+    ) -> bool {
+        let IrInst::LoadPtr { dst, ty, .. } = inst else {
+            return false;
+        };
+        if is_first {
+            let br = self.load_val_or_reg(0, fid, base_val, 4, false);
+            let idx_sz = self.val_size(fid, root_idx);
+            let ir = self.load_val_or_reg(1, fid, root_idx, idx_sz, false);
+            match elem_sz {
+                1 => {
+                    let _ = writeln!(self.asm, "\tr14 = r{br} + r{ir}");
+                }
+                2 => {
+                    let _ = writeln!(self.asm, "\tr14 = r{ir} << 1");
+                    let _ = writeln!(self.asm, "\tr14 = r{br} + r14");
+                }
+                _ => {
+                    let _ = writeln!(self.asm, "\tr14 = r{ir} << 2");
+                    let _ = writeln!(self.asm, "\tr14 = r{br} + r14");
+                }
+            }
+        }
+        let sz = type_size(self.program, ty);
+        let dr = self.dst_reg_or(*dst, 0);
+        self.emit_load_mem(dr, 14, byte_off, sz, is_signed_ty(ty), 14);
+        self.finish_dst(dr, fid, *dst, sz);
+        true
+    }
+
+    pub(crate) fn emit_rodata_and_state(&mut self) {
+        use crate::StateModel;
+        use crate::layout::GlobalLoc;
+
+        let mut ro_globals: Vec<usize> = self
+            .layout
+            .global_locs
+            .iter()
+            .filter_map(|(&idx, &loc)| match loc {
+                GlobalLoc::Rom(_) => Some(idx),
+                GlobalLoc::Ram(_) => None,
+            })
+            .collect();
+        ro_globals.sort_unstable();
+
+        if !ro_globals.is_empty()
+            || (self.opts.state_model == StateModel::Context && !self.layout.ram_inits.is_empty())
+        {
+            let _ = writeln!(self.asm, "\t.section\t.rodata,\"a\",@progbits");
+            for idx in ro_globals {
+                let g = &self.program.globals[idx];
+                let sz = self.program.type_size_u32(&g.ty).max(1) as usize;
+                let mut raw = vec![0u8; sz];
+                let n = g.init.len().min(sz);
+                raw[..n].copy_from_slice(&g.init[..n]);
+                let _ = writeln!(self.asm, "\t.p2align\t2");
+                let _ = writeln!(self.asm, "\t.type\t__aun_ro_{idx},@object");
+                let _ = writeln!(self.asm, "__aun_ro_{idx}:");
+                Self::emit_byte_lines(&mut self.asm, &raw);
+                let _ = writeln!(self.asm, "\t.size\t__aun_ro_{idx}, {sz}\n");
+            }
+            if self.opts.state_model == StateModel::Context {
+                for (i, (_off, bytes)) in self.layout.ram_inits.iter().enumerate() {
+                    let _ = writeln!(self.asm, "\t.p2align\t2");
+                    let _ = writeln!(self.asm, "__aun_init_{i}:");
+                    Self::emit_byte_lines(&mut self.asm, bytes);
+                    let _ = writeln!(self.asm, "\t.size\t__aun_init_{i}, {}\n", bytes.len());
+                }
+            }
+        }
+
+        if self.opts.state_model == StateModel::StaticBss {
+            let total = self.layout.total_state_size as usize;
+            if self.layout.ram_inits.is_empty() {
+                let _ = writeln!(self.asm, "\t.bss");
+                let _ = writeln!(self.asm, "\t.p2align\t2");
+                let _ = writeln!(self.asm, "\t.type\t__aun_ram,@object");
+                let _ = writeln!(self.asm, "__aun_ram:");
+                let _ = writeln!(self.asm, "\t.zero\t{total}");
+                let _ = writeln!(self.asm, "\t.size\t__aun_ram, {total}");
+            } else {
+                let mut img = vec![0u8; total];
+                for (off, bytes) in &self.layout.ram_inits {
+                    let start = *off as usize;
+                    let end = (start + bytes.len()).min(total);
+                    img[start..end].copy_from_slice(&bytes[..end - start]);
+                }
+                let _ = writeln!(self.asm, "\t.data");
+                let _ = writeln!(self.asm, "\t.p2align\t2");
+                let _ = writeln!(self.asm, "\t.type\t__aun_ram,@object");
+                let _ = writeln!(self.asm, "__aun_ram:");
+                Self::emit_byte_lines(&mut self.asm, &img);
+                let _ = writeln!(self.asm, "\t.size\t__aun_ram, {total}");
+            }
+        }
+    }
+}
+
+/// #464 / #450: Non-adjacent & multi-use constant-offset memory folding plan.
+/// Maps `LoadPtr`/`StorePtr` instruction indices to `(base_val, byte_off)`, and records
+/// `FieldAddr`/`IndexAddr`/`Add` indices whose uses are ALL folded so they can be skipped.
+pub(crate) struct ConstOffMemPlan {
+    pub(crate) skip_addrs: HashSet<usize>,
+    pub(crate) mem_overrides: HashMap<usize, (ValueId, u32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_const_off_mem_ops(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_skip: &HashSet<usize>,
+    le16_emit: &HashMap<usize, crate::regalloc::CoalescedLe16>,
+    select_skip: &HashSet<usize>,
+    rmw_load_skip: &HashSet<usize>,
+    rmw_add_map: &HashMap<usize, (ValueId, ValueId)>,
+    total_uses: &HashMap<ValueId, usize>,
+) -> ConstOffMemPlan {
+    let fits_imm = |sz: u16, off: u32| -> bool {
+        match sz {
+            1 => off <= 255,
+            2 => off <= 510 && off.is_multiple_of(2),
+            4 => off <= 1020 && off.is_multiple_of(4),
+            _ => false,
+        }
+    };
+
+    // 1. Collect all constant-offset address definitions in this BB.
+    let mut addr_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii)
+            || le16_emit.contains_key(&ii)
+            || select_skip.contains(&ii)
+            || rmw_load_skip.contains(&ii)
+            || rmw_add_map.contains_key(&ii)
+        {
+            continue;
+        }
+        let candidate = match inst {
             IrInst::FieldAddr {
                 dst,
                 base,
@@ -720,7 +1089,7 @@ impl CodegenPi32v2<'_> {
                 index,
                 elem_size,
                 ..
-            } => self
+            } => cg
                 .cur_consts
                 .get(index)
                 .and_then(|&(c, _)| (c as u32).checked_mul(u32::from(*elem_size)))
@@ -732,12 +1101,12 @@ impl CodegenPi32v2<'_> {
                 lhs,
                 rhs,
                 ..
-            } if type_size(self.program, ty) == 4 => {
-                if let Some(&(c, _)) = self.cur_consts.get(rhs)
+            } if type_size(cg.program, ty) == 4 => {
+                if let Some(&(c, _)) = cg.cur_consts.get(rhs)
                     && (c as u32) <= 1020
                 {
                     Some((*dst, *lhs, c as u32))
-                } else if let Some(&(c, _)) = self.cur_consts.get(lhs)
+                } else if let Some(&(c, _)) = cg.cur_consts.get(lhs)
                     && (c as u32) <= 1020
                 {
                     Some((*dst, *rhs, c as u32))
@@ -746,47 +1115,279 @@ impl CodegenPi32v2<'_> {
                 }
             }
             _ => None,
-        }) else {
-            return false;
         };
-        if total_uses.get(&addr_dst).copied().unwrap_or(0) != 1 {
-            return false;
-        }
-        let fits_imm = |sz: u16, off: u32| -> bool {
-            match sz {
-                1 => off <= 255,
-                2 => off <= 510 && off.is_multiple_of(2),
-                4 => off <= 1020 && off.is_multiple_of(4),
-                _ => false,
-            }
-        };
-        match &bb.insts[ii + 1] {
-            IrInst::LoadPtr {
-                dst,
-                addr,
-                ty,
-                volatile: false,
-            } if *addr == addr_dst && fits_imm(type_size(self.program, ty), byte_off) => {
-                let sz = type_size(self.program, ty);
-                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
-                let dr = self.dst_reg_or(*dst, 0);
-                self.emit_load_mem(dr, br, byte_off, sz, is_signed_ty(ty), 14);
-                self.finish_dst(dr, fid, *dst, sz);
-                true
-            }
-            IrInst::StorePtr {
-                addr,
-                val,
-                ty,
-                volatile: false,
-            } if *addr == addr_dst && fits_imm(type_size(self.program, ty), byte_off) => {
-                let sz = type_size(self.program, ty);
-                let br = self.load_val_or_reg(1, fid, base_val, 4, false);
-                let vr = self.load_val_or_reg(0, fid, *val, sz, false);
-                self.emit_store_mem(vr, br, byte_off, sz, 14);
-                true
-            }
-            _ => false,
+        if let Some((dst, base, off)) = candidate {
+            addr_defs.insert(dst, (ii, base, off));
         }
     }
+
+    // 2. Match non-volatile scalar `LoadPtr`/`StorePtr` instructions using those addresses.
+    let mut mem_overrides: HashMap<usize, (ValueId, u32)> = HashMap::new();
+    let mut folded_uses: HashMap<ValueId, usize> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii)
+            || le16_emit.contains_key(&ii)
+            || select_skip.contains(&ii)
+            || rmw_load_skip.contains(&ii)
+            || rmw_add_map.contains_key(&ii)
+            || (ii > 0 && rmw_add_map.contains_key(&(ii - 1)))
+        {
+            continue;
+        }
+        let (addr, sz) = match inst {
+            IrInst::LoadPtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } => (*addr, type_size(cg.program, ty)),
+            IrInst::StorePtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } => (*addr, type_size(cg.program, ty)),
+            _ => continue,
+        };
+        if let Some(&(def_ii, base, off)) = addr_defs.get(&addr)
+            && def_ii < ii
+            && fits_imm(sz, off)
+            && !is_val_clobbered_between(cg, fid, bb, def_ii, ii, base)
+        {
+            mem_overrides.insert(ii, (base, off));
+            *folded_uses.entry(addr).or_default() += 1;
+        }
+    }
+
+    // 3. Skip any address-computation instruction whose uses were ALL folded.
+    let mut skip_addrs: HashSet<usize> = HashSet::new();
+    for (addr, (def_ii, _, _)) in addr_defs {
+        let total = total_uses.get(&addr).copied().unwrap_or(0);
+        if total > 0 && folded_uses.get(&addr).copied().unwrap_or(0) == total {
+            skip_addrs.insert(def_ii);
+        }
+    }
+
+    ConstOffMemPlan {
+        skip_addrs,
+        mem_overrides,
+    }
+}
+
+/// #463: Shares a single `r14 = rBase + rRootIdx` (or `rBase + (rRootIdx << k)`) base pointer
+/// across `>= 2` direct indexed scalar `LoadPtr` instructions at `root_idx + const_off`
+/// (e.g. Catmull-Rom 4-tap `h[r4+(b0+0/+2/+4/+6)]`).
+pub(crate) struct SharedIndexedLoadPlan {
+    pub(crate) skip_insts: HashSet<usize>,
+    /// `load_ii -> (is_first, base, root_idx, elem_size, byte_off)`.
+    pub(crate) overrides: HashMap<usize, (bool, ValueId, ValueId, u16, u32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_shared_indexed_loads(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_skip: &HashSet<usize>,
+    le16_emit: &HashMap<usize, crate::regalloc::CoalescedLe16>,
+    const_off_skip: &HashSet<usize>,
+    const_off_overrides: &HashMap<usize, (ValueId, u32)>,
+    shared_le16: &SharedLe16Plan,
+    total_uses: &HashMap<ValueId, usize>,
+) -> SharedIndexedLoadPlan {
+    let mut plan = SharedIndexedLoadPlan {
+        skip_insts: HashSet::new(),
+        overrides: HashMap::new(),
+    };
+    if !shared_le16.overrides.is_empty() {
+        // Avoid conflicting `r14` ownership if `shared_le16` is already active in this BB.
+        return plan;
+    }
+
+    let fits_imm = |sz: u16, off: u32| -> bool {
+        match sz {
+            1 => off <= 255,
+            2 => off <= 510 && off.is_multiple_of(2),
+            4 => off <= 1020 && off.is_multiple_of(4),
+            _ => false,
+        }
+    };
+
+    // 1. Collect 1-use `idx_k = BinOp::Add(root_idx, const_off)` definitions.
+    let mut add_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if let IrInst::BinOp {
+            dst,
+            op: IrBinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } = inst
+            && total_uses.get(dst).copied().unwrap_or(0) == 1
+        {
+            if let Some(&(c, _)) = cg.cur_consts.get(rhs)
+                && (c as u32) <= 1020
+            {
+                add_defs.insert(*dst, (ii, *lhs, c as u32));
+            } else if let Some(&(c, _)) = cg.cur_consts.get(lhs)
+                && (c as u32) <= 1020
+            {
+                add_defs.insert(*dst, (ii, *rhs, c as u32));
+            }
+        }
+    }
+
+    // 2. Collect 1-use `IndexAddr(base, idx, elem_size)` or 32-bit `BinOp::Add(base, idx)`.
+    let mut ia_defs: HashMap<ValueId, (usize, ValueId, ValueId, u16)> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii) || le16_emit.contains_key(&ii) || const_off_skip.contains(&ii) {
+            continue;
+        }
+        match inst {
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } if matches!(*elem_size, 1 | 2 | 4)
+                && total_uses.get(dst).copied().unwrap_or(0) == 1
+                && !cg.cur_consts.contains_key(index) =>
+            {
+                ia_defs.insert(*dst, (ii, *base, *index, *elem_size));
+            }
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if type_size(cg.program, ty) == 4
+                && total_uses.get(dst).copied().unwrap_or(0) == 1
+                && !cg.cur_consts.contains_key(lhs)
+                && !cg.cur_consts.contains_key(rhs) =>
+            {
+                if add_defs.contains_key(rhs) {
+                    ia_defs.insert(*dst, (ii, *lhs, *rhs, 1));
+                } else if add_defs.contains_key(lhs) {
+                    ia_defs.insert(*dst, (ii, *rhs, *lhs, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Group `LoadPtr` uses of `ia_defs` by `(base, root_idx, elem_size)`.
+    type IdxMember = (usize, usize, Option<usize>, u32);
+    let mut groups: HashMap<(ValueId, ValueId, u16), Vec<IdxMember>> = HashMap::new();
+    for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&ii)
+            || le16_emit.contains_key(&ii)
+            || const_off_overrides.contains_key(&ii)
+        {
+            continue;
+        }
+        let IrInst::LoadPtr {
+            addr,
+            ty,
+            volatile: false,
+            ..
+        } = inst
+        else {
+            continue;
+        };
+        let sz = type_size(cg.program, ty);
+        if !matches!(sz, 1 | 2 | 4) {
+            continue;
+        }
+        let Some(&(ia_ii, base, idx_val, elem_sz)) = ia_defs.get(addr) else {
+            continue;
+        };
+        if ia_ii >= ii {
+            continue;
+        }
+        let (root_idx, add_ii_opt, byte_off) =
+            if let Some(&(add_ii, root, off)) = add_defs.get(&idx_val) {
+                let Some(bo) = off.checked_mul(u32::from(elem_sz)) else {
+                    continue;
+                };
+                (root, Some(add_ii), bo)
+            } else {
+                (idx_val, None, 0)
+            };
+        if !fits_imm(sz, byte_off) {
+            continue;
+        }
+        groups
+            .entry((base, root_idx, elem_sz))
+            .or_default()
+            .push((ii, ia_ii, add_ii_opt, byte_off));
+    }
+
+    let r14_safe_in_span = |first_ii: usize, last_ii: usize| -> bool {
+        for inst in &bb.insts[first_ii..=last_ii] {
+            if matches!(
+                inst,
+                IrInst::Call { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::Select { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemSet { .. }
+                    | IrInst::MemFill { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::StateDispatch { .. }
+            ) {
+                return false;
+            }
+            if let Some(d) = inst.dst()
+                && !cg.cur_val_regs.contains_key(&d)
+                && !cg.cur_consts.contains_key(&d)
+                && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
+            {
+                let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                let fits = match sz {
+                    1 => off <= 255,
+                    2 => off <= 510 && off.is_multiple_of(2),
+                    _ => off <= 1020 && off.is_multiple_of(4),
+                };
+                if !fits {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut ordered: Vec<((ValueId, ValueId, u16), Vec<IdxMember>)> = groups
+        .into_iter()
+        .filter(|(_, entries)| entries.len() >= 2)
+        .collect();
+    ordered.sort_unstable_by_key(|(_, entries)| entries[0].0);
+
+    let mut active_end: Option<usize> = None;
+    for ((base, root_idx, elem_sz), entries) in ordered {
+        let first_ii = entries[0].0;
+        let last_ii = entries[entries.len() - 1].0;
+        if active_end.is_some_and(|e| first_ii <= e) {
+            continue;
+        }
+        if !r14_safe_in_span(first_ii, last_ii) {
+            continue;
+        }
+        for (pos, &(load_ii, ia_ii, add_ii_opt, byte_off)) in entries.iter().enumerate() {
+            plan.overrides
+                .insert(load_ii, (pos == 0, base, root_idx, elem_sz, byte_off));
+            plan.skip_insts.insert(ia_ii);
+            if let Some(add_ii) = add_ii_opt {
+                plan.skip_insts.insert(add_ii);
+            }
+        }
+        active_end = Some(last_ii);
+    }
+
+    plan
 }
