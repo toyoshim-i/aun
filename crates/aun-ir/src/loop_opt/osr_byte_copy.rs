@@ -1002,11 +1002,13 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             continue;
         }
 
-        // Preserve `z80_e2e_256b_aligned_hud_and_vram_copy_loops` (`G_HUD.line[c] = s[i]`,
-        // no sentinel check, no `col_guard`, `u16` runtime length) for `inc ix` + `dec bc` + `ld h, 0xC1`.
+        // When `col_slot` is a `u8` index without an explicit `col_guard`, require the destination
+        // to be a fixed-size array of length `<= 256` so `p +% 1u8` cannot wrap before hitting the
+        // array bound (#412).
         if col_u8_limit.is_none()
             && sentinel_info.is_none()
             && iv_excl_const.is_none_or(|c| c > 255)
+            && !(is_release && dst_addr_len > 0 && dst_addr_len <= 256)
         {
             continue;
         }

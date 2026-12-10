@@ -1503,8 +1503,10 @@ for i in 0u16..s.len() {
     for fname in ["put_str", "put_str_for"] {
         let f = prog.functions.iter().find(|f| f.name == fname).unwrap();
         assert!(
-            f.locals.iter().any(|l| l.name.starts_with("__osr_ptr_")),
-            "{fname} should promote slice iteration to __osr_ptr_*"
+            f.locals
+                .iter()
+                .any(|l| l.name.starts_with("__osr_ptr_") || l.name.starts_with("__bcl_src")),
+            "{fname} should promote slice iteration to __osr_ptr_* or __bcl_src (#412)"
         );
         assert!(
             !f.blocks

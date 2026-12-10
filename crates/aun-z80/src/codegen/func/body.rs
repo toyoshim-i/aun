@@ -145,55 +145,61 @@ impl<'a> EmitCtx<'a> {
             let next_bb_id = bb_order.get(order_pos + 1).map(|&idx| func.blocks[idx].id);
 
             if let Some(&bcl) = bcl_by_hdr.get(&bb.id) {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
-                if let Some((sval, exit_on_eq)) = bcl.sentinel {
-                    if sval == 0 {
-                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                    } else {
-                        emit_inst!(self.asm, Cp, b::arg(&sval)).unwrap();
+                if bcl.sentinel.is_none() {
+                    // Sentinel-free contiguous byte copy: single 2-byte `ldir` (#412)!
+                    emit_inst!(self.asm, Ldir).unwrap();
+                } else {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+                    if let Some((sval, exit_on_eq)) = bcl.sentinel {
+                        if sval == 0 {
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Cp, b::arg(&sval)).unwrap();
+                        }
+                        let exit_s = bcl.exit_sentinel_bb.unwrap();
+                        let cc = if exit_on_eq { "z" } else { "nz" };
+                        if bcl.dst_live_out {
+                            let spill_lbl = self.fresh_label("bcl_exit");
+                            emit_inst!(self.asm, Jp, b::arg(&cc), b::arg(&spill_lbl)).unwrap();
+                            bcl_spill_tramps.push((spill_lbl, bcl.dst_slot, exit_s));
+                        } else {
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::arg(&cc),
+                                b::symbol(format!("{}_bb{}", fname, exit_s))
+                            )
+                            .unwrap();
+                        }
                     }
-                    let exit_s = bcl.exit_sentinel_bb.unwrap();
-                    let cc = if exit_on_eq { "z" } else { "nz" };
-                    if bcl.dst_live_out {
-                        let spill_lbl = self.fresh_label("bcl_exit");
-                        emit_inst!(self.asm, Jp, b::arg(&cc), b::arg(&spill_lbl)).unwrap();
-                        bcl_spill_tramps.push((spill_lbl, bcl.dst_slot, exit_s));
+                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    let inc_e =
+                        bcl.inc_e_fixed || (bcl.inc_e_ram_global && !self.opts.relocatable_ram);
+                    if inc_e {
+                        emit_inst!(self.asm, Inc, b::r8(Reg8::E)).unwrap();
                     } else {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                    }
+                    if bcl.is_u8_cnt {
+                        emit_inst!(
+                            self.asm,
+                            Djnz,
+                            b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
+                        )
+                        .unwrap();
+                    } else {
+                        emit_inst!(self.asm, Dec, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
                         emit_inst!(
                             self.asm,
                             Jp,
-                            b::arg(&cc),
-                            b::symbol(format!("{}_bb{}", fname, exit_s))
+                            b::symbol("nz".to_string()),
+                            b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
                         )
                         .unwrap();
                     }
-                }
-                emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
-                let inc_e = bcl.inc_e_fixed || (bcl.inc_e_ram_global && !self.opts.relocatable_ram);
-                if inc_e {
-                    emit_inst!(self.asm, Inc, b::r8(Reg8::E)).unwrap();
-                } else {
-                    emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
-                }
-                if bcl.is_u8_cnt {
-                    emit_inst!(
-                        self.asm,
-                        Djnz,
-                        b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
-                    )
-                    .unwrap();
-                } else {
-                    emit_inst!(self.asm, Dec, b::r16(Reg16::BC)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
-                    emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
-                    emit_inst!(
-                        self.asm,
-                        Jp,
-                        b::symbol("nz".to_string()),
-                        b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
-                    )
-                    .unwrap();
                 }
                 if bcl.dst_live_out {
                     let dst_mem = fmt_uchiguri_mem(
@@ -542,7 +548,12 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&dst_mem)).unwrap();
                         if bcl.is_u8_cnt {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&cnt_mem)).unwrap();
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                            if bcl.sentinel.is_none() {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::imm(0)).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                            }
                         } else {
                             emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&cnt_mem)).unwrap();
                         }

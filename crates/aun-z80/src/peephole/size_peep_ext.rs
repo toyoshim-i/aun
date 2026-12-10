@@ -683,6 +683,58 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         i += 1;
     }
 
+    // Pattern K (#412): Clean up `u8`->`u16` zero-extension into `BC` and round-trip `BC` spill around `ldir`:
+    //   1) `ld l, c; ld h, 0x00; ld b, h; ld c, l` (HL dead) -> `ld b, 0x00` (-3 B).
+    //   2) `ld h, b; ld l, c; ld (<m1>), hl; ld hl, (<m2>); ld bc, (<m1>)` (m1 != m2, dead after) -> `ld hl, (<m2>)` (-9 B).
+    i = 0;
+    while i + 3 < n {
+        if out[i] == DELETED_LINE {
+            i += 1;
+            continue;
+        }
+        if parse_ld_pair(&out[i]) == Some(("l", "c"))
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some(("h", z_s)) = parse_ld_pair(&out[i1])
+            && parse_u8_imm(z_s).is_some_and(|(v, _)| v == 0)
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && parse_ld_pair(&out[i2]) == Some(("b", "h"))
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && parse_ld_pair(&out[i3]) == Some(("c", "l"))
+            && is_hl_dead_forward(&out, i3 + 1)
+        {
+            out[i] = "    ld b, 0x00".to_string();
+            out[i1] = DELETED_LINE.to_string();
+            out[i2] = DELETED_LINE.to_string();
+            out[i3] = DELETED_LINE.to_string();
+            changed = true;
+            i = i3 + 1;
+            continue;
+        }
+        if parse_ld_pair(&out[i]) == Some(("h", "b"))
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("l", "c"))
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && let Some((m1, "hl")) = parse_ld_pair(&out[i2])
+            && m1.starts_with("(__aun_ram")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && let Some(("hl", m2)) = parse_ld_pair(&out[i3])
+            && m2 != m1
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && parse_ld_pair(&out[i4]) == Some(("bc", m1))
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && is_trimmed_inst(&out[i5], "ldir")
+        {
+            out[i] = DELETED_LINE.to_string();
+            out[i1] = DELETED_LINE.to_string();
+            out[i2] = DELETED_LINE.to_string();
+            out[i4] = DELETED_LINE.to_string();
+            changed = true;
+            i = i5 + 1;
+            continue;
+        }
+        i += 1;
+    }
+
     if !changed {
         return (
             LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),

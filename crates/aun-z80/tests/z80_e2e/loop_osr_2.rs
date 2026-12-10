@@ -1601,15 +1601,12 @@ fn z80_e2e_issue150_leaf_helpers_entry_params_osr_and_bcd_unroll() {
             .unwrap()
     };
 
-    // 1. put_str: direct `ld b, c` + `ld c, a` (no param spill), and running pointer in loop
+    // 1. put_str: either lowers to `ldir` (#412) or direct `ld b, c` without spills
     let put_str_body = fn_body("put_str");
     assert!(
-        put_str_body.contains("ld b, c"),
-        "put_str should move len directly with `ld b, c`:\n{put_str_body}"
-    );
-    assert!(
-        !put_str_body.contains("ld (__aun_ram"),
-        "put_str should not spill entry reg params to __aun_ram:\n{put_str_body}"
+        put_str_body.contains("ldir")
+            || (put_str_body.contains("ld b, c") && !put_str_body.contains("ld (__aun_ram")),
+        "put_str should lower to `ldir` (#412) or move len directly with `ld b, c`:\n{put_str_body}"
     );
     let put_str_loop = put_str_body.split("put_str_bb2:\n").nth(1).unwrap_or("");
     assert!(

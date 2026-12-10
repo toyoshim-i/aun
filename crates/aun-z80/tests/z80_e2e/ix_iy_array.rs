@@ -466,16 +466,14 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
     for fname in ["put_str", "put_str_for"] {
         let asm = fn_asm(fname);
         assert!(
-            asm.contains("ld h, 0xC1"),
-            "{fname} should fold 256B-aligned G_HUD.line[c] store into `ld h, 0xC1`:\n{asm}"
+            asm.contains("ldir")
+                || (asm.contains("__aun_out_") && out.asm_listing.contains("ldir"))
+                || asm.contains("ld h, 0xC1"),
+            "{fname} should lower to `ldir` (#412) or 256B-aligned `ld h, 0xC1`:\n{asm}"
         );
         assert!(
             !asm.contains("add hl, de"),
             "{fname} should not emit `add hl, de` for either slice OSR or 256B-aligned store:\n{asm}"
-        );
-        assert!(
-            asm.contains("inc ix") && asm.contains("dec bc"),
-            "{fname} should walk slice via OSR IX pointer + BC countdown:\n{asm}"
         );
     }
 
@@ -488,10 +486,8 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
         "sdasz80 must not hardcode fixed 256B page high byte for relocatable __aun_ram:\n{sdas}"
     );
     assert!(
-        sdas.contains("ld de, #(__aun_ram + 256)")
-            && sdas.contains("ldir")
-            && sdas.contains("inc ix"),
-        "sdasz80 should still emit ldir and slice OSR `inc ix` while keeping #(__aun_ram + 256) relocatable:\n{sdas}"
+        sdas.contains("ld de, #(__aun_ram + 256)") && sdas.contains("ldir"),
+        "sdasz80 should emit ldir while keeping #(__aun_ram + 256) relocatable:\n{sdas}"
     );
 
     // Execute on Z80 emulator and verify runtime output!
