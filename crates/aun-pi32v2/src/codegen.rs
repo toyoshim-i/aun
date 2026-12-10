@@ -97,7 +97,7 @@ fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
     )
 }
 
-fn is_signed_ty(ty: &IrType) -> bool {
+pub(crate) fn is_signed_ty(ty: &IrType) -> bool {
     match ty {
         IrType::Int(it) => it.is_signed(),
         IrType::Fixed { base, .. } => base.is_signed(),
@@ -169,17 +169,17 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
     })
 }
 
-struct CodegenPi32v2<'a> {
-    program: &'a IrProgram,
+pub(crate) struct CodegenPi32v2<'a> {
+    pub(crate) program: &'a IrProgram,
     layout: &'a LayoutPi32v2,
     opts: &'a CompileOptions,
-    asm: String,
+    pub(crate) asm: String,
     lbl_counter: u32,
     helpers: HelperTracker,
     /// Cross-block register allocation for the currently emitted function.
     cur_slot_regs: HashMap<SlotId, u8>,
     cur_val_regs: HashMap<ValueId, u8>,
-    cur_consts: HashMap<ValueId, (u64, u16)>,
+    pub(crate) cur_consts: HashMap<ValueId, (u64, u16)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -455,7 +455,7 @@ impl<'a> CodegenPi32v2<'a> {
 
     /// Returns the register holding `vid` directly when no sign/zero extension is needed;
     /// otherwise loads `vid` into `scratch` and returns `scratch`.
-    fn load_val_or_reg(
+    pub(crate) fn load_val_or_reg(
         &mut self,
         scratch: u8,
         fid: u32,
@@ -473,12 +473,12 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Returns the destination register for `dst` if register-allocated, else `fallback`.
-    fn dst_reg_or(&self, dst: ValueId, fallback: u8) -> u8 {
+    pub(crate) fn dst_reg_or(&self, dst: ValueId, fallback: u8) -> u8 {
         self.cur_val_regs.get(&dst).copied().unwrap_or(fallback)
     }
 
     /// Stores `reg` into `dst`'s Uchiguri slot if `dst` is not already allocated to `reg`.
-    fn finish_dst(&mut self, reg: u8, fid: u32, dst: ValueId, sz: u16) {
+    pub(crate) fn finish_dst(&mut self, reg: u8, fid: u32, dst: ValueId, sz: u16) {
         if self.cur_val_regs.get(&dst) != Some(&reg) {
             self.emit_store_val(reg, fid, dst, sz);
         }
@@ -810,6 +810,7 @@ impl<'a> CodegenPi32v2<'a> {
             &fn_val_sizes,
             &avail_pool,
             &used_cross_regs,
+            &self.cur_slot_regs,
             &self.cur_val_regs,
             &self.cur_consts,
         );
@@ -876,11 +877,22 @@ impl<'a> CodegenPi32v2<'a> {
             } else {
                 bb.insts.len()
             };
+            let le16_emit_keys: std::collections::HashSet<usize> =
+                le16_emit.keys().copied().collect();
+            let select_plan = crate::select_fuse::SelectFusionPlan::analyze(
+                self,
+                bb,
+                emit_end,
+                &le16_skip,
+                &le16_emit_keys,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
             while ii < emit_end {
-                if le16_skip.contains(&ii) {
+                if le16_skip.contains(&ii) || select_plan.skip.contains(&ii) {
                     ii += 1;
                     continue;
                 }
@@ -900,55 +912,30 @@ impl<'a> CodegenPi32v2<'a> {
                     ii += 1;
                     continue;
                 }
-                // #438.2: Fuse 1-use signed 32-bit `Cmp(Lt/Le/Gt/Ge)` + `Select` into branchless
-                // `smin(rd, rs)` / `smax(rd, rs)`.
-                if ii + 1 < emit_end
-                    && let IrInst::BinOp {
-                        dst: cmp_dst,
-                        op: cmp_op,
-                        ty: cmp_ty,
-                        lhs,
-                        rhs,
-                        ..
-                    } = &bb.insts[ii]
-                    && matches!(
-                        cmp_op,
-                        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
-                    )
-                    && is_signed_ty(cmp_ty)
-                    && type_size(self.program, cmp_ty) == 4
-                    && total_uses.get(cmp_dst).copied().unwrap_or(0) == 1
-                    && let IrInst::Select {
-                        dst: sel_dst,
-                        cond,
-                        true_val,
-                        false_val,
-                        ty: sel_ty,
-                    } = &bb.insts[ii + 1]
-                    && *cond == *cmp_dst
-                    && is_signed_ty(sel_ty)
-                    && type_size(self.program, sel_ty) == 4
-                    && ((*true_val == *lhs && *false_val == *rhs)
-                        || (*true_val == *rhs && *false_val == *lhs))
+                // #438.2 / #446 / #447: Fused 1-use `Cmp` + `Select` -> `rD = smin/smax(...)`
+                // (including `x as| i16` 1-bound/2-bound clamps) or 0-branch predicated
+                // `if/ifs (rL op rR) { rD = rT }`.
+                if let IrInst::Select {
+                    dst: sel_dst,
+                    cond,
+                    true_val,
+                    false_val,
+                    ty: sel_ty,
+                } = &bb.insts[ii]
+                    && let Some(&(cmp_op, ref cmp_ty, lhs, rhs)) =
+                        select_plan.deferred_cmps.get(cond)
                 {
-                    let is_min = matches!(
-                        (cmp_op, *true_val == *lhs),
-                        (IrBinOp::Lt | IrBinOp::Le, true) | (IrBinOp::Gt | IrBinOp::Ge, false)
+                    let next_ii = self.emit_fused_cmp_select(
+                        fid,
+                        bb,
+                        ii,
+                        emit_end,
+                        (*sel_dst, *true_val, *false_val, sel_ty),
+                        (cmp_op, cmp_ty, lhs, rhs),
+                        &select_plan,
+                        &total_uses,
                     );
-                    let mn = if is_min { "smin" } else { "smax" };
-                    let dr = self.dst_reg_or(*sel_dst, 0);
-                    let lr = self.load_val_or_reg(0, fid, *lhs, 4, true);
-                    let rr = self.load_val_or_reg(1, fid, *rhs, 4, true);
-                    if dr == rr && dr != lr {
-                        let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{lr})");
-                    } else {
-                        if dr != lr {
-                            let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
-                        }
-                        let _ = writeln!(self.asm, "\tr{dr} = {mn}(r{dr}, r{rr})");
-                    }
-                    self.finish_dst(dr, fid, *sel_dst, 4);
-                    ii += 2;
+                    ii = next_ii;
                     continue;
                 }
                 // #438.3: Fuse 1-use `LoadPtr(addr, 4)` + `BinOp::Add(ld, delta, 4)` + `StorePtr(addr, sum, 4)`

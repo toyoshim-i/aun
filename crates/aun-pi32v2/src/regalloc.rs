@@ -7,7 +7,10 @@
 //! 2. Any unused callee-saved registers in `avail_pool` (`r4..r13`).
 
 use crate::layout::{LayoutPi32v2, type_size};
-use aun_ir::{BasicBlock, IrBinOp, IrFunction, IrInst, IrProgram, IrType, Terminator, ValueId};
+use aun_ir::{
+    BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator,
+    ValueId,
+};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) use aun_ir::le16::CoalescedLe16;
@@ -34,12 +37,14 @@ fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
 /// Allocates intra-block SSA temporaries for every block in `f`, returning:
 /// - `per_bb_regs[bi]`: map of intra-block `ValueId -> reg` (`r3` or free `r4..r13`)
 /// - `max_callee_reg`: highest callee-saved register (`4..=13`) used by intra-block allocation (0 if none)
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_intra_block_regs(
     program: &IrProgram,
     f: &IrFunction,
     fn_val_sizes: &HashMap<ValueId, u16>,
     avail_pool: &[u8],
     used_cross_regs: &HashSet<u8>,
+    cross_slot_regs: &HashMap<SlotId, u8>,
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
 ) -> (Vec<HashMap<ValueId, u8>>, u8) {
@@ -78,21 +83,33 @@ pub(crate) fn allocate_intra_block_regs(
         }
     }
 
-    let free_callee: Vec<u8> = avail_pool
-        .iter()
-        .copied()
-        .filter(|r| !used_cross_regs.contains(r))
-        .collect();
+    // #448: Compute per-BB cross-block register liveness (`live_in | live_out | touched`) so
+    // compute-dense blocks can reuse any callee-saved register in `avail_pool` that is dead
+    // across that specific block (preferring already-saved `used_cross_regs` first).
+    let busy_cross = compute_busy_cross_regs(f, cross_slot_regs, cross_val_regs);
 
     let mut per_bb_regs: Vec<HashMap<ValueId, u8>> = Vec::with_capacity(f.blocks.len());
     let mut max_callee_reg: u8 = 0;
 
-    for bb in &f.blocks {
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let busy = busy_cross[bi];
+        let mut bb_free_callee: Vec<u8> = Vec::with_capacity(avail_pool.len());
+        // Prefer registers already saved in prologue (zero extra push/pop cost), then fresh ones.
+        for &r in avail_pool {
+            if (busy & (1u16 << r)) == 0 && used_cross_regs.contains(&r) {
+                bb_free_callee.push(r);
+            }
+        }
+        for &r in avail_pool {
+            if (busy & (1u16 << r)) == 0 && !used_cross_regs.contains(&r) {
+                bb_free_callee.push(r);
+            }
+        }
         let (bb_map, bb_max) = alloc_bb(
             program,
             bb,
             fn_val_sizes,
-            &free_callee,
+            &bb_free_callee,
             cross_val_regs,
             cur_consts,
             &cross_block_vals,
@@ -102,6 +119,135 @@ pub(crate) fn allocate_intra_block_regs(
     }
 
     (per_bb_regs, max_callee_reg)
+}
+
+/// Computes a per-block bitmask of cross-block registers (`cross_slot_regs` and `cross_val_regs`)
+/// that are live-in, live-out, or touched inside each block. Any register NOT in `busy[bi]` is
+/// guaranteed dead across the entire block `bi` and safe to reuse for intra-block temporaries.
+fn compute_busy_cross_regs(
+    f: &IrFunction,
+    cross_slot_regs: &HashMap<SlotId, u8>,
+    cross_val_regs: &HashMap<ValueId, u8>,
+) -> Vec<u16> {
+    let nb = f.blocks.len();
+    let id_to_idx: HashMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut use_m = vec![0u16; nb];
+    let mut def_m = vec![0u16; nb];
+    let mut touch_m = vec![0u16; nb];
+    let mut phi_edge_use = vec![0u16; nb];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
+
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let mark_use = |r: u8, um: &mut u16, dm: u16, tm: &mut u16| {
+            let bit = 1u16 << r;
+            *tm |= bit;
+            if (dm & bit) == 0 {
+                *um |= bit;
+            }
+        };
+        let mark_def = |r: u8, dm: &mut u16, tm: &mut u16| {
+            let bit = 1u16 << r;
+            *tm |= bit;
+            *dm |= bit;
+        };
+
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, incoming, .. } = inst {
+                if let Some(&dr) = cross_val_regs.get(dst) {
+                    mark_def(dr, &mut def_m[bi], &mut touch_m[bi]);
+                }
+                for &(pred_id, v) in incoming {
+                    if let Some(&pi) = id_to_idx.get(&pred_id) {
+                        if let Some(&vr) = cross_val_regs.get(&v) {
+                            phi_edge_use[pi] |= 1u16 << vr;
+                            touch_m[pi] |= 1u16 << vr;
+                        }
+                        if let Some(&dr) = cross_val_regs.get(dst) {
+                            touch_m[pi] |= 1u16 << dr;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(&sr) = cross_slot_regs.get(slot)
+            {
+                mark_use(sr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
+            }
+            inst.for_each_use(|v| {
+                if let Some(&vr) = cross_val_regs.get(&v) {
+                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
+                }
+            });
+            if let IrInst::StoreLocal { slot, .. } = inst
+                && let Some(&sr) = cross_slot_regs.get(slot)
+            {
+                mark_def(sr, &mut def_m[bi], &mut touch_m[bi]);
+            }
+            if let Some(d) = inst.dst()
+                && let Some(&dr) = cross_val_regs.get(&d)
+            {
+                mark_def(dr, &mut def_m[bi], &mut touch_m[bi]);
+            }
+        }
+        match &bb.term {
+            Terminator::Return(Some(v)) => {
+                if let Some(&vr) = cross_val_regs.get(v) {
+                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                if let Some(&vr) = cross_val_regs.get(cond) {
+                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
+                }
+                if let Some(&ti) = id_to_idx.get(then_bb) {
+                    succs[bi].push(ti);
+                }
+                if let Some(&ei) = id_to_idx.get(else_bb) {
+                    succs[bi].push(ei);
+                }
+            }
+            Terminator::Goto(t) => {
+                if let Some(&ti) = id_to_idx.get(t) {
+                    succs[bi].push(ti);
+                }
+            }
+            Terminator::Return(None) | Terminator::Unreachable => {}
+        }
+    }
+
+    let mut live_in = vec![0u16; nb];
+    let mut live_out = vec![0u16; nb];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..nb).rev() {
+            let mut out = phi_edge_use[bi];
+            for &si in &succs[bi] {
+                out |= live_in[si];
+            }
+            let lin = use_m[bi] | (out & !def_m[bi]);
+            if out != live_out[bi] || lin != live_in[bi] {
+                live_out[bi] = out;
+                live_in[bi] = lin;
+                changed = true;
+            }
+        }
+    }
+
+    (0..nb)
+        .map(|bi| live_in[bi] | live_out[bi] | touch_m[bi])
+        .collect()
 }
 
 fn alloc_bb(
@@ -117,6 +263,10 @@ fn alloc_bb(
     let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();
     let mut r3_clobbers: Vec<usize> = Vec::new();
+    // Track intra-BB `Cmp` operands and `Cast(i32 -> i16)` sources so that deferred `Cmp + Select`
+    // (#446/#447) keeps `lhs`/`rhs`/`cast_val` live until the consuming `Select`.
+    let mut bb_cmp_ops: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut bb_cast_src: HashMap<ValueId, ValueId> = HashMap::new();
 
     for (ii, inst) in bb.insts.iter().enumerate() {
         if inst_clobbers_r3(program, inst) {
@@ -127,6 +277,45 @@ fn alloc_bb(
                 last_use.insert(v, ii);
             }
         });
+        if let IrInst::Select {
+            cond,
+            true_val,
+            false_val,
+            ..
+        } = inst
+        {
+            if let Some(&(cl, cr)) = bb_cmp_ops.get(cond) {
+                if def_pos.contains_key(&cl) {
+                    last_use.insert(cl, ii);
+                }
+                if def_pos.contains_key(&cr) {
+                    last_use.insert(cr, ii);
+                }
+            }
+            for &arm in &[true_val, false_val] {
+                if let Some(&src) = bb_cast_src.get(arm)
+                    && def_pos.contains_key(&src)
+                {
+                    last_use.insert(src, ii);
+                }
+            }
+        }
+        match inst {
+            IrInst::BinOp {
+                dst,
+                op:
+                    IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                lhs,
+                rhs,
+                ..
+            } => {
+                bb_cmp_ops.insert(*dst, (*lhs, *rhs));
+            }
+            IrInst::Cast { dst, val, .. } => {
+                bb_cast_src.insert(*dst, *val);
+            }
+            _ => {}
+        }
         if let Some(d) = inst.dst()
             && !matches!(inst, IrInst::Phi { .. })
             && !cross_val_regs.contains_key(&d)

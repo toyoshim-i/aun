@@ -18,6 +18,13 @@ use std::collections::{HashMap, HashSet};
 const MAX_ARM_INSTS: usize = 4;
 const MAX_DIFF_PHIS: usize = 2;
 
+fn non_const_inst_count(insts: &[IrInst]) -> usize {
+    insts
+        .iter()
+        .filter(|i| !matches!(i, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }))
+        .count()
+}
+
 fn is_pure_cheap_select_inst(inst: &IrInst) -> bool {
     match inst {
         IrInst::ConstInt { .. }
@@ -222,7 +229,7 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
                     return None;
                 }
                 let side_insts = &func.blocks[side_idx].insts;
-                if side_insts.len() > MAX_ARM_INSTS
+                if non_const_inst_count(side_insts) > MAX_ARM_INSTS
                     || !side_insts.iter().all(is_pure_cheap_select_inst)
                 {
                     return None;
@@ -282,8 +289,8 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
             {
                 let t_insts = &func.blocks[ti].insts;
                 let e_insts = &func.blocks[ei].insts;
-                if t_insts.len() <= MAX_ARM_INSTS
-                    && e_insts.len() <= MAX_ARM_INSTS
+                if non_const_inst_count(t_insts) <= MAX_ARM_INSTS
+                    && non_const_inst_count(e_insts) <= MAX_ARM_INSTS
                     && t_insts.iter().all(is_pure_cheap_select_inst)
                     && e_insts.iter().all(is_pure_cheap_select_inst)
                     && arm_defs_only_used_in_arm_or_merge_phis(func, &[then_bb, else_bb], mt)
@@ -341,8 +348,8 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
             {
                 let t_insts = &func.blocks[ti].insts;
                 let e_insts = &func.blocks[ei].insts;
-                if t_insts.len() <= MAX_ARM_INSTS
-                    && e_insts.len() <= MAX_ARM_INSTS
+                if non_const_inst_count(t_insts) <= MAX_ARM_INSTS
+                    && non_const_inst_count(e_insts) <= MAX_ARM_INSTS
                     && t_insts.iter().all(is_pure_cheap_select_inst)
                     && e_insts.iter().all(is_pure_cheap_select_inst)
                 {

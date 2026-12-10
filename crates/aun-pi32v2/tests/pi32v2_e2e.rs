@@ -649,7 +649,7 @@ pub fn sroa_unroll_mix(x: i32) -> i32 {
 fn pi32v2_issue440_select_does_not_clobber_false_val_or_cond() {
     let src = r#"
 pub fn delay_tap_read(buf: &[i16; 16], pos: u16, tap: u16, len: u16) -> i32 {
-    let idx: u16 = if pos >= tap { pos - tap } else { (pos + len) - tap };
+    let idx: u16 = if pos >= tap { pos -% tap } else { (pos +% len) -% tap };
     return buf[idx & 15] as i32;
 }
 "#;
@@ -678,5 +678,104 @@ pub fn delay_tap_read(buf: &[i16; 16], pos: u16, tap: u16, len: u16) -> i32 {
     assert_eq!(
         vm.call("delay_tap_read", &[ctx, buf_addr, 0, 1, 16]) as i32,
         1600
+    );
+
+    // #447: `delay_tap_read` fuses Cmp+Select into 0-branch predicated `if (...) {` (zero `.L_cmp_`/`.L_sel_fl`).
+    let tap_body = out
+        .asm_listing
+        .split("__aun_fn_0_delay_tap_read:\n")
+        .nth(1)
+        .expect("delay_tap_read")
+        .split(".size\t__aun_fn_0_delay_tap_read")
+        .next()
+        .unwrap();
+    assert!(
+        tap_body.contains(") {\n"),
+        "issue #447: expected 0-branch predicated `if (...) {{` in delay_tap_read:\n{tap_body}"
+    );
+    assert!(
+        !tap_body.contains(".L_cmp_") && !tap_body.contains(".L_sel_fl"),
+        "issue #447: expected zero cmp/select branches in delay_tap_read:\n{tap_body}"
+    );
+}
+
+#[test]
+fn pi32v2_issues446_and_448_sat16_smin_smax_and_bb_liveness_hole_reuse() {
+    let src = r#"
+pub fn sat16_cast(x: i32) -> i16 {
+    return x as| i16;
+}
+
+pub fn hadamard_after_branch(flag: u32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let mut r: i32 = 0;
+    if flag != 0 {
+        let t0: i32 = a + 1;
+        let t1: i32 = b + 2;
+        let t2: i32 = c + 3;
+        let t3: i32 = d + 4;
+        let t4: i32 = t0 + t1;
+        let t5: i32 = t2 + t3;
+        let t6: i32 = t4 ^ t5;
+        let t7: i32 = t6 + a;
+        r = t7 + b + c + d;
+    } else {
+        // Compute-dense block where `flag` and the `then`-only temps are dead.
+        let s0: i32 = a + b;
+        let s1: i32 = a - b;
+        let s2: i32 = c + d;
+        let s3: i32 = c - d;
+        let h0: i32 = s0 + s2;
+        let h1: i32 = s1 + s3;
+        let h2: i32 = s0 - s2;
+        let h3: i32 = s1 - s3;
+        r = (h0 ^ h1) + (h2 ^ h3);
+    }
+    return r;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let sat_body = out
+        .asm_listing
+        .split("__aun_fn_0_sat16_cast:\n")
+        .nth(1)
+        .expect("sat16_cast")
+        .split(".size\t__aun_fn_0_sat16_cast")
+        .next()
+        .unwrap();
+    // #446: `x as| i16` lowers to `= smin(` + `= smax(` with zero branches and zero `[r15+` spills.
+    assert!(
+        sat_body.contains("= smin(") && sat_body.contains("= smax("),
+        "issue #446: expected smin+smax for `x as| i16`:\n{sat_body}"
+    );
+    assert!(
+        !sat_body.contains("goto "),
+        "issue #446: expected zero branches in sat16_cast:\n{sat_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    assert_eq!(vm.call("sat16_cast", &[ctx, 50000]) as i16, 32767);
+    assert_eq!(
+        vm.call("sat16_cast", &[ctx, (-50000i32) as u32]) as i16,
+        -32768
+    );
+    assert_eq!(vm.call("sat16_cast", &[ctx, 1234]) as i16, 1234);
+    assert_eq!(
+        vm.call("sat16_cast", &[ctx, (-1234i32) as u32]) as i16,
+        -1234
+    );
+
+    // Verify exact VM results for hadamard_after_branch on both paths:
+    // flag=0: (22 ^ 12) + (4 ^ 2) = 26 + 6 = 32
+    // flag=1: ((11 + 5) ^ (10 + 6)) + 10 + 3 + 7 + 2 = 22
+    assert_eq!(
+        vm.call("hadamard_after_branch", &[ctx, 0, 10, 3, 7, 2]) as i32,
+        32
+    );
+    assert_eq!(
+        vm.call("hadamard_after_branch", &[ctx, 1, 10, 3, 7, 2]) as i32,
+        22
     );
 }

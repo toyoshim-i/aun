@@ -24,6 +24,7 @@ pub mod header;
 pub mod layout;
 mod peephole;
 mod regalloc;
+mod select_fuse;
 
 pub use codegen::{CompileOptions, Pi32v2Output, StateModel, compile_pi32v2};
 pub use layout::{CodeSpace, GlobalLoc, LayoutPi32v2, compute_layout};

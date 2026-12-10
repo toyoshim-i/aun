@@ -47,6 +47,7 @@ fn peephole_forward_and_local(asm: &str) -> String {
             || trimmed.starts_with("goto ")
             || trimmed.starts_with("if ")
             || trimmed.starts_with("ifs ")
+            || trimmed == "}"
             || trimmed == "rts"
             || trimmed == "cli"
             || trimmed == "sti"
@@ -455,10 +456,9 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                     } else {
                         unknown_r15_read = true;
                     }
-                } else if rhs.contains("r15") {
-                    // e.g. `r0 = r15 + r1` (dynamic address): conservatively keep all.
-                    unknown_r15_read = true;
                 }
+                // Note (#445): `rX = r15 + rY` computes addresses of globals/allocas, never
+                // function-private SSA scratch slots (`ssa_offs`), so it cannot alias `ssa_offs`.
             }
         }
         if unknown_r15_read {
@@ -957,6 +957,28 @@ mod tests {
         assert!(
             out.contains("if (--r6 != 0) goto .L_f0_bb1"),
             "expected countdown loop folded:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue445_dead_ssa_store_dce_survives_context_r15_addr_arith() {
+        let asm = "\
+__aun_fn_0_hot:
+\tr1 = 64
+\tr0 = r15 + r1
+\t[r15+200] = r2
+\tr0 = [r0+0]
+\trts
+";
+        let mut fn_ssa_offs: HashMap<String, HashSet<u32>> = HashMap::new();
+        fn_ssa_offs
+            .entry("__aun_fn_0_hot".to_string())
+            .or_default()
+            .insert(200);
+        let out = peephole_pi32v2(asm, &fn_ssa_offs);
+        assert!(
+            !out.contains("[r15+200] = r2"),
+            "issue #445: expected unread SSA store [r15+200] eliminated despite `r0 = r15 + r1`:\n{out}"
         );
     }
 }

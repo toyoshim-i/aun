@@ -258,7 +258,7 @@ impl Pi32v2Vm {
         if ins == "rts" {
             return self.rets as usize;
         }
-        if ins == "cli" || ins == "sti" || ins == "csync" || ins == "nop" {
+        if ins == "cli" || ins == "sti" || ins == "csync" || ins == "nop" || ins == "}" {
             return pc + 1;
         }
         if let Some(target) = ins.strip_prefix("goto ") {
@@ -312,10 +312,43 @@ impl Pi32v2Vm {
             }
             return next_pc;
         }
-        // Conditional branch: `if (...) goto .L` or `ifs (...) goto .L`
+        // Conditional branch or 0-branch predicated block:
+        // `if (...) goto .L` / `ifs (...) goto .L` / `if (...) {` / `ifs (...) {`
         if ins.starts_with("if ") || ins.starts_with("ifs ") {
             let signed = ins.starts_with("ifs ");
             let rest = if signed { &ins[4..] } else { &ins[3..] };
+            if let Some(cond_part) = rest.strip_suffix(") {") {
+                let cond = cond_part.trim_start_matches('(').trim();
+                let parts: Vec<&str> = cond.split_whitespace().collect();
+                assert_eq!(parts.len(), 3, "bad predicated cond `{cond}`");
+                let a = self.eval_operand(parts[0]);
+                let b = self.eval_operand(parts[2]);
+                let taken = match (parts[1], signed) {
+                    ("==", _) => a == b,
+                    ("!=", _) => a != b,
+                    ("<", false) => a < b,
+                    ("<=", false) => a <= b,
+                    (">", false) => a > b,
+                    (">=", false) => a >= b,
+                    ("<", true) => (a as i32) < (b as i32),
+                    ("<=", true) => (a as i32) <= (b as i32),
+                    (">", true) => (a as i32) > (b as i32),
+                    (">=", true) => (a as i32) >= (b as i32),
+                    _ => panic!("unsupported predicated cond op `{}`", parts[1]),
+                };
+                if taken {
+                    return pc + 1;
+                }
+                let mut skip = pc + 1;
+                while skip < self.insts.len() && self.insts[skip].0 != "}" {
+                    skip += 1;
+                }
+                assert!(
+                    skip < self.insts.len(),
+                    "unterminated predicated block at pc={pc}"
+                );
+                return skip + 1;
+            }
             let (cond_part, tgt) = rest
                 .split_once(") goto ")
                 .unwrap_or_else(|| panic!("unsupported branch `{ins}`"));
