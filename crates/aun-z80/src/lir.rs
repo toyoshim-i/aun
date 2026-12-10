@@ -988,6 +988,11 @@ pub(super) fn parse_line(raw: &str) -> LirItem {
     {
         return LirItem::Org(addr);
     }
+    if let Some(rest) = code.strip_prefix(".bndry ")
+        && let Some(align) = parse_u16(rest.trim())
+    {
+        return LirItem::Bndry(align);
+    }
     if let Some(rest) = code.strip_prefix(".db ") {
         let mut bytes = Vec::new();
         let mut ok = true;
@@ -1685,5 +1690,12 @@ mod tests {
             "symbol `iy_count` must still parse as StMem8, got {:?}",
             insts[5]
         );
+    }
+
+    #[test]
+    fn issue454_parse_line_preserves_bndry() {
+        let lines = LirLine::parse_legacy_lines(&["    .bndry 256".to_string()]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].item, LirItem::Bndry(256));
     }
 }
