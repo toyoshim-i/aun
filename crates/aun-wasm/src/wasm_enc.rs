@@ -646,6 +646,13 @@ impl FuncBuilder {
             lanes[0], lanes[1], lanes[2], lanes[3]
         ));
     }
+    pub fn i8x16_shuffle(&mut self, lanes: [u8; 16]) {
+        self.code.push(0xFD);
+        write_uleb32(&mut self.code, 0x0D);
+        self.code.extend_from_slice(&lanes);
+        let s: Vec<String> = lanes.iter().map(|b| b.to_string()).collect();
+        self.wat_line(&format!("i8x16.shuffle {}", s.join(" ")));
+    }
     pub fn i8x16_splat(&mut self) {
         self.emit_simd_op(0x0F, "i8x16.splat");
     }
@@ -798,6 +805,15 @@ impl FuncBuilder {
     }
     pub fn i32x4_max_u(&mut self) {
         self.emit_simd_op(0xB9, "i32x4.max_u");
+    }
+    pub fn i64x2_shr_s(&mut self) {
+        self.emit_simd_op(0xCC, "i64x2.shr_s");
+    }
+    pub fn i64x2_extmul_low_i32x4_s(&mut self) {
+        self.emit_simd_op(0xDC, "i64x2.extmul_low_i32x4_s");
+    }
+    pub fn i64x2_extmul_high_i32x4_s(&mut self) {
+        self.emit_simd_op(0xDD, "i64x2.extmul_high_i32x4_s");
     }
 }
 

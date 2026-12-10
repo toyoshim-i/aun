@@ -1102,6 +1102,48 @@ fn exec_simd_op(
             });
             stack.push(Val::V128(pack_i32(r)));
         }
+        0x0D => {
+            // i8x16.shuffle
+            if *pc + 16 > code.len() {
+                return Err("WasmVm: truncated i8x16.shuffle".to_string());
+            }
+            let lanes = &code[*pc..*pc + 16];
+            *pc += 16;
+            let b = stack.pop().unwrap().as_v128();
+            let a = stack.pop().unwrap().as_v128();
+            let mut out = [0u8; 16];
+            for (dst, &idx) in out.iter_mut().zip(lanes.iter()) {
+                *dst = if idx < 16 {
+                    a[idx as usize]
+                } else {
+                    b[(idx - 16) as usize]
+                };
+            }
+            stack.push(Val::V128(out));
+        }
+        0xCC => {
+            // i64x2.shr_s
+            let sh = (stack.pop().unwrap().as_i32() as u32) & 63;
+            let a = stack.pop().unwrap().as_v128();
+            let lo = i64::from_le_bytes(a[0..8].try_into().unwrap()).wrapping_shr(sh);
+            let hi = i64::from_le_bytes(a[8..16].try_into().unwrap()).wrapping_shr(sh);
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&lo.to_le_bytes());
+            out[8..16].copy_from_slice(&hi.to_le_bytes());
+            stack.push(Val::V128(out));
+        }
+        0xDC | 0xDD => {
+            // i64x2.extmul_low/high_i32x4_s
+            let b = lanes_i32(stack.pop().unwrap().as_v128());
+            let a = lanes_i32(stack.pop().unwrap().as_v128());
+            let base = if simd_op == 0xDC { 0 } else { 2 };
+            let lo = i64::from(a[base]).wrapping_mul(i64::from(b[base]));
+            let hi = i64::from(a[base + 1]).wrapping_mul(i64::from(b[base + 1]));
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&lo.to_le_bytes());
+            out[8..16].copy_from_slice(&hi.to_le_bytes());
+            stack.push(Val::V128(out));
+        }
         other => {
             return Err(format!(
                 "WasmVm: unimplemented SIMD opcode 0xFD 0x{other:X}"

@@ -646,3 +646,102 @@ pub fn test_memfill(seed: i32) -> i32 {
     // sum_{i=0..8} (10 + i) = 80 + 28 = 108
     assert_eq!(res, 108);
 }
+
+#[test]
+fn wasm32_e2e_issue419_broadened_simd128_dsp_loops() {
+    let body = r#"
+type Q16 = fixed<i32, 16>;
+
+static mut BUS_L: [i32; 32] = [0i32; 32];
+static mut BUS_R: [i32; 32] = [0i32; 32];
+static mut BUS_M: [i32; 32] = [0i32; 32];
+static mut PREV_Y: [i16; 32] = [0i16; 32];
+static mut VOICE_OSC: [i16; 32] = [0i16; 32];
+
+fn sat16(x: i32) -> i16 {
+    if x > 32767i32 {
+        return 32767i16;
+    }
+    if x < -32768i32 {
+        return (-32768i32) as i16;
+    }
+    x as i16
+}
+
+fn mul_shr16_i32(a: i32, b: i32) -> i32 {
+    let qa: Q16 = Q16::from_raw(a);
+    let qb: Q16 = Q16::from_raw(b);
+    (qa *% qb).raw()
+}
+
+pub fn clear_buses() {
+    for n in 0u8..32u8 {
+        BUS_L[n] = 0i32;
+        BUS_R[n] = 0i32;
+        BUS_M[n] = 0i32;
+        PREV_Y[n] = 0i16;
+    }
+}
+
+pub fn mix_voice(len: u32, p_gl: i32, p_gr: i32, p_gm: i32) {
+    let mut n: u32 = 0u32;
+    while n < len {
+        let filt: i32 = VOICE_OSC[n] as i32;
+        let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
+        BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, p_gl);
+        BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, p_gr);
+        BUS_M[n] = BUS_M[n] +% (y as i32);
+        n = n +% 1u32;
+    }
+}
+
+pub fn run_test(len: u32) -> i32 {
+    clear_buses();
+    for i in 0u8..32u8 {
+        VOICE_OSC[i] = ((i as i16) -% 16i16) *% 1000i16;
+    }
+    mix_voice(len, 32768i32, 49152i32, 65536i32);
+    let mut acc: i32 = 0i32;
+    for i in 0u8..32u8 {
+        acc = acc +% BUS_L[i] +% BUS_R[i] +% BUS_M[i] +% (PREV_Y[i] as i32);
+    }
+    acc
+}
+"#;
+    let src_mvp = format!("target dsp : wasm32 {{}}\n{body}");
+    let src_simd = format!("target dsp : wasm32(simd128) {{}}\n{body}");
+    let prog_mvp = aun_front::compile_str(0, &src_mvp).expect("front mvp #419");
+    let prog_simd = aun_front::compile_str(0, &src_simd).expect("front simd #419");
+    let out_mvp = compile_wasm(&prog_mvp, CompileOptions::release()).expect("wasm mvp #419");
+    let out_simd = compile_wasm(&prog_simd, CompileOptions::release()).expect("wasm simd #419");
+    validate_with_wabt_if_installed(&out_simd.wasm_bytes, "issue419_simd128");
+
+    // Verify all three #419 SIMD128 features emitted real v128 instructions.
+    assert!(
+        out_simd.wat_text.contains("v128.store offset=16"),
+        "expected mixed-width bus clear to emit chunked v128.store offset=16:\n{}",
+        out_simd.wat_text
+    );
+    assert!(
+        out_simd.wat_text.contains("v128.load16x4_s"),
+        "expected i16 -> i32 sign-extending load to emit v128.load16x4_s:\n{}",
+        out_simd.wat_text
+    );
+    assert!(
+        out_simd.wat_text.contains("i64x2.extmul_low_i32x4_s")
+            && out_simd.wat_text.contains("i64x2.extmul_high_i32x4_s")
+            && out_simd.wat_text.contains("i64x2.shr_s")
+            && out_simd.wat_text.contains("i8x16.shuffle"),
+        "expected widening fixed-point mul-shr to emit i64x2.extmul + shr_s + shuffle:\n{}",
+        out_simd.wat_text
+    );
+
+    // Verify bit-for-bit parity between MVP and SIMD128 across multiple, non-multiple, and tiny lengths!
+    for len in [0i32, 3, 4, 16, 19, 32] {
+        let mut vm_mvp = WasmVm::instantiate(&out_mvp.wasm_bytes).expect("vm mvp #419");
+        let mut vm_simd = WasmVm::instantiate(&out_simd.wasm_bytes).expect("vm simd #419");
+        let r_mvp = vm_mvp.call_export("run_test", &[len]).unwrap().unwrap();
+        let r_simd = vm_simd.call_export("run_test", &[len]).unwrap().unwrap();
+        assert_eq!(r_simd, r_mvp, "SIMD128 vs MVP mismatch at len={len} (#419)");
+    }
+}

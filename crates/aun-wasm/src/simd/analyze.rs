@@ -1,758 +1,6 @@
-//! WebAssembly Fixed-Width SIMD (`simd128` / `v128`) memory lowering and
-//! fixed-trip-count SoA loop auto-vectorization (#400).
+use super::*;
 
-use crate::codegen::{ModuleCtx, emit_val_read};
-use crate::locals::FnLocals;
-use crate::wasm_enc::FuncBuilder;
-use aun_ir::{
-    ArithMode, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, SlotId, Terminator,
-    ValueId,
-};
-use std::collections::{HashMap, HashSet};
-
-// =============================================================================
-// Part 1: 16-byte `v128` Memory Operations
-// =============================================================================
-
-/// Emits a byte-copy loop copying `sz` bytes from `src_local` to `dst_local` using `cnt_local`,
-/// using 16-byte `v128.load`/`v128.store` when `fb.simd128` is enabled (#400).
-pub(crate) fn emit_copy_bytes_locals(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    src_local: u32,
-    cnt_local: u32,
-    sz: u32,
-) {
-    if sz == 0 {
-        return;
-    }
-    if fb.simd128 && sz >= 16 {
-        emit_copy_bytes_simd(fb, dst_local, src_local, cnt_local, sz);
-        return;
-    }
-    if sz <= 16 {
-        emit_copy_tail(fb, dst_local, src_local, 0, sz);
-        return;
-    }
-    fb.i32_const(sz as i32);
-    fb.local_set(cnt_local);
-    fb.block_void();
-    fb.loop_void();
-    fb.local_get(cnt_local);
-    fb.i32_eqz();
-    fb.br_if(1);
-    fb.local_get(dst_local);
-    fb.local_get(src_local);
-    fb.i32_load8_u(0);
-    fb.i32_store8(0);
-    fb.local_get(dst_local);
-    fb.i32_const(1);
-    fb.i32_add();
-    fb.local_set(dst_local);
-    fb.local_get(src_local);
-    fb.i32_const(1);
-    fb.i32_add();
-    fb.local_set(src_local);
-    fb.local_get(cnt_local);
-    fb.i32_const(1);
-    fb.i32_sub();
-    fb.local_set(cnt_local);
-    fb.br(0);
-    fb.end();
-    fb.end();
-}
-
-/// Copies `sz` bytes from `src_local` to `dst_local` using `v128.load`/`v128.store`
-/// (16 bytes per iteration), with unrolled `i32`/`i8` tail for `sz % 16`.
-pub(crate) fn emit_copy_bytes_simd(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    src_local: u32,
-    cnt_local: u32,
-    sz: u32,
-) {
-    if sz < 16 {
-        emit_copy_tail(fb, dst_local, src_local, 0, sz);
-        return;
-    }
-    if sz <= 64 {
-        let mut off = 0u32;
-        while off + 16 <= sz {
-            fb.local_get(dst_local);
-            fb.local_get(src_local);
-            fb.v128_load(0, off);
-            fb.v128_store(0, off);
-            off += 16;
-        }
-        emit_copy_tail(fb, dst_local, src_local, off, sz - off);
-        return;
-    }
-    let chunks = sz / 16;
-    let rem = sz % 16;
-    fb.i32_const(chunks as i32);
-    fb.local_set(cnt_local);
-    fb.block_void();
-    fb.loop_void();
-    fb.local_get(cnt_local);
-    fb.i32_eqz();
-    fb.br_if(1);
-    fb.local_get(dst_local);
-    fb.local_get(src_local);
-    fb.v128_load(0, 0);
-    fb.v128_store(0, 0);
-    fb.local_get(dst_local);
-    fb.i32_const(16);
-    fb.i32_add();
-    fb.local_set(dst_local);
-    fb.local_get(src_local);
-    fb.i32_const(16);
-    fb.i32_add();
-    fb.local_set(src_local);
-    fb.local_get(cnt_local);
-    fb.i32_const(1);
-    fb.i32_sub();
-    fb.local_set(cnt_local);
-    fb.br(0);
-    fb.end();
-    fb.end();
-    emit_copy_tail(fb, dst_local, src_local, 0, rem);
-}
-
-fn emit_copy_tail(fb: &mut FuncBuilder, dst_local: u32, src_local: u32, mut off: u32, rem: u32) {
-    let end = off + rem;
-    while off + 4 <= end {
-        fb.local_get(dst_local);
-        fb.local_get(src_local);
-        fb.i32_load(0, off);
-        fb.i32_store(0, off);
-        off += 4;
-    }
-    while off < end {
-        fb.local_get(dst_local);
-        fb.local_get(src_local);
-        fb.i32_load8_u(off);
-        fb.i32_store8(off);
-        off += 1;
-    }
-}
-
-/// Fills `len` bytes at `dst_local` with zero using `v128.const 0` + `v128.store`.
-pub(crate) fn emit_memzero_simd(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    cnt_local: u32,
-    v128_local: u32,
-    len: u32,
-) {
-    if len == 0 {
-        return;
-    }
-    if len >= 16 {
-        fb.v128_const([0u8; 16]);
-        fb.local_set(v128_local);
-    }
-    emit_v128_store_repeated(fb, dst_local, cnt_local, v128_local, len, None);
-}
-
-/// Fills `len` bytes at `dst_local` with byte `val_local` using `i8x16.splat` + `v128.store`.
-pub(crate) fn emit_memset_simd(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    val_local: u32,
-    cnt_local: u32,
-    v128_local: u32,
-    len: u32,
-) {
-    if len == 0 {
-        return;
-    }
-    if len >= 16 {
-        fb.local_get(val_local);
-        fb.i8x16_splat();
-        fb.local_set(v128_local);
-    }
-    emit_v128_store_repeated(fb, dst_local, cnt_local, v128_local, len, Some(val_local));
-}
-
-fn emit_v128_store_repeated(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    cnt_local: u32,
-    v128_local: u32,
-    len: u32,
-    scalar_byte_local: Option<u32>,
-) {
-    let tail_start = if len < 16 {
-        0u32
-    } else if len <= 64 {
-        let mut off = 0u32;
-        while off + 16 <= len {
-            fb.local_get(dst_local);
-            fb.local_get(v128_local);
-            fb.v128_store(0, off);
-            off += 16;
-        }
-        off
-    } else {
-        let chunks = len / 16;
-        fb.i32_const(chunks as i32);
-        fb.local_set(cnt_local);
-        fb.block_void();
-        fb.loop_void();
-        fb.local_get(cnt_local);
-        fb.i32_eqz();
-        fb.br_if(1);
-        fb.local_get(dst_local);
-        fb.local_get(v128_local);
-        fb.v128_store(0, 0);
-        fb.local_get(dst_local);
-        fb.i32_const(16);
-        fb.i32_add();
-        fb.local_set(dst_local);
-        fb.local_get(cnt_local);
-        fb.i32_const(1);
-        fb.i32_sub();
-        fb.local_set(cnt_local);
-        fb.br(0);
-        fb.end();
-        fb.end();
-        0
-    };
-    let rem = if len <= 64 {
-        len - tail_start
-    } else {
-        len % 16
-    };
-    let mut off = tail_start;
-    let end = tail_start + rem;
-    if scalar_byte_local.is_none() {
-        while off + 4 <= end {
-            fb.local_get(dst_local);
-            fb.i32_const(0);
-            fb.i32_store(0, off);
-            off += 4;
-        }
-    }
-    while off < end {
-        fb.local_get(dst_local);
-        if let Some(vl) = scalar_byte_local {
-            fb.local_get(vl);
-        } else {
-            fb.i32_const(0);
-        }
-        fb.i32_store8(off);
-        off += 1;
-    }
-}
-
-/// Emits `IrInst::MemFill` (replicate element 0 at `base_local` to `1..cnt`) using SIMD splat
-/// when `esz` is 1/2/4 and total bytes `>= 16`. Returns `true` if handled.
-pub(crate) fn try_emit_memfill_simd(
-    fb: &mut FuncBuilder,
-    dst_local: u32,
-    src_local: u32,
-    cnt_local: u32,
-    v128_local: u32,
-    esz: u32,
-    cnt: u32,
-) -> bool {
-    let total = esz.saturating_mul(cnt);
-    if total < 16 || !matches!(esz, 1 | 2 | 4) {
-        return false;
-    }
-    // Load element 0 from `src_local` and splat into `v128_local`.
-    fb.local_get(src_local);
-    match esz {
-        1 => {
-            fb.i32_load8_u(0);
-            fb.i8x16_splat();
-        }
-        2 => {
-            fb.i32_load16_u(0);
-            fb.i16x8_splat();
-        }
-        4 => {
-            fb.i32_load(0, 0);
-            fb.i32x4_splat();
-        }
-        _ => unreachable!(),
-    }
-    fb.local_set(v128_local);
-    // Overwrite `0..total` (element 0 gets its own identical value, enabling 16B aligned chunks).
-    fb.local_get(src_local);
-    fb.local_set(dst_local);
-    if total <= 64 {
-        let mut off = 0u32;
-        while off + 16 <= total {
-            fb.local_get(dst_local);
-            fb.local_get(v128_local);
-            fb.v128_store(0, off);
-            off += 16;
-        }
-        while off < total {
-            fb.local_get(dst_local);
-            fb.local_get(src_local);
-            match esz {
-                1 => {
-                    fb.i32_load8_u(0);
-                    fb.i32_store8(off);
-                }
-                2 => {
-                    fb.i32_load16_u(0);
-                    fb.i32_store16(off);
-                }
-                4 => {
-                    fb.i32_load(0, 0);
-                    fb.i32_store(0, off);
-                }
-                _ => unreachable!(),
-            }
-            off += esz;
-        }
-        return true;
-    }
-    let chunks = total / 16;
-    let rem = total % 16;
-    fb.i32_const(chunks as i32);
-    fb.local_set(cnt_local);
-    fb.block_void();
-    fb.loop_void();
-    fb.local_get(cnt_local);
-    fb.i32_eqz();
-    fb.br_if(1);
-    fb.local_get(dst_local);
-    fb.local_get(v128_local);
-    fb.v128_store(0, 0);
-    fb.local_get(dst_local);
-    fb.i32_const(16);
-    fb.i32_add();
-    fb.local_set(dst_local);
-    fb.local_get(cnt_local);
-    fb.i32_const(1);
-    fb.i32_sub();
-    fb.local_set(cnt_local);
-    fb.br(0);
-    fb.end();
-    fb.end();
-    let mut off = 0u32;
-    while off < rem {
-        fb.local_get(dst_local);
-        fb.local_get(src_local);
-        match esz {
-            1 => {
-                fb.i32_load8_u(0);
-                fb.i32_store8(off);
-            }
-            2 => {
-                fb.i32_load16_u(0);
-                fb.i32_store16(off);
-            }
-            4 => {
-                fb.i32_load(0, 0);
-                fb.i32_store(0, off);
-            }
-            _ => unreachable!(),
-        }
-        off += esz;
-    }
-    true
-}
-
-// =============================================================================
-// Part 2: Fixed-Trip-Count SoA Loop Auto-Vectorization
-// =============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaneKind {
-    I8,
-    U8,
-    I16,
-    U16,
-    I32,
-    U32,
-}
-
-impl LaneKind {
-    fn from_ir(ty: &IrType) -> Option<Self> {
-        match ty {
-            IrType::Int(IntType::I8) => Some(Self::I8),
-            IrType::Int(IntType::U8) => Some(Self::U8),
-            IrType::Int(IntType::I16) => Some(Self::I16),
-            IrType::Int(IntType::U16) => Some(Self::U16),
-            IrType::Int(IntType::I32) => Some(Self::I32),
-            IrType::Int(IntType::U32) => Some(Self::U32),
-            _ => None,
-        }
-    }
-
-    const fn elem_bytes(self) -> u32 {
-        match self {
-            Self::I8 | Self::U8 => 1,
-            Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 => 4,
-        }
-    }
-
-    const fn lanes(self) -> u32 {
-        16 / self.elem_bytes()
-    }
-
-    const fn is_signed(self) -> bool {
-        matches!(self, Self::I8 | Self::I16 | Self::I32)
-    }
-}
-
-/// Canonical provenance of a loop-invariant array base address, used to prove non-aliasing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BaseKey {
-    Global(u32, u32),
-    Local(SlotId, u32),
-    Param(ValueId),
-}
-
-#[derive(Debug, Clone)]
-enum VecExpr {
-    Load {
-        base_val: ValueId,
-        /// `Some(ptr_phi_idx)` for OSR walking-pointer loops; `None` for indexed loops.
-        walk_ptr_idx: Option<usize>,
-        kind: LaneKind,
-    },
-    Splat {
-        scalar_val: ValueId,
-        kind: LaneKind,
-    },
-    BinOp {
-        op: IrBinOp,
-        mode: ArithMode,
-        kind: LaneKind,
-        lhs: Box<VecExpr>,
-        rhs: Box<VecExpr>,
-    },
-    Shift {
-        op: IrBinOp,
-        kind: LaneKind,
-        lhs: Box<VecExpr>,
-        shift_val: ValueId,
-    },
-    UnOp {
-        op: IrUnOp,
-        kind: LaneKind,
-        val: Box<VecExpr>,
-    },
-    MinMax {
-        is_min: bool,
-        kind: LaneKind,
-        lhs: Box<VecExpr>,
-        rhs: Box<VecExpr>,
-    },
-    /// Narrowing `i32` clamped to `[-32768, 32767]` (or `[0, 65535]`) into `i16`/`u16`.
-    NarrowI32ToI16 {
-        signed: bool,
-        src: Box<VecExpr>,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-enum WalkPtr {
-    Phi { phi_val: ValueId, elem_bytes: u32 },
-    Slot { slot: SlotId, elem_bytes: u32 },
-}
-
-impl WalkPtr {
-    fn elem_bytes(self) -> u32 {
-        match self {
-            Self::Phi { elem_bytes, .. } | Self::Slot { elem_bytes, .. } => elem_bytes,
-        }
-    }
-
-    fn wasm_local(self, locs: &FnLocals) -> Option<u32> {
-        match self {
-            Self::Phi { phi_val, .. } => locs.val_local.get(&phi_val).copied(),
-            Self::Slot { slot, .. } => locs.slot_local.get(&slot).copied(),
-        }
-    }
-}
-
-struct SimdStore {
-    dst_base_val: ValueId,
-    walk_ptr_idx: Option<usize>,
-    dst_key: BaseKey,
-    read_keys: Vec<BaseKey>,
-    store_kind: LaneKind,
-    expr: VecExpr,
-}
-
-struct SimdLoopPlan {
-    iv_phi: Option<ValueId>,
-    walk_ptrs: Vec<WalkPtr>,
-    trip_count: u32,
-    /// Vector step in elements per iteration (4 for i32x4, 8 for i16x8 or i32->i16 narrow, 16 for i8x16).
-    step_elems: u32,
-    stores: Vec<SimdStore>,
-}
-
-/// Collects all `BlockId`s contained in a `StructNode` subtree.
-pub(crate) fn collect_struct_blocks(node: &crate::cfg_struct::StructNode, out: &mut Vec<BlockId>) {
-    use crate::cfg_struct::StructNode;
-    match node {
-        StructNode::Seq(ns) => {
-            for n in ns {
-                collect_struct_blocks(n, out);
-            }
-        }
-        StructNode::Block { bb_id, .. } => out.push(*bb_id),
-        StructNode::If {
-            bb_id,
-            then_node,
-            else_node,
-            ..
-        } => {
-            out.push(*bb_id);
-            collect_struct_blocks(then_node, out);
-            if let Some(en) = else_node {
-                collect_struct_blocks(en, out);
-            }
-        }
-        StructNode::Loop { body, .. } => collect_struct_blocks(body, out),
-        StructNode::Edge { .. } => {}
-    }
-}
-
-/// Attempts to recognize and emit a `wasm32(simd128)` vectorized loop for a structured
-/// `StructNode::Loop`. Returns `Ok(true)` if emitted, `Ok(false)` to fall back to scalar codegen.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_emit_simd_loop(
-    ctx: &mut ModuleCtx<'_>,
-    fb: &mut FuncBuilder,
-    f: &IrFunction,
-    locs: &FnLocals,
-    bb_map: &HashMap<BlockId, usize>,
-    header: BlockId,
-    exit: Option<BlockId>,
-    body: &crate::cfg_struct::StructNode,
-) -> Result<bool, String> {
-    let Some(exit_bb) = exit else {
-        return Ok(false);
-    };
-    let mut body_blocks = Vec::new();
-    collect_struct_blocks(body, &mut body_blocks);
-    let Some(plan) = analyze_simd_loop(f, locs, bb_map, header, exit_bb, &body_blocks) else {
-        return Ok(false);
-    };
-
-    // Emit vectorized loop:
-    //   $tmp2 = 0 (element index i = 0, step = plan.step_elems, while i < trip_count)
-    let idx_l = locs.tmp2;
-    fb.i32_const(0);
-    fb.local_set(idx_l);
-    fb.block_void();
-    fb.loop_void();
-    fb.local_get(idx_l);
-    fb.i32_const(plan.trip_count as i32);
-    fb.i32_ge_u();
-    fb.br_if(1);
-
-    for st in &plan.stores {
-        if let Some(wp_i) = st.walk_ptr_idx {
-            let wp_local = plan.walk_ptrs[wp_i].wasm_local(locs).unwrap();
-            fb.local_get(wp_local);
-        } else {
-            // Compute destination address: dst_base + i * store_kind.elem_bytes()
-            emit_val_read(ctx, fb, f, locs, st.dst_base_val, 4, false);
-            fb.local_get(idx_l);
-            let esz = st.store_kind.elem_bytes();
-            if esz > 1 {
-                fb.i32_const(esz.trailing_zeros() as i32);
-                fb.i32_shl();
-            }
-            fb.i32_add();
-        }
-
-        if let VecExpr::NarrowI32ToI16 { signed, src } = &st.expr {
-            // Compute low 4 i32 lanes (at offset +0) and high 4 i32 lanes (at offset +16), then narrow!
-            emit_vec_expr(ctx, fb, f, locs, &plan.walk_ptrs, src, idx_l, 0);
-            emit_vec_expr(ctx, fb, f, locs, &plan.walk_ptrs, src, idx_l, 16);
-            if *signed {
-                fb.i16x8_narrow_i32x4_s();
-            } else {
-                fb.i16x8_narrow_i32x4_u();
-            }
-        } else {
-            emit_vec_expr(ctx, fb, f, locs, &plan.walk_ptrs, &st.expr, idx_l, 0);
-        }
-        fb.v128_store(0, 0);
-    }
-
-    // Advance any OSR walking-pointer locals by `step_elems * elem_bytes`.
-    for wp in &plan.walk_ptrs {
-        if let Some(wp_l) = wp.wasm_local(locs) {
-            fb.local_get(wp_l);
-            fb.i32_const((plan.step_elems * wp.elem_bytes()) as i32);
-            fb.i32_add();
-            fb.local_set(wp_l);
-        }
-    }
-
-    fb.local_get(idx_l);
-    fb.i32_const(plan.step_elems as i32);
-    fb.i32_add();
-    fb.local_set(idx_l);
-    fb.br(0);
-    fb.end();
-    fb.end();
-
-    // Update IV local to final value in case anything after the loop reads it.
-    if let Some(iv_phi) = plan.iv_phi
-        && let Some(&iv_l) = locs.val_local.get(&iv_phi)
-    {
-        fb.i32_const(plan.trip_count as i32);
-        fb.local_set(iv_l);
-    }
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_vec_expr(
-    ctx: &mut ModuleCtx<'_>,
-    fb: &mut FuncBuilder,
-    f: &IrFunction,
-    locs: &FnLocals,
-    walk_ptrs: &[WalkPtr],
-    expr: &VecExpr,
-    idx_l: u32,
-    extra_byte_off: u32,
-) {
-    match expr {
-        VecExpr::Load {
-            base_val,
-            walk_ptr_idx,
-            kind,
-        } => {
-            if let Some(wp_i) = *walk_ptr_idx {
-                let wp_local = walk_ptrs[wp_i].wasm_local(locs).unwrap();
-                fb.local_get(wp_local);
-            } else {
-                emit_val_read(ctx, fb, f, locs, *base_val, 4, false);
-                fb.local_get(idx_l);
-                let esz = kind.elem_bytes();
-                if esz > 1 {
-                    fb.i32_const(esz.trailing_zeros() as i32);
-                    fb.i32_shl();
-                }
-                fb.i32_add();
-            }
-            fb.v128_load(0, extra_byte_off);
-        }
-        VecExpr::Splat { scalar_val, kind } => {
-            emit_val_read(
-                ctx,
-                fb,
-                f,
-                locs,
-                *scalar_val,
-                kind.elem_bytes() as u16,
-                kind.is_signed(),
-            );
-            match kind {
-                LaneKind::I8 | LaneKind::U8 => fb.i8x16_splat(),
-                LaneKind::I16 | LaneKind::U16 => fb.i16x8_splat(),
-                LaneKind::I32 | LaneKind::U32 => fb.i32x4_splat(),
-            }
-        }
-        VecExpr::BinOp {
-            op,
-            mode,
-            kind,
-            lhs,
-            rhs,
-        } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_byte_off);
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, rhs, idx_l, extra_byte_off);
-            let sat = *mode == ArithMode::Saturating;
-            match (op, kind, sat) {
-                (IrBinOp::Add, LaneKind::I8, true) => fb.i8x16_add_sat_s(),
-                (IrBinOp::Add, LaneKind::U8, true) => fb.i8x16_add_sat_u(),
-                (IrBinOp::Add, LaneKind::I8 | LaneKind::U8, false) => fb.i8x16_add(),
-                (IrBinOp::Add, LaneKind::I16, true) => fb.i16x8_add_sat_s(),
-                (IrBinOp::Add, LaneKind::U16, true) => fb.i16x8_add_sat_u(),
-                (IrBinOp::Add, LaneKind::I16 | LaneKind::U16, false) => fb.i16x8_add(),
-                (IrBinOp::Add, LaneKind::I32 | LaneKind::U32, false) => fb.i32x4_add(),
-                (IrBinOp::Sub, LaneKind::I8, true) => fb.i8x16_sub_sat_s(),
-                (IrBinOp::Sub, LaneKind::U8, true) => fb.i8x16_sub_sat_u(),
-                (IrBinOp::Sub, LaneKind::I8 | LaneKind::U8, false) => fb.i8x16_sub(),
-                (IrBinOp::Sub, LaneKind::I16, true) => fb.i16x8_sub_sat_s(),
-                (IrBinOp::Sub, LaneKind::U16, true) => fb.i16x8_sub_sat_u(),
-                (IrBinOp::Sub, LaneKind::I16 | LaneKind::U16, false) => fb.i16x8_sub(),
-                (IrBinOp::Sub, LaneKind::I32 | LaneKind::U32, false) => fb.i32x4_sub(),
-                (IrBinOp::Mul, LaneKind::I16 | LaneKind::U16, false) => fb.i16x8_mul(),
-                (IrBinOp::Mul, LaneKind::I32 | LaneKind::U32, false) => fb.i32x4_mul(),
-                (IrBinOp::BitAnd, _, _) => fb.v128_and(),
-                (IrBinOp::BitOr, _, _) => fb.v128_or(),
-                (IrBinOp::BitXor, _, _) => fb.v128_xor(),
-                _ => unreachable!("validated in analyze_simd_loop"),
-            }
-        }
-        VecExpr::Shift {
-            op,
-            kind,
-            lhs,
-            shift_val,
-        } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_byte_off);
-            emit_val_read(ctx, fb, f, locs, *shift_val, 4, false);
-            match (op, kind) {
-                (IrBinOp::Shl, LaneKind::I8 | LaneKind::U8) => fb.i8x16_shl(),
-                (IrBinOp::Shr, LaneKind::I8) => fb.i8x16_shr_s(),
-                (IrBinOp::Shr, LaneKind::U8) => fb.i8x16_shr_u(),
-                (IrBinOp::Shl, LaneKind::I16 | LaneKind::U16) => fb.i16x8_shl(),
-                (IrBinOp::Shr, LaneKind::I16) => fb.i16x8_shr_s(),
-                (IrBinOp::Shr, LaneKind::U16) => fb.i16x8_shr_u(),
-                (IrBinOp::Shl, LaneKind::I32 | LaneKind::U32) => fb.i32x4_shl(),
-                (IrBinOp::Shr, LaneKind::I32) => fb.i32x4_shr_s(),
-                (IrBinOp::Shr, LaneKind::U32) => fb.i32x4_shr_u(),
-                _ => unreachable!("validated in analyze_simd_loop"),
-            }
-        }
-        VecExpr::UnOp { op, kind, val } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, val, idx_l, extra_byte_off);
-            match (op, kind) {
-                (IrUnOp::Neg, LaneKind::I8 | LaneKind::U8) => fb.i8x16_neg(),
-                (IrUnOp::Neg, LaneKind::I16 | LaneKind::U16) => fb.i16x8_neg(),
-                (IrUnOp::Neg, LaneKind::I32 | LaneKind::U32) => fb.i32x4_neg(),
-                (IrUnOp::Not, _) => fb.v128_not(),
-            }
-        }
-        VecExpr::MinMax {
-            is_min,
-            kind,
-            lhs,
-            rhs,
-        } => {
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, lhs, idx_l, extra_byte_off);
-            emit_vec_expr(ctx, fb, f, locs, walk_ptrs, rhs, idx_l, extra_byte_off);
-            match (is_min, kind) {
-                (true, LaneKind::I8) => fb.i8x16_min_s(),
-                (true, LaneKind::U8) => fb.i8x16_min_u(),
-                (false, LaneKind::I8) => fb.i8x16_max_s(),
-                (false, LaneKind::U8) => fb.i8x16_max_u(),
-                (true, LaneKind::I16) => fb.i16x8_min_s(),
-                (true, LaneKind::U16) => fb.i16x8_min_u(),
-                (false, LaneKind::I16) => fb.i16x8_max_s(),
-                (false, LaneKind::U16) => fb.i16x8_max_u(),
-                (true, LaneKind::I32) => fb.i32x4_min_s(),
-                (true, LaneKind::U32) => fb.i32x4_min_u(),
-                (false, LaneKind::I32) => fb.i32x4_max_s(),
-                (false, LaneKind::U32) => fb.i32x4_max_u(),
-            }
-        }
-        VecExpr::NarrowI32ToI16 { .. } => {
-            unreachable!("handled at store root");
-        }
-    }
-}
-
-fn analyze_simd_loop(
+pub(super) fn analyze_simd_loop(
     f: &IrFunction,
     locs: &FnLocals,
     bb_map: &HashMap<BlockId, usize>,
@@ -980,24 +228,95 @@ fn analyze_simd_loop(
         }
     }
 
-    // Also recognize `StoreLocal`-based min/max diamonds (e.g. `if x < -32768 { c = -32768 } else { c = x }`).
+    // Also recognize `LocalSlot`-based integer induction variables (`i = 0; ...; i = i + 1`, #419).
+    let mut loop_iv: Option<LoopIv> = iv_phi.map(LoopIv::Phi);
+    let mut iv_slot_opt: Option<SlotId> = None;
+    let mut iv_vals: HashSet<ValueId> = HashSet::new();
+    let mut iv_step_vals: HashSet<ValueId> = HashSet::new();
+    if let Some(iv_v) = iv_phi {
+        iv_vals.insert(iv_v);
+    } else {
+        for (&slot, loop_sts) in &slot_loop_stores {
+            if walk_slots.contains(&slot)
+                || loop_sts.len() != 1
+                || !locs.slot_local.contains_key(&slot)
+            {
+                continue;
+            }
+            let Some(&init_v) = slot_outside_stores.get(&slot).and_then(|v| v.last()) else {
+                continue;
+            };
+            if const_vals.get(&init_v) != Some(&0) {
+                continue;
+            }
+            let (_, step_v) = loop_sts[0];
+            // Unwrap optional narrowing cast on `step_v` (e.g. `u8`/`u16` IV incremented in `u32`).
+            let eff_step = match def_inst.get(&step_v) {
+                Some(IrInst::Cast { val, .. }) => *val,
+                _ => step_v,
+            };
+            let Some(IrInst::BinOp {
+                op: IrBinOp::Add,
+                lhs: sl,
+                rhs: sr,
+                ..
+            }) = def_inst.get(&eff_step)
+            else {
+                continue;
+            };
+            let loads = slot_loop_loads.get(&slot).map(Vec::as_slice).unwrap_or(&[]);
+            let is_slot_iv_val = |v: ValueId| -> bool {
+                loads.iter().any(|&(_, ld)| ld == v)
+                    || matches!(def_inst.get(&v), Some(IrInst::Cast { val, .. }) if loads.iter().any(|&(_, ld)| ld == *val))
+            };
+            let is_step_one = (is_slot_iv_val(*sl) && const_vals.get(sr) == Some(&1))
+                || (is_slot_iv_val(*sr) && const_vals.get(sl) == Some(&1));
+            if !is_step_one {
+                continue;
+            }
+            loop_iv = Some(LoopIv::Slot(slot));
+            iv_slot_opt = Some(slot);
+            for &(_, ld_v) in loads {
+                iv_vals.insert(ld_v);
+            }
+            iv_step_vals.insert(step_v);
+            iv_step_vals.insert(eff_step);
+            break;
+        }
+    }
+
+    // Also recognize `StoreLocal`-based min/max diamonds and inlined 3-arm `sat16` clamp chains.
     let mut phi_minmax = phi_minmax;
     let mut diamond_slots: HashSet<SlotId> = HashSet::new();
+    let mut sat16_loads: HashMap<ValueId, ValueId> = HashMap::new();
     collect_slot_minmax_diamonds(
         f,
         bb_map,
         body_blocks,
         &def_inst,
+        &const_vals,
         &mut phi_minmax,
         &mut diamond_slots,
+        &mut sat16_loads,
     );
 
-    if iv_phi.is_none() && walk_ptrs.is_empty() {
+    if loop_iv.is_none() && walk_ptrs.is_empty() {
         return None;
     }
 
-    // Determine loop exit branch and constant trip count `N`.
-    let trip_count: u32 = if latch_id == header {
+    let is_invariant = |v: ValueId| -> bool {
+        if locs.fn_consts.contains_key(&v) {
+            return true;
+        }
+        if !def_bb.get(&v).is_some_and(|b| loop_bb_set.contains(b)) {
+            return true;
+        }
+        // A `LoadLocal(slot)` inside the loop is invariant if `slot` is never stored inside the loop.
+        matches!(def_inst.get(&v), Some(IrInst::LoadLocal { slot, .. }) if !slot_loop_stores.contains_key(slot))
+    };
+
+    // Determine loop exit branch and constant/runtime trip bound.
+    let (exit_cond, continue_on_true, is_pretested) = if latch_id == header {
         // Single-block rotated post-tested loop.
         let Terminator::Branch {
             cond,
@@ -1007,24 +326,14 @@ fn analyze_simd_loop(
         else {
             return None;
         };
-        let continue_on_true = if then_bb == header && else_bb == exit {
+        let cot = if then_bb == header && else_bb == exit {
             true
         } else if else_bb == header && then_bb == exit {
             false
         } else {
             return None;
         };
-        extract_any_trip_count(
-            def_inst.get(&cond)?,
-            iv_phi,
-            &walk_ptr_map,
-            &walk_step_map,
-            continue_on_true,
-            &def_inst,
-            &const_vals,
-            &base_keys,
-            &slot_outside_stores,
-        )?
+        (cond, cot, false)
     } else if matches!(latch_bb.term, Terminator::Goto(t) if t == header) {
         // Pre-tested header loop (`header` branches to body or `exit`; `latch` gotos `header`).
         let Terminator::Branch {
@@ -1035,24 +344,14 @@ fn analyze_simd_loop(
         else {
             return None;
         };
-        let continue_on_true = if loop_bb_set.contains(&then_bb) && else_bb == exit {
+        let cot = if loop_bb_set.contains(&then_bb) && else_bb == exit {
             true
         } else if loop_bb_set.contains(&else_bb) && then_bb == exit {
             false
         } else {
             return None;
         };
-        extract_any_trip_count(
-            def_inst.get(&cond)?,
-            iv_phi,
-            &walk_ptr_map,
-            &walk_step_map,
-            continue_on_true,
-            &def_inst,
-            &const_vals,
-            &base_keys,
-            &slot_outside_stores,
-        )?
+        (cond, cot, true)
     } else {
         // Rotated multi-block loop (e.g. clamp diamond inside rotated loop): `latch` branches to `header` or `exit`.
         let Terminator::Branch {
@@ -1063,26 +362,30 @@ fn analyze_simd_loop(
         else {
             return None;
         };
-        let continue_on_true = if then_bb == header && else_bb == exit {
+        let cot = if then_bb == header && else_bb == exit {
             true
         } else if else_bb == header && then_bb == exit {
             false
         } else {
             return None;
         };
-        extract_any_trip_count(
-            def_inst.get(&cond)?,
-            iv_phi,
-            &walk_ptr_map,
-            &walk_step_map,
-            continue_on_true,
-            &def_inst,
-            &const_vals,
-            &base_keys,
-            &slot_outside_stores,
-        )?
+        (cond, cot, false)
     };
-    if trip_count == 0 {
+    let trip_bound = extract_any_trip_bound(
+        def_inst.get(&exit_cond)?,
+        &iv_vals,
+        &iv_step_vals,
+        &walk_ptr_map,
+        &walk_step_map,
+        continue_on_true,
+        is_pretested,
+        &def_inst,
+        &const_vals,
+        &base_keys,
+        &slot_outside_stores,
+        &is_invariant,
+    )?;
+    if matches!(trip_bound, TripBound::Const(0)) {
         return None;
     }
 
@@ -1127,13 +430,17 @@ fn analyze_simd_loop(
                 IrInst::LoadLocal { slot, .. } => {
                     if !walk_slots.contains(slot)
                         && !diamond_slots.contains(slot)
+                        && iv_slot_opt != Some(*slot)
                         && slot_loop_stores.contains_key(slot)
                     {
                         return None;
                     }
                 }
                 IrInst::StoreLocal { slot, .. } => {
-                    if !walk_slots.contains(slot) && !diamond_slots.contains(slot) {
+                    if !walk_slots.contains(slot)
+                        && !diamond_slots.contains(slot)
+                        && iv_slot_opt != Some(*slot)
+                    {
                         return None;
                     }
                 }
@@ -1166,21 +473,12 @@ fn analyze_simd_loop(
         return None;
     }
 
-    let is_invariant = |v: ValueId| -> bool {
-        if locs.fn_consts.contains_key(&v) {
-            return true;
-        }
-        if !def_bb.get(&v).is_some_and(|b| loop_bb_set.contains(b)) {
-            return true;
-        }
-        // A `LoadLocal(slot)` inside the loop is invariant if `slot` is never stored inside the loop.
-        matches!(def_inst.get(&v), Some(IrInst::LoadLocal { slot, .. }) if !slot_loop_stores.contains_key(slot))
-    };
-
     // Match every store and build its `VecExpr` tree.
+    // Mixed element widths (e.g. `i32` + `i16` in bus-clear loops, #419) use `step_elems = max(lanes)`
+    // and emit `step_elems / store_lanes` consecutive `v128.store` chunks per iteration.
     let mut stores = Vec::with_capacity(stores_raw.len());
     let mut load_keys: Vec<BaseKey> = Vec::new();
-    let mut step_elems: Option<u32> = None;
+    let mut step_elems: u32 = 0;
 
     for (addr, val, ty) in stores_raw {
         let store_kind = LaneKind::from_ir(ty)?;
@@ -1189,10 +487,10 @@ fn analyze_simd_loop(
             && esz == store_kind.elem_bytes()
         {
             (base_v, Some(wp_i), bk)
-        } else if let Some(iv) = iv_phi
+        } else if !iv_vals.is_empty()
             && let Some((base_v, bk)) = match_indexed_addr(
                 addr,
-                iv,
+                &iv_vals,
                 store_kind.elem_bytes(),
                 &def_inst,
                 &base_keys,
@@ -1208,9 +506,10 @@ fn analyze_simd_loop(
         let expr = build_vec_expr(
             val,
             store_kind,
-            iv_phi,
+            &iv_vals,
             &walk_ptr_map,
             &phi_minmax,
+            &sat16_loads,
             &def_inst,
             &const_vals,
             &base_keys,
@@ -1218,14 +517,7 @@ fn analyze_simd_loop(
             &mut store_read_keys,
         )?;
         load_keys.extend_from_slice(&store_read_keys);
-        let lanes = store_kind.lanes();
-        if let Some(prev) = step_elems {
-            if prev != lanes {
-                return None;
-            }
-        } else {
-            step_elems = Some(lanes);
-        }
+        step_elems = step_elems.max(store_kind.lanes());
         stores.push(SimdStore {
             dst_base_val,
             walk_ptr_idx,
@@ -1236,10 +528,29 @@ fn analyze_simd_loop(
         });
     }
 
-    let step = step_elems?;
-    if trip_count < step || !trip_count.is_multiple_of(step) {
+    if step_elems == 0 {
         return None;
     }
+    let needs_scalar_tail = match trip_bound {
+        TripBound::Const(n) => {
+            if n < step_elems {
+                return None;
+            }
+            if n.is_multiple_of(step_elems) {
+                false
+            } else if is_pretested {
+                true
+            } else {
+                return None;
+            }
+        }
+        TripBound::Runtime(_) => {
+            if !is_pretested {
+                return None;
+            }
+            true
+        }
+    };
 
     // Aliasing check:
     for st in &stores {
@@ -1290,10 +601,11 @@ fn analyze_simd_loop(
     }
 
     Some(SimdLoopPlan {
-        iv_phi,
+        iv: loop_iv,
         walk_ptrs,
-        trip_count,
-        step_elems: step,
+        trip_bound,
+        needs_scalar_tail,
+        step_elems,
         stores,
     })
 }
@@ -1387,13 +699,16 @@ fn collect_phi_minmax_diamonds(
 /// Also detects `StoreLocal`-based min/max diamonds inside `body_blocks`
 /// (e.g. `if x < -32768 { s = -32768 } else { s = x }; LoadLocal(s)` and
 /// `if c1 > 32767 { s = 32767 }; LoadLocal(s)`).
+#[allow(clippy::too_many_arguments)]
 fn collect_slot_minmax_diamonds(
     f: &IrFunction,
     bb_map: &HashMap<BlockId, usize>,
     body_blocks: &[BlockId],
     def_inst: &HashMap<ValueId, &IrInst>,
+    const_vals: &HashMap<ValueId, i64>,
     out: &mut HashMap<ValueId, (bool, ValueId, ValueId, LaneKind)>,
     diamond_slots: &mut HashSet<SlotId>,
+    sat16_loads: &mut HashMap<ValueId, ValueId>,
 ) {
     // Track per-block single-slot store: `bb_id -> (slot, val)`.
     let mut bb_single_store: HashMap<BlockId, (SlotId, ValueId)> = HashMap::new();
@@ -1406,7 +721,7 @@ fn collect_slot_minmax_diamonds(
         let mut ok = true;
         for inst in &bb.insts {
             match inst {
-                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
+                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::Cast { .. } => {}
                 IrInst::StoreLocal { slot, val, .. } if st.is_none() => {
                     st = Some((*slot, *val));
                 }
@@ -1439,6 +754,97 @@ fn collect_slot_minmax_diamonds(
         };
         let merge_slot = *merge_slot;
         let merge_ld = *merge_ld;
+
+        // Check inlined 3-arm `sat16(x: i32) -> i16` clamp chain (#419):
+        //   bb_a: if x > 32767 { slot = 32767i16; goto bid } else { goto bb_b }
+        //   bb_b: if x < -32768 { slot = -32768i16; goto bid } else { slot = x as i16; goto bid }
+        if matches!(ty, IrType::Int(IntType::I16)) {
+            let gotos_bid = |b: BlockId| {
+                bb_map
+                    .get(&b)
+                    .is_some_and(|&i| matches!(f.blocks[i].term, Terminator::Goto(t) if t == bid))
+            };
+            let sat_x = body_blocks.iter().find_map(|&ba| {
+                let Terminator::Branch {
+                    cond: c1,
+                    then_bb: t1,
+                    else_bb: e1,
+                } = f.blocks[*bb_map.get(&ba)?].term
+                else {
+                    return None;
+                };
+                if !gotos_bid(t1) || bb_single_store.get(&t1).map(|s| s.0) != Some(merge_slot) {
+                    return None;
+                }
+                let v_hi = bb_single_store[&t1].1;
+                let Terminator::Branch {
+                    cond: c2,
+                    then_bb: t2,
+                    else_bb: e2,
+                } = f.blocks[*bb_map.get(&e1)?].term
+                else {
+                    return None;
+                };
+                if !gotos_bid(t2)
+                    || !gotos_bid(e2)
+                    || bb_single_store.get(&t2).map(|s| s.0) != Some(merge_slot)
+                    || bb_single_store.get(&e2).map(|s| s.0) != Some(merge_slot)
+                {
+                    return None;
+                }
+                let v_lo = bb_single_store[&t2].1;
+                let v_mid = bb_single_store[&e2].1;
+                let IrInst::Cast {
+                    val: mid_x,
+                    from_ty: IrType::Int(IntType::I32),
+                    to_ty: IrType::Int(IntType::I16),
+                    ..
+                } = def_inst.get(&v_mid)?
+                else {
+                    return None;
+                };
+                let IrInst::BinOp {
+                    op: op1,
+                    lhs: l1,
+                    rhs: r1,
+                    ..
+                } = def_inst.get(&c1)?
+                else {
+                    return None;
+                };
+                let IrInst::BinOp {
+                    op: op2,
+                    lhs: l2,
+                    rhs: r2,
+                    ..
+                } = def_inst.get(&c2)?
+                else {
+                    return None;
+                };
+                let hi_ok = *op1 == IrBinOp::Gt
+                    && *l1 == *mid_x
+                    && const_vals.get(r1) == Some(&32767)
+                    && const_vals.get(&v_hi) == Some(&32767);
+                let lo_ok = *op2 == IrBinOp::Lt
+                    && *l2 == *mid_x
+                    && const_vals.get(r2) == Some(&-32768)
+                    && const_vals.get(&v_lo) == Some(&-32768);
+                let rev_hi_ok = *op1 == IrBinOp::Lt
+                    && *l1 == *mid_x
+                    && const_vals.get(r1) == Some(&-32768)
+                    && const_vals.get(&v_hi) == Some(&-32768);
+                let rev_lo_ok = *op2 == IrBinOp::Gt
+                    && *l2 == *mid_x
+                    && const_vals.get(r2) == Some(&32767)
+                    && const_vals.get(&v_lo) == Some(&32767);
+                ((hi_ok && lo_ok) || (rev_hi_ok && rev_lo_ok)).then_some(*mid_x)
+            });
+            if let Some(x) = sat_x {
+                sat16_loads.insert(merge_ld, x);
+                diamond_slots.insert(merge_slot);
+                continue;
+            }
+        }
 
         // Find branching block `cand` in `body_blocks` forming a 2-arm or 1-arm diamond into `bid`.
         let matched = body_blocks.iter().find_map(|&cand| {
@@ -1511,21 +917,33 @@ fn collect_slot_minmax_diamonds(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_any_trip_count(
+fn extract_any_trip_bound<F: Fn(ValueId) -> bool>(
     cond_inst: &IrInst,
-    iv_phi: Option<ValueId>,
+    iv_vals: &HashSet<ValueId>,
+    iv_step_vals: &HashSet<ValueId>,
     walk_ptr_map: &HashMap<ValueId, (usize, ValueId, BaseKey, u32)>,
     walk_step_map: &HashMap<ValueId, (ValueId, u32)>,
     continue_on_true: bool,
+    is_pretested: bool,
     def_inst: &HashMap<ValueId, &IrInst>,
     const_vals: &HashMap<ValueId, i64>,
     base_keys: &HashMap<ValueId, BaseKey>,
     slot_outside_stores: &HashMap<SlotId, Vec<ValueId>>,
-) -> Option<u32> {
-    if let Some(iv) = iv_phi
-        && let Some(n) = extract_trip_count(cond_inst, iv, continue_on_true, const_vals)
+    is_invariant: &F,
+) -> Option<TripBound> {
+    if !iv_vals.is_empty()
+        && let Some(tb) = extract_trip_bound(
+            cond_inst,
+            iv_vals,
+            iv_step_vals,
+            continue_on_true,
+            is_pretested,
+            def_inst,
+            const_vals,
+            is_invariant,
+        )
     {
-        return Some(n);
+        return Some(tb);
     }
     // Check OSR walking-pointer bound: `ptr < end_ptr` (or `ptr != end_ptr`) where
     // `end_ptr = base_with_same_key + (N * elem_bytes)`.
@@ -1583,10 +1001,16 @@ fn extract_any_trip_count(
             .unwrap_or(bound_v),
         _ => bound_v,
     };
-    let total_bytes: u32 = match def_inst.get(&eff_bound_v)? {
+    match def_inst.get(&eff_bound_v)? {
         IrInst::FieldAddr {
             base, byte_offset, ..
-        } if base_keys.get(base) == Some(&init_bk) => u32::from(*byte_offset),
+        } if base_keys.get(base) == Some(&init_bk) => {
+            let total_bytes = u32::from(*byte_offset);
+            if total_bytes == 0 || !total_bytes.is_multiple_of(esz) {
+                return None;
+            }
+            Some(TripBound::Const(total_bytes / esz))
+        }
         IrInst::BinOp {
             op: IrBinOp::Add,
             lhs: al,
@@ -1600,14 +1024,42 @@ fn extract_any_trip_count(
             } else {
                 return None;
             };
-            eval_const_u32(delta_v, def_inst, const_vals)?
+            if let Some(total_bytes) = eval_const_u32(delta_v, def_inst, const_vals) {
+                if total_bytes == 0 || !total_bytes.is_multiple_of(esz) {
+                    return None;
+                }
+                return Some(TripBound::Const(total_bytes / esz));
+            }
+            // Runtime OSR bound: `base + len * esz` (or `base + len` when `esz == 1`, #419).
+            if is_pretested {
+                if esz == 1 && is_invariant(delta_v) {
+                    return Some(TripBound::Runtime(delta_v));
+                }
+                if let Some(IrInst::BinOp {
+                    op: IrBinOp::Mul,
+                    lhs: ml,
+                    rhs: mr,
+                    ..
+                }) = def_inst.get(&delta_v)
+                {
+                    let len_v = if const_vals.get(mr) == Some(&i64::from(esz)) {
+                        Some(*ml)
+                    } else if const_vals.get(ml) == Some(&i64::from(esz)) {
+                        Some(*mr)
+                    } else {
+                        None
+                    };
+                    if let Some(lv) = len_v
+                        && is_invariant(lv)
+                    {
+                        return Some(TripBound::Runtime(lv));
+                    }
+                }
+            }
+            None
         }
-        _ => return None,
-    };
-    if total_bytes == 0 || !total_bytes.is_multiple_of(esz) {
-        return None;
+        _ => None,
     }
-    Some(total_bytes / esz)
 }
 
 fn eval_const_u32(
@@ -1632,18 +1084,28 @@ fn eval_const_u32(
     None
 }
 
-fn extract_trip_count(
+#[allow(clippy::too_many_arguments)]
+fn extract_trip_bound<F: Fn(ValueId) -> bool>(
     cond_inst: &IrInst,
-    iv: ValueId,
+    iv_vals: &HashSet<ValueId>,
+    iv_step_vals: &HashSet<ValueId>,
     continue_on_true: bool,
+    is_pretested: bool,
+    def_inst: &HashMap<ValueId, &IrInst>,
     const_vals: &HashMap<ValueId, i64>,
-) -> Option<u32> {
+    is_invariant: &F,
+) -> Option<TripBound> {
     let IrInst::BinOp { op, lhs, rhs, .. } = cond_inst else {
         return None;
     };
-    let (norm_op, c) = if *lhs == iv {
-        (*op, *const_vals.get(rhs)?)
-    } else if *rhs == iv {
+    let matches_iv = |v: ValueId| -> bool {
+        let check =
+            |x: ValueId| iv_vals.contains(&x) || (!is_pretested && iv_step_vals.contains(&x));
+        check(v) || matches!(def_inst.get(&v), Some(IrInst::Cast { val, .. }) if check(*val))
+    };
+    let (norm_op, bound_v) = if matches_iv(*lhs) {
+        (*op, *rhs)
+    } else if matches_iv(*rhs) {
         let flipped = match op {
             IrBinOp::Lt => IrBinOp::Gt,
             IrBinOp::Le => IrBinOp::Ge,
@@ -1653,7 +1115,7 @@ fn extract_trip_count(
             IrBinOp::Ne => IrBinOp::Ne,
             _ => return None,
         };
-        (flipped, *const_vals.get(lhs)?)
+        (flipped, *lhs)
     } else {
         return None;
     };
@@ -1670,16 +1132,22 @@ fn extract_trip_count(
             _ => return None,
         }
     };
-    match eff_op {
-        IrBinOp::Lt | IrBinOp::Ne if c > 0 => u32::try_from(c).ok(),
-        IrBinOp::Le if c >= 0 => u32::try_from(c + 1).ok(),
-        _ => None,
+    if let Some(&c) = const_vals.get(&bound_v) {
+        return match eff_op {
+            IrBinOp::Lt | IrBinOp::Ne if c > 0 => u32::try_from(c).ok().map(TripBound::Const),
+            IrBinOp::Le if c >= 0 => u32::try_from(c + 1).ok().map(TripBound::Const),
+            _ => None,
+        };
     }
+    if is_pretested && matches!(eff_op, IrBinOp::Lt) && is_invariant(bound_v) {
+        return Some(TripBound::Runtime(bound_v));
+    }
+    None
 }
 
 fn match_indexed_addr<F: Fn(ValueId) -> bool>(
     addr: ValueId,
-    iv: ValueId,
+    iv_vals: &HashSet<ValueId>,
     elem_bytes: u32,
     def_inst: &HashMap<ValueId, &IrInst>,
     base_keys: &HashMap<ValueId, BaseKey>,
@@ -1697,9 +1165,9 @@ fn match_indexed_addr<F: Fn(ValueId) -> bool>(
     if u32::from(*elem_size) != elem_bytes || !is_invariant(*base) {
         return None;
     }
-    // Index must be `iv` directly (or widening cast of `iv`).
-    let idx_ok =
-        *index == iv || matches!(def_inst.get(index), Some(IrInst::Cast { val, .. }) if *val == iv);
+    // Index must be in `iv_vals` directly (or widening cast of an IV value).
+    let idx_ok = iv_vals.contains(index)
+        || matches!(def_inst.get(index), Some(IrInst::Cast { val, .. }) if iv_vals.contains(val));
     if !idx_ok {
         return None;
     }
@@ -1711,9 +1179,10 @@ fn match_indexed_addr<F: Fn(ValueId) -> bool>(
 fn build_vec_expr<F: Fn(ValueId) -> bool>(
     val: ValueId,
     expected: LaneKind,
-    iv: Option<ValueId>,
+    iv_vals: &HashSet<ValueId>,
     walk_ptr_map: &HashMap<ValueId, (usize, ValueId, BaseKey, u32)>,
     phi_minmax: &HashMap<ValueId, (bool, ValueId, ValueId, LaneKind)>,
+    sat16_loads: &HashMap<ValueId, ValueId>,
     def_inst: &HashMap<ValueId, &IrInst>,
     const_vals: &HashMap<ValueId, i64>,
     base_keys: &HashMap<ValueId, BaseKey>,
@@ -1726,6 +1195,27 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
             kind: expected,
         });
     }
+    if let Some(&unclamped) = sat16_loads.get(&val)
+        && matches!(expected, LaneKind::I16)
+    {
+        let src = build_vec_expr(
+            unclamped,
+            LaneKind::I32,
+            iv_vals,
+            walk_ptr_map,
+            phi_minmax,
+            sat16_loads,
+            def_inst,
+            const_vals,
+            base_keys,
+            is_invariant,
+            load_keys,
+        )?;
+        return Some(VecExpr::NarrowI32ToI16 {
+            signed: true,
+            src: Box::new(src),
+        });
+    }
     if let Some(&(is_min, lhs, rhs, k)) = phi_minmax.get(&val) {
         if k.elem_bytes() != expected.elem_bytes() {
             return None;
@@ -1733,9 +1223,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
         let l = build_vec_expr(
             lhs,
             k,
-            iv,
+            iv_vals,
             walk_ptr_map,
             phi_minmax,
+            sat16_loads,
             def_inst,
             const_vals,
             base_keys,
@@ -1745,9 +1236,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
         let r = build_vec_expr(
             rhs,
             k,
-            iv,
+            iv_vals,
             walk_ptr_map,
             phi_minmax,
+            sat16_loads,
             def_inst,
             const_vals,
             base_keys,
@@ -1783,10 +1275,12 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     kind: expected,
                 });
             }
-            let iv_v = iv?;
+            if iv_vals.is_empty() {
+                return None;
+            }
             let (base_val, key) = match_indexed_addr(
                 *addr,
-                iv_v,
+                iv_vals,
                 k.elem_bytes(),
                 def_inst,
                 base_keys,
@@ -1819,9 +1313,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let l = build_vec_expr(
                         *lhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1843,9 +1338,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let l = build_vec_expr(
                         *lhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1855,9 +1351,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let r = build_vec_expr(
                         *rhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1876,12 +1373,53 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     if *mode == ArithMode::Saturating || matches!(k, LaneKind::I8 | LaneKind::U8) {
                         return None;
                     }
+                    if let IrType::Fixed {
+                        base, frac_bits, ..
+                    } = ty
+                        && *frac_bits > 0
+                    {
+                        if *base == IntType::I32 && (1..=31).contains(frac_bits) {
+                            let l = build_vec_expr(
+                                *lhs,
+                                LaneKind::I32,
+                                iv_vals,
+                                walk_ptr_map,
+                                phi_minmax,
+                                sat16_loads,
+                                def_inst,
+                                const_vals,
+                                base_keys,
+                                is_invariant,
+                                load_keys,
+                            )?;
+                            let r = build_vec_expr(
+                                *rhs,
+                                LaneKind::I32,
+                                iv_vals,
+                                walk_ptr_map,
+                                phi_minmax,
+                                sat16_loads,
+                                def_inst,
+                                const_vals,
+                                base_keys,
+                                is_invariant,
+                                load_keys,
+                            )?;
+                            return Some(VecExpr::MulShrI32 {
+                                lhs: Box::new(l),
+                                rhs: Box::new(r),
+                                shift: u32::from(*frac_bits),
+                            });
+                        }
+                        return None;
+                    }
                     let l = build_vec_expr(
                         *lhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1891,9 +1429,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let r = build_vec_expr(
                         *rhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1912,9 +1451,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let l = build_vec_expr(
                         *lhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1924,9 +1464,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     let r = build_vec_expr(
                         *rhs,
                         k,
-                        iv,
+                        iv_vals,
                         walk_ptr_map,
                         phi_minmax,
+                        sat16_loads,
                         def_inst,
                         const_vals,
                         base_keys,
@@ -1952,9 +1493,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
             let inner = build_vec_expr(
                 *v,
                 k,
-                iv,
+                iv_vals,
                 walk_ptr_map,
                 phi_minmax,
+                sat16_loads,
                 def_inst,
                 const_vals,
                 base_keys,
@@ -1991,9 +1533,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
             let l = build_vec_expr(
                 *lhs,
                 k,
-                iv,
+                iv_vals,
                 walk_ptr_map,
                 phi_minmax,
+                sat16_loads,
                 def_inst,
                 const_vals,
                 base_keys,
@@ -2003,9 +1546,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
             let r = build_vec_expr(
                 *rhs,
                 k,
-                iv,
+                iv_vals,
                 walk_ptr_map,
                 phi_minmax,
+                sat16_loads,
                 def_inst,
                 const_vals,
                 base_keys,
@@ -2025,7 +1569,7 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
             to_ty,
             ..
         } => {
-            // Recognize saturating clamp of i32 -> i16 (`i16x8.narrow_i32x4_s`)!
+            // 1. Saturating clamp of i32 -> i16 (`i16x8.narrow_i32x4_s`)!
             if matches!(from_ty, IrType::Int(IntType::I32))
                 && matches!(to_ty, IrType::Int(IntType::I16))
                 && matches!(expected, LaneKind::I16)
@@ -2035,9 +1579,10 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                 let src = build_vec_expr(
                     unclamped,
                     LaneKind::I32,
-                    iv,
+                    iv_vals,
                     walk_ptr_map,
                     phi_minmax,
+                    sat16_loads,
                     def_inst,
                     const_vals,
                     base_keys,
@@ -2048,6 +1593,88 @@ fn build_vec_expr<F: Fn(ValueId) -> bool>(
                     signed: true,
                     src: Box::new(src),
                 });
+            }
+            // 2. Sign/zero-extending `i16`/`u16` load -> `i32`/`u32` (`v128.load16x4_s/u`, #419).
+            if matches!(from_ty, IrType::Int(IntType::I16 | IntType::U16))
+                && matches!(to_ty, IrType::Int(IntType::I32 | IntType::U32))
+                && matches!(expected, LaneKind::I32 | LaneKind::U32)
+            {
+                let signed = matches!(from_ty, IrType::Int(IntType::I16));
+                if let Some(IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile: false,
+                    ..
+                }) = def_inst.get(inner_v)
+                    && matches!(ty, IrType::Int(IntType::I16 | IntType::U16))
+                {
+                    if let Some(&(wp_i, base_val, key, esz)) = walk_ptr_map.get(addr)
+                        && esz == 2
+                    {
+                        load_keys.push(key);
+                        return Some(VecExpr::ExtendLoadI16ToI32 {
+                            signed,
+                            base_val,
+                            walk_ptr_idx: Some(wp_i),
+                        });
+                    }
+                    if !iv_vals.is_empty()
+                        && let Some((base_val, key)) =
+                            match_indexed_addr(*addr, iv_vals, 2, def_inst, base_keys, is_invariant)
+                    {
+                        load_keys.push(key);
+                        return Some(VecExpr::ExtendLoadI16ToI32 {
+                            signed,
+                            base_val,
+                            walk_ptr_idx: None,
+                        });
+                    }
+                }
+                // `sat16(x) as i32`: inlined 3-arm `sat16` clamp or 2-diamond clamp in i32x4 (#419)!
+                if signed && let Some(&unclamped) = sat16_loads.get(inner_v) {
+                    let src = build_vec_expr(
+                        unclamped,
+                        LaneKind::I32,
+                        iv_vals,
+                        walk_ptr_map,
+                        phi_minmax,
+                        sat16_loads,
+                        def_inst,
+                        const_vals,
+                        base_keys,
+                        is_invariant,
+                        load_keys,
+                    )?;
+                    return Some(VecExpr::ClampI32Const {
+                        src: Box::new(src),
+                        lo: -32768,
+                        hi: 32767,
+                    });
+                }
+                if signed
+                    && let Some(IrInst::Cast {
+                        val: clamped_v,
+                        from_ty: IrType::Int(IntType::I32),
+                        to_ty: IrType::Int(IntType::I16),
+                        ..
+                    }) = def_inst.get(inner_v)
+                    && match_i32_clamp_to_i16(*clamped_v, phi_minmax, def_inst, const_vals)
+                        .is_some()
+                {
+                    return build_vec_expr(
+                        *clamped_v,
+                        LaneKind::I32,
+                        iv_vals,
+                        walk_ptr_map,
+                        phi_minmax,
+                        sat16_loads,
+                        def_inst,
+                        const_vals,
+                        base_keys,
+                        is_invariant,
+                        load_keys,
+                    );
+                }
             }
             None
         }
