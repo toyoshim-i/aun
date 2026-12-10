@@ -732,6 +732,222 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             i = i5 + 1;
             continue;
         }
+        // Pattern M1 (#422.2): Page-aligned `0xHH00 + r` via HL/DE swap:
+        //   ld l, r; ld h, 0x00; ex de, hl; ld hl, 0xHH00; add hl, de; ex de, hl (8 B)
+        //   -> ld d, 0xHH; ld e, r (3 B, -5 B!)
+        if let Some(("l", r)) = parse_ld_pair(&out[i])
+            && matches!(r, "a" | "b" | "c" | "d" | "e")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("h", "0x00"))
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "ex de, hl")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && let Some(("hl", imm_s)) = parse_ld_pair(&out[i3])
+            && let Some(base_u16) = parse_u16_lit(imm_s)
+            && (base_u16 & 0x00FF) == 0
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && is_trimmed_inst(&out[i4], "add hl, de")
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && is_trimmed_inst(&out[i5], "ex de, hl")
+        {
+            let hi = (base_u16 >> 8) as u8;
+            let r_owned = r.to_string();
+            out[i] = format!("    ld d, 0x{hi:02X}");
+            out[i1] = format!("    ld e, {r_owned}");
+            out[i2] = DELETED_LINE.to_string();
+            out[i3] = DELETED_LINE.to_string();
+            out[i4] = DELETED_LINE.to_string();
+            out[i5] = DELETED_LINE.to_string();
+            changed = true;
+            i = i5 + 1;
+            continue;
+        }
+        // Pattern M2 (#422.1): Dead `ld hl, (__aun_ram...)` immediately overwritten before any
+        // read of `h`/`l`/`hl` (e.g. followed by `ld a, (m2); ld d, 0xHH; ld e, a; ld hl, (m)`
+        // or `ld a, (m2); ld l, a; ld h, 0x00`).
+        if let Some(("hl", mem)) = parse_ld_pair(&out[i])
+            && mem.starts_with("(__aun_ram")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some((d1, s1)) = parse_ld_pair(&out[i1])
+            && d1 == "a"
+            && !s1.contains("hl")
+            && s1 != "h"
+            && s1 != "l"
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+        {
+            let dead_via_lh = matches!(parse_ld_pair(&out[i2]), Some(("l", "a")))
+                && next_real_idx(&out, i2 + 1)
+                    .is_some_and(|i3| matches!(parse_ld_pair(&out[i3]), Some(("h", _))));
+            let dead_via_de_hl = matches!(parse_ld_pair(&out[i2]), Some(("d", _)))
+                && next_real_idx(&out, i2 + 1).is_some_and(|i3| {
+                    matches!(parse_ld_pair(&out[i3]), Some(("e", "a")))
+                        && next_real_idx(&out, i3 + 1)
+                            .is_some_and(|i4| matches!(parse_ld_pair(&out[i4]), Some(("hl", _))))
+                });
+            if dead_via_lh || dead_via_de_hl {
+                out[i] = DELETED_LINE.to_string();
+                changed = true;
+                i = i1;
+                continue;
+            }
+        }
+        // Pattern M3 (#422.3): Leaf `ldir` wrapper spilling `(A=pos, DE=src, C=len)` to RAM
+        // and immediately reloading them for `ldir; ret` with zero calls in between:
+        //   ld (m_pos), a; ld (m_src), de; ld l, c; ld h, 0x00; ld (m_len), hl;
+        //   ld a, h; or l; ret z; ld a, (m_pos); ld d, 0xHH; ld e, a;
+        //   ld hl, (m_src); ld bc, (m_len); ldir; ret
+        //   -> ld b, 0x00; ld l, a; ld a, c; or a; ret z; ld h, 0xHH; ex de, hl; ldir; ret (14 B!)
+        if let Some((m_pos, "a")) = parse_ld_pair(&out[i])
+            && m_pos.starts_with("(__aun_ram")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && let Some((m_src, "de")) = parse_ld_pair(&out[i1])
+            && m_src.starts_with("(__aun_ram")
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && parse_ld_pair(&out[i2]) == Some(("l", "c"))
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && parse_ld_pair(&out[i3]) == Some(("h", "0x00"))
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && let Some((m_len, "hl")) = parse_ld_pair(&out[i4])
+            && m_len.starts_with("(__aun_ram")
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && parse_ld_pair(&out[i5]) == Some(("a", "h"))
+            && let Some(i6) = next_real_idx(&out, i5 + 1)
+            && is_trimmed_inst(&out[i6], "or l")
+            && let Some(i7) = next_real_idx(&out, i6 + 1)
+            && is_trimmed_inst(&out[i7], "ret z")
+            && let Some(i8) = next_real_idx(&out, i7 + 1)
+            && parse_ld_pair(&out[i8]) == Some(("a", m_pos))
+            && let Some(i9) = next_real_idx(&out, i8 + 1)
+            && let Some(("d", hi_imm)) = parse_ld_pair(&out[i9])
+            && parse_u8_imm(hi_imm).is_some()
+            && let Some(i10) = next_real_idx(&out, i9 + 1)
+            && parse_ld_pair(&out[i10]) == Some(("e", "a"))
+            && let Some(i11) = next_real_idx(&out, i10 + 1)
+            && parse_ld_pair(&out[i11]) == Some(("hl", m_src))
+            && let Some(i12) = next_real_idx(&out, i11 + 1)
+            && parse_ld_pair(&out[i12]) == Some(("bc", m_len))
+            && let Some(i13) = next_real_idx(&out, i12 + 1)
+            && is_trimmed_inst(&out[i13], "ldir")
+            && let Some(i14) = next_real_idx(&out, i13 + 1)
+            && out[i14]
+                .split(';')
+                .next()
+                .is_some_and(|c| c.trim() == "ret")
+        {
+            let hi_str = hi_imm.to_string();
+            out[i] = "    ld b, 0x00".to_string();
+            out[i1] = "    ld l, a".to_string();
+            out[i2] = "    ld a, c".to_string();
+            out[i3] = "    or a".to_string();
+            out[i4] = DELETED_LINE.to_string();
+            out[i5] = DELETED_LINE.to_string();
+            out[i6] = DELETED_LINE.to_string();
+            // i7 stays `ret z`
+            out[i8] = format!("    ld h, {hi_str}");
+            out[i9] = "    ex de, hl".to_string();
+            out[i10] = DELETED_LINE.to_string();
+            out[i11] = DELETED_LINE.to_string();
+            out[i12] = DELETED_LINE.to_string();
+            // i13 stays `ldir`, i14 stays `ret`
+            changed = true;
+            i = i14 + 1;
+            continue;
+        }
+        // Pattern M3b (#422.3): Leaf `ldir` wrapper when `len` is already in `C` (not spilled):
+        //   ld (m_pos), a; ld a, c; or a; ret z; ld (m_src), de; ld a, (m_pos);
+        //   (ld d, 0xHH; ld e, a  OR  ld l, a; ld h, 0x00; ex de, hl; ld hl, BASE; add hl, de; ex de, hl);
+        //   [optional: ld a, c]; ld hl, (m_src); ld b, 0x00; ldir; ret
+        //   -> 14 B (page-aligned 0xHH00) or 18 B (general BASE), zero RAM spills!
+        if let Some((m_pos, "a")) = parse_ld_pair(&out[i])
+            && m_pos.starts_with("(__aun_ram")
+            && let Some(i1) = next_real_idx(&out, i + 1)
+            && parse_ld_pair(&out[i1]) == Some(("a", "c"))
+            && let Some(i2) = next_real_idx(&out, i1 + 1)
+            && is_trimmed_inst(&out[i2], "or a")
+            && let Some(i3) = next_real_idx(&out, i2 + 1)
+            && is_trimmed_inst(&out[i3], "ret z")
+            && let Some(i4) = next_real_idx(&out, i3 + 1)
+            && let Some((m_src, "de")) = parse_ld_pair(&out[i4])
+            && m_src.starts_with("(__aun_ram")
+            && let Some(i5) = next_real_idx(&out, i4 + 1)
+            && parse_ld_pair(&out[i5]) == Some(("a", m_pos))
+            && let Some(i6) = next_real_idx(&out, i5 + 1)
+        {
+            // Match either folded `ld d, 0xHH; ld e, a` or general `ld l, a; ld h, 0x00; ex de, hl; ld hl, BASE; add hl, de; ex de, hl`.
+            let addr_match: Option<(Option<String>, Option<String>, usize)> =
+                if let Some(("d", hi_imm)) = parse_ld_pair(&out[i6])
+                    && parse_u8_imm(hi_imm).is_some()
+                    && let Some(i7) = next_real_idx(&out, i6 + 1)
+                    && parse_ld_pair(&out[i7]) == Some(("e", "a"))
+                {
+                    Some((Some(hi_imm.to_string()), None, i7))
+                } else if parse_ld_pair(&out[i6]) == Some(("l", "a"))
+                    && let Some(i7) = next_real_idx(&out, i6 + 1)
+                    && parse_ld_pair(&out[i7]) == Some(("h", "0x00"))
+                    && let Some(i8) = next_real_idx(&out, i7 + 1)
+                    && is_trimmed_inst(&out[i8], "ex de, hl")
+                    && let Some(i9) = next_real_idx(&out, i8 + 1)
+                    && let Some(("hl", base_s)) = parse_ld_pair(&out[i9])
+                    && !base_s.starts_with('(')
+                    && let Some(i10) = next_real_idx(&out, i9 + 1)
+                    && is_trimmed_inst(&out[i10], "add hl, de")
+                    && let Some(i11) = next_real_idx(&out, i10 + 1)
+                    && is_trimmed_inst(&out[i11], "ex de, hl")
+                {
+                    Some((None, Some(base_s.to_string()), i11))
+                } else {
+                    None
+                };
+            if let Some((hi_opt, base_opt, addr_end)) = addr_match
+                && let Some(mut next_i) = next_real_idx(&out, addr_end + 1)
+            {
+                if parse_ld_pair(&out[next_i]) == Some(("a", "c"))
+                    && let Some(ni) = next_real_idx(&out, next_i + 1)
+                {
+                    next_i = ni;
+                }
+                if parse_ld_pair(&out[next_i]) == Some(("hl", m_src))
+                    && let Some(i_b0) = next_real_idx(&out, next_i + 1)
+                    && parse_ld_pair(&out[i_b0]) == Some(("b", "0x00"))
+                    && let Some(i_ldir) = next_real_idx(&out, i_b0 + 1)
+                    && is_trimmed_inst(&out[i_ldir], "ldir")
+                    && let Some(i_ret) = next_real_idx(&out, i_ldir + 1)
+                    && out[i_ret]
+                        .split(';')
+                        .next()
+                        .is_some_and(|c| c.trim() == "ret")
+                {
+                    out[i] = "    ld b, 0x00".to_string();
+                    out[i1] = "    ld l, a".to_string();
+                    out[i2] = "    ld a, c".to_string();
+                    // Insert `or a` before `ret z` by replacing i2/i3:
+                    out[i3] = "    or a".to_string();
+                    out[i4] = "    ret z".to_string();
+                    for item in out.iter_mut().take(i_ldir).skip(i5) {
+                        *item = DELETED_LINE.to_string();
+                    }
+                    if let Some(hi_str) = hi_opt {
+                        out[i5] = format!("    ld h, {hi_str}");
+                        out[i6] = "    ex de, hl".to_string();
+                    } else if let Some(base_str) = base_opt {
+                        insertions.push((
+                            i4,
+                            vec![
+                                "    ld h, 0x00".to_string(),
+                                "    push de".to_string(),
+                                format!("    ld de, {base_str}"),
+                                "    add hl, de".to_string(),
+                                "    ex de, hl".to_string(),
+                                "    pop hl".to_string(),
+                            ],
+                        ));
+                    }
+                    changed = true;
+                    i = i_ret + 1;
+                    continue;
+                }
+            }
+        }
         i += 1;
     }
 
@@ -1065,6 +1281,49 @@ _hud_poll_controls_bb9:
         assert!(
             opt.contains("ld e, a"),
             "issue #410.1: expected ld e, a after first load:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue422_hud_put_str_ldir_collapses_to_14_bytes() {
+        let asm = "\
+hud_put_str:
+    ld (__aun_ram + 556), a
+    ld (__aun_ram + 554), de
+    ld l, c
+    ld h, 0x00
+    ld (__aun_ram + 557), hl
+    ld a, h
+    or l
+    ret z
+    ld hl, (__aun_ram + 554)
+    ld a, (__aun_ram + 556)
+    ld l, a
+    ld h, 0x00
+    ex de, hl
+    ld hl, 0xF100
+    add hl, de
+    ex de, hl
+    ld hl, (__aun_ram + 554)
+    ld bc, (__aun_ram + 557)
+    ldir
+    ret ; @live=
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            !opt.contains("__aun_ram"),
+            "issue #422: expected zero RAM spills in hud_put_str:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld b, 0x00")
+                && opt.contains("ld l, a")
+                && opt.contains("ld a, c")
+                && opt.contains("or a")
+                && opt.contains("ret z")
+                && opt.contains("ld h, 0xF1")
+                && opt.contains("ex de, hl")
+                && opt.contains("ldir"),
+            "issue #422: expected ideal 14-byte ldir sequence:\n{opt}"
         );
     }
 

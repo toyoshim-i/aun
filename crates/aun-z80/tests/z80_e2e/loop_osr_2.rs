@@ -1982,3 +1982,100 @@ fn z80_e2e_issue416_dual_coindexed_predec_loop_promotes_ptrs_and_djnz() {
         "12345 + 9876 must equal 22221 on Z80 (#416):\n{fn_asm}"
     );
 }
+
+#[test]
+fn z80_e2e_issue422_hud_put_str_ldir_no_ram_spills() {
+    let src = r#"
+        static mut LINE: [u8; 40] = [0x20u8; 40];
+        static mut LINE_FIXED: [u8; 40] @ 0xF100u16;
+
+        #[inline(never)]
+        fn hud_put_str(pos: u8, s: &const [u8]) {
+            let mut p: u8 = pos;
+            let mut i: u8 = 0u8;
+            while (i as u16) < s.len() {
+                LINE[p] = s[i];
+                p = p +% 1u8;
+                i = i +% 1u8;
+            }
+        }
+
+        #[inline(never)]
+        fn hud_put_str_fixed(pos: u8, s: &const [u8]) {
+            let mut p: u8 = pos;
+            let mut i: u8 = 0u8;
+            while (i as u16) < s.len() {
+                LINE_FIXED[p] = s[i];
+                p = p +% 1u8;
+                i = i +% 1u8;
+            }
+        }
+
+        pub fn main() -> u8 {
+            hud_put_str(4u8, "HI!");
+            hud_put_str(0u8, "");
+            hud_put_str_fixed(4u8, "OK!");
+            hud_put_str_fixed(0u8, "");
+            LINE[4] +% LINE[5] +% LINE[6] +% LINE_FIXED[4] +% LINE_FIXED[5] +% LINE_FIXED[6]
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #422");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #422");
+
+    let slice_fn = |name: &str| {
+        let marker = format!("{name}:\n");
+        out.asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} asm in:\n{}", out.asm_listing))
+            .split("\n\n")
+            .next()
+            .unwrap()
+    };
+
+    let reloc_asm = slice_fn("hud_put_str");
+    assert!(
+        reloc_asm.contains("ldir"),
+        "expected #422 hud_put_str to use ldir:\n{reloc_asm}"
+    );
+    assert!(
+        !reloc_asm.contains("(__aun_ram"),
+        "expected #422 hud_put_str to have zero RAM arg spills:\n{reloc_asm}"
+    );
+
+    let fixed_asm = slice_fn("hud_put_str_fixed");
+    assert!(
+        fixed_asm.contains("ldir") && fixed_asm.contains("ld h, 0xF1"),
+        "expected #422 page-aligned hud_put_str_fixed to fold 0xF100+a via ld h, 0xF1 + ldir:\n{fixed_asm}"
+    );
+    assert!(
+        !fixed_asm.contains("(__aun_ram") && !fixed_asm.contains("add hl, de"),
+        "expected #422 hud_put_str_fixed to have zero RAM spills and no add hl, de:\n{fixed_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #422");
+        cpu.step(&mut hal);
+    }
+    let expected = b'H'
+        .wrapping_add(b'I')
+        .wrapping_add(b'!')
+        .wrapping_add(b'O')
+        .wrapping_add(b'K')
+        .wrapping_add(b'!');
+    assert_eq!(
+        cpu.a, expected,
+        "hud_put_str result mismatch (#422):\n{reloc_asm}\n---\n{fixed_asm}"
+    );
+}
