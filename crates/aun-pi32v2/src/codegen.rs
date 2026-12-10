@@ -171,14 +171,14 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
 
 pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) program: &'a IrProgram,
-    layout: &'a LayoutPi32v2,
+    pub(crate) layout: &'a LayoutPi32v2,
     opts: &'a CompileOptions,
     pub(crate) asm: String,
     lbl_counter: u32,
     helpers: HelperTracker,
     /// Cross-block register allocation for the currently emitted function.
-    cur_slot_regs: HashMap<SlotId, u8>,
-    cur_val_regs: HashMap<ValueId, u8>,
+    pub(crate) cur_slot_regs: HashMap<SlotId, u8>,
+    pub(crate) cur_val_regs: HashMap<ValueId, u8>,
     pub(crate) cur_consts: HashMap<ValueId, (u64, u16)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
@@ -881,6 +881,7 @@ impl<'a> CodegenPi32v2<'a> {
                 le16_emit.keys().copied().collect();
             let select_plan = crate::select_fuse::SelectFusionPlan::analyze(
                 self,
+                fid,
                 bb,
                 emit_end,
                 &le16_skip,
@@ -888,11 +889,24 @@ impl<'a> CodegenPi32v2<'a> {
                 &total_uses,
             );
 
+            let (rmw_load_skip, rmw_add_map) = crate::select_fuse::analyze_rmw_accumulates(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_skip,
+                &select_plan.skip,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
             while ii < emit_end {
-                if le16_skip.contains(&ii) || select_plan.skip.contains(&ii) {
+                if le16_skip.contains(&ii)
+                    || select_plan.skip.contains(&ii)
+                    || rmw_load_skip.contains(&ii)
+                {
                     ii += 1;
                     continue;
                 }
@@ -938,44 +952,107 @@ impl<'a> CodegenPi32v2<'a> {
                     ii = next_ii;
                     continue;
                 }
-                // #438.3: Fuse 1-use `LoadPtr(addr, 4)` + `BinOp::Add(ld, delta, 4)` + `StorePtr(addr, sum, 4)`
-                // into a single pi32v2 memory RMW accumulate `[rAddr+0] += rDelta`.
-                if ii + 2 < emit_end
-                    && let IrInst::LoadPtr {
-                        dst: ld_dst,
-                        addr: ld_addr,
-                        ty: ld_ty,
-                        volatile: false,
-                    } = &bb.insts[ii]
-                    && type_size(self.program, ld_ty) == 4
-                    && total_uses.get(ld_dst).copied().unwrap_or(0) == 1
-                    && let IrInst::BinOp {
-                        dst: add_dst,
-                        op: IrBinOp::Add,
-                        ty: add_ty,
-                        lhs,
-                        rhs,
-                        ..
-                    } = &bb.insts[ii + 1]
-                    && type_size(self.program, add_ty) == 4
-                    && total_uses.get(add_dst).copied().unwrap_or(0) == 1
-                    && (*lhs == *ld_dst || *rhs == *ld_dst)
-                    && let IrInst::StorePtr {
-                        addr: st_addr,
-                        val: st_val,
-                        ty: st_ty,
-                        volatile: false,
-                    } = &bb.insts[ii + 2]
-                    && *st_addr == *ld_addr
-                    && *st_val == *add_dst
-                    && type_size(self.program, st_ty) == 4
-                {
-                    let delta = if *lhs == *ld_dst { *rhs } else { *lhs };
-                    let ar = self.load_val_or_reg(1, fid, *ld_addr, 4, false);
+                // #438.3 / #453: Fused 32-bit RMW accumulate (`LoadPtr ... Add -> StorePtr`)
+                // into a single pi32v2 `[rAddr+0] += rDelta`.
+                if let Some(&(ld_addr, delta)) = rmw_add_map.get(&ii) {
+                    let ar = self.load_val_or_reg(1, fid, ld_addr, 4, false);
                     let vr = self.load_val_or_reg(0, fid, delta, 4, false);
                     let _ = writeln!(self.asm, "\t[r{ar}+0] += r{vr}");
-                    ii += 3;
+                    ii += 2;
                     continue;
+                }
+                // #450: Fold 1-use constant-offset pointer arithmetic (`FieldAddr`, `IndexAddr`
+                // with const index, or 32-bit `BinOp::Add(base, const_imm)`) + scalar
+                // `LoadPtr`/`StorePtr` directly into `[rBase+imm]` / `h[rBase+imm]` / `b[rBase+imm]`.
+                if ii + 1 < emit_end
+                    && !le16_skip.contains(&(ii + 1))
+                    && !le16_emit.contains_key(&(ii + 1))
+                    && !select_plan.skip.contains(&(ii + 1))
+                    && !rmw_load_skip.contains(&(ii + 1))
+                    && let Some((addr_dst, base_val, byte_off)) = match &bb.insts[ii] {
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                            ..
+                        } => Some((*dst, *base, u32::from(*byte_offset))),
+                        IrInst::IndexAddr {
+                            dst,
+                            base,
+                            index,
+                            elem_size,
+                            ..
+                        } => self
+                            .cur_consts
+                            .get(index)
+                            .and_then(|&(c, _)| (c as u32).checked_mul(u32::from(*elem_size)))
+                            .map(|off| (*dst, *base, off)),
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Add,
+                            ty,
+                            lhs,
+                            rhs,
+                            ..
+                        } if type_size(self.program, ty) == 4 => {
+                            if let Some(&(c, _)) = self.cur_consts.get(rhs)
+                                && (c as u32) <= 1020
+                            {
+                                Some((*dst, *lhs, c as u32))
+                            } else if let Some(&(c, _)) = self.cur_consts.get(lhs)
+                                && (c as u32) <= 1020
+                            {
+                                Some((*dst, *rhs, c as u32))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                    && total_uses.get(&addr_dst).copied().unwrap_or(0) == 1
+                {
+                    let fits_imm = |sz: u16, off: u32| -> bool {
+                        match sz {
+                            1 => off <= 255,
+                            2 => off <= 510 && off.is_multiple_of(2),
+                            4 => off <= 1020 && off.is_multiple_of(4),
+                            _ => false,
+                        }
+                    };
+                    match &bb.insts[ii + 1] {
+                        IrInst::LoadPtr {
+                            dst,
+                            addr,
+                            ty,
+                            volatile: false,
+                        } if *addr == addr_dst
+                            && fits_imm(type_size(self.program, ty), byte_off) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                            let dr = self.dst_reg_or(*dst, 0);
+                            self.emit_load_mem(dr, br, byte_off, sz, is_signed_ty(ty), 14);
+                            self.finish_dst(dr, fid, *dst, sz);
+                            ii += 2;
+                            continue;
+                        }
+                        IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty,
+                            volatile: false,
+                        } if *addr == addr_dst
+                            && fits_imm(type_size(self.program, ty), byte_off) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            let br = self.load_val_or_reg(1, fid, base_val, 4, false);
+                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                            self.emit_store_mem(vr, br, byte_off, sz, 14);
+                            ii += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 // #438.3: Fuse 1-use `IndexAddr(base, idx, elem_size=1|2|4)` + scalar `LoadPtr`/`StorePtr`
                 // into scaled indexed addressing `h[rBase+rIdx<<1] (s)/(u)` or `[rBase+rIdx<<2]`.
@@ -1997,10 +2074,37 @@ impl<'a> CodegenPi32v2<'a> {
                     _ => 0,
                 };
                 if frac_bits == 0 {
-                    let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
-                    let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
                     let dr = self.dst_reg_or(dst, 0);
-                    let _ = writeln!(self.asm, "\tr{dr} = r{lr} * r{rr}");
+                    // #452: Strength-reduce power-of-2 constant integer multiply (`x * (1 << k)`)
+                    // to a single-instruction left shift (`rD = rS << k`) without loading `r1`.
+                    let pow2_shift = |v: ValueId| -> Option<u32> {
+                        let &(c, _) = self.cur_consts.get(&v)?;
+                        let c32 = c as u32;
+                        (c32 != 0 && c32.is_power_of_two()).then(|| c32.trailing_zeros())
+                    };
+                    if let Some(sh) = pow2_shift(rhs) {
+                        let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                        if sh == 0 {
+                            if dr != lr {
+                                let _ = writeln!(self.asm, "\tr{dr} = r{lr}");
+                            }
+                        } else {
+                            let _ = writeln!(self.asm, "\tr{dr} = r{lr} << {sh}");
+                        }
+                    } else if let Some(sh) = pow2_shift(lhs) {
+                        let rr = self.load_val_or_reg(0, fid, rhs, sz, signed);
+                        if sh == 0 {
+                            if dr != rr {
+                                let _ = writeln!(self.asm, "\tr{dr} = r{rr}");
+                            }
+                        } else {
+                            let _ = writeln!(self.asm, "\tr{dr} = r{rr} << {sh}");
+                        }
+                    } else {
+                        let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
+                        let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);
+                        let _ = writeln!(self.asm, "\tr{dr} = r{lr} * r{rr}");
+                    }
                     self.finish_dst(dr, fid, dst, sz);
                     return;
                 }

@@ -465,7 +465,9 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
             continue;
         }
 
-        // Drop stores to any `off` in `ssa_offs` whose byte range is never in `read_offs`.
+        // Drop stores to any `off` in `ssa_offs` whose byte range is never in `read_offs`,
+        // AND perform an intra-BB backward dead-store pass for reused SSA slots overwritten
+        // in the same basic block before any intervening read (#451).
         let mut r14_imm: Option<(usize, u32)> = None;
         for idx in start..end {
             let t = lines[idx].trim();
@@ -513,6 +515,133 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 }
                 if lhs == "r14" {
                     r14_imm = None;
+                }
+            }
+        }
+
+        // #451: Intra-BB backward dead-store elimination for reused SSA slots (`ssa_offs`).
+        // Precompute `r14_imm_at[idx]` (forward) so backward scan knows `[r15+r14]` offsets.
+        let mut r14_at: Vec<Option<(usize, u32)>> = vec![None; end - start];
+        let mut cur_r14: Option<(usize, u32)> = None;
+        for idx in start..end {
+            if drop[idx] {
+                continue;
+            }
+            let t = lines[idx].trim();
+            if t.ends_with(':')
+                || t.starts_with("call ")
+                || t.starts_with("goto ")
+                || t.starts_with("if ")
+                || t.starts_with("ifs ")
+                || t == "}"
+                || t == "rts"
+                || t.starts_with("{pc")
+            {
+                cur_r14 = None;
+                continue;
+            }
+            r14_at[idx - start] = cur_r14;
+            if let Some(imm_s) = t.strip_prefix("r14 = ")
+                && let Ok(off) = imm_s.trim().parse::<u32>()
+            {
+                cur_r14 = Some((idx, off));
+            } else if let Some((lhs, _)) = t.split_once(" = ")
+                && lhs.trim() == "r14"
+            {
+                cur_r14 = None;
+            }
+        }
+
+        let mut killed_bytes: HashSet<u32> = HashSet::new();
+        for idx in (start..end).rev() {
+            if drop[idx] {
+                continue;
+            }
+            let t = lines[idx].trim();
+            if t.is_empty() || t.starts_with(';') {
+                continue;
+            }
+            if t.ends_with(':')
+                || t.starts_with("call ")
+                || t.starts_with("goto ")
+                || t.starts_with("if ")
+                || t.starts_with("ifs ")
+                || t == "}"
+                || t == "rts"
+                || t.starts_with("{pc")
+                || t.starts_with('.')
+            {
+                killed_bytes.clear();
+                continue;
+            }
+            if let Some((lhs, rhs)) = t.split_once(" = ") {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                // Check reads first (if a line both reads and writes, the read happens before write).
+                if let Some(off) = parse_r15_imm_word(rhs) {
+                    for b in 0..4 {
+                        killed_bytes.remove(&(off + b));
+                    }
+                    continue;
+                }
+                if let Some((w, off)) = parse_r15_imm_subword_rhs(rhs) {
+                    for b in 0..u32::from(w) {
+                        killed_bytes.remove(&(off + b));
+                    }
+                    continue;
+                }
+                if let Some((_, w, _)) = parse_r15_r14_load(t) {
+                    if let Some((_, off)) = r14_at[idx - start] {
+                        for b in 0..u32::from(w) {
+                            killed_bytes.remove(&(off + b));
+                        }
+                    } else {
+                        killed_bytes.clear();
+                    }
+                    continue;
+                }
+                // Check stores to `ssa_offs`.
+                if let Some(off) = parse_r15_imm_word(lhs)
+                    && is_gpr(rhs)
+                    && ssa_offs.contains(&off)
+                {
+                    if (0..4).all(|b| killed_bytes.contains(&(off + b))) {
+                        drop[idx] = true;
+                    } else {
+                        for b in 0..4 {
+                            killed_bytes.insert(off + b);
+                        }
+                    }
+                    continue;
+                }
+                if let Some((w, off)) = parse_r15_imm_subword(lhs)
+                    && is_gpr(rhs)
+                    && ssa_offs.contains(&off)
+                {
+                    if (0..u32::from(w)).all(|b| killed_bytes.contains(&(off + b))) {
+                        drop[idx] = true;
+                    } else {
+                        for b in 0..u32::from(w) {
+                            killed_bytes.insert(off + b);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(w) = parse_r15_r14_store_width(lhs)
+                    && is_gpr(rhs)
+                    && let Some((r14_idx, off)) = r14_at[idx - start]
+                    && ssa_offs.contains(&off)
+                {
+                    if (0..u32::from(w)).all(|b| killed_bytes.contains(&(off + b))) {
+                        drop[idx] = true;
+                        if r14_idx + 1 == idx {
+                            drop[r14_idx] = true;
+                        }
+                    } else {
+                        for b in 0..u32::from(w) {
+                            killed_bytes.insert(off + b);
+                        }
+                    }
                 }
             }
         }
@@ -979,6 +1108,35 @@ __aun_fn_0_hot:
         assert!(
             !out.contains("[r15+200] = r2"),
             "issue #445: expected unread SSA store [r15+200] eliminated despite `r0 = r15 + r1`:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue451_intra_bb_backward_dead_store_eliminates_overwritten_ssa_slot() {
+        let asm = "\
+__aun_fn_0_osc:
+.L_f0_bb1:
+\tr0 = r13
+\tr0 += 2
+\t[r15+336] = r0
+\tr1 = r0
+\tr0 = h[r4+r1] (s)
+\t[r15+336] = r0
+\tgoto .L_f0_bb2
+.L_f0_bb2:
+\tr0 = [r15+336]
+\trts
+";
+        let mut fn_ssa_offs: HashMap<String, HashSet<u32>> = HashMap::new();
+        fn_ssa_offs
+            .entry("__aun_fn_0_osc".to_string())
+            .or_default()
+            .insert(336);
+        let out = peephole_pi32v2(asm, &fn_ssa_offs);
+        let store_count = out.matches("[r15+336] = r0").count();
+        assert_eq!(
+            store_count, 1,
+            "issue #451: expected first overwritten [r15+336] store eliminated, leaving only 1:\n{out}"
         );
     }
 }

@@ -779,3 +779,86 @@ pub fn hadamard_after_branch(flag: u32, a: i32, b: i32, c: i32, d: i32) -> i32 {
         22
     );
 }
+
+#[test]
+fn pi32v2_issues449_to_453_const_offset_pow2_mul_and_nonadj_rmw() {
+    let src = r#"
+pub fn const_off_sum(arr: &[i32; 8]) -> i32 {
+    return arr[4] + arr[5] + arr[6];
+}
+
+pub fn pow2_mul_signed(a: i32, c: i32) -> i32 {
+    return (a * 2) + (c * 4);
+}
+
+pub fn bus_rmw_fixed(bus: &mut [i32; 4], idx: u32, filt: fixed<i32, 16>, gain: fixed<i32, 16>) {
+    let slot: u32 = idx & 3;
+    bus[slot] = bus[slot] + ((filt * gain) as i32);
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let off_body = out
+        .asm_listing
+        .split("__aun_fn_0_const_off_sum:\n")
+        .nth(1)
+        .expect("const_off_sum")
+        .split(".size\t__aun_fn_0_const_off_sum")
+        .next()
+        .unwrap();
+    // #450: Constant offsets fold directly into `[rBase+16]`, `[rBase+20]`, `[rBase+24]`.
+    assert!(
+        off_body.contains("+16]") && off_body.contains("+20]") && off_body.contains("+24]"),
+        "issue #450: expected folded [rBase+16/+20/+24] loads:\n{off_body}"
+    );
+
+    let mul_body = out
+        .asm_listing
+        .split("__aun_fn_1_pow2_mul_signed:\n")
+        .nth(1)
+        .expect("pow2_mul_signed")
+        .split(".size\t__aun_fn_1_pow2_mul_signed")
+        .next()
+        .unwrap();
+    // #452: Signed power-of-2 multiplies emit `<< 1` / `<< 2` with zero `* r`.
+    assert!(
+        mul_body.contains("<< 1") && mul_body.contains("<< 2") && !mul_body.contains(" * "),
+        "issue #452: expected shifts instead of `*` in pow2_mul_signed:\n{mul_body}"
+    );
+
+    let rmw_body = out
+        .asm_listing
+        .split("__aun_fn_2_bus_rmw_fixed:\n")
+        .nth(1)
+        .expect("bus_rmw_fixed")
+        .split(".size\t__aun_fn_2_bus_rmw_fixed")
+        .next()
+        .unwrap();
+    // #453: Non-adjacent `LoadPtr ... Mul(fixed) -> Add -> StorePtr` fuses into `[r...+0] += r...`.
+    assert!(
+        rmw_body.contains("+0] += "),
+        "issue #453: expected `[rAddr+0] += rDelta` RMW in bus_rmw_fixed:\n{rmw_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+
+    let mut arr_bytes = Vec::new();
+    for v in [1i32, 2, 3, 4, 10, 20, 30, 40] {
+        arr_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let arr_addr = vm.alloc_host_buf(&arr_bytes);
+    assert_eq!(vm.call("const_off_sum", &[ctx, arr_addr]) as i32, 60);
+
+    assert_eq!(
+        vm.call("pow2_mul_signed", &[ctx, (-7i32) as u32, 5]) as i32,
+        6
+    );
+
+    let bus_addr = vm.alloc_host_buf(&[0u8; 16]);
+    // 10.0 (10<<16) * 0.5 (1<<15) = 5.0 (5<<16); + 6.0 * 0.5 = 3.0 (3<<16) -> total 8.0 (8<<16)
+    vm.call("bus_rmw_fixed", &[ctx, bus_addr, 2, 10 << 16, 1 << 15]);
+    vm.call("bus_rmw_fixed", &[ctx, bus_addr, 2, 6 << 16, 1 << 15]);
+    assert_eq!(vm.read_u32(bus_addr + 8) as i32, 8 << 16);
+}

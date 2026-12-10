@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) use aun_ir::le16::CoalescedLe16;
 
-fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
+pub(crate) fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
     match inst {
         IrInst::Call { .. }
         | IrInst::ExternCall { .. }

@@ -16,18 +16,74 @@ pub(crate) struct SelectFusionPlan {
     pub(crate) skip: HashSet<usize>,
 }
 
+/// Returns `true` if any instruction in `(start_idx + 1)..end_idx` overwrites the physical
+/// register or Uchiguri `[r15+off]` SSA scratch slot holding `vid` (#449).
+pub(crate) fn is_val_clobbered_between(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    start_idx: usize,
+    end_idx: usize,
+    vid: ValueId,
+) -> bool {
+    if cg.cur_consts.contains_key(&vid) {
+        return false;
+    }
+    let v_reg = cg.cur_val_regs.get(&vid).copied();
+    let v_slot = if v_reg.is_none() {
+        cg.layout.val_offs.get(&(fid, vid)).copied().map(|off| {
+            let sz = u32::from(cg.layout.val_sizes.get(&(fid, vid)).copied().unwrap_or(4));
+            (off, sz)
+        })
+    } else {
+        None
+    };
+
+    for inst in &bb.insts[(start_idx + 1)..end_idx] {
+        if v_reg == Some(3) && crate::regalloc::inst_clobbers_r3(cg.program, inst) {
+            return true;
+        }
+        if let IrInst::StoreLocal { slot, .. } = inst
+            && let Some(vr) = v_reg
+            && cg.cur_slot_regs.get(slot).copied() == Some(vr)
+        {
+            return true;
+        }
+        if let Some(d) = inst.dst() {
+            if cg.cur_consts.contains_key(&d) {
+                continue;
+            }
+            if let Some(vr) = v_reg {
+                if cg.cur_val_regs.get(&d).copied() == Some(vr) {
+                    return true;
+                }
+            } else if let Some((vo, vsz)) = v_slot
+                && !cg.cur_val_regs.contains_key(&d)
+                && let Some(&doff) = cg.layout.val_offs.get(&(fid, d))
+            {
+                let dsz = u32::from(cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4));
+                if doff < vo + vsz && vo < doff + dsz {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl SelectFusionPlan {
     pub(crate) fn analyze(
         cg: &CodegenPi32v2<'_>,
+        fid: u32,
         bb: &BasicBlock,
         emit_end: usize,
         le16_skip: &HashSet<usize>,
         le16_emit_keys: &HashSet<usize>,
         total_uses: &HashMap<ValueId, usize>,
     ) -> Self {
-        let mut select_conds: HashSet<ValueId> = HashSet::new();
-        let mut select_arms: HashSet<ValueId> = HashSet::new();
-        for inst in &bb.insts[..emit_end] {
+        let mut select_cond_pos: HashMap<ValueId, usize> = HashMap::new();
+        let mut select_arm_pos: HashMap<ValueId, usize> = HashMap::new();
+        for (idx, inst) in bb.insts[..emit_end].iter().enumerate() {
             if let IrInst::Select {
                 cond,
                 true_val,
@@ -35,9 +91,9 @@ impl SelectFusionPlan {
                 ..
             } = inst
             {
-                select_conds.insert(*cond);
-                select_arms.insert(*true_val);
-                select_arms.insert(*false_val);
+                select_cond_pos.insert(*cond, idx);
+                select_arm_pos.insert(*true_val, idx);
+                select_arm_pos.insert(*false_val, idx);
             }
         }
         let mut deferred_cmps: HashMap<ValueId, (IrBinOp, IrType, ValueId, ValueId)> =
@@ -67,8 +123,11 @@ impl SelectFusionPlan {
                         | IrBinOp::Ge
                 )
                 && total_uses.get(dst).copied().unwrap_or(0) == 1
-                && select_conds.contains(dst)
+                && let Some(&sel_idx) = select_cond_pos.get(dst)
+                && sel_idx > idx
                 && type_size(cg.program, ty) <= 4
+                && !is_val_clobbered_between(cg, fid, bb, idx, sel_idx, *lhs)
+                && !is_val_clobbered_between(cg, fid, bb, idx, sel_idx, *rhs)
             {
                 deferred_cmps.insert(*dst, (*op, ty.clone(), *lhs, *rhs));
                 skip.insert(idx);
@@ -79,11 +138,13 @@ impl SelectFusionPlan {
                 to_ty,
             } = inst
                 && total_uses.get(dst).copied().unwrap_or(0) == 1
-                && select_arms.contains(dst)
+                && let Some(&sel_idx) = select_arm_pos.get(dst)
+                && sel_idx > idx
                 && is_signed_ty(from_ty)
                 && type_size(cg.program, from_ty) == 4
                 && is_signed_ty(to_ty)
                 && type_size(cg.program, to_ty) == 2
+                && !is_val_clobbered_between(cg, fid, bb, idx, sel_idx, *val)
             {
                 cast_i32_to_i16.insert(*dst, (idx, *val));
             }
@@ -130,6 +191,104 @@ impl SelectFusionPlan {
             skip,
         }
     }
+}
+
+/// Scans `bb.insts[..emit_end]` for 32-bit RMW accumulate patterns (#453):
+///   `[k_ld]  ld = LoadPtr(addr, 4, volatile=false)` (1-use)
+///   `...`    side-effect-free RHS evaluation (no stores, calls, inline asm, or `addr` clobber)
+///   `[k_add] sum = BinOp::Add(ld, delta, 4)` (1-use)
+///   `[k_st]  StorePtr(addr, sum, 4, volatile=false)` (`k_st == k_add + 1`)
+///
+/// Returns `(rmw_load_skip, rmw_add_map)` where `rmw_load_skip` holds `k_ld` indices to omit
+/// and `rmw_add_map[k_add] = (addr, delta)` triggers `[rAddr+0] += rDelta` at `k_add..=k_st`.
+pub(crate) fn analyze_rmw_accumulates(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_skip: &HashSet<usize>,
+    select_skip: &HashSet<usize>,
+    total_uses: &HashMap<ValueId, usize>,
+) -> (HashSet<usize>, HashMap<usize, (ValueId, ValueId)>) {
+    let mut load_skip = HashSet::new();
+    let mut add_map = HashMap::new();
+
+    for k_ld in 0..emit_end {
+        if le16_skip.contains(&k_ld) || select_skip.contains(&k_ld) {
+            continue;
+        }
+        let IrInst::LoadPtr {
+            dst: ld_dst,
+            addr: ld_addr,
+            ty: ld_ty,
+            volatile: false,
+        } = &bb.insts[k_ld]
+        else {
+            continue;
+        };
+        if type_size(cg.program, ld_ty) != 4 || total_uses.get(ld_dst).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        // Scan forward for the single consuming `BinOp::Add(ld_dst, delta, 4)` followed by `StorePtr`.
+        for k_add in (k_ld + 1)..emit_end.saturating_sub(1) {
+            if let IrInst::BinOp {
+                dst: add_dst,
+                op: IrBinOp::Add,
+                ty: add_ty,
+                lhs,
+                rhs,
+                ..
+            } = &bb.insts[k_add]
+                && (*lhs == *ld_dst || *rhs == *ld_dst)
+            {
+                if type_size(cg.program, add_ty) == 4
+                    && total_uses.get(add_dst).copied().unwrap_or(0) == 1
+                    && let IrInst::StorePtr {
+                        addr: st_addr,
+                        val: st_val,
+                        ty: st_ty,
+                        volatile: false,
+                    } = &bb.insts[k_add + 1]
+                    && *st_addr == *ld_addr
+                    && *st_val == *add_dst
+                    && type_size(cg.program, st_ty) == 4
+                    && !is_val_clobbered_between(cg, fid, bb, k_ld, k_add + 1, *ld_addr)
+                {
+                    let delta = if *lhs == *ld_dst { *rhs } else { *lhs };
+                    load_skip.insert(k_ld);
+                    add_map.insert(k_add, (*ld_addr, delta));
+                }
+                break;
+            }
+            if !is_pure_rhs_for_rmw(&bb.insts[k_add]) {
+                break;
+            }
+        }
+    }
+
+    (load_skip, add_map)
+}
+
+fn is_pure_rhs_for_rmw(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. }
+            | IrInst::BinOp { .. }
+            | IrInst::UnOp { .. }
+            | IrInst::Cast { .. }
+            | IrInst::FixedInt { .. }
+            | IrInst::LoadLocal { .. }
+            | IrInst::LoadPtr {
+                volatile: false,
+                ..
+            }
+            | IrInst::Select { .. }
+            | IrInst::IndexAddr { .. }
+            | IrInst::FieldAddr { .. }
+            | IrInst::AddrGlobal { .. }
+            | IrInst::AddrLocal { .. }
+    )
 }
 
 impl CodegenPi32v2<'_> {
