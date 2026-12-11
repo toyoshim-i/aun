@@ -433,6 +433,21 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             fn_end += 1;
         }
         optimize_fn_chunk(&mut flat, fn_start, fn_end);
+        fn_start = fn_end;
+    }
+    // #503: earlier rewrites may pack several lines (e.g. hoisted loads + a label) into one
+    // entry; re-split so loop rotation sees every label and header instruction.
+    let mut flat: Vec<String> = flat
+        .iter()
+        .flat_map(|l| l.lines().map(str::to_string).collect::<Vec<_>>())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut fn_start = 0usize;
+    while fn_start < flat.len() {
+        let mut fn_end = fn_start + 1;
+        while fn_end < flat.len() && !flat[fn_end].starts_with("// fn ") {
+            fn_end += 1;
+        }
         rotate_r9_bound_loops_cfg(&mut flat, fn_start, fn_end);
         fn_start = fn_end;
     }
@@ -910,6 +925,19 @@ fn rotate_r9_bound_loops_cfg(lines: &mut [String], fn_start: usize, fn_end: usiz
                     inv,
                 )
             }
+        } else if let Some(("cmp", _)) = split_insn(&lines[fn_start + h_off + 1])
+            && let Some((br_mn, ex)) = split_insn(&lines[fn_start + h_off + 2])
+            && let Some(inv) = invert_arm_br(br_mn)
+        {
+            // #503: the bound was hoisted into a register, leaving `cmp rA, rB; <cond_br> L_exit`.
+            (
+                2usize,
+                None,
+                lines[fn_start + h_off + 1].clone(),
+                lines[fn_start + h_off + 2].clone(),
+                ex.to_string(),
+                inv,
+            )
         } else {
             continue;
         };
@@ -1371,6 +1399,26 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                         let na = if p[0] == rt { rs.as_str() } else { p[0] };
                         let nb = if p[1] == rt { rs.as_str() } else { p[1] };
                         lines[abs + step] = format!("    {lmn} {na}, {nb}");
+                        lines[abs].clear();
+                    }
+                    break;
+                }
+                // #503: `mov rT, rS; ldr*/str* rX, [rT, ...]` -> address `rS` directly.
+                if matches!(
+                    lmn,
+                    "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb" | "str" | "strh" | "strb"
+                ) && let Some((val, addr)) = lops.split_once(',')
+                    && let Some(inner) = addr.trim().strip_prefix('[')
+                    && let Some(inner) = inner.strip_suffix(']')
+                    && !inner.contains('[')
+                    && (all_mentioned_mask(inner) & rt_m) != 0
+                {
+                    let val = val.trim();
+                    let is_load = lmn.starts_with("ldr");
+                    if (is_load && val == rt) || (val != rt && (live_after[off + step] & rt_m) == 0)
+                    {
+                        let new_inner = replace_reg_token(inner, &rt, &rs);
+                        lines[abs + step] = format!("    {lmn} {val}, [{new_inner}]");
                         lines[abs].clear();
                     }
                     break;
@@ -2138,6 +2186,44 @@ __bb2:
         assert!(
             out.contains("    adds r6, r6, r1\n") && !out.contains("mov r6, r8"),
             "issue #399 bonus: expected adds+ldr+adc+mov folded to adds r6, r6, r1:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue503_rotates_register_bound_loop_and_forwards_address_movs() {
+        let asm = "\
+// fn mix [r9_vals: 300..380]
+mix:
+    push {r4, r5, r6, r7, lr}
+    movs r5, #0
+    ldr r6, [r9, #340]
+    ldr r7, [r9, #344]
+__bb14:
+    cmp r5, r7
+    bhs __bb3
+__bb15:
+    mov r1, r6
+    ldrsh r3, [r1, r5, lsl #1]
+    mov r2, r4
+    str r3, [r2, #0]
+    add r5, r5, #1
+    b __bb14
+__bb3:
+    movs r1, #0
+    movs r2, #0
+    pop {r4, r5, r6, r7, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    ldrsh r3, [r6, r5, lsl #1]\n")
+                && out.contains("    str r3, [r4, #0]\n")
+                && !out.contains("mov r1, r6")
+                && !out.contains("mov r2, r4"),
+            "#503: expected address movs forwarded into ldrsh/str:\n{out}"
+        );
+        assert!(
+            out.contains("    blo __bb14\n") && !out.contains("    b __bb14\n"),
+            "#503: expected the cmp/bhs-headed loop to be bottom-tested:\n{out}"
         );
     }
 }
