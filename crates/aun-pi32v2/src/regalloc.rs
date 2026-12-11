@@ -448,6 +448,100 @@ fn alloc_bb(
             def_pos.insert(d, ii);
         }
     }
+    // #500: a 1-use compare consumed as a `Select` condition in this block is deferred and
+    // fused into the `Select` (`smin`/`smax` or predicated `if`), so the boolean itself is never
+    // materialized; giving it a register only blocks loop-wide register reuse.
+    let mut bb_uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut select_conds: HashSet<ValueId> = HashSet::new();
+    for inst in &bb.insts {
+        inst.for_each_use(|v| *bb_uses.entry(v).or_default() += 1);
+        if let IrInst::Select { cond, .. } = inst {
+            select_conds.insert(*cond);
+        }
+    }
+    if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        *bb_uses.entry(v).or_default() += 1;
+    }
+    for d in bb_cmp_ops.keys() {
+        if select_conds.contains(d) && bb_uses.get(d).copied() == Some(1) {
+            def_pos.remove(d);
+        }
+    }
+    // #500: clamp-shaped `Select(cmp(x, C1), C2, a)` with `a` = `x` or `x as T`. In a 2-sided
+    // clamp the inner clamp `Select` (and the `Cast` arm) are emitted straight into the outer
+    // `smin`/`smax` destination, so they never need a register of their own.
+    let is_const = |v: ValueId| cur_consts.contains_key(&v);
+    let signed_sz = |ty: &IrType| -> Option<u16> {
+        let signed = match ty {
+            IrType::Int(it) => it.is_signed(),
+            IrType::Fixed { base, .. } => base.is_signed(),
+            _ => false,
+        };
+        signed.then(|| type_size(program, ty))
+    };
+    // Signed 32-bit ordered compares: the only ones `select_fuse` turns into `smin`/`smax`.
+    let s32_cmps: HashSet<ValueId> = bb
+        .insts
+        .iter()
+        .filter_map(|inst| match inst {
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                ty,
+                ..
+            } if signed_sz(ty) == Some(4) => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    let mut clamp: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new(); // dst -> (x, arm)
+    for inst in &bb.insts {
+        if let IrInst::Select {
+            dst,
+            cond,
+            true_val,
+            false_val,
+            ty,
+        } = inst
+            && s32_cmps.contains(cond)
+            && matches!(signed_sz(ty), Some(2 | 4))
+            && let Some(&(cl, cr)) = bb_cmp_ops.get(cond)
+            && is_const(cl) != is_const(cr)
+            && is_const(*true_val) != is_const(*false_val)
+        {
+            let x = if is_const(cl) { cr } else { cl };
+            let arm = if is_const(*true_val) {
+                *false_val
+            } else {
+                *true_val
+            };
+            if arm == x
+                || bb_cast_src.get(&arm) == Some(&x)
+                || clamp.get(&arm).is_some_and(|c| c.0 == x)
+            {
+                clamp.insert(*dst, (x, arm));
+            }
+        }
+    }
+    let single_use = |v: &ValueId| bb_uses.get(v).copied() == Some(1);
+    // Only the signed `i32 -> i16` cast arm is fused (`x as| i16`); narrower clamps still
+    // materialize their cast.
+    let fused_cast = |arm: &ValueId| {
+        bb_cast_src.get(arm).is_some_and(|src| {
+            fn_val_sizes.get(arm).copied() == Some(2) && fn_val_sizes.get(src).copied() == Some(4)
+        }) && single_use(arm)
+    };
+    for &(x, arm) in clamp.values() {
+        if let Some(&(_, inner_arm)) = clamp.get(&arm)
+            && single_use(&arm)
+        {
+            def_pos.remove(&arm);
+            if inner_arm != x && fused_cast(&inner_arm) {
+                def_pos.remove(&inner_arm);
+            }
+        } else if arm != x && fused_cast(&arm) {
+            def_pos.remove(&arm);
+        }
+    }
     match bb.term {
         Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
             if def_pos.contains_key(&v) {
@@ -884,6 +978,8 @@ pub(crate) fn promote_loop_spills_and_consts(
 pub(crate) enum LoopPreloadSrc {
     Slot(SlotId, u16, bool),
     Val(ValueId, u16, bool),
+    /// #500: 32-bit constant used repeatedly inside the loop (e.g. clamp bounds).
+    Const(u32),
 }
 
 pub(crate) struct PerLoopSpillPlan {
@@ -1148,6 +1244,7 @@ pub(crate) fn hoist_per_loop_spills(
         enum Cand {
             Slot(SlotId, u16, bool),
             Val(ValueId, u16, bool),
+            Const(u32),
         }
         let mut uses: HashMap<Cand, usize> = HashMap::new();
         for &bi in &body_bis {
@@ -1167,6 +1264,13 @@ pub(crate) fn hoist_per_loop_spills(
                     *uses.entry(Cand::Slot(*slot, sz, signed)).or_default() += 1;
                 }
                 inst.for_each_use(|v| {
+                    // #500: wide 32-bit constants need a multi-word immediate load at each use.
+                    if !cur_val_regs.contains_key(&v)
+                        && let Some(&(c, 4)) = cur_consts.get(&v)
+                        && (c as u32) > 31
+                    {
+                        *uses.entry(Cand::Const(c as u32)).or_default() += 1;
+                    }
                     if !cur_val_regs.contains_key(&v)
                         && !cur_consts.contains_key(&v)
                         && let Some(&def_bi) = val_def_bb.get(&v)
@@ -1184,6 +1288,7 @@ pub(crate) fn hoist_per_loop_spills(
             .into_iter()
             .filter(|&(c, cnt)| match c {
                 Cand::Slot(_, _, _) | Cand::Val(_, _, _) => cnt >= 1,
+                Cand::Const(_) => cnt >= 2,
             })
             .map(|(c, cnt)| (cnt, c))
             .collect();
@@ -1207,6 +1312,14 @@ pub(crate) fn hoist_per_loop_spills(
                 Cand::Val(vid, sz, signed) => {
                     val_ov.insert(vid, reg);
                     preloads.push((reg, LoopPreloadSrc::Val(vid, sz, signed)));
+                }
+                Cand::Const(c) => {
+                    for (&vid, &(cv, sz)) in cur_consts {
+                        if sz == 4 && cv as u32 == c && !cur_val_regs.contains_key(&vid) {
+                            val_ov.insert(vid, reg);
+                        }
+                    }
+                    preloads.push((reg, LoopPreloadSrc::Const(c)));
                 }
             }
             plan.max_reg = plan.max_reg.max(reg);

@@ -1249,6 +1249,9 @@ impl<'a> CodegenPi32v2<'a> {
                         crate::regalloc::LoopPreloadSrc::Val(v, sz, signed) => {
                             self.emit_load_val(reg, fid, v, sz, signed);
                         }
+                        crate::regalloc::LoopPreloadSrc::Const(c) => {
+                            self.emit_mov_u32(reg, c);
+                        }
                     }
                 }
             }

@@ -1715,3 +1715,60 @@ pub fn branch_loops(
         252
     );
 }
+
+#[test]
+fn issue500_loop_clamp_bounds_hoisted_and_fused_cmp_needs_no_register() {
+    let src = r#"
+pub fn clamp_loop(src: &[i32; 16], dst: &mut [i32; 16], n: u32, k: i32) -> i32 {
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < n {
+        let a: i32 = src[i] *% k;
+        let b: i32 = a -% acc;
+        let ca: i32 = if a > 1073741823 { 1073741823 } else { a };
+        let ca2: i32 = if a < -1073741824 { -1073741824 } else { ca };
+        let cb: i32 = if b > 1073741823 { 1073741823 } else { b };
+        let cb2: i32 = if b < -1073741824 { -1073741824 } else { cb };
+        dst[i] = ca2;
+        acc = (acc >> 1) +% (cb2 >> 1);
+        i = i + 1;
+    }
+    return acc;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    let loads = out.asm_listing.matches("= 1073741823").count();
+    assert!(
+        loads <= 1,
+        "issue #500: expected the 1073741823 clamp bound hoisted out of the loop ({loads} loads):\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let vals: [i32; 4] = [3, -5, 1 << 29, -(1 << 29)];
+    let mut bytes = Vec::new();
+    for v in vals.iter().cycle().take(16) {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let s = vm.alloc_host_buf(&bytes);
+    let d = vm.alloc_host_buf(&[0u8; 16 * 4]);
+    let model = |n: usize, k: i32| -> i32 {
+        let mut acc: i32 = 0;
+        for &x in vals.iter().cycle().take(n) {
+            let a = x.wrapping_mul(k);
+            let b = a.wrapping_sub(acc);
+            let cb = b.clamp(-1073741824, 1073741823);
+            acc = (acc >> 1).wrapping_add(cb >> 1);
+        }
+        acc
+    };
+    for &(n, k) in &[(4u32, 1i32), (8, 4), (16, -3)] {
+        assert_eq!(
+            vm.call("clamp_loop", &[ctx, s, d, n, k as u32]) as i32,
+            model(n as usize, k),
+            "n={n} k={k}"
+        );
+    }
+}
