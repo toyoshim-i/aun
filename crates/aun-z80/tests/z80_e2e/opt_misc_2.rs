@@ -1353,3 +1353,21 @@ fn z80_e2e_issue189_byte_stream_cursor() {
         assert_eq!(cpu.a, 0, "issue #189 Z80 runtime failed at step {}", cpu.a);
     }
 }
+
+/// #504: the second loop nest's outer countdown reuses the first loop's counter slot. Stepping
+/// `ld hl, __aun_ram + N` to `dec hl` inside the fixed-point peephole loop hid that slot from
+/// dead-store elimination, which then dropped the `ld (slot), 2` init (4 rounds instead of 2).
+#[test]
+fn issue504_lifecycle_kernel_keeps_outer_countdown_init() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = fs::read_to_string(root.join("bench/kernels/lifecycle_aun.aun")).unwrap();
+    let prog = aun_front::compile_str(0, &source).unwrap();
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["setup"], 0, 10_000_000);
+    cpu.call(&mut hal, out.symbols["bench"], 0, 10_000_000);
+    assert_eq!(cpu.hl(), 56710);
+}
