@@ -24,13 +24,15 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass3b = peephole_const_reg_tracking(&pass3);
     let pass4 = peephole_rotate_loops(&pass3b);
     let pass4b = peephole_djnz_loops(&pass4);
-    let pass4c = loop_const::peephole_loop_const_r14(&pass4b);
+    let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
+    let pass4c = loop_const::peephole_loop_const_r14(&pass4bc);
     let pass5 = peephole_parallel_pack(&pass4c);
     enforce_ac79_mul64_erratum(&pass5)
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
 /// per GPR within each basic block and elides redundant reloads/recomputations.
+mod copy_coalesce;
 mod loop_const;
 mod post_inc;
 mod rotate;
@@ -2293,7 +2295,7 @@ __aun_fn_0_loop:
             "#501: expected the shift kept across `[r11+0] += r9`:\n{out}"
         );
         assert_eq!(
-            out.matches("r1 = r9 << 2").count(),
+            out.matches("r9 << 2").count(),
             2,
             "#501: `h[r9++=2]` changes r9, so the shift is not reusable:\n{out}"
         );

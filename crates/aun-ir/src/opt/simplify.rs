@@ -241,8 +241,22 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
 
     // Track `dst = base +% c` (wrapping integer add with const RHS) for reassociation (#459).
     let mut wrapping_add_const: HashMap<ValueId, (IntType, ValueId, i64)> = HashMap::new();
+    // `dst = lhs +% rhs` for the #509 carry-test rewrite.
+    let mut wrapping_adds: HashMap<ValueId, (IntType, ValueId, ValueId)> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                ..
+            } = inst
+            {
+                wrapping_adds.insert(*dst, (*it, *lhs, *rhs));
+            }
             if let IrInst::BinOp {
                 dst,
                 op: IrBinOp::Add,
@@ -523,6 +537,24 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         *rhs = k_val;
                         wrapping_add_const.insert(*dst, (*it, base_x, combined));
                         changed = true;
+                    }
+                    // #509: the unsigned carry test `(a +% b) < a` equals `(a +% b) < b`.
+                    // Comparing against `b` leaves the sum as `a`'s last use, so a
+                    // loop-carried `a` can be updated in place.
+                    if !it.is_signed() && matches!(*op, IrBinOp::Lt | IrBinOp::Gt) {
+                        let (sum, other) = if *op == IrBinOp::Lt {
+                            (*lhs, &mut *rhs)
+                        } else {
+                            (*rhs, &mut *lhs)
+                        };
+                        if let Some(&(it2, a, b)) = wrapping_adds.get(&sum)
+                            && it2 == *it
+                            && *other == a
+                            && a != b
+                        {
+                            *other = b;
+                            changed = true;
+                        }
                     }
                     // Unsigned power-of-two strength reduction: x *% 2^k -> x <<% k,
                     // x / 2^k -> x >> k, x % 2^k -> x & (2^k - 1).
