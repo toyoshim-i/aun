@@ -536,7 +536,14 @@ impl<'a> StackDepths<'a> {
                         break;
                     }
                 };
-                let effects = inst.effects();
+                let mut effects = inst.effects();
+                // #507: known SP/PC-neutral raw asm keeps its conservative register effects.
+                if let LirInst::Raw(text) = inst
+                    && is_stack_neutral_raw(text)
+                {
+                    effects.stack = StackEffect::Adjust(0);
+                    effects.flow = ControlFlow::Next;
+                }
                 // Track the return address across callee-cleanup wrappers (e.g.
                 // sdcccall(1) `pop iy; ...; push iy`) while rejecting clobbers,
                 // partial pops, or returns/calls while the return address is off-stack.
@@ -1750,9 +1757,31 @@ fn parse_ext_z80_inst(
         return inst;
     }
 
-    // Stack- and control-flow-neutral Z80 instructions (never touching SP or PC).
-    let sp_touched = operand_mentions_sp(&ops);
-    let is_neutral = match mnem.as_str() {
+    if is_stack_neutral_mnemonic(&mnem, &ops) {
+        LirInst::Nop
+    } else {
+        LirInst::Raw(code.to_string())
+    }
+}
+
+/// #507: a raw inline-asm instruction the LIR parser keeps as `Raw` (e.g. `ex af, af'`,
+/// `exx`) that never touches SP or PC.
+fn is_stack_neutral_raw(code: &str) -> bool {
+    let mut parts = code.trim().splitn(2, |c: char| c.is_whitespace());
+    let mnem = parts.next().unwrap_or("").to_ascii_lowercase();
+    let tail = parts.next().unwrap_or("").trim();
+    let ops: Vec<String> = if tail.is_empty() {
+        Vec::new()
+    } else {
+        tail.split(',').map(normalize_sdas_operand).collect()
+    };
+    is_stack_neutral_mnemonic(&mnem, &ops)
+}
+
+/// Stack- and control-flow-neutral Z80 instructions (never touching SP or PC).
+fn is_stack_neutral_mnemonic(mnem: &str, ops: &[String]) -> bool {
+    let sp_touched = operand_mentions_sp(ops);
+    match mnem {
         "in" | "out" | "ini" | "ind" | "inir" | "indr" | "outi" | "outd" | "otir" | "otdr"
         | "ldi" | "ldd" | "ldir" | "lddr" | "cpi" | "cpd" | "cpir" | "cpdr" | "exx" | "im"
         | "bit" | "set" | "res" | "rl" | "rr" | "rlc" | "rrc" | "sla" | "sra" | "srl" | "sll"
@@ -1761,11 +1790,6 @@ fn parse_ext_z80_inst(
         "ld" | "ex" | "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cp" | "inc"
         | "dec" => !sp_touched,
         _ => false,
-    };
-    if is_neutral {
-        LirInst::Nop
-    } else {
-        LirInst::Raw(code.to_string())
     }
 }
 
@@ -1849,6 +1873,14 @@ g:
         // push ix (2) + push hl (2) + return address (2) + g's two pushes (4).
         assert_eq!(depth_of(src, "f"), Ok(10));
         assert_eq!(depth_of(src, "g"), Ok(4));
+    }
+
+    #[test]
+    fn issue507_shadow_register_exchanges_are_stack_neutral() {
+        let src = "f:\n    ex af, af'\n    push af\n    exx\n    pop af\n    exx\n    ex af, af'\n    ret\n";
+        assert_eq!(depth_of(src, "f"), Ok(2));
+        // A raw instruction that does touch SP stays unknown.
+        assert!(depth_of("f:\n    ld sp, (0x8000)\n    ret\n", "f").is_err());
     }
 
     #[test]
