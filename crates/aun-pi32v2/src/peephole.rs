@@ -24,12 +24,14 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass3b = peephole_const_reg_tracking(&pass3);
     let pass4 = peephole_rotate_loops(&pass3b);
     let pass4b = peephole_djnz_loops(&pass4);
-    let pass5 = peephole_parallel_pack(&pass4b);
+    let pass4c = loop_const::peephole_loop_const_r14(&pass4b);
+    let pass5 = peephole_parallel_pack(&pass4c);
     enforce_ac79_mul64_erratum(&pass5)
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
 /// per GPR within each basic block and elides redundant reloads/recomputations.
+mod loop_const;
 mod post_inc;
 mod rotate;
 use rotate::peephole_rotate_loops;

@@ -1862,6 +1862,83 @@ pub fn mix(src: &[i16; 32], a: &mut [i32; 32], b: &mut [i32; 32], c: &mut [i32; 
 }
 
 #[test]
+fn issue510_loop_clamp_constant_lives_in_r14() {
+    // Two values clamped to the same lower bound each sample. The planner's r4..r13 run out,
+    // so the bound is reloaded per sample unless the loop keeps it in the untouched r14.
+    let src = r#"
+pub fn svf(src: &[i32; 16], dst: &mut [i16; 16], n: u32, k: i32, q: i32, g: i32) -> i32 {
+    let mut lp: i32 = 0;
+    let mut bp: i32 = 0;
+    let mut np: i32 = 0;
+    let mut i: u32 = 0;
+    while i < n {
+        let x: i32 = src[i];
+        let hp: i32 = x -% lp -% ((bp >> 2) *% q);
+        let b1: i32 = bp +% (hp >> 2) *% k;
+        let l1: i32 = lp +% (b1 >> 2) *% k;
+        let b2: i32 = if b1 > 1073741823 { 1073741823 } else { b1 };
+        let b3: i32 = if b2 < -1073741824 { -1073741824 } else { b2 };
+        let l2: i32 = if l1 > 1073741823 { 1073741823 } else { l1 };
+        let l3: i32 = if l2 < -1073741824 { -1073741824 } else { l2 };
+        np = np +% ((hp +% l3) >> 4) *% g;
+        let y0: i32 = (l3 +% np) >> 12;
+        let y1: i32 = if y0 > 32767 { 32767 } else { y0 };
+        let y2: i32 = if y1 < -32768 { -32768 } else { y1 };
+        bp = b3;
+        lp = l3;
+        dst[i] = y2 as i16;
+        i = i + 1;
+    }
+    return lp +% bp +% np;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert!(
+        out.asm_listing.contains("r14 = 3221225472"),
+        "issue #510: expected -1073741824 preloaded into r14:\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let xs: Vec<i32> = (0..16)
+        .map(|j: i32| (j * 0x0765_4321).wrapping_sub(0x3000_0000))
+        .collect();
+    let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s = vm.alloc_host_buf(&bytes);
+    let d = vm.alloc_host_buf(&[0u8; 16 * 2]);
+    let model = |n: usize, k: i32, q: i32, g: i32| -> (i32, Vec<i16>) {
+        let (mut lp, mut bp, mut np) = (0i32, 0i32, 0i32);
+        let mut outs = Vec::new();
+        for &x in xs.iter().take(n) {
+            let hp = x.wrapping_sub(lp).wrapping_sub((bp >> 2).wrapping_mul(q));
+            let b1 = bp.wrapping_add((hp >> 2).wrapping_mul(k));
+            let l1 = lp.wrapping_add((b1 >> 2).wrapping_mul(k));
+            let b3 = b1.clamp(-1073741824, 1073741823);
+            let l3 = l1.clamp(-1073741824, 1073741823);
+            np = np.wrapping_add((hp.wrapping_add(l3) >> 4).wrapping_mul(g));
+            let y = (l3.wrapping_add(np) >> 12).clamp(-32768, 32767);
+            bp = b3;
+            lp = l3;
+            outs.push(y as i16);
+        }
+        (lp.wrapping_add(bp).wrapping_add(np), outs)
+    };
+    for &(n, k, q, g) in &[(1u32, 1i32, 1i32, 1i32), (7, 3, 2, -1), (16, -2, 5, 3)] {
+        let (want, outs) = model(n as usize, k, q, g);
+        assert_eq!(
+            vm.call("svf", &[ctx, s, d, n, k as u32, q as u32, g as u32]) as i32,
+            want,
+            "n={n} k={k}"
+        );
+        for (j, &o) in outs.iter().enumerate() {
+            assert_eq!(vm.read_u16(d + j as u32 * 2) as i16, o, "n={n} k={k} j={j}");
+        }
+    }
+}
+
+#[test]
 fn end_pointer_iv_with_shared_site_displacement_runs_every_iteration() {
     // `MEM[8 + i]` gives every OSR site a +32-byte displacement; the end-pointer bound must
     // carry it too (rp2350b_fc's PIO SM1 program load was skipped entirely).
