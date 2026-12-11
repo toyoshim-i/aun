@@ -1600,6 +1600,7 @@ pub fn mix_and_shift(buf: &mut [i32; 64], n: u32, x: u32) -> u32 {
 }
 
 pub fn rmw_at_offset_32(buf: &mut [i32; 64], delta: i32) {
+    buf[31] = buf[31] + delta;
     buf[32] = buf[32] + delta;
 }
 
@@ -1619,8 +1620,8 @@ pub fn sum_u32_words(buf: &const [u32; 16], n: u32) -> u32 {
     let out = compile(src, StateModel::Context, true);
     assert_assembles_with_jieli_clang(&out.asm_listing);
     assert!(
-        out.asm_listing.contains("+128] +="),
-        "issue #488: expected direct [rBase+128] += rDelta RMW:\n{}",
+        out.asm_listing.contains("+124] +=") && !out.asm_listing.contains("+128] +="),
+        "issue #498: expected [rBase+124] += rDelta (max 124) and no +128] +=:\n{}",
         out.asm_listing
     );
     assert!(

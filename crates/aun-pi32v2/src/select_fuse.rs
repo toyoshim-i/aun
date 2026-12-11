@@ -1411,7 +1411,8 @@ pub(crate) fn analyze_const_off_mem_ops(
         if let Some(&(ld_addr, _)) = rmw_add_map.get(&ii) {
             if let Some(&(def_ii, base, off)) = addr_defs.get(&ld_addr)
                 && def_ii < ii
-                && fits_imm(4, off)
+                && off <= 124
+                && off.is_multiple_of(4)
                 && !is_val_clobbered_between(cg, fid, bb, def_ii, ii + 1, base)
             {
                 mem_overrides.insert(ii, (base, off));
