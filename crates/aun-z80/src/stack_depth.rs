@@ -612,7 +612,13 @@ impl<'a> StackDepths<'a> {
                             i += 1;
                             continue;
                         }
-                        if effects.writes.intersects(RegSet::r16(saved_reg)) {
+                        if effects.writes.intersects(RegSet::r16(saved_reg))
+                            && !matches!(
+                                inst,
+                                LirInst::Inc16(r) | LirInst::Dec16(r) | LirInst::Add16 { dst: r, .. }
+                                if *r == saved_reg
+                            )
+                        {
                             note_unknown(format!(
                                 "{entry} pops its entry return address; saved-return tracking is unknown"
                             ));
@@ -713,6 +719,17 @@ impl<'a> StackDepths<'a> {
                             if !conditional {
                                 break;
                             }
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(rel_bytes) = parse_dot_relative_target(target)
+                            && let Some(t) = resolve_dot_relative_idx(items, i, rel_bytes)
+                        {
+                            if !conditional {
+                                i = t;
+                                continue;
+                            }
+                            work.push((t, d, ret_state));
                             i += 1;
                             continue;
                         }
@@ -1286,6 +1303,9 @@ pub fn analyze_program_with_contract(
                 inst.effects().flow
             && !sd.labels.contains_key(target)
             && sd.lookup_extern_contract(target).is_none()
+            && !(matches!(inst.effects().flow, ControlFlow::Branch { .. })
+                && parse_dot_relative_target(target)
+                    .is_some_and(|rel| resolve_dot_relative_idx(items, index, rel).is_some()))
         {
             failures
                 .entry(target.to_string())
@@ -1505,6 +1525,82 @@ fn split_leading_asm_label(code: &str) -> Option<(&str, bool, &str)> {
             return None;
         }
         i += 1;
+    }
+    None
+}
+
+/// Formats and parses all non-SMC-stub `#[naked]` bodies for static stack analysis (#493).
+pub(crate) fn append_naked_stack_items(
+    items: &mut Vec<LirItem>,
+    program: &IrProgram,
+    ext_idx: usize,
+) {
+    let mut sorted_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .filter(|&(&eid, body)| !crate::codegen::is_inline_smc_naked_stub_pub(program, eid, body))
+        .map(|(&id, b)| (id, b))
+        .collect();
+    sorted_naked.sort_by_key(|(id, _)| *id);
+    if sorted_naked.is_empty() {
+        return;
+    }
+    let mut text = String::from("\n        .area _CODE\n");
+    for (eid, body) in sorted_naked {
+        let ef = &program.externs[eid as usize];
+        let sym = body
+            .export_name
+            .clone()
+            .unwrap_or_else(|| crate::codegen::z80_sym(&ef.name));
+        text.push_str("        .globl ");
+        text.push_str(&sym);
+        text.push('\n');
+        crate::codegen::format_naked_asm_body_text(&mut text, program, ef, body);
+    }
+    items.extend(parse_external_asm_for_stack(ext_idx, &text));
+}
+
+fn parse_dot_relative_target(target: &str) -> Option<i32> {
+    let t = target.trim();
+    if t == "." {
+        return Some(0);
+    }
+    let rest = t.strip_prefix('.')?.trim();
+    rest.parse::<i32>().ok()
+}
+
+fn item_byte_len(item: &LirItem) -> i32 {
+    match item {
+        LirItem::Inst(inst) => inst.byte_len() as i32,
+        LirItem::DataBytes(b) => b.len() as i32,
+        LirItem::DataWords(w) => (w.len() * 2) as i32,
+        _ => 0,
+    }
+}
+
+fn resolve_dot_relative_idx(items: &[LirItem], cur_idx: usize, rel_bytes: i32) -> Option<usize> {
+    if rel_bytes == 0 {
+        return Some(cur_idx);
+    }
+    if rel_bytes > 0 {
+        let mut off = 0i32;
+        for (k, item) in items.iter().enumerate().skip(cur_idx) {
+            if k > cur_idx && off == rel_bytes {
+                return Some(k);
+            }
+            off += item_byte_len(item);
+            if k >= cur_idx && off == rel_bytes && k + 1 < items.len() {
+                return Some(k + 1);
+            }
+        }
+        return None;
+    }
+    let mut off = 0i32;
+    for k in (0..cur_idx).rev() {
+        off -= item_byte_len(&items[k]);
+        if off == rel_bytes {
+            return Some(k);
+        }
     }
     None
 }
@@ -2165,6 +2261,78 @@ ext_linked:
             analysis.assumptions.is_empty(),
             "compiler-proven patchable dispatch must not be reported as user assumptions: {:?}",
             analysis.assumptions
+        );
+    }
+
+    #[test]
+    fn issues493_to_495_naked_dot_rel_and_inline_arg_stack_analysis() {
+        // #493: #[naked] fn body with push hl; pop hl; ret -> proven bound (2 bytes + call)
+        // #494: jr .+2 inside asm! resolves cleanly
+        let src = r#"
+            static mut OUT: u16 = 0u16;
+
+            #[naked]
+            fn rand16() -> u16 in DE clobbers(A, D, E, H, L, F) {
+                unsafe {
+                    asm!(
+                        "push hl",
+                        "ld de, 0x1234",
+                        "pop hl",
+                        "ret",
+                    );
+                }
+            }
+
+            fn delay() {
+                unsafe { asm!("jr .+2", clobbers()); }
+            }
+
+            #[export_name("_main")]
+            pub fn main() {
+                delay();
+                OUT = rand16();
+            }
+        "#;
+        let program = aun_front::compile_str(0, src).unwrap();
+        let (_sdas, _ram, analysis) =
+            crate::compile_z80_sdasz80("naked_dot", &program, crate::CompileOptions::release())
+                .unwrap();
+        assert!(
+            analysis.unknowns.is_empty(),
+            "#493/#494: expected zero stack unknowns, got: {:?}",
+            analysis.unknowns
+        );
+        assert!(
+            analysis.max_stack_bytes.is_some(),
+            "#493/#494: expected proven max_stack_bytes"
+        );
+
+        // #495: pop hl; inc hl; ...; push hl; jp target keeps depth balanced.
+        let ext_s = "\
+        .area _CODE
+        .globl _key_edge, ___aun_out_ia_1, _caller
+_key_edge:
+        ret
+___aun_out_ia_1:
+        pop hl
+        ld a, (hl)
+        inc hl
+        ld e, (hl)
+        inc hl
+        push hl
+        jp _key_edge
+_caller:
+        call ___aun_out_ia_1
+        .db 0x04, 0x02
+        ret
+";
+        let items = parse_external_asm_for_stack(0, ext_s);
+        let ir = IrProgram::default();
+        let out = analyze_program_with_contract(&items, &ir, &[], &StackContract::default());
+        assert!(
+            out.unknowns.is_empty(),
+            "#495: expected __aun_out_ia_1 inline-arg idiom to resolve cleanly: {:?}",
+            out.unknowns
         );
     }
 }

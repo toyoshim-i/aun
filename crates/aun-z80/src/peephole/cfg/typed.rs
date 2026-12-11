@@ -871,24 +871,86 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
 
     for _ in 0..64 {
         let mut labels = HashSet::new();
-        // Collect blocks: `(fn_prefix, inst_indices, term_target_if_uncond_jump, fallthrough_label)`.
+        // Collect blocks: `(fn_prefix, units: Vec<(start_idx, end_idx, is_asm)>, term_target, fallthrough_label)`.
         struct BlockInfo {
             prefix: String,
-            insts: Vec<usize>,
+            units: Vec<(usize, usize, bool)>,
             jump_target: Option<String>,
             fallthrough_target: Option<String>,
         }
         let mut blocks: Vec<BlockInfo> = Vec::new();
         let mut cur_prefix: Option<String> = None;
-        let mut cur_insts: Vec<usize> = Vec::new();
+        let mut cur_units: Vec<(usize, usize, bool)> = Vec::new();
         let mut cur_terminated = false;
 
         let in_asm = compute_in_asm(&current);
-        for (i, line) in current.iter().enumerate() {
-            if line.is_legacy_directive() || in_asm[i] {
+        let mut i = 0usize;
+        while i < current.len() {
+            let line = &current[i];
+            if line.is_legacy_directive() {
                 cur_prefix = None;
-                cur_insts.clear();
+                cur_units.clear();
                 cur_terminated = false;
+                i += 1;
+                continue;
+            }
+            // #492: Treat a complete, label-free `AsmBegin..=AsmEnd` region as a single atomic unit.
+            if matches!(line.item, LirItem::Region(LirRegion::AsmBegin)) {
+                let mut end_idx = None;
+                let mut valid_atom = cur_prefix.is_some();
+                let mut k = i + 1;
+                let mut depth = 1usize;
+                while k < current.len() {
+                    match &current[k].item {
+                        LirItem::Region(LirRegion::AsmBegin) => depth += 1,
+                        LirItem::Region(LirRegion::AsmEnd) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_idx = Some(k);
+                                break;
+                            }
+                        }
+                        LirItem::Label(_) => valid_atom = false,
+                        LirItem::Inst(inst) => {
+                            if matches!(
+                                inst,
+                                LirInst::Ret(_)
+                                    | LirInst::Reti
+                                    | LirInst::Retn
+                                    | LirInst::Halt
+                                    | LirInst::JpInd(_)
+                                    | LirInst::Jp { cond: None, .. }
+                                    | LirInst::Jr { cond: None, .. }
+                            ) {
+                                valid_atom = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(ei) = end_idx {
+                    if valid_atom {
+                        cur_units.push((i, ei, true));
+                    } else {
+                        cur_prefix = None;
+                        cur_units.clear();
+                        cur_terminated = false;
+                    }
+                    i = ei + 1;
+                    continue;
+                }
+                cur_prefix = None;
+                cur_units.clear();
+                cur_terminated = false;
+                i += 1;
+                continue;
+            }
+            if in_asm[i] {
+                cur_prefix = None;
+                cur_units.clear();
+                cur_terminated = false;
+                i += 1;
                 continue;
             }
             match &line.item {
@@ -896,32 +958,32 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
                     labels.insert(label.clone());
                     if let Some(p) = cur_prefix.take()
                         && !cur_terminated
-                        && !cur_insts.is_empty()
+                        && !cur_units.is_empty()
                     {
                         blocks.push(BlockInfo {
                             prefix: p,
-                            insts: std::mem::take(&mut cur_insts),
+                            units: std::mem::take(&mut cur_units),
                             jump_target: None,
                             fallthrough_target: Some(label.clone()),
                         });
                     }
-                    cur_insts.clear();
+                    cur_units.clear();
                     cur_terminated = false;
                     cur_prefix = fn_prefix_from_label(label);
                 }
                 LirItem::Inst(LirInst::Raw(_)) | LirItem::Equ(..) => {
                     cur_prefix = None;
-                    cur_insts.clear();
+                    cur_units.clear();
                     cur_terminated = false;
                 }
                 LirItem::Inst(inst) if cur_prefix.is_some() => match inst {
                     LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
                         let p = cur_prefix.take().unwrap();
-                        let mut insts = std::mem::take(&mut cur_insts);
-                        insts.push(i);
+                        let mut units = std::mem::take(&mut cur_units);
+                        units.push((i, i, false));
                         blocks.push(BlockInfo {
                             prefix: p,
-                            insts,
+                            units,
                             jump_target: Some(target.clone()),
                             fallthrough_target: None,
                         });
@@ -933,15 +995,16 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
                     | LirInst::Halt
                     | LirInst::JpInd(_) => {
                         cur_prefix = None;
-                        cur_insts.clear();
+                        cur_units.clear();
                         cur_terminated = true;
                     }
                     _ => {
-                        cur_insts.push(i);
+                        cur_units.push((i, i, false));
                     }
                 },
                 _ => {}
             }
+            i += 1;
         }
 
         // Find best `(jump_block_a, fallthrough_block_b, matched_body_count, bytes)`.
@@ -950,7 +1013,7 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
             let Some(ref tgt_a) = blocks[a].jump_target else {
                 continue;
             };
-            if blocks[a].insts.len() < 2 {
+            if blocks[a].units.len() < 2 {
                 continue;
             }
             for b in 0..blocks.len() {
@@ -960,22 +1023,49 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
                 if blocks[b].fallthrough_target.as_ref() != Some(tgt_a) {
                     continue;
                 }
-                let ia = &blocks[a].insts;
-                let ib = &blocks[b].insts;
+                let ia = &blocks[a].units;
+                let ib = &blocks[b].units;
                 // `ia` ends with `jp/jr tgt_a` at `ia[ia.len() - 1]`; compare `ia[..len-1]` suffix vs `ib` suffix.
                 let a_body_len = ia.len() - 1;
                 let mut n = 0usize;
                 let mut bytes = 0usize;
                 while n < a_body_len && n < ib.len() {
-                    match (
-                        &current[ia[a_body_len - 1 - n]].item,
-                        &current[ib[ib.len() - 1 - n]].item,
-                    ) {
-                        (LirItem::Inst(la), LirItem::Inst(lb)) if la == lb => {
-                            bytes += la.byte_len();
-                            n += 1;
+                    let (a0, a1, a_asm) = ia[a_body_len - 1 - n];
+                    let (b0, b1, b_asm) = ib[ib.len() - 1 - n];
+                    if a_asm != b_asm {
+                        break;
+                    }
+                    if !a_asm {
+                        match (&current[a0].item, &current[b0].item) {
+                            (LirItem::Inst(la), LirItem::Inst(lb)) if la == lb => {
+                                bytes += la.byte_len();
+                                n += 1;
+                            }
+                            _ => break,
                         }
-                        _ => break,
+                    } else {
+                        let a_items: Vec<&LirItem> = current[a0 + 1..a1]
+                            .iter()
+                            .filter(|l| !matches!(l.item, LirItem::Blank | LirItem::Comment(_)))
+                            .map(|l| &l.item)
+                            .collect();
+                        let b_items: Vec<&LirItem> = current[b0 + 1..b1]
+                            .iter()
+                            .filter(|l| !matches!(l.item, LirItem::Blank | LirItem::Comment(_)))
+                            .map(|l| &l.item)
+                            .collect();
+                        if a_items.is_empty() || a_items != b_items {
+                            break;
+                        }
+                        let atom_bytes: usize = a_items
+                            .iter()
+                            .map(|it| match it {
+                                LirItem::Inst(inst) => inst.byte_len(),
+                                _ => 1,
+                            })
+                            .sum();
+                        bytes += atom_bytes.max(1);
+                        n += 1;
                     }
                 }
                 if n >= 1
@@ -990,11 +1080,11 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
         let Some((a, b, n, _)) = best else {
             break;
         };
-        let ia = &blocks[a].insts;
-        let ib = &blocks[b].insts;
-        let a_drop_start = ia[ia.len() - 1 - n];
-        let a_jump_idx = ia[ia.len() - 1];
-        let b_sink_start = ib[ib.len() - n];
+        let ia = &blocks[a].units;
+        let ib = &blocks[b].units;
+        let a_drop_start = ia[ia.len() - 1 - n].0;
+        let a_jump_idx = ia[ia.len() - 1].0;
+        let b_sink_start = ib[ib.len() - n].0;
         let sink_label = (9000..)
             .map(|k| format!("{}_tail{k}", blocks[b].prefix))
             .find(|s| !labels.contains(s))
@@ -1358,5 +1448,38 @@ __aun_asm_stub_0_Lend:
             "issue #487: must not modify ret inside asm region"
         );
         assert_eq!(text(out), source);
+    }
+
+    #[test]
+    fn issue492_sink_fallthrough_merges_identical_label_free_asm_atom() {
+        let source = "\
+main_bb2:
+ xor a
+; @aun:asm_begin
+ ld (_g_fdd_drive), a
+; @aun:asm_end
+ jr main_bb16
+main_bb1:
+ ld a, 1
+; @aun:asm_begin
+ ld (_g_fdd_drive), a
+; @aun:asm_end
+main_bb16:
+ ret";
+        let (out, changed) = sink_fallthrough_merge_tails(&lines(source));
+        assert!(
+            changed,
+            "issue #492: expected identical label-free asm atoms to tail-merge"
+        );
+        let rendered = text(out);
+        assert_eq!(
+            rendered.matches("ld (_g_fdd_drive), a").count(),
+            1,
+            "issue #492: expected single shared asm atom:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("main_tail9000:"),
+            "issue #492: expected shared tail label:\n{rendered}"
+        );
     }
 }

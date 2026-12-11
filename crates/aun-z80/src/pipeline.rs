@@ -373,9 +373,11 @@ pub fn compile_z80_sdasz80(
         peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
+    let mut stack_items = items.clone();
+    stack_depth::append_naked_stack_items(&mut stack_items, program, 0);
     codegen::append_resident_naked_lir_items(&mut items, program);
     let stack_analysis = sdasz80::analyze_stack(
-        &items,
+        &stack_items,
         program,
         &layout,
         opts.symbol_prefix.as_deref(),
@@ -2227,6 +2229,7 @@ fn analyze_program_stack(
             final_items.extend(stack_depth::parse_external_asm_for_stack(ei, &ext.source));
         }
     }
+    stack_depth::append_naked_stack_items(&mut final_items, program, external_asms.len());
     let mut stack_analysis = stack_depth::analyze_program_with_contract(
         &final_items,
         program,

@@ -2239,7 +2239,7 @@ fn is_inline_smc_naked_stub(program: &IrProgram, eid: u32, body: &aun_ir::NakedA
         })
 }
 
-fn format_naked_asm_body_text(
+pub(crate) fn format_naked_asm_body_text(
     out: &mut String,
     program: &IrProgram,
     ef: &aun_ir::IrExternFn,
@@ -2278,6 +2278,14 @@ fn format_naked_asm_body_text(
             }
         }
     }
+}
+
+pub(crate) fn is_inline_smc_naked_stub_pub(
+    program: &IrProgram,
+    eid: u32,
+    body: &aun_ir::NakedAsmBody,
+) -> bool {
+    is_inline_smc_naked_stub(program, eid, body)
 }
 
 /// Appends opaque raw assembly for all primary-blob `#[naked]` functions belonging to `blob`
