@@ -1544,3 +1544,43 @@ pub fn ring_wrap(pos: u16, len: u16) -> u16 {
     assert_eq!(vm.call("ring_wrap", &[ctx, 9, 10]), 0);
     assert_eq!(vm.call("ring_wrap", &[ctx, 10, 10]), 0);
 }
+
+#[test]
+fn pi32v2_issue486_hoist_loop_clamp_consts() {
+    let src = r#"
+pub fn clamp_loop(buf: &mut [i32; 16], n: u32) -> i32 {
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < n {
+        let mut x: i32 = buf[i];
+        if x > 1073741823 { x = 1073741823; }
+        if x < -1073741824 { x = -1073741824; }
+        let mut y: i32 = x + 100;
+        if y > 1073741823 { y = 1073741823; }
+        if y < -1073741824 { y = -1073741824; }
+        buf[i] = y;
+        acc = acc + y;
+        i = i + 1;
+    }
+    return acc;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert_eq!(
+        out.asm_listing.matches("1073741823").count(),
+        1,
+        "issue #486: expected 1073741823 hoisted out of loop (1 occurrence total):\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let mut data = Vec::new();
+    for v in [1073741820i32, -1073741824i32, 50, -50] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let buf = vm.alloc_host_buf(&data);
+    // 1073741823 + (-1073741724) + 150 + 50 = 299
+    assert_eq!(vm.call("clamp_loop", &[ctx, buf, 4]) as i32, 299);
+}

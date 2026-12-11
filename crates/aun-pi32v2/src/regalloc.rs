@@ -592,3 +592,121 @@ pub(crate) fn detect_le16_loads(
         },
     )
 }
+
+/// #486: Assigns unused callee-saved registers in `avail_pool` to 32-bit constants
+/// (`val > 15`) used multiple times inside natural loops, returning `(reg, u32_val)` pairs
+/// to materialize once in the function prologue.
+pub(crate) fn hoist_loop_consts(
+    f: &IrFunction,
+    avail_pool: &[u8],
+    used_cross_regs: &HashSet<u8>,
+    per_bb_intra_regs: &[HashMap<ValueId, u8>],
+    cur_consts: &mut HashMap<ValueId, (u64, u16)>,
+    cur_val_regs: &mut HashMap<ValueId, u8>,
+) -> (Vec<(u8, u32)>, HashSet<ValueId>) {
+    if cur_consts.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let mut used = used_cross_regs.clone();
+    for m in per_bb_intra_regs {
+        used.extend(m.values().copied());
+    }
+    let free: Vec<u8> = avail_pool
+        .iter()
+        .copied()
+        .filter(|r| !used.contains(r))
+        .collect();
+    if free.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let loops = cfg.natural_loops();
+    if loops.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
+    for lp in loops {
+        loop_bbs.extend(lp.body.iter().copied());
+    }
+
+    let mut val_uses: HashMap<u32, usize> = HashMap::new();
+    let mut count_use = |v: ValueId| {
+        if let Some(&(c, sz)) = cur_consts.get(&v)
+            && sz == 4
+            && (c as u32) > 15
+        {
+            *val_uses.entry(c as u32).or_default() += 1;
+        }
+    };
+    for bb in &f.blocks {
+        if !loop_bbs.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            inst.for_each_use(&mut count_use);
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => count_use(v),
+            _ => {}
+        }
+    }
+
+    let mut cands: Vec<(usize, u32)> = val_uses
+        .into_iter()
+        .filter(|&(_, cnt)| cnt >= 2)
+        .map(|(val, cnt)| (cnt, val))
+        .collect();
+    if cands.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut hoisted = Vec::new();
+    let mut hoisted_vids = HashSet::new();
+    for ((_, val_u32), reg) in cands.into_iter().zip(free) {
+        let matching_vids: Vec<ValueId> = cur_consts
+            .iter()
+            .filter_map(|(&vid, &(c, sz))| (sz == 4 && (c as u32) == val_u32).then_some(vid))
+            .collect();
+        for vid in matching_vids {
+            cur_consts.remove(&vid);
+            cur_val_regs.insert(vid, reg);
+            hoisted_vids.insert(vid);
+        }
+        hoisted.push((reg, val_u32));
+    }
+    (hoisted, hoisted_vids)
+}
+
+/// #479: Collects function-private `[r15+off]` offsets (spilled SSA values and
+/// non-address-taken non-parameter local slots) for dead-store elimination.
+pub(crate) fn collect_fn_ssa_offs(
+    program: &IrProgram,
+    layout: &LayoutPi32v2,
+    fn_labels: &[String],
+) -> HashMap<String, HashSet<u32>> {
+    let mut fn_ssa_offs: HashMap<String, HashSet<u32>> = HashMap::new();
+    for (&(fid, _), &off) in &layout.val_offs {
+        fn_ssa_offs
+            .entry(fn_labels[fid as usize].clone())
+            .or_default()
+            .insert(off);
+    }
+    for (fid_idx, f) in program.functions.iter().enumerate() {
+        let mut addr_taken = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrLocal { slot, .. } = inst {
+                    addr_taken.insert(*slot);
+                }
+            }
+        }
+        let entry = fn_ssa_offs.entry(fn_labels[fid_idx].clone()).or_default();
+        for (slot_idx, &off) in layout.slot_offs[fid_idx].iter().enumerate() {
+            if slot_idx >= f.param_count && !addr_taken.contains(&(slot_idx as SlotId)) {
+                entry.insert(off);
+            }
+        }
+    }
+    fn_ssa_offs
+}

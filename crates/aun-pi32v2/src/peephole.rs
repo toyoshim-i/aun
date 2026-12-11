@@ -21,7 +21,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
     let pass2b = peephole_const_reg_tracking(&pass2);
     let pass3 = peephole_loop_and_step(&pass2b);
-    let pass4 = peephole_rotate_loops(&pass3);
+    let pass3b = peephole_const_reg_tracking(&pass3);
+    let pass4 = peephole_rotate_loops(&pass3b);
     enforce_ac79_mul64_erratum(&pass4)
 }
 
@@ -761,15 +762,14 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
             }
         }
 
-        // #476: Track which BBs reference each `off` in `ssa_offs`, and whether the BB writes
-        // all 4 bytes of `off` before any read (`def_before_use`). If `off` is only ever
-        // accessed in 1 BB AND that BB writes `off` before reading it, `off` is dead at BB exit
-        // even inside loops!
-        let mut off_bbs: HashMap<u32, HashSet<usize>> = HashMap::new();
-        let mut bb_read_seen: HashSet<(usize, u32)> = HashSet::new();
-        let mut bb_def_before_use: HashSet<(usize, u32)> = HashSet::new();
+        // #476 / #484 / #485: Track which `ssa_offs` are ever read in any BB before being
+        // written in that same BB (`read_without_def`). Any `off` in `ssa_offs` that is NEVER
+        // read before being written in any BB is never live across BB boundaries, so it is
+        // dead at every BB exit (including inside loops!).
+        let mut bb_def_width: HashMap<(usize, u32), u8> = HashMap::new();
+        let mut any_read_without_def: HashSet<u32> = HashSet::new();
         let mut cur_bb_id = 0usize;
-        for &line in &lines[start..end] {
+        for (idx, &line) in lines[start..end].iter().enumerate() {
             let t = line.trim();
             if t.ends_with(':') {
                 cur_bb_id += 1;
@@ -779,37 +779,46 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 let lhs = lhs.trim();
                 let rhs = rhs.trim();
                 if let Some(off) = parse_r15_imm_word(rhs)
-                    .or_else(|| parse_r15_imm_subword_rhs(rhs).map(|(_, o)| o))
                     && ssa_offs.contains(&off)
+                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < 4
                 {
-                    off_bbs.entry(off).or_default().insert(cur_bb_id);
-                    bb_read_seen.insert((cur_bb_id, off));
+                    any_read_without_def.insert(off);
+                } else if let Some((rw, off)) = parse_r15_imm_subword_rhs(rhs)
+                    && ssa_offs.contains(&off)
+                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < rw
+                {
+                    any_read_without_def.insert(off);
+                } else if let Some((_, rw, _)) = parse_r15_r14_load(t)
+                    && let Some((_, off)) = r14_at[idx]
+                    && ssa_offs.contains(&off)
+                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < rw
+                {
+                    any_read_without_def.insert(off);
                 }
+
                 if let Some(off) = parse_r15_imm_word(lhs)
                     && ssa_offs.contains(&off)
                 {
-                    off_bbs.entry(off).or_default().insert(cur_bb_id);
-                    if !bb_read_seen.contains(&(cur_bb_id, off)) {
-                        bb_def_before_use.insert((cur_bb_id, off));
-                    }
-                } else if let Some((_, off)) = parse_r15_imm_subword(lhs)
+                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
+                    *e = (*e).max(4);
+                } else if let Some((ww, off)) = parse_r15_imm_subword(lhs)
                     && ssa_offs.contains(&off)
                 {
-                    off_bbs.entry(off).or_default().insert(cur_bb_id);
+                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
+                    *e = (*e).max(ww);
+                } else if let Some(ww) = parse_r15_r14_store_width(lhs)
+                    && let Some((_, off)) = r14_at[idx]
+                    && ssa_offs.contains(&off)
+                {
+                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
+                    *e = (*e).max(ww);
                 }
             }
         }
-        let bb_dead_at_exit: HashSet<(usize, u32)> = off_bbs
-            .into_iter()
-            .filter_map(|(off, bbs)| {
-                if bbs.len() == 1 {
-                    let b = *bbs.iter().next().unwrap();
-                    if bb_def_before_use.contains(&(b, off)) {
-                        return Some((b, off));
-                    }
-                }
-                None
-            })
+        let bb_dead_at_exit: HashSet<(usize, u32)> = bb_def_width
+            .keys()
+            .copied()
+            .filter(|&(_, off)| !any_read_without_def.contains(&off))
             .collect();
 
         let mut killed_bytes: HashSet<u32> = HashSet::new();
@@ -1914,6 +1923,56 @@ __aun_fn_0_loop:
         assert!(
             out.contains("if (r7 < r10) goto .L_f0_bb2"),
             "#481: expected bottom-tested loop rotation:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issues484_and_485_dead_reused_ssa_and_subword_stores_and_post_fold_dup_ext() {
+        let asm = "\
+__aun_fn_0_reverb:
+.L_f0_bb1:
+\tr0 = r4 << 1
+\t[r15+260] = r0
+\tr0 = r3 * r5
+\tr1 = [r15+260]
+\tr0 = r1 + r0
+\t[r15+260] = r0
+\tr0 = r0 - r14
+\tr0 = r9
+\tr1 = r0.l (u)
+\tr0 = r12 - r1
+\th[r15+276] = r0
+\tr1 = r9.l (u)
+\tr0 = r0 - r1
+\th[r15+272] = r0
+\tr1 = r9.l (u)
+\tr2 = h[r15+276] (u)
+\tif (r12 < r1) {
+\t\tr2 = r0
+\t}
+\trts
+";
+        let mut fn_ssa_offs: HashMap<String, HashSet<u32>> = HashMap::new();
+        let entry = fn_ssa_offs
+            .entry("__aun_fn_0_reverb".to_string())
+            .or_default();
+        entry.insert(260);
+        entry.insert(272);
+        entry.insert(276);
+        let out = peephole_pi32v2(asm, &fn_ssa_offs);
+        assert_eq!(
+            out.matches("[r15+260] = r0").count(),
+            1,
+            "#484: expected dead second [r15+260] = r0 store eliminated:\n{out}"
+        );
+        assert!(
+            !out.contains("h[r15+272] = r0"),
+            "#485: expected dead h[r15+272] = r0 store eliminated:\n{out}"
+        );
+        assert_eq!(
+            out.matches("r1 = r9.l (u)").count(),
+            1,
+            "#485: expected duplicate r1 = r9.l (u) after scratch fold eliminated:\n{out}"
         );
     }
 }

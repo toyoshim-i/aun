@@ -152,30 +152,10 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
     let mut cg = CodegenPi32v2::new(&prepared, &layout, &opts);
     cg.emit_module()?;
     let raw_asm = cg.asm;
-    let mut fn_ssa_offs: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
-    for (&(fid, _), &off) in &layout.val_offs {
-        let lbl = internal_fn_label(&prepared, fid);
-        fn_ssa_offs.entry(lbl).or_default().insert(off);
-    }
-    // #479: Non-parameter scalar local slots whose address is never taken via `AddrLocal`
-    // are also strictly function-private, so dead stores to them can be eliminated.
-    for (fid_idx, f) in prepared.functions.iter().enumerate() {
-        let mut addr_taken = std::collections::HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::AddrLocal { slot, .. } = inst {
-                    addr_taken.insert(*slot);
-                }
-            }
-        }
-        let lbl = internal_fn_label(&prepared, fid_idx as u32);
-        let entry = fn_ssa_offs.entry(lbl).or_default();
-        for (slot_idx, &off) in layout.slot_offs[fid_idx].iter().enumerate() {
-            if slot_idx >= f.param_count && !addr_taken.contains(&(slot_idx as SlotId)) {
-                entry.insert(off);
-            }
-        }
-    }
+    let fn_labels: Vec<String> = (0..prepared.functions.len())
+        .map(|fid| internal_fn_label(&prepared, fid as u32))
+        .collect();
+    let fn_ssa_offs = crate::regalloc::collect_fn_ssa_offs(&prepared, &layout, &fn_labels);
     let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm, &fn_ssa_offs);
 
     Ok(Pi32v2Output {
@@ -199,6 +179,7 @@ pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) cur_slot_regs: HashMap<SlotId, u8>,
     pub(crate) cur_val_regs: HashMap<ValueId, u8>,
     pub(crate) cur_consts: HashMap<ValueId, (u64, u16)>,
+    pub(crate) cur_hoisted_consts: std::collections::HashSet<ValueId>,
     pub(crate) cur_val_ext: HashMap<ValueId, (u16, bool)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
@@ -235,6 +216,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_slot_regs: HashMap::new(),
             cur_val_regs: HashMap::new(),
             cur_consts: HashMap::new(),
+            cur_hoisted_consts: std::collections::HashSet::new(),
             cur_val_ext: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
@@ -870,14 +852,20 @@ impl<'a> CodegenPi32v2<'a> {
             &self.cur_val_regs,
             &self.cur_consts,
         );
-        if intra_max_callee > max_saved_reg {
-            max_saved_reg = intra_max_callee;
-            self.cur_num_callee_regs = if max_saved_reg >= 4 {
-                max_saved_reg - 3
-            } else {
-                0
-            };
+        let (hoisted_consts, hoisted_vids) = crate::regalloc::hoist_loop_consts(
+            f,
+            &avail_pool,
+            &used_cross_regs,
+            &per_bb_intra_regs,
+            &mut self.cur_consts,
+            &mut self.cur_val_regs,
+        );
+        self.cur_hoisted_consts = hoisted_vids;
+        max_saved_reg = max_saved_reg.max(intra_max_callee);
+        for &(r, _) in &hoisted_consts {
+            max_saved_reg = max_saved_reg.max(r);
         }
+        self.cur_num_callee_regs = max_saved_reg.saturating_sub(3);
         let phi_copies = crate::select_fuse::collect_phi_copies(self.program, f);
         let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
         for bb in &f.blocks {
@@ -897,6 +885,9 @@ impl<'a> CodegenPi32v2<'a> {
         let _ = writeln!(self.asm, "\t.type\t{lbl},@function");
         let _ = writeln!(self.asm, "{lbl}:");
         self.emit_prologue();
+        for (reg, val) in hoisted_consts {
+            self.emit_mov_u32(reg, val);
+        }
 
         // #465: Leading <=4 scalar params arrive in `r0..r3`; remaining params are in Uchiguri slots.
         let n_reg = crate::regalloc::internal_reg_param_count(self.program, f);
@@ -1399,7 +1390,7 @@ impl<'a> CodegenPi32v2<'a> {
         match inst {
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
-                if self.cur_consts.contains_key(dst) {
+                if self.cur_consts.contains_key(dst) || self.cur_hoisted_consts.contains(dst) {
                     return Ok(());
                 }
                 let sz = type_size(self.program, ty);
