@@ -261,7 +261,8 @@ impl Checker {
             );
             return;
         }
-        let resolved = self.resolve_asm_template_with_ctx(template, state_ctx, asm_expr.span);
+        let eff_state_ctx = state_ctx.or(self.program.externs[ext_id as usize].owner_state);
+        let resolved = self.resolve_asm_template_with_ctx(template, eff_state_ctx, asm_expr.span);
         self.program.naked_bodies.insert(
             ext_id,
             NakedAsmBody {

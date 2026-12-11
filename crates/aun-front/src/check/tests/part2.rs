@@ -2030,3 +2030,44 @@ fn issue268_infers_for_loop_and_conjunction_if_ranges() {
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn asm_interp_resolves_state_scoped_statics() {
+    let src = r#"
+        struct St { a: u8, b: u16 }
+        #[overlay(App::Stage1)]
+        #[naked]
+        pub fn f() clobbers(A) {
+            unsafe {
+                asm!("ld a, ({App::Stage1::S1.b})", "ld a, ({S1.b})", "ret");
+            }
+        }
+        machine App {
+            state Title;
+            #[swap_boundary]
+            state Stage1 { static mut S1: St; }
+            transitions { Title -> Stage1; Stage1 -> Title; }
+            on Stage1 {
+                fn step(&mut self) {
+                    f();
+                    unsafe { asm!("ld a, ({S1.a})"); }
+                    S1.a = 1u8;
+                }
+            }
+            on Title { fn step(&mut self) {} }
+        }
+        static mut G_APP: App = App::Title;
+        pub fn main() { loop { G_APP.step(); G_APP.goto(Stage1); } }
+    "#;
+    let prog = crate::compile_str(0, src).expect("state-scoped asm! interpolation should resolve");
+    let naked = prog
+        .naked_bodies
+        .values()
+        .next()
+        .expect("expected naked body");
+    assert!(
+        naked.template.contains("@aun_sym(") && naked.template.contains("+ 1"),
+        "expected @aun_sym(... ) + 1 for S1.b in naked template: {}",
+        naked.template
+    );
+}

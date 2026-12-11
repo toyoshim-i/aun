@@ -661,6 +661,21 @@ pub fn partition_program(
             }
         }
     }
+    if !rom_sym_to_gid.is_empty() {
+        for (&eid, body) in &program.naked_bodies {
+            let Some(&u_owner) = ext_fn_owner.get(eid as usize) else {
+                continue;
+            };
+            for tok in body
+                .template
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            {
+                if let Some(&gid) = rom_sym_to_gid.get(tok) {
+                    record_rom_ref(gid, u_owner);
+                }
+            }
+        }
+    }
     let rom_global_owner: Vec<OverlayOwner> = rom_global_owner_opt
         .into_iter()
         .map(|o| o.unwrap_or(OverlayOwner::Resident))

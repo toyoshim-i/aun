@@ -1934,3 +1934,89 @@ _s2_asm_touch:
         assert_eq!(cpu.hl(), 307, "issue #56 mismatch (release={is_release})");
     }
 }
+
+#[test]
+fn z80_e2e_issue482_and_483_naked_overlay_const_and_state_static_interp() {
+    let src = r#"
+        target t : z80 {
+            space MainRam   @ 0x0100..0x9FFF;
+            stack MainStack @ 0x9E00..0x9FFF;
+            on_swap(ops: &const [LoadOp]) => app_swap(ops);
+        }
+        fn app_swap(ops: &const [LoadOp]) {}
+
+        struct St { a: u8, b: u16 }
+        const ASM_ONLY_LUT: [u8; 64] = [7u8; 64];
+        const AUN_USED_LUT: [u8; 64] = [9u8; 64];
+
+        #[overlay(App::Stage1)]
+        #[naked]
+        pub fn stage1_lookup(i: u8 in A) -> u8 in A clobbers(A, D, E, H, L, F) {
+            unsafe {
+                asm!(
+                    "ld hl, {ASM_ONLY_LUT}",
+                    "ld e, a",
+                    "ld d, #0",
+                    "add hl, de",
+                    "ld a, ({App::Stage1::S1.b})",
+                    "ld a, ({S1.b})",
+                    "ld a, (hl)",
+                    "ret",
+                );
+            }
+        }
+
+        machine App {
+            state Title;
+            #[swap_boundary]
+            state Stage1 { static mut S1: St; }
+            #[swap_boundary]
+            state Stage2;
+            transitions { Title -> Stage1; Stage1 -> Stage2; Stage2 -> Title; }
+            on Stage1 {
+                fn step(&mut self, i: u8) -> u8 {
+                    S1.b = 0x1234u16;
+                    stage1_lookup(i) +% AUN_USED_LUT[i]
+                }
+            }
+            on Stage2 { fn step(&mut self, i: u8) -> u8 { i } }
+            on Title { fn step(&mut self, i: u8) -> u8 { i } }
+        }
+
+        static mut G_APP: App = App::Title;
+        pub fn main() {
+            let mut i: u8 = 0u8;
+            loop {
+                i = G_APP.step(i);
+                G_APP.goto(Stage1);
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #482/#483");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 compile #482/#483");
+    let report = &out.memory_report;
+    let res_has_asm_lut = report.resident_all.iter().any(|s| s.name == "ASM_ONLY_LUT");
+    assert!(
+        !res_has_asm_lut,
+        "issue #482: ASM_ONLY_LUT must not be placed in Resident:\n{}",
+        aun_z80::format_memory_report(report)
+    );
+    let stage1 = report
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "App::Stage1")
+        .expect("App::Stage1 overlay");
+    assert!(
+        stage1.all_symbols.iter().any(|s| s.name == "ASM_ONLY_LUT"),
+        "issue #482: ASM_ONLY_LUT must be placed in App::Stage1 overlay:\n{}",
+        aun_z80::format_memory_report(report)
+    );
+}

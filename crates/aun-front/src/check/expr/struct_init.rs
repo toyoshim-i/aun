@@ -1470,15 +1470,34 @@ impl Checker {
         let mut dot_parts = expr_str.split('.');
         let root = dot_parts.next()?.trim();
         let rest_fields: Vec<&str> = dot_parts.map(str::trim).collect();
-        let found_state_global = state_ctx.and_then(|(mid, sid)| {
+        let lookup_state_global = |mid: u32, sid: u8, var: &str| {
             let mdef = &self.program.machines[mid as usize];
             for anc in mdef.ancestors(sid).into_iter().rev() {
-                if let Some(found) = self.state_globals.get(&(mid, anc, root.to_string())) {
+                if let Some(found) = self.state_globals.get(&(mid, anc, var.to_string())) {
                     return Some(found.clone());
                 }
             }
             None
+        };
+        let found_qualified_state_global = root.rsplit_once("::").and_then(|(state_path, var)| {
+            let segs: Vec<&str> = state_path.split("::").map(str::trim).collect();
+            for split in (1..segs.len()).rev() {
+                let m_cand = segs[..split].join("::");
+                if let Some(&mid) = self.machine_ids.get(&m_cand) {
+                    let s_cand = segs[split..].join("::");
+                    if let Some(st) = self.program.machines[mid as usize]
+                        .states
+                        .iter()
+                        .find(|s| s.name == s_cand)
+                    {
+                        return lookup_state_global(mid, st.id, var.trim());
+                    }
+                }
+            }
+            None
         });
+        let found_state_global = found_qualified_state_global
+            .or_else(|| state_ctx.and_then(|(mid, sid)| lookup_state_global(mid, sid, root)));
         let found_global = found_state_global.or_else(|| self.global_ids.get(root).cloned());
         if let Some((gid, mut cur_ty, _)) = found_global {
             let mut total_off = 0u16;
