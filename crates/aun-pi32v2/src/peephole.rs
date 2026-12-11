@@ -1459,12 +1459,16 @@ fn peephole_parallel_pack(asm: &str) -> String {
             && let t2 = lines[i + 1].trim()
             && !t2.ends_with('{')
             && let Some((kb, rb, wb)) = classify_packable(t2)
-            && !(ka == PackKind::Mem && kb == PackKind::Mem)
+            && ka != kb
             && (wa & wb) == 0
             && (wa & rb) == 0
             && (ra & wb) == 0
         {
-            out.push(format!("\t{t} # {t2}"));
+            if ka == PackKind::Alu {
+                out.push(format!("\t{t} # {t2}"));
+            } else {
+                out.push(format!("\t{t2} # {t}"));
+            }
             i += 2;
             continue;
         }
@@ -1500,11 +1504,11 @@ fn classify_packable(t: &str) -> Option<(PackKind, u16, u16)> {
         if let Some((lhs, rhs)) = t.split_once(" = ") {
             let lhs = lhs.trim();
             let rhs = rhs.trim();
-            if is_gpr(rhs)
+            if let Some(sn) = parse_gpr_idx(rhs)
+                && sn <= 7
                 && let Some((rmask, wmask)) = parse_pack_mem_store(lhs)
             {
-                let sbit = 1u16 << parse_gpr_idx(rhs)?;
-                return Some((PackKind::Mem, rmask | sbit, wmask));
+                return Some((PackKind::Mem, rmask | (1u16 << sn), wmask));
             }
         }
         return None;
@@ -1534,9 +1538,28 @@ fn classify_packable(t: &str) -> Option<(PackKind, u16, u16)> {
     if let Some(sn) = parse_gpr_idx(rhs) {
         return Some((PackKind::Alu, 1u16 << sn, dbit));
     }
-    // Simple memory load
-    if let Some((rmask, wmask)) = parse_pack_mem_load(rhs) {
+    // Simple short-form memory load (Slot B: `r0..=r7` only, unsigned subwords only).
+    if dn <= 7
+        && let Some((rmask, wmask)) = parse_pack_mem_load(rhs)
+    {
         return Some((PackKind::Mem, rmask, wmask | dbit));
+    }
+    // `rD = smin(rD, rS)` / `rD = smax(rD, rS)`
+    if let Some(inner) = rhs
+        .strip_prefix("smin(")
+        .or_else(|| rhs.strip_prefix("smax("))
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((a, b)) = inner.split_once(',')
+        && let (Some(an), Some(bn)) = (parse_gpr_idx(a.trim()), parse_gpr_idx(b.trim()))
+        && an == dn
+    {
+        return Some((PackKind::Alu, (1u16 << an) | (1u16 << bn), dbit));
+    }
+    // `rD = rS.l (u)` / `rD = rS.b0 (u)`
+    if let Some((sreg, _, false)) = parse_reg_ext_rhs(rhs)
+        && let Some(sn) = parse_gpr_idx(sreg)
+    {
+        return Some((PackKind::Alu, 1u16 << sn, dbit));
     }
     // 3-register ALU `rD = rA op rB`
     for op in [" + ", " - ", " & ", " | ", " ^ "] {
@@ -1561,31 +1584,47 @@ fn classify_packable(t: &str) -> Option<(PackKind, u16, u16)> {
 
 fn parse_pack_mem_store(lhs: &str) -> Option<(u16, u16)> {
     if let Some(inner) = lhs.strip_prefix("b[").and_then(|s| s.strip_suffix(']')) {
-        return parse_pack_addr(inner, 1, 15);
+        return parse_pack_addr(inner, 1, 15, false);
     }
     if let Some(inner) = lhs.strip_prefix("h[").and_then(|s| s.strip_suffix(']')) {
-        return parse_pack_addr(inner, 2, 30);
+        return parse_pack_addr(inner, 2, 30, true);
     }
     if let Some(inner) = lhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return parse_pack_addr(inner, 4, 60);
+        return parse_pack_addr(inner, 4, 60, true);
     }
     None
 }
 
 fn parse_pack_mem_load(rhs: &str) -> Option<(u16, u16)> {
-    let base = rhs
-        .strip_suffix(" (s)")
-        .or_else(|| rhs.strip_suffix(" (u)"))
-        .unwrap_or(rhs)
-        .trim();
-    parse_pack_mem_store(base)
+    if let Some(base) = rhs.strip_suffix(" (u)") {
+        let base = base.trim();
+        if let Some(inner) = base.strip_prefix("b[").and_then(|s| s.strip_suffix(']')) {
+            return parse_pack_addr(inner, 1, 15, false);
+        }
+        if let Some(inner) = base.strip_prefix("h[").and_then(|s| s.strip_suffix(']')) {
+            return parse_pack_addr(inner, 2, 30, false);
+        }
+        return None;
+    }
+    if rhs.ends_with(" (s)") {
+        return None;
+    }
+    if let Some(inner) = rhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return parse_pack_addr(inner, 4, 60, true);
+    }
+    None
 }
 
-fn parse_pack_addr(inner: &str, step: u32, max_off: u32) -> Option<(u16, u16)> {
-    if let Some((rstr, st)) = inner.split_once("++=") {
+fn parse_pack_addr(
+    inner: &str,
+    step: u32,
+    max_off: u32,
+    allow_post_inc: bool,
+) -> Option<(u16, u16)> {
+    if allow_post_inc && let Some((rstr, st)) = inner.split_once("++=") {
         let rn = parse_gpr_idx(rstr.trim())?;
         let s: u32 = st.trim().parse().ok()?;
-        if s == step {
+        if rn <= 7 && s == step {
             let bit = 1u16 << rn;
             return Some((bit, bit));
         }
@@ -1594,7 +1633,7 @@ fn parse_pack_addr(inner: &str, step: u32, max_off: u32) -> Option<(u16, u16)> {
     if let Some((rstr, off_s)) = inner.split_once('+') {
         let rn = parse_gpr_idx(rstr.trim())?;
         let off: u32 = off_s.trim().parse().ok()?;
-        if off <= max_off && off.is_multiple_of(step) {
+        if rn <= 7 && off <= max_off && off.is_multiple_of(step) {
             return Some((1u16 << rn, 0));
         }
     }
@@ -2164,25 +2203,43 @@ __aun_fn_0_reverb:
         let asm = "\
 __aun_fn_0_pack:
 .L_f0_bb0:
-\tr3 = h[r4++=2] (s)
+\tr3 = h[r4+0] (u)
+\tr5 += 1
+\tr8 = r0
+\tr4 = r1
+\tr3 = r3 + r6
+\tr11 = [r15+52]
+\tr3 = h[r4+0] (s)
 \tr5 += 1
 \tr1_r0 = r2 * r3 (s)
 \tr6 = h[r7+0] (s)
-\tr8 = [r9+4]
-\tr10 = [r11+8]
+\tr2 = [r3+4]
+\tr6 = [r7+8]
 \trts
 ";
         let out = peephole_pi32v2(asm, &HashMap::new());
         assert!(
-            out.contains("r3 = h[r4++=2] (s) # r5 += 1"),
-            "#490: expected independent mem+alu packed with #:\n{out}"
+            out.contains("r5 += 1 # r3 = h[r4+0] (u)"),
+            "#491: expected swapped ALU # short-form unsigned MEM:\n{out}"
+        );
+        assert!(
+            !out.contains("r8 = r0 # r4 = r1"),
+            "#491: must not pack ALU # ALU:\n{out}"
+        );
+        assert!(
+            !out.contains(" # r11 = [r15+52]"),
+            "#491: must not pack r11/[r15+52] in Slot B:\n{out}"
+        );
+        assert!(
+            !out.contains(" # r3 = h[r4+0] (s)"),
+            "#491: must not pack signed load in Slot B:\n{out}"
         );
         assert!(
             out.contains("r1_r0 = r2 * r3 (s)\n\tnop\n\tr6 = h[r7+0] (s)"),
             "#490: must never pack mul64 and must keep AC79 nop:\n{out}"
         );
         assert!(
-            !out.contains("[r9+4] # r10"),
+            !out.contains("[r3+4] # r6"),
             "#490: must never pack two memory ops:\n{out}"
         );
     }

@@ -1602,6 +1602,19 @@ pub fn mix_and_shift(buf: &mut [i32; 64], n: u32, x: u32) -> u32 {
 pub fn rmw_at_offset_32(buf: &mut [i32; 64], delta: i32) {
     buf[32] = buf[32] + delta;
 }
+
+pub fn sum_u32_words(buf: &const [u32; 16], n: u32) -> u32 {
+    let mut acc: u32 = 0;
+    let mut extra: u32 = 1;
+    let mut i: u32 = 0;
+    while i < n {
+        let v: u32 = buf[i];
+        extra = extra + 2;
+        acc = acc + v + extra;
+        i = i + 1;
+    }
+    return acc;
+}
 "#;
     let out = compile(src, StateModel::Context, true);
     assert_assembles_with_jieli_clang(&out.asm_listing);
