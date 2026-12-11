@@ -1584,3 +1584,46 @@ pub fn clamp_loop(buf: &mut [i32; 16], n: u32) -> i32 {
     // 1073741823 + (-1073741724) + 150 + 50 = 299
     assert_eq!(vm.call("clamp_loop", &[ctx, buf, 4]) as i32, 299);
 }
+
+#[test]
+fn pi32v2_issues488_to_490_rmw_off_shift_imm_and_parallel_pack() {
+    let src = r#"
+pub fn mix_and_shift(buf: &mut [i32; 64], n: u32, x: u32) -> u32 {
+    let mut i: u32 = 0;
+    let mut acc: u32 = 0;
+    while i < n {
+        buf[32] = buf[32] + 3;
+        acc = acc + (x >> 31) + ((x + i) >> 31);
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn rmw_at_offset_32(buf: &mut [i32; 64], delta: i32) {
+    buf[32] = buf[32] + delta;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert!(
+        out.asm_listing.contains("+128] +="),
+        "issue #488: expected direct [rBase+128] += rDelta RMW:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("& 0x1F"),
+        "issue #489: expected immediate shift >> 31 instead of & 0x1F:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains(" # "),
+        "issue #490: expected dual-issue # packing:\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let buf = vm.alloc_host_buf(&vec![0u8; 64 * 4]);
+    assert_eq!(vm.call("mix_and_shift", &[ctx, buf, 4, 0x8000_0000]), 8);
+    vm.call("rmw_at_offset_32", &[ctx, buf, 5]);
+}

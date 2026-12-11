@@ -23,7 +23,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass3 = peephole_loop_and_step(&pass2b);
     let pass3b = peephole_const_reg_tracking(&pass3);
     let pass4 = peephole_rotate_loops(&pass3b);
-    enforce_ac79_mul64_erratum(&pass4)
+    let pass5 = peephole_parallel_pack(&pass4);
+    enforce_ac79_mul64_erratum(&pass5)
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
@@ -1129,9 +1130,8 @@ fn peephole_loop_and_step(asm: &str) -> String {
             && let Some((rt2, imm)) = parse_reg_add_imm(lines[i + 1].trim())
             && rt2 == rt
         {
-            // #481: Also fold when independent register copies (e.g. Phi copies) sit
-            // between `rT += imm` and `rX = rT`.
-            let max_k = (i + 8).min(lines.len());
+            // #481 / #488: Also fold when independent instructions sit between `rT += imm` and `rX = rT`.
+            let max_k = (i + 12).min(lines.len());
             let mut matched_k: Option<usize> = None;
             for (k, raw) in lines.iter().enumerate().take(max_k).skip(i + 2) {
                 let kt = raw.trim();
@@ -1143,16 +1143,22 @@ fn peephole_loop_and_step(asm: &str) -> String {
                     matched_k = Some(k);
                     break;
                 }
-                // Only allow simple `rA = rB` moves (not touching `rt` or `rx`) in between.
-                if let Some((ma, mb)) = parse_reg_mov(kt)
-                    && ma != rt
-                    && mb != rt
-                    && ma != rx
-                    && mb != rx
+                if kt.is_empty()
+                    || kt.starts_with(';')
+                    || kt.starts_with('.')
+                    || kt.ends_with(':')
+                    || kt.starts_with("call ")
+                    || kt.starts_with("goto ")
+                    || kt.starts_with("if ")
+                    || kt.starts_with("ifs ")
+                    || kt.starts_with('{')
+                    || kt == "}"
+                    || kt == "rts"
+                    || line_mentions_reg(kt, rt)
+                    || line_mentions_reg(kt, rx)
                 {
-                    continue;
+                    break;
                 }
-                break;
             }
             if let Some(k) = matched_k {
                 for raw in &lines[i + 2..k] {
@@ -1416,6 +1422,183 @@ fn invert_cmp_op(op: &str) -> &'static str {
         ">=" => "<",
         _ => unreachable!(),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackKind {
+    Alu,
+    Mem,
+}
+
+/// #490: Conservative intra-BB dual-issue parallel instruction packer (`insnA # insnB`).
+/// Pairs independent adjacent ALU+ALU or ALU+Mem instructions while never packing
+/// `r1_r0 = ...` (AC79 360 MHz silicon erratum) or two memory operations.
+fn peephole_parallel_pack(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut in_pred_block = false;
+
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.ends_with('{') {
+            in_pred_block = true;
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        if t == "}" {
+            in_pred_block = false;
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        if !in_pred_block
+            && i + 1 < lines.len()
+            && let Some((ka, ra, wa)) = classify_packable(t)
+            && let t2 = lines[i + 1].trim()
+            && !t2.ends_with('{')
+            && let Some((kb, rb, wb)) = classify_packable(t2)
+            && !(ka == PackKind::Mem && kb == PackKind::Mem)
+            && (wa & wb) == 0
+            && (wa & rb) == 0
+            && (ra & wb) == 0
+        {
+            out.push(format!("\t{t} # {t2}"));
+            i += 2;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn classify_packable(t: &str) -> Option<(PackKind, u16, u16)> {
+    if t.is_empty()
+        || t.starts_with(';')
+        || t.starts_with('.')
+        || t.ends_with(':')
+        || t.contains('#')
+        || t.starts_with("r1_r0")
+        || t.starts_with("call ")
+        || t.starts_with("goto ")
+        || t.starts_with("if ")
+        || t.starts_with("ifs ")
+        || t == "rts"
+        || t == "nop"
+        || t.starts_with('[')
+        || t.starts_with("b[")
+        || t.starts_with("h[")
+        || t.starts_with('{')
+    {
+        if let Some((lhs, rhs)) = t.split_once(" = ") {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            if is_gpr(rhs)
+                && let Some((rmask, wmask)) = parse_pack_mem_store(lhs)
+            {
+                let sbit = 1u16 << parse_gpr_idx(rhs)?;
+                return Some((PackKind::Mem, rmask | sbit, wmask));
+            }
+        }
+        return None;
+    }
+
+    if let Some((lhs, imm_s)) = t.split_once(" += ") {
+        let rn = parse_gpr_idx(lhs.trim())?;
+        let imm: i32 = imm_s.trim().parse().ok()?;
+        if (-8..=7).contains(&imm) {
+            let bit = 1u16 << rn;
+            return Some((PackKind::Alu, bit, bit));
+        }
+        return None;
+    }
+
+    let (lhs, rhs) = t.split_once(" = ")?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    let dn = parse_gpr_idx(lhs)?;
+    let dbit = 1u16 << dn;
+
+    // Small immediate load `rD = 0..=15`
+    if let Ok(imm) = rhs.parse::<u32>() {
+        return (imm <= 15).then_some((PackKind::Alu, 0, dbit));
+    }
+    // Register move `rD = rS`
+    if let Some(sn) = parse_gpr_idx(rhs) {
+        return Some((PackKind::Alu, 1u16 << sn, dbit));
+    }
+    // Simple memory load
+    if let Some((rmask, wmask)) = parse_pack_mem_load(rhs) {
+        return Some((PackKind::Mem, rmask, wmask | dbit));
+    }
+    // 3-register ALU `rD = rA op rB`
+    for op in [" + ", " - ", " & ", " | ", " ^ "] {
+        if let Some((a, b)) = rhs.split_once(op)
+            && let (Some(an), Some(bn)) = (parse_gpr_idx(a.trim()), parse_gpr_idx(b.trim()))
+        {
+            return Some((PackKind::Alu, (1u16 << an) | (1u16 << bn), dbit));
+        }
+    }
+    // Immediate shift `rD = rA <<|>>|>>> k`
+    for op in [" << ", " >>> ", " >> "] {
+        if let Some((a, sh)) = rhs.split_once(op)
+            && let Some(an) = parse_gpr_idx(a.trim())
+            && let Ok(k) = sh.trim().parse::<u8>()
+            && k <= 31
+        {
+            return Some((PackKind::Alu, 1u16 << an, dbit));
+        }
+    }
+    None
+}
+
+fn parse_pack_mem_store(lhs: &str) -> Option<(u16, u16)> {
+    if let Some(inner) = lhs.strip_prefix("b[").and_then(|s| s.strip_suffix(']')) {
+        return parse_pack_addr(inner, 1, 15);
+    }
+    if let Some(inner) = lhs.strip_prefix("h[").and_then(|s| s.strip_suffix(']')) {
+        return parse_pack_addr(inner, 2, 30);
+    }
+    if let Some(inner) = lhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return parse_pack_addr(inner, 4, 60);
+    }
+    None
+}
+
+fn parse_pack_mem_load(rhs: &str) -> Option<(u16, u16)> {
+    let base = rhs
+        .strip_suffix(" (s)")
+        .or_else(|| rhs.strip_suffix(" (u)"))
+        .unwrap_or(rhs)
+        .trim();
+    parse_pack_mem_store(base)
+}
+
+fn parse_pack_addr(inner: &str, step: u32, max_off: u32) -> Option<(u16, u16)> {
+    if let Some((rstr, st)) = inner.split_once("++=") {
+        let rn = parse_gpr_idx(rstr.trim())?;
+        let s: u32 = st.trim().parse().ok()?;
+        if s == step {
+            let bit = 1u16 << rn;
+            return Some((bit, bit));
+        }
+        return None;
+    }
+    if let Some((rstr, off_s)) = inner.split_once('+') {
+        let rn = parse_gpr_idx(rstr.trim())?;
+        let off: u32 = off_s.trim().parse().ok()?;
+        if off <= max_off && off.is_multiple_of(step) {
+            return Some((1u16 << rn, 0));
+        }
+    }
+    None
 }
 
 fn is_scratch_gpr(r: &str) -> bool {
@@ -1973,6 +2156,34 @@ __aun_fn_0_reverb:
             out.matches("r1 = r9.l (u)").count(),
             1,
             "#485: expected duplicate r1 = r9.l (u) after scratch fold eliminated:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue490_parallel_pack_alu_mem_and_ac79_mul64_erratum() {
+        let asm = "\
+__aun_fn_0_pack:
+.L_f0_bb0:
+\tr3 = h[r4++=2] (s)
+\tr5 += 1
+\tr1_r0 = r2 * r3 (s)
+\tr6 = h[r7+0] (s)
+\tr8 = [r9+4]
+\tr10 = [r11+8]
+\trts
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert!(
+            out.contains("r3 = h[r4++=2] (s) # r5 += 1"),
+            "#490: expected independent mem+alu packed with #:\n{out}"
+        );
+        assert!(
+            out.contains("r1_r0 = r2 * r3 (s)\n\tnop\n\tr6 = h[r7+0] (s)"),
+            "#490: must never pack mul64 and must keep AC79 nop:\n{out}"
+        );
+        assert!(
+            !out.contains("[r9+4] # r10"),
+            "#490: must never pack two memory ops:\n{out}"
         );
     }
 }

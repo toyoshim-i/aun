@@ -852,19 +852,19 @@ impl<'a> CodegenPi32v2<'a> {
             &self.cur_val_regs,
             &self.cur_consts,
         );
-        let (hoisted_consts, hoisted_vids) = crate::regalloc::hoist_loop_consts(
-            f,
-            &avail_pool,
-            &used_cross_regs,
-            &per_bb_intra_regs,
-            &mut self.cur_consts,
-            &mut self.cur_val_regs,
-        );
+        let (hoisted_consts, hoisted_vids, promo_max) =
+            crate::regalloc::promote_loop_spills_and_consts(
+                self.program,
+                f,
+                &fn_val_sizes,
+                &avail_pool,
+                &per_bb_intra_regs,
+                &mut self.cur_consts,
+                &mut self.cur_slot_regs,
+                &mut self.cur_val_regs,
+            );
         self.cur_hoisted_consts = hoisted_vids;
-        max_saved_reg = max_saved_reg.max(intra_max_callee);
-        for &(r, _) in &hoisted_consts {
-            max_saved_reg = max_saved_reg.max(r);
-        }
+        max_saved_reg = max_saved_reg.max(intra_max_callee).max(promo_max);
         self.cur_num_callee_regs = max_saved_reg.saturating_sub(3);
         let phi_copies = crate::select_fuse::collect_phi_copies(self.program, f);
         let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
@@ -1078,9 +1078,15 @@ impl<'a> CodegenPi32v2<'a> {
                 // #438.3 / #453: Fused 32-bit RMW accumulate (`LoadPtr ... Add -> StorePtr`)
                 // into a single pi32v2 `[rAddr+0] += rDelta`.
                 if let Some(&(ld_addr, delta)) = rmw_add_map.get(&ii) {
-                    let ar = self.load_val_or_reg(1, fid, ld_addr, 4, false);
+                    let (ar, off) = if let Some(&(base_val, byte_off)) =
+                        const_off_plan.mem_overrides.get(&ii)
+                    {
+                        (self.load_val_or_reg(1, fid, base_val, 4, false), byte_off)
+                    } else {
+                        (self.load_val_or_reg(1, fid, ld_addr, 4, false), 0)
+                    };
                     let vr = self.load_val_or_reg(0, fid, delta, 4, false);
-                    let _ = writeln!(self.asm, "\t[r{ar}+0] += r{vr}");
+                    let _ = writeln!(self.asm, "\t[r{ar}+{off}] += r{vr}");
                     ii += 2;
                     continue;
                 }

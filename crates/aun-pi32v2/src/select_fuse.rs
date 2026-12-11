@@ -1400,17 +1400,26 @@ pub(crate) fn analyze_const_off_mem_ops(
         }
     }
 
-    // 2. Match non-volatile scalar `LoadPtr`/`StorePtr` instructions using those addresses.
+    // 2. Match non-volatile scalar `LoadPtr`/`StorePtr` instructions using those addresses
+    //    (and #488: fused 32-bit RMWs in `rmw_add_map`).
     let mut mem_overrides: HashMap<usize, (ValueId, u32)> = HashMap::new();
     let mut folded_uses: HashMap<ValueId, usize> = HashMap::new();
     for (ii, inst) in bb.insts[..emit_end].iter().enumerate() {
-        if le16_skip.contains(&ii)
-            || le16_emit.contains_key(&ii)
-            || select_skip.contains(&ii)
-            || rmw_load_skip.contains(&ii)
-            || rmw_add_map.contains_key(&ii)
-            || (ii > 0 && rmw_add_map.contains_key(&(ii - 1)))
-        {
+        if le16_skip.contains(&ii) || le16_emit.contains_key(&ii) || select_skip.contains(&ii) {
+            continue;
+        }
+        if let Some(&(ld_addr, _)) = rmw_add_map.get(&ii) {
+            if let Some(&(def_ii, base, off)) = addr_defs.get(&ld_addr)
+                && def_ii < ii
+                && fits_imm(4, off)
+                && !is_val_clobbered_between(cg, fid, bb, def_ii, ii + 1, base)
+            {
+                mem_overrides.insert(ii, (base, off));
+                *folded_uses.entry(ld_addr).or_default() += 2;
+            }
+            continue;
+        }
+        if rmw_load_skip.contains(&ii) || (ii > 0 && rmw_add_map.contains_key(&(ii - 1))) {
             continue;
         }
         let (addr, sz) = match inst {

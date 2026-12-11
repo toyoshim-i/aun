@@ -633,7 +633,7 @@ pub(crate) fn hoist_loop_consts(
     let mut count_use = |v: ValueId| {
         if let Some(&(c, sz)) = cur_consts.get(&v)
             && sz == 4
-            && (c as u32) > 15
+            && (c as u32) > 31
         {
             *val_uses.entry(c as u32).or_default() += 1;
         }
@@ -709,4 +709,173 @@ pub(crate) fn collect_fn_ssa_offs(
         }
     }
     fn_ssa_offs
+}
+
+/// #488 / #489: Promotes spilled read-only parameters and `bb0`-defined scalar values used
+/// inside natural loops into unused callee-saved registers in `avail_pool`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn promote_loop_spills(
+    program: &IrProgram,
+    f: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    avail_pool: &[u8],
+    per_bb_intra_regs: &[HashMap<ValueId, u8>],
+    cur_consts: &HashMap<ValueId, (u64, u16)>,
+    cur_slot_regs: &mut HashMap<SlotId, u8>,
+    cur_val_regs: &mut HashMap<ValueId, u8>,
+) -> u8 {
+    let mut used: HashSet<u8> = cur_slot_regs
+        .values()
+        .chain(cur_val_regs.values())
+        .copied()
+        .collect();
+    for m in per_bb_intra_regs {
+        used.extend(m.values().copied());
+    }
+    let free: Vec<u8> = avail_pool
+        .iter()
+        .copied()
+        .filter(|r| !used.contains(r))
+        .collect();
+    if free.is_empty() || f.blocks.is_empty() {
+        return 0;
+    }
+
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let loops = cfg.natural_loops();
+    if loops.is_empty() {
+        return 0;
+    }
+    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
+    for lp in loops {
+        loop_bbs.extend(lp.body.iter().copied());
+    }
+
+    let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+    let mut written_slots: HashSet<SlotId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { slot, .. } => {
+                    escaped_slots.insert(*slot);
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    written_slots.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut bb0_vals: HashSet<ValueId> = HashSet::new();
+    for inst in &f.blocks[0].insts {
+        if let Some(d) = inst.dst()
+            && !matches!(inst, IrInst::Phi { .. })
+            && !cur_val_regs.contains_key(&d)
+            && !cur_consts.contains_key(&d)
+            && matches!(val_sizes.get(&d).copied().unwrap_or(4), 1 | 2 | 4)
+        {
+            bb0_vals.insert(d);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum Cand {
+        Slot(SlotId),
+        Val(ValueId),
+    }
+    let mut uses: HashMap<Cand, usize> = HashMap::new();
+    for bb in &f.blocks {
+        if !loop_bbs.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && (*slot as usize) < f.param_count
+                && !cur_slot_regs.contains_key(slot)
+                && !escaped_slots.contains(slot)
+                && !written_slots.contains(slot)
+                && matches!(type_size(program, &f.locals[*slot as usize].ty), 1 | 2 | 4)
+            {
+                *uses.entry(Cand::Slot(*slot)).or_default() += 1;
+            }
+            inst.for_each_use(|v| {
+                if bb0_vals.contains(&v) {
+                    *uses.entry(Cand::Val(v)).or_default() += 1;
+                }
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                if bb0_vals.contains(&v) =>
+            {
+                *uses.entry(Cand::Val(v)).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut cands: Vec<(usize, Cand)> = uses.into_iter().map(|(c, n)| (n, c)).collect();
+    if cands.is_empty() {
+        return 0;
+    }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut max_reg = 0u8;
+    for ((_, cand), reg) in cands.into_iter().zip(free) {
+        match cand {
+            Cand::Slot(slot) => {
+                cur_slot_regs.insert(slot, reg);
+            }
+            Cand::Val(vid) => {
+                cur_val_regs.insert(vid, reg);
+            }
+        }
+        max_reg = max_reg.max(reg);
+    }
+    max_reg
+}
+
+/// #486 / #488 / #489: Runs `promote_loop_spills` followed by `hoist_loop_consts` using
+/// remaining unused callee-saved registers in `avail_pool`, returning
+/// `(hoisted_consts, hoisted_vids, max_promoted_reg)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn promote_loop_spills_and_consts(
+    program: &IrProgram,
+    f: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    avail_pool: &[u8],
+    per_bb_intra_regs: &[HashMap<ValueId, u8>],
+    cur_consts: &mut HashMap<ValueId, (u64, u16)>,
+    cur_slot_regs: &mut HashMap<SlotId, u8>,
+    cur_val_regs: &mut HashMap<ValueId, u8>,
+) -> (Vec<(u8, u32)>, HashSet<ValueId>, u8) {
+    let spill_max = promote_loop_spills(
+        program,
+        f,
+        val_sizes,
+        avail_pool,
+        per_bb_intra_regs,
+        cur_consts,
+        cur_slot_regs,
+        cur_val_regs,
+    );
+    let used_after: HashSet<u8> = cur_slot_regs
+        .values()
+        .chain(cur_val_regs.values())
+        .copied()
+        .collect();
+    let (hoisted_consts, hoisted_vids) = hoist_loop_consts(
+        f,
+        avail_pool,
+        &used_after,
+        per_bb_intra_regs,
+        cur_consts,
+        cur_val_regs,
+    );
+    let mut max_reg = spill_max;
+    for &(r, _) in &hoisted_consts {
+        max_reg = max_reg.max(r);
+    }
+    (hoisted_consts, hoisted_vids, max_reg)
 }

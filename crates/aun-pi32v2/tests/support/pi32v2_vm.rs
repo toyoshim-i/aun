@@ -255,6 +255,11 @@ impl Pi32v2Vm {
     }
 
     fn exec_one(&mut self, ins: &str, pc: usize) -> usize {
+        if let Some((a, b)) = ins.split_once(" # ") {
+            let next_a = self.exec_one(a.trim(), pc);
+            assert_eq!(next_a, pc + 1, "parallel bundle cannot branch: `{ins}`");
+            return self.exec_one(b.trim(), pc);
+        }
         if ins == "rts" {
             return self.rets as usize;
         }
