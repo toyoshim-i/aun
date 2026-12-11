@@ -8,6 +8,27 @@ fn is_trivia(line: &LirLine) -> bool {
     )
 }
 
+fn compute_in_asm(lines: &[LirLine]) -> Vec<bool> {
+    let mut in_asm = vec![false; lines.len()];
+    let mut depth = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        match line.item {
+            LirItem::Region(LirRegion::AsmBegin) => {
+                depth += 1;
+                in_asm[i] = true;
+            }
+            LirItem::Region(LirRegion::AsmEnd) => {
+                in_asm[i] = true;
+                depth = depth.saturating_sub(1);
+            }
+            _ => {
+                in_asm[i] = depth > 0;
+            }
+        }
+    }
+    in_asm
+}
+
 fn is_unconditional_terminator(line: &LirLine) -> bool {
     if line.is_legacy_directive() {
         return true;
@@ -378,26 +399,34 @@ pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, 
         body_len: usize,
         has_fallthrough: bool,
     }
+    let in_asm = compute_in_asm(lines);
     let mut blocks: Vec<Block> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if let LirItem::Label(label) = &lines[i].item
+        if !in_asm[i]
+            && let LirItem::Label(label) = &lines[i].item
             && is_bb_label(label)
             && let Some((prefix, _)) = label.rsplit_once("_bb")
         {
             let previous = lines[..i].iter().rev().find(|line| !is_trivia(line));
             let mut k = i + 1;
             let mut body = Vec::new();
+            let mut hit_asm = false;
             while k < lines.len()
                 && !matches!(lines[k].item, LirItem::Label(_))
                 && !lines[k].is_legacy_directive()
             {
+                if in_asm[k] {
+                    hit_asm = true;
+                    break;
+                }
                 if let LirItem::Inst(inst) = &lines[k].item {
                     body.push(inst.clone());
                 }
                 k += 1;
             }
-            if body.last().is_some_and(is_merge_terminator)
+            if !hit_asm
+                && body.last().is_some_and(is_merge_terminator)
                 && !body.iter().any(|inst| matches!(inst, LirInst::Raw(_)))
             {
                 let norm_body = body
@@ -527,8 +556,12 @@ pub(super) fn deduplicate_identical_tail_regions(lines: &[LirLine]) -> (Vec<LirL
             _ => {}
         }
     }
+    let in_asm = compute_in_asm(lines);
     let mut regions: Vec<Region> = Vec::new();
     for start in 0..lines.len() {
+        if in_asm[start] {
+            continue;
+        }
         let LirItem::Label(entry) = &lines[start].item else {
             continue;
         };
@@ -544,7 +577,7 @@ pub(super) fn deduplicate_identical_tail_regions(lines: &[LirLine]) -> (Vec<LirL
         let mut inst_count = 0usize;
         let mut ended_ret = false;
         while k < lines.len() && inst_count <= 32 && labels.len() <= 5 {
-            if lines[k].is_legacy_directive() {
+            if lines[k].is_legacy_directive() || in_asm[k] {
                 break;
             }
             match &lines[k].item {
@@ -850,8 +883,9 @@ pub(super) fn sink_fallthrough_merge_tails(lines: &[LirLine]) -> (Vec<LirLine>, 
         let mut cur_insts: Vec<usize> = Vec::new();
         let mut cur_terminated = false;
 
+        let in_asm = compute_in_asm(&current);
         for (i, line) in current.iter().enumerate() {
-            if line.is_legacy_directive() {
+            if line.is_legacy_directive() || in_asm[i] {
                 cur_prefix = None;
                 cur_insts.clear();
                 cur_terminated = false;
@@ -998,27 +1032,39 @@ pub(super) fn merge_adjacent_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool
     let mut i = 0usize;
 
     while i < out.len() {
+        let in_asm = compute_in_asm(&out);
+        if in_asm[i] {
+            i += 1;
+            continue;
+        }
         let LirItem::Inst(LirInst::Ret(None)) = out[i].item else {
             i += 1;
             continue;
         };
         // Find immediately following label + instruction(s).
         let mut j = i + 1;
-        while j < out.len() && is_trivia(&out[j]) {
+        while j < out.len() && !in_asm[j] && is_trivia(&out[j]) {
             j += 1;
         }
-        if j >= out.len() || !matches!(out[j].item, LirItem::Label(_)) {
+        if j >= out.len() || in_asm[j] || !matches!(out[j].item, LirItem::Label(_)) {
             i += 1;
             continue;
         }
         let mut k = j + 1;
-        while k < out.len() && (is_trivia(&out[k]) || matches!(out[k].item, LirItem::Label(_))) {
+        while k < out.len()
+            && !in_asm[k]
+            && (is_trivia(&out[k]) || matches!(out[k].item, LirItem::Label(_)))
+        {
             k += 1;
         }
         // Collect `out[k..]` up to `Ret(None)`.
         let mut next_insts = Vec::new();
         let mut m = k;
         while m < out.len() {
+            if in_asm[m] {
+                next_insts.clear();
+                break;
+            }
             if is_trivia(&out[m]) {
                 m += 1;
                 continue;
@@ -1046,10 +1092,10 @@ pub(super) fn merge_adjacent_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool
         let mut p = i as isize;
         let mut ok = true;
         for expected in next_insts.iter().rev() {
-            while p >= 0 && is_trivia(&out[p as usize]) {
+            while p >= 0 && !in_asm[p as usize] && is_trivia(&out[p as usize]) {
                 p -= 1;
             }
-            if p < 0 {
+            if p < 0 || in_asm[p as usize] {
                 ok = false;
                 break;
             }
@@ -1294,5 +1340,23 @@ hud_bb21:
             rendered.contains("ret nz\nf_bb1:\n nop\n    ret c\nf_bb2:\n nop"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn issue487_merge_adjacent_ret_tails_preserves_asm_region() {
+        let source = "\
+; @aun:asm_begin
+__aun_asm_stub_0_Lstub:
+ ld a, 1
+ ret
+__aun_asm_stub_0_Lend:
+; @aun:asm_end
+ ret";
+        let (out, changed) = merge_adjacent_ret_tails(&lines(source));
+        assert!(
+            !changed,
+            "issue #487: must not modify ret inside asm region"
+        );
+        assert_eq!(text(out), source);
     }
 }
