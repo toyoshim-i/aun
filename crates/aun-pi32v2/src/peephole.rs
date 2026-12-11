@@ -23,7 +23,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass3 = peephole_loop_and_step(&pass2b);
     let pass3b = peephole_const_reg_tracking(&pass3);
     let pass4 = peephole_rotate_loops(&pass3b);
-    let pass5 = peephole_parallel_pack(&pass4);
+    let pass4b = peephole_djnz_loops(&pass4);
+    let pass5 = peephole_parallel_pack(&pass4b);
     enforce_ac79_mul64_erratum(&pass5)
 }
 
@@ -1428,6 +1429,130 @@ fn invert_cmp_op(op: &str) -> &'static str {
 enum PackKind {
     Alu,
     Mem,
+}
+
+/// #496: Converts rotated unused-counter loops:
+///   `rIdx = 0; .L_hdr: if (rIdx >= rEnd) goto .L_exit; .L_body: ... rIdx += 1; if (rIdx < rEnd) goto .L_body`
+/// into 1-instruction DJNZ countdown loops (`if (--rIdx != 0) goto .L_body`).
+fn peephole_djnz_loops(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut h = 0usize;
+    while h + 5 < lines.len() {
+        let Some(hdr_lbl) = lines[h].trim().strip_suffix(':') else {
+            h += 1;
+            continue;
+        };
+        if !hdr_lbl.starts_with(".L_") {
+            h += 1;
+            continue;
+        }
+        let Some((kw, r_idx, op, r_end, exit_lbl)) = parse_if_cmp_goto(lines[h + 1].trim()) else {
+            h += 1;
+            continue;
+        };
+        if kw != "if" || op != ">=" || !is_gpr(r_idx) || !is_gpr(r_end) || r_idx == r_end {
+            h += 1;
+            continue;
+        }
+        let Some(body_lbl) = lines[h + 2].trim().strip_suffix(':') else {
+            h += 1;
+            continue;
+        };
+        if !body_lbl.starts_with(".L_") {
+            h += 1;
+            continue;
+        }
+
+        // Scan single-BB body up to `rIdx += 1` + `if (rIdx < rEnd) goto .L_body`.
+        let expected_latch = format!("if ({r_idx} < {r_end}) goto {body_lbl}");
+        let expected_inc = format!("{r_idx} += 1");
+        let mut l_opt: Option<usize> = None;
+        let mut body_clean = true;
+        for (k, line) in lines.iter().enumerate().skip(h + 3) {
+            let kt = line.trim();
+            if kt == expected_latch {
+                l_opt = Some(k);
+                break;
+            }
+            if kt.ends_with(':')
+                || kt.starts_with("call ")
+                || kt.starts_with("goto ")
+                || kt.starts_with("if ")
+                || kt.starts_with("ifs ")
+                || kt == "rts"
+            {
+                body_clean = false;
+                break;
+            }
+            if kt == expected_inc
+                && lines.get(k + 1).map(|s| s.trim()) == Some(expected_latch.as_str())
+            {
+                continue;
+            }
+            if line_mentions_reg(kt, r_idx) || line_mentions_reg(kt, r_end) {
+                body_clean = false;
+                break;
+            }
+        }
+        let Some(l) = l_opt else {
+            h += 1;
+            continue;
+        };
+        if !body_clean || l < h + 4 || lines[l - 1].trim() != expected_inc {
+            h += 1;
+            continue;
+        }
+        // Only safe if `rIdx` is dead after the loop (e.g. scratch or exit doesn't read it).
+        let exit_idx_opt = lines
+            .iter()
+            .position(|s| s.trim().strip_suffix(':') == Some(exit_lbl));
+        let r_idx_dead = exit_idx_opt.is_some_and(|ei| is_reg_dead_after(&lines[ei + 1..], r_idx));
+        if !r_idx_dead {
+            h += 1;
+            continue;
+        }
+
+        // Find `rIdx = 0` in preheader.
+        let zero_pat = format!("{r_idx} = 0");
+        let mut zero_idx: Option<usize> = None;
+        for p in (h.saturating_sub(8)..h).rev() {
+            let pt = lines[p].trim();
+            if pt == zero_pat {
+                zero_idx = Some(p);
+                break;
+            }
+            if pt.ends_with(':')
+                || pt.starts_with("call ")
+                || pt.starts_with("goto ")
+                || pt.starts_with("if ")
+                || pt.starts_with("ifs ")
+                || line_mentions_reg(pt, r_idx)
+                || line_mentions_reg(pt, r_end)
+            {
+                break;
+            }
+        }
+        let Some(zi) = zero_idx else {
+            h += 1;
+            continue;
+        };
+
+        let r_idx_s = r_idx.to_string();
+        let r_end_s = r_end.to_string();
+        let exit_s = exit_lbl.to_string();
+        let body_s = body_lbl.to_string();
+        lines[zi] = format!("\t{r_idx_s} = {r_end_s}");
+        lines[h + 1] = format!("\tif ({r_idx_s} == 0) goto {exit_s}");
+        lines[l] = format!("\tif (--{r_idx_s} != 0) goto {body_s}");
+        lines.remove(l - 1);
+        h += 1;
+    }
+
+    let mut res = lines.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
 }
 
 /// #490: Conservative intra-BB dual-issue parallel instruction packer (`insnA # insnB`).

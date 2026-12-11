@@ -879,3 +879,351 @@ pub(crate) fn promote_loop_spills_and_consts(
     }
     (hoisted_consts, hoisted_vids, max_reg)
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum LoopPreloadSrc {
+    Slot(SlotId, u16, bool),
+    Val(ValueId, u16, bool),
+}
+
+pub(crate) struct PerLoopSpillPlan {
+    pub(crate) preheader_loads: HashMap<usize, Vec<(u8, LoopPreloadSrc)>>,
+    pub(crate) bb_slot_overrides: HashMap<usize, HashMap<SlotId, u8>>,
+    pub(crate) bb_val_overrides: HashMap<usize, HashMap<ValueId, u8>>,
+    pub(crate) max_reg: u8,
+}
+
+impl PerLoopSpillPlan {
+    pub(crate) fn apply_bb(
+        &self,
+        bi: usize,
+        slot_regs: &mut HashMap<SlotId, u8>,
+        val_regs: &mut HashMap<ValueId, u8>,
+    ) {
+        if let Some(sov) = self.bb_slot_overrides.get(&bi) {
+            slot_regs.extend(sov.iter().map(|(&s, &r)| (s, r)));
+        }
+        if let Some(vov) = self.bb_val_overrides.get(&bi) {
+            val_regs.extend(vov.iter().map(|(&v, &r)| (v, r)));
+        }
+    }
+
+    pub(crate) fn restore_bb(
+        &self,
+        bi: usize,
+        slot_regs: &mut HashMap<SlotId, u8>,
+        val_regs: &mut HashMap<ValueId, u8>,
+    ) {
+        if let Some(sov) = self.bb_slot_overrides.get(&bi) {
+            for s in sov.keys() {
+                slot_regs.remove(s);
+            }
+        }
+        if let Some(vov) = self.bb_val_overrides.get(&bi) {
+            for v in vov.keys() {
+                val_regs.remove(v);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_fn_total_uses(f: &IrFunction) -> HashMap<ValueId, usize> {
+    let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *total_uses.entry(v).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+    total_uses
+}
+
+/// #497: Hoists loop-invariant spilled reads (`LoadLocal` / outside-loop `ValueId`) into
+/// callee-saved registers (`r4..=r13`) that are provably dead across that specific loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hoist_per_loop_spills(
+    program: &IrProgram,
+    f: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    avail_pool: &[u8],
+    per_bb_intra_regs: &[HashMap<ValueId, u8>],
+    cur_consts: &HashMap<ValueId, (u64, u16)>,
+    cur_slot_regs: &HashMap<SlotId, u8>,
+    cur_val_regs: &HashMap<ValueId, u8>,
+) -> PerLoopSpillPlan {
+    let mut plan = PerLoopSpillPlan {
+        preheader_loads: HashMap::new(),
+        bb_slot_overrides: HashMap::new(),
+        bb_val_overrides: HashMap::new(),
+        max_reg: 0,
+    };
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let loops = cfg.natural_loops();
+    if loops.is_empty() || avail_pool.is_empty() || f.blocks.is_empty() {
+        return plan;
+    }
+
+    let n_bbs = f.blocks.len();
+    let bb_idx: HashMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let reg_bit = |r: u8| -> u16 {
+        if (4..=13).contains(&r) {
+            1u16 << (r - 4)
+        } else {
+            0
+        }
+    };
+
+    // 1. Compute 10-bit callee-saved register liveness across `f.blocks`.
+    let mut bb_use = vec![0u16; n_bbs];
+    let mut bb_def = vec![0u16; n_bbs];
+    let mut bb_intra = vec![0u16; n_bbs];
+    let mut phi_edge_uses: HashMap<(usize, usize), u16> = HashMap::new();
+    let mut phi_defs = vec![0u16; n_bbs];
+
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for &r in per_bb_intra_regs[bi].values() {
+            bb_intra[bi] |= reg_bit(r);
+        }
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, incoming, .. } = inst {
+                if let Some(&r) = cur_val_regs.get(dst) {
+                    phi_defs[bi] |= reg_bit(r);
+                }
+                for &(pred_id, v) in incoming {
+                    if let (Some(&pi), Some(&r)) = (bb_idx.get(&pred_id), cur_val_regs.get(&v)) {
+                        *phi_edge_uses.entry((pi, bi)).or_default() |= reg_bit(r);
+                    }
+                }
+                continue;
+            }
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(&r) = cur_slot_regs.get(slot)
+            {
+                let b = reg_bit(r);
+                if (bb_def[bi] & b) == 0 {
+                    bb_use[bi] |= b;
+                }
+            }
+            inst.for_each_use(|v| {
+                if let Some(&r) = cur_val_regs.get(&v) {
+                    let b = reg_bit(r);
+                    if (bb_def[bi] & b) == 0 {
+                        bb_use[bi] |= b;
+                    }
+                }
+            });
+            if let IrInst::StoreLocal { slot, .. } = inst
+                && let Some(&r) = cur_slot_regs.get(slot)
+            {
+                bb_def[bi] |= reg_bit(r);
+            }
+            if let Some(d) = inst.dst()
+                && let Some(&r) = cur_val_regs.get(&d)
+            {
+                bb_def[bi] |= reg_bit(r);
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                if let Some(&r) = cur_val_regs.get(&v) {
+                    let b = reg_bit(r);
+                    if (bb_def[bi] & b) == 0 {
+                        bb_use[bi] |= b;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut live_in = vec![0u16; n_bbs];
+    let mut live_out = vec![0u16; n_bbs];
+    loop {
+        let mut changed = false;
+        for bi in (0..n_bbs).rev() {
+            let mut new_out = 0u16;
+            for &succ_id in cfg.succs(f.blocks[bi].id) {
+                if let Some(&si) = bb_idx.get(&succ_id) {
+                    new_out |= live_in[si];
+                    if let Some(&pe) = phi_edge_uses.get(&(bi, si)) {
+                        new_out |= pe;
+                    }
+                }
+            }
+            if new_out != live_out[bi] {
+                live_out[bi] = new_out;
+                changed = true;
+            }
+            let new_in = bb_use[bi] | ((live_out[bi] & !bb_def[bi]) & !phi_defs[bi]);
+            if new_in != live_in[bi] {
+                live_in[bi] = new_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+    let mut val_def_bb: HashMap<ValueId, usize> = HashMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                escaped_slots.insert(*slot);
+            }
+            if let Some(d) = inst.dst() {
+                val_def_bb.insert(d, bi);
+            }
+        }
+    }
+
+    // 2. Process innermost single-preheader loops (disjoint loop bodies).
+    let mut claimed_bbs: HashSet<usize> = HashSet::new();
+    let mut sorted_loops: Vec<_> = loops.to_vec();
+    sorted_loops.sort_unstable_by_key(|lp| (lp.body.len(), lp.header));
+
+    for lp in sorted_loops {
+        let Some(&h_bi) = bb_idx.get(&lp.header) else {
+            continue;
+        };
+        let body_bis: Vec<usize> = lp
+            .body
+            .iter()
+            .filter_map(|id| bb_idx.get(id).copied())
+            .collect();
+        if body_bis.iter().any(|bi| claimed_bbs.contains(bi)) {
+            continue;
+        }
+        let preds_outside: Vec<usize> = cfg
+            .preds(lp.header)
+            .iter()
+            .filter_map(|p| bb_idx.get(p).copied())
+            .filter(|&pi| !lp.body.contains(&f.blocks[pi].id))
+            .collect();
+        if preds_outside.len() != 1 {
+            continue;
+        }
+        let pre_bi = preds_outside[0];
+        if !matches!(f.blocks[pre_bi].term, Terminator::Goto(t) if t == lp.header) {
+            continue;
+        }
+        if plan.preheader_loads.contains_key(&pre_bi) {
+            continue;
+        }
+
+        let mut busy_mask = live_in[h_bi];
+        for &bi in &body_bis {
+            busy_mask |= live_out[bi] | bb_def[bi] | bb_use[bi] | bb_intra[bi] | phi_defs[bi];
+        }
+        let free_in_loop: Vec<u8> = avail_pool
+            .iter()
+            .copied()
+            .filter(|&r| (busy_mask & reg_bit(r)) == 0)
+            .collect();
+        if free_in_loop.is_empty() {
+            continue;
+        }
+
+        let mut written_in_loop: HashSet<SlotId> = HashSet::new();
+        for &bi in &body_bis {
+            for inst in &f.blocks[bi].insts {
+                if let IrInst::StoreLocal { slot, .. } = inst {
+                    written_in_loop.insert(*slot);
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        enum Cand {
+            Slot(SlotId, u16, bool),
+            Val(ValueId, u16, bool),
+        }
+        let mut uses: HashMap<Cand, usize> = HashMap::new();
+        for &bi in &body_bis {
+            for inst in &f.blocks[bi].insts {
+                if let IrInst::LoadLocal { slot, ty, .. } = inst
+                    && !cur_slot_regs.contains_key(slot)
+                    && !escaped_slots.contains(slot)
+                    && !written_in_loop.contains(slot)
+                    && let sz = type_size(program, ty)
+                    && matches!(sz, 1 | 2 | 4)
+                {
+                    let signed = match ty {
+                        IrType::Int(it) => it.is_signed(),
+                        IrType::Fixed { base, .. } => base.is_signed(),
+                        _ => false,
+                    };
+                    *uses.entry(Cand::Slot(*slot, sz, signed)).or_default() += 1;
+                }
+                inst.for_each_use(|v| {
+                    if !cur_val_regs.contains_key(&v)
+                        && !cur_consts.contains_key(&v)
+                        && let Some(&def_bi) = val_def_bb.get(&v)
+                        && !body_bis.contains(&def_bi)
+                        && let sz = val_sizes.get(&v).copied().unwrap_or(4)
+                        && sz == 4
+                    {
+                        *uses.entry(Cand::Val(v, sz, false)).or_default() += 1;
+                    }
+                });
+            }
+        }
+
+        let mut cands: Vec<(usize, Cand)> = uses
+            .into_iter()
+            .filter(|&(c, cnt)| match c {
+                Cand::Slot(_, _, _) | Cand::Val(_, _, _) => cnt >= 1,
+            })
+            .map(|(c, cnt)| (cnt, c))
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut preloads = Vec::new();
+        let mut slot_ov = HashMap::new();
+        let mut val_ov = HashMap::new();
+        for ((_, cand), reg) in cands.into_iter().zip(free_in_loop) {
+            match cand {
+                Cand::Slot(slot, sz, signed) => {
+                    if slot_ov.contains_key(&slot) {
+                        continue;
+                    }
+                    slot_ov.insert(slot, reg);
+                    preloads.push((reg, LoopPreloadSrc::Slot(slot, sz, signed)));
+                }
+                Cand::Val(vid, sz, signed) => {
+                    val_ov.insert(vid, reg);
+                    preloads.push((reg, LoopPreloadSrc::Val(vid, sz, signed)));
+                }
+            }
+            plan.max_reg = plan.max_reg.max(reg);
+        }
+        if !preloads.is_empty() {
+            plan.preheader_loads.insert(pre_bi, preloads);
+            for &bi in &body_bis {
+                claimed_bbs.insert(bi);
+                if !slot_ov.is_empty() {
+                    plan.bb_slot_overrides.insert(bi, slot_ov.clone());
+                }
+                if !val_ov.is_empty() {
+                    plan.bb_val_overrides.insert(bi, val_ov.clone());
+                }
+            }
+        }
+    }
+
+    plan
+}

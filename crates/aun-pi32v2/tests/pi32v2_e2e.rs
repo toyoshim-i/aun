@@ -1640,3 +1640,77 @@ pub fn sum_u32_words(buf: &const [u32; 16], n: u32) -> u32 {
     assert_eq!(vm.call("mix_and_shift", &[ctx, buf, 4, 0x8000_0000]), 8);
     vm.call("rmw_at_offset_32", &[ctx, buf, 5]);
 }
+
+#[test]
+fn pi32v2_issues496_and_497_per_loop_spill_and_djnz() {
+    let src = r#"
+pub fn branch_loops(
+    mode: u32,
+    dst: &mut [i32; 32],
+    src_a: &const [i32; 32],
+    src_b: &const [i32; 32],
+    n: u32,
+    g0: i32,
+    g1: i32,
+    g2: i32,
+    g3: i32,
+    g4: i32,
+    g5: i32,
+) -> i32 {
+    let mut acc: i32 = 0;
+    if mode == 0 {
+        let mut i: u32 = 0;
+        while i < n {
+            let v: i32 = src_a[i] + g0 + g1 + g2;
+            dst[i] = v;
+            acc = acc + v;
+            i = i + 1;
+        }
+    } else {
+        let mut i: u32 = 0;
+        while i < n {
+            let v: i32 = src_b[i] + g3 + g4 + g5;
+            dst[i] = v;
+            acc = acc + v;
+            i = i + 1;
+        }
+    }
+    return acc;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert!(
+        out.asm_listing.contains("if (--r"),
+        "issue #496: expected 1-insn DJNZ loop latch `if (--rN != 0)`:\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let dst = vm.alloc_host_buf(&[0u8; 32 * 4]);
+    let mut a_bytes = Vec::new();
+    let mut b_bytes = Vec::new();
+    for i in 0..32i32 {
+        a_bytes.extend_from_slice(&i.to_le_bytes());
+        b_bytes.extend_from_slice(&(i * 2).to_le_bytes());
+    }
+    let sa = vm.alloc_host_buf(&a_bytes);
+    let sb = vm.alloc_host_buf(&b_bytes);
+    // mode=0, n=4: sum_{i=0..4} (i + 1 + 2 + 3) = (0+1+2+3) + 4*6 = 30
+    assert_eq!(
+        vm.call(
+            "branch_loops",
+            &[ctx, 0, dst, sa, sb, 4, 1, 2, 3, 10, 20, 30]
+        ) as i32,
+        30
+    );
+    // mode=1, n=4: sum_{i=0..4} (2i + 10 + 20 + 30) = 12 + 4*60 = 252
+    assert_eq!(
+        vm.call(
+            "branch_loops",
+            &[ctx, 1, dst, sa, sb, 4, 1, 2, 3, 10, 20, 30]
+        ) as i32,
+        252
+    );
+}

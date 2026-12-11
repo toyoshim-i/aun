@@ -1728,3 +1728,72 @@ pub(crate) fn collect_phi_copies(
     }
     map
 }
+
+impl CodegenPi32v2<'_> {
+    pub(crate) fn emit_div_fixed_helpers(&mut self) {
+        if self.helpers.need_div_fixed_u32 {
+            // 64-by-32 unsigned restoring division: r0 = ((u64::from(r0) << r2) / u64::from(r1)) as u32.
+            let _ = writeln!(self.asm, "\t.p2align\t1");
+            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_u32,@function");
+            let _ = writeln!(self.asm, "__aun_div_fixed_u32:");
+            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r7-r4}}");
+            // r4 = lo = r0 << r2, r5 = rem = (r0 >> (32 - r2)) % r1, r6 = divisor = r1, r7 = quot = 0
+            let _ = writeln!(self.asm, "\tr6 = r1");
+            let _ = writeln!(self.asm, "\tr4 = r0 << r2");
+            let _ = writeln!(self.asm, "\tr3 = 32");
+            let _ = writeln!(self.asm, "\tr3 = r3 - r2");
+            let _ = writeln!(self.asm, "\tr5 = r0 >> r3");
+            let _ = writeln!(self.asm, "\tr3 = r5 / r6 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r3 * r6");
+            let _ = writeln!(self.asm, "\tr5 = r5 - r3");
+            let _ = writeln!(self.asm, "\tr7 = 0");
+            let _ = writeln!(self.asm, "\tr2 = 32");
+            let _ = writeln!(self.asm, ".L_dfu_lp:");
+            let _ = writeln!(self.asm, "\tr3 = r5 >> 31");
+            let _ = writeln!(self.asm, "\tr5 = r5 << 1");
+            let _ = writeln!(self.asm, "\tr0 = r4 >> 31");
+            let _ = writeln!(self.asm, "\tr5 = r5 | r0");
+            let _ = writeln!(self.asm, "\tr4 = r4 << 1");
+            let _ = writeln!(self.asm, "\tr7 = r7 << 1");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_sub");
+            let _ = writeln!(self.asm, "\tif (r5 < r6) goto .L_dfu_next");
+            let _ = writeln!(self.asm, ".L_dfu_sub:");
+            let _ = writeln!(self.asm, "\tr5 = r5 - r6");
+            let _ = writeln!(self.asm, "\tr0 = 1");
+            let _ = writeln!(self.asm, "\tr7 = r7 | r0");
+            let _ = writeln!(self.asm, ".L_dfu_next:");
+            let _ = writeln!(self.asm, "\tif (--r2 != 0) goto .L_dfu_lp");
+            let _ = writeln!(self.asm, "\tr0 = r7");
+            let _ = writeln!(self.asm, "\t{{pc, r7-r4}} = [sp++]");
+            let _ = writeln!(
+                self.asm,
+                "\t.size\t__aun_div_fixed_u32, .-__aun_div_fixed_u32\n"
+            );
+        }
+        if self.helpers.need_div_fixed_s32 {
+            // 64-by-32 signed fixed-point division via __aun_div_fixed_u32.
+            let _ = writeln!(self.asm, "\t.p2align\t1");
+            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_s32,@function");
+            let _ = writeln!(self.asm, "__aun_div_fixed_s32:");
+            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r4}}");
+            let _ = writeln!(self.asm, "\tr4 = r0 ^ r1");
+            let _ = writeln!(self.asm, "\tr3 = 0");
+            let _ = writeln!(self.asm, "\tifs (r0 >= r3) goto .L_dfs_a");
+            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
+            let _ = writeln!(self.asm, ".L_dfs_a:");
+            let _ = writeln!(self.asm, "\tifs (r1 >= r3) goto .L_dfs_b");
+            let _ = writeln!(self.asm, "\tr1 = 0x0 - r1");
+            let _ = writeln!(self.asm, ".L_dfs_b:");
+            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_u32");
+            let _ = writeln!(self.asm, "\tr3 = 0");
+            let _ = writeln!(self.asm, "\tifs (r4 >= r3) goto .L_dfs_dn");
+            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
+            let _ = writeln!(self.asm, ".L_dfs_dn:");
+            let _ = writeln!(self.asm, "\t{{pc, r4}} = [sp++]");
+            let _ = writeln!(
+                self.asm,
+                "\t.size\t__aun_div_fixed_s32, .-__aun_div_fixed_s32\n"
+            );
+        }
+    }
+}

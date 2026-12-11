@@ -115,12 +115,12 @@ const PI32V2_CALLEE_POOL: [u8; 10] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /// Tracks which out-of-line 64-bit multiply-shift helpers are needed and whether
 /// any caller is in `.ram_text` (AC79 erratum mitigation).
 #[derive(Default)]
-struct HelperTracker {
+pub(crate) struct HelperTracker {
     need_mul64_shr_s: bool,
     need_mul64_shr_u: bool,
     need_mul64_trunc_s: bool,
-    need_div_fixed_u32: bool,
-    need_div_fixed_s32: bool,
+    pub(crate) need_div_fixed_u32: bool,
+    pub(crate) need_div_fixed_s32: bool,
     in_sram: bool,
 }
 
@@ -174,7 +174,7 @@ pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) opts: &'a CompileOptions,
     pub(crate) asm: String,
     lbl_counter: u32,
-    helpers: HelperTracker,
+    pub(crate) helpers: HelperTracker,
     /// Cross-block register allocation for the currently emitted function.
     pub(crate) cur_slot_regs: HashMap<SlotId, u8>,
     pub(crate) cur_val_regs: HashMap<ValueId, u8>,
@@ -863,22 +863,24 @@ impl<'a> CodegenPi32v2<'a> {
                 &mut self.cur_slot_regs,
                 &mut self.cur_val_regs,
             );
+        let loop_plan = crate::regalloc::hoist_per_loop_spills(
+            self.program,
+            f,
+            &fn_val_sizes,
+            &avail_pool,
+            &per_bb_intra_regs,
+            &self.cur_consts,
+            &self.cur_slot_regs,
+            &self.cur_val_regs,
+        );
         self.cur_hoisted_consts = hoisted_vids;
-        max_saved_reg = max_saved_reg.max(intra_max_callee).max(promo_max);
+        max_saved_reg = max_saved_reg
+            .max(intra_max_callee)
+            .max(promo_max)
+            .max(loop_plan.max_reg);
         self.cur_num_callee_regs = max_saved_reg.saturating_sub(3);
         let phi_copies = crate::select_fuse::collect_phi_copies(self.program, f);
-        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
-            }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *total_uses.entry(v).or_default() += 1;
-                }
-                _ => {}
-            }
-        }
+        let total_uses = crate::regalloc::collect_fn_total_uses(f);
 
         self.emit_section_for_space(space);
         let _ = writeln!(self.asm, "\t.p2align\t1");
@@ -920,6 +922,7 @@ impl<'a> CodegenPi32v2<'a> {
             for (&vid, &reg) in intra_regs {
                 self.cur_val_regs.insert(vid, reg);
             }
+            loop_plan.apply_bb(bi, &mut self.cur_slot_regs, &mut self.cur_val_regs);
             let (le16_skip, le16_emit) = crate::regalloc::detect_le16_loads(
                 self.program,
                 self.layout,
@@ -1237,10 +1240,23 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_inst(fid, &bb.insts[ii])?;
                 ii += 1;
             }
+            if let Some(preloads) = loop_plan.preheader_loads.get(&bi) {
+                for &(reg, src) in preloads {
+                    match src {
+                        crate::regalloc::LoopPreloadSrc::Slot(s, sz, signed) => {
+                            self.emit_load_slot(reg, fid, s, sz, signed);
+                        }
+                        crate::regalloc::LoopPreloadSrc::Val(v, sz, signed) => {
+                            self.emit_load_val(reg, fid, v, sz, signed);
+                        }
+                    }
+                }
+            }
             self.emit_terminator(fid, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp)?;
             for &vid in intra_regs.keys() {
                 self.cur_val_regs.remove(&vid);
             }
+            loop_plan.restore_bb(bi, &mut self.cur_slot_regs, &mut self.cur_val_regs);
         }
 
         let _ = writeln!(self.asm, "\t.size\t{lbl}, .-{lbl}\n");
@@ -2414,70 +2430,7 @@ impl<'a> CodegenPi32v2<'a> {
                 "\t.size\t__aun_mul64_trunc_s, .-__aun_mul64_trunc_s\n"
             );
         }
-        if self.helpers.need_div_fixed_u32 {
-            // 64-by-32 unsigned restoring division: r0 = ((u64::from(r0) << r2) / u64::from(r1)) as u32.
-            let _ = writeln!(self.asm, "\t.p2align\t1");
-            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_u32,@function");
-            let _ = writeln!(self.asm, "__aun_div_fixed_u32:");
-            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r7-r4}}");
-            // r4 = lo = r0 << r2, r5 = rem = (r0 >> (32 - r2)) % r1, r6 = divisor = r1, r7 = quot = 0
-            let _ = writeln!(self.asm, "\tr6 = r1");
-            let _ = writeln!(self.asm, "\tr4 = r0 << r2");
-            let _ = writeln!(self.asm, "\tr3 = 32");
-            let _ = writeln!(self.asm, "\tr3 = r3 - r2");
-            let _ = writeln!(self.asm, "\tr5 = r0 >> r3");
-            let _ = writeln!(self.asm, "\tr3 = r5 / r6 (u)");
-            let _ = writeln!(self.asm, "\tr3 = r3 * r6");
-            let _ = writeln!(self.asm, "\tr5 = r5 - r3");
-            let _ = writeln!(self.asm, "\tr7 = 0");
-            let _ = writeln!(self.asm, "\tr2 = 32");
-            let _ = writeln!(self.asm, ".L_dfu_lp:");
-            let _ = writeln!(self.asm, "\tr3 = r5 >> 31");
-            let _ = writeln!(self.asm, "\tr5 = r5 << 1");
-            let _ = writeln!(self.asm, "\tr0 = r4 >> 31");
-            let _ = writeln!(self.asm, "\tr5 = r5 | r0");
-            let _ = writeln!(self.asm, "\tr4 = r4 << 1");
-            let _ = writeln!(self.asm, "\tr7 = r7 << 1");
-            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_sub");
-            let _ = writeln!(self.asm, "\tif (r5 < r6) goto .L_dfu_next");
-            let _ = writeln!(self.asm, ".L_dfu_sub:");
-            let _ = writeln!(self.asm, "\tr5 = r5 - r6");
-            let _ = writeln!(self.asm, "\tr0 = 1");
-            let _ = writeln!(self.asm, "\tr7 = r7 | r0");
-            let _ = writeln!(self.asm, ".L_dfu_next:");
-            let _ = writeln!(self.asm, "\tif (--r2 != 0) goto .L_dfu_lp");
-            let _ = writeln!(self.asm, "\tr0 = r7");
-            let _ = writeln!(self.asm, "\t{{pc, r7-r4}} = [sp++]");
-            let _ = writeln!(
-                self.asm,
-                "\t.size\t__aun_div_fixed_u32, .-__aun_div_fixed_u32\n"
-            );
-        }
-        if self.helpers.need_div_fixed_s32 {
-            // 64-by-32 signed fixed-point division via __aun_div_fixed_u32.
-            let _ = writeln!(self.asm, "\t.p2align\t1");
-            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_s32,@function");
-            let _ = writeln!(self.asm, "__aun_div_fixed_s32:");
-            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r4}}");
-            let _ = writeln!(self.asm, "\tr4 = r0 ^ r1");
-            let _ = writeln!(self.asm, "\tr3 = 0");
-            let _ = writeln!(self.asm, "\tifs (r0 >= r3) goto .L_dfs_a");
-            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
-            let _ = writeln!(self.asm, ".L_dfs_a:");
-            let _ = writeln!(self.asm, "\tifs (r1 >= r3) goto .L_dfs_b");
-            let _ = writeln!(self.asm, "\tr1 = 0x0 - r1");
-            let _ = writeln!(self.asm, ".L_dfs_b:");
-            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_u32");
-            let _ = writeln!(self.asm, "\tr3 = 0");
-            let _ = writeln!(self.asm, "\tifs (r4 >= r3) goto .L_dfs_dn");
-            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
-            let _ = writeln!(self.asm, ".L_dfs_dn:");
-            let _ = writeln!(self.asm, "\t{{pc, r4}} = [sp++]");
-            let _ = writeln!(
-                self.asm,
-                "\t.size\t__aun_div_fixed_s32, .-__aun_div_fixed_s32\n"
-            );
-        }
+        self.emit_div_fixed_helpers();
     }
 }
 
