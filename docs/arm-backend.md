@@ -14,6 +14,7 @@ category: guide
 - **Little-Endian & 32-Bit Addresses**: `DataLayout { pointer_bytes: 4, slice_bytes: 8 }`. `space` ranges and `@ 0xXXXXXXXX` fixed MMIO addresses accept full 32-bit values (e.g. `0x1000_0000` XIP Flash, `0x2000_0000` SRAM, `0x2008_0000` RP2350 ScratchX, `0xD000_0000` SIO).
 - **Uchiguri Static State Frames via `r9`**: Rather than switching to SP-relative stack frames, `aun-arm` pins `r9` (Static Base) to the static state-frame base (for example RP2350 `ScratchX @ 0x2008_0000`). Function locals, parameters, and state-machine slots live in non-overlapping *Uchiguri* offsets accessed in a single cycle via `ldr/str [r9, #imm12]` across a 4 KiB window. Hardware `sp` is reserved strictly for exception stacking and `#[reentrant]` functions.
 - **Thumb-2 Encoding without Literal Pools**: 32-bit constants and addresses are materialized via `movw`/`movt`, eliminating literal pools and constant-island alignment constraints. Hardware 32-bit `mul` and `udiv`/`sdiv` are emitted natively; `bcd<N>` uses portable IR lowering.
+- **Q16 × i16 DSP Multiplies**: `fixed<i32, 16>` multiplies with one operand known to be 16-bit lower to 1-cycle `smulwb` (and `acc +% ...` to `smlawb`). The plain-integer form `((x as i32) *% g) >> 16` (with `x` an `i8`/`u8`/`i16`) lowers the same way only when VRP proves the 32-bit product cannot wrap, e.g. via a range annotation on `g` (`let g: i32 in 0..=65536 = G as! _;`, a ranged parameter, or `assert!`). Without a range, the wrapping semantics are kept (`mul` + `asr`).
 
 ## 2. XIP Flash + SRAM-Resident Code (`VMA != LMA`)
 

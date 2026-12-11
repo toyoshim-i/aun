@@ -469,6 +469,16 @@ fn refine_after_assert(
 /// will execute. Never enable this merely because an `Assert` exists in MIR:
 /// some backends strip these instructions in release builds.
 pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> bool {
+    vrp_with_options(func, assertions_enabled, false)
+}
+
+/// [`vrp_with_assertions`] plus target-gated rewrites (see
+/// [`crate::opt::OptConfig::fold_narrow_mul_shr16`]).
+pub fn vrp_with_options(
+    func: &mut IrFunction,
+    assertions_enabled: bool,
+    fold_narrow_mul_shr16: bool,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -680,6 +690,44 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
         }
     }
 
+    // `(a *% b) >> 16` candidates: single-use wrapping `i32` multiplies and `i32` values
+    // sign-extended from a narrow (<= 16-bit) integer.
+    let mut mul_defs: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut narrow16: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    if fold_narrow_mul_shr16 {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| *use_counts.entry(v).or_default() += 1);
+                match inst {
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Mul,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(IntType::I32),
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        mul_defs.insert(*dst, (*lhs, *rhs));
+                    }
+                    IrInst::Cast {
+                        dst,
+                        from_ty: IrType::Int(IntType::I16 | IntType::I8 | IntType::U8),
+                        to_ty: IrType::Int(IntType::I32),
+                        ..
+                    } => {
+                        narrow16.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+                *use_counts.entry(v).or_default() += 1;
+            }
+        }
+    }
+
     let mut next_val = func.next_val;
     let u8_ty = IrType::Int(IntType::U8);
     let u16_ty = IrType::Int(IntType::U16);
@@ -778,6 +826,39 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                     rhs,
                     site_id,
                 } => {
+                    // `(a *% b) >> 16` with `a` or `b` sign-extended from <= 16 bits and the
+                    // exact product proven to fit in `i32`: identical to the exact
+                    // `fixed<i32, 16>` multiply, which the target lowers to a 32x16
+                    // multiply-high (`smulwb`).
+                    if fold_narrow_mul_shr16
+                        && *op == IrBinOp::Shr
+                        && *ty == IrType::Int(IntType::I32)
+                        && env.get(rhs) == Some(&Interval::const_val(16))
+                        && use_counts.get(lhs).copied() == Some(1)
+                        && let Some(&(a, b)) = mul_defs.get(lhs)
+                        && (narrow16.contains(&a) || narrow16.contains(&b))
+                        && let (Some(&ia), Some(&ib)) = (env.get(&a), env.get(&b))
+                        && [ia.lo * ib.lo, ia.lo * ib.hi, ia.hi * ib.lo, ia.hi * ib.hi]
+                            .iter()
+                            .all(|p| (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(p))
+                    {
+                        let (d, sid) = (*dst, *site_id);
+                        inst = IrInst::BinOp {
+                            dst: d,
+                            op: IrBinOp::Mul,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Fixed {
+                                base: IntType::I32,
+                                frac_bits: 16,
+                            },
+                            lhs: a,
+                            rhs: b,
+                            site_id: sid,
+                        };
+                        changed = true;
+                        new_insts.push(inst);
+                        continue;
+                    }
                     if invert_cmp(*op).is_some()
                         && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
                         && let Some(b) = eval_cmp_interval(*op, l, r)

@@ -130,6 +130,11 @@ pub struct OptConfig {
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
     pub unroll_small_loops: bool,
+    /// Let VRP rewrite `(a *% b) >> 16` on `i32` into the exact `fixed<i32, 16>` multiply when
+    /// one operand is a sign-extended narrow value and the operand ranges prove the 32-bit
+    /// product cannot overflow (both forms then agree). Only for targets with a cheap exact
+    /// 32x16 multiply-high (Cortex-M33 `smulwb` / `smlawb`).
+    pub fold_narrow_mul_shr16: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -149,6 +154,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -167,6 +173,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -185,6 +192,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -203,6 +211,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -222,6 +231,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -241,6 +251,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -260,6 +271,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -279,6 +291,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            fold_narrow_mul_shr16: true,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -297,6 +310,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -315,6 +329,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -333,6 +348,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            fold_narrow_mul_shr16: false,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -668,7 +684,8 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     for _ in 0..4 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
-        changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
+        changed |=
+            crate::vrp::vrp_with_options(func, cfg.assertions_enabled, cfg.fold_narrow_mul_shr16);
         changed |= thread_phi_branches(func);
         changed |= fold_bool_select_diamonds(func);
         changed |= narrow_index_addr_u8_casts(func);
