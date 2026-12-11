@@ -1756,11 +1756,35 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                 _ => None,
                             });
                     if let Some((cmp_ii, limit_v)) = cmp_match {
-                        let iv_other_use = func.blocks[hdr_idx]
-                            .insts
-                            .iter()
-                            .enumerate()
-                            .any(|(i, inst)| i != cmp_ii && inst.uses_val(iv_v));
+                        // The latch increment `iv_next = iv_v + 1` may reuse the header's load
+                        // instead of reloading the slot. It dies with the dropped IV store, but
+                        // every other use of `iv_v` anywhere must block the rewrite (#500 found
+                        // a `Checked` increment left reading the removed load).
+                        let step_def = iv_candidates.get(&g.iv_slot).map(|c| c.step_val);
+                        let is_iv_increment = |inst: &IrInst| {
+                            matches!(inst, IrInst::BinOp { dst, op: IrBinOp::Add, lhs, .. }
+                                if Some(*dst) == step_def && *lhs == iv_v)
+                        };
+                        let mut iv_increment: Option<(usize, usize)> = None;
+                        let mut iv_other_use = false;
+                        for (bi, bb) in func.blocks.iter().enumerate() {
+                            for (i, inst) in bb.insts.iter().enumerate() {
+                                if (bi == hdr_idx && i == cmp_ii) || !inst.uses_val(iv_v) {
+                                    continue;
+                                }
+                                if iv_increment.is_none() && is_iv_increment(inst) {
+                                    iv_increment = Some((bi, i));
+                                } else {
+                                    iv_other_use = true;
+                                }
+                            }
+                            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } =
+                                bb.term
+                                && v == iv_v
+                            {
+                                iv_other_use = true;
+                            }
+                        }
                         // Check that `limit_v` is loop-invariant (defined outside `body` dominating
                         // `preheader_id`, or a pure `ConstInt` / unmodified `LoadLocal` in `header`).
                         let pre_limit_inst: Option<Option<IrInst>> =
@@ -1874,6 +1898,13 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                 rhs: end_ptr,
                                 site_id: 0,
                             };
+                            // `iv < limit` held on entry to the body, so `iv + 1` cannot
+                            // overflow: let the dead increment go with the dropped IV store.
+                            if let Some((bi, i)) = iv_increment
+                                && let IrInst::BinOp { mode, .. } = &mut func.blocks[bi].insts[i]
+                            {
+                                *mode = ArithMode::Wrapping;
+                            }
                             dead_u8_ivs.insert(g.iv_slot);
                         }
                     }
