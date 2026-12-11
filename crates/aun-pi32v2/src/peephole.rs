@@ -811,66 +811,87 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
             }
         }
 
-        // #476 / #484 / #485: Track which `ssa_offs` are ever read in any BB before being
-        // written in that same BB (`read_without_def`). Any `off` in `ssa_offs` that is NEVER
-        // read before being written in any BB is never live across BB boundaries, so it is
-        // dead at every BB exit (including inside loops!).
-        let mut bb_def_width: HashMap<(usize, u32), u8> = HashMap::new();
-        let mut any_read_without_def: HashSet<u32> = HashSet::new();
+        // #476 / #484 / #485 / #512: a byte of an SSA slot that no BB reads before defining
+        // it in that same BB is dead on entry to every BB, hence dead at every BB exit
+        // (including inside loops). Tracked per byte so a wide read covers narrower slots, and
+        // a store inside an `if`/`ifs (..) { .. }` body is not a definite def.
+        let mut bb_def: HashSet<(usize, u32)> = HashSet::new();
+        let mut read_without_def: HashSet<u32> = HashSet::new();
+        let mut unknown_read = false;
         let mut cur_bb_id = 0usize;
+        let mut fwd_pred_depth = 0usize;
         for (idx, &line) in lines[start..end].iter().enumerate() {
             let t = line.trim();
             if t.ends_with(':') {
                 cur_bb_id += 1;
+                fwd_pred_depth = 0;
                 continue;
             }
-            if let Some((lhs, rhs)) = t.split_once(" = ") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                if let Some(off) = parse_r15_imm_word(rhs)
-                    && ssa_offs.contains(&off)
-                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < 4
-                {
-                    any_read_without_def.insert(off);
-                } else if let Some((rw, off)) = parse_r15_imm_subword_rhs(rhs)
-                    && ssa_offs.contains(&off)
-                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < rw
-                {
-                    any_read_without_def.insert(off);
-                } else if let Some((_, rw, _)) = parse_r15_r14_load(t)
-                    && let Some((_, off)) = r14_at[idx]
-                    && ssa_offs.contains(&off)
-                    && bb_def_width.get(&(cur_bb_id, off)).copied().unwrap_or(0) < rw
-                {
-                    any_read_without_def.insert(off);
+            if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+                fwd_pred_depth += 1;
+                continue;
+            }
+            if t == "}" {
+                fwd_pred_depth = fwd_pred_depth.saturating_sub(1);
+                continue;
+            }
+            let Some((lhs, rhs)) = t.split_once(" = ") else {
+                continue;
+            };
+            let (lhs, rhs) = (lhs.trim(), rhs.trim());
+            let read = if let Some(off) = parse_r15_imm_word(rhs) {
+                Some((off, 4))
+            } else if let Some((w, off)) = parse_r15_imm_subword_rhs(rhs) {
+                Some((off, u32::from(w)))
+            } else if let Some((_, w, _)) = parse_r15_r14_load(t) {
+                match r14_at[idx] {
+                    Some((_, off)) => Some((off, u32::from(w))),
+                    None => {
+                        unknown_read = true;
+                        None
+                    }
                 }
-
-                if let Some(off) = parse_r15_imm_word(lhs)
-                    && ssa_offs.contains(&off)
-                {
-                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
-                    *e = (*e).max(4);
-                } else if let Some((ww, off)) = parse_r15_imm_subword(lhs)
-                    && ssa_offs.contains(&off)
-                {
-                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
-                    *e = (*e).max(ww);
-                } else if let Some(ww) = parse_r15_r14_store_width(lhs)
-                    && let Some((_, off)) = r14_at[idx]
-                    && ssa_offs.contains(&off)
-                {
-                    let e = bb_def_width.entry((cur_bb_id, off)).or_insert(0);
-                    *e = (*e).max(ww);
+            } else {
+                None
+            };
+            if let Some((off, w)) = read {
+                for b in off..off + w {
+                    if !bb_def.contains(&(cur_bb_id, b)) {
+                        read_without_def.insert(b);
+                    }
+                }
+            }
+            if fwd_pred_depth > 0 {
+                continue;
+            }
+            let def = if let Some(off) = parse_r15_imm_word(lhs) {
+                Some((off, 4))
+            } else if let Some((w, off)) = parse_r15_imm_subword(lhs) {
+                Some((off, u32::from(w)))
+            } else {
+                parse_r15_r14_store_width(lhs)
+                    .and_then(|w| r14_at[idx].map(|(_, off)| (off, u32::from(w))))
+            };
+            if let Some((off, w)) = def
+                && ssa_offs.contains(&off)
+            {
+                for b in off..off + w {
+                    bb_def.insert((cur_bb_id, b));
                 }
             }
         }
-        let bb_dead_at_exit: HashSet<(usize, u32)> = bb_def_width
-            .keys()
-            .copied()
-            .filter(|&(_, off)| !any_read_without_def.contains(&off))
-            .collect();
+        let mut exit_dead: HashMap<usize, HashSet<u32>> = HashMap::new();
+        if !unknown_read {
+            for &(bb, b) in &bb_def {
+                if !read_without_def.contains(&b) {
+                    exit_dead.entry(bb).or_default().insert(b);
+                }
+            }
+        }
+        let no_dead: HashSet<u32> = HashSet::new();
 
         let mut killed_bytes: HashSet<u32> = HashSet::new();
+        let mut pred_depth = 0usize;
         let mut rev_bb_id = cur_bb_id;
         for idx in (start..end).rev() {
             if drop[idx] {
@@ -881,8 +902,10 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 continue;
             }
             if t.ends_with(':') {
-                killed_bytes.clear();
+                // The line above falls through into this label: a BB exit of the previous BB.
                 rev_bb_id = rev_bb_id.saturating_sub(1);
+                killed_bytes = exit_dead.get(&rev_bb_id).cloned().unwrap_or_default();
+                pred_depth = 0;
                 continue;
             }
             if t == "rts" || t.starts_with("{pc") {
@@ -894,21 +917,26 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 }
                 continue;
             }
-            if t.starts_with("call ")
-                || t.starts_with("goto ")
-                || t.starts_with("if ")
-                || t.starts_with("ifs ")
-                || t == "}"
-                || t.starts_with('.')
-            {
-                killed_bytes.clear();
-                for &(b_id, off) in &bb_dead_at_exit {
-                    if b_id == rev_bb_id {
-                        for b in 0..4 {
-                            killed_bytes.insert(off + b);
-                        }
-                    }
-                }
+            // Bytes this BB defines that are dead on entry to every BB.
+            let bb_exit_dead = exit_dead.get(&rev_bb_id).unwrap_or(&no_dead);
+            // #512: stores inside an `if`/`ifs (..) { ... }` body may not execute, so they
+            // never kill.
+            if t == "}" {
+                pred_depth += 1;
+                continue;
+            }
+            if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+                pred_depth = pred_depth.saturating_sub(1);
+                continue;
+            }
+            if (t.starts_with("goto ") && pred_depth == 0) || t.starts_with('.') {
+                killed_bytes = bb_exit_dead.clone();
+                continue;
+            }
+            // #512: a conditional branch or call keeps the fallthrough path live, so a
+            // byte stays killed only if it is also dead on the other path.
+            if t.starts_with("call ") || t.starts_with("if ") || t.starts_with("goto ") {
+                killed_bytes.retain(|b| bb_exit_dead.contains(b));
                 continue;
             }
             if let Some((lhs, rhs)) = t.split_once(" = ") {
@@ -944,7 +972,7 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 {
                     if (0..4).all(|b| killed_bytes.contains(&(off + b))) {
                         drop[idx] = true;
-                    } else {
+                    } else if pred_depth == 0 {
                         for b in 0..4 {
                             killed_bytes.insert(off + b);
                         }
@@ -957,7 +985,7 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                 {
                     if (0..u32::from(w)).all(|b| killed_bytes.contains(&(off + b))) {
                         drop[idx] = true;
-                    } else {
+                    } else if pred_depth == 0 {
                         for b in 0..u32::from(w) {
                             killed_bytes.insert(off + b);
                         }
@@ -974,7 +1002,7 @@ fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32
                         if r14_idx + 1 == idx {
                             drop[r14_idx] = true;
                         }
-                    } else {
+                    } else if pred_depth == 0 {
                         for b in 0..u32::from(w) {
                             killed_bytes.insert(off + b);
                         }
@@ -2421,6 +2449,46 @@ __aun_fn_0_pack:
         assert!(
             !out.contains("[r3+4] # r6"),
             "#490: must never pack two memory ops:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue512_keeps_reused_slot_store_read_after_conditional_branch() {
+        let asm = "\
+f:
+\t[r15+192] = r0
+\tr14 = 0
+\tifs (r0 < r1) {
+\t\t[r15+196] = r1
+\t}
+\tr0 += -1
+\t[r15+192] = r0
+\tif (r2 == 0) goto .L_fl
+\tr0 = [r15+192]
+\tcall g
+\tr1 = [r15+196]
+\tgoto .L_dn
+.L_fl:
+\t[r15+196] = r3
+\tr1 = [r15+196]
+.L_dn:
+\trts
+";
+        let offs = HashMap::from([("f".to_string(), HashSet::from([192u32, 196]))]);
+        let out = peephole_dead_ssa_stores(asm, &offs);
+        assert_eq!(
+            out.matches("[r15+192] = r0").count(),
+            1,
+            "#512: only the first (overwritten) store is dead:\n{out}"
+        );
+        let second = out.find("r0 += -1").unwrap();
+        assert!(
+            out[second..].contains("[r15+192] = r0"),
+            "#512: the store read on the fallthrough path must stay:\n{out}"
+        );
+        assert!(
+            out.contains("\t\t[r15+196] = r1"),
+            "#512: a predicated store read after a call must stay:\n{out}"
         );
     }
 }
