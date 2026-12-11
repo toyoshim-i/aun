@@ -29,6 +29,18 @@ pub(super) fn optimize_z80_size_peepholes_ext2(buf: &LineBuffer) -> (LineBuffer,
     (LineBuffer::from(LirLine::parse_legacy_lines(&lines)), true)
 }
 
+/// #504: steps `ld hl, BASE + N` to an adjacent address via `inc hl` / `dec hl`. This hides
+/// the address from the RAM-slot passes in the fixed-point loop (dead-store elimination and
+/// spill promotion see only direct `(ADDR)` / `ld rr, ADDR` references), so it runs once,
+/// after that loop has converged.
+pub(super) fn fold_adjacent_hl_sym_addrs_final(buf: &LineBuffer) -> LineBuffer {
+    let mut lines: Vec<String> = LirLine::into_legacy_lines(buf.iter().cloned().collect());
+    if !fold_adjacent_hl_sym_addr(&mut lines) {
+        return LineBuffer::from(buf.to_vec());
+    }
+    LineBuffer::from(LirLine::parse_legacy_lines(&lines))
+}
+
 fn optimize_lines(lines: &mut Vec<String>) -> bool {
     let mut any_changed = false;
 
@@ -51,9 +63,6 @@ fn optimize_lines(lines: &mut Vec<String>) -> bool {
         any_changed = true;
     }
     if fold_hoist_hl_test_and_set(lines) {
-        any_changed = true;
-    }
-    if fold_adjacent_hl_sym_addr(lines) {
         any_changed = true;
     }
     if fold_dead_xor_a_and_ex_de_hl_call(lines) {
@@ -1281,12 +1290,13 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::optimize_lines;
+    use super::{fold_adjacent_hl_sym_addr, optimize_lines};
 
     fn optimize_str(asm: &str) -> (String, bool) {
         let mut lines: Vec<String> = asm.lines().map(String::from).collect();
         let changed = optimize_lines(&mut lines);
-        (lines.join("\n"), changed)
+        let changed_final = fold_adjacent_hl_sym_addr(&mut lines);
+        (lines.join("\n"), changed || changed_final)
     }
 
     #[test]
