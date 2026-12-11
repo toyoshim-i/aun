@@ -27,13 +27,53 @@ fn parse_imm_u32(s: &str) -> Option<u32> {
 
 /// Returns `true` if `reg` is guaranteed dead immediately after `lines[after_idx]`:
 /// either `reg == overwritten_reg`, or `reg` is overwritten before being read in the same BB.
-fn is_reg_dead_after(lines: &[String], after_idx: usize, reg: &str, overwritten_reg: &str) -> bool {
+pub(crate) fn is_reg_dead_after(
+    lines: &[String],
+    after_idx: usize,
+    reg: &str,
+    overwritten_reg: &str,
+) -> bool {
     if reg == overwritten_reg {
         return true;
     }
+    let mut it_rem = 0usize;
+    let mut it_writes = 0usize;
+    let mut it_len = 0usize;
+    let mut it_full = false;
     for line in lines.iter().skip(after_idx + 1) {
         let t = line.trim();
         if t.is_empty() || t.starts_with('@') || t.starts_with('.') {
+            continue;
+        }
+        // Predicated instructions inside an IT block (#502): reading `reg` keeps it live; a
+        // conditional write only kills it when every arm of an `ite` writes it.
+        if it_rem > 0 {
+            it_rem -= 1;
+            let rest = t.split_once(' ').map_or("", |(_, r)| r.trim());
+            let (dst, srcs) = rest.split_once(',').unwrap_or((rest, ""));
+            if mentions_reg(srcs, reg) {
+                return false;
+            }
+            if dst.trim() == reg {
+                it_writes += 1;
+            } else if mentions_reg(dst, reg) {
+                return false;
+            }
+            if it_rem == 0 && it_full && it_writes == it_len {
+                return true;
+            }
+            continue;
+        }
+        if let Some(mask) = t.strip_prefix("it")
+            && let Some((m, _)) = mask.split_once(' ')
+            && m.len() <= 3
+            && m.bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_rem = m.len() + 1;
+            it_len = it_rem;
+            it_writes = 0;
+            // Both condition arms are covered only when the block has a `t` and an `e` slot.
+            it_full = m.contains('e');
             continue;
         }
         if t.ends_with(':') {

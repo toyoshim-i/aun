@@ -412,6 +412,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         while fn_end < lines.len() && !lines[fn_end].starts_with("// fn ") {
             fn_end += 1;
         }
+        collapse_it_add_with_carry_cfg(&mut lines, fn_start, fn_end);
         demote_short_loop_cs_temps_cfg(&mut lines, fn_start, fn_end);
         hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end);
         fn_start = fn_end;
@@ -445,6 +446,227 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         }
     }
     out
+}
+
+/// Mnemonics that never read or write CPSR flags (as printed by this backend; `s`-suffixed
+/// forms are separate mnemonics).
+fn is_flag_neutral_mn(mn: &str) -> bool {
+    matches!(
+        mn,
+        "ldr"
+            | "ldrh"
+            | "ldrsh"
+            | "ldrb"
+            | "ldrsb"
+            | "str"
+            | "strh"
+            | "strb"
+            | "add"
+            | "sub"
+            | "mov"
+            | "lsl"
+            | "lsr"
+            | "asr"
+            | "and"
+            | "orr"
+            | "eor"
+            | "mul"
+            | "sxth"
+            | "uxth"
+            | "sxtb"
+            | "uxtb"
+    )
+}
+
+/// Collapses the IT-block form of a 64-bit add-with-carry (#502, the branchless
+/// counterpart of the #380/#390 diamond collapse):
+///
+/// ```text
+/// add rSum, rA, rB            adds rSum, rA, rB
+/// cmp rSum, rA|rB             <flag-neutral insns>
+/// ite lo|hs               ->  adc rD, rX, rY
+/// mov<cc> rC, #1|#0
+/// mov<!cc> rC, #0|#1
+/// <flag-neutral insns not touching rC>
+/// add rT, rX, rY
+/// add rD, rT, rC
+/// ```
+///
+/// `rSum < rA` (unsigned) after `rSum = rA + rB` is exactly the carry out of the add, so
+/// `adds` leaves it in C. Requires `rC` (and `rT` unless `rT == rD`) dead afterwards and
+/// that the `cmp` flags are not read after the final `add` before the next flag setter.
+fn collapse_it_add_with_carry_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    if fn_end <= fn_start {
+        return;
+    }
+    let (_live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let three_regs = |ops: &str| -> Option<(String, String, String)> {
+        let p: Vec<&str> = ops.split(',').map(str::trim).collect();
+        (p.len() == 3 && p.iter().all(|r| reg_bit(r).is_some()))
+            .then(|| (p[0].to_string(), p[1].to_string(), p[2].to_string()))
+    };
+    let mov_cc_imm = |line: &str| -> Option<(String, String, u32)> {
+        let (mn, ops) = split_insn(line)?;
+        let cc = mn.strip_prefix("mov")?;
+        let (rd, imm) = ops.split_once(',')?;
+        let rd = rd.trim();
+        reg_bit(rd)?;
+        Some((cc.to_string(), rd.to_string(), parse_imm_u32(imm)?))
+    };
+    let mut i = fn_start;
+    while i + 6 < fn_end {
+        let Some(("add", aops)) = split_insn(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let Some((rsum, ra, rb)) = three_regs(aops) else {
+            i += 1;
+            continue;
+        };
+        let Some(("cmp", cops)) = split_insn(&lines[i + 1]) else {
+            i += 1;
+            continue;
+        };
+        let Some((c0, c1)) = cops.split_once(',') else {
+            i += 1;
+            continue;
+        };
+        let (c0, c1) = (c0.trim(), c1.trim());
+        if c0 != rsum || (c1 != ra && c1 != rb) || rsum == c1 {
+            i += 1;
+            continue;
+        }
+        let Some(("ite", cc)) = split_insn(&lines[i + 2]) else {
+            i += 1;
+            continue;
+        };
+        let (Some((cc1, rc, v1)), Some((cc2, rc2, v2))) =
+            (mov_cc_imm(&lines[i + 3]), mov_cc_imm(&lines[i + 4]))
+        else {
+            i += 1;
+            continue;
+        };
+        // `lo` = carry set: the then-arm must produce 1 for lo and 0 for hs.
+        let ok_cc = match (cc, cc1.as_str(), cc2.as_str()) {
+            ("lo", "lo", "hs") => v1 == 1 && v2 == 0,
+            ("hs", "hs", "lo") => v1 == 0 && v2 == 1,
+            _ => false,
+        };
+        if !ok_cc || rc != rc2 || rc == rsum {
+            i += 1;
+            continue;
+        }
+        let rc_mask = reg_mask(&rc);
+        // Skip flag-neutral instructions that do not touch rC.
+        let mut j = i + 5;
+        while j + 1 < fn_end
+            && let Some((mn, _)) = split_insn(&lines[j])
+            && is_flag_neutral_mn(mn)
+            && {
+                let (u, d) = insn_use_def(&lines[j], false);
+                (u | d) & rc_mask == 0
+            }
+            && !(split_insn(&lines[j + 1]).is_some_and(|(m, _)| m == "add")
+                && split_insn(&lines[j + 1])
+                    .and_then(|(_, o)| three_regs(o))
+                    .is_some_and(|(_, x, y)| x == rc || y == rc))
+        {
+            j += 1;
+        }
+        if j + 1 >= fn_end {
+            i += 1;
+            continue;
+        }
+        let (Some(("add", o1)), Some(("add", o2))) =
+            (split_insn(&lines[j]), split_insn(&lines[j + 1]))
+        else {
+            i += 1;
+            continue;
+        };
+        let (Some((rt, x, y)), Some((rd, p, q))) = (three_regs(o1), three_regs(o2)) else {
+            i += 1;
+            continue;
+        };
+        // Exactly one of the three summands is rC.
+        let (adc_a, adc_b) = if x != rc && y != rc && (p == rt) != (q == rt) {
+            let other = if p == rt { &q } else { &p };
+            if *other != rc {
+                i += 1;
+                continue;
+            }
+            (x.clone(), y.clone())
+        } else if (x == rc) != (y == rc) && (p == rt) != (q == rt) {
+            let other = if p == rt { q.clone() } else { p.clone() };
+            if other == rc {
+                i += 1;
+                continue;
+            }
+            (if x == rc { y.clone() } else { x.clone() }, other)
+        } else {
+            i += 1;
+            continue;
+        };
+        let off_last = j + 1 - fn_start;
+        let dead_after =
+            |r: &str| reg_bit(r).is_some_and(|b| live_after[off_last] & (1u16 << b) == 0);
+        if !dead_after(&rc) || (rt != rd && !dead_after(&rt)) {
+            i += 1;
+            continue;
+        }
+        // The cmp flags must not be observed after the final add: the next flag-touching
+        // instruction in this block must be a pure flag setter.
+        let mut k = j + 2;
+        let mut flags_safe = false;
+        let mut budget = 64usize;
+        while k < fn_end && budget > 0 {
+            budget -= 1;
+            let t = lines[k].trim();
+            if t.is_empty() || t.starts_with("//") {
+                k += 1;
+                continue;
+            }
+            if let Some(lbl) = t.strip_suffix(':')
+                && !lbl.contains(' ')
+            {
+                k += 1;
+                continue;
+            }
+            let Some((mn, ops)) = split_insn(t) else {
+                break;
+            };
+            if mn == "b" {
+                // Follow the unconditional jump (e.g. a loop back-edge to a header whose
+                // first flag-touching instruction is the loop `cmp`).
+                let target = format!("{ops}:");
+                match (fn_start..fn_end).find(|&x| lines[x].trim() == target) {
+                    Some(x) => {
+                        k = x + 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if matches!(mn, "cmp" | "cmn" | "tst" | "teq") {
+                flags_safe = true;
+                break;
+            }
+            if !is_flag_neutral_mn(mn) {
+                break;
+            }
+            k += 1;
+        }
+        if !flags_safe {
+            i += 1;
+            continue;
+        }
+        lines[i] = format!("    adds {rsum}, {ra}, {rb}");
+        for l in &mut lines[i + 1..=i + 4] {
+            l.clear();
+        }
+        lines[j].clear();
+        lines[j + 1] = format!("    adc {rd}, {adc_a}, {adc_b}");
+        i = j + 2;
+    }
 }
 
 /// Replaces whole-token occurrences of register `from` with `to` in `line`.
@@ -1107,7 +1329,10 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                     }
                     break;
                 }
-                if matches!(lmn, "smulwb" | "smulbb" | "smulbt" | "smultb" | "smultt") {
+                if matches!(
+                    lmn,
+                    "smulwb" | "smulbb" | "smulbt" | "smultb" | "smultt" | "mul"
+                ) {
                     let p: Vec<&str> = lops.split(',').map(str::trim).collect();
                     if p.len() == 3
                         && (p[1] == rt || p[2] == rt)
@@ -1360,14 +1585,17 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                     j += 1;
                 }
                 if let Some((li, rdst)) = load_hit {
+                    // Keep scanning from `i + 1`: another slot's spill can start inside this
+                    // pair's range (interleaved spills, #502).
                     *matched_refs.entry(soff).or_insert(0) += 2;
                     pairs.push((i, li, rsrc, rdst, soff));
-                    i = li + 1;
-                    continue;
                 }
             }
             i += 1;
         }
+        // Ranges already promoted into a scratch register: `live_before`/`live_after` do not
+        // know about those new live ranges, so an overlapping pair must not promote too.
+        let mut promoted: Vec<(usize, usize)> = Vec::new();
         for (si, li, rsrc, rdst, soff) in pairs {
             if matched_refs.get(&soff) != slot_refs.get(&soff) {
                 continue;
@@ -1455,6 +1683,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let (u, d) = insn_use_def(line, false);
                 mid_touched |= u | d;
             }
+            if promoted.iter().any(|&(ps, pl)| si <= pl && ps <= li) {
+                continue;
+            }
             let free_cand = ["r1", "r12", "r2", "r3"].into_iter().find(|&r| {
                 let m = reg_mask(r);
                 (mid_touched & m) == 0
@@ -1462,6 +1693,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                     && (r == rdst || (live_after[l_off] & m) == 0)
             });
             if let Some(rfree) = free_cand {
+                promoted.push((si, li));
                 lines[si] = format!("    mov {rfree}, {rsrc}");
                 if rfree == rdst {
                     lines[li].clear();
@@ -1563,6 +1795,77 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue502_remats_spill_interleaved_with_another_spill_pair() {
+        let asm = "\
+// fn osc_fast [ret: none] [r9_vals: 344..408]
+osc_fast:
+    mov r6, r2
+osc_fast__bb1:
+    lsr r3, r6, #17
+    sub r12, r11, r8
+    str r12, [r9, #392]
+    lsl r12, r8, #1
+    str r3, [r9, #348]
+    add r3, r10, r10, lsl #2
+    sub r3, r12, r3
+    ldr r12, [r9, #348]
+    smlawb r3, r2, r12, r3
+    ldr r1, [r9, #392]
+    smlawb r0, r3, r12, r1
+    strh r0, [r5, #0]
+    add r5, r5, #2
+    cmp r5, r4
+    blo osc_fast__bb1
+    bx lr
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            !out.contains("#348"),
+            "issue #502: expected [r9, #348] spill removed:\n{out}"
+        );
+        assert!(
+            !out.contains("#392"),
+            "issue #502: expected [r9, #392] spill removed:\n{out}"
+        );
+        assert!(out.contains("    lsr r12, r6, #17\n"), "{out}");
+    }
+
+    #[test]
+    fn issue502_collapses_it_block_add_with_carry_to_adds_adc() {
+        let asm = "\
+// fn osc_fast [ret: none] [r9_vals: 344..408]
+osc_fast:
+    mov r6, r2
+osc_fast__bb1:
+    lsr r3, r6, #17
+    smlawb r0, r3, r12, r10
+    ssat r0, #16, r0
+    strh r0, [r5, #0]
+    ldr r1, [r9, #360]
+    add r8, r6, r1
+    cmp r8, r6
+    ite lo
+    movlo r3, #1
+    movhs r3, #0
+    ldr r1, [r9, #356]
+    add r2, r7, r1
+    add r7, r2, r3
+    mov r6, r8
+    add r5, r5, #2
+    ldr r1, [r9, #368]
+    cmp r5, r1
+    blo osc_fast__bb1
+    bx lr
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    ldr r1, [r9, #360]\n    adds r6, r6, r1\n    ldr r1, [r9, #356]\n    adc r7, r7, r1\n    add r5, r5, #2\n"),
+            "issue #502: expected adds + ldr + adc:\n{out}"
+        );
+        assert!(!out.contains("ite lo"), "{out}");
+    }
 
     #[test]
     fn issue386_folds_adds_mov_post_inc_strh_and_shifted_add() {

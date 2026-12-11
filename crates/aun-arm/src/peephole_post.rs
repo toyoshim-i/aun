@@ -1506,6 +1506,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue502_reg_dead_after_looks_through_ite() {
+        let mk = |v: &[&str]| {
+            v.iter()
+                .map(|s| format!("    {s}"))
+                .collect::<Vec<String>>()
+        };
+        let l = mk(&[
+            "smulwb r2, r2, r12",
+            "add r3, r2, r3",
+            "cmp r8, r6",
+            "ite lo",
+            "movlo r3, #1",
+            "movhs r3, #0",
+            "add r2, r7, r1",
+        ]);
+        assert!(crate::peephole_dsp::is_reg_dead_after(&l, 1, "r2", "r3"));
+        assert!(crate::peephole_dsp::is_reg_dead_after(&l, 2, "r3", "r9")); // both ite arms write r3
+        let l2 = mk(&[
+            "add r3, r2, r3",
+            "ite lo",
+            "movlo r3, r2",
+            "movhs r3, #0",
+            "add r2, r7, r1",
+        ]);
+        assert!(!crate::peephole_dsp::is_reg_dead_after(&l2, 0, "r2", "r3")); // predicated read
+    }
+
+    #[test]
     fn issue370_folds_mov_before_strh_and_issue371_folds_orr_to_mov() {
         let asm = "\
 sdm_tick:
