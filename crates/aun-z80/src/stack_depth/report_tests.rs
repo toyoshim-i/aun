@@ -1,0 +1,515 @@
+use super::*;
+use crate::lir::parse_zilog_to_lir;
+
+#[test]
+fn unknown_dependencies_do_not_hide_known_function_bounds() {
+    let program = aun_front::compile_str(0, "pub fn unknown() {} pub fn known() {}").unwrap();
+    let items = parse_zilog_to_lir("unknown:\n call ext\n ret\nknown:\n push hl\n pop hl\n ret\n");
+    let report = analyze_program(&items, &program, &[]);
+    assert_eq!(report.max_stack_bytes, None);
+    assert_eq!(report.known_stack_bytes, 4);
+    assert_eq!(report.function_bounds.get("known"), Some(&4));
+    assert!(!report.function_bounds.contains_key("unknown"));
+    assert!(report.unknowns.iter().any(|u| u.symbol == "ext"));
+    assert!(report.unknowns.iter().any(|u| u.symbol == "unknown"));
+}
+
+#[test]
+fn return_based_dispatch_is_not_mistaken_for_a_return() {
+    let items = parse_zilog_to_lir(
+        "caller:\n push ix\n call dispatch\n pop ix\n ret\ndispatch:\n push hl\n pop hl\n push de\n ret\nhandler:\n push ix\n push hl\n pop hl\n pop ix\n ret\n",
+    );
+    assert!(StackDepths::new(&items).depth("caller").is_err());
+    let mut analyzer = StackDepths::new(&items).with_indirect_targets(vec!["handler".into()]);
+    assert_eq!(analyzer.depth("caller"), Ok(8)); // Plus the caller's 2-byte return address.
+    for body in ["ex (sp), hl\n ret", "pop hl\n push de\n ret"] {
+        let items = parse_zilog_to_lir(&format!("f:\n {body}\n"));
+        assert!(StackDepths::new(&items).depth("f").is_err(), "{body}");
+    }
+    let staging = parse_zilog_to_lir("f:\n push de\n ex (sp), hl\n pop de\n ret\n");
+    assert_eq!(StackDepths::new(&staging).depth("f"), Ok(2));
+}
+
+#[test]
+fn changing_an_explicit_target_contract_invalidates_cached_depths() {
+    let items = parse_zilog_to_lir("f:\n jp (hl)\ng:\n ret\nh:\n push bc\n pop bc\n ret\n");
+    let mut analyzer = StackDepths::new(&items).with_indirect_targets(vec!["g".into()]);
+    assert_eq!(analyzer.depth("f"), Ok(0));
+    let mut analyzer = analyzer.with_indirect_targets(vec!["h".into()]);
+    assert_eq!(analyzer.depth("f"), Ok(2));
+}
+
+#[test]
+fn recursion_numeric_targets_and_empty_indirect_sets_are_explicit_unknowns() {
+    let program = aun_front::compile_str(0, "pub fn f() {}").unwrap();
+    for body in [
+        "call f\n ret",
+        "call 0x1234\n ret",
+        "jp (hl)",
+        "ld hl, g\n jp (hl)\ng:\n ret",
+        "ld sp, hl\n ret",
+    ] {
+        let items = parse_zilog_to_lir(&format!("f:\n {body}\n"));
+        let report = analyze_program(&items, &program, &[]);
+        assert!(report.max_stack_bytes.is_none(), "{body}");
+        assert!(!report.unknowns.is_empty(), "{body}");
+    }
+    let tail = parse_zilog_to_lir("f:\n jp f\n");
+    assert_eq!(
+        analyze_program(&tail, &program, &[]).max_stack_bytes,
+        Some(2)
+    );
+}
+
+#[test]
+fn managed_stack_accumulates_across_unmanaged_calls_and_formats_display() {
+    let program = aun_front::compile_str(0, "pub fn outer() { inner(); } fn inner() {}").unwrap();
+    // outer: entry(2) + push ix(2) + call inner(2) + inner[push bc(2) + call ext(2) + push de(2)] = 10 B
+    let items = parse_zilog_to_lir(
+        "outer:\n push ix\n call inner\n pop ix\n ret\ninner:\n push bc\n call ext\n push de\n pop de\n pop bc\n ret\n",
+    );
+    let report = analyze_program(&items, &program, &[]);
+    assert_eq!(report.max_stack_bytes, None);
+    assert_eq!(report.known_stack_bytes, 10);
+    assert_eq!(report.to_string(), "unknown (10 + unmanaged)");
+    assert!(report.unknowns.iter().any(|u| u.symbol == "ext"));
+    assert!(!report.function_bounds.contains_key("outer"));
+    assert!(!report.function_bounds.contains_key("inner"));
+}
+
+#[test]
+fn issue133_analyzes_linked_external_asm_and_tracks_user_assumptions() {
+    // 1. Linked external `.s` body is analyzed automatically without assumptions.
+    let src = r#"
+        extern "asm" {
+            fn _hal_put(v: u8 in a) clobbers(af, bc);
+        }
+        pub fn main() {
+            _hal_put(1u8);
+        }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    let ext_s = "\
+        .area _DATA\n\
+        _buf: .ds 4\n\
+        .area _CODE\n\
+        .globl _hal_put\n\
+        _hal_put::\n\
+            push bc\n\
+            ld a, #0x42\n\
+            out (0x40), a\n\
+            call local_helper\n\
+            pop bc\n\
+            ret\n\
+        local_helper:\n\
+            push de\n\
+        00001$:\n\
+            djnz 00001$\n\
+            pop de\n\
+            ret\n\
+    ";
+    let mut items = parse_zilog_to_lir("main:\n call _hal_put\n ret\n");
+    items.extend(parse_external_asm_for_stack(0, ext_s));
+    let report = analyze_program(&items, &program, &[]);
+    // main(2) + call _hal_put(2) + push bc(2) + call local_helper(2) + push de(2) = 10 B
+    assert_eq!(
+        report.max_stack_bytes,
+        Some(10),
+        "unknowns: {:?}",
+        report.unknowns
+    );
+    assert!(report.unknowns.is_empty());
+    assert!(report.assumptions.is_empty());
+
+    // 2. Out-of-image fixed target (`#[stack(24)]`) + indirect dispatch contract (`[stack.indirect]`).
+    let src2 = r#"
+        extern "asm" {
+            #[stack(24)]
+            fn _ct_call(v: u8 in a) @ 0xC000 clobbers(af);
+        }
+        pub fn main() {
+            _ct_call(1u8);
+        }
+        pub fn dispatch() {}
+        pub fn h1() {}
+    "#;
+    let program2 = aun_front::compile_str(0, src2).unwrap();
+    let items2 = parse_zilog_to_lir(
+        "main:\n call 0xC000\n ret\ndispatch:\n jp (iy)\nh1:\n push ix\n pop ix\n ret\n",
+    );
+    let mut contract = StackContract::default();
+    contract
+        .indirect_targets
+        .insert("dispatch".into(), vec!["h1".into()]);
+    let report2 = analyze_program_with_contract(&items2, &program2, &[], &contract);
+    // main: entry(2) + call 0xC000(2) + stack(24) = 28 B; dispatch: entry(2) + h1(2) = 4 B
+    assert_eq!(
+        report2.max_stack_bytes,
+        Some(28),
+        "unknowns: {:?}",
+        report2.unknowns
+    );
+    assert!(report2.unknowns.is_empty());
+    assert_eq!(report2.assumptions.len(), 2);
+    assert!(report2.to_string().contains("28 (with 2 assumption(s))"));
+}
+
+#[test]
+fn issue207_tracks_saved_return_in_sdcccall_entry_wrappers() {
+    let src = r#"
+        target pc88 : z80 {
+            space Ram @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+        }
+        #[inline(never)]
+        pub fn mix(a: u16, b: u8) -> u8 { (a as u8) +% b }
+        #[inline(never)]
+        pub fn mix16(a: u16, b: u8) -> u16 { a +% (b as u16) }
+        #[inline(never)]
+        pub fn mix3(a: u16, b: u16, c: u16) -> u16 { a +% b +% c }
+    "#;
+    for opt_goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut program = aun_front::compile_str(0, src).unwrap();
+        program.opt_goal = opt_goal;
+        let (_sdas, _ram, analysis) =
+            crate::compile_z80_sdasz80("abi_stack", &program, crate::CompileOptions::release())
+                .unwrap();
+        assert!(
+            analysis.unknowns.is_empty(),
+            "opt_goal={opt_goal:?} had unknowns: {:?}",
+            analysis.unknowns
+        );
+        assert!(
+            analysis.max_stack_bytes.is_some(),
+            "opt_goal={opt_goal:?} had unknown max_stack_bytes"
+        );
+        assert_eq!(analysis.function_bounds.get("_mix"), Some(&2));
+    }
+
+    // Negative cases: clobbering, calling, returning, or restoring below entry SP must stay unknown.
+    for (name, asm) in [
+        ("clobber", "f:\n pop iy\n ld iy, 0\n push iy\n ret\n"),
+        (
+            "call_while_saved",
+            "f:\n pop iy\n call g\n push iy\n ret\ng:\n ret\n",
+        ),
+        ("ret_while_saved", "f:\n pop iy\n ret\n"),
+        (
+            "restore_below_entry",
+            "f:\n pop iy\n push af\n push iy\n ret\n",
+        ),
+    ] {
+        let items = parse_zilog_to_lir(asm);
+        let mut analyzer = StackDepths::new(&items);
+        assert!(
+            analyzer.depth("f").is_err(),
+            "case `{name}` should remain unknown"
+        );
+    }
+}
+
+#[test]
+fn issue234_callee_cleanup_extern_stack_args_on_linked_and_contracted_externs() {
+    let src = r#"
+        extern "asm" {
+            #[stack(6)]
+            fn ext_contracted(a: u8 in a, b: u8 in stack, c: u16 in stack) clobbers(af, bc, de, hl);
+            fn ext_linked(a: u8 in a, b: u8 in stack, c: u16 in stack) clobbers(af, bc, de, hl);
+        }
+        pub fn main() {
+            ext_contracted(1u8, 2u8, 3u16);
+            ext_linked(4u8, 5u8, 6u16);
+        }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    // Both extern labels are present in the analyzed LIR (linked `.s`), so `is_extern()` is false.
+    // Caller pushes 2B (`push hl`) + 1B (`push af; inc sp`) = 3B before each call and relies on
+    // callee cleanup (SDCC `--sdcccall 1`).
+    let asm = "\
+main:
+ push hl
+ push af
+ inc sp
+ call ext_contracted
+ push hl
+ push af
+ inc sp
+ call ext_linked
+ ret
+ext_contracted:
+ pop iy
+ inc sp
+ inc sp
+ inc sp
+ push iy
+ ret
+ext_linked:
+ pop iy
+ inc sp
+ inc sp
+ inc sp
+ push iy
+ push bc
+ pop bc
+ ret
+";
+    let items = parse_zilog_to_lir(asm);
+    let report = analyze_program(&items, &program, &[]);
+    assert!(
+        report.unknowns.is_empty(),
+        "linked callee-cleanup externs must not cause false unknowns: {:?}",
+        report.unknowns
+    );
+    // main: entry(2) + max(args(3)+call(2)+contract(6)=11, args(3)+call(2)+linked(2)=7) = 13 B
+    assert_eq!(report.max_stack_bytes, Some(13));
+}
+
+#[test]
+fn issue234_patchable_dispatch_auto_binds_stubs_without_manual_contract() {
+    let src = r#"
+        target pc88 : z80 {
+            space Ram @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+        }
+        #[dispatch(patchable)]
+        machine Multi {
+            state A;
+            state B;
+            on A {
+                fn step(&mut self, v: u8) -> u8 { v +% 1u8 }
+                fn aux(&mut self, v: u8) -> u8 { v +% 2u8 }
+            }
+            on B {
+                fn step(&mut self, v: u8) -> u8 { v +% 3u8 }
+                fn aux(&mut self, v: u8) -> u8 { v +% 4u8 }
+            }
+        }
+        #[dispatch(patchable)]
+        machine Single {
+            state X;
+            state Y;
+            on X {
+                fn tick(&mut self, v: u8) -> u8 { v +% 10u8 }
+            }
+            on Y {
+                fn tick(&mut self, v: u8) -> u8 { v +% 20u8 }
+            }
+        }
+        pub fn main() -> u8 {
+            let mut m: Multi = Multi::new();
+            let a = m.step(1u8);
+            m.goto(B {});
+            let b = m.aux(a);
+            let mut s: Single = Single::new();
+            let c = s.tick(b);
+            s.goto(Y {});
+            s.tick(c)
+        }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    let (_sdas, _ram, analysis) = crate::compile_z80_sdasz80(
+        "patchable_stack",
+        &program,
+        crate::CompileOptions::release(),
+    )
+    .unwrap();
+    assert!(
+        analysis.unknowns.is_empty(),
+        "patchable dispatch stubs must auto-bind without manual [stack.indirect]: {:?}",
+        analysis.unknowns
+    );
+    assert!(
+        analysis.max_stack_bytes.is_some(),
+        "expected proven max_stack_bytes"
+    );
+    assert!(
+        analysis.assumptions.is_empty(),
+        "compiler-proven patchable dispatch must not be reported as user assumptions: {:?}",
+        analysis.assumptions
+    );
+}
+
+#[test]
+fn issues493_to_495_naked_dot_rel_and_inline_arg_stack_analysis() {
+    // #493: #[naked] fn body with push hl; pop hl; ret -> proven bound (2 bytes + call)
+    // #494: jr .+2 inside asm! resolves cleanly
+    let src = r#"
+        static mut OUT: u16 = 0u16;
+
+        #[naked]
+        fn rand16() -> u16 in DE clobbers(A, D, E, H, L, F) {
+            unsafe {
+                asm!(
+                    "push hl",
+                    "ld de, 0x1234",
+                    "pop hl",
+                    "ret",
+                );
+            }
+        }
+
+        fn delay() {
+            unsafe { asm!("jr .+2", clobbers()); }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            delay();
+            OUT = rand16();
+        }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    let (_sdas, _ram, analysis) =
+        crate::compile_z80_sdasz80("naked_dot", &program, crate::CompileOptions::release())
+            .unwrap();
+    assert!(
+        analysis.unknowns.is_empty(),
+        "#493/#494: expected zero stack unknowns, got: {:?}",
+        analysis.unknowns
+    );
+    assert!(
+        analysis.max_stack_bytes.is_some(),
+        "#493/#494: expected proven max_stack_bytes"
+    );
+
+    // #495: pop hl; inc hl; ...; push hl; jp target keeps depth balanced.
+    let ext_s = "\
+    .area _CODE
+    .globl _key_edge, ___aun_out_ia_1, _caller
+_key_edge:
+    ret
+___aun_out_ia_1:
+    pop hl
+    ld a, (hl)
+    inc hl
+    ld e, (hl)
+    inc hl
+    push hl
+    jp _key_edge
+_caller:
+    call ___aun_out_ia_1
+    .db 0x04, 0x02
+    ret
+";
+    let items = parse_external_asm_for_stack(0, ext_s);
+    let ir = IrProgram::default();
+    let out = analyze_program_with_contract(&items, &ir, &[], &StackContract::default());
+    assert!(
+        out.unknowns.is_empty(),
+        "#495: expected __aun_out_ia_1 inline-arg idiom to resolve cleanly: {:?}",
+        out.unknowns
+    );
+}
+
+#[test]
+fn issues505_506_callee_cleanup_returns_and_inline_argument_callers() {
+    let analyze = |src: &str| {
+        let program = aun_front::compile_str(0, src).unwrap();
+        crate::compile_z80_sdasz80("i505", &program, crate::CompileOptions::release())
+            .unwrap()
+            .2
+    };
+    // #506: the caller resumes after the inline byte the helper skips.
+    let a = analyze(
+        r#"
+        static mut OUT: u8 = 0u8;
+        #[naked]
+        fn ia_byte() clobbers(A, H, L, F) {
+            unsafe {
+                asm!("pop hl", "ld a, (hl)", "inc hl", "push hl", "ld ({OUT}), a", "ret");
+            }
+        }
+        #[export_name("_main")]
+        pub fn main() {
+            unsafe { asm!("call {ia_byte}", ".db 0x05", clobbers(A, H, L, F)); }
+        }
+    "#,
+    );
+    assert!(a.unknowns.is_empty(), "#506: {:?}", a.unknowns);
+    assert!(a.max_stack_bytes.is_some());
+
+    // #505: pop the return address, drop one stack argument, return via `jp (hl)`.
+    let a = analyze(
+        r#"
+        static mut OUT: u8 = 0u8;
+        #[naked]
+        fn take_arg() clobbers(A, B, C, H, L, F) {
+            unsafe { asm!("pop hl", "pop bc", "jp (hl)"); }
+        }
+        #[export_name("_main")]
+        pub fn main() {
+            unsafe {
+                asm!("ld bc, 7", "push bc", "call {take_arg}", clobbers(A, B, C, H, L, F));
+            }
+            OUT = 1u8;
+        }
+    "#,
+    );
+    assert!(a.unknowns.is_empty(), "#505: {:?}", a.unknowns);
+
+    // Shapes from the issue: multi-word cleanup through IX, `ex (sp), hl; ret`, and a
+    // caller whose SP must come back balanced (a 6-byte leak would make `ret` unknown).
+    let ext_s = "\
+    .area _CODE
+    .globl _spawn, _swap_ret, _caller, _ia2
+_spawn:
+    pop ix
+    pop hl
+    pop bc
+    jp (ix)
+_ex_ret:
+    pop de
+    pop hl
+    ex de, hl
+    jp (hl)
+_swap_ret:
+    pop hl
+    ex (sp), hl
+    ret
+_ia2:
+    pop hl
+    inc hl
+    inc hl
+    push hl
+    ret
+_caller:
+    ld hl, 1
+    push hl
+    push hl
+    call _spawn
+    push hl
+    call _swap_ret
+    push hl
+    call _ex_ret
+    call _ia2
+    .dw 0x1234
+    ret
+";
+    let items = parse_external_asm_for_stack(0, ext_s);
+    let ir = IrProgram::default();
+    let mut depths = StackDepths::new(&items);
+    assert_eq!(depths.depth("_caller"), Ok(6));
+    let out = analyze_program_with_contract(&items, &ir, &[], &StackContract::default());
+    assert!(out.unknowns.is_empty(), "#505/#506: {:?}", out.unknowns);
+
+    // Different cleanups on different return paths stay unknown at the call site.
+    let ext_s = "\
+    .area _CODE
+    .globl _mixed, _caller
+_mixed:
+    pop hl
+    jr z, 1$
+    pop bc
+    jp (hl)
+1$:
+    jp (hl)
+_caller:
+    push hl
+    call _mixed
+    ret
+";
+    let items = parse_external_asm_for_stack(0, ext_s);
+    let mut depths = StackDepths::new(&items);
+    let err = depths.depth("_caller").unwrap_err();
+    assert!(err.contains("different stack cleanups"), "{err}");
+}
