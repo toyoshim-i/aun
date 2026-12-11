@@ -1769,7 +1769,10 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                         let mut iv_other_use = false;
                         for (bi, bb) in func.blocks.iter().enumerate() {
                             for (i, inst) in bb.insts.iter().enumerate() {
-                                if (bi == hdr_idx && i == cmp_ii) || !inst.uses_val(iv_v) {
+                                if (bi == hdr_idx && i == cmp_ii)
+                                    || !inst.uses_val(iv_v)
+                                    || final_site_set.contains(&(bb.id, i))
+                                {
                                     continue;
                                 }
                                 if iv_increment.is_none() && is_iv_increment(inst) {
@@ -1872,6 +1875,29 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                     site_id: 0,
                                 });
                                 prod
+                            };
+                            // The pointer starts at `base + init * elem_size + min_disp`, so
+                            // the end bound carries the same shared displacement.
+                            let scaled_lim = if min_disp == 0 {
+                                scaled_lim
+                            } else {
+                                let d = alloc_val();
+                                let sum = alloc_val();
+                                func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                                    dst: d,
+                                    ty: u16t.clone(),
+                                    val: i64::from(min_disp),
+                                });
+                                func.blocks[pre_idx].insts.push(IrInst::BinOp {
+                                    dst: sum,
+                                    op: IrBinOp::Add,
+                                    mode: ArithMode::Wrapping,
+                                    ty: u16t.clone(),
+                                    lhs: scaled_lim,
+                                    rhs: d,
+                                    site_id: 0,
+                                });
+                                sum
                             };
                             let end_ptr = alloc_val();
                             func.blocks[pre_idx].insts.push(IrInst::BinOp {

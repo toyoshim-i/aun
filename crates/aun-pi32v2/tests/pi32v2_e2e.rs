@@ -1772,3 +1772,29 @@ pub fn clamp_loop(src: &[i32; 16], dst: &mut [i32; 16], n: u32, k: i32) -> i32 {
         );
     }
 }
+
+#[test]
+fn end_pointer_iv_with_shared_site_displacement_runs_every_iteration() {
+    // `MEM[8 + i]` gives every OSR site a +32-byte displacement; the end-pointer bound must
+    // carry it too (rp2350b_fc's PIO SM1 program load was skipped entirely).
+    let src = r#"
+static SRC: [u32; 5] = [11, 22, 33, 44, 55];
+static mut MEM: [u32; 16] = [0; 16];
+
+pub fn load_and_sum() -> u32 {
+    for i in 0u32..5u32 {
+        MEM[8u32 +% i] = SRC[i];
+    }
+    let mut s: u32 = 0;
+    for j in 0u32..16u32 {
+        s = s +% MEM[j];
+    }
+    return s;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    assert_eq!(vm.call("load_and_sum", &[ctx]), 165, "{}", out.asm_listing);
+}
