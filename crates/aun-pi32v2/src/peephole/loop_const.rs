@@ -6,8 +6,17 @@
 //! touches `r14`. `r14` is never live across a block label: intra-block temps and codegen
 //! scratch uses are block-local. So a loop body that never mentions `r14` can keep one
 //! constant in it, loaded once before the loop.
+//!
+//! #501: a reload of a function-private `[r15+off]` slot (spilled SSA value or non-address-taken
+//! local) that the loop never stores is just as invariant, and each one also costs a memory
+//! access. Such slots cannot alias pointer stores, so only `r15`-relative stores can change them.
 
-use super::{is_gpr, line_mentions_reg, replace_reg_token};
+use std::collections::{HashMap, HashSet};
+
+use super::{
+    is_gpr, line_mentions_reg, parse_r15_imm_subword, parse_r15_imm_subword_rhs_ext,
+    parse_r15_imm_word, replace_reg_token,
+};
 
 const DELETED: &str = "\u{0}deleted";
 
@@ -19,6 +28,35 @@ fn parse_const_def(t: &str) -> Option<(&str, u32)> {
         return None;
     }
     rhs.trim().parse::<u32>().ok().map(|c| (lhs, c))
+}
+
+/// `rX = [r15+off]` / `rX = h[r15+off] (s)` / `rX = b[r15+off] (u)`: `(rX, rhs, off, width)`.
+fn parse_slot_load(t: &str) -> Option<(&str, &str, u32, u32)> {
+    let (lhs, rhs) = t.split_once(" = ")?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if !is_gpr(lhs) || lhs == "r14" || lhs == "r15" {
+        return None;
+    }
+    if let Some(off) = parse_r15_imm_word(rhs) {
+        return Some((lhs, rhs, off, 4));
+    }
+    let (w, off, _) = parse_r15_imm_subword_rhs_ext(rhs)?;
+    Some((lhs, rhs, off, u32::from(w)))
+}
+
+/// Byte range `(off, width)` of an `r15`-relative store, `Some(None)` for one whose offset is
+/// unknown, `None` if `t` does not store through `r15`.
+fn r15_store_range(t: &str) -> Option<Option<(u32, u32)>> {
+    let (lhs, _) = t.split_once(" = ").or_else(|| t.split_once(" += "))?;
+    let lhs = lhs.trim();
+    if !lhs.contains("[r15") {
+        return None;
+    }
+    if let Some(off) = parse_r15_imm_word(lhs) {
+        return Some(Some((off, 4)));
+    }
+    Some(parse_r15_imm_subword(lhs).map(|(w, off)| (off, u32::from(w))))
 }
 
 /// Whether `t` writes `reg` (plain `rX = ...`, a compound `rX op= ...`, or the `r1_r0` pair).
@@ -69,15 +107,41 @@ fn reads_replaceable(t: &str, reg: &str) -> Option<bool> {
     }
     let parts: Vec<&str> = rhs.split_whitespace().collect();
     (parts.len() == 3
-        && matches!(parts[1], "+" | "-" | "&" | "|" | "^")
+        && matches!(parts[1], "+" | "-" | "&" | "|" | "^" | "*")
         && is_gpr(parts[0])
         && is_gpr(parts[2]))
     .then_some(true)
 }
 
-pub(super) fn peephole_loop_const_r14(asm: &str) -> String {
+/// What a candidate def puts in `r14`: an immediate or a private-slot reload.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Inv {
+    Const(u32),
+    Slot(String),
+}
+
+pub(super) fn peephole_loop_const_r14(
+    asm: &str,
+    fn_ssa_offs: &HashMap<String, HashSet<u32>>,
+) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let mut inserts: Vec<(usize, String)> = Vec::new();
+    // Enclosing function label of each line.
+    let mut fn_of: Vec<Option<usize>> = Vec::with_capacity(lines.len());
+    let mut cur_fn = None;
+    for (i, line) in lines.iter().enumerate() {
+        if !line.starts_with('\t')
+            && !line.starts_with(' ')
+            && line
+                .trim()
+                .strip_suffix(':')
+                .is_some_and(|l| !l.starts_with('.'))
+        {
+            cur_fn = Some(i);
+        }
+        fn_of.push(cur_fn);
+    }
+    let empty = HashSet::new();
 
     let mut h = 0;
     while h < lines.len() {
@@ -136,10 +200,41 @@ pub(super) fn peephole_loop_const_r14(asm: &str) -> String {
             continue;
         }
 
-        // Constant defs whose every read until the next redefinition can use `r14`.
-        let mut cands: Vec<(usize, u32, String, Vec<usize>)> = Vec::new();
+        let private = fn_of[h]
+            .and_then(|fi| fn_ssa_offs.get(lines[fi].trim().trim_end_matches(':')))
+            .unwrap_or(&empty);
+        // `r15`-relative byte ranges the body stores; `None` once any store offset is unknown.
+        let mut stored: Option<Vec<(u32, u32)>> = Some(Vec::new());
+        for line in &lines[h + 1..=e] {
+            match r15_store_range(line.trim()) {
+                Some(Some(r)) => {
+                    if let Some(v) = stored.as_mut() {
+                        v.push(r);
+                    }
+                }
+                Some(None) => stored = None,
+                None => {}
+            }
+        }
+        let slot_invariant = |off: u32, w: u32| {
+            private.contains(&off)
+                && stored
+                    .as_ref()
+                    .is_some_and(|v| v.iter().all(|&(so, sw)| so + sw <= off || off + w <= so))
+        };
+
+        // Constant defs and invariant slot reloads whose every read until the next
+        // redefinition can use `r14`.
+        let mut cands: Vec<(usize, Inv, String, Vec<usize>)> = Vec::new();
         for d in (h + 1)..e {
-            let Some((rx, c)) = parse_const_def(lines[d].trim()) else {
+            let t = lines[d].trim();
+            let (rx, inv) = if let Some((rx, c)) = parse_const_def(t) {
+                (rx, Inv::Const(c))
+            } else if let Some((rx, rhs, off, w)) = parse_slot_load(t)
+                && slot_invariant(off, w)
+            {
+                (rx, Inv::Slot(rhs.to_string()))
+            } else {
                 continue;
             };
             let mut uses = Vec::new();
@@ -157,16 +252,25 @@ pub(super) fn peephole_loop_const_r14(asm: &str) -> String {
                 }
             }
             if redefined && !uses.is_empty() {
-                cands.push((d, c, rx.to_string(), uses));
+                cands.push((d, inv, rx.to_string(), uses));
             }
         }
-        let best = cands.iter().map(|&(_, c, _, _)| c).max_by_key(|&c| {
-            let n = cands.iter().filter(|x| x.1 == c).count();
-            (n, (c as i32).unsigned_abs())
-        });
-        if let Some(c) = best {
+        // Most defs removed first; on a tie a reload (it also saves a memory access), then the
+        // widest constant.
+        let best = cands
+            .iter()
+            .map(|(_, inv, _, _)| inv)
+            .max_by_key(|&inv| {
+                let n = cands.iter().filter(|x| &x.1 == inv).count();
+                match inv {
+                    Inv::Slot(_) => (n, 1, 0),
+                    Inv::Const(c) => (n, 0, (*c as i32).unsigned_abs()),
+                }
+            })
+            .cloned();
+        if let Some(inv) = best {
             for (d, cv, rx, uses) in &cands {
-                if *cv != c {
+                if *cv != inv {
                     continue;
                 }
                 for &j in uses {
@@ -174,7 +278,11 @@ pub(super) fn peephole_loop_const_r14(asm: &str) -> String {
                 }
                 lines[*d] = DELETED.to_string();
             }
-            inserts.push((h, format!("\tr14 = {c}")));
+            let src = match inv {
+                Inv::Const(c) => c.to_string(),
+                Inv::Slot(rhs) => rhs,
+            };
+            inserts.push((h, format!("\tr14 = {src}")));
         }
         h = e + 1;
     }
@@ -202,7 +310,13 @@ pub(super) fn peephole_loop_const_r14(asm: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::peephole_loop_const_r14;
+
+    fn no_private() -> HashMap<String, HashSet<u32>> {
+        HashMap::new()
+    }
 
     #[test]
     fn issue510_keeps_clamp_constant_in_r14() {
@@ -232,7 +346,7 @@ __aun_fn_50_svf:
 .L_f50_bb3:
 \trts
 ";
-        let out = peephole_loop_const_r14(asm);
+        let out = peephole_loop_const_r14(asm, &no_private());
         assert!(
             out.contains("\tr14 = 3221225472\n.L_f50_bb5:"),
             "expected r14 preload before the loop:\n{out}"
@@ -260,6 +374,50 @@ __aun_fn_50_svf:
 .L_f0_bb3:
 \trts
 ";
-        assert_eq!(peephole_loop_const_r14(asm), asm);
+        assert_eq!(peephole_loop_const_r14(asm, &no_private()), asm);
+    }
+
+    #[test]
+    fn issue501_keeps_invariant_private_slot_reload_in_r14() {
+        let asm = "\
+__aun_fn_7_mix:
+\tr4 = 0
+.L_f7_bb19:
+\tr3 = h[r6+0] (s)
+\tr1 = [r15+348]
+\tr2 = r3 * r1
+\t[r9+0] += r2
+\tr1 = 128
+\tr10 = r9 + r1
+\tr3 = h[r6+2] (s)
+\tr1 = [r15+348]
+\tr3 = r3 * r1
+\t[r10+4] += r3
+\tr4 += 2
+\tr1 = [r15+368]
+\tif (r4 < r1) goto .L_f7_bb19
+\trts
+";
+        let mut private = HashMap::new();
+        private.insert("__aun_fn_7_mix".to_string(), HashSet::from([348u32, 368]));
+        let out = peephole_loop_const_r14(asm, &private);
+        assert!(
+            out.contains("\tr14 = [r15+348]\n.L_f7_bb19:"),
+            "expected the p_gs reload hoisted into r14:\n{out}"
+        );
+        assert!(!out.contains("r1 = [r15+348]"), "{out}");
+        assert!(
+            out.contains("r2 = r3 * r14") && out.contains("r3 = r3 * r14"),
+            "{out}"
+        );
+
+        // Not a private slot (could be a global a pointer store reaches): left alone.
+        let other = peephole_loop_const_r14(asm, &no_private());
+        assert!(other.contains("r1 = [r15+348]"), "{other}");
+
+        // The body stores the slot: not invariant.
+        let stored = asm.replace("\tr4 += 2\n", "\tr4 += 2\n\th[r15+350] = r4\n");
+        let out = peephole_loop_const_r14(&stored, &private);
+        assert!(out.contains("r1 = [r15+348]"), "{out}");
     }
 }

@@ -25,7 +25,7 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass4 = peephole_rotate_loops(&pass3b);
     let pass4b = peephole_djnz_loops(&pass4);
     let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
-    let pass4c = loop_const::peephole_loop_const_r14(&pass4bc);
+    let pass4c = loop_const::peephole_loop_const_r14(&pass4bc, fn_ssa_offs);
     let pass5 = peephole_parallel_pack(&pass4c);
     enforce_ac79_mul64_erratum(&pass5)
 }
