@@ -1418,3 +1418,71 @@ pub fn catmull_temps_high_pressure(
         612
     );
 }
+
+#[test]
+fn pi32v2_e2e_issue477_intra_block_r14_prologue() {
+    // Regression for #477: high intra-block pressure spills into caller-saved `r14`,
+    // which must not be included in `intra_max_callee` (r4..=r13 only).
+    let src = r#"
+pub fn high_pressure_intra(x: i32, y: i32) -> i32 {
+    let t0: i32 = x + 1;
+    let t1: i32 = y + 2;
+    let t2: i32 = t0 + t1;
+    let t3: i32 = t0 - t1;
+    let t4: i32 = t2 ^ 3;
+    let t5: i32 = t3 ^ 5;
+    let t6: i32 = t4 + 7;
+    let t7: i32 = t5 + 11;
+    let t8: i32 = t6 ^ t0;
+    let t9: i32 = t7 ^ t1;
+    let t10: i32 = t8 + t2;
+    let t11: i32 = t9 + t3;
+    let t12: i32 = t10 ^ t4;
+    let t13: i32 = t11 ^ t5;
+    let t14: i32 = t12 + t6;
+    let t15: i32 = t13 + t7;
+    return t0 + t1 + t2 + t3 + t4 + t5 + t6 + t7 + t8 + t9 + t10 + t11 + t12 + t13 + t14 + t15;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert!(
+        !out.asm_listing.contains("r14-r4"),
+        "issue #477: r14 must not appear in prologue/epilogue callee-save range:\n{}",
+        out.asm_listing
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let expected = |x: i32, y: i32| -> i32 {
+        let t0 = x.wrapping_add(1);
+        let t1 = y.wrapping_add(2);
+        let t2 = t0.wrapping_add(t1);
+        let t3 = t0.wrapping_sub(t1);
+        let t4 = t2 ^ 3;
+        let t5 = t3 ^ 5;
+        let t6 = t4.wrapping_add(7);
+        let t7 = t5.wrapping_add(11);
+        let t8 = t6 ^ t0;
+        let t9 = t7 ^ t1;
+        let t10 = t8.wrapping_add(t2);
+        let t11 = t9.wrapping_add(t3);
+        let t12 = t10 ^ t4;
+        let t13 = t11 ^ t5;
+        let t14 = t12.wrapping_add(t6);
+        let t15 = t13.wrapping_add(t7);
+        [
+            t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15,
+        ]
+        .into_iter()
+        .fold(0i32, i32::wrapping_add)
+    };
+    assert_eq!(
+        vm.call("high_pressure_intra", &[ctx, 10, 3]) as i32,
+        expected(10, 3)
+    );
+    assert_eq!(
+        vm.call("high_pressure_intra", &[ctx, (-7i32) as u32, 25]) as i32,
+        expected(-7, 25)
+    );
+}

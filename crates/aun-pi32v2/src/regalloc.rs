@@ -518,7 +518,7 @@ fn alloc_bb(
         if let Some(r) = chosen {
             bb_regs.insert(vid, r);
             active.push((end, r));
-            if r >= 4 {
+            if (4..=13).contains(&r) {
                 max_callee_reg = max_callee_reg.max(r);
             }
         }
