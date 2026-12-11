@@ -21,7 +21,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
     let pass2b = peephole_const_reg_tracking(&pass2);
     let pass3 = peephole_loop_and_step(&pass2b);
-    enforce_ac79_mul64_erratum(&pass3)
+    let pass4 = peephole_rotate_loops(&pass3);
+    enforce_ac79_mul64_erratum(&pass4)
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
@@ -30,6 +31,8 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
     let mut out: Vec<&str> = Vec::with_capacity(asm.lines().count());
     let mut reg_const: [Option<u32>; 16] = [None; 16];
     let mut reg_shift: [Option<(usize, u8)>; 16] = [None; 16];
+    // #480: Track `r{dst} == r{src}.b0/l (u)/(s)` within each basic block to drop duplicate extends.
+    let mut reg_ext_from: [Option<(usize, u8, bool)>; 16] = [None; 16];
     let mut in_pred_block = false;
 
     for line in asm.lines() {
@@ -42,6 +45,7 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             in_pred_block = false;
             reg_const = [None; 16];
             reg_shift = [None; 16];
+            reg_ext_from = [None; 16];
             out.push(line);
             continue;
         }
@@ -49,6 +53,7 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             in_pred_block = true;
             reg_const = [None; 16];
             reg_shift = [None; 16];
+            reg_ext_from = [None; 16];
             out.push(line);
             continue;
         }
@@ -67,6 +72,7 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             if !(t.starts_with('[') && t.contains(" = ")) {
                 reg_const = [None; 16];
                 reg_shift = [None; 16];
+                reg_ext_from = [None; 16];
             }
             out.push(line);
             continue;
@@ -86,6 +92,13 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             }
             reg_shift[0] = None;
             reg_shift[1] = None;
+            for re in &mut reg_ext_from {
+                if re.is_some_and(|(s, _, _)| s == 0 || s == 1) {
+                    *re = None;
+                }
+            }
+            reg_ext_from[0] = None;
+            reg_ext_from[1] = None;
             out.push(line);
             continue;
         }
@@ -99,9 +112,11 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                     }
                     reg_const[rn] = Some(imm);
                     reg_shift[rn] = None;
+                    reg_ext_from[rn] = None;
                 } else if let Some(sn) = parse_gpr_idx(rhs) {
                     reg_const[rn] = reg_const[sn];
                     reg_shift[rn] = reg_shift[sn];
+                    reg_ext_from[rn] = if rn == sn { None } else { reg_ext_from[sn] };
                 } else if let Some((sreg, sh_s)) = rhs.split_once(" << ")
                     && let Some(sn) = parse_gpr_idx(sreg.trim())
                     && let Ok(sh) = sh_s.trim().parse::<u8>()
@@ -112,13 +127,30 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                     }
                     reg_const[rn] = None;
                     reg_shift[rn] = Some((sn, sh));
+                    reg_ext_from[rn] = None;
+                } else if let Some((sreg, ext_w, ext_signed)) = parse_reg_ext_rhs(rhs)
+                    && let Some(sn) = parse_gpr_idx(sreg)
+                    && rn != sn
+                {
+                    if reg_ext_from[rn] == Some((sn, ext_w, ext_signed)) {
+                        continue;
+                    }
+                    reg_const[rn] = None;
+                    reg_shift[rn] = None;
+                    reg_ext_from[rn] = Some((sn, ext_w, ext_signed));
                 } else {
                     reg_const[rn] = None;
                     reg_shift[rn] = None;
+                    reg_ext_from[rn] = None;
                 }
                 for rs in &mut reg_shift {
                     if rs.is_some_and(|(s, _)| s == rn) {
                         *rs = None;
+                    }
+                }
+                for re in &mut reg_ext_from {
+                    if re.is_some_and(|(s, _, _)| s == rn) {
+                        *re = None;
                     }
                 }
             }
@@ -131,9 +163,15 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         {
             reg_const[rn] = None;
             reg_shift[rn] = None;
+            reg_ext_from[rn] = None;
             for rs in &mut reg_shift {
                 if rs.is_some_and(|(s, _)| s == rn) {
                     *rs = None;
+                }
+            }
+            for re in &mut reg_ext_from {
+                if re.is_some_and(|(s, _, _)| s == rn) {
+                    *re = None;
                 }
             }
         }
@@ -1030,20 +1068,91 @@ fn peephole_loop_and_step(asm: &str) -> String {
     let mut step_out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
+        // #479: Fold 4-insn narrow counter step:
+        //   `rT = rX; rT += imm; rC = rT.b0 (u); rX = rC` -> `rX += imm; rX = rX.b0 (u)`
+        if i + 3 < lines.len()
+            && let Some((rt, rx)) = parse_reg_mov(lines[i].trim())
+            && rt != rx
+            && is_scratch_gpr(rt)
+            && let Some((rt2, imm)) = parse_reg_add_imm(lines[i + 1].trim())
+            && rt2 == rt
+            && let Some((rc_raw, ext_rhs)) = lines[i + 2].trim().split_once(" = ")
+            && is_scratch_gpr(rc_raw.trim())
+            && rc_raw.trim() != rx
+            && let Some((ext_src, w, false)) = parse_reg_ext_rhs(ext_rhs.trim())
+            && ext_src == rt
+            && let Some((rx2, rc2)) = parse_reg_mov(lines[i + 3].trim())
+            && rx2 == rx
+            && rc2 == rc_raw.trim()
+            && is_reg_dead_after(&lines[i + 4..], rt)
+            && (rc_raw.trim() == rt || is_reg_dead_after(&lines[i + 4..], rc_raw.trim()))
+        {
+            let suffix = if w == 1 { "b0 (u)" } else { "l (u)" };
+            step_out.push(format!("\t{rx} += {imm}"));
+            step_out.push(format!("\t{rx} = {rx}.{suffix}"));
+            i += 4;
+            continue;
+        }
+        // #479: Fold 3-insn narrow counter step:
+        //   `rT = rX; rT += imm; rX = rT.b0 (u)` -> `rX += imm; rX = rX.b0 (u)`
         if i + 2 < lines.len()
             && let Some((rt, rx)) = parse_reg_mov(lines[i].trim())
             && rt != rx
             && is_scratch_gpr(rt)
             && let Some((rt2, imm)) = parse_reg_add_imm(lines[i + 1].trim())
             && rt2 == rt
-            && let Some((rx2, rt3)) = parse_reg_mov(lines[i + 2].trim())
-            && rx2 == rx
-            && rt3 == rt
+            && let Some((rx2, ext_rhs)) = lines[i + 2].trim().split_once(" = ")
+            && rx2.trim() == rx
+            && let Some((ext_src, w, false)) = parse_reg_ext_rhs(ext_rhs.trim())
+            && ext_src == rt
             && is_reg_dead_after(&lines[i + 3..], rt)
         {
+            let suffix = if w == 1 { "b0 (u)" } else { "l (u)" };
             step_out.push(format!("\t{rx} += {imm}"));
+            step_out.push(format!("\t{rx} = {rx}.{suffix}"));
             i += 3;
             continue;
+        }
+        if i + 2 < lines.len()
+            && let Some((rt, rx)) = parse_reg_mov(lines[i].trim())
+            && rt != rx
+            && is_scratch_gpr(rt)
+            && let Some((rt2, imm)) = parse_reg_add_imm(lines[i + 1].trim())
+            && rt2 == rt
+        {
+            // #481: Also fold when independent register copies (e.g. Phi copies) sit
+            // between `rT += imm` and `rX = rT`.
+            let max_k = (i + 8).min(lines.len());
+            let mut matched_k: Option<usize> = None;
+            for (k, raw) in lines.iter().enumerate().take(max_k).skip(i + 2) {
+                let kt = raw.trim();
+                if let Some((rx2, rt3)) = parse_reg_mov(kt)
+                    && rx2 == rx
+                    && rt3 == rt
+                    && is_reg_dead_after(&lines[k + 1..], rt)
+                {
+                    matched_k = Some(k);
+                    break;
+                }
+                // Only allow simple `rA = rB` moves (not touching `rt` or `rx`) in between.
+                if let Some((ma, mb)) = parse_reg_mov(kt)
+                    && ma != rt
+                    && mb != rt
+                    && ma != rx
+                    && mb != rx
+                {
+                    continue;
+                }
+                break;
+            }
+            if let Some(k) = matched_k {
+                for raw in &lines[i + 2..k] {
+                    step_out.push((*raw).to_string());
+                }
+                step_out.push(format!("\t{rx} += {imm}"));
+                i = k + 1;
+                continue;
+            }
         }
         step_out.push(lines[i].to_string());
         i += 1;
@@ -1082,6 +1191,27 @@ fn peephole_loop_and_step(asm: &str) -> String {
             j += 2;
             continue;
         }
+        // #479: Drop redundant `rT = rS.l (u)/(s)` before `h[...] = rT` (and `.b0` before `b[...] = rT`)
+        // when `rT` is a dead scratch GPR and `<addr>` does not read `rT`.
+        if j + 1 < step_out.len()
+            && let Some((rt_raw, rhs)) = step_out[j].trim().split_once(" = ")
+            && is_scratch_gpr(rt_raw.trim())
+            && let Some((rs, ext_w, _)) = parse_reg_ext_rhs(rhs.trim())
+            && let Some((store_lhs_raw, store_rhs)) = step_out[j + 1].trim().split_once(" = ")
+            && store_rhs.trim() == rt_raw.trim()
+            && ((store_lhs_raw.trim().starts_with("h[")
+                && store_lhs_raw.trim().ends_with(']')
+                && ext_w == 2)
+                || (store_lhs_raw.trim().starts_with("b[")
+                    && store_lhs_raw.trim().ends_with(']')
+                    && ext_w == 1))
+            && !line_mentions_reg(store_lhs_raw.trim(), rt_raw.trim())
+            && is_reg_dead_after(&step_out[j + 2..], rt_raw.trim())
+        {
+            out.push(format!("\t{} = {rs}", store_lhs_raw.trim()));
+            j += 2;
+            continue;
+        }
         // #455: Fold `rT = rS; <use rT>` when `rT` is a scratch GPR (`r0`..`r3`), `rS` is a GPR,
         // and `rT` is dead after the next instruction.
         if j + 1 < step_out.len()
@@ -1101,11 +1231,182 @@ fn peephole_loop_and_step(asm: &str) -> String {
         j += 1;
     }
 
-    let mut res = out.join("\n");
+    // Third sweep (#481): Fold `[rP+0]` / `h[rP+0]` / `b[rP+0]` + `rP += 4|2|1`
+    // into post-increment `[rP++=4]` / `h[rP++=2]` / `b[rP++=1]` when `rP` is untouched in between.
+    let mut final_out: Vec<String> = Vec::with_capacity(out.len());
+    for line in out {
+        let t = line.trim();
+        if let Some((rp, step)) = parse_reg_add_imm(t)
+            && matches!(step, 1 | 2 | 4)
+            && try_fold_post_inc(&mut final_out, rp, step as u8)
+        {
+            continue;
+        }
+        final_out.push(line);
+    }
+
+    let mut res = final_out.join("\n");
     if asm.ends_with('\n') {
         res.push('\n');
     }
     res
+}
+
+fn try_fold_post_inc(prev_lines: &mut [String], rp: &str, step: u8) -> bool {
+    let needle = format!("[{rp}+0]");
+    let repl = format!("[{rp}++={step}]");
+    for idx in (0..prev_lines.len()).rev() {
+        let t = prev_lines[idx].trim();
+        if t.is_empty() || t.starts_with(';') {
+            continue;
+        }
+        if t.ends_with(':')
+            || t.starts_with('.')
+            || t.starts_with("call ")
+            || t.starts_with("goto ")
+            || t.starts_with("if ")
+            || t.starts_with("ifs ")
+            || t.starts_with('{')
+            || t == "}"
+            || t == "rts"
+            || t.starts_with("[--sp]")
+        {
+            return false;
+        }
+        if t.contains(&needle)
+            && let Some((lhs, rhs)) = t.split_once(" = ")
+        {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            let width_ok = match step {
+                1 => lhs.starts_with("b[") || rhs.starts_with("b["),
+                2 => lhs.starts_with("h[") || rhs.starts_with("h["),
+                4 => lhs.starts_with('[') || rhs.starts_with('['),
+                _ => false,
+            };
+            // Ensure the value being loaded into / stored from is not `rp` itself.
+            let val_reg = if lhs.contains(&needle) { rhs } else { lhs };
+            if width_ok && is_gpr(val_reg) && val_reg != rp {
+                prev_lines[idx] = prev_lines[idx].replacen(&needle, &repl, 1);
+                return true;
+            }
+            return false;
+        }
+        if line_mentions_reg(t, rp) {
+            return false;
+        }
+    }
+    false
+}
+
+/// #481: Rotates top-tested loops:
+///   `.L_hdr: if (rA op rB) goto .L_exit; .L_body: ...; goto .L_hdr`
+/// into entry-guarded bottom-tested loops where `goto .L_hdr` becomes
+/// `if (rA inv_op rB) goto .L_body` (+ `goto .L_exit` if not falling through).
+fn peephole_rotate_loops(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut out = lines.clone();
+    let mut replacements: Vec<(usize, Vec<String>)> = Vec::new();
+
+    for h in 0..lines.len().saturating_sub(3) {
+        let Some(hdr_lbl) = lines[h].trim().strip_suffix(':') else {
+            continue;
+        };
+        if !hdr_lbl.starts_with(".L_") {
+            continue;
+        }
+        let Some((kw, lhs, op, rhs, exit_lbl)) = parse_if_cmp_goto(lines[h + 1].trim()) else {
+            continue;
+        };
+        let Some(body_lbl) = lines[h + 2].trim().strip_suffix(':') else {
+            continue;
+        };
+        if !body_lbl.starts_with(".L_") {
+            continue;
+        }
+        let inv_op = invert_cmp_op(op);
+        let target_goto = format!("goto {hdr_lbl}");
+
+        for (l, line) in lines.iter().enumerate().skip(h + 3) {
+            let lt = line.trim();
+            if !lt.starts_with('.') && lt.ends_with(':') {
+                break; // Next function
+            }
+            if lt == target_goto {
+                let falls_through_to_exit =
+                    lines.get(l + 1).and_then(|s| s.trim().strip_suffix(':')) == Some(exit_lbl);
+                let mut rep = vec![format!("\t{kw} ({lhs} {inv_op} {rhs}) goto {body_lbl}")];
+                if !falls_through_to_exit {
+                    rep.push(format!("\tgoto {exit_lbl}"));
+                }
+                replacements.push((l, rep));
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return asm.to_string();
+    }
+    replacements.sort_unstable_by_key(|(idx, _)| *idx);
+    replacements.dedup_by_key(|(idx, _)| *idx);
+
+    let mut final_lines: Vec<String> = Vec::with_capacity(out.len() + replacements.len());
+    let mut rep_idx = 0;
+    for (idx, line) in out.drain(..).enumerate() {
+        if rep_idx < replacements.len() && replacements[rep_idx].0 == idx {
+            final_lines.extend(replacements[rep_idx].1.iter().cloned());
+            rep_idx += 1;
+        } else {
+            final_lines.push(line);
+        }
+    }
+    let mut res = final_lines.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn parse_if_cmp_goto(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let (kw, rest) = if let Some(r) = line.strip_prefix("ifs (") {
+        ("ifs", r)
+    } else if let Some(r) = line.strip_prefix("if (") {
+        ("if", r)
+    } else {
+        return None;
+    };
+    let (cond, tgt) = rest.split_once(") goto ")?;
+    let tgt = tgt.trim();
+    if !tgt.starts_with(".L_") {
+        return None;
+    }
+    let parts: Vec<&str> = cond.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (lhs, op, rhs) = (parts[0], parts[1], parts[2]);
+    if !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+        return None;
+    }
+    if !is_gpr(lhs) {
+        return None;
+    }
+    if !(is_gpr(rhs) || rhs == "0") {
+        return None;
+    }
+    Some((kw, lhs, op, rhs, tgt))
+}
+
+fn invert_cmp_op(op: &str) -> &'static str {
+    match op {
+        "==" => "!=",
+        "!=" => "==",
+        "<" => ">=",
+        "<=" => ">",
+        ">" => "<=",
+        ">=" => "<",
+        _ => unreachable!(),
+    }
 }
 
 fn is_scratch_gpr(r: &str) -> bool {
@@ -1364,8 +1665,10 @@ fn is_reg_dead_after<S: AsRef<str>>(rest: &[S], reg: &str) -> bool {
             if line_mentions_reg(t, reg) {
                 return false;
             }
-            // Branch target might read `reg`; only continue if it's a conditional branch?
-            // Be conservative: stop at branches unless we know `reg` isn't live.
+            if t.contains(" goto .L_f") && is_scratch_gpr(reg) {
+                continue;
+            }
+            // Branch target might read `reg`; stop conservatively.
             return false;
         }
         if let Some((lhs, rhs)) = t.split_once(" = ") {
@@ -1561,6 +1864,56 @@ __aun_fn_0_osc:
         assert_eq!(
             store_count, 1,
             "issue #451: expected first overwritten [r15+336] store eliminated, leaving only 1:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issues479_to_481_narrow_step_ext_store_dup_ext_post_inc_and_loop_rotate() {
+        let asm = "\
+__aun_fn_0_loop:
+.L_f0_bb1:
+\tif (r7 >= r10) goto .L_f0_bb3
+.L_f0_bb2:
+\tr0 = r3.l (u)
+\th[r2+r4<<1] = r0
+\tr1 = r9.l (u)
+\tr0 = r12 - r1
+\tr1 = r9.l (u)
+\tr0 = r0 - r1
+\th[r7+0] = r0
+\tr3 = r7
+\tr3 += 2
+\tr4 = r11
+\tr7 = r3
+\tr3 = r4
+\tr3 += 1
+\tr0 = r3.b0 (u)
+\tr4 = r0
+\tgoto .L_f0_bb1
+.L_f0_bb3:
+\trts
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert!(
+            out.contains("h[r2+r4<<1] = r3"),
+            "#479: expected redundant r0 = r3.l (u) before h[...] store dropped:\n{out}"
+        );
+        assert_eq!(
+            out.matches("r1 = r9.l (u)").count(),
+            1,
+            "#480: expected duplicate r1 = r9.l (u) dropped:\n{out}"
+        );
+        assert!(
+            out.contains("h[r7++=2] = r0"),
+            "#481: expected post-increment h[r7++=2] = r0:\n{out}"
+        );
+        assert!(
+            out.contains("r4 += 1") && out.contains("r4 = r4.b0 (u)"),
+            "#479: expected 4-insn u8 step folded to 2 insns:\n{out}"
+        );
+        assert!(
+            out.contains("if (r7 < r10) goto .L_f0_bb2"),
+            "#481: expected bottom-tested loop rotation:\n{out}"
         );
     }
 }

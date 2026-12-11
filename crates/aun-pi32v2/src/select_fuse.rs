@@ -430,48 +430,49 @@ pub(crate) fn analyze_shared_le16_bases(
 
     // Check that `r14` is never clobbered between the first and last entry of a group
     // (i.e. no calls/selects/inline-asm and every emitted `[r15+off]` spill/reload fits imm).
-    let r14_safe_in_span = |first_ii: usize, last_ii: usize| -> bool {
-        for (idx, inst) in bb.insts.iter().enumerate().take(last_ii + 1).skip(first_ii) {
-            if le16_skip.contains(&idx) {
-                continue;
-            }
-            if matches!(
-                inst,
-                IrInst::Call { .. }
-                    | IrInst::ExternCall { .. }
-                    | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
-                    | IrInst::Select { .. }
-                    | IrInst::MemCopy { .. }
-                    | IrInst::MemSet { .. }
-                    | IrInst::MemFill { .. }
-                    | IrInst::StateTransition { .. }
-                    | IrInst::StateDispatch { .. }
-            ) {
-                return false;
-            }
-            if let Some(d) = inst.dst() {
-                if cg.cur_val_regs.get(&d) == Some(&14) {
+    let r14_safe_in_span =
+        |first_ii: usize, last_ii: usize, group_skip_adds: &HashSet<usize>| -> bool {
+            for (idx, inst) in bb.insts.iter().enumerate().take(last_ii + 1).skip(first_ii) {
+                if le16_skip.contains(&idx) || group_skip_adds.contains(&idx) {
+                    continue;
+                }
+                if matches!(
+                    inst,
+                    IrInst::Call { .. }
+                        | IrInst::ExternCall { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::InlineAsm { .. }
+                        | IrInst::Select { .. }
+                        | IrInst::MemCopy { .. }
+                        | IrInst::MemSet { .. }
+                        | IrInst::MemFill { .. }
+                        | IrInst::StateTransition { .. }
+                        | IrInst::StateDispatch { .. }
+                ) {
                     return false;
                 }
-                if !cg.cur_val_regs.contains_key(&d)
-                    && !cg.cur_consts.contains_key(&d)
-                    && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
-                {
-                    let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
-                    let fits = match sz {
-                        1 => off <= 255,
-                        2 => off <= 510 && off.is_multiple_of(2),
-                        _ => off <= 1020 && off.is_multiple_of(4),
-                    };
-                    if !fits {
+                if let Some(d) = inst.dst() {
+                    if idx < last_ii && cg.cur_val_regs.get(&d) == Some(&14) {
                         return false;
+                    }
+                    if !cg.cur_val_regs.contains_key(&d)
+                        && !cg.cur_consts.contains_key(&d)
+                        && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
+                    {
+                        let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                        let fits = match sz {
+                            1 => off <= 255,
+                            2 => off <= 510 && off.is_multiple_of(2),
+                            _ => off <= 1020 && off.is_multiple_of(4),
+                        };
+                        if !fits {
+                            return false;
+                        }
                     }
                 }
             }
-        }
-        true
-    };
+            true
+        };
 
     // Only keep non-overlapping groups (since `r14` holds one shared pointer at a time).
     let mut active_end: Option<usize> = None;
@@ -487,7 +488,8 @@ pub(crate) fn analyze_shared_le16_bases(
         if active_end.is_some_and(|e| first_ii <= e) {
             continue;
         }
-        if !r14_safe_in_span(first_ii, last_ii) {
+        let group_skip_adds: HashSet<usize> = entries.iter().filter_map(|e| e.2).collect();
+        if !r14_safe_in_span(first_ii, last_ii, &group_skip_adds) {
             continue;
         }
         active_end = Some(last_ii);
@@ -864,37 +866,69 @@ impl CodegenPi32v2<'_> {
         let dr = self.dst_reg_or(sel_dst, 0);
         let lr = self.load_val_or_reg(0, fid, lhs, cmp_sz, cmp_signed);
         let rr = self.load_val_or_reg(1, fid, rhs, cmp_sz, cmp_signed);
-        let t_scratch = [2u8, 0, 1]
-            .into_iter()
-            .find(|&r| r != lr && r != rr)
-            .unwrap_or(2);
-        let tr = self.load_val_or_reg(t_scratch, fid, true_val, sel_sz, sel_signed);
-        let f_scratch = [0u8, 1, 2, 14]
-            .into_iter()
-            .find(|&r| r != lr && r != rr && r != tr)
-            .unwrap_or(14);
-        let fr = self.load_val_or_reg(f_scratch, fid, false_val, sel_sz, sel_signed);
 
-        if dr != lr && dr != rr && dr != tr {
-            if dr != fr {
-                let _ = writeln!(self.asm, "\tr{dr} = r{fr}");
-            }
+        // #480: Reuse `lr`/`rr` when `true_val`/`false_val` aliases `lhs`/`rhs` (and `sel_sz == cmp_sz`
+        // or extension matches), and emit small constants (`0..=15`) directly inside `{ ... }`.
+        let same_ext = sel_sz == cmp_sz && sel_signed == cmp_signed;
+        let t_imm = self
+            .const_val_ext(true_val, sel_sz, sel_signed)
+            .filter(|&c| c <= 15);
+        let tr = if same_ext && true_val == lhs {
+            Some(lr)
+        } else if same_ext && true_val == rhs {
+            Some(rr)
+        } else if t_imm.is_some() {
+            None
+        } else {
+            let t_scratch = [2u8, 0, 1]
+                .into_iter()
+                .find(|&r| r != lr && r != rr)
+                .unwrap_or(2);
+            Some(self.load_val_or_reg(t_scratch, fid, true_val, sel_sz, sel_signed))
+        };
+
+        let f_imm = self
+            .const_val_ext(false_val, sel_sz, sel_signed)
+            .filter(|&c| c <= 15);
+        let fr = if same_ext && false_val == lhs {
+            Some(lr)
+        } else if same_ext && false_val == rhs {
+            Some(rr)
+        } else if f_imm.is_some() {
+            None
+        } else {
+            let f_scratch = [0u8, 1, 2, 14]
+                .into_iter()
+                .find(|&r| r != lr && r != rr && Some(r) != tr)
+                .unwrap_or(14);
+            Some(self.load_val_or_reg(f_scratch, fid, false_val, sel_sz, sel_signed))
+        };
+
+        let emit_assign =
+            |asm: &mut String, indent: &str, dst: u8, reg: Option<u8>, imm: Option<u32>| {
+                if let Some(r) = reg {
+                    if dst != r {
+                        let _ = writeln!(asm, "{indent}r{dst} = r{r}");
+                    }
+                } else if let Some(c) = imm {
+                    let _ = writeln!(asm, "{indent}r{dst} = {c}");
+                }
+            };
+
+        if dr != lr && dr != rr && Some(dr) != tr {
+            emit_assign(&mut self.asm, "\t", dr, fr, f_imm);
             let _ = writeln!(self.asm, "\t{kw} (r{lr} {pos_op} r{rr}) {{");
-            let _ = writeln!(self.asm, "\t\tr{dr} = r{tr}");
+            emit_assign(&mut self.asm, "\t\t", dr, tr, t_imm);
             let _ = writeln!(self.asm, "\t}}");
-        } else if dr != lr && dr != rr && dr != fr {
-            if dr != tr {
-                let _ = writeln!(self.asm, "\tr{dr} = r{tr}");
-            }
+        } else if dr != lr && dr != rr && Some(dr) != fr {
+            emit_assign(&mut self.asm, "\t", dr, tr, t_imm);
             let _ = writeln!(self.asm, "\t{kw} (r{lr} {inv_op} r{rr}) {{");
-            let _ = writeln!(self.asm, "\t\tr{dr} = r{fr}");
+            emit_assign(&mut self.asm, "\t\t", dr, fr, f_imm);
             let _ = writeln!(self.asm, "\t}}");
         } else {
-            if fr != 14 {
-                let _ = writeln!(self.asm, "\tr14 = r{fr}");
-            }
+            emit_assign(&mut self.asm, "\t", 14, fr, f_imm);
             let _ = writeln!(self.asm, "\t{kw} (r{lr} {pos_op} r{rr}) {{");
-            let _ = writeln!(self.asm, "\t\tr14 = r{tr}");
+            emit_assign(&mut self.asm, "\t\t", 14, tr, t_imm);
             let _ = writeln!(self.asm, "\t}}");
             let _ = writeln!(self.asm, "\tr{dr} = r14");
         }
@@ -1571,8 +1605,11 @@ pub(crate) fn analyze_shared_indexed_loads(
             .push((ii, ia_ii, add_ii_opt, byte_off));
     }
 
-    let r14_safe_in_span = |first_ii: usize, last_ii: usize| -> bool {
-        for inst in &bb.insts[first_ii..=last_ii] {
+    let r14_safe_in_span = |first_ii: usize, last_ii: usize, group_skip: &HashSet<usize>| -> bool {
+        for (idx, inst) in bb.insts.iter().enumerate().take(last_ii + 1).skip(first_ii) {
+            if group_skip.contains(&idx) {
+                continue;
+            }
             if matches!(
                 inst,
                 IrInst::Call { .. }
@@ -1589,7 +1626,7 @@ pub(crate) fn analyze_shared_indexed_loads(
                 return false;
             }
             if let Some(d) = inst.dst() {
-                if cg.cur_val_regs.get(&d) == Some(&14) {
+                if idx < last_ii && cg.cur_val_regs.get(&d) == Some(&14) {
                     return false;
                 }
                 if !cg.cur_val_regs.contains_key(&d)
@@ -1624,7 +1661,14 @@ pub(crate) fn analyze_shared_indexed_loads(
         if active_end.is_some_and(|e| first_ii <= e) {
             continue;
         }
-        if !r14_safe_in_span(first_ii, last_ii) {
+        let mut group_skip = HashSet::new();
+        for &(_, ia_ii, add_ii_opt, _) in &entries {
+            group_skip.insert(ia_ii);
+            if let Some(add_ii) = add_ii_opt {
+                group_skip.insert(add_ii);
+            }
+        }
+        if !r14_safe_in_span(first_ii, last_ii, &group_skip) {
             continue;
         }
         for (pos, &(load_ii, ia_ii, add_ii_opt, byte_off)) in entries.iter().enumerate() {

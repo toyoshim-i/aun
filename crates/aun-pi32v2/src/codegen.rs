@@ -157,6 +157,25 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
         let lbl = internal_fn_label(&prepared, fid);
         fn_ssa_offs.entry(lbl).or_default().insert(off);
     }
+    // #479: Non-parameter scalar local slots whose address is never taken via `AddrLocal`
+    // are also strictly function-private, so dead stores to them can be eliminated.
+    for (fid_idx, f) in prepared.functions.iter().enumerate() {
+        let mut addr_taken = std::collections::HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrLocal { slot, .. } = inst {
+                    addr_taken.insert(*slot);
+                }
+            }
+        }
+        let lbl = internal_fn_label(&prepared, fid_idx as u32);
+        let entry = fn_ssa_offs.entry(lbl).or_default();
+        for (slot_idx, &off) in layout.slot_offs[fid_idx].iter().enumerate() {
+            if slot_idx >= f.param_count && !addr_taken.contains(&(slot_idx as SlotId)) {
+                entry.insert(off);
+            }
+        }
+    }
     let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm, &fn_ssa_offs);
 
     Ok(Pi32v2Output {
@@ -421,7 +440,7 @@ impl<'a> CodegenPi32v2<'a> {
         }
     }
 
-    fn const_val_ext(&self, vid: ValueId, sz: u16, signed: bool) -> Option<u32> {
+    pub(crate) fn const_val_ext(&self, vid: ValueId, sz: u16, signed: bool) -> Option<u32> {
         let &(raw, _) = self.cur_consts.get(&vid)?;
         Some(match (sz, signed) {
             (1, true) => (raw as u8 as i8 as i32) as u32,

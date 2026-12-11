@@ -486,21 +486,32 @@ fn alloc_bb(
     }
     intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
 
-    // Linear scan: track `active: Vec<(end, reg)>`.
-    let mut active: Vec<(usize, u8)> = Vec::new();
+    // Linear scan: track `active: Vec<(end, reg, vid)>`.
+    let mut uses_in_bb: HashMap<ValueId, usize> = HashMap::new();
+    for inst in &bb.insts {
+        inst.for_each_use(|v| *uses_in_bb.entry(v).or_default() += 1);
+    }
+    match bb.term {
+        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+            *uses_in_bb.entry(v).or_default() += 1;
+        }
+        _ => {}
+    }
+
+    let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
     let mut max_callee_reg: u8 = 0;
 
     for (start, end, vid) in intervals {
         // Expire intervals whose last use is `<= start` (a register freed at `start` can be
         // reused for the destination defined at `start`, since inputs are read before dst write).
-        active.retain(|&(a_end, _)| a_end > start);
+        active.retain(|&(a_end, _, _)| a_end > start);
 
         // Include `c == end`: instructions like `InlineAsm` (outputs read after asm body) or
         // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3`/`r14` at `end`.
         let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c <= end);
         let crosses_r2 = r2_clobbers.iter().any(|&c| c > start && c <= end);
         let crosses_r14 = r14_clobbers.iter().any(|&c| c > start && c <= end);
-        let reg_in_use = |r: u8| active.iter().any(|&(_, ar)| ar == r);
+        let reg_in_use = |r: u8| active.iter().any(|&(_, ar, _)| ar == r);
 
         let chosen = if !crosses_r3 && !reg_in_use(3) {
             Some(3u8)
@@ -511,13 +522,24 @@ fn alloc_bb(
         } else if !crosses_r14 && !reg_in_use(14) {
             // #476: Use caller-saved `r14` as last-resort intra-BB temporary when `r2..r13` are full.
             Some(14u8)
+        } else if !crosses_r14
+            && let Some(&(a_end, _, a_vid)) = active.iter().find(|&&(_, ar, _)| ar == 14)
+            && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
+                <= uses_in_bb.get(&vid).copied().unwrap_or(1)
+            && a_end > end + 2
+        {
+            // #478: Evict a long-lived low-use `r14` holder in favor of a shorter-lived temp
+            // so short accumulator chains don't spill 10x to `[r15]`.
+            bb_regs.remove(&a_vid);
+            active.retain(|&(_, ar, _)| ar != 14);
+            Some(14u8)
         } else {
             None
         };
 
         if let Some(r) = chosen {
             bb_regs.insert(vid, r);
-            active.push((end, r));
+            active.push((end, r, vid));
             if (4..=13).contains(&r) {
                 max_callee_reg = max_callee_reg.max(r);
             }

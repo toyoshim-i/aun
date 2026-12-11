@@ -1486,3 +1486,61 @@ pub fn high_pressure_intra(x: i32, y: i32) -> i32 {
         expected(-7, 25)
     );
 }
+
+#[test]
+fn pi32v2_issues478_to_481_shared_le16_wrap_and_post_inc_loop() {
+    let src = r#"
+pub fn fill_and_scale(out: &mut [i16; 16], n: u32, bias: i16) -> i32 {
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < n {
+        let v: i16 = (out[i] as i16) + bias;
+        out[i] = v;
+        acc = acc + (v as i32);
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn ring_wrap(pos: u16, len: u16) -> u16 {
+    let next: u16 = pos + 1;
+    if next >= len {
+        return 0;
+    }
+    return next;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let fill_body = out
+        .asm_listing
+        .split("__aun_fn_0_fill_and_scale:\n")
+        .nth(1)
+        .expect("fill_and_scale")
+        .split(".size\t__aun_fn_0_fill_and_scale")
+        .next()
+        .unwrap();
+    assert!(
+        fill_body.contains("++=2]"),
+        "issue #481: expected post-increment h[r++=2] in fill_and_scale:\n{fill_body}"
+    );
+    assert!(
+        fill_body.contains("if (") && fill_body.contains("goto .L_f0_bb"),
+        "issue #481: expected rotated bottom-tested loop in fill_and_scale:\n{fill_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let mut init_bytes = Vec::new();
+    for i in 0..16i16 {
+        init_bytes.extend_from_slice(&i.to_le_bytes());
+    }
+    let buf = vm.alloc_host_buf(&init_bytes);
+    // sum_{i=0..8} (i + 10) = 10+11+...+17 = 108
+    assert_eq!(vm.call("fill_and_scale", &[ctx, buf, 8, 10]) as i32, 108);
+    assert_eq!(vm.call("fill_and_scale", &[ctx, buf, 0, 10]) as i32, 0);
+    assert_eq!(vm.call("ring_wrap", &[ctx, 0, 10]), 1);
+    assert_eq!(vm.call("ring_wrap", &[ctx, 9, 10]), 0);
+    assert_eq!(vm.call("ring_wrap", &[ctx, 10, 10]), 0);
+}
