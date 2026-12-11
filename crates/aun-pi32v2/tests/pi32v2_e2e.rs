@@ -1963,3 +1963,102 @@ pub fn load_and_sum() -> u32 {
     let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
     assert_eq!(vm.call("load_and_sum", &[ctx]), 165, "{}", out.asm_listing);
 }
+
+#[test]
+fn issue508_register_class_asm_operands_use_home_registers() {
+    let src = r#"
+target fm1 : pi32v2 {}
+
+#[inline(always)]
+fn mac_shr28(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+    let mut res: i32 = 0i32;
+    unsafe {
+        asm!(
+            "r1_r0 = {0} * {1} (s)\nr1_r0 += {2} * {3} (s)\nr1_r0 >>>= 28",
+            in(reg) a1, in(reg) b1, in(reg) a2, in(reg) b2,
+            out("r0") res,
+            clobbers(r0, r1)
+        );
+    }
+    res
+}
+
+pub fn svf(x0: i32, f: i32, q: i32, n: u32) -> i32 {
+    let mut lp: i32 = 0;
+    let mut bp: i32 = 0;
+    let mut acc: i32 = 0;
+    let mut x: i32 = x0;
+    let mut i: u32 = 0;
+    while i < n {
+        let hp: i32 = x - lp - mac_shr28(q, bp, 0, 0);
+        bp = bp + mac_shr28(f, hp, f, bp >> 4);
+        lp = lp + mac_shr28(f, bp, q, lp >> 4);
+        acc = acc +% lp;
+        x = 0 - x;
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn mixed(a: i32, b: i32) -> i32 {
+    let mut out: i32 = 0i32;
+    unsafe {
+        asm!(
+            "{2} = {0} - {1}",
+            in("r1") a, in(reg) b,
+            out(reg) out,
+        );
+    }
+    out
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    let body = out
+        .asm_listing
+        .split("__aun_fn_1_svf:\n")
+        .nth(1)
+        .expect("svf")
+        .split(".size\t__aun_fn_1_svf")
+        .next()
+        .unwrap();
+    assert!(
+        !body.contains("{%") && !body.contains("{0}") && body.matches("r1_r0 >>>= 28").count() == 3,
+        "issue #508: expected three substituted MACs:\n{body}"
+    );
+    for line in body.lines().filter(|l| l.contains("r1_r0 = ")) {
+        let ops = line.trim().trim_start_matches("r1_r0 = ");
+        assert!(
+            !ops.starts_with("r0 ") && !ops.starts_with("r1 "),
+            "issue #508: register-class operand landed in a clobbered register: {line}\n{body}"
+        );
+    }
+
+    // Reference model in i64 so the test checks the asm, not wrapping in Rust.
+    let mac = |a1: i32, b1: i32, a2: i32, b2: i32| -> i32 {
+        ((a1 as i64 * b1 as i64 + a2 as i64 * b2 as i64) >> 28) as i32
+    };
+    let svf_ref = |x0: i32, f: i32, q: i32, n: u32| -> i32 {
+        let (mut lp, mut bp, mut acc, mut x) = (0i32, 0i32, 0i32, x0);
+        for _ in 0..n {
+            let hp = x.wrapping_sub(lp).wrapping_sub(mac(q, bp, 0, 0));
+            bp = bp.wrapping_add(mac(f, hp, f, bp >> 4));
+            lp = lp.wrapping_add(mac(f, bp, q, lp >> 4));
+            acc = acc.wrapping_add(lp);
+            x = 0i32.wrapping_sub(x);
+        }
+        acc
+    };
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    for &(x0, f, q, n) in &[
+        (1 << 20, 0x0800_0000i32, 0x0C00_0000i32, 16u32),
+        (-(3 << 18), 0x0300_0000, 0x0F00_0000, 40),
+    ] {
+        assert_eq!(
+            vm.call("svf", &[ctx, x0 as u32, f as u32, q as u32, n]) as i32,
+            svf_ref(x0, f, q, n)
+        );
+    }
+    assert_eq!(vm.call("mixed", &[ctx, 10, 3]) as i32, 7);
+}

@@ -392,8 +392,10 @@ impl Pi32v2Vm {
             }
             return pc + 1;
         }
-        // 64-bit mul/shift: `r1_r0 = r0 * r1 (s)` / `r1_r0 >>>= r2` / `r1_r0 >>= r2`
-        if let Some(rhs) = ins.strip_prefix("r1_r0 = ") {
+        // 64-bit mul/shift: `r1_r0 = r0 * r1 (s)` / `r1_r0 += r0 * r1 (s)` / `r1_r0 >>>= r2` /
+        // `r1_r0 >>= r2`
+        let mac = ins.strip_prefix("r1_r0 += ");
+        if let Some(rhs) = ins.strip_prefix("r1_r0 = ").or(mac) {
             let (expr, signed) = if let Some(e) = rhs.strip_suffix("(s)") {
                 (e.trim(), true)
             } else if let Some(e) = rhs.strip_suffix("(u)") {
@@ -411,8 +413,14 @@ impl Pi32v2Vm {
             } else {
                 (a as u64).wrapping_mul(b as u64)
             };
-            self.r[0] = prod as u32;
-            self.r[1] = (prod >> 32) as u32;
+            let acc = if mac.is_some() {
+                ((self.r[1] as u64) << 32) | (self.r[0] as u64)
+            } else {
+                0
+            };
+            let res = acc.wrapping_add(prod);
+            self.r[0] = res as u32;
+            self.r[1] = (res >> 32) as u32;
             return pc + 1;
         }
         if let Some(rhs) = ins.strip_prefix("r1_r0 >>>= ") {

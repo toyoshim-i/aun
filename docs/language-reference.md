@@ -443,6 +443,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 }
 ```
 - `asm!` accepts one or more string literals (joined with newlines), `in("reg") expr`, `out("reg") mut_place`, and `clobbers(...)`.
+- `{N}` names the `N`-th `in`/`out` operand in source order: a pinned operand becomes its register name. On pi32v2, `in(reg) expr` / `out(reg) place` let the backend pick the register (an input stays in its home register when possible), e.g. `asm!("r1_r0 = {0} * {1} (s)\nr1_r0 >>>= 28", in(reg) a, in(reg) b, out("r0") r, clobbers(r0, r1))`. A `reg` input must not be written by the template. Without operands, `{N}` is still a constant interpolation.
 - Template interpolations resolve at compile time: `{G_STATE}`, `{G_STATE.field}`, `{offset_of(Type, field)}`, `{sizeof(Type)}`, `{CONST}`, `{Enum::Variant}`, and `{fn_name}`.
 - Numeric (`1$:`) and dot-local (`.Ldone:`) labels are mangled uniquely per expansion site, and `;` comments are preserved in multi-line templates.
 - `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[overlay(...)]`, `#[requires(...)]`, `#[export_name = "..."]`, typed `extern "asm" fn` pointers, and direct `#[dispatch(patchable)]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).

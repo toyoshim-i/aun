@@ -628,7 +628,47 @@ impl<'a> FnLowerer<'a> {
                 outputs,
                 clobbers,
             } => {
-                let resolved_template = self.resolve_asm_template(template, expr.span);
+                // #508: `{N}` names the N-th `in`/`out` operand (source order). A pinned
+                // operand is replaced by its register name; a register-class operand
+                // (`in(reg)`) becomes `{%N}` for the backend to fill in.
+                let template = {
+                    let ops: Vec<&AsmOperand> = inputs.iter().chain(outputs.iter()).collect();
+                    let mut out = String::with_capacity(template.len());
+                    let mut rest = template.as_str();
+                    while let Some(i) = rest.find('{') {
+                        out.push_str(&rest[..i]);
+                        let after = &rest[i + 1..];
+                        if let Some(tail) = after.strip_prefix('{') {
+                            out.push_str("{{");
+                            rest = tail;
+                            continue;
+                        }
+                        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                        if digits > 0 && after[digits..].starts_with('}') {
+                            let n: usize = after[..digits].parse().unwrap_or(usize::MAX);
+                            match ops.iter().find(|o| o.pos == n) {
+                                Some(o) if o.reg.eq_ignore_ascii_case("reg") => {
+                                    out.push_str(&format!("{{{{%{n}}}}}"));
+                                }
+                                Some(o) => out.push_str(&o.reg.to_ascii_lowercase()),
+                                // Without operands `{N}` keeps its old meaning (a constant
+                                // interpolation).
+                                None if ops.is_empty() => out.push_str(&format!("{{{n}}}")),
+                                None => self.checker.error(
+                                    format!("`asm!` template refers to operand {{{n}}}, but there is no operand {n}"),
+                                    expr.span,
+                                ),
+                            }
+                            rest = &after[digits + 1..];
+                            continue;
+                        }
+                        out.push('{');
+                        rest = after;
+                    }
+                    out.push_str(rest);
+                    out
+                };
+                let resolved_template = self.resolve_asm_template(&template, expr.span);
                 let target_arch = self
                     .checker
                     .program
@@ -638,6 +678,18 @@ impl<'a> FnLowerer<'a> {
                     .unwrap_or(aun_ir::TargetArch::Z80);
                 // Returns allowed operand byte sizes for `r` on the current target ISA.
                 let reg_allowed = |r: &str, tsz: u16| -> Result<(), String> {
+                    if r == "reg" {
+                        return match target_arch {
+                            aun_ir::TargetArch::Pi32v2 if matches!(tsz, 1 | 2 | 4) => Ok(()),
+                            aun_ir::TargetArch::Pi32v2 => Err(format!(
+                                "`asm!` pi32v2 register-class operand expects a 1-, 2-, or 4-byte scalar operand, got {tsz} byte(s)"
+                            )),
+                            _ => Err(
+                                "register-class `asm!` operands (`in(reg)` / `out(reg)`) are only supported on pi32v2; name a register instead"
+                                    .to_string(),
+                            ),
+                        };
+                    }
                     match target_arch {
                         aun_ir::TargetArch::Arm => match r {
                             "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8"
@@ -721,9 +773,18 @@ impl<'a> FnLowerer<'a> {
                 };
                 let mut seen_in_regs = std::collections::HashSet::new();
                 let mut ir_inputs = Vec::with_capacity(inputs.len());
+                // A register-class operand is named `%N` in the IR (#508).
+                let ir_reg = |op: &AsmOperand| -> String {
+                    let r = op.reg.to_ascii_lowercase();
+                    if r == "reg" {
+                        format!("%{}", op.pos)
+                    } else {
+                        r
+                    }
+                };
                 for op in inputs {
                     let r_low = op.reg.to_ascii_lowercase();
-                    if !seen_in_regs.insert(r_low.clone()) {
+                    if r_low != "reg" && !seen_in_regs.insert(r_low.clone()) {
                         self.checker.error(
                             format!("duplicate `asm!` input register `{}`", op.reg),
                             op.span,
@@ -735,7 +796,7 @@ impl<'a> FnLowerer<'a> {
                         if let Err(msg) = reg_allowed(&r_low, tsz) {
                             self.checker.error(msg, op.span);
                         } else {
-                            ir_inputs.push((r_low, val, ty));
+                            ir_inputs.push((ir_reg(op), val, ty));
                         }
                     }
                 }
@@ -761,7 +822,7 @@ impl<'a> FnLowerer<'a> {
                                 template: resolved_template,
                                 inputs: ir_inputs,
                                 outputs: Vec::new(),
-                                dst: Some((r_low, out_v, local_v.ty.clone())),
+                                dst: Some((ir_reg(op), out_v, local_v.ty.clone())),
                                 clobbers: clobbers.clone(),
                             });
                             self.emit(IrInst::StoreLocal {
@@ -780,7 +841,7 @@ impl<'a> FnLowerer<'a> {
                 let mut ir_outputs = Vec::with_capacity(outputs.len());
                 for op in outputs {
                     let r_low = op.reg.to_ascii_lowercase();
-                    if !seen_out_regs.insert(r_low.clone()) {
+                    if r_low != "reg" && !seen_out_regs.insert(r_low.clone()) {
                         self.checker.error(
                             format!("duplicate `asm!` output register `{}`", op.reg),
                             op.span,
@@ -797,7 +858,7 @@ impl<'a> FnLowerer<'a> {
                         if let Err(msg) = reg_allowed(&r_low, tsz) {
                             self.checker.error(msg, op.span);
                         } else {
-                            ir_outputs.push((r_low, addr, ty));
+                            ir_outputs.push((ir_reg(op), addr, ty));
                         }
                     }
                 }

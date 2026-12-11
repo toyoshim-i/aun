@@ -604,6 +604,7 @@ impl Parser {
                                 Span::new(op_start.file_id, op_start.start, expr.span.end);
                             inputs.push(AsmOperand {
                                 reg,
+                                pos: inputs.len() + outputs.len(),
                                 expr,
                                 span: op_span,
                             });
@@ -629,6 +630,7 @@ impl Parser {
                                 Span::new(op_start.file_id, op_start.start, expr.span.end);
                             outputs.push(AsmOperand {
                                 reg,
+                                pos: inputs.len() + outputs.len(),
                                 expr,
                                 span: op_span,
                             });

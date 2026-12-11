@@ -10,6 +10,8 @@ use aun_ir::{
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod inline_asm;
+
 /// How the module's *Uchiguri* static state buffer is supplied at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StateModel {
@@ -1976,74 +1978,9 @@ impl<'a> CodegenPi32v2<'a> {
                 inputs,
                 outputs,
                 dst,
-                ..
+                clobbers,
             } => {
-                // Load non-r14 inputs first, then r14 last so large-offset `emit_load_state`
-                // scratch `r14` cannot clobber an already-loaded `r14` input.
-                let mut r14_input: Option<(ValueId, &IrType)> = None;
-                for (reg, vid, ty) in inputs {
-                    let rnum = parse_pi32v2_reg(reg)?;
-                    if rnum == 14 {
-                        r14_input = Some((*vid, ty));
-                    } else {
-                        let sz = type_size(self.program, ty);
-                        self.emit_load_val(rnum, fid, *vid, sz, is_signed_ty(ty));
-                    }
-                }
-                if let Some((vid, ty)) = r14_input {
-                    let sz = type_size(self.program, ty);
-                    self.emit_load_val(14, fid, vid, sz, is_signed_ty(ty));
-                }
-                for line in template.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        let _ = writeln!(self.asm, "\t{t}");
-                    }
-                }
-                if let Some((reg, d_vid, ty)) = dst {
-                    let rnum = parse_pi32v2_reg(reg)?;
-                    let sz = type_size(self.program, ty);
-                    if rnum == 14 {
-                        // Avoid r14 scratch clobber inside `emit_store_val` for large offsets.
-                        let _ = writeln!(self.asm, "\tr0 = r14");
-                        self.emit_store_val(0, fid, *d_vid, sz);
-                    } else {
-                        self.emit_store_val(rnum, fid, *d_vid, sz);
-                    }
-                }
-                if outputs.len() == 1 {
-                    let (reg, addr, ty) = &outputs[0];
-                    let rnum = parse_pi32v2_reg(reg)?;
-                    let sz = type_size(self.program, ty);
-                    let src_reg = if rnum == 14 {
-                        let _ = writeln!(self.asm, "\tr0 = r14");
-                        0
-                    } else {
-                        rnum
-                    };
-                    let addr_reg = if src_reg == 1 { 2 } else { 1 };
-                    self.emit_load_val(addr_reg, fid, *addr, 4, false);
-                    self.emit_store_mem(src_reg, addr_reg, 0, sz, 14);
-                } else if outputs.len() > 1 {
-                    // Stage multiple output registers on stack so loading addresses into r1/r14
-                    // cannot clobber unread output registers.
-                    let n = outputs.len() as u32;
-                    let bytes = n * 4;
-                    let _ = writeln!(self.asm, "\tsp += -{bytes}");
-                    for (i, (reg, _, _)) in outputs.iter().enumerate() {
-                        let rnum = parse_pi32v2_reg(reg)?;
-                        let sp_off = (i as u32) * 4;
-                        let _ = writeln!(self.asm, "\t[sp+{sp_off}] = r{rnum}");
-                    }
-                    for (i, (_, addr, ty)) in outputs.iter().enumerate() {
-                        let sz = type_size(self.program, ty);
-                        let sp_off = (i as u32) * 4;
-                        self.emit_load_val(1, fid, *addr, 4, false);
-                        let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
-                        self.emit_store_mem(0, 1, 0, sz, 14);
-                    }
-                    let _ = writeln!(self.asm, "\tsp += {bytes}");
-                }
+                self.emit_inline_asm(fid, template, inputs, outputs, dst, clobbers)?;
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
                 let ok_lbl = self.fresh_lbl("assert_ok");

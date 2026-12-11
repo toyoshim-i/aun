@@ -2071,3 +2071,29 @@ fn asm_interp_resolves_state_scoped_statics() {
         naked.template
     );
 }
+
+#[test]
+fn issue508_register_class_asm_operands_are_validated() {
+    // `in(reg)` is pi32v2-only, and `{N}` must name an existing operand.
+    let z80 = "fn f() { let x: u8 = 1u8; unsafe { asm!(\"ld a, {0}\", in(reg) x); } }";
+    let errs = crate::compile_str(0, z80).expect_err("z80 has no register-class operands");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("only supported on pi32v2")),
+        "unexpected diagnostics: {errs:?}"
+    );
+    let missing = "target fm1 : pi32v2 {}\n\
+        fn f() { let x: i32 = 1i32; unsafe { asm!(\"r0 = {1}\", in(reg) x, clobbers(r0)); } }";
+    let errs = crate::compile_str(0, missing).expect_err("operand {1} does not exist");
+    assert!(
+        errs.iter().any(|d| d.message.contains("no operand 1")),
+        "unexpected diagnostics: {errs:?}"
+    );
+    let ok = "target fm1 : pi32v2 {}\n\
+        pub fn f(a: i32, b: i32) -> i32 { let mut r: i32 = 0i32; \
+        unsafe { asm!(\"{2} = {0} + {1}\", in(\"r1\") a, in(reg) b, out(reg) r); } r }";
+    assert!(
+        crate::compile_str(0, ok).is_ok(),
+        "pinned and register-class operands mix"
+    );
+}

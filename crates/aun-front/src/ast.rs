@@ -441,7 +441,10 @@ pub enum CastMode {
 
 #[derive(Debug, Clone)]
 pub struct AsmOperand {
+    /// Register name (`"r0"`, `a`, ...) or the register class `reg` (#508).
     pub reg: String,
+    /// Position among all `in`/`out` operands in source order; `{N}` in the template names it.
+    pub pos: usize,
     pub expr: Expr,
     pub span: Span,
 }
