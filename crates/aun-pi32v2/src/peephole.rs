@@ -30,6 +30,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
 /// per GPR within each basic block and elides redundant reloads/recomputations.
+mod post_inc;
+
 fn peephole_const_reg_tracking(asm: &str) -> String {
     let mut out: Vec<&str> = Vec::with_capacity(asm.lines().count());
     let mut reg_const: [Option<u32>; 16] = [None; 16];
@@ -1249,6 +1251,7 @@ fn peephole_loop_and_step(asm: &str) -> String {
 
     // Third sweep (#481): Fold `[rP+0]` / `h[rP+0]` / `b[rP+0]` + `rP += 4|2|1`
     // into post-increment `[rP++=4]` / `h[rP++=2]` / `b[rP++=1]` when `rP` is untouched in between.
+    post_inc::fold_copy_through_increment(&mut out);
     let mut final_out: Vec<String> = Vec::with_capacity(out.len());
     for line in out {
         let t = line.trim();
@@ -1271,10 +1274,22 @@ fn peephole_loop_and_step(asm: &str) -> String {
 fn try_fold_post_inc(prev_lines: &mut [String], rp: &str, step: u8) -> bool {
     let needle = format!("[{rp}+0]");
     let repl = format!("[{rp}++={step}]");
-    for idx in (0..prev_lines.len()).rev() {
+    let mut idx = prev_lines.len();
+    while idx > 0 {
+        idx -= 1;
         let t = prev_lines[idx].trim();
         if t.is_empty() || t.starts_with(';') {
             continue;
+        }
+        // #499: step over a predicated `if (...) { ... }` block that does not touch `rp`.
+        if t == "}" {
+            match post_inc::skip_pred_block_back(prev_lines, idx, rp) {
+                Some(open) => {
+                    idx = open;
+                    continue;
+                }
+                None => return false,
+            }
         }
         if t.ends_with(':')
             || t.starts_with('.')
