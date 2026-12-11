@@ -31,6 +31,8 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
 /// per GPR within each basic block and elides redundant reloads/recomputations.
 mod post_inc;
+mod rotate;
+use rotate::peephole_rotate_loops;
 
 fn peephole_const_reg_tracking(asm: &str) -> String {
     let mut out: Vec<&str> = Vec::with_capacity(asm.lines().count());
@@ -73,8 +75,13 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             || t.starts_with('{')
             || t.starts_with('[')
         {
-            // Stores `[rB+...] = rV` do not modify GPRs; everything else clears tracking.
-            if !(t.starts_with('[') && t.contains(" = ")) {
+            // Stores `[rB+...] = rV` and RMWs `[rB+...] += rV` (#501) do not modify GPRs
+            // (except a post-increment base); everything else clears tracking.
+            if t.starts_with('[') && t.contains("= ") {
+                if let Some(rn) = post_inc_base(t) {
+                    invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                }
+            } else {
                 reg_const = [None; 16];
                 reg_shift = [None; 16];
                 reg_ext_from = [None; 16];
@@ -83,7 +90,10 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             continue;
         }
         if t.starts_with("b[") || t.starts_with("h[") {
-            // Subword stores do not modify GPRs.
+            // Subword stores do not modify GPRs (except a post-increment base).
+            if let Some(rn) = post_inc_base(t) {
+                invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+            }
             out.push(line);
             continue;
         }
@@ -110,6 +120,9 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         if let Some((lhs, rhs)) = t.split_once(" = ") {
             let lhs = lhs.trim();
             let rhs = rhs.trim();
+            if let Some(pn) = post_inc_base(rhs) {
+                invalidate_reg(pn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+            }
             if let Some(rn) = parse_gpr_idx(lhs) {
                 if let Ok(imm) = rhs.parse::<u32>() {
                     if reg_const[rn] == Some(imm) {
@@ -188,6 +201,34 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         res.push('\n');
     }
     res
+}
+
+/// `[rP++=k] = ...` / `h[rP++=k] = ...`: the post-incremented base register.
+fn post_inc_base(t: &str) -> Option<usize> {
+    let inner = t.split_once('[')?.1;
+    let (reg, _) = inner.split_once("++")?;
+    parse_gpr_idx(reg.trim())
+}
+
+fn invalidate_reg(
+    rn: usize,
+    reg_const: &mut [Option<u32>; 16],
+    reg_shift: &mut [Option<(usize, u8)>; 16],
+    reg_ext_from: &mut [Option<(usize, u8, bool)>; 16],
+) {
+    reg_const[rn] = None;
+    reg_shift[rn] = None;
+    reg_ext_from[rn] = None;
+    for rs in reg_shift.iter_mut() {
+        if rs.is_some_and(|(s, _)| s == rn) {
+            *rs = None;
+        }
+    }
+    for re in reg_ext_from.iter_mut() {
+        if re.is_some_and(|(s, _, _)| s == rn) {
+            *re = None;
+        }
+    }
 }
 
 fn parse_gpr_idx(s: &str) -> Option<usize> {
@@ -1330,74 +1371,6 @@ fn try_fold_post_inc(prev_lines: &mut [String], rp: &str, step: u8) -> bool {
     false
 }
 
-/// #481: Rotates top-tested loops:
-///   `.L_hdr: if (rA op rB) goto .L_exit; .L_body: ...; goto .L_hdr`
-/// into entry-guarded bottom-tested loops where `goto .L_hdr` becomes
-/// `if (rA inv_op rB) goto .L_body` (+ `goto .L_exit` if not falling through).
-fn peephole_rotate_loops(asm: &str) -> String {
-    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
-    let mut out = lines.clone();
-    let mut replacements: Vec<(usize, Vec<String>)> = Vec::new();
-
-    for h in 0..lines.len().saturating_sub(3) {
-        let Some(hdr_lbl) = lines[h].trim().strip_suffix(':') else {
-            continue;
-        };
-        if !hdr_lbl.starts_with(".L_") {
-            continue;
-        }
-        let Some((kw, lhs, op, rhs, exit_lbl)) = parse_if_cmp_goto(lines[h + 1].trim()) else {
-            continue;
-        };
-        let Some(body_lbl) = lines[h + 2].trim().strip_suffix(':') else {
-            continue;
-        };
-        if !body_lbl.starts_with(".L_") {
-            continue;
-        }
-        let inv_op = invert_cmp_op(op);
-        let target_goto = format!("goto {hdr_lbl}");
-
-        for (l, line) in lines.iter().enumerate().skip(h + 3) {
-            let lt = line.trim();
-            if !lt.starts_with('.') && lt.ends_with(':') {
-                break; // Next function
-            }
-            if lt == target_goto {
-                let falls_through_to_exit =
-                    lines.get(l + 1).and_then(|s| s.trim().strip_suffix(':')) == Some(exit_lbl);
-                let mut rep = vec![format!("\t{kw} ({lhs} {inv_op} {rhs}) goto {body_lbl}")];
-                if !falls_through_to_exit {
-                    rep.push(format!("\tgoto {exit_lbl}"));
-                }
-                replacements.push((l, rep));
-            }
-        }
-    }
-
-    if replacements.is_empty() {
-        return asm.to_string();
-    }
-    replacements.sort_unstable_by_key(|(idx, _)| *idx);
-    replacements.dedup_by_key(|(idx, _)| *idx);
-
-    let mut final_lines: Vec<String> = Vec::with_capacity(out.len() + replacements.len());
-    let mut rep_idx = 0;
-    for (idx, line) in out.drain(..).enumerate() {
-        if rep_idx < replacements.len() && replacements[rep_idx].0 == idx {
-            final_lines.extend(replacements[rep_idx].1.iter().cloned());
-            rep_idx += 1;
-        } else {
-            final_lines.push(line);
-        }
-    }
-    let mut res = final_lines.join("\n");
-    if asm.ends_with('\n') {
-        res.push('\n');
-    }
-    res
-}
-
 fn parse_if_cmp_goto(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
     let (kw, rest) = if let Some(r) = line.strip_prefix("ifs (") {
         ("ifs", r)
@@ -2286,6 +2259,69 @@ __aun_fn_0_loop:
             out.contains("if (r7 < r10) goto .L_f0_bb2"),
             "#481: expected bottom-tested loop rotation:\n{out}"
         );
+    }
+
+    #[test]
+    fn issue501_rotates_loop_with_header_reload_and_keeps_shift_across_rmw() {
+        let asm = "\
+__aun_fn_0_loop:
+.L_f0_bb1:
+\tr1 = [r15+56]
+\tif (r4 >= r1) goto .L_f0_bb3
+.L_f0_bb2:
+\tr1 = r4 << 2
+\tr11 = r8 + r1
+\t[r11+0] += r9
+\tr1 = r4 << 2
+\tr9 = r7 + r1
+\tr1 = r9 << 2
+\t[r6+0] += r1
+\th[r9++=2] = r0
+\tr1 = r9 << 2
+\tr0 = r1
+\tr4 += 2
+\tgoto .L_f0_bb1
+.L_f0_bb3:
+\trts
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert_eq!(
+            out.matches("r1 = r4 << 2").count(),
+            1,
+            "#501: expected the shift kept across `[r11+0] += r9`:\n{out}"
+        );
+        assert_eq!(
+            out.matches("r1 = r9 << 2").count(),
+            2,
+            "#501: `h[r9++=2]` changes r9, so the shift is not reusable:\n{out}"
+        );
+        assert!(
+            out.contains("if (r4 < r1) goto .L_f0_bb2") && !out.contains("goto .L_f0_bb1\n"),
+            "#501: expected rotation with the header reload duplicated:\n{out}"
+        );
+        assert_eq!(out.matches("r1 = [r15+56]").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn issue501_does_not_duplicate_header_prefix_for_multiple_latches() {
+        let asm = "\
+__aun_fn_0_loop:
+.L_f0_bb1:
+\tr1 = [r15+56]
+\tif (r4 >= r1) goto .L_f0_bb4
+.L_f0_bb2:
+\tif (r4 == r5) goto .L_f0_bb3
+\tr4 += 1
+\tgoto .L_f0_bb1
+.L_f0_bb3:
+\tr4 += 2
+\tgoto .L_f0_bb1
+.L_f0_bb4:
+\trts
+";
+        let out = peephole_pi32v2(asm, &HashMap::new());
+        assert_eq!(out.matches("r1 = [r15+56]").count(), 1, "{out}");
+        assert_eq!(out.matches("goto .L_f0_bb1").count(), 2, "{out}");
     }
 
     #[test]

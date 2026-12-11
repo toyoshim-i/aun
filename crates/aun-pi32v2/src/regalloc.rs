@@ -158,7 +158,7 @@ pub(crate) fn allocate_intra_block_regs(
     cross_slot_regs: &HashMap<SlotId, u8>,
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
-) -> (Vec<HashMap<ValueId, u8>>, u8) {
+) -> (Vec<HashMap<ValueId, u8>>, u8, IntraRealloc) {
     // Identify all values used in >1 block (or in any Phi). Those are cross-block and excluded.
     let mut def_block: HashMap<ValueId, usize> = HashMap::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
@@ -200,6 +200,7 @@ pub(crate) fn allocate_intra_block_regs(
     let busy_cross = compute_busy_cross_regs(f, cross_slot_regs, cross_val_regs);
 
     let mut per_bb_regs: Vec<HashMap<ValueId, u8>> = Vec::with_capacity(f.blocks.len());
+    let mut per_bb_free: Vec<Vec<u8>> = Vec::with_capacity(f.blocks.len());
     let mut max_callee_reg: u8 = 0;
 
     for (bi, bb) in f.blocks.iter().enumerate() {
@@ -228,9 +229,24 @@ pub(crate) fn allocate_intra_block_regs(
         );
         max_callee_reg = max_callee_reg.max(bb_max);
         per_bb_regs.push(bb_map);
+        per_bb_free.push(bb_free_callee);
     }
 
-    (per_bb_regs, max_callee_reg)
+    (
+        per_bb_regs,
+        max_callee_reg,
+        IntraRealloc {
+            cross_block_vals,
+            per_bb_free,
+        },
+    )
+}
+
+/// What [`allocate_intra_block_regs`] needs to re-run one block's allocation with a smaller
+/// callee-saved pool (#501: [`hoist_per_loop_spills`] trades intra temps for loop invariants).
+pub(crate) struct IntraRealloc {
+    cross_block_vals: HashSet<ValueId>,
+    per_bb_free: Vec<Vec<u8>>,
 }
 
 /// Computes a per-block bitmask of cross-block registers (`cross_slot_regs` and `cross_val_regs`)
@@ -542,6 +558,160 @@ fn alloc_bb(
             def_pos.remove(&arm);
         }
     }
+    // #501: mirror the codegen fusions that never materialize a value, so they hold no
+    // register: the #453 RMW accumulate (`ld; ...; sum = ld + d; [addr] = sum` ->
+    // `[rA+off] += rD`) and #450/#488 constant-offset addresses folded into `[rBase+imm]`.
+    let mut rmw_ld: HashSet<usize> = HashSet::new();
+    let mut rmw_add: HashMap<usize, ValueId> = HashMap::new(); // k_add -> addr
+    for (k_ld, inst) in bb.insts.iter().enumerate() {
+        let IrInst::LoadPtr {
+            dst: ld,
+            addr,
+            ty,
+            volatile: false,
+        } = inst
+        else {
+            continue;
+        };
+        if type_size(program, ty) != 4 || !single_use(ld) || !def_pos.contains_key(ld) {
+            continue;
+        }
+        for k_add in (k_ld + 1)..n.saturating_sub(1) {
+            if let IrInst::BinOp {
+                dst: sum,
+                op: IrBinOp::Add,
+                ty: add_ty,
+                lhs,
+                rhs,
+                ..
+            } = &bb.insts[k_add]
+                && (lhs == ld || rhs == ld)
+            {
+                if type_size(program, add_ty) == 4
+                    && single_use(sum)
+                    && def_pos.contains_key(sum)
+                    && matches!(&bb.insts[k_add + 1], IrInst::StorePtr {
+                        addr: st_addr,
+                        val: st_val,
+                        ty: st_ty,
+                        volatile: false,
+                    } if st_addr == addr && st_val == sum && type_size(program, st_ty) == 4)
+                {
+                    def_pos.remove(ld);
+                    def_pos.remove(sum);
+                    rmw_ld.insert(k_ld);
+                    rmw_add.insert(k_add, *addr);
+                }
+                break;
+            }
+            if !crate::select_fuse::is_pure_rhs_for_rmw(&bb.insts[k_add]) {
+                break;
+            }
+        }
+    }
+    let mut addr_defs: HashMap<ValueId, (usize, ValueId, u32)> = HashMap::new();
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        let cand = match inst {
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } => Some((*dst, *base, u32::from(*byte_offset))),
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } => cur_consts
+                .get(index)
+                .and_then(|&(c, _)| (c as u32).checked_mul(u32::from(*elem_size)))
+                .map(|off| (*dst, *base, off)),
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if type_size(program, ty) == 4 => {
+                if let Some(&(c, _)) = cur_consts.get(rhs)
+                    && (c as u32) <= 1020
+                {
+                    Some((*dst, *lhs, c as u32))
+                } else if let Some(&(c, _)) = cur_consts.get(lhs)
+                    && (c as u32) <= 1020
+                {
+                    Some((*dst, *rhs, c as u32))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((d, base, off)) = cand
+            && def_pos.contains_key(&d)
+        {
+            addr_defs.insert(d, (ii, base, off));
+        }
+    }
+    let mut folded: HashMap<ValueId, usize> = HashMap::new();
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        if let Some(addr) = rmw_add.get(&ii) {
+            if let Some(&(def_ii, _, off)) = addr_defs.get(addr)
+                && def_ii < ii
+                && off <= 124
+                && off.is_multiple_of(4)
+            {
+                *folded.entry(*addr).or_default() += 2;
+            }
+            continue;
+        }
+        if rmw_ld.contains(&ii) || (ii > 0 && rmw_add.contains_key(&(ii - 1))) {
+            continue;
+        }
+        let (addr, sz) = match inst {
+            IrInst::LoadPtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            }
+            | IrInst::StorePtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } => (*addr, type_size(program, ty)),
+            _ => continue,
+        };
+        let fits_imm = |off: u32| match sz {
+            1 => off <= 255,
+            2 => off <= 510 && off.is_multiple_of(2),
+            4 => off <= 1020 && off.is_multiple_of(4),
+            _ => false,
+        };
+        if let Some(&(def_ii, _, off)) = addr_defs.get(&addr)
+            && def_ii < ii
+            && fits_imm(off)
+        {
+            *folded.entry(addr).or_default() += 1;
+        }
+    }
+    for (addr, (_, base, _)) in addr_defs {
+        if bb_uses.get(&addr).copied().unwrap_or(0) > 0
+            && folded.get(&addr).copied() == bb_uses.get(&addr).copied()
+        {
+            def_pos.remove(&addr);
+            // The folded `[rBase+imm]` reads `base` at the addresses' last use.
+            if let Some(&e) = last_use.get(&addr)
+                && def_pos.contains_key(&base)
+            {
+                let be = last_use.entry(base).or_insert(e);
+                *be = (*be).max(e);
+            }
+        }
+    }
     match bb.term {
         Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
             if def_pos.contains_key(&v) {
@@ -607,7 +777,26 @@ fn alloc_bb(
         let crosses_r14 = r14_clobbers.iter().any(|&c| c > start && c <= end);
         let reg_in_use = |r: u8| active.iter().any(|&(_, ar, _)| ar == r);
 
-        let chosen = if !crosses_r3 && !reg_in_use(3) {
+        let reg_ok = |r: u8| {
+            !reg_in_use(r)
+                && match r {
+                    3 => !crosses_r3,
+                    2 => !crosses_r2,
+                    14 => !crosses_r14,
+                    _ => free_callee.contains(&r),
+                }
+        };
+        // #501: a `Cast` whose source dies here reuses the source register, so a no-op
+        // sign/zero extension is not emitted as a copy.
+        let coalesce = match &bb.insts[start] {
+            IrInst::Cast { val, .. } if last_use.get(val) == Some(&start) => {
+                bb_regs.get(val).copied().filter(|&r| reg_ok(r))
+            }
+            _ => None,
+        };
+        let chosen = if coalesce.is_some() {
+            coalesce
+        } else if !crosses_r3 && !reg_in_use(3) {
             Some(3u8)
         } else if !crosses_r2 && !reg_in_use(2) {
             Some(2u8)
@@ -1047,7 +1236,8 @@ pub(crate) fn hoist_per_loop_spills(
     f: &IrFunction,
     val_sizes: &HashMap<ValueId, u16>,
     avail_pool: &[u8],
-    per_bb_intra_regs: &[HashMap<ValueId, u8>],
+    per_bb_intra_regs: &mut [HashMap<ValueId, u8>],
+    intra: &IntraRealloc,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
     cur_slot_regs: &HashMap<SlotId, u8>,
     cur_val_regs: &HashMap<ValueId, u8>,
@@ -1218,16 +1408,26 @@ pub(crate) fn hoist_per_loop_spills(
             continue;
         }
 
-        let mut busy_mask = live_in[h_bi];
+        let mut cross_busy = live_in[h_bi];
+        let mut intra_mask = 0u16;
         for &bi in &body_bis {
-            busy_mask |= live_out[bi] | bb_def[bi] | bb_use[bi] | bb_intra[bi] | phi_defs[bi];
+            cross_busy |= live_out[bi] | bb_def[bi] | bb_use[bi] | phi_defs[bi];
+            intra_mask |= bb_intra[bi];
         }
-        let free_in_loop: Vec<u8> = avail_pool
+        let busy_mask = cross_busy | intra_mask;
+        let mut free_in_loop: Vec<u8> = avail_pool
             .iter()
             .copied()
             .filter(|&r| (busy_mask & reg_bit(r)) == 0)
             .collect();
-        if free_in_loop.is_empty() {
+        // #501: registers the loop's intra-block temps could give up without new spills.
+        let stealable: Vec<u8> = avail_pool
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&r| (cross_busy & reg_bit(r)) == 0 && (intra_mask & reg_bit(r)) != 0)
+            .collect();
+        if free_in_loop.is_empty() && stealable.is_empty() {
             continue;
         }
 
@@ -1296,6 +1496,48 @@ pub(crate) fn hoist_per_loop_spills(
             continue;
         }
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        // #501: when invariants outnumber the free registers, re-run the loop blocks' intra
+        // allocation without the top `k` intra registers and keep the largest `k` that spills
+        // no additional temp (the allocator can fall back to `r14` and shorter reuse chains).
+        let want = cands.len().saturating_sub(free_in_loop.len());
+        for k in (1..=want.min(stealable.len())).rev() {
+            let mut excl = cross_busy;
+            for &r in free_in_loop.iter().chain(&stealable[..k]) {
+                excl |= reg_bit(r);
+            }
+            let mut new_maps = Vec::with_capacity(body_bis.len());
+            let fits = body_bis.iter().all(|&bi| {
+                let pool: Vec<u8> = intra.per_bb_free[bi]
+                    .iter()
+                    .copied()
+                    .filter(|&r| (excl & reg_bit(r)) == 0)
+                    .collect();
+                let (m, _) = alloc_bb(
+                    program,
+                    &f.blocks[bi],
+                    val_sizes,
+                    &pool,
+                    cur_slot_regs,
+                    cur_val_regs,
+                    cur_consts,
+                    &intra.cross_block_vals,
+                );
+                let ok = m.len() >= per_bb_intra_regs[bi].len();
+                new_maps.push((bi, m));
+                ok
+            });
+            if fits {
+                for (bi, m) in new_maps {
+                    per_bb_intra_regs[bi] = m;
+                }
+                free_in_loop.extend_from_slice(&stealable[..k]);
+                break;
+            }
+        }
+        if free_in_loop.is_empty() {
+            continue;
+        }
 
         let mut preloads = Vec::new();
         let mut slot_ov = HashMap::new();

@@ -59,6 +59,13 @@ pub(crate) fn is_val_clobbered_between(
             if cg.cur_consts.contains_key(&d) {
                 continue;
             }
+            // #501: a `LoadLocal` aliased to its slot's register (#467) emits nothing.
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && v_reg.is_some()
+                && cg.cur_slot_regs.get(slot).copied() == v_reg
+            {
+                continue;
+            }
             if let Some(vr) = v_reg {
                 if cg.cur_val_regs.get(&d).copied() == Some(vr) {
                     return true;
@@ -313,7 +320,7 @@ pub(crate) fn analyze_rmw_accumulates(
     (load_skip, add_map)
 }
 
-fn is_pure_rhs_for_rmw(inst: &IrInst) -> bool {
+pub(crate) fn is_pure_rhs_for_rmw(inst: &IrInst) -> bool {
     matches!(
         inst,
         IrInst::ConstInt { .. }

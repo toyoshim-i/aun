@@ -1774,6 +1774,94 @@ pub fn clamp_loop(src: &[i32; 16], dst: &mut [i32; 16], n: u32, k: i32) -> i32 {
 }
 
 #[test]
+fn issue501_unrolled_mix_loop_keeps_invariants_in_freed_registers() {
+    // A 2x-unrolled 4-bus mix: the fused `[rA+off] += rD` sums and folded `[rB+4]` addresses
+    // need no register, so the gains move out of the loop instead of reloading from `[r15]`.
+    let src = r#"
+pub fn mix(src: &[i16; 32], a: &mut [i32; 32], b: &mut [i32; 32], c: &mut [i32; 32], d: &mut [i32; 32], n: u32, g0: i32, g1: i32, g2: i32, g3: i32) -> i32 {
+    let mut i: u32 = 0;
+    while i < n {
+        let x0: i32 = src[i] as i32;
+        a[i] = a[i] +% ((x0 *% g0) >> 16);
+        b[i] = b[i] +% ((x0 *% g1) >> 16);
+        c[i] = c[i] +% ((x0 *% g2) >> 16);
+        d[i] = d[i] +% ((x0 *% g3) >> 16);
+        let x1: i32 = src[i + 1] as i32;
+        a[i + 1] = a[i + 1] +% ((x1 *% g0) >> 16);
+        b[i + 1] = b[i + 1] +% ((x1 *% g1) >> 16);
+        c[i + 1] = c[i + 1] +% ((x1 *% g2) >> 16);
+        d[i + 1] = d[i + 1] +% ((x1 *% g3) >> 16);
+        i = i + 2;
+    }
+    return a[0] +% b[1] +% c[2] +% d[3];
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    // The spilled bound reload in the header is duplicated so the loop is bottom-tested.
+    let body = out
+        .asm_listing
+        .split("__aun_fn_0_mix:")
+        .nth(1)
+        .expect("mix body");
+    assert!(
+        !body.contains("goto .L_f0_bb1\n") && body.contains(") goto .L_f0_bb2"),
+        "issue #501: expected a rotated bottom-tested loop:\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let xs: Vec<i16> = (0..32).map(|k| (k * 1234 - 20000) as i16).collect();
+    let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s = vm.alloc_host_buf(&bytes);
+    let gains = [65536i32, 32768, -40000, 12345];
+    for &n in &[0u32, 2, 8, 32] {
+        let bufs: Vec<u32> = (0..4)
+            .map(|k| {
+                let init: Vec<u8> = (0..32i32).flat_map(|j| (j * 7 + k).to_le_bytes()).collect();
+                vm.alloc_host_buf(&init)
+            })
+            .collect();
+        let mut model = [[0i32; 32]; 4];
+        for (k, m) in model.iter_mut().enumerate() {
+            for (j, v) in m.iter_mut().enumerate() {
+                *v = j as i32 * 7 + k as i32;
+                if (j as u32) < n {
+                    *v = v.wrapping_add((i32::from(xs[j])).wrapping_mul(gains[k]) >> 16);
+                }
+            }
+        }
+        let want = model[0][0]
+            .wrapping_add(model[1][1])
+            .wrapping_add(model[2][2])
+            .wrapping_add(model[3][3]);
+        let got = vm.call(
+            "mix",
+            &[
+                ctx,
+                s,
+                bufs[0],
+                bufs[1],
+                bufs[2],
+                bufs[3],
+                n,
+                gains[0] as u32,
+                gains[1] as u32,
+                gains[2] as u32,
+                gains[3] as u32,
+            ],
+        ) as i32;
+        assert_eq!(got, want, "n={n}");
+        for (k, &buf) in bufs.iter().enumerate() {
+            for (j, &want) in model[k].iter().enumerate() {
+                let v = vm.read_u32(buf + j as u32 * 4) as i32;
+                assert_eq!(v, want, "n={n} bus={k} j={j}");
+            }
+        }
+    }
+}
+
+#[test]
 fn end_pointer_iv_with_shared_site_displacement_runs_every_iteration() {
     // `MEM[8 + i]` gives every OSR site a +32-byte displacement; the end-pointer bound must
     // carry it too (rp2350b_fc's PIO SM1 program load was skipped entirely).

@@ -842,16 +842,17 @@ impl<'a> CodegenPi32v2<'a> {
             .chain(self.cur_val_regs.values())
             .copied()
             .collect();
-        let (per_bb_intra_regs, intra_max_callee) = crate::regalloc::allocate_intra_block_regs(
-            self.program,
-            f,
-            &fn_val_sizes,
-            &avail_pool,
-            &used_cross_regs,
-            &self.cur_slot_regs,
-            &self.cur_val_regs,
-            &self.cur_consts,
-        );
+        let (mut per_bb_intra_regs, intra_max_callee, intra_realloc) =
+            crate::regalloc::allocate_intra_block_regs(
+                self.program,
+                f,
+                &fn_val_sizes,
+                &avail_pool,
+                &used_cross_regs,
+                &self.cur_slot_regs,
+                &self.cur_val_regs,
+                &self.cur_consts,
+            );
         let (hoisted_consts, hoisted_vids, promo_max) =
             crate::regalloc::promote_loop_spills_and_consts(
                 self.program,
@@ -868,7 +869,8 @@ impl<'a> CodegenPi32v2<'a> {
             f,
             &fn_val_sizes,
             &avail_pool,
-            &per_bb_intra_regs,
+            &mut per_bb_intra_regs,
+            &intra_realloc,
             &self.cur_consts,
             &self.cur_slot_regs,
             &self.cur_val_regs,
