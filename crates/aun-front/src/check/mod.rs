@@ -6,6 +6,7 @@ use aun_ir::*;
 use std::collections::HashMap;
 
 mod bcd;
+mod div64;
 mod erase;
 mod exit_hooks;
 mod expr;
@@ -124,6 +125,9 @@ pub struct Checker {
     /// `#[naked]` asm-bodied functions registered as `IrExternFn`:
     /// `sig_name -> (extern_id, is_exported, export_name)` (#177).
     pub(super) naked_fn_extern_ids: HashMap<String, (u32, bool, Option<String>)>,
+    /// Cached synthesized helper IDs for `udiv_u64_u32` / `sdiv_i64_i32` intrinsics (#522).
+    pub(super) udiv_u64_u32_fn: Option<u32>,
+    pub(super) sdiv_i64_i32_fn: Option<u32>,
 }
 
 impl Checker {
@@ -162,6 +166,8 @@ impl Checker {
             soa_pools: HashMap::new(),
             reentrant_depth_globals: HashMap::new(),
             naked_fn_extern_ids: HashMap::new(),
+            udiv_u64_u32_fn: None,
+            sdiv_i64_i32_fn: None,
         };
         checker.collect_items(file);
         checker.synthesize_exit_hooks();

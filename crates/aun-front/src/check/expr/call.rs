@@ -689,6 +689,50 @@ impl<'a> FnLowerer<'a> {
                     }
 
                     let Some(sig) = self.checker.fn_sigs.get(name).cloned() else {
+                        if matches!(name.as_str(), "udiv_u64_u32" | "sdiv_i64_i32") {
+                            let is_signed = name == "sdiv_i64_i32";
+                            if args.len() != 3 {
+                                self.checker.error(
+                                    format!("`{name}()` expects exactly 3 arguments (hi, lo, d)"),
+                                    expr.span,
+                                );
+                                return None;
+                            }
+                            let u32t = IrType::Int(IntType::U32);
+                            let i32t = IrType::Int(IntType::I32);
+                            let expected_tys = if is_signed {
+                                [i32t.clone(), u32t.clone(), i32t.clone()]
+                            } else {
+                                [u32t.clone(), u32t.clone(), u32t.clone()]
+                            };
+                            let mut lowered_args = Vec::with_capacity(3);
+                            for (arg, exp_ty) in args.iter().zip(&expected_tys) {
+                                let (v, ty) = self.lower_expr(arg, Some(exp_ty))?;
+                                if &ty != exp_ty {
+                                    self.checker.error(
+                                        format!(
+                                            "`{name}()` argument type mismatch: expected `{exp_ty:?}`, got `{ty:?}`"
+                                        ),
+                                        arg.span,
+                                    );
+                                    return None;
+                                }
+                                lowered_args.push(v);
+                            }
+                            let fid = if is_signed {
+                                self.checker.ensure_sdiv_i64_i32_fn()
+                            } else {
+                                self.checker.ensure_udiv_u64_u32_fn()
+                            };
+                            let ret_ty = if is_signed { i32t } else { u32t };
+                            let dst = self.fresh_val();
+                            self.emit(IrInst::Call {
+                                dst: Some(dst),
+                                func: fid,
+                                args: lowered_args,
+                            });
+                            return Some((dst, ret_ty));
+                        }
                         self.checker
                             .error(format!("undefined function `{name}`"), expr.span);
                         return None;

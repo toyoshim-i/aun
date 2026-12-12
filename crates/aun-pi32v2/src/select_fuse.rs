@@ -1740,12 +1740,16 @@ pub(crate) fn collect_phi_copies(
 impl CodegenPi32v2<'_> {
     pub(crate) fn emit_div_fixed_helpers(&mut self) {
         if self.helpers.need_div_fixed_u32 {
-            // 64-by-32 unsigned restoring division: r0 = ((u64::from(r0) << r2) / u64::from(r1)) as u32.
+            // #522: Exact 64-by-32 unsigned fixed-point division using hardware `rD = rA / rB (u)`:
+            //   r0 = ((u64::from(r0) << r2) / u64::from(r1)) as u32.
+            // Uses a 1-divide fast path when `hi == 0`, a 2-divide fast path when `d < 65536`,
+            // and 16-bit-digit Knuth Algorithm D (2 hardware divides + <=2 corrections/digit)
+            // instead of a 32-iteration restoring loop.
             let _ = writeln!(self.asm, "\t.p2align\t1");
             let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_u32,@function");
             let _ = writeln!(self.asm, "__aun_div_fixed_u32:");
-            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r7-r4}}");
-            // r4 = lo = r0 << r2, r5 = rem = (r0 >> (32 - r2)) % r1, r6 = divisor = r1, r7 = quot = 0
+            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r10-r4}}");
+            // r6 = d = r1, r4 = lo = r0 << r2, r5 = hi = (r0 >> (32 - r2)) % d
             let _ = writeln!(self.asm, "\tr6 = r1");
             let _ = writeln!(self.asm, "\tr4 = r0 << r2");
             let _ = writeln!(self.asm, "\tr3 = 32");
@@ -1754,25 +1758,106 @@ impl CodegenPi32v2<'_> {
             let _ = writeln!(self.asm, "\tr3 = r5 / r6 (u)");
             let _ = writeln!(self.asm, "\tr3 = r3 * r6");
             let _ = writeln!(self.asm, "\tr5 = r5 - r3");
-            let _ = writeln!(self.asm, "\tr7 = 0");
-            let _ = writeln!(self.asm, "\tr2 = 32");
-            let _ = writeln!(self.asm, ".L_dfu_lp:");
-            let _ = writeln!(self.asm, "\tr3 = r5 >> 31");
-            let _ = writeln!(self.asm, "\tr5 = r5 << 1");
-            let _ = writeln!(self.asm, "\tr0 = r4 >> 31");
+            // Fast path 1: hi == 0 -> single 32/32 hardware divide.
+            let _ = writeln!(self.asm, "\tif (r5 != 0) goto .L_dfu_wide");
+            let _ = writeln!(self.asm, "\tr0 = r4 / r6 (u)");
+            let _ = writeln!(self.asm, "\t{{pc, r10-r4}} = [sp++]");
+            // Fast path 2: d < 65536 -> two 32/32 hardware divides (no normalization needed).
+            let _ = writeln!(self.asm, ".L_dfu_wide:");
+            let _ = writeln!(self.asm, "\tr3 = r6 >> 16");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_knuth");
+            let _ = writeln!(self.asm, "\tr0 = r5 << 16");
+            let _ = writeln!(self.asm, "\tr1 = r4 >> 16");
+            let _ = writeln!(self.asm, "\tr0 = r0 | r1");
+            let _ = writeln!(self.asm, "\tr7 = r0 / r6 (u)");
+            let _ = writeln!(self.asm, "\tr1 = r7 * r6");
+            let _ = writeln!(self.asm, "\tr0 = r0 - r1");
+            let _ = writeln!(self.asm, "\tr0 = r0 << 16");
+            let _ = writeln!(self.asm, "\tr1 = r4.l (u)");
+            let _ = writeln!(self.asm, "\tr0 = r0 | r1");
+            let _ = writeln!(self.asm, "\tr1 = r0 / r6 (u)");
+            let _ = writeln!(self.asm, "\tr0 = r7 << 16");
+            let _ = writeln!(self.asm, "\tr0 = r0 | r1");
+            let _ = writeln!(self.asm, "\t{{pc, r10-r4}} = [sp++]");
+            // General Knuth Algorithm D (base 2^16, d >= 65536, hi < d).
+            // 4-step binary search for s = clz(d) in 0..=15 in r2, normalizing r6 = v = d << s.
+            let _ = writeln!(self.asm, ".L_dfu_knuth:");
+            let _ = writeln!(self.asm, "\tr2 = 0");
+            let _ = writeln!(self.asm, "\tr3 = r6 >> 24");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_c8");
+            let _ = writeln!(self.asm, "\tr6 = r6 << 8");
+            let _ = writeln!(self.asm, "\tr2 += 8");
+            let _ = writeln!(self.asm, ".L_dfu_c8:");
+            let _ = writeln!(self.asm, "\tr3 = r6 >> 28");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_c4");
+            let _ = writeln!(self.asm, "\tr6 = r6 << 4");
+            let _ = writeln!(self.asm, "\tr2 += 4");
+            let _ = writeln!(self.asm, ".L_dfu_c4:");
+            let _ = writeln!(self.asm, "\tr3 = r6 >> 30");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_c2");
+            let _ = writeln!(self.asm, "\tr6 = r6 << 2");
+            let _ = writeln!(self.asm, "\tr2 += 2");
+            let _ = writeln!(self.asm, ".L_dfu_c2:");
+            let _ = writeln!(self.asm, "\tr3 = r6 >> 31");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_c1");
+            let _ = writeln!(self.asm, "\tr6 = r6 << 1");
+            let _ = writeln!(self.asm, "\tr2 += 1");
+            let _ = writeln!(self.asm, ".L_dfu_c1:");
+            let _ = writeln!(self.asm, "\tif (r2 == 0) goto .L_dfu_norm");
+            let _ = writeln!(self.asm, "\tr5 = r5 << r2");
+            let _ = writeln!(self.asm, "\tr3 = 32");
+            let _ = writeln!(self.asm, "\tr3 = r3 - r2");
+            let _ = writeln!(self.asm, "\tr0 = r4 >> r3");
             let _ = writeln!(self.asm, "\tr5 = r5 | r0");
-            let _ = writeln!(self.asm, "\tr4 = r4 << 1");
-            let _ = writeln!(self.asm, "\tr7 = r7 << 1");
-            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_sub");
-            let _ = writeln!(self.asm, "\tif (r5 < r6) goto .L_dfu_next");
-            let _ = writeln!(self.asm, ".L_dfu_sub:");
-            let _ = writeln!(self.asm, "\tr5 = r5 - r6");
-            let _ = writeln!(self.asm, "\tr0 = 1");
-            let _ = writeln!(self.asm, "\tr7 = r7 | r0");
-            let _ = writeln!(self.asm, ".L_dfu_next:");
-            let _ = writeln!(self.asm, "\tif (--r2 != 0) goto .L_dfu_lp");
-            let _ = writeln!(self.asm, "\tr0 = r7");
-            let _ = writeln!(self.asm, "\t{{pc, r7-r4}} = [sp++]");
+            let _ = writeln!(self.asm, "\tr4 = r4 << r2");
+            let _ = writeln!(self.asm, ".L_dfu_norm:");
+            // r7 = v1 (top 16 bits >= 32768), r8 = v0 (low 16 bits), r9 = 65536 (base B)
+            let _ = writeln!(self.asm, "\tr7 = r6 >> 16");
+            let _ = writeln!(self.asm, "\tr8 = r6.l (u)");
+            let _ = writeln!(self.asm, "\tr9 = 65536");
+            // High 16-bit quotient digit q1 in r0, rhat in r1, un1 in r2
+            let _ = writeln!(self.asm, "\tr2 = r4 >> 16");
+            let _ = writeln!(self.asm, "\tr0 = r5 / r7 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r0 * r7");
+            let _ = writeln!(self.asm, "\tr1 = r5 - r3");
+            let _ = writeln!(self.asm, ".L_dfu_q1_chk:");
+            let _ = writeln!(self.asm, "\tif (r0 >= r9) goto .L_dfu_q1_dec");
+            let _ = writeln!(self.asm, "\tif (r1 >= r9) goto .L_dfu_q1_ok");
+            let _ = writeln!(self.asm, "\tr3 = r0 * r8");
+            let _ = writeln!(self.asm, "\tr10 = r1 << 16");
+            let _ = writeln!(self.asm, "\tr10 = r10 | r2");
+            let _ = writeln!(self.asm, "\tif (r3 <= r10) goto .L_dfu_q1_ok");
+            let _ = writeln!(self.asm, ".L_dfu_q1_dec:");
+            let _ = writeln!(self.asm, "\tr0 += -1");
+            let _ = writeln!(self.asm, "\tr1 = r1 + r7");
+            let _ = writeln!(self.asm, "\tgoto .L_dfu_q1_chk");
+            let _ = writeln!(self.asm, ".L_dfu_q1_ok:");
+            // un21 = ((un32 << 16) | un1) - q1 * v
+            let _ = writeln!(self.asm, "\tr5 = r5 << 16");
+            let _ = writeln!(self.asm, "\tr5 = r5 | r2");
+            let _ = writeln!(self.asm, "\tr3 = r0 * r6");
+            let _ = writeln!(self.asm, "\tr5 = r5 - r3");
+            let _ = writeln!(self.asm, "\tr4 = r4.l (u)");
+            let _ = writeln!(self.asm, "\tr2 = r0");
+            // Low 16-bit quotient digit q0 in r0, rhat in r1, un0 in r4
+            let _ = writeln!(self.asm, "\tr0 = r5 / r7 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r0 * r7");
+            let _ = writeln!(self.asm, "\tr1 = r5 - r3");
+            let _ = writeln!(self.asm, ".L_dfu_q0_chk:");
+            let _ = writeln!(self.asm, "\tif (r0 >= r9) goto .L_dfu_q0_dec");
+            let _ = writeln!(self.asm, "\tif (r1 >= r9) goto .L_dfu_q0_ok");
+            let _ = writeln!(self.asm, "\tr3 = r0 * r8");
+            let _ = writeln!(self.asm, "\tr10 = r1 << 16");
+            let _ = writeln!(self.asm, "\tr10 = r10 | r4");
+            let _ = writeln!(self.asm, "\tif (r3 <= r10) goto .L_dfu_q0_ok");
+            let _ = writeln!(self.asm, ".L_dfu_q0_dec:");
+            let _ = writeln!(self.asm, "\tr0 += -1");
+            let _ = writeln!(self.asm, "\tr1 = r1 + r7");
+            let _ = writeln!(self.asm, "\tgoto .L_dfu_q0_chk");
+            let _ = writeln!(self.asm, ".L_dfu_q0_ok:");
+            let _ = writeln!(self.asm, "\tr2 = r2 << 16");
+            let _ = writeln!(self.asm, "\tr0 = r2 | r0");
+            let _ = writeln!(self.asm, "\t{{pc, r10-r4}} = [sp++]");
             let _ = writeln!(
                 self.asm,
                 "\t.size\t__aun_div_fixed_u32, .-__aun_div_fixed_u32\n"
