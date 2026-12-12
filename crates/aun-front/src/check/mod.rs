@@ -131,6 +131,53 @@ pub struct Checker {
 }
 
 impl Checker {
+    fn check_static_targets(&mut self, ty: &IrType, expr: &Expr) {
+        match (ty, &expr.kind) {
+            (IrType::FnPtr(id), ExprKind::Ident(name)) => {
+                if let Some(sig) = self.fn_sigs.get(name) {
+                    self.record_stack_check(sig.clone(), *id);
+                }
+            }
+            (IrType::Struct(id), ExprKind::StructLit { fields, .. }) => {
+                for (field, value) in fields {
+                    if let Some((_, ty, _)) = self.program.structs[*id as usize]
+                        .fields
+                        .iter()
+                        .find(|(n, _, _)| n == field)
+                        .cloned()
+                    {
+                        self.check_static_targets(&ty, value);
+                    }
+                }
+            }
+            (IrType::Array { elem, .. }, ExprKind::ArrayLit(values)) => {
+                for v in values {
+                    self.check_static_targets(elem, v);
+                }
+            }
+            (IrType::Array { elem, .. }, ExprKind::ArrayRepeat { val, .. }) => {
+                self.check_static_targets(elem, val)
+            }
+            _ => {}
+        }
+    }
+
+    fn record_stack_check(&mut self, sig: FnSig, id: u32) {
+        let Some(bytes) = self.program.fn_ptr_sigs[id as usize].stack_bytes else {
+            return;
+        };
+        let name = if sig.is_extern {
+            self.program
+                .naked_bodies
+                .get(&sig.id)
+                .and_then(|b| b.export_name.clone())
+                .unwrap_or_else(|| self.program.externs[sig.id as usize].name.clone())
+        } else {
+            self.program.functions[sig.id as usize].name.clone()
+        };
+        self.program.fn_stack_checks.insert((name, bytes));
+    }
+
     pub fn check_and_lower(file: &File) -> Result<IrProgram, Vec<Diagnostic>> {
         let mut checker = Self {
             program: IrProgram::default(),
@@ -170,6 +217,15 @@ impl Checker {
             sdiv_i64_i32_fn: None,
         };
         checker.collect_items(file);
+        // Static initializers do not go through expression lowering.
+        for item in &file.items {
+            if let Item::Static(st) = item
+                && let Some((_, ty, _)) = checker.global_ids.get(&st.name).cloned()
+                && let Some(expr) = &st.init
+            {
+                checker.check_static_targets(&ty, expr);
+            }
+        }
         checker.synthesize_exit_hooks();
         checker.lower_functions(file);
         checker.check_queue_spsc_safety();

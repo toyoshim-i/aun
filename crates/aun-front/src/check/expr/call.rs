@@ -1100,6 +1100,7 @@ impl<'a> FnLowerer<'a> {
         sig_id: u32,
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        self.checker.record_stack_check(fn_sig.clone(), sig_id);
         let target = self.checker.program.fn_ptr_sigs[sig_id as usize].clone();
         if fn_sig.is_extern {
             let ef = self.checker.program.externs[fn_sig.id as usize].clone();

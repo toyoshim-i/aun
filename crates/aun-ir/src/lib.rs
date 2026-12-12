@@ -1046,6 +1046,8 @@ pub struct IrProgram {
     pub globals: Vec<IrGlobal>,
     pub externs: Vec<IrExternFn>,
     pub fn_ptr_sigs: Vec<IrFnPtrSig>,
+    /// Function symbol and promised stack bytes at typed coercions, before DCE.
+    pub fn_stack_checks: std::collections::BTreeSet<(String, u16)>,
     pub functions: Vec<IrFunction>,
     pub sites: Vec<Span>,
     /// Functions marked `#[isr_entry]` / `#[isr_entry(prio = N)]` (C-called ISR roots) -> priority.

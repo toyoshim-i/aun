@@ -468,6 +468,9 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
             );
         }
     }
+    for ((symbol, sp), bytes) in &out.stack_analysis.switch_roots {
+        println!("  fresh stack {symbol} at SP=0x{sp:04X}: {bytes} B");
+    }
     if !out.stack_analysis.assumptions.is_empty() {
         for a in &out.stack_analysis.assumptions {
             println!("  assumption {}: {}", a.symbol, a.detail);

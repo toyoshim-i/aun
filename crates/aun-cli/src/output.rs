@@ -175,6 +175,34 @@ pub(crate) fn format_manifest_json(
         );
     }
     let _ = writeln!(buf, "  ],");
+    let _ = writeln!(buf, "  \"stack_verified_targets\": [");
+    for (i, (sym, limit)) in out.stack_analysis.verified_targets.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.verified_targets.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            buf,
+            "    {{ \"sym\": \"{}\", \"limit\": {limit} }}{comma}",
+            json_escape(sym)
+        );
+    }
+    let _ = writeln!(buf, "  ],");
+    let _ = writeln!(buf, "  \"stack_roots\": [");
+    for (i, ((sym, sp), bytes)) in out.stack_analysis.switch_roots.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.switch_roots.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            buf,
+            "    {{ \"sym\": \"{}\", \"sp\": {sp}, \"bytes\": {bytes} }}{comma}",
+            json_escape(sym)
+        );
+    }
+    let _ = writeln!(buf, "  ],");
     let _ = writeln!(buf, "  \"stack_assumptions\": [");
     for (i, assumption) in out.stack_analysis.assumptions.iter().enumerate() {
         let comma = if i + 1 == out.stack_analysis.assumptions.len() {

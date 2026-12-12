@@ -944,3 +944,64 @@ pub fn main() {
             .any(|a| a.detail.contains("#[stack(4)]"))
     );
 }
+
+#[test]
+fn issue526_check_pointer_contract() {
+    let src = r#"static mut OUT: u16 = 0u16;
+
+#[stack(4)]
+pub type BlipFn = extern "asm" fn(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F);
+
+#[naked]
+fn blip(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "push af", "push bc", "push de", "push hl", "pop hl", "pop de", "pop bc", "pop af",
+            "ld ({OUT}), bc",
+            "ret",
+        );
+    }
+}
+
+static mut CB: BlipFn = blip;
+
+#[export_name("_main")]
+pub fn main() {
+    let mut i: u8 = 0u8;
+    while i < 3u8 {
+        CB(i);
+        i = i + 1u8;
+    }
+}
+"#;
+    let unknown = aun_front::compile_str(0, src).unwrap();
+    let mut warnings = Vec::new();
+    let mut analysis = StackAnalysis::default();
+    analysis
+        .check_fn_targets(&unknown, Some(&mut warnings))
+        .unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("blip") && w.contains("unknown"))
+    );
+    assert!(analysis.verified_targets.is_empty());
+    for src in [
+        src.to_string(),
+        src.replace("static mut CB: BlipFn = blip;", "struct Api { cb: BlipFn }\nstatic mut CB: BlipFn;\nstatic mut API: Api = Api { cb: blip };"),
+        src.replace(" = blip;", ";")
+            .replace("CB(i);", "CB = blip; CB(i);"),
+    ] {
+        let compile = |s: &str| {
+            let program = aun_front::compile_str(0, s).unwrap();
+            crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release())
+        };
+        let err = compile(&src).unwrap_err();
+        assert!(
+            err.contains("blip") && err.contains("needs 8") && err.contains("stack(4)"),
+            "{err}"
+        );
+        let (_,_,report)=compile(&src.replace("stack(4)", "stack(8)")).unwrap();
+        assert!(report.verified_targets.contains(&("blip".into(),8)));
+    }
+}

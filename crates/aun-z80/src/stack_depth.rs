@@ -26,6 +26,7 @@ use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 mod code_labels;
 mod register_advance;
 mod switch;
+mod targets;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DepthOutcome {
@@ -128,6 +129,7 @@ pub struct StackDepths<'a> {
     noreturn_switches: std::collections::BTreeSet<String>,
     /// Assumptions actually relied on during analysis (symbol -> detail).
     used_assumptions: std::collections::BTreeMap<String, String>,
+    switch_roots: std::collections::BTreeMap<(String, u16), u16>,
     /// Compiler-enforced recursion budgets (`symbol -> max_depth`).
     enforced_max_depths: HashMap<String, u16>,
     /// Declared but unenforced recursion budgets (`symbol -> max_depth`) for diagnostics.
@@ -216,6 +218,7 @@ impl<'a> StackDepths<'a> {
             indirect_site_max_bytes: HashMap::new(),
             indirect_site_targets: HashMap::new(),
             noreturn_switches: Default::default(),
+            switch_roots: Default::default(),
             used_assumptions: std::collections::BTreeMap::new(),
             enforced_max_depths: HashMap::new(),
             unenforced_max_depths: HashMap::new(),
@@ -1258,6 +1261,8 @@ pub struct StackAssumption {
 /// contribution is never a whole-program upper bound when unresolved symbols remain.
 #[derive(Debug, Clone, Default)]
 pub struct StackAnalysis {
+    /// Separate fresh stacks, keyed by entry and initial SP.
+    pub switch_roots: std::collections::BTreeMap<(String, u16), u16>,
     /// A proven whole-program upper bound, absent if any entry is unresolved.
     pub max_stack_bytes: Option<u16>,
     /// Combined contribution of bounded entries; never a whole-program bound when unknowns remain.
@@ -1272,6 +1277,7 @@ pub struct StackAnalysis {
     pub enforced_recursions: Vec<EnforcedRecursion>,
     pub unknowns: Vec<StackUnknown>,
     pub assumptions: Vec<StackAssumption>,
+    pub verified_targets: std::collections::BTreeSet<(String, u16)>,
 }
 impl StackAnalysis {
     pub fn note_unknown(&mut self, symbol: String, reason: String) {
@@ -1803,6 +1809,8 @@ pub fn analyze_program_with_contract(
         .collect::<Vec<_>>();
     let enforced_recursions = sd.resolved_recursions.into_values().collect::<Vec<_>>();
     StackAnalysis {
+        verified_targets: Default::default(),
+        switch_roots: sd.switch_roots,
         max_stack_bytes: if unknowns.is_empty() { total } else { None },
         known_stack_bytes: total.unwrap_or(u16::MAX),
         function_bounds,

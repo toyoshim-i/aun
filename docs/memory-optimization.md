@@ -32,17 +32,20 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
     [stack.externs]
     "0xC000" = 24
     "0xF200" = 8
+    "<startup:crt0.s>" = 0
 
     [stack.switch]
     launch = "noreturn"
-    "<startup:crt0.s>" = 0
 
     [stack.indirect]
     _dispatch_fn = 16
     _table_call = ["_handler_a", "_handler_b"]
     ```
-    All declared contracts are listed explicitly under `Stack assumptions:` in `--memory-report` and `stack_assumptions` in `manifest.json`.
-    For a non-returning loader, name the entry symbol in `[stack.switch]`. After `ld sp, imm16`, the analyzer accepts straight-line code with known stack effects ending in an unconditional jump to a contracted external target. The assumptions report the fresh stack peak separately. Reserve that space below the new SP in the loader memory map.
+    For a typed callback, `#[stack(N)]` excludes the two-byte return address. The Z80 backend checks known target functions against this limit and reports E007 on overflow. The manifest lists checked targets under `stack_verified_targets`. Unknown bounds produce warnings. Calls through mutable memory or externally supplied pointers can still require an assumption, listed under `stack_assumptions`.
+
+    After `ld sp, imm16`, each path must have known stack effects and end in a halt, a balanced loop, or a jump to a contracted external target. For external handoffs, declare the loader entry in `[stack.switch]` as shown above. The declaration promises that the external target never returns. A return or an unbounded path leaves the old stack bound unknown.
+
+    The memory report and `manifest.json` list fresh stacks separately. Each `stack_roots` entry gives the function symbol, initial SP and peak bytes used below it. Reserve that space in the loader memory map.
 
 ## Step 2: Remove Dead Code and Demo/Unused Data
 

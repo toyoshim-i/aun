@@ -376,13 +376,14 @@ pub fn compile_z80_sdasz80(
     let mut stack_items = items.clone();
     stack_depth::append_naked_stack_items(&mut stack_items, program, 0);
     codegen::append_resident_naked_lir_items(&mut items, program);
-    let stack_analysis = sdasz80::analyze_stack(
+    let mut stack_analysis = sdasz80::analyze_stack(
         &stack_items,
         program,
         &layout,
         opts.symbol_prefix.as_deref(),
         &opts.stack_contract,
     );
+    stack_analysis.check_fn_targets(program, None)?;
     if let Some(stack) = program.target.as_ref().and_then(|t| t.stacks.first()) {
         let budget = (stack.end as u16)
             .saturating_sub(stack.start as u16)
@@ -977,7 +978,7 @@ pub fn compile_z80_with_external_asms(
     };
 
     let fn_tstates = compute_resident_fn_tstates(program, &plan, &assembled);
-    let stack_analysis = analyze_program_stack(
+    let mut stack_analysis = analyze_program_stack(
         program,
         external_asms,
         &plan,
@@ -986,6 +987,7 @@ pub fn compile_z80_with_external_asms(
         blob_lir,
         &mut layout_warnings,
     );
+    stack_analysis.check_fn_targets(program, Some(&mut layout_warnings))?;
     let max_stack_bytes = stack_analysis.max_stack_bytes;
     let mut fn_frames = layout.fn_frames.clone();
     for frame in &mut fn_frames {
