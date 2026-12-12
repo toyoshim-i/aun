@@ -270,8 +270,15 @@ pub fn allocate_cross_block_regs(
                             | (Some(BranchHint::Unlikely), false, true) => {}
                             (Some(BranchHint::Likely), false, true)
                             | (Some(BranchHint::Unlikely), true, false) => {
-                                has_unlikely_ancestor = true;
-                                w = (w / 16).max(1);
+                                // #520: a cold entry still executes the full inner loop.
+                                if loop_depth[dom_idx] < d
+                                    && program.target.as_ref().is_some_and(|t| t.arch == "pi32v2")
+                                {
+                                    w = w.max(200);
+                                } else {
+                                    has_unlikely_ancestor = true;
+                                    w = (w / 16).max(1);
+                                }
                             }
                             _ => {
                                 // Keep non-unlikely depth-`d` loop blocks strictly above depth-0
@@ -937,6 +944,24 @@ pub fn allocate_cross_block_regs(
         }
     }
 
+    // #520: prioritize loop-carried locals over values used only in
+    // mutually exclusive cold arms of large multi-exit loops.
+    if program.target.as_ref().is_some_and(|t| t.arch == "pi32v2") {
+        for lp in cfg.natural_loops() {
+            if lp.body.len() < 16 {
+                continue;
+            }
+            let header = bb_idx_by_id[&lp.header];
+            for (o, obj) in objs.iter().enumerate() {
+                if matches!(obj, RegObj::Slot(_))
+                    && live_in[header].contains(o)
+                    && lp.body.iter().any(|b| bb_def[bb_idx_by_id[b]].contains(o))
+                {
+                    obj_weight[o] = obj_weight[o].saturating_mul(4);
+                }
+            }
+        }
+    }
     // 7. Priority-ordered greedy graph coloring with Phi coalescing hints.
     let mut order: Vec<usize> = (0..n_objs).collect();
     order.sort_by(|&a, &b| obj_weight[b].cmp(&obj_weight[a]).then_with(|| a.cmp(&b)));

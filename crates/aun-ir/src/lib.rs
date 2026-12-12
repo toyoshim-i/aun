@@ -13,6 +13,7 @@ pub mod known_bits;
 pub mod le16;
 pub mod licm;
 pub mod loop_opt;
+mod loop_shadow;
 pub mod opt;
 pub mod osr;
 pub mod outline;

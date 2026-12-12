@@ -120,6 +120,81 @@ enum Inv {
     Slot(String),
 }
 
+// #521: after instruction selection, a call-free block may have a free r14
+// even when earlier allocation had to reserve it for memory operations.
+// Cache a repeatedly spilled multiplier until the block's next label.
+fn cache_multiplier(lines: &mut [String], private: &HashSet<u32>) {
+    if private.is_empty()
+        || lines.len() > 256
+        || lines.iter().any(|l| {
+            let t = l.trim();
+            t.contains("r14")
+                || t.contains('#')
+                || t.contains('{')
+                || t.contains('}')
+                || t.starts_with("call")
+                || t.starts_with("if")
+                || t.contains("rts")
+        })
+    {
+        return;
+    }
+    for start in 0..lines.len() {
+        let Some((lhs, src)) = lines[start].trim().split_once(" = ") else {
+            continue;
+        };
+        let Some(off) = parse_r15_imm_word(lhs) else {
+            continue;
+        };
+        if !private.contains(&off) || !is_gpr(src) {
+            continue;
+        }
+        let mut hits = vec![];
+        for i in start + 1..lines.len().saturating_sub(1) {
+            let t = lines[i].trim();
+            if t.starts_with("goto")
+                || r15_store_range(t)
+                    .is_some_and(|range| range.is_none_or(|(s, w)| s < off + 4 && off < s + w))
+            {
+                break;
+            }
+            let Some((reg, _, o, 4)) = parse_slot_load(t) else {
+                continue;
+            };
+            if o != off {
+                continue;
+            }
+            let mul = lines[i + 1].trim();
+            if !mul.contains(" * ") || reads_replaceable(mul, reg) != Some(true) {
+                continue;
+            }
+            // Only erase a reload when its destination dies before any other read.
+            if !writes_reg(mul, reg)
+                && !lines[i + 2..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| line_mentions_reg(l, reg) || l.starts_with("goto"))
+                    .is_some_and(|l| {
+                        l.split_once(" = ")
+                            .is_some_and(|(dst, rhs)| dst == reg && !line_mentions_reg(rhs, reg))
+                    })
+            {
+                continue;
+            }
+            hits.push((i, reg.to_string()));
+        }
+        if hits.len() < 2 {
+            continue;
+        }
+        let src = src.to_string();
+        for (i, reg) in hits {
+            lines[i].clear();
+            lines[i + 1] = replace_reg_token(&lines[i + 1], &reg, "r14");
+        }
+        lines[start].push_str(&format!("\n\tr14 = {src}"));
+        break;
+    }
+}
 pub(super) fn peephole_loop_const_r14(
     asm: &str,
     fn_ssa_offs: &HashMap<String, HashSet<u32>>,
@@ -143,6 +218,20 @@ pub(super) fn peephole_loop_const_r14(
     }
     let empty = HashSet::new();
 
+    for h in 0..lines.len() {
+        if !lines[h].starts_with(".L_f") || !lines[h].ends_with(':') {
+            continue;
+        }
+        let Some(fi) = fn_of[h] else { continue };
+        let Some(private) = fn_ssa_offs.get(lines[fi].trim_end_matches(':')) else {
+            continue;
+        };
+        let len = lines[h + 1..]
+            .iter()
+            .take_while(|l| !l.trim_end().ends_with(':'))
+            .count();
+        cache_multiplier(&mut lines[h + 1..h + 1 + len], private);
+    }
     let mut h = 0;
     while h < lines.len() {
         let Some(lbl) = lines[h]
@@ -462,5 +551,34 @@ __aun_fn_52_mix:
         );
         assert!(!out.contains("r1 = [r15+356]"), "{out}");
         assert_eq!(out.matches("r3 = r3 * r14").count(), 2, "{out}");
+    }
+}
+
+#[test]
+fn issue521_cache_private_multiplier_only_until_clobber() {
+    let body = [
+        "[r15+364] = r0",
+        "r1 = [r15+364]",
+        "r2 = r11 * r1",
+        "r1 = 128",
+        "r1 = [r15+364]",
+        "r2 = r12 * r1",
+        "r1 = 4",
+    ];
+    let run = |barrier: &str| {
+        let mut lines = body.map(String::from);
+        lines[3] = barrier.into();
+        cache_multiplier(&mut lines, &HashSet::from([364]));
+        lines.join("\n")
+    };
+    assert_eq!(run("r1 = 128").matches("* r14").count(), 2);
+    for barrier in [
+        "call f",
+        "r14 = 2",
+        "h[r15+366] = r1",
+        "r1 = r1 + 1",
+        "if (r0 == 0) goto .L",
+    ] {
+        assert!(!run(barrier).contains("* r14"));
     }
 }

@@ -2055,6 +2055,11 @@ fn is_reg_dead_after<S: AsRef<str>>(rest: &[S], reg: &str) -> bool {
         if t.is_empty() || t.starts_with(';') {
             continue;
         }
+        // Calls read their register arguments implicitly. A following label
+        // cannot prove that an argument register was dead before the call.
+        if t.starts_with("call ") {
+            return false;
+        }
         if t == "rts" || t.starts_with("{pc") {
             // Note: `r0` is the return value at `rts` / `{pc,...}`, so never treat `r0` as dead there.
             return reg != "r0";

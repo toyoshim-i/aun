@@ -54,6 +54,7 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
         if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
             live_out.insert(v);
         }
+        sink_products(&mut bb.insts, &live_out);
         // Bound compile time and avoid repeatedly rescheduling entire large blocks.
         for _ in 0..2 {
             let mut changed = false;
@@ -225,6 +226,87 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
             } else if !remove.contains(&i) {
                 bb.insts.push(inst);
             }
+        }
+    }
+}
+
+// #521: sinking just the final add can extend the live range of the shift.
+// Move the whole single-use multiply/shift chain together instead.
+fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
+    if insts.len() > 256
+        || insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Mul,
+                        ..
+                    }
+                )
+            })
+            .count()
+            < 2
+    {
+        return;
+    }
+    let mut counts = HashMap::<ValueId, usize>::new();
+    let mut shifts = HashSet::new();
+    for inst in &*insts {
+        inst.for_each_use(|v| *counts.entry(v).or_default() += 1);
+        if let IrInst::ConstInt {
+            dst, val: 0..=31, ..
+        } = inst
+        {
+            shifts.insert(*dst);
+        }
+    }
+    let mut score = pressure(insts, live_out);
+    for end in (1..insts.len()).rev() {
+        let mut needed = HashSet::new();
+        insts[end].for_each_use(|v| {
+            needed.insert(v);
+        });
+        let mut group = vec![];
+        let mut mul = false;
+        for i in (end.saturating_sub(40)..end).rev() {
+            let IrInst::BinOp {
+                dst,
+                op,
+                mode,
+                rhs,
+                ty: IrType::Int(crate::IntType::I32),
+                ..
+            } = &insts[i]
+            else {
+                continue;
+            };
+            if !needed.contains(dst) || counts.get(dst) != Some(&1) || live_out.contains(dst) {
+                continue;
+            }
+            match op {
+                IrBinOp::Shr if shifts.contains(rhs) => {}
+                IrBinOp::Mul if *mode == ArithMode::Wrapping => mul = true,
+                IrBinOp::Add | IrBinOp::Sub if *mode == ArithMode::Wrapping => {}
+                _ => continue,
+            }
+            group.push(i);
+            insts[i].for_each_use(|v| {
+                needed.insert(v);
+            });
+        }
+        if !mul || group.len() < 2 || group.last() == Some(&(end - group.len())) {
+            continue;
+        }
+        let mut candidate = insts.clone();
+        for (k, &i) in group.iter().enumerate() {
+            let inst = candidate.remove(i);
+            candidate.insert(end - 1 - k, inst);
+        }
+        let next = pressure(&candidate, live_out);
+        if next < score {
+            *insts = candidate;
+            score = next;
         }
     }
 }

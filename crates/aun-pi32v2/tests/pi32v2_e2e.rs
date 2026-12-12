@@ -2348,3 +2348,31 @@ pub fn octave(p: i32) -> i32 {
         );
     }
 }
+
+#[test]
+fn issue520_sibling_reference_and_early_loop_exit() {
+    let out = compile(
+        r#"
+        #[inline(never)]
+        fn set(p: &mut u32) { *p = 77u32; }
+        pub fn phase(start: u32, n: u32, stop: u32) -> u32 {
+            let mut pos: u32 = start;
+            if n == 0u32 { set(&mut pos); }
+            else {
+                for i in 0u32..n {
+                    if i == stop { break; }
+                    pos = pos +% 3u32;
+                }
+            }
+            pos
+        }
+    "#,
+        StateModel::Context,
+        true,
+    );
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize + 16]);
+    for (n, stop, want) in [(0, 0, 77), (10, 3, 8), (10, 12, 29), (8, 0, u32::MAX)] {
+        assert_eq!(vm.call("phase", &[ctx, u32::MAX, n, stop]), want);
+    }
+}
