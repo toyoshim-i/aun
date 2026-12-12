@@ -2031,36 +2031,53 @@ fn z80_e2e_issue202_narrow_byte_product_multiplies() {
             0u8
         }
     "#;
-    let prog = aun_front::compile_str(0, src).unwrap();
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
-    assert!(
-        out.asm_listing.contains("mul16x8_lp"),
-        "issue #202: mul8wide/mul16x8 must use 8-iteration mul16x8 loop:\n{}",
-        out.asm_listing
-    );
-    assert!(
-        !out.asm_listing.contains("mul8wide_mul16_lp")
-            && !out.asm_listing.contains("mul16x8_r_mul16_lp")
-            && !out.asm_listing.contains("mul16x8_l_mul16_lp")
-            && !out.asm_listing.contains("lowmul_mul16_lp"),
-        "issue #202: byte-product multiplies must not emit 16-iteration mul16_lp:\n{}",
-        out.asm_listing
-    );
-
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.pc = out.code_origin;
-    cpu.sp = 0xBFFF;
-    cpu.write8(0xFFFF, 0x76);
-    cpu.push16(0xFFFF);
-    cpu.halted = false;
-    while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #202");
-        cpu.step(&mut hal);
+    // #429 shares __aun_mul16 even in speed mode for cold functions.
+    // Exercise both the original cold calls and the hot inline path.
+    let hot_src = src.replace("#[inline(never)]", "#[hot] #[inline(never)]");
+    for (source, hot) in [(src, false), (hot_src.as_str(), true)] {
+        let mut prog = aun_front::compile_str(0, source).unwrap();
+        prog.opt_goal = aun_ir::OptGoal::Speed;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+        if hot {
+            assert!(
+                out.asm_listing.contains("mul16x8_lp"),
+                "issue #202: mul8wide/mul16x8 must use 8-iteration mul16x8 loop:\n{}",
+                out.asm_listing
+            );
+            assert!(
+                !out.asm_listing.contains("mul8wide_mul16_lp")
+                    && !out.asm_listing.contains("mul16x8_r_mul16_lp")
+                    && !out.asm_listing.contains("mul16x8_l_mul16_lp")
+                    && !out.asm_listing.contains("lowmul_mul16_lp"),
+                "issue #202: byte-product multiplies must not emit 16-iteration mul16_lp:\n{}",
+                out.asm_listing
+            );
+        } else {
+            assert!(
+                out.asm_listing.contains("__aun_mul16:"),
+                "issue #429: cold multiplies should share the helper:\n{}",
+                out.asm_listing
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.pc = out.code_origin;
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #202");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(
+            cpu.a, 0,
+            "issue #202 runtime failed (hot={hot}) at step {}",
+            cpu.a
+        );
     }
-    assert_eq!(cpu.a, 0, "issue #202 runtime failed at step {}", cpu.a);
 }
 
 #[test]
