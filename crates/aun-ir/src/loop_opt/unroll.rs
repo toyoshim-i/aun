@@ -937,21 +937,7 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
         // Redirect original Copy 0 latch -> `copy1_entry`.
         func.blocks[id_to_idx[&latch_id]].term = Terminator::Goto(copy1_entry);
 
-        // 2. Epilogue copy: inputs are header Phis directly, latch jumps to `epi_merge_id`.
-        let header_phi_id_map: HashMap<ValueId, ValueId> =
-            phis.iter().map(|&(d, _, _, _)| (d, d)).collect();
-        let (epi_blocks, epi_entry, epi_latch, epi_outputs) = clone_body_copy(
-            &orig_blocks,
-            &body_ids,
-            latch_id,
-            &phis,
-            &header_phi_id_map,
-            epi_merge_id,
-            &mut alloc_bb,
-            &mut alloc_val,
-        );
-
-        // 3. `unroll_pre_id`: splice between `pre_id` and `header_id`, computing `limit_even = limit & !1`.
+        // 2. `unroll_pre_id`: splice between `pre_id` and `header_id`, computing `limit_even = limit & !1`.
         let mask_val = match iv_ty {
             crate::IrType::Int(crate::IntType::U8) => 0xFEi64,
             crate::IrType::Int(crate::IntType::U16) => 0xFFFEi64,
@@ -980,6 +966,29 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
             ],
             term: Terminator::Goto(header_id),
         };
+
+        // 3. Epilogue copy: inputs are header Phis directly, except for an unsigned IV whose
+        //    post-loop value is guaranteed to equal `limit_even_v` (decoupling the main-loop IV
+        //    from epilogue uses so OSR/countdown passes see it as dead at loop exit, #501).
+        let is_unsigned_iv = matches!(
+            iv_ty,
+            crate::IrType::Int(crate::IntType::U8 | crate::IntType::U16 | crate::IntType::U32)
+        );
+        let epi_iv_val = if is_unsigned_iv { limit_even_v } else { iv_phi };
+        let header_phi_id_map: HashMap<ValueId, ValueId> = phis
+            .iter()
+            .map(|&(d, _, _, _)| (d, if d == iv_phi { epi_iv_val } else { d }))
+            .collect();
+        let (epi_blocks, epi_entry, epi_latch, epi_outputs) = clone_body_copy(
+            &orig_blocks,
+            &body_ids,
+            latch_id,
+            &phis,
+            &header_phi_id_map,
+            epi_merge_id,
+            &mut alloc_bb,
+            &mut alloc_val,
+        );
         // Redirect `pre_id` -> `unroll_pre_id` (only the edge that went to `header_id`).
         if let Some(&p_idx) = id_to_idx.get(&pre_id) {
             match &mut func.blocks[p_idx].term {
@@ -1031,7 +1040,7 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
             }
         };
 
-        // 5. `epi_check_id`: check `iv_phi < limit_v` -> `epi_entry` else `epi_merge_id`.
+        // 5. `epi_check_id`: check `epi_iv_val < limit_v` -> `epi_entry` else `epi_merge_id`.
         let rem_cond_v = alloc_val();
         let epi_check_bb = BasicBlock {
             id: epi_check_id,
@@ -1040,7 +1049,7 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
                 op: cmp_op,
                 mode: crate::ArithMode::Wrapping,
                 ty: iv_ty.clone(),
-                lhs: iv_phi,
+                lhs: epi_iv_val,
                 rhs: limit_v,
                 site_id: 0,
             }],
@@ -1065,10 +1074,11 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
         for &(phi_d, ref phi_ty, _, _) in &phis {
             let mv = alloc_val();
             merge_map.insert(phi_d, mv);
+            let skip_val = if phi_d == iv_phi { epi_iv_val } else { phi_d };
             merge_insts.push(IrInst::Phi {
                 dst: mv,
                 ty: phi_ty.clone(),
-                incoming: vec![(epi_check_id, phi_d), (epi_latch, epi_outputs[&phi_d])],
+                incoming: vec![(epi_check_id, skip_val), (epi_latch, epi_outputs[&phi_d])],
             });
         }
         let epi_merge_bb = BasicBlock {

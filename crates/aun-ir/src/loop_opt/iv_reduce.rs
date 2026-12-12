@@ -558,13 +558,23 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
     is_release: bool,
     pointer_bytes: u16,
 ) -> bool {
+    reduce_loop_index_addrs_with_config(func, globals, is_release, pointer_bytes, 3, false)
+}
+
+pub fn reduce_loop_index_addrs_with_config(
+    func: &mut IrFunction,
+    globals: &[IrGlobal],
+    is_release: bool,
+    pointer_bytes: u16,
+    max_osr_ptrs: usize,
+    osr_multi_array_unrolled: bool,
+) -> bool {
     if func.blocks.is_empty() || pointer_bytes > 4 {
         return false;
     }
 
     let mut any_changed = false;
     let mut processed_headers: HashSet<BlockId> = HashSet::new();
-    const MAX_OSR_PTRS_PER_LOOP: usize = 3;
 
     loop {
         let cfg = Cfg::build(func);
@@ -1112,7 +1122,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
         // Coalesce sibling fixed-offset array fields of the same static global (e.g.
         // `P.kind[pi]`, `P.sx[pi]`, `P.vy[pi]`) sharing `(gid, iv_slot, elem_size, init, step)`
         // into one stepped base pointer with constant `(ix + d)` displacements (#185).
-        groups = merge_and_cap_global_osr_groups(groups, MAX_OSR_PTRS_PER_LOOP);
+        groups = merge_and_cap_global_osr_groups(groups, max_osr_ptrs);
 
         let group_site_set: HashSet<(BlockId, usize)> = groups
             .iter()
@@ -1379,6 +1389,28 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
         // (b) step a non-local pointer across an unrolled `step > 1` loop (#359.1).
         if pointer_bytes >= 4 {
             let single_group = groups.len() == 1;
+            let unrolled_iv_dead = |g: &OsrGroup| {
+                osr_multi_array_unrolled
+                    && g.step == 2
+                    && g.elem_size >= 2
+                    && !has_inner_loop
+                    && !has_call
+                    && func
+                        .locals
+                        .iter()
+                        .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U32))
+                    && !iv_read_after_loop(g.iv_slot)
+                    && iv_body_loads_only_osr(
+                        func,
+                        &bb_idx_map,
+                        header,
+                        &body,
+                        g.iv_slot,
+                        &iv_candidates,
+                        &final_site_set,
+                        &val_iv,
+                    )
+            };
             groups.retain(|g| {
                 let is_local_arr = matches!(g.base_key, OsrBaseKey::LocalPtr(_))
                     || addr_local_of.contains_key(&g.base_val);
@@ -1386,7 +1418,10 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     return false;
                 }
                 end_ptr_elig_ivs.contains(&g.iv_slot)
-                    || (g.step > 1 && (g.is_runtime_ptr || (single_group && g.sites.len() >= 2)))
+                    || (g.step > 1
+                        && (g.is_runtime_ptr
+                            || unrolled_iv_dead(g)
+                            || (single_group && g.sites.len() >= 2)))
             });
             if groups.is_empty() {
                 continue;

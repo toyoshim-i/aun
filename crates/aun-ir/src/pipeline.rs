@@ -169,7 +169,7 @@ impl TargetArch {
             },
             TargetArch::Pi32v2 => TargetOptProfile {
                 opt_config: OptConfig::pi32v2(),
-                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                loop_opt: LoopOptPolicy::pi32v2(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
                 lower_bcd_before_opt: false,

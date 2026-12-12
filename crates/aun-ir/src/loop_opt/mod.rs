@@ -2,6 +2,7 @@
 
 mod countdown;
 mod countdown_u16;
+mod countdown_u32;
 mod iv_reduce;
 mod local_ssa;
 mod mem_coalesce;
@@ -15,6 +16,7 @@ mod unroll;
 use crate::*;
 pub use countdown::*;
 pub use countdown_u16::*;
+pub use countdown_u32::*;
 pub use iv_reduce::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
@@ -38,6 +40,10 @@ pub struct LoopOptPolicy {
     pub lower_memset_memcpy: bool,
     /// Run pointer OSR and loop index-address strength reduction passes.
     pub pointer_osr: bool,
+    /// Maximum stepped OSR pointers per loop (`3` default, `5` on `pi32v2`).
+    pub max_osr_ptrs_per_loop: usize,
+    /// Allow multi-array static OSR on unrolled (`step > 1`) 32-bit loops.
+    pub osr_multi_array_unrolled: bool,
     /// Reduce loop bitmask shifts (`1 << i` -> `mask <<= 1`).
     pub reduce_bitmask_shifts: bool,
     /// Sink cold guard spills and cold loads out of hot loop bodies.
@@ -48,6 +54,8 @@ pub struct LoopOptPolicy {
     pub narrow_u16_to_u8: bool,
     /// Convert `u16` count-up loops to countdown.
     pub u16_countup_to_countdown: bool,
+    /// Convert dead `u32` count-up loops (`step == 1|2`) to rotated countdowns (`DJNZ`).
+    pub u32_countup_to_countdown: bool,
     /// Schedule loads near use and sink join copies into predecessors.
     pub schedule_loads: bool,
     /// Sink pure expressions into branches.
@@ -62,11 +70,14 @@ impl LoopOptPolicy {
             pre_opt_smc_fold: false,
             lower_memset_memcpy: true,
             pointer_osr: true,
+            max_osr_ptrs_per_loop: 3,
+            osr_multi_array_unrolled: false,
             reduce_bitmask_shifts: true,
             sink_cold_loads: true,
             rotate_counted_loops: true,
             narrow_u16_to_u8: true,
             u16_countup_to_countdown: true,
+            u32_countup_to_countdown: false,
             schedule_loads: true,
             sink_pure_exprs: false,
         }
@@ -80,11 +91,14 @@ impl LoopOptPolicy {
             pre_opt_smc_fold: true,
             lower_memset_memcpy: true,
             pointer_osr: false,
+            max_osr_ptrs_per_loop: 3,
+            osr_multi_array_unrolled: false,
             reduce_bitmask_shifts: false,
             sink_cold_loads: false,
             rotate_counted_loops: false,
             narrow_u16_to_u8: true,
             u16_countup_to_countdown: false,
+            u32_countup_to_countdown: false,
             schedule_loads: false,
             sink_pure_exprs: true,
         }
@@ -97,11 +111,14 @@ impl LoopOptPolicy {
             pre_opt_smc_fold: true,
             lower_memset_memcpy: true,
             pointer_osr: true,
+            max_osr_ptrs_per_loop: 3,
+            osr_multi_array_unrolled: false,
             reduce_bitmask_shifts: true,
             sink_cold_loads: false,
             rotate_counted_loops: true,
             narrow_u16_to_u8: true,
             u16_countup_to_countdown: true,
+            u32_countup_to_countdown: false,
             schedule_loads: false,
             sink_pure_exprs: true,
         }
@@ -114,13 +131,27 @@ impl LoopOptPolicy {
             pre_opt_smc_fold: true,
             lower_memset_memcpy,
             pointer_osr: true,
+            max_osr_ptrs_per_loop: 3,
+            osr_multi_array_unrolled: false,
             reduce_bitmask_shifts: false,
             sink_cold_loads: false,
             rotate_counted_loops: true,
             narrow_u16_to_u8: false,
             u16_countup_to_countdown: false,
+            u32_countup_to_countdown: false,
             schedule_loads: false,
             sink_pure_exprs: true,
+        }
+    }
+
+    /// JieLi `pi32v2` 32-bit DSP loop pipeline: supports up to 5 stepped pointers on 2x-unrolled
+    /// loops (since RMW `[rB+imm] += rD` caps at +124) and lowers dead `u32` loops to `DJNZ`.
+    pub const fn pi32v2() -> Self {
+        Self {
+            max_osr_ptrs_per_loop: 5,
+            osr_multi_array_unrolled: true,
+            u32_countup_to_countdown: true,
+            ..Self::wide_16_32bit(false)
         }
     }
 }
@@ -159,7 +190,14 @@ pub fn optimize_mir_loops_with_policy(
             osr_byte_copy_loops(func, globals, is_release);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
-            reduce_loop_index_addrs_with_ptr_size(func, globals, is_release, pointer_bytes);
+            reduce_loop_index_addrs_with_config(
+                func,
+                globals,
+                is_release,
+                pointer_bytes,
+                policy.max_osr_ptrs_per_loop,
+                policy.osr_multi_array_unrolled,
+            );
             hoist_dead_counted_loop_phi_ivs(func, is_release);
             collapse_osr_ref_aliases(func);
         }
@@ -170,6 +208,9 @@ pub fn optimize_mir_loops_with_policy(
         if policy.sink_cold_loads {
             sink_cold_guard_spills_with_context(func, structs, machines, globals);
             sink_cold_loads_with_context(func, structs, machines, globals);
+        }
+        if policy.u32_countup_to_countdown {
+            convert_u32_countup_to_countdown(func);
         }
         if policy.rotate_counted_loops {
             rotate_counted_loops_with_options(func, size_mode);
