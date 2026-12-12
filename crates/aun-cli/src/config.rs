@@ -171,6 +171,7 @@ pub(crate) enum TomlSection {
     Test,
     Opt,
     StackExterns,
+    StackSwitch,
     StackIndirect,
     Other,
 }
@@ -336,6 +337,7 @@ pub(crate) fn parse_aun_toml(
                 "[overlay_asm]" => TomlSection::OverlayAsm,
                 "[test]" => TomlSection::Test,
                 "[opt]" => TomlSection::Opt,
+                "[stack.switch]" => TomlSection::StackSwitch,
                 "[stack.externs]" => TomlSection::StackExterns,
                 "[stack.indirect]" => TomlSection::StackIndirect,
                 _ => TomlSection::Other,
@@ -396,6 +398,12 @@ pub(crate) fn parse_aun_toml(
                     ));
                 }
             },
+            TomlSection::StackSwitch => {
+                if !matches!(val, "\"noreturn\"" | "'noreturn'") {
+                    return Err(format!("expected \"noreturn\" for {key} in [stack.switch]"));
+                }
+                stack_contract.noreturn_switches.insert(key.to_string());
+            }
             TomlSection::StackExterns => {
                 let bytes = parse_u16_addr(val).ok_or_else(|| {
                     format!(

@@ -116,3 +116,23 @@ pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16)
     let b1 = b0 + b_len as u32;
     a0 < b1 && b0 < a1
 }
+
+/// Alias the same trampoline for each stacked signature. The final LIR
+/// retains its cleanup contract without any additional machine instructions.
+pub(super) fn emit_indirect_jump(asm: &mut LirEmission, program: &aun_ir::IrProgram, reg: Reg16) {
+    use crate::lir::LirItem;
+    let base = format!("__aun_jp_{}", reg.as_str());
+    asm.emit_item(LirItem::Blank).unwrap();
+    for (id, sig) in program.fn_ptr_sigs.iter().enumerate() {
+        if sig
+            .params
+            .iter()
+            .any(|(_, r)| r.eq_ignore_ascii_case("stack"))
+        {
+            asm.emit_item(LirItem::Label(format!("{base}_sig{id}")))
+                .unwrap();
+        }
+    }
+    asm.emit_item(LirItem::Label(base)).unwrap();
+    emit_inst!(asm, Jp, b::mem(b::r16(reg))).unwrap();
+}

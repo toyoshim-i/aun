@@ -1027,7 +1027,14 @@ impl<'a> EmitCtx<'a> {
                 } else if use_jp_hl {
                     self.asm
                         .emit_annotated(
-                            b::build(b::Opcode::Call, vec![b::symbol("__aun_jp_hl".to_string())]),
+                            b::build(
+                                b::Opcode::Call,
+                                vec![b::symbol(if has_stack_args {
+                                    format!("__aun_jp_hl_sig{sig_id}")
+                                } else {
+                                    "__aun_jp_hl".to_string()
+                                })],
+                            ),
                             uses_annot,
                             None,
                         )
@@ -1035,7 +1042,14 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.asm
                         .emit_annotated(
-                            b::build(b::Opcode::Call, vec![b::symbol("__aun_jp_iy".to_string())]),
+                            b::build(
+                                b::Opcode::Call,
+                                vec![b::symbol(if has_stack_args {
+                                    format!("__aun_jp_iy_sig{sig_id}")
+                                } else {
+                                    "__aun_jp_iy".to_string()
+                                })],
+                            ),
                             uses_annot,
                             None,
                         )

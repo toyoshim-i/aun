@@ -31,6 +31,10 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
     ```toml
     [stack.externs]
     "0xC000" = 24
+    "0xF200" = 8
+
+    [stack.switch]
+    launch = "noreturn"
     "<startup:crt0.s>" = 0
 
     [stack.indirect]
@@ -38,6 +42,7 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
     _table_call = ["_handler_a", "_handler_b"]
     ```
     All declared contracts are listed explicitly under `Stack assumptions:` in `--memory-report` and `stack_assumptions` in `manifest.json`.
+    For a non-returning loader, name the entry symbol in `[stack.switch]`. After `ld sp, imm16`, the analyzer accepts straight-line code with known stack effects ending in an unconditional jump to a contracted external target. The assumptions report the fresh stack peak separately. Reserve that space below the new SP in the loader memory map.
 
 ## Step 2: Remove Dead Code and Demo/Unused Data
 

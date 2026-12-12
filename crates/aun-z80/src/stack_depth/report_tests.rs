@@ -373,6 +373,12 @@ fn issues493_to_495_naked_dot_rel_and_inline_arg_stack_analysis() {
         "#493/#494: expected proven max_stack_bytes"
     );
 
+    assert_eq!(
+        analysis.function_bounds.get("rand16"),
+        Some(&4),
+        "{analysis:?}"
+    );
+
     // #495: pop hl; inc hl; ...; push hl; jp target keeps depth balanced.
     let ext_s = "\
     .area _CODE
@@ -786,5 +792,155 @@ srl1:
     assert_eq!(
         StackDepths::new(&parse_zilog_to_lir(&twice)).depth("main"),
         Ok(6)
+    );
+}
+
+#[test]
+fn issue524_trampoline() {
+    let program = aun_front::compile_str(
+        0,
+        r#"static mut OUT: u8 = 0u8;
+static mut SRC: [u8; 16] = [0u8; 16];
+static mut DST: [u8; 16] = [0u8; 16];
+
+#[naked]
+fn copy_n(n: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "ld hl, {SRC}",
+            "ld de, {DST}",
+            "push iy",
+            "push af",
+            "neg",
+            "and 0x07",
+            "add a, a",
+            "ld c, a",
+            "ld b, 0",
+            "ld iy, .Lldi8",
+            "add iy, bc",
+            "pop af",
+            "ld c, a",
+            "call .Lcall_iy",
+            "pop iy",
+            "ret",
+            ".Lcall_iy:",
+            "jp (iy)",
+            ".Lldi8:",
+            "ldi", "ldi", "ldi", "ldi", "ldi", "ldi", "ldi", "ldi",
+            "jp pe, .Lldi8",
+            "ret",
+        );
+    }
+}
+
+#[export_name("_main")]
+pub fn main() { copy_n(5u8); OUT = DST[0]; }
+"#,
+    )
+    .unwrap();
+    let (asm, _, report) =
+        crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release()).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}\n{asm}");
+    assert!(report.max_stack_bytes.is_some());
+}
+
+#[test]
+fn issue524_entry() {
+    let program = aun_front::compile_str(
+        0,
+        r#"static mut OUT: u8 = 0u8;
+static mut SRC: [u8; 8] = [0u8; 8];
+
+#[naked]
+fn run5() clobbers(A, B, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "push hl",
+            "ld b, 5",
+            ".Lwlp:",
+            "ld a, (de)",
+            "inc de",
+            "jp (ix)",
+            ".Lsrl3:",
+            "srl a", "srl a", "srl a",
+            "ld (hl), a",
+            "inc hl",
+            "djnz .Lwlp",
+            "pop hl",
+            "ret",
+            ".Lplain:",
+            "ld (hl), a",
+            "inc hl",
+            "djnz .Lwlp",
+            "pop hl",
+            "ret",
+            "_run5_use_srl3::",
+            "push ix",
+            "ld ix, .Lsrl3",
+            "ld de, {SRC}",
+            "ld hl, {OUT}",
+            "call {run5}",
+            "pop ix",
+            "ret",
+        );
+    }
+}
+
+#[naked]
+fn use_srl3() clobbers(A, B, D, E, H, L, F) {
+    unsafe { asm!("jp _run5_use_srl3"); }
+}
+
+#[export_name("_main")]
+pub fn main() { use_srl3(); }
+"#,
+    )
+    .unwrap();
+    let (asm, _, report) =
+        crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release()).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}\n{asm}");
+    assert!(report.max_stack_bytes.is_some());
+}
+
+#[test]
+fn issue525_stack_args() {
+    let program = aun_front::compile_str(0, r#"static mut OUT: u16 = 0u16;
+
+#[stack(4)]
+pub type BlipFn = extern "asm" fn(ch: u8 in A, ticks: u16 in stack) clobbers(A, B, C, D, E, H, L, F);
+
+#[naked]
+fn blip(ch: u8 in A, ticks: u16 in stack) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "pop hl",
+            "pop bc",
+            "ld ({OUT}), bc",
+            "jp (hl)",
+        );
+    }
+}
+
+static mut CB: BlipFn = blip;
+
+#[export_name("_main")]
+pub fn main() {
+    let mut i: u8 = 0u8;
+    while i < 3u8 {
+        CB(i, 0x020Bu16);
+        i = i + 1u8;
+    }
+}
+"#).unwrap();
+    let (asm, _, report) =
+        crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release()).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}\n{asm}");
+    assert!(report.max_stack_bytes.is_some());
+    assert_eq!(report.max_stack_bytes, Some(12));
+    assert!(
+        report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("#[stack(4)]"))
     );
 }

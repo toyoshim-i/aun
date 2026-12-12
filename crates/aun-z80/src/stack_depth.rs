@@ -25,6 +25,7 @@ use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 
 mod code_labels;
 mod register_advance;
+mod switch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DepthOutcome {
@@ -63,6 +64,8 @@ pub struct EnforcedRecursion {
 /// `[stack.externs]` / `[stack.indirect]` in `aun.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StackContract {
+    /// Entries allowed to hand off to a fresh stack without returning.
+    pub noreturn_switches: std::collections::BTreeSet<String>,
     /// Declared max stack bytes (excluding caller's 2-byte CALL return address)
     /// for out-of-image symbols, normalized absolute addresses (e.g. `"0xC000"`),
     /// or external startup modules (e.g. `"<startup:crt0.s>"` or `"crt0.s"`).
@@ -122,6 +125,7 @@ pub struct StackDepths<'a> {
     indirect_site_max_bytes: HashMap<String, (u16, String)>,
     /// User-declared indirect dispatch target sets per entry symbol.
     indirect_site_targets: HashMap<String, (Vec<String>, String)>,
+    noreturn_switches: std::collections::BTreeSet<String>,
     /// Assumptions actually relied on during analysis (symbol -> detail).
     used_assumptions: std::collections::BTreeMap<String, String>,
     /// Compiler-enforced recursion budgets (`symbol -> max_depth`).
@@ -211,6 +215,7 @@ impl<'a> StackDepths<'a> {
             extern_contracts: HashMap::new(),
             indirect_site_max_bytes: HashMap::new(),
             indirect_site_targets: HashMap::new(),
+            noreturn_switches: Default::default(),
             used_assumptions: std::collections::BTreeMap::new(),
             enforced_max_depths: HashMap::new(),
             unenforced_max_depths: HashMap::new(),
@@ -818,6 +823,14 @@ impl<'a> StackDepths<'a> {
                     match effects.stack {
                         StackEffect::Adjust(delta) => d -= i32::from(delta),
                         StackEffect::Assign => {
+                            if let LirInst::Ld16Imm {
+                                dst: Reg16::SP,
+                                val: SymExpr::Addr(sp),
+                            } = inst
+                                && self.check_switch(entry, i, *sp)
+                            {
+                                break;
+                            }
                             note_unknown(format!("`{entry}` loads SP"));
                             break;
                         }
@@ -847,13 +860,23 @@ impl<'a> StackDepths<'a> {
                     // A computed `jp (rr)` is only resolved where it used to be unknown (live
                     // stack data); otherwise declared indirect-target contracts still apply.
                     let frame_live = d_rel != 0 || matches!(ret_state, RetState::InReg(..));
+                    // A bare indirect tail jump can be a local call trampoline.
+                    // Explicit dispatch contracts still take precedence.
+                    let trampoline = matches!(shape, LirInst::JpInd(_))
+                        && i >= start
+                        && !self.indirect_site_max_bytes.contains_key(entry)
+                        && !self.indirect_site_targets.contains_key(entry)
+                        && self.indirect_targets.is_none()
+                        && items[start..i]
+                            .iter()
+                            .all(|it| !matches!(it, LirItem::Inst(_)));
                     let targets = match shape {
                         LirInst::Jp { cond: None, target } if target == "__aun_jtbl_dispatch" => {
                             code_reg(Reg16::HL)
                                 .filter(|(_, _, off)| !off)
                                 .and_then(|(_, tbl, _)| self.jump_table_entries(tbl))
                         }
-                        LirInst::JpInd(r) if frame_live => {
+                        LirInst::JpInd(r) if frame_live || trampoline => {
                             code_reg(*r).and_then(|(_, lbl, off)| {
                                 let t = self.local_label_idx(lbl)?;
                                 if *off {
@@ -873,7 +896,7 @@ impl<'a> StackDepths<'a> {
                     }
                     // #518: a jump through the entry value depends on what the caller passes.
                     if let LirInst::JpInd(r) = shape
-                        && frame_live
+                        && (frame_live || trampoline)
                         && code_reg(*r).is_some_and(|(_, lbl, _)| lbl == ENTRY_VALUE)
                     {
                         if entry_dep.is_some_and(|prev| prev != *r) {
@@ -1535,6 +1558,32 @@ pub fn analyze_program_with_contract(
         extern_contracts.insert(norm, (bytes, detail));
     }
     let mut indirect_site_max_bytes: HashMap<String, (u16, String)> = HashMap::new();
+    // Stacked signatures share the same machine-code trampoline but have
+    // distinct symbol aliases, so cleanup and bounds stay call-site specific.
+    for (id, sig) in program.fn_ptr_sigs.iter().enumerate() {
+        let cleanup: u16 = sig
+            .params
+            .iter()
+            .filter(|(_, reg)| reg.eq_ignore_ascii_case("stack"))
+            .map(|(ty, _)| program.type_size(ty))
+            .sum();
+        if cleanup == 0 {
+            continue;
+        }
+        for reg in ["hl", "iy"] {
+            let name = format!("__aun_jp_{reg}_sig{id}");
+            callee_cleanup_bytes.insert(name.clone(), cleanup);
+            if let Some(bytes) = sig.stack_bytes {
+                indirect_site_max_bytes.insert(
+                    name,
+                    (
+                        bytes,
+                        format!("declared #[stack({bytes})] on typed function pointer(s)"),
+                    ),
+                );
+            }
+        }
+    }
     let mut saw_any_indirect = false;
     let mut all_indirect_bounded = true;
     let mut max_fn_ptr_stack = 0u16;
@@ -1542,6 +1591,16 @@ pub fn analyze_program_with_contract(
         for bb in &f.blocks {
             for inst in &bb.insts {
                 if let aun_ir::IrInst::CallIndirect { sig, .. } = inst {
+                    if sig
+                        .and_then(|id| program.fn_ptr_sigs.get(id as usize))
+                        .is_some_and(|s| {
+                            s.params
+                                .iter()
+                                .any(|(_, r)| r.eq_ignore_ascii_case("stack"))
+                        })
+                    {
+                        continue;
+                    }
                     saw_any_indirect = true;
                     if let Some(sig_id) = sig
                         && let Some(b) = program
@@ -1615,6 +1674,7 @@ pub fn analyze_program_with_contract(
         .with_callee_cleanup_bytes(callee_cleanup_bytes)
         .with_indirect_site_contracts(indirect_site_max_bytes, indirect_site_targets)
         .with_enforced_recursions(enforced_max_depths, unenforced_max_depths);
+    sd.noreturn_switches.clone_from(&contract.noreturn_switches);
     let mut main = 0u16;
     let mut groups = std::collections::BTreeMap::<u8, u16>::new();
     let mut function_bounds = std::collections::BTreeMap::new();
@@ -1692,9 +1752,37 @@ pub fn analyze_program_with_contract(
                 .or_insert_with(|| "target is outside the analyzed code".into());
         }
     }
-    for (symbol, outcome) in sd.memo {
-        if let Some(reason) = outcome.unknown {
-            failures.entry(symbol).or_insert(reason);
+    for (symbol, outcome) in &sd.memo {
+        // An entry-dependent summary is a request for caller context, not an
+        // independent root. Unresolved uses already propagate to their roots.
+        if outcome.entry_dep.is_some() || symbol.contains('\0') {
+            continue;
+        }
+        if let Some(reason) = &outcome.unknown {
+            failures
+                .entry(symbol.clone())
+                .or_insert_with(|| reason.clone());
+        }
+    }
+    // #526: report naked bodies using the same CALL-inclusive convention.
+    // Probe them after collecting failures: a local assembly helper may need
+    // caller register context and is not an independent image entry point.
+    for (&id, body) in &program.naked_bodies {
+        let symbol = body
+            .export_name
+            .clone()
+            .unwrap_or_else(|| z80_sym(&program.externs[id as usize].name));
+        if !sd.has_label(&symbol) || function_bounds.contains_key(&symbol) {
+            continue;
+        }
+        let outcome = sd.depth_outcome(&symbol);
+        if outcome.unknown.is_none()
+            && outcome.entry_dep.is_none()
+            && outcome.escapes.is_empty()
+            && let Some(bytes) = outcome.bytes.checked_add(2)
+        {
+            function_local_bounds.insert(symbol.clone(), outcome.local_bytes);
+            function_bounds.insert(symbol, bytes);
         }
     }
     let total = groups.values().try_fold(main, |sum, n| sum.checked_add(*n));
