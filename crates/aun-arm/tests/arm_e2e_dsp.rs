@@ -80,3 +80,93 @@ fn rp2350_e2e_issue503_ranged_wrapping_mul_shr16_lowers_to_smulwb_smlawb() {
         30000i32.wrapping_mul(0x7FFF_FFFF) >> 16
     );
 }
+
+#[test]
+fn rp2350_e2e_issue503_asm_with_clobber_list_keeps_r2_r3_temps() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut IN: [i16; 4] @ 0x20011800;
+        static mut OUT: [i32; 8] @ 0x20011900;
+
+        fn sat16(x: i32) -> i16 {
+            let mut res: i32 = 0i32;
+            unsafe { asm!("ssat r0, #16, r0", in("r0") x, out("r0") res, clobbers(r0)); }
+            res as i16
+        }
+
+        // The block names r3 and overwrites it: values cached there must survive.
+        fn sat16_r3(x: i32) -> i16 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!("mov r3, #0", "ssat r0, #16, r0", in("r0") x, out("r0") res, clobbers(r0, r3));
+            }
+            res as i16
+        }
+
+        #[inline(never)]
+        fn mix(g: i32 in 0..=65536) {
+            for n in 0u32..4u32 {
+                let filt: i32 = IN[n] as i32;
+                let y: i16 = sat16((filt *% g) >> 15i32);
+                OUT[n] = OUT[n] +% (filt >> 1i32) +% (y as i32);
+            }
+        }
+
+        #[inline(never)]
+        fn mix_r3(g: i32 in 0..=65536) {
+            for n in 0u32..4u32 {
+                let filt: i32 = IN[n] as i32;
+                let y: i16 = sat16_r3((filt *% g) >> 15i32);
+                OUT[n +% 4u32] = OUT[n +% 4u32] +% (filt >> 1i32) +% (y as i32);
+            }
+        }
+
+        pub fn main() {
+            IN[0] = 32767i16; IN[1] = -32767i16; IN[2] = 1234i16; IN[3] = -5i16;
+            mix(65536i32);
+            mix_r3(40000i32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #503 asm");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #503 asm");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn mix ").expect("mix");
+    let rest = &asm[start + 1..];
+    let mix_body = &rest[..rest.find("// fn ").unwrap_or(rest.len())];
+    // The loop body (its back edge is the only `blo`): no spill stores and no copies around
+    // the asm block.
+    let loop_end = mix_body.find("    blo ").expect("rotated loop");
+    let loop_start = mix_body[..loop_end].rfind("__bb").expect("loop label");
+    let loop_body = &mix_body[loop_start..loop_end];
+    assert!(
+        !loop_body
+            .lines()
+            .any(|l| l.trim_start().starts_with("mov ") || l.contains("[r9,")),
+        "issue #503: values live across a clobbers(r0) asm block must stay in registers:\n{mix_body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(400_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    let input = [32767i32, -32767, 1234, -5];
+    for (n, &x) in input.iter().enumerate() {
+        let sat = |v: i32| v.clamp(-32768, 32767);
+        assert_eq!(
+            vm.read32(0x2001_1900 + 4 * n as u32) as i32,
+            (x >> 1) + sat((x * 65536) >> 15),
+            "mix n={n}"
+        );
+        assert_eq!(
+            vm.read32(0x2001_1910 + 4 * n as u32) as i32,
+            (x >> 1) + sat(((x as i64 * 40000) >> 15) as i32),
+            "mix_r3 n={n}"
+        );
+    }
+}

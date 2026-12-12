@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 mod binop;
+mod inline_asm;
 mod le16;
 mod reg;
 use reg::*;
@@ -2339,100 +2340,7 @@ impl<'a> Codegen<'a> {
                 dst,
                 clobbers,
             } => {
-                self.r12_global_base = None;
-                // Only flush caller-saved scratch regs + any callee-saved pool regs explicitly
-                // clobbered by THIS `asm!` block (or all if `clobbers` is omitted) (#299).
-                self.flush_caller_saved_regs(fid);
-                let mut local_clob_mask: u8 = 0;
-                if let Some(cs) = clobbers {
-                    for r in inputs
-                        .iter()
-                        .map(|(r, _, _)| r.as_str())
-                        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
-                        .chain(cs.iter().map(String::as_str))
-                    {
-                        if let Some(idx) = ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT]
-                            .iter()
-                            .position(|&p| p == r)
-                        {
-                            local_clob_mask |= 1 << idx;
-                        }
-                    }
-                } else {
-                    local_clob_mask = 0x7F;
-                }
-                for idx in 0..ARM_CALLEE_SAVED_COUNT {
-                    if (local_clob_mask & (1 << idx)) != 0 {
-                        self.evict_reg_if_live(fid, idx, None);
-                    }
-                }
-                // Ensure any callee-saved pool register touched by inline asm is saved in prologue.
-                for r in inputs
-                    .iter()
-                    .map(|(r, _, _)| r.as_str())
-                    .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                    .chain(dst.iter().map(|(r, _, _)| r.as_str()))
-                    .chain(
-                        clobbers
-                            .as_deref()
-                            .unwrap_or(&[])
-                            .iter()
-                            .map(String::as_str),
-                    )
-                {
-                    if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
-                        self.reg.fn_used_mask |= 1 << idx;
-                    }
-                }
-                // Load inputs (load `r12` last since `emit_load_reg` uses `r12` as scratch for large offsets).
-                for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r != "r12") {
-                    let sz = type_size(self.program, ty);
-                    self.emit_load_val(reg, fid, *val, sz, is_signed_ty(ty));
-                }
-                for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r == "r12") {
-                    let sz = type_size(self.program, ty);
-                    self.emit_load_val(reg, fid, *val, sz, is_signed_ty(ty));
-                }
-                for line in template.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        let _ = writeln!(self.asm, "    {t}");
-                    }
-                }
-                if let Some((reg, dst_v, ty)) = dst {
-                    let sz = type_size(self.program, ty);
-                    self.emit_inline_asm_dst(reg, fid, *dst_v, sz);
-                }
-                // Store outputs without clobbering any output register.
-                if outputs.len() == 1 && outputs[0].0 != "r1" && outputs[0].0 != "r12" {
-                    let (ref reg, addr_val, ref ty) = outputs[0];
-                    let sz = type_size(self.program, ty);
-                    let addr_loc = self.val_addr(fid, addr_val);
-                    self.emit_load_reg("r1", addr_loc, 4, false);
-                    let mn = match sz {
-                        1 => "strb",
-                        2 => "strh",
-                        _ => "str",
-                    };
-                    let _ = writeln!(self.asm, "    {mn} {reg}, [r1, #0]");
-                } else if !outputs.is_empty() {
-                    for (reg, _, _) in outputs {
-                        let _ = writeln!(self.asm, "    push {{{reg}}}");
-                    }
-                    for (_, addr_val, ty) in outputs.iter().rev() {
-                        let sz = type_size(self.program, ty);
-                        let addr_loc = self.val_addr(fid, *addr_val);
-                        let _ = writeln!(self.asm, "    pop {{r0}}");
-                        self.emit_load_reg("r1", addr_loc, 4, false);
-                        let mn = match sz {
-                            1 => "strb",
-                            2 => "strh",
-                            _ => "str",
-                        };
-                        let _ = writeln!(self.asm, "    {mn} r0, [r1, #0]");
-                    }
-                }
+                self.emit_inline_asm(fid, template, inputs, outputs, dst, clobbers);
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
                 let ok = self.fresh_lbl("assert_ok");

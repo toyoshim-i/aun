@@ -1390,6 +1390,23 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                     }
                     break;
                 }
+                // #503: `mov rT, rS; <alu> rD, rN, rM[, shift]` reading `rT` -> read `rS`.
+                if matches!(lmn, "add" | "sub" | "rsb" | "and" | "orr" | "eor" | "bic") {
+                    let p: Vec<&str> = lops.split(',').map(str::trim).collect();
+                    if (p.len() == 3 || p.len() == 4)
+                        && (p[1] == rt || p[2] == rt)
+                        && p.get(3)
+                            .is_none_or(|sh| (all_mentioned_mask(sh) & rt_m) == 0)
+                        && (p[0] == rt || (live_after[off + step] & rt_m) == 0)
+                    {
+                        let na = if p[1] == rt { rs.as_str() } else { p[1] };
+                        let nb = if p[2] == rt { rs.as_str() } else { p[2] };
+                        let tail = p.get(3).map(|sh| format!(", {sh}")).unwrap_or_default();
+                        lines[abs + step] = format!("    {lmn} {}, {na}, {nb}{tail}", p[0]);
+                        lines[abs].clear();
+                    }
+                    break;
+                }
                 if matches!(lmn, "cmp" | "cmn" | "tst") {
                     let p: Vec<&str> = lops.split(',').map(str::trim).collect();
                     if p.len() == 2
@@ -2224,6 +2241,36 @@ __bb3:
         assert!(
             out.contains("    blo __bb14\n") && !out.contains("    b __bb14\n"),
             "#503: expected the cmp/bhs-headed loop to be bottom-tested:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue503_forwards_mov_into_register_alu_operands() {
+        let asm = "\
+// fn mix [r9_vals: 300..380]
+mix:
+    push {r4, r5, lr}
+__bb2:
+    ldr r12, [r4, #256]
+    mov r3, r2
+    add r3, r12, r3
+    str r3, [r4, #256]
+    mov r1, r5
+    sub r0, r12, r1, lsl #2
+    str r0, [r4, #0]
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    pop {r4, r5, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        assert!(
+            out.contains("    add r3, r12, r2\n") && !out.contains("mov r3, r2"),
+            "#503: expected `mov r3, r2` forwarded into the add:\n{out}"
+        );
+        assert!(
+            out.contains("    sub r0, r12, r5, lsl #2\n") && !out.contains("mov r1, r5"),
+            "#503: expected `mov r1, r5` forwarded into the shifted operand:\n{out}"
         );
     }
 }
