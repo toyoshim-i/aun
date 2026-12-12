@@ -164,3 +164,172 @@ pub fn test_div_q28(num: i32, den: i32) -> i32 {
         assert_eq!(got, expected, "Q28 div({num}, {den})");
     }
 }
+
+#[test]
+fn pi32v2_issue523_fully_unrolls_iv_branching_hot_loop_and_sroas_local_array() {
+    let src = r#"
+static TAPS: [i32; 8] = [3i32, -5i32, 7i32, 11i32, -13i32, 17i32, 19i32, -23i32];
+static mut LP: [i32; 8] = [0i32; 8];
+static mut POS: [u16; 8] = [0u16; 8];
+static mut NEG: [u16; 8] = [0u16; 8];
+static mut BIG: [i32; 8] = [0i32; 8];
+static mut ODD: i32 = 0i32;
+
+#[hot]
+pub fn fdn(seed: i32, g: i32) -> i32 {
+    let mut sum_l: i32 = 0i32;
+    let mut sum_r: i32 = 0i32;
+    let mut h: [i32; 8] = [0i32; 8];
+    for j in 0u8..8u8 {
+        let oj: i32 = if j == 0u8 || j == 4u8 {
+            let mut p: u16 = POS[j] +% 3u16;
+            if p >= 13u16 { p = p -% 13u16; }
+            POS[j] = p;
+            let q: u16 = if p == 0u16 { 12u16 } else { p -% 1u16 };
+            ((TAPS[j] *% seed) >> 2i32) +% (p as i32) -% (q as i32)
+        } else {
+            let mut w: u16 = POS[j] +% 1u16;
+            if w >= 11u16 { w = 0u16; }
+            POS[j] = w;
+            let r: u16 = if w < 5u16 { w +% 6u16 } else { w -% 5u16 };
+            (TAPS[j] +% seed) ^ (r as i32)
+        };
+        if (j & 1u8) == 0u8 {
+            sum_l = sum_l +% oj;
+        } else {
+            sum_r = sum_r +% oj;
+        }
+        if oj < 0i32 { NEG[j] = NEG[j] +% 1u16; }
+        let m0: i32 = (oj *% 37i32) ^ (oj >> 3i32);
+        let m1: i32 = (m0 +% g) *% (m0 -% 11i32);
+        let m2: i32 = (m1 >> 5i32) ^ (m1 << 2i32);
+        let m3: i32 = (m2 *% 13i32) +% (oj & 255i32);
+        BIG[j] = BIG[j] ^ m3;
+        let lp: i32 = LP[j] +% (((oj -% LP[j]) *% g) >> 4i32);
+        LP[j] = lp;
+        h[j] = lp >> 1i32;
+    }
+    let t0: i32 = h[0u8] +% h[1u8];
+    let t1: i32 = h[2u8] -% h[3u8];
+    let t2: i32 = h[4u8] +% h[5u8];
+    let t3: i32 = h[6u8] -% h[7u8];
+    (sum_l -% sum_r) +% ((t0 -% t1) ^ (t2 +% t3)) +% ODD +% BIG[3u8] +% (NEG[5u8] as i32)
+}
+"#;
+    fn model(st: &mut St, seed: i32, g: i32) -> i32 {
+        let St {
+            lp,
+            pos,
+            neg,
+            big,
+            odd,
+        } = st;
+        const TAPS: [i32; 8] = [3, -5, 7, 11, -13, 17, 19, -23];
+        let (mut sl, mut sr) = (0i32, 0i32);
+        let mut h = [0i32; 8];
+        for j in 0..8 {
+            let oj = if j == 0 || j == 4 {
+                let mut p = pos[j].wrapping_add(3);
+                if p >= 13 {
+                    p -= 13;
+                }
+                pos[j] = p;
+                let q = if p == 0 { 12 } else { p - 1 };
+                (TAPS[j].wrapping_mul(seed) >> 2)
+                    .wrapping_add(p as i32)
+                    .wrapping_sub(q as i32)
+            } else {
+                let mut w = pos[j].wrapping_add(1);
+                if w >= 11 {
+                    w = 0;
+                }
+                pos[j] = w;
+                let r = if w < 5 { w + 6 } else { w - 5 };
+                TAPS[j].wrapping_add(seed) ^ (r as i32)
+            };
+            if j & 1 == 0 {
+                sl = sl.wrapping_add(oj);
+            } else {
+                sr = sr.wrapping_add(oj);
+            }
+            if oj < 0 {
+                neg[j] = neg[j].wrapping_add(1);
+            }
+
+            let m0 = oj.wrapping_mul(37) ^ (oj >> 3);
+            let m1 = m0.wrapping_add(g).wrapping_mul(m0.wrapping_sub(11));
+            let m2 = (m1 >> 5) ^ (m1 << 2);
+            let m3 = m2.wrapping_mul(13).wrapping_add(oj & 255);
+            big[j] ^= m3;
+            let v = lp[j].wrapping_add((oj.wrapping_sub(lp[j])).wrapping_mul(g) >> 4);
+            lp[j] = v;
+            h[j] = v >> 1;
+        }
+        let t0 = h[0].wrapping_add(h[1]);
+        let t1 = h[2].wrapping_sub(h[3]);
+        let t2 = h[4].wrapping_add(h[5]);
+        let t3 = h[6].wrapping_sub(h[7]);
+        sl.wrapping_sub(sr)
+            .wrapping_add(t0.wrapping_sub(t1) ^ t2.wrapping_add(t3))
+            .wrapping_add(*odd)
+            .wrapping_add(big[3])
+            .wrapping_add(neg[5] as i32)
+    }
+    #[derive(Default)]
+    struct St {
+        lp: [i32; 8],
+        pos: [u16; 8],
+        neg: [u16; 8],
+        big: [i32; 8],
+        odd: i32,
+    }
+
+    let out = compile(src, StateModel::Context, true);
+    let body = out
+        .asm_listing
+        .split("_fdn:\n")
+        .nth(1)
+        .expect("__aun_fn_*_fdn")
+        .split(".size")
+        .next()
+        .unwrap();
+    // The 8-trip loop branches on `j` (`j == 0 || j == 4`, `j & 1`): full unrolling makes
+    // those branches static, so no back-edge remains and the `u8` counter is gone.
+    let mut seen_labels: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if let Some(lbl) = t.strip_suffix(':') {
+            seen_labels.push(lbl);
+        } else if t.starts_with("if")
+            && let Some((_, target)) = t.split_once("goto ")
+        {
+            // A conditional backward branch is a loop latch; cold blocks placed after the
+            // straight-line body return with an unconditional `goto`.
+            assert!(
+                !seen_labels.contains(&target.trim()),
+                "issue #523: expected a fully unrolled FDN loop (no back-edge):\n{body}"
+            );
+        }
+    }
+    assert!(
+        !body.contains(".b0 (u)"),
+        "issue #523: expected no `u8` induction-variable extension:\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    let mut st = St::default();
+    for (seed, g) in [
+        (1, 3),
+        (-7, 5),
+        (1000, -9),
+        (i32::MAX, 7),
+        (i32::MIN, -1),
+        (12345, 15),
+    ] {
+        let want = model(&mut st, seed, g);
+        let got = vm.call("fdn", &[ctx, seed as u32, g as u32]) as i32;
+        assert_eq!(got, want, "issue #523: fdn({seed}, {g})");
+    }
+}

@@ -183,6 +183,9 @@ pub(crate) struct CodegenPi32v2<'a> {
     pub(crate) cur_consts: HashMap<ValueId, (u64, u16)>,
     pub(crate) cur_hoisted_consts: std::collections::HashSet<ValueId>,
     pub(crate) cur_val_ext: HashMap<ValueId, (u16, bool)>,
+    /// Narrow slots whose every `LoadLocal`/`StoreLocal` uses the declared type, so a
+    /// register holding the slot always stays extended to that type (#523).
+    cur_canon_slots: std::collections::HashSet<SlotId>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -220,6 +223,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_consts: HashMap::new(),
             cur_hoisted_consts: std::collections::HashSet::new(),
             cur_val_ext: HashMap::new(),
+            cur_canon_slots: std::collections::HashSet::new(),
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
             cur_num_callee_regs: 0,
@@ -498,12 +502,19 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Loads a local slot (from its allocated callee-saved register or Uchiguri state frame) into `r{dst}`.
+    /// A register holding a `cur_canon_slots` slot is always extended to the slot's declared type
+    /// (entry params are extended, stores extend via `load_val_or_reg`), so matching loads need no
+    /// redundant `.b0`/`.l` extension (#523).
     fn emit_load_slot(&mut self, dst: u8, fid: u32, slot: SlotId, sz: u16, signed: bool) {
         if let Some(&reg) = self.cur_slot_regs.get(&slot) {
             if reg != dst {
                 let _ = writeln!(self.asm, "\tr{dst} = r{reg}");
             }
-            if sz < 4 {
+            let canon = self.cur_canon_slots.contains(&slot) && {
+                let slot_ty = &self.program.functions[fid as usize].locals[slot as usize].ty;
+                type_size(self.program, slot_ty) == sz && is_signed_ty(slot_ty) == signed
+            };
+            if sz < 4 && !canon {
                 self.emit_extend_reg(dst, sz, signed);
             }
             return;
@@ -836,6 +847,7 @@ impl<'a> CodegenPi32v2<'a> {
             &std::collections::HashSet::new(),
         );
         self.cur_val_ext = crate::regalloc::collect_known_val_exts(self.program, f);
+        self.cur_canon_slots = canonical_narrow_slots(self.program, f);
         // #434: Allocate intra-block SSA temporaries to `r3` (zero prologue cost) and any
         // unused callee-saved registers in `avail_pool` so hot loops avoid `[r15]` spill/reload.
         let used_cross_regs: std::collections::HashSet<u8> = self
@@ -901,6 +913,11 @@ impl<'a> CodegenPi32v2<'a> {
             let slot = i as SlotId;
             if let Some(&reg) = self.cur_slot_regs.get(&slot) {
                 let _ = writeln!(self.asm, "\tr{reg} = r{i}");
+                let ty = &f.locals[i].ty;
+                let sz = type_size(self.program, ty);
+                if sz < 4 {
+                    self.emit_extend_reg(reg, sz, is_signed_ty(ty));
+                }
             } else {
                 let sz = type_size(self.program, &f.locals[i].ty);
                 let off = self.slot_off(fid, slot);
@@ -2402,4 +2419,34 @@ fn parse_pi32v2_reg(reg: &str) -> Result<u8, String> {
         ));
     }
     Ok(rnum)
+}
+
+/// Narrow (1/2-byte) slots whose every `LoadLocal`/`StoreLocal` uses the slot's declared size and
+/// signedness and whose address is never taken. Such a slot's register is always extended to its
+/// declared type, because every write goes through a matching-type store or the entry param copy.
+fn canonical_narrow_slots(
+    program: &aun_ir::IrProgram,
+    f: &aun_ir::IrFunction,
+) -> std::collections::HashSet<SlotId> {
+    let key = |ty: &aun_ir::IrType| (type_size(program, ty), is_signed_ty(ty));
+    let mut ok: std::collections::HashSet<SlotId> = (0..f.locals.len())
+        .filter(|&i| matches!(type_size(program, &f.locals[i].ty), 1 | 2))
+        .map(|i| i as SlotId)
+        .collect();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, ty, .. } | IrInst::StoreLocal { slot, ty, .. } => {
+                    if key(ty) != key(&f.locals[*slot as usize].ty) {
+                        ok.remove(slot);
+                    }
+                }
+                IrInst::AddrLocal { slot, .. } => {
+                    ok.remove(slot);
+                }
+                _ => {}
+            }
+        }
+    }
+    ok
 }

@@ -490,17 +490,29 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
     }
     run_cleanup_loop(func, cfg);
     optimize_function_ssa_with_config(func, cfg);
-    run_cleanup_loop(func, cfg);
+    if run_cleanup_loop_with_sroa_flag(func, cfg) {
+        // Re-promote newly SROA'd local-array elements (e.g. FDN `h[0..8]` after full unroll)
+        // into SSA registers and fold away dead array zero-initializations (#523).
+        optimize_function_ssa_with_config(func, cfg);
+        run_cleanup_loop(func, cfg);
+    }
     if cfg.pack_bool_locals && pack_bool_locals(func) {
         run_cleanup_loop(func, cfg);
     }
 }
 
 pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
+    let _ = run_cleanup_loop_with_sroa_flag(func, cfg);
+}
+
+fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bool {
+    let mut any_sroa = false;
     for _ in 0..8 {
         let mut changed = false;
         changed |= lower_non_escaping_scalar_addr_locals(func);
-        changed |= sroa::sroa_local_arrays(func);
+        let did_sroa = sroa::sroa_local_arrays(func);
+        any_sroa |= did_sroa;
+        changed |= did_sroa;
         changed |= fold_constants(func, cfg);
         changed |= simplify_insts_and_branches(func);
         changed |= narrow_truncating_binops(func);
@@ -514,6 +526,7 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
             break;
         }
     }
+    any_sroa
 }
 
 /// Folds pure 2-arm `if cond { 1 } else { 0 }` (and `{ 0 } else { 1 }`) SSA diamonds into
@@ -699,7 +712,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         }
     }
     if cfg.unroll_small_loops {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let changed = crate::loop_opt::unroll_small_constant_loops(func)
                 || crate::loop_opt::unroll_hot_runtime_loops_2x(func);
             if !changed {

@@ -50,7 +50,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 
     let mut unrolled_any = false;
     for nl in loops {
-        if nl.body.len() < 2 || nl.body.len() > 8 {
+        if nl.body.len() < 2 || nl.body.len() > 24 {
             continue;
         }
         let header_id = nl.header;
@@ -91,14 +91,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         else {
             continue;
         };
-        let (body_entry_id, inverted) = if nl.body.contains(&then_bb)
+        let (body_entry_id, exit_id, inverted) = if nl.body.contains(&then_bb)
             && then_bb != header_id
             && !nl.body.contains(&else_bb)
         {
-            (then_bb, false)
+            (then_bb, else_bb, false)
         } else if nl.body.contains(&else_bb) && else_bb != header_id && !nl.body.contains(&then_bb)
         {
-            (else_bb, true)
+            (else_bb, then_bb, true)
         } else {
             continue;
         };
@@ -228,11 +228,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             continue;
         }
 
-        // Inspect all body blocks: no calls/asm/traps, count insts, detect `iv_phi + 1` and local array indexing.
+        // Inspect all body blocks: no calls/asm/traps, count insts, detect `iv_phi + 1`,
+        // local array indexing, and IV-dependent branches (which fold statically upon unroll, #523).
         let mut total_body_insts = 0usize;
         let mut body_defs: HashSet<ValueId> = HashSet::new();
+        let mut iv_derived: HashSet<ValueId> = HashSet::from([iv_phi]);
         let mut iv_step_ok = false;
         let mut indexes_local_array = false;
+        let mut branches_on_iv = false;
         let mut body_ok = true;
         for &bid in &body_ids {
             let b_idx = id_to_idx[&bid];
@@ -277,6 +280,20 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                 }
                 if let Some(d) = inst.dst() {
                     body_defs.insert(d);
+                    if matches!(
+                        inst,
+                        IrInst::BinOp { .. } | IrInst::UnOp { .. } | IrInst::Cast { .. }
+                    ) {
+                        let mut uses_iv = false;
+                        inst.for_each_use(|u| {
+                            if iv_derived.contains(&u) {
+                                uses_iv = true;
+                            }
+                        });
+                        if uses_iv {
+                            iv_derived.insert(d);
+                        }
+                    }
                 }
                 inst.for_each_use(|u| {
                     if header_non_phi_defs.contains(&u) {
@@ -284,12 +301,34 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                     }
                 });
             }
+            if let Terminator::Branch { cond: b_cond, .. } = func.blocks[b_idx].term
+                && iv_derived.contains(&b_cond)
+            {
+                branches_on_iv = true;
+            }
             if !body_ok {
                 break;
             }
         }
-        let max_body_insts = if indexes_local_array && trip_n <= 8 {
-            96
+        // Full unroll drops the header compare, so it must have no use besides the header branch.
+        let cond_used_elsewhere = func.blocks.iter().any(|bb| {
+            let mut used = false;
+            for inst in &bb.insts {
+                inst.for_each_use(|u| used |= u == cond);
+            }
+            used || (bb.id != header_id
+                && matches!(bb.term, Terminator::Branch { cond: c, .. } | Terminator::Return(Some(c)) if c == cond))
+        });
+        let full_local_or_iv_branch = trip_n <= 8
+            && !cond_used_elsewhere
+            && (indexes_local_array || (func.is_hot && branches_on_iv));
+        if !full_local_or_iv_branch && nl.body.len() > 8 {
+            continue;
+        }
+        let max_body_insts = if indexes_local_array && branches_on_iv && trip_n <= 8 {
+            192
+        } else if full_local_or_iv_branch {
+            128
         } else {
             48
         };
@@ -327,8 +366,9 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 96 {
-            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300, #302, #332).
+        let factor: usize = if full_local_or_iv_branch && total_body_insts <= max_body_insts {
+            // Full unroll of tiny 2..=8 local-array / IV-branching loops folds static IV branches
+            // and unlocks whole-function SROA (#300, #302, #332, #523).
             trip_n as usize
         } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 32 {
             5
@@ -340,14 +380,21 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             continue;
         };
 
+        let full_unroll = factor == trip_n as usize;
+        let final_latch: BlockId;
+        let final_phi_vals: HashMap<ValueId, ValueId>;
+
         if body_ids.len() == 1 {
             // Fast path: single-block body (inline copies directly into `body_entry_id`).
             let b_idx = id_to_idx[&body_entry_id];
             let orig_body = func.blocks[b_idx].insts.clone();
             let mut next_val = func.next_val;
             let mut new_body = Vec::with_capacity(orig_body.len() * factor);
-            let mut cur_phi: HashMap<ValueId, ValueId> =
-                phis.iter().map(|&(d, _, _)| (d, d)).collect();
+            let mut cur_phi: HashMap<ValueId, ValueId> = if full_unroll {
+                phis.iter().map(|&(d, init_v, _)| (d, init_v)).collect()
+            } else {
+                phis.iter().map(|&(d, _, _)| (d, d)).collect()
+            };
 
             for copy_k in 0..factor {
                 let mut vmap: HashMap<ValueId, ValueId> = cur_phi.clone();
@@ -378,21 +425,15 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             }
 
             func.blocks[b_idx].insts = new_body;
-            func.next_val = next_val;
-            for inst in &mut func.blocks[h_idx].insts {
-                if let IrInst::Phi { dst, incoming, .. } = inst
-                    && let Some(&final_v) = cur_phi.get(dst)
-                {
-                    for (pred, val) in incoming {
-                        if *pred == latch_id {
-                            *val = final_v;
-                        }
-                    }
-                }
+            if full_unroll {
+                func.blocks[b_idx].term = Terminator::Goto(exit_id);
             }
+            func.next_val = next_val;
+            final_latch = body_entry_id;
+            final_phi_vals = cur_phi;
         } else {
             // Multi-block single-latch body: clone `body_ids` for copies `1..factor`, chaining
-            // copy `k`'s latch -> copy `k+1`'s entry and final latch -> `header_id`.
+            // copy `k`'s latch -> copy `k+1`'s entry and final latch -> `exit_id` (if full) or `header_id`.
             let orig_blocks: Vec<BasicBlock> = body_ids
                 .iter()
                 .map(|bid| func.blocks[id_to_idx[bid]].clone())
@@ -413,8 +454,11 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                 copy_bb_maps.push(m);
             }
 
-            let mut cur_phi: HashMap<ValueId, ValueId> =
-                phis.iter().map(|&(d, _, _)| (d, d)).collect();
+            let mut cur_phi: HashMap<ValueId, ValueId> = if full_unroll {
+                phis.iter().map(|&(d, init_v, _)| (d, init_v)).collect()
+            } else {
+                phis.iter().map(|&(d, _, _)| (d, d)).collect()
+            };
             let mut extra_blocks: Vec<BasicBlock> =
                 Vec::with_capacity(body_ids.len() * (factor - 1));
 
@@ -435,6 +479,8 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                 let bmap = &copy_bb_maps[copy_k];
                 let next_entry = if copy_k + 1 < factor {
                     copy_bb_maps[copy_k + 1][&body_entry_id]
+                } else if full_unroll {
+                    exit_id
                 } else {
                     header_id
                 };
@@ -498,12 +544,56 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                     .collect();
             }
 
-            let final_latch = copy_bb_maps[factor - 1][&latch_id];
+            final_latch = copy_bb_maps[factor - 1][&latch_id];
             func.blocks.extend(extra_blocks);
             func.next_val = next_val;
+            final_phi_vals = cur_phi;
+        }
+
+        if full_unroll {
+            // Eliminate the loop back-edge and header Phis completely so SCCP folds all
+            // constant IV branches (`j == 0`, `j == 4`, `j & 1`) and unlocks SROA (#523).
+            // Keep any `ConstInt`/`ConstBool` in `header_id` so dominance is preserved.
+            func.blocks[h_idx]
+                .insts
+                .retain(|i| matches!(i, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }));
+            func.blocks[h_idx].term = Terminator::Goto(body_entry_id);
+            func.loop_bounds.remove(&header_id);
+            for bb in &mut func.blocks {
+                if bb.id == header_id {
+                    continue;
+                }
+                for inst in &mut bb.insts {
+                    if let IrInst::Phi { incoming, .. } = inst {
+                        for (pred, val) in incoming {
+                            if *pred == header_id {
+                                *pred = final_latch;
+                            }
+                            if let Some(&fv) = final_phi_vals.get(val) {
+                                *val = fv;
+                            }
+                        }
+                    } else {
+                        inst.for_each_use_mut(|v| {
+                            if let Some(&fv) = final_phi_vals.get(v) {
+                                *v = fv;
+                            }
+                        });
+                    }
+                }
+                match &mut bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        if let Some(&fv) = final_phi_vals.get(v) {
+                            *v = fv;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
             for inst in &mut func.blocks[h_idx].insts {
                 if let IrInst::Phi { dst, incoming, .. } = inst
-                    && let Some(&final_v) = cur_phi.get(dst)
+                    && let Some(&final_v) = final_phi_vals.get(dst)
                 {
                     for (pred, val) in incoming {
                         if *pred == latch_id {

@@ -606,8 +606,9 @@ pub fn sroa_unroll_mix(x: i32) -> i32 {
         .unwrap();
     // 4. Small local array `[i32; 8]` loops are unrolled (`+= 8`) and use 32-bit pointers
     //    (zero 16-bit `.l (u)` pointer truncation).
+    //    #523: the 8-trip loop may also be fully unrolled into straight-line code.
     assert!(
-        sroa_body.contains("+= 8"),
+        sroa_body.contains("+= 8") || !sroa_body.contains("goto"),
         "issue #438: expected unrolled loop in sroa_unroll_mix:\n{sroa_body}"
     );
     assert!(

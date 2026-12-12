@@ -816,6 +816,26 @@ fn alloc_bb(
             bb_regs.remove(&a_vid);
             active.retain(|&(_, ar, _)| ar != 14);
             Some(14u8)
+        } else if let Some(&(_, a_reg, a_vid)) = active
+            .iter()
+            .filter(|&&(a_end, ar, a_vid)| {
+                a_end > end + 2
+                    && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
+                        <= uses_in_bb.get(&vid).copied().unwrap_or(1)
+                    && match ar {
+                        3 => !crosses_r3,
+                        2 => !crosses_r2,
+                        14 => !crosses_r14,
+                        _ => free_callee.contains(&ar),
+                    }
+            })
+            .max_by_key(|&&(a_end, ar, _)| (a_end, ar))
+        {
+            // #523: Generalize the #478 eviction to every register: when the pool is full,
+            // spill the furthest-ending, no-more-used holder so short temps stay in registers.
+            bb_regs.remove(&a_vid);
+            active.retain(|&(_, ar, _)| ar != a_reg);
+            Some(a_reg)
         } else {
             None
         };
