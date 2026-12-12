@@ -186,12 +186,13 @@ fn issue207_tracks_saved_return_in_sdcccall_entry_wrappers() {
         assert_eq!(analysis.function_bounds.get("_mix"), Some(&2));
     }
 
-    // Negative cases: clobbering, calling, returning, or restoring below entry SP must stay unknown.
+    // Clobbering (including in a nested call), escaping at the root, or restoring
+    // below entry SP must stay unknown.
     for (name, asm) in [
         ("clobber", "f:\n pop iy\n ld iy, 0\n push iy\n ret\n"),
         (
-            "call_while_saved",
-            "f:\n pop iy\n call g\n push iy\n ret\ng:\n ret\n",
+            "call_clobbers_saved",
+            "f:\n pop iy\n call g\n push iy\n ret\ng:\n ld iy, 0\n ret\n",
         ),
         ("ret_while_saved", "f:\n pop iy\n ret\n"),
         (
@@ -512,4 +513,101 @@ _caller:
     let mut depths = StackDepths::new(&items);
     let err = depths.depth("_caller").unwrap_err();
     assert!(err.contains("different stack cleanups"), "{err}");
+}
+
+#[test]
+fn issue513_nested_inline_argument_reader() {
+    for reader in [
+        "ld a, (hl)\ninc hl\ninc hl\nret",
+        "call inner\nret\ninner:\ninc hl\ninc hl\nret",
+        "jr z, alt\ninc hl\ninc hl\nret\nalt:\ninc hl\ninc hl\nret",
+    ] {
+        let src = format!(
+            ".area _CODE\n.globl caller\ncaller:\ncall helper\n.dw 0x0105\nret\nhelper:\npop hl\ncall reader\npush hl\nret\nreader:\n{reader}\n"
+        );
+        let items = parse_external_asm_for_stack(0, &src);
+        assert_eq!(
+            StackDepths::new(&items).depth("caller"),
+            Ok(if reader.contains("call inner") { 4 } else { 2 }),
+            "{src}"
+        );
+    }
+    for reader in [
+        "ld hl, 2\nret",
+        "inc l\nret",
+        "jr z, alt\ninc hl\nalt:\ninc hl\nret",
+        "call reader\nret",
+        "call missing\nret",
+        "inc hl\nret",
+    ] {
+        let src = format!(
+            ".area _CODE\n.globl caller\ncaller:\ncall helper\n.dw 0x0105\nret\nhelper:\npop hl\ncall reader\npush hl\nret\nreader:\n{reader}\n"
+        );
+        let items = parse_external_asm_for_stack(0, &src);
+        assert!(StackDepths::new(&items).depth("caller").is_err(), "{src}");
+    }
+}
+
+#[test]
+fn issue514_escape_resumes_in_each_callers_frame() {
+    let items = crate::lir::parse_zilog_to_lir(
+        "draw:\npush hl\ncall tail\ncall tail\njp done\ntail:\nor a\nret nz\npop hl\njp done\ndone:\npop hl\nret\n",
+    );
+    assert_eq!(StackDepths::new(&items).depth("draw"), Ok(4));
+    assert!(StackDepths::new(&items).depth("tail").is_err());
+
+    // The same escape target can run at different depths. The second caller has
+    // insufficient stack data for the epilogue and must not inherit draw's bound.
+    let items = crate::lir::parse_zilog_to_lir(
+        "good:\npush bc\ncall tail\npop bc\nret\nbad:\ncall tail\nret\ntail:\npop hl\nexx\njp done\ndone:\npop bc\nret\n",
+    );
+    let mut depths = StackDepths::new(&items);
+    assert_eq!(depths.depth("good"), Ok(4));
+    assert!(depths.depth("bad").is_err());
+
+    let program = aun_front::compile_str(
+        0,
+        r#"
+        static mut OUT: u8 = 0u8;
+        #[naked]
+        fn draw() clobbers(A, H, L, F) {
+            unsafe { asm!("push hl", "call .Ltail", "ld a, 1", "ld ({OUT}), a",
+                "jp .Ldone", ".Ltail:", "or a", "ret nz", "pop hl", "jp .Ldone",
+                ".Ldone:", "pop hl", "ret"); }
+        }
+        #[export_name("_main")]
+        pub fn main() { draw(); }
+    "#,
+    )
+    .unwrap();
+    let report = crate::compile_z80_sdasz80("i514", &program, crate::CompileOptions::release())
+        .unwrap()
+        .2;
+    assert!(report.unknowns.is_empty(), "{:?}", report.unknowns);
+}
+
+#[test]
+fn issue513_compiled_nested_inline_reader_has_known_stack() {
+    let program = aun_front::compile_str(
+        0,
+        r#"
+        static mut OUT: u8 = 0u8;
+        #[naked]
+        fn read2() clobbers(A, H, L, F) {
+            unsafe { asm!("ld a, (hl)", "inc hl", "inc hl", "ret"); }
+        }
+        #[naked]
+        fn nested() clobbers(A, H, L, F) {
+            unsafe { asm!("pop hl", "call {read2}", "push hl", "ld ({OUT}), a", "ret"); }
+        }
+        #[export_name("_main")]
+        pub fn main() { unsafe { asm!("call {nested}", ".dw 0x0105", clobbers(A, H, L, F)); } }
+    "#,
+    )
+    .unwrap();
+    let report = crate::compile_z80_sdasz80("i513", &program, crate::CompileOptions::release())
+        .unwrap()
+        .2;
+    assert!(report.unknowns.is_empty(), "{:?}", report.unknowns);
+    assert!(report.max_stack_bytes.is_some());
 }

@@ -23,6 +23,8 @@ use aun_ir::IrProgram;
 use crate::analysis::z80_sym;
 use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 
+mod register_advance;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DepthOutcome {
     bytes: u16,
@@ -33,6 +35,8 @@ struct DepthOutcome {
     /// `(cleanup, skip)` = caller stack bytes dropped (callee cleanup) and bytes the return
     /// address was advanced past the call (inline arguments; `None` if not a constant).
     exits: Vec<(i32, Option<i32>)>,
+    /// Continuations after discarding this call's return address; resume in the caller.
+    escapes: Vec<(usize, i32)>,
 }
 
 /// A compiler-enforced recursion bound proven via `#[reentrant(max_depth = N)]`
@@ -324,6 +328,7 @@ impl<'a> StackDepths<'a> {
                 unknown: None,
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             };
         }
         let targets = if let Some(k) = lookup_key(&self.indirect_site_targets, entry) {
@@ -342,6 +347,7 @@ impl<'a> StackDepths<'a> {
                 unknown: Some("indirect target set has no proven contract".to_string()),
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             };
         };
         let mut deepest = 0u16;
@@ -351,7 +357,10 @@ impl<'a> StackDepths<'a> {
             let out = self.depth_outcome(&target);
             deepest = deepest.max(out.bytes);
             if first_unknown.is_none() {
-                first_unknown = out.unknown;
+                first_unknown = out.unknown.or_else(|| {
+                    (!out.escapes.is_empty())
+                        .then(|| format!("`{target}` escapes through an indirect call"))
+                });
             }
             rec_backedges.extend(out.rec_backedges);
         }
@@ -361,6 +370,7 @@ impl<'a> StackDepths<'a> {
             unknown: first_unknown,
             rec_backedges,
             exits: Vec::new(),
+            escapes: Vec::new(),
         }
     }
 
@@ -380,6 +390,7 @@ impl<'a> StackDepths<'a> {
                 unknown: None,
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             };
             self.memo.insert(label.to_string(), out.clone());
             return out;
@@ -392,6 +403,7 @@ impl<'a> StackDepths<'a> {
                     unknown: None,
                     rec_backedges: vec![(label.to_string(), 0)],
                     exits: Vec::new(),
+                    escapes: Vec::new(),
                 };
             }
             let reason = if let Some(&n) = self.unenforced_max_depths.get(label) {
@@ -407,6 +419,7 @@ impl<'a> StackDepths<'a> {
                 unknown: Some(reason),
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             };
         }
         let mut r = match self.labels.get(label) {
@@ -416,6 +429,7 @@ impl<'a> StackDepths<'a> {
                 unknown: Some(format!("`{label}` is defined more than once")),
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             },
             Some(&i) => self.walk(i + 1, label),
             None => DepthOutcome {
@@ -424,6 +438,7 @@ impl<'a> StackDepths<'a> {
                 unknown: Some(format!("`{label}` is not in the analyzed code")),
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
+                escapes: Vec::new(),
             },
         };
         self.in_progress.remove(label);
@@ -472,7 +487,8 @@ impl<'a> StackDepths<'a> {
     pub fn depth(&mut self, label: &str) -> Result<u16, String> {
         let out = self.depth_outcome(label);
         match out.unknown {
-            None => Ok(out.bytes),
+            None if out.escapes.is_empty() => Ok(out.bytes),
+            None => Err(format!("`{label}` escapes into its caller frame")),
             Some(reason) => Err(reason),
         }
     }
@@ -493,6 +509,7 @@ impl<'a> StackDepths<'a> {
         let mut seen: HashMap<usize, (i32, RetState)> = HashMap::new();
         let mut work: Vec<(usize, i32, RetState)> = vec![(start, 0, RetState::OnStack(0, Some(0)))];
         let mut exits: Vec<(i32, Option<i32>)> = Vec::new();
+        let mut escapes = Vec::new();
         let mut max_depth: i32 = 0;
         let mut max_local_depth: i32 = 0;
         let mut rec_backedges: Vec<(String, u16)> = Vec::new();
@@ -653,11 +670,31 @@ impl<'a> StackDepths<'a> {
                             }
                             _ => false,
                         };
-                        if effects.flow != ControlFlow::Next && !local_branch {
+                        let call_advance = match effects.flow {
+                            ControlFlow::Call {
+                                target,
+                                conditional,
+                            } if !self.patched.contains(&i) => self
+                                .register_advance(target, saved_reg)
+                                .filter(|delta| !conditional || *delta == 0),
+                            _ => None,
+                        };
+                        if matches!(effects.flow, ControlFlow::Return { .. }) && d <= -2 {
+                            escapes.push((i, d));
+                            break;
+                        }
+                        if effects.flow != ControlFlow::Next
+                            && !local_branch
+                            && call_advance.is_none()
+                        {
                             note_unknown(format!(
                                 "{entry} pops its entry return address; saved-return tracking is unknown"
                             ));
                             break;
+                        }
+                        if let Some(delta) = call_advance {
+                            ret_state =
+                                RetState::InReg(saved_reg, adv.and_then(|a| a.checked_add(delta)));
                         }
                         if matches!(inst, LirInst::Push(r) if *r == saved_reg) {
                             d += 2;
@@ -697,13 +734,18 @@ impl<'a> StackDepths<'a> {
                             }
                             _ => {}
                         }
-                        if effects.writes.intersects(RegSet::r16(saved_reg))
+                        if call_advance.is_none()
+                            && effects.writes.intersects(RegSet::r16(saved_reg))
                             && !matches!(
                                 inst,
                                 LirInst::Inc16(r) | LirInst::Dec16(r) | LirInst::Add16 { dst: r, .. }
                                 if *r == saved_reg
                             )
                         {
+                            if d <= -2 {
+                                escapes.push((i, d));
+                                break;
+                            }
                             note_unknown(format!(
                                 "{entry} pops its entry return address; saved-return tracking is unknown"
                             ));
@@ -769,6 +811,18 @@ impl<'a> StackDepths<'a> {
                             rec_backedges.push((anc, step_sum));
                         }
                         max_depth = max_depth.max(d + call_ret + i32::from(callee.bytes));
+                        for &(resume, depth) in &callee.escapes {
+                            if matches!(ret_state, RetState::OnStack(..)) {
+                                work.push((resume, d + call_ret + depth, ret_state));
+                            } else {
+                                note_unknown(format!(
+                                    "`{target}` escapes while caller return address is off-stack"
+                                ));
+                            }
+                        }
+                        if !conditional && callee.exits.is_empty() && !callee.escapes.is_empty() {
+                            break;
+                        }
                         // #505 / #506: how the callee returns (dropped stack arguments and
                         // inline argument bytes skipped after the call).
                         let mut shapes = callee.exits.clone();
@@ -881,6 +935,7 @@ impl<'a> StackDepths<'a> {
                                     unknown: Some("target is outside the analyzed code".into()),
                                     rec_backedges: Vec::new(),
                                     exits: Vec::new(),
+                                    escapes: Vec::new(),
                                 });
                             note_unknown(format!("`{entry}` jumps to `{target}` outside the code"));
                             if !conditional {
@@ -968,6 +1023,7 @@ impl<'a> StackDepths<'a> {
                 unknown: first_unknown,
                 rec_backedges,
                 exits: exits.clone(),
+                escapes: escapes.clone(),
             },
             Err(_) => DepthOutcome {
                 bytes: u16::MAX,
@@ -976,6 +1032,7 @@ impl<'a> StackDepths<'a> {
                     .or_else(|| Some(format!("stack usage from {entry} exceeds 65535 bytes"))),
                 rec_backedges,
                 exits: exits.clone(),
+                escapes: escapes.clone(),
             },
         }
     }
@@ -1408,7 +1465,10 @@ pub fn analyze_program_with_contract(
         roots.push(("__aun_start".into(), None, 0));
     }
     for (symbol, priority, entry_bytes) in roots {
-        let outcome = sd.depth_outcome(&symbol);
+        let mut outcome = sd.depth_outcome(&symbol);
+        if !outcome.escapes.is_empty() && outcome.unknown.is_none() {
+            outcome.unknown = Some(format!("`{symbol}` escapes into its caller frame"));
+        }
         function_local_bounds.insert(symbol.clone(), outcome.local_bytes);
         let total_bytes = outcome.bytes.checked_add(entry_bytes);
         let bytes = total_bytes.unwrap_or(u16::MAX);
