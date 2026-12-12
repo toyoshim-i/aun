@@ -16,8 +16,8 @@
 //!   when an `sram_code` space is declared, `#[space(SramCode)]`, `#[space(SramCode, recursive)]`
 //!   (stopping at `#[cold]` or explicit `#[space(XipFlash)]`), and `#[hot]` functions are
 //!   emitted into `.section .ram_text,"ax",@progbits`.
-//! - **AC79 `mul64` erratum mitigation**: 64-bit multiply helpers are kept out-of-line in
-//!   dedicated leaf functions so 32×32→64-bit multiplies are never inlined beside 16-bit loads.
+//! - **AC79 `mul64` erratum mitigation**: the final listing separates wide multiplies
+//!   from preceding loads and waits for the product before subsequent loads.
 
 pub mod codegen;
 pub mod header;

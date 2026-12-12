@@ -33,7 +33,16 @@ Following `aun-arm` (Pico 2 / RP2350), when a target declares an `sram_code` spa
 
 ## 3. AC79 Silicon Erratum Mitigation (`mul64`)
 
-On the FM-1's AC79 (`pi32v2` at 360 MHz), inlining 32×32→64-bit multiplies (`rN_rM = rA * rB`) adjacent to 16-bit loads (`h[...]`) can corrupt a register bit (`felucca-bsp/docs/CPU.md`). `aun-pi32v2` therefore keeps any 64-bit multiply-shift helpers out-of-line in dedicated leaf functions, placed in `.ram_text` if called from `.ram_text` code.
+On FM-1 hardware, loads near 32×32→64-bit multiplies can cause intermittent
+register corruption. Fixed-point multiplies can remain inline. After parallel
+packing, the backend checks the assembly listing, including inline assembly
+and all register pairs. It pads the two instructions before a wide multiply
+or multiply-accumulate if either contains a byte, halfword, word or doubleword
+load. If another load would precede the first product read, it reads the low
+word with a self-move to wait for the result. A trailing nop alone does not
+provide that dependency. A packet combining a load and a wide multiply is
+rejected. This is a static spacing check on the emitted listing. The exact
+silicon failure conditions and effectiveness on hardware remain unverified.
 
 ## 4. Building & Linking with `fm1-base`
 

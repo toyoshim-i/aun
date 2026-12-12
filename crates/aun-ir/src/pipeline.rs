@@ -403,6 +403,7 @@ where
 
     if opts.release && profile.schedule_scalar_temps {
         for func in &mut prog.functions {
+            crate::schedule::fold_sign_decrements(func);
             crate::schedule::sink_scalar_temps(func);
         }
     }

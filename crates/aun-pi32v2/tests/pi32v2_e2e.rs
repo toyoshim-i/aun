@@ -2309,3 +2309,42 @@ pub fn render(pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32) {
 
 #[path = "regressions/issue515.rs"]
 mod issue515;
+
+#[test]
+fn issue528_floor_division_avoids_predicated_decrement() {
+    let out = compile(
+        r#"
+pub fn octave(p: i32) -> i32 {
+    let a: i32 = p -% 17664i32;
+    let q: i32 = a / 3072i32;
+    let r: i32 = a -% q *% 3072i32;
+    if r < 0i32 { q -% 1i32 } else { q }
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    assert!(!asm.contains("ifs (") && asm.contains(">>> 31"), "{asm}");
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    for p in [
+        15777i32,
+        16799,
+        18078,
+        18591,
+        19360,
+        19871,
+        17663,
+        17664,
+        14592,
+        20736,
+        i32::MIN,
+        i32::MAX,
+    ] {
+        assert_eq!(
+            vm.call("octave", &[ctx, p as u32]) as i32,
+            p.wrapping_sub(17664).div_euclid(3072)
+        );
+    }
+}

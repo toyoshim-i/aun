@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn ac79_mul64_erratum_inserts_nop_only_when_adjacent_to_halfword_load() {
+fn ac79_mul64_waits_for_product_before_halfword_load() {
     let asm = "\
 \tr0 = h[r5+r2<<1] (s)
 \tr1_r0 = r0 * r1 (s)
@@ -14,8 +14,9 @@ fn ac79_mul64_erratum_inserts_nop_only_when_adjacent_to_halfword_load() {
         "\
 \tr0 = h[r5+r2<<1] (s)
 \tnop
-\tr1_r0 = r0 * r1 (s)
 \tnop
+\tr1_r0 = r0 * r1 (s)
+\tr0 = r0
 \tr2 = h[r5+r3<<1] (s)
 \tr1_r0 >>>= 15
 "
@@ -343,8 +344,8 @@ __aun_fn_0_pack:
         "#491: must not pack signed load in Slot B:\n{out}"
     );
     assert!(
-        out.contains("r1_r0 = r2 * r3 (s)\n\tnop\n\tr6 = h[r7+0] (s)"),
-        "#490: must never pack mul64 and must keep AC79 nop:\n{out}"
+        out.contains("r1_r0 = r2 * r3 (s)\n\tr0 = r0\n\tr6 = h[r7+0] (s)"),
+        "#490: must never pack mul64 and must wait for product:\n{out}"
     );
     assert!(
         !out.contains("[r3+4] # r6"),
@@ -390,4 +391,27 @@ f:
         out.contains("\t\t[r15+196] = r1"),
         "#512: a predicated store read after a call must stay:\n{out}"
     );
+}
+
+#[test]
+fn issue529_audits_final_packets_and_all_register_pairs() {
+    for width in ["", "h", "b", "d"] {
+        for op in ["=", "+=", "-="] {
+            let mul = format!("r9_r8 {op} r3 * r15 (s)");
+            let load = format!("r2 = {width}[r5+4]");
+            for unsafe_asm in [
+                format!("r4 = r6 # {load}\n.Llocal:\n; comment\nr7 = 3\n{mul}\n"),
+                format!("{mul}\nr4 = r5 # r8 = 0\n{load}\n"),
+                format!("{mul}\nr10 = r11\n{load}\nr9_r8 >>>= 15\n"),
+            ] {
+                assert!(ac79::verify(&unsafe_asm).is_err());
+                let fixed = ac79::enforce(&unsafe_asm);
+                ac79::verify(&fixed).unwrap();
+                assert_eq!(ac79::enforce(&fixed), fixed);
+            }
+            assert!(ac79::verify(&format!("{mul} # {load}")).is_err());
+            let safe = format!("{load}\nr4 = r2\nr5 = 3\n{mul}\nr9_r8 >>>= 15\n{load}\n");
+            assert_eq!(ac79::enforce(&safe), safe);
+        }
+    }
 }

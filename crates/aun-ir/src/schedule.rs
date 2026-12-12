@@ -114,3 +114,117 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
         }
     }
 }
+
+/// #528: select(x < 0, q -% 1, q) equals q +% (x >> 31).
+/// Avoid a predicated move for the signed floor-division correction on AC79.
+pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
+    let mut uses = HashMap::<ValueId, usize>::new();
+    let mut constants = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| *uses.entry(v).or_default() += 1);
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                constants.insert(*dst, *val);
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            *uses.entry(v).or_default() += 1;
+        }
+    }
+    let ty = IrType::Int(crate::IntType::I32);
+    for bb in &mut func.blocks {
+        let mut defs = HashMap::new();
+        let mut remove = HashSet::new();
+        let mut replacements = HashMap::new();
+        for (i, inst) in bb.insts.iter().enumerate() {
+            if let Some(dst) = inst.dst() {
+                defs.insert(dst, i);
+            }
+            let IrInst::Select {
+                dst,
+                cond,
+                true_val,
+                false_val,
+                ty: t,
+            } = inst
+            else {
+                continue;
+            };
+            if *t != ty || uses.get(cond) != Some(&1) {
+                continue;
+            }
+            let Some(&cmp) = defs.get(cond) else { continue };
+            let IrInst::BinOp {
+                op,
+                lhs,
+                rhs,
+                ty: cmp_ty,
+                ..
+            } = &bb.insts[cmp]
+            else {
+                continue;
+            };
+            if *cmp_ty != ty || constants.get(rhs) != Some(&0) {
+                continue;
+            }
+            let (dec, q) = match op {
+                IrBinOp::Lt => (true_val, false_val),
+                IrBinOp::Ge => (false_val, true_val),
+                _ => continue,
+            };
+            let Some(&sub) = defs.get(dec) else { continue };
+            let IrInst::BinOp {
+                op: IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                lhs: base,
+                rhs: one,
+                ty: sub_ty,
+                site_id,
+                ..
+            } = &bb.insts[sub]
+            else {
+                continue;
+            };
+            if *sub_ty != ty
+                || base != q
+                || constants.get(one) != Some(&1)
+                || uses.get(dec) != Some(&1)
+            {
+                continue;
+            }
+            remove.extend([cmp, sub]);
+            replacements.insert(i, (*dst, *lhs, *q, *site_id));
+        }
+        if replacements.is_empty() {
+            continue;
+        }
+        let old = std::mem::take(&mut bb.insts);
+        for (i, inst) in old.into_iter().enumerate() {
+            if let Some(&(dst, x, q, site_id)) = replacements.get(&i) {
+                let shift = func.next_val;
+                let mask = shift + 1;
+                func.next_val += 2;
+                bb.insts.push(IrInst::ConstInt {
+                    dst: shift,
+                    val: 31,
+                    ty: ty.clone(),
+                });
+                for (dst, op, lhs, rhs) in
+                    [(mask, IrBinOp::Shr, x, shift), (dst, IrBinOp::Add, q, mask)]
+                {
+                    bb.insts.push(IrInst::BinOp {
+                        dst,
+                        op,
+                        lhs,
+                        rhs,
+                        ty: ty.clone(),
+                        mode: ArithMode::Wrapping,
+                        site_id,
+                    });
+                }
+            } else if !remove.contains(&i) {
+                bb.insts.push(inst);
+            }
+        }
+    }
+}

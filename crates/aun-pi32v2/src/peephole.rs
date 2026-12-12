@@ -14,8 +14,7 @@ use std::collections::{HashMap, HashSet};
 /// 4. Folds 3-instruction scratch register steps (`rT = rX; rT += imm; rX = rT` -> `rX += imm`)
 ///    and countdown loops (`rX += -1; if (rX != 0) goto L` -> `if (--rX != 0) goto L`).
 /// 5. Removes unconditional `goto .L` immediately followed by `.L:`.
-/// 6. Enforces the AC79 `mul64` pipeline erratum by inserting `nop` whenever `r1_r0 = ... * ...`
-///    is immediately adjacent to a 16-bit halfword load `h[...]`.
+/// 6. Separates wide multiplies from loads after parallel packing.
 pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
     let pass1 = peephole_forward_and_local(asm, fn_ssa_offs);
     let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
@@ -27,7 +26,7 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
     let pass4c = loop_const::peephole_loop_const_r14(&pass4bc, fn_ssa_offs);
     let pass5 = peephole_parallel_pack(&pass4c);
-    enforce_ac79_mul64_erratum(&pass5)
+    ac79::enforce(&pass5)
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
@@ -2116,58 +2115,7 @@ fn line_mentions_reg(text: &str, reg: &str) -> bool {
     false
 }
 
-/// Enforces the JieLi AC79 `mul64` hardware pipeline erratum: `r1_r0 = rA * rB (s)/(u)` must
-/// never be immediately adjacent to a 16-bit halfword load (`h[...]`). Inserts `\tnop` between
-/// them only when adjacent.
-fn enforce_ac79_mul64_erratum(asm: &str) -> String {
-    let lines: Vec<&str> = asm.lines().collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
-    let mut prev_was_hload = false;
-    let mut prev_was_mul64 = false;
-
-    for line in lines {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with(';') {
-            out.push(line.to_string());
-            continue;
-        }
-        if t.starts_with('.') {
-            prev_was_hload = false;
-            prev_was_mul64 = false;
-            out.push(line.to_string());
-            continue;
-        }
-        if t.ends_with(':') {
-            // Preserve `prev_was_*` across labels in case of fall-through from the preceding BB.
-            out.push(line.to_string());
-            continue;
-        }
-        let is_mul64 = t.starts_with("r1_r0 = ") && t.contains(" * ");
-        let is_hload = t
-            .split_once(" = ")
-            .is_some_and(|(_, rhs)| rhs.trim().starts_with("h["));
-
-        if (prev_was_hload && is_mul64) || (prev_was_mul64 && is_hload) {
-            out.push("\tnop".to_string());
-        }
-
-        out.push(line.to_string());
-
-        if t == "rts" || t.starts_with("goto ") || t.starts_with("call ") || t.starts_with("{pc") {
-            prev_was_hload = false;
-            prev_was_mul64 = false;
-        } else {
-            prev_was_hload = is_hload;
-            prev_was_mul64 = is_mul64;
-        }
-    }
-
-    let mut res = out.join("\n");
-    if asm.ends_with('\n') {
-        res.push('\n');
-    }
-    res
-}
+pub(crate) mod ac79;
 
 #[cfg(test)]
 mod tests;

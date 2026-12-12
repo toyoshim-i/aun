@@ -160,6 +160,7 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
     let fn_ssa_offs = crate::regalloc::collect_fn_ssa_offs(&prepared, &layout, &fn_labels);
     let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm, &fn_ssa_offs);
 
+    crate::peephole::ac79::verify(&asm_listing)?;
     Ok(Pi32v2Output {
         variant: layout.variant,
         state_model: opts.state_model,
