@@ -1401,7 +1401,16 @@ pub(crate) fn hoist_per_loop_spills(
             continue;
         }
         let pre_bi = preds_outside[0];
-        if !matches!(f.blocks[pre_bi].term, Terminator::Goto(t) if t == lp.header) {
+        let pre_is_goto = matches!(f.blocks[pre_bi].term, Terminator::Goto(t) if t == lp.header);
+        let pre_is_guard = matches!(
+            f.blocks[pre_bi].term,
+            Terminator::Branch {
+                then_bb,
+                else_bb,
+                ..
+            } if (then_bb == lp.header) ^ (else_bb == lp.header)
+        );
+        if !pre_is_goto && !pre_is_guard {
             continue;
         }
         if plan.preheader_loads.contains_key(&pre_bi) {
@@ -1409,6 +1418,11 @@ pub(crate) fn hoist_per_loop_spills(
         }
 
         let mut cross_busy = live_in[h_bi];
+        if pre_is_guard {
+            // Guard block falls through/branches to an exit path too; never clobber any register
+            // live on the guard's terminator or the non-loop exit edge.
+            cross_busy |= live_out[pre_bi] | bb_def[pre_bi] | bb_use[pre_bi] | bb_intra[pre_bi];
+        }
         let mut intra_mask = 0u16;
         for &bi in &body_bis {
             cross_busy |= live_out[bi] | bb_def[bi] | bb_use[bi] | phi_defs[bi];

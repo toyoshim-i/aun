@@ -1368,26 +1368,41 @@ impl<'a> CodegenPi32v2<'a> {
                 let (cond_true, cond_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
                     let signed = is_signed_ty(ty);
                     let l_sz = self.val_size(fid, lhs);
-                    let lr = self.load_val_or_reg(0, fid, lhs, l_sz, signed);
-                    let rr = self.load_val_or_reg(1, fid, rhs, l_sz, signed);
-                    let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
-                        "ifs"
+                    let rhs_is_zero = matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                        && self.cur_consts.get(&rhs).is_some_and(|&(c, _)| c == 0);
+                    let lhs_is_zero = !rhs_is_zero
+                        && matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                        && self.cur_consts.get(&lhs).is_some_and(|&(c, _)| c == 0);
+                    if rhs_is_zero || lhs_is_zero {
+                        let nz_val = if rhs_is_zero { lhs } else { rhs };
+                        let vr = self.load_val_or_reg(0, fid, nz_val, l_sz, signed);
+                        if op == IrBinOp::Eq {
+                            (format!("if (r{vr} == 0)"), format!("if (r{vr} != 0)"))
+                        } else {
+                            (format!("if (r{vr} != 0)"), format!("if (r{vr} == 0)"))
+                        }
                     } else {
-                        "if"
-                    };
-                    let (sym, inv_sym) = match op {
-                        IrBinOp::Eq => ("==", "!="),
-                        IrBinOp::Ne => ("!=", "=="),
-                        IrBinOp::Lt => ("<", ">="),
-                        IrBinOp::Le => ("<=", ">"),
-                        IrBinOp::Gt => (">", "<="),
-                        IrBinOp::Ge => (">=", "<"),
-                        _ => unreachable!(),
-                    };
-                    (
-                        format!("{kw} (r{lr} {sym} r{rr})"),
-                        format!("{kw} (r{lr} {inv_sym} r{rr})"),
-                    )
+                        let lr = self.load_val_or_reg(0, fid, lhs, l_sz, signed);
+                        let rr = self.load_val_or_reg(1, fid, rhs, l_sz, signed);
+                        let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                            "ifs"
+                        } else {
+                            "if"
+                        };
+                        let (sym, inv_sym) = match op {
+                            IrBinOp::Eq => ("==", "!="),
+                            IrBinOp::Ne => ("!=", "=="),
+                            IrBinOp::Lt => ("<", ">="),
+                            IrBinOp::Le => ("<=", ">"),
+                            IrBinOp::Gt => (">", "<="),
+                            IrBinOp::Ge => (">=", "<"),
+                            _ => unreachable!(),
+                        };
+                        (
+                            format!("{kw} (r{lr} {sym} r{rr})"),
+                            format!("{kw} (r{lr} {inv_sym} r{rr})"),
+                        )
+                    }
                 } else {
                     let cr = self.load_val_or_reg(0, fid, *cond, 1, false);
                     (format!("if (r{cr} != 0)"), format!("if (r{cr} == 0)"))

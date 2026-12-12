@@ -239,19 +239,31 @@ pub(super) fn peephole_loop_const_r14(
             };
             let mut uses = Vec::new();
             let mut redefined = false;
+            let mut blocked = false;
             for (j, line) in lines.iter().enumerate().take(e + 1).skip(d + 1) {
                 let t = line.trim();
                 match reads_replaceable(t, rx) {
                     Some(true) => uses.push(j),
                     Some(false) => {}
-                    None => break,
+                    None => {
+                        blocked = true;
+                        break;
+                    }
                 }
                 if writes_reg(t, rx) {
                     redefined = true;
                     break;
                 }
+                if (t.starts_with("if ") || t.starts_with("ifs ")) && !t.contains(" goto .L_f") {
+                    blocked = true;
+                    break;
+                }
             }
-            if redefined && !uses.is_empty() {
+            // Scratch registers (`r0..r3`) are never live across generated `.L_f*` BB boundaries,
+            // so reaching the loop backedge without an unreplaceable read proves `rx` is dead.
+            let dead_at_latch =
+                !blocked && lbl.starts_with(".L_f") && matches!(rx, "r0" | "r1" | "r2" | "r3");
+            if (redefined || dead_at_latch) && !uses.is_empty() {
                 cands.push((d, inv, rx.to_string(), uses));
             }
         }
@@ -419,5 +431,36 @@ __aun_fn_7_mix:
         let stored = asm.replace("\tr4 += 2\n", "\tr4 += 2\n\th[r15+350] = r4\n");
         let out = peephole_loop_const_r14(&stored, &private);
         assert!(out.contains("r1 = [r15+348]"), "{out}");
+    }
+
+    #[test]
+    fn issue501_hoists_slot_reload_alive_to_djnz_latch() {
+        let asm = "\
+__aun_fn_52_mix:
+\tif (r4 == 0) goto .L_f52_bb59
+.L_f52_bb19:
+\tr3 = h[r6+0] (s)
+\tr1 = [r15+356]
+\tr3 = r3 * r1
+\t[r10+0] += r3
+\tr3 = h[r6+2] (s)
+\tr1 = [r15+356]
+\tr3 = r3 * r1
+\t[r10+4] += r3
+\tr6 += 4
+\tr10 += 8
+\tif (--r4 != 0) goto .L_f52_bb19
+.L_f52_bb59:
+\trts
+";
+        let mut private = HashMap::new();
+        private.insert("__aun_fn_52_mix".to_string(), HashSet::from([356u32]));
+        let out = peephole_loop_const_r14(asm, &private);
+        assert!(
+            out.contains("\tr14 = [r15+356]\n.L_f52_bb19:"),
+            "expected slot reload hoisted into r14 before DJNZ loop:\n{out}"
+        );
+        assert!(!out.contains("r1 = [r15+356]"), "{out}");
+        assert_eq!(out.matches("r3 = r3 * r14").count(), 2, "{out}");
     }
 }

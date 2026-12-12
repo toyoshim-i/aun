@@ -2062,3 +2062,138 @@ pub fn mixed(a: i32, b: i32) -> i32 {
     }
     assert_eq!(vm.call("mixed", &[ctx, 10, 3]) as i32, 7);
 }
+
+#[test]
+fn pi32v2_issue501_render_voice_mix_5_arrays_djnz_zero_reloads() {
+    let src = r#"
+static mut VOICE_OSC: [i16; 32] = [0i16; 32];
+static mut BUS_L: [i32; 32] = [0i32; 32];
+static mut BUS_R: [i32; 32] = [0i32; 32];
+static mut BUS_M: [i32; 32] = [0i32; 32];
+static mut BUS_S: [i32; 32] = [0i32; 32];
+
+fn sat16(x: i32) -> i16 {
+    x as| i16
+}
+
+pub fn set_osc(i: u32, v: i16) {
+    VOICE_OSC[i] = v;
+}
+
+pub fn clear_buses() {
+    for n in 0u32..32u32 {
+        BUS_L[n] = 0i32;
+        BUS_R[n] = 0i32;
+        BUS_M[n] = 0i32;
+        BUS_S[n] = 0i32;
+    }
+}
+
+pub fn read_bus(which: u32, i: u32) -> i32 {
+    if which == 0u32 {
+        BUS_L[i]
+    } else if which == 1u32 {
+        BUS_R[i]
+    } else if which == 2u32 {
+        BUS_M[i]
+    } else {
+        BUS_S[i]
+    }
+}
+
+#[hot]
+pub fn mix_wet(len: u32, p_gm: i32, p_gl: i32, p_gr: i32, p_gs: i32) {
+    for n in 0u32..len {
+        let filt: i32 = VOICE_OSC[n] as i32;
+        let y: i16 = sat16((filt *% p_gm) >> 16i32);
+        BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+        BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
+        BUS_M[n] = BUS_M[n] +% (y as i32);
+        BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
+    }
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+
+    let body = out
+        .asm_listing
+        .split("__aun_fn_4_mix_wet:\n")
+        .nth(1)
+        .expect("mix_wet")
+        .split(".size\t__aun_fn_4_mix_wet")
+        .next()
+        .unwrap();
+    // Locate the 2x-unrolled DJNZ loop block.
+    let lines: Vec<&str> = body.lines().collect();
+    let djnz_idx = lines
+        .iter()
+        .position(|l| l.trim().starts_with("if (--r") && l.trim().contains("!= 0) goto .L_f"))
+        .unwrap_or_else(|| panic!("issue #501: expected 1-insn DJNZ latch in mix_wet:\n{body}"));
+    let lbl = lines[djnz_idx]
+        .trim()
+        .rsplit_once("goto ")
+        .unwrap()
+        .1
+        .trim();
+    let loop_start = lines
+        .iter()
+        .position(|l| l.trim().strip_suffix(':') == Some(lbl))
+        .expect("DJNZ target label");
+    let loop_body = &lines[loop_start + 1..=djnz_idx];
+    assert!(
+        loop_body.iter().all(|l| !l.contains("[r15+")),
+        "issue #501: expected zero [r15+] reloads inside 2x-unrolled 5-array DJNZ loop:\n{}",
+        loop_body.join("\n")
+    );
+
+    // Execute all edge lengths (0, 1, 2, 3, 7, 32) on the pi32v2 VM and check bit-exactness.
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    let osc: [i16; 32] = std::array::from_fn(|i| (i as i32 * 1337 - 20000) as i16);
+    for (i, &s) in osc.iter().enumerate() {
+        vm.call("set_osc", &[ctx, i as u32, s as u32]);
+    }
+    let (p_gm, p_gl, p_gr, p_gs) = (50000i32, 30000i32, 20000i32, 12000i32);
+    for len in [0u32, 1, 2, 3, 7, 32] {
+        vm.call("clear_buses", &[ctx]);
+        vm.call(
+            "mix_wet",
+            &[ctx, len, p_gm as u32, p_gl as u32, p_gr as u32, p_gs as u32],
+        );
+        for (i, &sample) in osc.iter().enumerate() {
+            let (exp_l, exp_r, exp_m, exp_s) = if (i as u32) < len {
+                let filt = sample as i32;
+                let y = ((filt.wrapping_mul(p_gm)) >> 16).clamp(-32768, 32767);
+                (
+                    filt.wrapping_mul(p_gl) >> 16,
+                    filt.wrapping_mul(p_gr) >> 16,
+                    y,
+                    filt.wrapping_mul(p_gs) >> 16,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            assert_eq!(
+                vm.call("read_bus", &[ctx, 0, i as u32]) as i32,
+                exp_l,
+                "L[{i}] len={len}"
+            );
+            assert_eq!(
+                vm.call("read_bus", &[ctx, 1, i as u32]) as i32,
+                exp_r,
+                "R[{i}] len={len}"
+            );
+            assert_eq!(
+                vm.call("read_bus", &[ctx, 2, i as u32]) as i32,
+                exp_m,
+                "M[{i}] len={len}"
+            );
+            assert_eq!(
+                vm.call("read_bus", &[ctx, 3, i as u32]) as i32,
+                exp_s,
+                "S[{i}] len={len}"
+            );
+        }
+    }
+}
