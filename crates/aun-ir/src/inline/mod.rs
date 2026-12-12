@@ -12,6 +12,8 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod repeated_readers;
+
 fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
     let mut consts = HashSet::new();
     for bb in &f.blocks {
@@ -978,6 +980,7 @@ fn should_inline_site(
     callee_cost: usize,
     callee_is_leaf: bool,
     callee_has_inlineable: bool,
+    repeated_reader: bool,
     args: &[ValueId],
     call_count: usize,
     hot_call_count: usize,
@@ -1081,7 +1084,8 @@ fn should_inline_site(
     // `__aun_mul32`) called at <= 2 hot sites (`hot_dup_sites <= 1`) keeps the leaf
     // hot-helper budget so its loop IV folds cleanly (#156), while multi-site arithmetic
     // helpers (#140) remain out-of-line.
-    let hot_leaf_like = callee_is_leaf || (hot_dup_sites <= 1 && is_call_free_fn(callee));
+    let hot_leaf_like =
+        callee_is_leaf || repeated_reader || (hot_dup_sites <= 1 && is_call_free_fn(callee));
     let hot_helper_limit = if hot_leaf_like {
         policy.max_hot_leaf_helper_insts
     } else {
@@ -1104,7 +1108,7 @@ fn should_inline_site(
         && !caller_in_overlay
         && hot_call_count >= 1
         && callee_cost <= hot_helper_limit
-        && !callee_has_inlineable
+        && (!callee_has_inlineable || repeated_reader)
         && dup_budget_ok
         && remaining_dup_budget >= net_dup_cost;
     // Small private leaf callee where inlining all call sites eliminates the out-of-line
@@ -1435,6 +1439,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
         let mut hot_info = compute_loop_hot_info(program);
         let hot_call_counts = count_hot_direct_calls(program, &hot_info);
         let snapshots: Vec<IrFunction> = program.functions.clone();
+        let repeated_readers = repeated_readers::find(program, policy);
         let placements = compute_fn_placements(program, &addr_taken, &isr_roots);
         let n = program.functions.len();
         let snapshot_costs: Vec<usize> = snapshots
@@ -1472,6 +1477,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
 
         loop {
             type PriorityKey = (
+                bool,
                 bool,
                 usize,
                 usize,
@@ -1526,6 +1532,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             callee_cost,
                             callee_is_leaf,
                             snapshot_has_inlineable_call[callee_idx],
+                            repeated_readers.contains(&(caller_idx, callee_idx)),
                             args,
                             count,
                             hot_count,
@@ -1550,6 +1557,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             hot_count
                         };
                         let key: PriorityKey = (
+                            !repeated_readers.contains(&(caller_idx, callee_idx)),
                             !callee_is_leaf,
                             callee_cost,
                             hot_dup_sites,
