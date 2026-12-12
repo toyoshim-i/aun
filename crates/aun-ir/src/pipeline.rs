@@ -47,6 +47,8 @@ pub struct TargetOptProfile {
     /// Backends that lower `IrInst::Select` natively (e.g. WASM `select`, AArch64 `csel`,
     /// ARM `it`/`ite`) set this to their native scalar width (`4` or `8`).
     pub max_native_select_bytes: u16,
+    /// Schedule scalar arithmetic to reduce peak live temporaries before allocation.
+    pub schedule_scalar_temps: bool,
 }
 
 impl TargetArch {
@@ -67,6 +69,7 @@ impl TargetArch {
                 disable_inlining_in_debug: false,
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::Mcs51 => TargetOptProfile {
                 opt_config: OptConfig::mcs51(),
@@ -79,6 +82,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::Mos6502 => TargetOptProfile {
                 opt_config: OptConfig::mos6502(),
@@ -91,6 +95,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
                 opt_config: OptConfig::wdc65816(),
@@ -103,6 +108,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::Spc700 => TargetOptProfile {
                 opt_config: OptConfig::spc700(),
@@ -115,6 +121,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::M68k => TargetOptProfile {
                 opt_config: OptConfig::m68k(),
@@ -128,6 +135,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::I8086 => TargetOptProfile {
                 opt_config: OptConfig::i8086(),
@@ -141,6 +149,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
+                schedule_scalar_temps: false,
             },
             TargetArch::Arm => TargetOptProfile {
                 opt_config: OptConfig::arm(),
@@ -153,6 +162,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 4,
+                schedule_scalar_temps: false,
             },
             TargetArch::Aarch64 => TargetOptProfile {
                 opt_config: OptConfig::aarch64(),
@@ -166,6 +176,7 @@ impl TargetArch {
                 // Hosted library modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 8,
+                schedule_scalar_temps: false,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
                 opt_config: OptConfig::pi32v2(),
@@ -179,6 +190,7 @@ impl TargetArch {
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 4,
+                schedule_scalar_temps: true,
             },
             TargetArch::Wasm32 => TargetOptProfile {
                 opt_config: OptConfig::wasm32(),
@@ -192,6 +204,7 @@ impl TargetArch {
                 // Standalone/linkable Wasm modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 4,
+                schedule_scalar_temps: false,
             },
         }
     }
@@ -387,6 +400,12 @@ where
     }
 
     post_loop_hook(&mut prog);
+
+    if opts.release && profile.schedule_scalar_temps {
+        for func in &mut prog.functions {
+            crate::schedule::sink_scalar_temps(func);
+        }
+    }
 
     if profile.uses_uchiguri_static_frames {
         crate::call_graph::split_isr_shared_reentrant_fns(&mut prog);

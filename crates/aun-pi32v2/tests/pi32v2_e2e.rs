@@ -2197,3 +2197,111 @@ pub fn mix_wet(len: u32, p_gm: i32, p_gl: i32, p_gr: i32, p_gs: i32) {
         }
     }
 }
+
+#[test]
+fn issue516_pcm_catmull_loop_has_no_temporary_spills() {
+    let src = r#"
+static mut PCM: [u8; 256];
+static mut OUT: [i16; 32];
+static mut HI: u32;
+static mut LO: u32;
+type Q16 = fixed<i32, 16>;
+fn mul16(a: i32, b: i32) -> i32 {
+    (Q16::from_raw(a) * Q16::from_raw(b)).raw()
+}
+fn load16(off: u32) -> i32 {
+    (((PCM[off] as u16) | ((PCM[off +% 1u32] as u16) << 8u16)) as i16) as i32
+}
+pub fn set_byte(i: u32, x: u8) { PCM[i] = x; }
+pub fn get_sample(i: u32) -> i16 { OUT[i] }
+#[hot]
+#[inline(never)]
+pub fn render(pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in 0u32..32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = (pos_hi -% 1u32) << 1u32;
+        let a: i32 = load16(b0);
+        let b: i32 = load16(b0 +% 2u32);
+        let c: i32 = load16(b0 +% 4u32);
+        let d: i32 = load16(b0 +% 6u32);
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul16(c3 << 1i32, t);
+        let u1: i32 = mul16((u0 +% c2) << 1i32, t);
+        OUT[n] = (b +% mul16(u1 +% c1, t)) as| i16;
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    HI = pos_hi;
+    LO = pos_lo;
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    let body = out
+        .asm_listing
+        .split("_render:\n")
+        .nth(1)
+        .unwrap()
+        .split(".size")
+        .next()
+        .unwrap();
+    let loop_start = body.find("h[").expect("halfword loads");
+    let loop_end = body.rfind("goto").expect("loop branch");
+    let loop_body = &body[loop_start..loop_end];
+    assert!(
+        !loop_body.contains("[r15+"),
+        "temporary spill in loop:\n{body}"
+    );
+    assert_eq!(loop_body.matches("r1_r0 =").count(), 3, "{body}");
+    assert!(
+        loop_body.contains("++=2]"),
+        "post-increment output store:\n{body}"
+    );
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    let samples: Vec<i16> = (0..128)
+        .map(|i| match i % 4 {
+            0 => i16::MIN,
+            1 => i16::MAX,
+            _ => (i * 7919) as i16,
+        })
+        .collect();
+    for (i, byte) in samples.iter().flat_map(|s| s.to_le_bytes()).enumerate() {
+        vm.call("set_byte", &[ctx, i as u32, byte as u32]);
+    }
+    for (lo, inc) in [
+        (0, 0),
+        (0xffff_ffff, 0x6543_2100),
+        (0x8000_0000, 0x8123_4567),
+    ] {
+        vm.call("render", &[ctx, 2, lo, 1, inc]);
+        let mut hi = 2usize;
+        let mut pos = lo;
+        for n in 0..32 {
+            let a = samples[hi - 1] as i64;
+            let b = samples[hi] as i64;
+            let c = samples[hi + 1] as i64;
+            let d = samples[hi + 2] as i64;
+            let t = (pos >> 17) as i64;
+            let c2 = 2 * a - 5 * b + 4 * c - d;
+            let c3 = d - a + 3 * (b - c);
+            let u0 = ((c3 << 1) * t) >> 16;
+            let u1 = (((u0 + c2) << 1) * t) >> 16;
+            let expected = (b + (((u1 + c - a) * t) >> 16)).clamp(-32768, 32767) as i16;
+            assert_eq!(
+                vm.call("get_sample", &[ctx, n]) as i16,
+                expected,
+                "n={n}, lo={lo}, inc={inc}"
+            );
+            let (next, carry) = pos.overflowing_add(inc);
+            hi += 1 + usize::from(carry);
+            pos = next;
+        }
+    }
+}

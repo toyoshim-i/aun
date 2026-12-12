@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod regalloc;
 pub mod saturating;
 pub mod sccp;
+mod schedule;
 pub mod select;
 pub mod slice_params;
 pub mod specialize;
