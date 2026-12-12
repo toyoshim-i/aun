@@ -5,13 +5,25 @@ use crate::lir::{Reg16, RegSet};
 
 impl StackDepths<'_> {
     pub(super) fn register_advance(&self, target: &str, reg: Reg16) -> Option<i32> {
-        self.register_advance_inner(target, reg, &mut HashSet::new())
+        self.register_advance_inner(target, reg, None, &mut HashSet::new())
+    }
+
+    /// #518: like [`Self::register_advance`], but `reg` holds the code label `ctx` on entry, so a
+    /// `jp (reg)` before any change to it is followed to that label's targets.
+    pub(super) fn register_advance_ctx(
+        &self,
+        target: &str,
+        reg: Reg16,
+        ctx: Option<(&str, bool)>,
+    ) -> Option<i32> {
+        self.register_advance_inner(target, reg, ctx, &mut HashSet::new())
     }
 
     fn register_advance_inner(
         &self,
         target: &str,
         reg: Reg16,
+        ctx: Option<(&str, bool)>,
         active: &mut HashSet<String>,
     ) -> Option<i32> {
         if self.duplicates.contains(target) || !active.insert(target.to_string()) {
@@ -45,12 +57,29 @@ impl StackDepths<'_> {
                         return None;
                     }
                     let effects = inst.effects();
+                    // #518: `jp (reg)` while `reg` still holds the entry code label.
+                    if let LirInst::JpInd(r) = inst
+                        && *r == reg
+                        && delta == 0
+                        && let Some((lbl, off)) = ctx
+                    {
+                        let t = self.local_label_idx(lbl)?;
+                        let targets = if off {
+                            self.computed_entry_region(t)?
+                        } else {
+                            vec![t]
+                        };
+                        work.extend(targets.into_iter().map(|t| (t, delta)));
+                        break;
+                    }
                     match effects.flow {
                         ControlFlow::Call {
                             target,
                             conditional,
                         } => {
-                            let advance = self.register_advance_inner(target, reg, active)?;
+                            let inner_ctx = ctx.filter(|_| delta == 0);
+                            let advance =
+                                self.register_advance_inner(target, reg, inner_ctx, active)?;
                             if conditional && advance != 0 {
                                 return None;
                             }

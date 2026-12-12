@@ -38,7 +38,16 @@ struct DepthOutcome {
     exits: Vec<(i32, Option<i32>)>,
     /// Continuations after discarding this call's return address; resume in the caller.
     escapes: Vec<(usize, i32)>,
+    /// #518: the only unknown is a `jp (rr)` through the value `rr` held at entry; a caller
+    /// that knows that code label can measure this code again with it.
+    entry_dep: Option<crate::lir::Reg16>,
 }
+
+/// #518: placeholder for "the value this register held at entry" in the code-label tracking.
+const ENTRY_VALUE: &str = "\u{0}entry";
+
+/// #518: an entry register known to hold a code label (`true` if an offset was added).
+type EntryCtx = (crate::lir::Reg16, String, bool);
 
 /// A compiler-enforced recursion bound proven via `#[reentrant(max_depth = N)]`
 /// with a terminating entry `if !recursion_budget_ok() { return ...; }` guard (#130).
@@ -330,6 +339,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             };
         }
         let targets = if let Some(k) = lookup_key(&self.indirect_site_targets, entry) {
@@ -349,6 +359,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             };
         };
         let mut deepest = 0u16;
@@ -372,6 +383,7 @@ impl<'a> StackDepths<'a> {
             rec_backedges,
             exits: Vec::new(),
             escapes: Vec::new(),
+            entry_dep: None,
         }
     }
 
@@ -380,7 +392,20 @@ impl<'a> StackDepths<'a> {
     }
 
     fn depth_outcome(&mut self, label: &str) -> DepthOutcome {
-        if let Some(r) = self.memo.get(label) {
+        self.depth_outcome_ctx(label, None)
+    }
+
+    /// #518: depth of `label` entered with `ctx` (an entry register holding a known code label).
+    fn depth_outcome_ctx(&mut self, label: &str, ctx: Option<EntryCtx>) -> DepthOutcome {
+        let memo_key = match &ctx {
+            None => label.to_string(),
+            Some((r, lbl, off)) => format!(
+                "{label}\u{0}{}={lbl}{}",
+                r.as_str(),
+                if *off { "+" } else { "" }
+            ),
+        };
+        if let Some(r) = self.memo.get(&memo_key) {
             return r.clone();
         }
         if let Some((key, bytes, detail)) = self.lookup_extern_contract(label) {
@@ -392,8 +417,9 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             };
-            self.memo.insert(label.to_string(), out.clone());
+            self.memo.insert(memo_key, out.clone());
             return out;
         }
         if !self.in_progress.insert(label.to_string()) {
@@ -405,6 +431,7 @@ impl<'a> StackDepths<'a> {
                     rec_backedges: vec![(label.to_string(), 0)],
                     exits: Vec::new(),
                     escapes: Vec::new(),
+                    entry_dep: None,
                 };
             }
             let reason = if let Some(&n) = self.unenforced_max_depths.get(label) {
@@ -421,6 +448,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             };
         }
         let mut r = match self.labels.get(label) {
@@ -431,8 +459,9 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             },
-            Some(&i) => self.walk(i + 1, label),
+            Some(&i) => self.walk(i + 1, label, ctx),
             None => DepthOutcome {
                 bytes: 0,
                 local_bytes: 0,
@@ -440,6 +469,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges: Vec::new(),
                 exits: Vec::new(),
                 escapes: Vec::new(),
+                entry_dep: None,
             },
         };
         self.in_progress.remove(label);
@@ -479,7 +509,7 @@ impl<'a> StackDepths<'a> {
             }
         }
         if r.rec_backedges.is_empty() {
-            self.memo.insert(label.to_string(), r.clone());
+            self.memo.insert(memo_key, r.clone());
         }
         r
     }
@@ -494,7 +524,7 @@ impl<'a> StackDepths<'a> {
         }
     }
 
-    fn walk(&mut self, start: usize, entry: &str) -> DepthOutcome {
+    fn walk(&mut self, start: usize, entry: &str, ctx: Option<EntryCtx>) -> DepthOutcome {
         use crate::lir::{Reg16, RegSet};
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum RetState {
@@ -510,8 +540,18 @@ impl<'a> StackDepths<'a> {
         // #517 / #518: code labels loaded into HL/IX/IY (`true` once an offset was added).
         type CodeRegs = Vec<(Reg16, String, bool)>;
         let mut seen: HashMap<usize, (i32, RetState, CodeRegs)> = HashMap::new();
+        // HL/IX/IY start as "the value at entry" unless the caller supplied a code label.
+        let entry_regs: CodeRegs = [Reg16::HL, Reg16::IX, Reg16::IY]
+            .into_iter()
+            .map(|r| match &ctx {
+                Some((cr, lbl, off)) if *cr == r => (r, lbl.clone(), *off),
+                _ => (r, ENTRY_VALUE.to_string(), false),
+            })
+            .collect();
         let mut work: Vec<(usize, i32, RetState, CodeRegs)> =
-            vec![(start, 0, RetState::OnStack(0, Some(0)), Vec::new())];
+            vec![(start, 0, RetState::OnStack(0, Some(0)), entry_regs)];
+        let mut entry_dep: Option<Reg16> = None;
+        let mut entry_dep_conflict = false;
         let mut exits: Vec<(i32, Option<i32>)> = Vec::new();
         let mut escapes = Vec::new();
         let mut max_depth: i32 = 0;
@@ -831,11 +871,29 @@ impl<'a> StackDepths<'a> {
                         }
                         break;
                     }
+                    // #518: a jump through the entry value depends on what the caller passes.
+                    if let LirInst::JpInd(r) = shape
+                        && frame_live
+                        && code_reg(*r).is_some_and(|(_, lbl, _)| lbl == ENTRY_VALUE)
+                    {
+                        if entry_dep.is_some_and(|prev| prev != *r) {
+                            entry_dep_conflict = true;
+                        }
+                        entry_dep = Some(*r);
+                        break;
+                    }
                 }
-                // A call may clobber anything; its local effects do not say what.
+                let regs_before = code_regs.clone();
+                // A call keeps only labels the callee provably preserves (unknown code: none).
                 let shape_effects = shape.effects();
-                if shape_effects.unknown || matches!(shape_effects.flow, ControlFlow::Call { .. }) {
+                if shape_effects.unknown || self.patched.contains(&i) {
                     code_regs.clear();
+                } else if let ControlFlow::Call { target, .. } = shape_effects.flow {
+                    // Keep labels in registers the callee provably leaves unchanged.
+                    code_regs.retain(|(cr, lbl, off)| {
+                        let ctx = (lbl != ENTRY_VALUE).then_some((lbl.as_str(), *off));
+                        self.register_advance_ctx(target, *cr, ctx) == Some(0)
+                    });
                 }
                 let clobbers = |cr: &Reg16| shape_effects.writes.intersects(RegSet::r16(*cr));
                 match shape {
@@ -882,7 +940,24 @@ impl<'a> StackDepths<'a> {
                         conditional,
                     } => {
                         let call_ret = call_stack_bytes(effects.stack);
-                        let callee = self.depth_outcome(target);
+                        let mut callee = self.depth_outcome(target);
+                        // #518: the callee jumps through a register this call site knows.
+                        if let Some(r) = callee.entry_dep
+                            && let Some((_, lbl, off)) =
+                                regs_before.iter().find(|(cr, _, _)| *cr == r)
+                        {
+                            if lbl == ENTRY_VALUE {
+                                // Passed through from our own entry: our caller decides.
+                                if entry_dep.is_some_and(|prev| prev != r) {
+                                    entry_dep_conflict = true;
+                                }
+                                entry_dep = Some(r);
+                                callee.unknown = None;
+                            } else {
+                                callee =
+                                    self.depth_outcome_ctx(target, Some((r, lbl.clone(), *off)));
+                            }
+                        }
                         if let Some(reason) = callee.unknown {
                             note_unknown(reason);
                         }
@@ -1018,6 +1093,7 @@ impl<'a> StackDepths<'a> {
                                     rec_backedges: Vec::new(),
                                     exits: Vec::new(),
                                     escapes: Vec::new(),
+                                    entry_dep: None,
                                 });
                             note_unknown(format!("`{entry}` jumps to `{target}` outside the code"));
                             if !conditional {
@@ -1097,6 +1173,17 @@ impl<'a> StackDepths<'a> {
         }
         exits.sort();
         exits.dedup();
+        // Any other unknown makes the dependency irrelevant: the code stays unknown anyway.
+        let other_unknown = first_unknown.is_some();
+        if let Some(r) = entry_dep
+            && first_unknown.is_none()
+        {
+            first_unknown = Some(format!(
+                "{entry} jumps through the code address it receives in {}",
+                r.as_str()
+            ));
+        }
+        let entry_dep = entry_dep.filter(|_| !entry_dep_conflict && !other_unknown);
         let local_bytes = u16::try_from(max_local_depth.max(0)).unwrap_or(u16::MAX);
         match u16::try_from(max_depth.max(0)) {
             Ok(bytes) => DepthOutcome {
@@ -1106,6 +1193,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges,
                 exits: exits.clone(),
                 escapes: escapes.clone(),
+                entry_dep,
             },
             Err(_) => DepthOutcome {
                 bytes: u16::MAX,
@@ -1115,6 +1203,7 @@ impl<'a> StackDepths<'a> {
                 rec_backedges,
                 exits: exits.clone(),
                 escapes: escapes.clone(),
+                entry_dep,
             },
         }
     }

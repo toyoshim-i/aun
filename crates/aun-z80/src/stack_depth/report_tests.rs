@@ -720,3 +720,71 @@ fn issue518_computed_jump_into_local_block_keeps_frame_depth() {
             .is_err()
     );
 }
+
+#[test]
+fn issue518_caller_supplied_step_label_is_measured_in_the_callers_context() {
+    let src = "\
+main:
+ ld ix, srl3
+ call wr5
+ ld ix, srl1
+ call wr5
+ ret
+top:
+ ld ix, srl3
+ call outer
+ ret
+outer:
+ push bc
+ call wr5
+ pop bc
+ ret
+wr5:
+ push hl
+ ld b, 5
+wlp:
+ ld a, (de)
+ inc de
+ jp (ix)
+srl3:
+ srl a
+ push de
+ pop de
+ djnz wlp
+ pop hl
+ ret
+srl1:
+ srl a
+ djnz wlp
+ pop hl
+ ret
+";
+    let items = parse_zilog_to_lir(src);
+    let mut sd = StackDepths::new(&items);
+    // Alone, the step routine depends on the IX its caller passes.
+    let alone = sd.depth("wr5").unwrap_err();
+    assert!(alone.contains("receives in ix"), "{alone}");
+    assert!(sd.depth("outer").is_err());
+    // call (2) + push hl (2) + push de in the srl3 step (2).
+    assert_eq!(sd.depth("main"), Ok(6));
+    // Passed through `outer`: call (2) + push bc (2) + call (2) + push hl (2) + push de (2).
+    assert_eq!(sd.depth("top"), Ok(10));
+
+    // A call in between keeps the label only if the callee provably leaves IX alone.
+    let with_call = |other: &str| {
+        let s = src.replace(
+            "main:\n ld ix, srl3\n call wr5",
+            "main:\n ld ix, srl3\n call other\n call wr5",
+        ) + other;
+        StackDepths::new(&parse_zilog_to_lir(&s)).depth("main")
+    };
+    assert_eq!(with_call("other:\n ld a, 1\n ret\n"), Ok(6));
+    assert!(with_call("other:\n ld ix, 0\n ret\n").is_err());
+    assert!(with_call("other:\n call ext\n ret\n").is_err());
+    // The step routine itself only jumps through IX, so a second call still knows it.
+    let twice = src.replace(" call wr5\n ld ix, srl1\n", " call wr5\n call wr5\n");
+    assert_eq!(
+        StackDepths::new(&parse_zilog_to_lir(&twice)).depth("main"),
+        Ok(6)
+    );
+}
