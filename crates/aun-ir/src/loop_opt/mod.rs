@@ -12,6 +12,7 @@ mod sink_schedule;
 mod slot_passes;
 mod smc;
 mod unroll;
+mod unswitch;
 
 use crate::*;
 pub use countdown::*;
@@ -26,6 +27,7 @@ pub use sink_schedule::*;
 pub use slot_passes::*;
 pub use smc::*;
 pub use unroll::*;
+pub use unswitch::*;
 
 /// Target-configurable policy governing which passes in [`optimize_mir_loops_with_policy`]
 /// are enabled for a given architecture.

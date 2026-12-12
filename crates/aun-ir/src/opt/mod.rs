@@ -707,6 +707,9 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::licm::licm_with_config(func, !cfg.rematerialize_local_loads);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
         changed |= dce(func);
+        if cfg.unroll_small_loops {
+            changed |= crate::loop_opt::unswitch_hot_invariant_loop_branches(func);
+        }
         if !changed {
             break;
         }

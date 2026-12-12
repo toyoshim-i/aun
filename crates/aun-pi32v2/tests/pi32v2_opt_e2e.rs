@@ -333,3 +333,107 @@ pub fn fdn(seed: i32, g: i32) -> i32 {
         assert_eq!(got, want, "issue #523: fdn({seed}, {g})");
     }
 }
+
+#[test]
+fn pi32v2_issue521_unswitches_hot_loop_on_invariant_flag() {
+    let src = r#"
+static mut BL: [i32; 32] = [0i32; 32];
+static mut BR: [i32; 32] = [0i32; 32];
+static mut PY: [i32; 32] = [0i32; 32];
+
+#[hot]
+pub fn mix(len: u32 in 0..=32, is_mod: bool, p: i32, d: i32, x: i32) -> i32 {
+    for n in 0u32..len {
+        let n1: i32 = (n +% 1u32) as i32;
+        let g: i32 = p +% ((d *% n1) >> 5i32);
+        let f: i32 = x ^ ((n as i32) *% 40503i32);
+        if is_mod {
+            PY[n] = (f *% g) >> 4i32;
+        } else {
+            BL[n] = BL[n] +% ((f *% g) >> 8i32);
+            BR[n] = BR[n] -% (f ^ g);
+        }
+    }
+    let mut s: i32 = 0i32;
+    for n in 0u32..32u32 {
+        s = (s *% 31i32) +% (BL[n] ^ BR[n]) +% PY[n];
+    }
+    s
+}
+"#;
+    #[derive(Default)]
+    struct St {
+        bl: [i32; 32],
+        br: [i32; 32],
+        py: [i32; 32],
+    }
+    fn model(st: &mut St, len: u32, is_mod: bool, p: i32, d: i32, x: i32) -> i32 {
+        for n in 0..len as usize {
+            let n1 = (n as i32).wrapping_add(1);
+            let g = p.wrapping_add(d.wrapping_mul(n1) >> 5);
+            let f = x ^ (n as i32).wrapping_mul(40503);
+            if is_mod {
+                st.py[n] = f.wrapping_mul(g) >> 4;
+            } else {
+                st.bl[n] = st.bl[n].wrapping_add(f.wrapping_mul(g) >> 8);
+                st.br[n] = st.br[n].wrapping_sub(f ^ g);
+            }
+        }
+        let mut s = 0i32;
+        for n in 0..32 {
+            s = s
+                .wrapping_mul(31)
+                .wrapping_add(st.bl[n] ^ st.br[n])
+                .wrapping_add(st.py[n]);
+        }
+        s
+    }
+
+    let out = compile(src, StateModel::Context, true);
+    let body = out
+        .asm_listing
+        .split("_mix:\n")
+        .nth(1)
+        .expect("__aun_fn_*_mix")
+        .split(".size")
+        .next()
+        .unwrap();
+    // No loop (backward branch to label L) may test a flag (`== 0` / `!= 0`) between L
+    // and its back-edge: the `is_mod` test is hoisted in front of two loop copies.
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    for (i, t) in lines.iter().enumerate() {
+        let Some((_, target)) = t.split_once("goto ") else {
+            continue;
+        };
+        let label = format!("{}:", target.trim());
+        if let Some(start) = lines[..i].iter().position(|l| *l == label) {
+            assert!(
+                !lines[start..i]
+                    .iter()
+                    .any(|l| l.contains("== 0) goto") || l.contains("!= 0) goto")),
+                "issue #521: expected the loop to be unswitched on `is_mod`:\n{body}"
+            );
+        }
+    }
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    let mut st = St::default();
+    for (len, is_mod, p, d, x) in [
+        (32u32, false, 1000, -77, 12345),
+        (32, true, -5, 1 << 20, -1),
+        (0, false, 7, 7, 7),
+        (1, true, i32::MAX, i32::MIN, 3),
+        (17, false, 65536, -65536, 0x5a5a),
+        (31, true, 123, 456, -789),
+        (32, false, -1, -1, i32::MIN),
+    ] {
+        let want = model(&mut st, len, is_mod, p, d, x);
+        let got = vm.call(
+            "mix",
+            &[ctx, len, is_mod as u32, p as u32, d as u32, x as u32],
+        ) as i32;
+        assert_eq!(got, want, "issue #521: mix({len}, {is_mod}, {p}, {d}, {x})");
+    }
+}
