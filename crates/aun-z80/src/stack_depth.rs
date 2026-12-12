@@ -23,6 +23,7 @@ use aun_ir::IrProgram;
 use crate::analysis::z80_sym;
 use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 
+mod code_labels;
 mod register_advance;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,8 +507,11 @@ impl<'a> StackDepths<'a> {
             InReg(Reg16, Option<i32>),
         }
         let items = self.items;
-        let mut seen: HashMap<usize, (i32, RetState)> = HashMap::new();
-        let mut work: Vec<(usize, i32, RetState)> = vec![(start, 0, RetState::OnStack(0, Some(0)))];
+        // #517 / #518: code labels loaded into HL/IX/IY (`true` once an offset was added).
+        type CodeRegs = Vec<(Reg16, String, bool)>;
+        let mut seen: HashMap<usize, (i32, RetState, CodeRegs)> = HashMap::new();
+        let mut work: Vec<(usize, i32, RetState, CodeRegs)> =
+            vec![(start, 0, RetState::OnStack(0, Some(0)), Vec::new())];
         let mut exits: Vec<(i32, Option<i32>)> = Vec::new();
         let mut escapes = Vec::new();
         let mut max_depth: i32 = 0;
@@ -519,7 +523,7 @@ impl<'a> StackDepths<'a> {
                 first_unknown = Some(reason);
             }
         };
-        while let Some((mut i, mut d, mut ret_state)) = work.pop() {
+        while let Some((mut i, mut d, mut ret_state, mut code_regs)) = work.pop() {
             loop {
                 if i >= items.len() {
                     if matches!(ret_state, RetState::InReg(..)) {
@@ -529,9 +533,24 @@ impl<'a> StackDepths<'a> {
                     }
                     break;
                 }
-                match seen.get(&i) {
-                    Some(&(prev_d, prev_ret)) if prev_d == d && prev_ret == ret_state => break,
-                    Some(&(prev_d, _)) if prev_d != d => {
+                match seen.get_mut(&i) {
+                    // A merge keeps only the code labels every path agrees on; walk on again
+                    // when that drops one.
+                    Some((prev_d, prev_ret, prev_regs))
+                        if *prev_d == d && *prev_ret == ret_state =>
+                    {
+                        let met: CodeRegs = prev_regs
+                            .iter()
+                            .filter(|e| code_regs.contains(e))
+                            .cloned()
+                            .collect();
+                        if met.len() == prev_regs.len() {
+                            break;
+                        }
+                        *prev_regs = met.clone();
+                        code_regs = met;
+                    }
+                    Some(&mut (prev_d, _, _)) if prev_d != d => {
                         note_unknown(format!(
                             "`{entry}` reaches the same instruction with stack depths {prev_d} and {d}"
                         ));
@@ -544,7 +563,7 @@ impl<'a> StackDepths<'a> {
                         break;
                     }
                     None => {
-                        seen.insert(i, (d, ret_state));
+                        seen.insert(i, (d, ret_state, code_regs.clone()));
                     }
                 }
                 max_depth = max_depth.max(d);
@@ -772,6 +791,69 @@ impl<'a> StackDepths<'a> {
                     RetState::OnStack(base, _) => d - base,
                     RetState::InReg(..) => 0,
                 };
+                // #517: `ld hl, <table>; jp __aun_jtbl_dispatch` branches to every table entry.
+                // #518: `jp (rr)` with `rr` = a code label (plus an offset) stays in this frame.
+                // Inline `asm!` lines stay `Raw`; read them as the instruction they spell.
+                let parsed_raw = match inst {
+                    LirInst::Raw(text) => match crate::lir::parse_zilog_to_lir(text).as_slice() {
+                        [LirItem::Inst(p)] => Some(p.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let shape = parsed_raw.as_ref().unwrap_or(inst);
+                if !self.patched.contains(&i) {
+                    let code_reg = |r: Reg16| code_regs.iter().find(|(cr, _, _)| *cr == r);
+                    // A computed `jp (rr)` is only resolved where it used to be unknown (live
+                    // stack data); otherwise declared indirect-target contracts still apply.
+                    let frame_live = d_rel != 0 || matches!(ret_state, RetState::InReg(..));
+                    let targets = match shape {
+                        LirInst::Jp { cond: None, target } if target == "__aun_jtbl_dispatch" => {
+                            code_reg(Reg16::HL)
+                                .filter(|(_, _, off)| !off)
+                                .and_then(|(_, tbl, _)| self.jump_table_entries(tbl))
+                        }
+                        LirInst::JpInd(r) if frame_live => {
+                            code_reg(*r).and_then(|(_, lbl, off)| {
+                                let t = self.local_label_idx(lbl)?;
+                                if *off {
+                                    self.computed_entry_region(t)
+                                } else {
+                                    Some(vec![t])
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(targets) = targets {
+                        for t in targets {
+                            work.push((t, d, ret_state, code_regs.clone()));
+                        }
+                        break;
+                    }
+                }
+                // A call may clobber anything; its local effects do not say what.
+                let shape_effects = shape.effects();
+                if shape_effects.unknown || matches!(shape_effects.flow, ControlFlow::Call { .. }) {
+                    code_regs.clear();
+                }
+                let clobbers = |cr: &Reg16| shape_effects.writes.intersects(RegSet::r16(*cr));
+                match shape {
+                    LirInst::Ld16Imm {
+                        dst: r @ (Reg16::HL | Reg16::IX | Reg16::IY),
+                        val: SymExpr::Sym(s),
+                    } => {
+                        code_regs.retain(|(cr, _, _)| cr != r);
+                        code_regs.push((*r, s.clone(), false));
+                    }
+                    LirInst::Add16 { dst, src } if dst != src => {
+                        for e in code_regs.iter_mut().filter(|(cr, _, _)| cr == dst) {
+                            e.2 = true;
+                        }
+                        code_regs.retain(|(cr, _, _)| cr == dst || !clobbers(cr));
+                    }
+                    _ => code_regs.retain(|(cr, _, _)| !clobbers(cr)),
+                }
                 match effects.flow {
                     ControlFlow::Call { .. } if self.patched.contains(&i) => {
                         let callee = self.any_target_depth(entry);
@@ -813,7 +895,7 @@ impl<'a> StackDepths<'a> {
                         max_depth = max_depth.max(d + call_ret + i32::from(callee.bytes));
                         for &(resume, depth) in &callee.escapes {
                             if matches!(ret_state, RetState::OnStack(..)) {
-                                work.push((resume, d + call_ret + depth, ret_state));
+                                work.push((resume, d + call_ret + depth, ret_state, Vec::new()));
                             } else {
                                 note_unknown(format!(
                                     "`{target}` escapes while caller return address is off-stack"
@@ -922,7 +1004,7 @@ impl<'a> StackDepths<'a> {
                                 i = t;
                                 continue;
                             }
-                            work.push((t, d, ret_state));
+                            work.push((t, d, ret_state, code_regs.clone()));
                             i += 1;
                             continue;
                         }
@@ -956,7 +1038,7 @@ impl<'a> StackDepths<'a> {
                             i = t;
                             continue;
                         }
-                        work.push((t, d, ret_state));
+                        work.push((t, d, ret_state, code_regs.clone()));
                     }
                     ControlFlow::Indirect { .. } => {
                         if d_rel != 0 {
@@ -1975,6 +2057,23 @@ fn parse_ext_z80_inst(
     if let LirItem::Inst(inst) = crate::lir::parse_line(&norm_line)
         && !matches!(inst, LirInst::Raw(_))
     {
+        // #518: a code label loaded into a register names the same scoped label as a jump.
+        if let LirInst::Ld16Imm {
+            dst,
+            val: SymExpr::Sym(sym),
+        } = &inst
+        {
+            return LirInst::Ld16Imm {
+                dst: *dst,
+                val: SymExpr::Sym(scope_ext_target(
+                    sym,
+                    ext_idx,
+                    cur_scope,
+                    globals,
+                    file_locals,
+                )),
+            };
+        }
         return inst;
     }
 

@@ -611,3 +611,112 @@ fn issue513_compiled_nested_inline_reader_has_known_stack() {
     assert!(report.unknowns.is_empty(), "{:?}", report.unknowns);
     assert!(report.max_stack_bytes.is_some());
 }
+
+#[test]
+fn issue517_jump_table_dispatch_with_live_pushes_follows_every_entry() {
+    let src = "\
+f:
+ push ix
+ cp 2
+ jp nc, def
+ ld hl, tbl
+ jp __aun_jtbl_dispatch
+a0:
+ push bc
+ pop bc
+ pop ix
+ ret
+a1:
+ pop ix
+ ret
+def:
+ pop ix
+ ret
+__aun_jtbl_dispatch:
+ add a, a
+ ld e, a
+ ld d, 0
+ add hl, de
+ ld e, (hl)
+ inc hl
+ ld d, (hl)
+ ex de, hl
+ jp (hl)
+tbl:
+ .dw a0, a1
+";
+    let items = parse_zilog_to_lir(src);
+    assert_eq!(StackDepths::new(&items).depth("f"), Ok(4));
+    // An entry that leaves the frame unbalanced is still caught.
+    let bad = parse_zilog_to_lir(&src.replace("a1:\n pop ix\n ret", "a1:\n ret"));
+    assert!(StackDepths::new(&bad).depth("f").is_err());
+    // Without the table load in HL the dispatch stays an unknown indirect jump.
+    let unknown = parse_zilog_to_lir(&src.replace(" ld hl, tbl\n", " ld hl, tbl\n inc hl\n"));
+    assert!(StackDepths::new(&unknown).depth("f").is_err());
+}
+
+#[test]
+fn issue518_computed_jump_into_local_block_keeps_frame_depth() {
+    let program = aun_front::compile_str(
+        0,
+        r#"
+        static mut OUT: u8 = 0u8;
+        static mut SRC: [u8; 8] = [0u8; 8];
+        static mut DST: [u8; 8] = [0u8; 8];
+        #[naked]
+        fn copy_n(n: u8 in B) clobbers(A, B, C, D, E, H, L, F) {
+            unsafe {
+                asm!(
+                    "push iy",
+                    "ld a, 8",
+                    "sub b",
+                    "add a, a",
+                    "ld c, a",
+                    "ld b, 0",
+                    "ld iy, .Lblk",
+                    "add iy, bc",
+                    "ld hl, {SRC}",
+                    "ld de, {DST}",
+                    "jp (iy)",
+                    ".Lblk:",
+                    "ldi", "ldi", "ldi", "ldi", "ldi", "ldi", "ldi", "ldi",
+                    "pop iy",
+                    "ret",
+                );
+            }
+        }
+        #[export_name("_main")]
+        pub fn main() { copy_n(3u8); OUT = DST[0]; }
+    "#,
+    )
+    .unwrap();
+    let report = crate::compile_z80_sdasz80("i518", &program, crate::CompileOptions::release())
+        .unwrap()
+        .2;
+    assert!(report.unknowns.is_empty(), "{:?}", report.unknowns);
+    assert!(report.max_stack_bytes.is_some());
+
+    // A block that starts with a push has no neutral entry run: still unknown.
+    let items = parse_zilog_to_lir(
+        "g:\n push iy\n ld iy, blk\n add iy, bc\n jp (iy)\nblk:\n push bc\n pop bc\n pop iy\n ret\n",
+    );
+    assert!(StackDepths::new(&items).depth("g").is_err());
+    let ok = parse_zilog_to_lir(
+        "g:\n push iy\n ld iy, blk\n add iy, bc\n jp (iy)\nblk:\n nop\n nop\n pop iy\n ret\n",
+    );
+    assert_eq!(StackDepths::new(&ok).depth("g"), Ok(2));
+
+    // The jump sits on a loop head that the block branches back to (the bbb88 LDI slide).
+    let looped = "g:\n push iy\n jr z, other\n ld iy, blk\n add iy, bc\nlp:\n jp (iy)\nblk:\n nop\n nop\n dec a\n jr nz, lp\n pop iy\n ret\nother:\n pop iy\n ret\n";
+    assert_eq!(
+        StackDepths::new(&parse_zilog_to_lir(looped)).depth("g"),
+        Ok(2)
+    );
+    // A path that reaches the jump with another IY value must not be resolved.
+    let merged = looped.replace("jr z, other\n", "ld iy, 0x1234\n jr z, lp\n");
+    assert!(
+        StackDepths::new(&parse_zilog_to_lir(&merged))
+            .depth("g")
+            .is_err()
+    );
+}
