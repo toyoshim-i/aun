@@ -1005,3 +1005,66 @@ pub fn main() {
         assert!(report.verified_targets.contains(&("blip".into(),8)));
     }
 }
+
+#[test]
+fn issue526_verify_merged_targets_per_trampoline() {
+    use aun_ir::{IntType, IrFnPtrSig, IrFnTarget, IrInst, IrType};
+    let mut p = aun_front::compile_str(0, "pub fn a() {} pub fn b() {}").unwrap();
+    for reg in ["hl", "stack"] {
+        p.fn_ptr_sigs.push(IrFnPtrSig {
+            params: vec![(IrType::Int(IntType::U16), reg.into())],
+            ret: None,
+            clobbers: None,
+            requires_di: false,
+            requires_banks: vec![],
+            wcet_tstates: None,
+            stack_bytes: Some(8),
+        });
+    }
+    let call = |addr, sig| IrInst::CallIndirect {
+        addr,
+        sig: Some(sig),
+        dst: None,
+        args: vec![],
+    };
+    p.functions[0].blocks[0].insts = vec![
+        IrInst::AddrFn {
+            dst: 1,
+            target: IrFnTarget::Fn(0),
+        },
+        IrInst::AddrFn {
+            dst: 2,
+            target: IrFnTarget::Fn(1),
+        },
+        IrInst::Select {
+            dst: 3,
+            cond: 0,
+            true_val: 1,
+            false_val: 2,
+            ty: IrType::FnPtr(0),
+        },
+        IrInst::Phi {
+            dst: 4,
+            incoming: vec![(0, 1), (1, 3)],
+            ty: IrType::FnPtr(0),
+        },
+        call(4, 0),
+        call(5, 1),
+    ];
+    let mut report = StackAnalysis::default();
+    for symbol in ["__aun_jp_hl", "__aun_jp_iy_sig1"] {
+        report.assumptions.push(StackAssumption {
+            symbol: symbol.into(),
+            detail: "declared #[stack(8)] on typed function pointer(s)".into(),
+        });
+    }
+    p.fn_stack_checks.insert(("a".into(), 8));
+    p.fn_stack_checks.insert(("b".into(), 8));
+    report.function_bounds.insert("a".into(), 10);
+    report.check_fn_targets(&p, Some(&mut vec![])).unwrap();
+    assert_eq!(report.assumptions.len(), 2);
+    report.function_bounds.insert("b".into(), 8);
+    report.check_fn_targets(&p, None).unwrap();
+    assert_eq!(report.assumptions.len(), 1);
+    assert_eq!(report.assumptions[0].symbol, "__aun_jp_iy_sig1");
+}

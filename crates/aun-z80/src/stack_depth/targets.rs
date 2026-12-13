@@ -34,50 +34,89 @@ impl StackAnalysis {
                 }
             }
         }
-        // A callback passed in by the host or loaded from mutable memory
-        // can have additional targets. Keep the assumption in those cases.
-        if !self.verified_targets.is_empty() && self.all_calls_closed(program) {
-            self.assumptions
-                .retain(|a| !a.detail.ends_with("on typed function pointer(s)"));
+        if !self.verified_targets.is_empty() {
+            let closed = self.closed_trampolines(program);
+            self.assumptions.retain(|a| {
+                !a.detail.ends_with("on typed function pointer(s)") || !closed.contains(&a.symbol)
+            });
         }
         Ok(())
     }
 
-    fn all_calls_closed(&self, program: &IrProgram) -> bool {
+    fn closed_trampolines(&self, program: &IrProgram) -> HashSet<String> {
         use aun_ir::{IrFnTarget, IrInst};
-        let mut any = false;
+        // Register-only signatures share the same trampoline. Stacked
+        // arguments get signature-specific aliases (see stack_depth).
+        let mut groups = HashMap::new();
         for f in &program.functions {
-            let mut defs = HashMap::new();
-            for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let IrInst::AddrFn { dst, target } = inst {
-                    let name = match *target {
-                        IrFnTarget::Fn(id) => &program.functions[id as usize].name,
-                        IrFnTarget::Extern(id) => program
-                            .naked_bodies
-                            .get(&id)
-                            .and_then(|b| b.export_name.as_ref())
-                            .unwrap_or(&program.externs[id as usize].name),
-                    };
-                    defs.insert(*dst, name);
-                }
-            }
-            for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let IrInst::CallIndirect {
-                    addr,
-                    sig: Some(sig),
-                    ..
-                } = inst
-                    && let Some(bytes) = program.fn_ptr_sigs[*sig as usize].stack_bytes
-                {
-                    any = true;
-                    if !defs.get(addr).is_some_and(|name| {
-                        self.verified_targets.contains(&(name.to_string(), bytes))
-                    }) {
-                        return false;
+            let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+            let defs: HashMap<_, _> = insts().filter_map(|i| i.dst().map(|d| (d, i))).collect();
+            for inst in insts() {
+                let IrInst::CallIndirect { addr, sig, .. } = inst else {
+                    continue;
+                };
+                let signature = sig.map(|id| &program.fn_ptr_sigs[id as usize]);
+                let group = sig.filter(|_| {
+                    signature.is_some_and(|s| {
+                        s.params.iter().any(|(ty, r)| {
+                            r.eq_ignore_ascii_case("stack") && program.type_size(ty) > 0
+                        })
+                    })
+                });
+                let closed = groups.entry(group).or_insert(true);
+                let Some(bytes) = signature.and_then(|s| s.stack_bytes) else {
+                    *closed = false;
+                    continue;
+                };
+                // Follow all SSA alternatives, including loop-carried values.
+                // A cycle alone is not evidence of a concrete function.
+                let mut pending = vec![*addr];
+                let mut seen = HashSet::new();
+                let mut found = false;
+                while let Some(v) = pending.pop() {
+                    if !seen.insert(v) {
+                        continue;
                     }
+                    match defs.get(&v).copied() {
+                        Some(IrInst::AddrFn { target, .. }) => {
+                            let name = match *target {
+                                IrFnTarget::Fn(id) => &program.functions[id as usize].name,
+                                IrFnTarget::Extern(id) => program
+                                    .naked_bodies
+                                    .get(&id)
+                                    .and_then(|b| b.export_name.as_ref())
+                                    .unwrap_or(&program.externs[id as usize].name),
+                            };
+                            found = true;
+                            *closed &= self.verified_targets.contains(&(name.clone(), bytes));
+                        }
+                        Some(IrInst::Select {
+                            true_val,
+                            false_val,
+                            ..
+                        }) => pending.extend([*true_val, *false_val]),
+                        Some(IrInst::Phi { incoming, .. }) if !incoming.is_empty() => {
+                            pending.extend(incoming.iter().map(|(_, v)| *v))
+                        }
+                        // Host-supplied pointers and memory loads may have other targets.
+                        _ => {
+                            *closed = false;
+                            break;
+                        }
+                    }
+                }
+                *closed &= found;
+            }
+        }
+        let mut symbols = HashSet::new();
+        for (group, closed) in groups {
+            if closed {
+                let suffix = group.map_or_else(String::new, |id| format!("_sig{id}"));
+                for reg in ["hl", "iy"] {
+                    symbols.insert(format!("__aun_jp_{reg}{suffix}"));
                 }
             }
         }
-        any
+        symbols
     }
 }
