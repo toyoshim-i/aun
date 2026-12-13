@@ -118,9 +118,11 @@ fn peephole_thread_empty_gotos<'a>(asm: &'a str) -> String {
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)
 /// per GPR within each basic block and elides redundant reloads/recomputations.
 mod copy_coalesce;
+mod dead_ssa_stores;
 mod loop_const;
 mod post_inc;
 mod rotate;
+use dead_ssa_stores::peephole_dead_ssa_stores;
 use rotate::peephole_rotate_loops;
 
 fn peephole_const_reg_tracking(asm: &str) -> String {
@@ -422,6 +424,27 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
     let mut last_r14_imm: Option<u32> = None;
     let mut last_r14_store: Option<(u8, u32, String)> = None; // (width, off, src_reg)
     let mut pred_depth = 0usize;
+    let inv_reg = |reg: &str,
+                   ws: &mut HashMap<u32, String>,
+                   ss: &mut HashMap<(u8, u32), String>,
+                   re: &mut HashMap<String, (u8, bool)>,
+                   l14i: &mut Option<u32>,
+                   l14s: &mut Option<(u8, u32, String)>| {
+        ws.retain(|_, v| v != reg);
+        ss.retain(|_, v| v != reg);
+        re.remove(reg);
+        if l14s.as_ref().is_some_and(|(_, _, r)| r == reg) {
+            *l14s = None;
+        }
+        if reg == "r14" {
+            *l14i = None;
+        }
+        if reg == "r15" {
+            ws.clear();
+            ss.clear();
+            *l14s = None;
+        }
+    };
 
     let mut i = 0;
     while i < lines.len() {
@@ -451,27 +474,42 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
         }
         if pred_depth > 0 {
             prev_mov = None;
-            if let Some((lhs, _)) = trimmed.split_once(" = ") {
-                let lhs = lhs.trim();
+            if let Some((lhs, rhs)) = trimmed.split_once(" = ") {
+                let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                if let Some(pn) = post_inc_base(lhs).or_else(|| post_inc_base(rhs)) {
+                    let pr = format!("r{pn}");
+                    inv_reg(
+                        &pr,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
+                }
                 if is_gpr(lhs) {
-                    word_stores.retain(|_, v| v != lhs);
-                    subword_stores.retain(|_, v| v != lhs);
-                    reg_ext.remove(lhs);
-                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                        last_r14_store = None;
-                    }
-                    if lhs == "r14" {
-                        last_r14_imm = None;
-                    }
-                    if lhs == "r15" {
-                        word_stores.clear();
-                        subword_stores.clear();
-                        last_r14_store = None;
-                    }
+                    inv_reg(
+                        lhs,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
                 } else {
                     word_stores.clear();
                     subword_stores.clear();
                     last_r14_store = None;
+                    if lhs == "r1_r0" {
+                        reg_ext.remove("r0");
+                        reg_ext.remove("r1");
+                    } else if !(lhs.starts_with('[')
+                        || lhs.starts_with("h[")
+                        || lhs.starts_with("b["))
+                    {
+                        reg_ext.clear();
+                        last_r14_imm = None;
+                    }
                 }
             } else {
                 word_stores.clear();
@@ -638,19 +676,17 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                     continue;
                 }
                 prev_mov = Some((lhs, rhs));
-                word_stores.retain(|_, v| v != lhs);
-                subword_stores.retain(|_, v| v != lhs);
-                propagate_reg_ext(&mut reg_ext, lhs, rhs);
-                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                    last_r14_store = None;
-                }
-                if lhs == "r14" {
-                    last_r14_imm = None;
-                }
-                if lhs == "r15" {
-                    word_stores.clear();
-                    subword_stores.clear();
-                    last_r14_store = None;
+                let saved_ext = reg_ext.get(rhs).copied();
+                inv_reg(
+                    lhs,
+                    &mut word_stores,
+                    &mut subword_stores,
+                    &mut reg_ext,
+                    &mut last_r14_imm,
+                    &mut last_r14_store,
+                );
+                if let Some(ext) = saved_ext {
+                    reg_ext.insert(lhs.to_string(), ext);
                 }
                 out.push(lines[i].to_string());
                 i += 1;
@@ -666,29 +702,32 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                         i += 1;
                         continue;
                     }
-                    word_stores.retain(|_, v| v != lhs);
-                    subword_stores.retain(|_, v| v != lhs);
-                    propagate_reg_ext(&mut reg_ext, lhs, src);
-                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                        last_r14_store = None;
-                    }
-                    if lhs == "r14" {
-                        last_r14_imm = None;
+                    let saved_ext = reg_ext.get(src).copied();
+                    inv_reg(
+                        lhs,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
+                    if let Some(ext) = saved_ext {
+                        reg_ext.insert(lhs.to_string(), ext);
                     }
                     prev_mov = Some((lhs, src));
                     out.push(format!("\t{lhs} = {src}"));
                     i += 1;
                     continue;
                 }
-                word_stores.retain(|_, v| v != lhs);
-                subword_stores.retain(|_, v| v != lhs);
+                inv_reg(
+                    lhs,
+                    &mut word_stores,
+                    &mut subword_stores,
+                    &mut reg_ext,
+                    &mut last_r14_imm,
+                    &mut last_r14_store,
+                );
                 reg_ext.insert(lhs.to_string(), (w, signed));
-                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                    last_r14_store = None;
-                }
-                if lhs == "r14" {
-                    last_r14_imm = None;
-                }
                 prev_mov = None;
                 out.push(lines[i].to_string());
                 i += 1;
@@ -759,7 +798,8 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
             }
 
             // Arbitrary non-r15 memory store conservatively invalidates non-private cache entries;
-            // it cannot alias a function-private SSA slot (#523, #537).
+            // it cannot alias a function-private SSA slot (#523, #537). Also invalidate any
+            // post-incremented base register (`h[rP++=2] = rV` after `pass3`, #539).
             if lhs.starts_with('[') || lhs.starts_with("h[") || lhs.starts_with("b[") {
                 word_stores.retain(|&wo, _| private.contains(&wo));
                 subword_stores.retain(|&(_, so), _| private.contains(&so));
@@ -768,6 +808,17 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                     .is_some_and(|&(_, so, _)| !private.contains(&so))
                 {
                     last_r14_store = None;
+                }
+                if let Some(pn) = post_inc_base(lhs) {
+                    let pr = format!("r{pn}");
+                    inv_reg(
+                        &pr,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
                 }
                 prev_mov = None;
                 out.push(lines[i].to_string());
@@ -914,25 +965,30 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                 }
             }
 
-            // General register write `rD = ...`: invalidate cached entries using `rD`.
+            // General register write `rD = ...`: invalidate cached entries using `rD`
+            // (and any post-incremented base register in `rhs`, #539).
             if is_gpr(lhs) {
-                word_stores.retain(|_, v| v != lhs);
-                subword_stores.retain(|_, v| v != lhs);
+                inv_reg(
+                    lhs,
+                    &mut word_stores,
+                    &mut subword_stores,
+                    &mut reg_ext,
+                    &mut last_r14_imm,
+                    &mut last_r14_store,
+                );
                 if let Some((w, signed)) = parse_subword_load_rhs(rhs) {
                     reg_ext.insert(lhs.to_string(), (w, signed));
-                } else {
-                    reg_ext.remove(lhs);
                 }
-                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                    last_r14_store = None;
-                }
-                if lhs == "r14" {
-                    last_r14_imm = None;
-                }
-                if lhs == "r15" {
-                    word_stores.clear();
-                    subword_stores.clear();
-                    last_r14_store = None;
+                if let Some(pn) = post_inc_base(rhs) {
+                    let pr = format!("r{pn}");
+                    inv_reg(
+                        &pr,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
                 }
             } else if lhs == "r1_r0" {
                 word_stores.retain(|_, v| v != "r0" && v != "r1");
@@ -949,20 +1005,14 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
         } else if let Some((lhs, _)) = trimmed.split_once(" += ") {
             let lhs = lhs.trim();
             if is_gpr(lhs) {
-                word_stores.retain(|_, v| v != lhs);
-                subword_stores.retain(|_, v| v != lhs);
-                reg_ext.remove(lhs);
-                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
-                    last_r14_store = None;
-                }
-                if lhs == "r14" {
-                    last_r14_imm = None;
-                }
-                if lhs == "r15" {
-                    word_stores.clear();
-                    subword_stores.clear();
-                    last_r14_store = None;
-                }
+                inv_reg(
+                    lhs,
+                    &mut word_stores,
+                    &mut subword_stores,
+                    &mut reg_ext,
+                    &mut last_r14_imm,
+                    &mut last_r14_store,
+                );
             } else {
                 // Memory RMW (`[rA+0] += rV`) or `sp += imm`: conservatively clear memory cache
                 // except function-private SSA slots, which no pointer can reach (#523, #537).
@@ -973,6 +1023,17 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                     .is_some_and(|&(_, so, _)| !private.contains(&so))
                 {
                     last_r14_store = None;
+                }
+                if let Some(pn) = post_inc_base(lhs) {
+                    let pr = format!("r{pn}");
+                    inv_reg(
+                        &pr,
+                        &mut word_stores,
+                        &mut subword_stores,
+                        &mut reg_ext,
+                        &mut last_r14_imm,
+                        &mut last_r14_store,
+                    );
                 }
             }
         } else if trimmed.starts_with("r1_r0 >>>=") || trimmed.starts_with("r1_r0 >>=") {
@@ -999,391 +1060,6 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
         i += 1;
     }
 
-    let mut res = out.join("\n");
-    if asm.ends_with('\n') {
-        res.push('\n');
-    }
-    res
-}
-
-/// Deletes stores to function-private SSA temporary offsets (`fn_ssa_offs[fn_name]`) that
-/// are never read anywhere in that function. Because SSA temporaries are never address-taken
-/// and never read by callees, any unread store to such an offset is 100% dead.
-fn peephole_dead_ssa_stores(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
-    if fn_ssa_offs.is_empty() {
-        return asm.to_string();
-    }
-    let lines: Vec<&str> = asm.lines().collect();
-    let mut drop = vec![false; lines.len()];
-
-    // Partition into top-level function spans.
-    let mut fn_spans: Vec<(usize, usize, &str)> = Vec::new();
-    let mut cur: Option<(usize, &str)> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if !line.starts_with('\t')
-            && !line.starts_with(' ')
-            && let Some(lbl) = t.strip_suffix(':')
-            && !lbl.starts_with('.')
-        {
-            if let Some((s, name)) = cur {
-                fn_spans.push((s, idx, name));
-            }
-            cur = Some((idx, lbl));
-        }
-    }
-    if let Some((s, name)) = cur {
-        fn_spans.push((s, lines.len(), name));
-    }
-
-    for (start, end, fn_name) in fn_spans {
-        let Some(ssa_offs) = fn_ssa_offs.get(fn_name) else {
-            continue;
-        };
-        if ssa_offs.is_empty() {
-            continue;
-        }
-
-        // Collect all `[r15+off]` byte ranges read anywhere in `[start..end)`.
-        let mut read_offs: HashSet<u32> = HashSet::new();
-        let mut r14_imm: Option<u32> = None;
-        let mut unknown_r15_read = false;
-        for &line in &lines[start..end] {
-            let t = line.trim();
-            if t.ends_with(':') || t.starts_with("call ") {
-                r14_imm = None;
-                continue;
-            }
-            if let Some(imm_s) = t.strip_prefix("r14 = ")
-                && let Ok(off) = imm_s.trim().parse::<u32>()
-            {
-                r14_imm = Some(off);
-                continue;
-            }
-            if let Some((lhs, rhs)) = t.split_once(" = ") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                if lhs == "r14" {
-                    r14_imm = None;
-                }
-                if let Some(off) = parse_r15_imm_word(rhs) {
-                    for b in 0..4 {
-                        read_offs.insert(off + b);
-                    }
-                } else if let Some((w, off)) = parse_r15_imm_subword_rhs(rhs) {
-                    for b in 0..u32::from(w) {
-                        read_offs.insert(off + b);
-                    }
-                } else if let Some((_, w, _)) = parse_r15_r14_load(t) {
-                    if let Some(off) = r14_imm {
-                        for b in 0..u32::from(w) {
-                            read_offs.insert(off + b);
-                        }
-                    } else {
-                        unknown_r15_read = true;
-                    }
-                }
-                // Note (#445): `rX = r15 + rY` computes addresses of globals/allocas, never
-                // function-private SSA scratch slots (`ssa_offs`), so it cannot alias `ssa_offs`.
-            }
-        }
-        if unknown_r15_read {
-            continue;
-        }
-
-        // Drop stores to any `off` in `ssa_offs` whose byte range is never in `read_offs`,
-        // AND perform an intra-BB backward dead-store pass for reused SSA slots overwritten
-        // in the same basic block before any intervening read (#451).
-        let mut r14_imm: Option<(usize, u32)> = None;
-        for idx in start..end {
-            let t = lines[idx].trim();
-            if t.ends_with(':') || t.starts_with("call ") {
-                r14_imm = None;
-                continue;
-            }
-            if let Some(imm_s) = t.strip_prefix("r14 = ")
-                && let Ok(off) = imm_s.trim().parse::<u32>()
-            {
-                r14_imm = Some((idx, off));
-                continue;
-            }
-            if let Some((lhs, rhs)) = t.split_once(" = ") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                if let Some(off) = parse_r15_imm_word(lhs)
-                    && is_gpr(rhs)
-                    && ssa_offs.contains(&off)
-                    && (0..4).all(|b| !read_offs.contains(&(off + b)))
-                {
-                    drop[idx] = true;
-                    continue;
-                }
-                if let Some((w, off)) = parse_r15_imm_subword(lhs)
-                    && is_gpr(rhs)
-                    && ssa_offs.contains(&off)
-                    && (0..u32::from(w)).all(|b| !read_offs.contains(&(off + b)))
-                {
-                    drop[idx] = true;
-                    continue;
-                }
-                if let Some(w) = parse_r15_r14_store_width(lhs)
-                    && is_gpr(rhs)
-                    && let Some((r14_idx, off)) = r14_imm
-                    && ssa_offs.contains(&off)
-                    && (0..u32::from(w)).all(|b| !read_offs.contains(&(off + b)))
-                {
-                    drop[idx] = true;
-                    // Also drop the immediately preceding `r14 = off` if it was only for this store.
-                    if r14_idx + 1 == idx {
-                        drop[r14_idx] = true;
-                    }
-                    continue;
-                }
-                if lhs == "r14" {
-                    r14_imm = None;
-                }
-            }
-        }
-
-        // #451: Intra-BB backward dead-store elimination for reused SSA slots (`ssa_offs`).
-        // Precompute `r14_imm_at[idx]` (forward) so backward scan knows `[r15+r14]` offsets.
-        let mut r14_at: Vec<Option<(usize, u32)>> = vec![None; end - start];
-        let mut cur_r14: Option<(usize, u32)> = None;
-        for idx in start..end {
-            if drop[idx] {
-                continue;
-            }
-            let t = lines[idx].trim();
-            if t.ends_with(':')
-                || t.starts_with("call ")
-                || t.starts_with("goto ")
-                || t.starts_with("if ")
-                || t.starts_with("ifs ")
-                || t == "}"
-                || t == "rts"
-                || t.starts_with("{pc")
-            {
-                cur_r14 = None;
-                continue;
-            }
-            r14_at[idx - start] = cur_r14;
-            if let Some(imm_s) = t.strip_prefix("r14 = ")
-                && let Ok(off) = imm_s.trim().parse::<u32>()
-            {
-                cur_r14 = Some((idx, off));
-            } else if let Some((lhs, _)) = t.split_once(" = ")
-                && lhs.trim() == "r14"
-            {
-                cur_r14 = None;
-            }
-        }
-
-        // #476 / #484 / #485 / #512: a byte of an SSA slot that no BB reads before defining
-        // it in that same BB is dead on entry to every BB, hence dead at every BB exit
-        // (including inside loops). Tracked per byte so a wide read covers narrower slots, and
-        // a store inside an `if`/`ifs (..) { .. }` body is not a definite def.
-        let mut bb_def: HashSet<(usize, u32)> = HashSet::new();
-        let mut read_without_def: HashSet<u32> = HashSet::new();
-        let mut unknown_read = false;
-        let mut cur_bb_id = 0usize;
-        let mut fwd_pred_depth = 0usize;
-        for (idx, &line) in lines[start..end].iter().enumerate() {
-            let t = line.trim();
-            if t.ends_with(':') {
-                cur_bb_id += 1;
-                fwd_pred_depth = 0;
-                continue;
-            }
-            if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
-                fwd_pred_depth += 1;
-                continue;
-            }
-            if t == "}" {
-                fwd_pred_depth = fwd_pred_depth.saturating_sub(1);
-                continue;
-            }
-            let Some((lhs, rhs)) = t.split_once(" = ") else {
-                continue;
-            };
-            let (lhs, rhs) = (lhs.trim(), rhs.trim());
-            let read = if let Some(off) = parse_r15_imm_word(rhs) {
-                Some((off, 4))
-            } else if let Some((w, off)) = parse_r15_imm_subword_rhs(rhs) {
-                Some((off, u32::from(w)))
-            } else if let Some((_, w, _)) = parse_r15_r14_load(t) {
-                match r14_at[idx] {
-                    Some((_, off)) => Some((off, u32::from(w))),
-                    None => {
-                        unknown_read = true;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if let Some((off, w)) = read {
-                for b in off..off + w {
-                    if !bb_def.contains(&(cur_bb_id, b)) {
-                        read_without_def.insert(b);
-                    }
-                }
-            }
-            if fwd_pred_depth > 0 {
-                continue;
-            }
-            let def = if let Some(off) = parse_r15_imm_word(lhs) {
-                Some((off, 4))
-            } else if let Some((w, off)) = parse_r15_imm_subword(lhs) {
-                Some((off, u32::from(w)))
-            } else {
-                parse_r15_r14_store_width(lhs)
-                    .and_then(|w| r14_at[idx].map(|(_, off)| (off, u32::from(w))))
-            };
-            if let Some((off, w)) = def
-                && ssa_offs.contains(&off)
-            {
-                for b in off..off + w {
-                    bb_def.insert((cur_bb_id, b));
-                }
-            }
-        }
-        let mut exit_dead: HashMap<usize, HashSet<u32>> = HashMap::new();
-        if !unknown_read {
-            for &(bb, b) in &bb_def {
-                if !read_without_def.contains(&b) {
-                    exit_dead.entry(bb).or_default().insert(b);
-                }
-            }
-        }
-        let no_dead: HashSet<u32> = HashSet::new();
-
-        let mut killed_bytes: HashSet<u32> = HashSet::new();
-        let mut pred_depth = 0usize;
-        let mut rev_bb_id = cur_bb_id;
-        for idx in (start..end).rev() {
-            if drop[idx] {
-                continue;
-            }
-            let t = lines[idx].trim();
-            if t.is_empty() || t.starts_with(';') {
-                continue;
-            }
-            if t.ends_with(':') {
-                // The line above falls through into this label: a BB exit of the previous BB.
-                rev_bb_id = rev_bb_id.saturating_sub(1);
-                killed_bytes = exit_dead.get(&rev_bb_id).cloned().unwrap_or_default();
-                pred_depth = 0;
-                continue;
-            }
-            if t == "rts" || t.starts_with("{pc") {
-                killed_bytes.clear();
-                for &off in ssa_offs {
-                    for b in 0..4 {
-                        killed_bytes.insert(off + b);
-                    }
-                }
-                continue;
-            }
-            // Bytes this BB defines that are dead on entry to every BB.
-            let bb_exit_dead = exit_dead.get(&rev_bb_id).unwrap_or(&no_dead);
-            // #512: stores inside an `if`/`ifs (..) { ... }` body may not execute, so they
-            // never kill.
-            if t == "}" {
-                pred_depth += 1;
-                continue;
-            }
-            if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
-                pred_depth = pred_depth.saturating_sub(1);
-                continue;
-            }
-            if (t.starts_with("goto ") && pred_depth == 0) || t.starts_with('.') {
-                killed_bytes = bb_exit_dead.clone();
-                continue;
-            }
-            // #512: a conditional branch or call keeps the fallthrough path live, so a
-            // byte stays killed only if it is also dead on the other path.
-            if t.starts_with("call ") || t.starts_with("if ") || t.starts_with("goto ") {
-                killed_bytes.retain(|b| bb_exit_dead.contains(b));
-                continue;
-            }
-            if let Some((lhs, rhs)) = t.split_once(" = ") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                // Check reads first (if a line both reads and writes, the read happens before write).
-                if let Some(off) = parse_r15_imm_word(rhs) {
-                    for b in 0..4 {
-                        killed_bytes.remove(&(off + b));
-                    }
-                    continue;
-                }
-                if let Some((w, off)) = parse_r15_imm_subword_rhs(rhs) {
-                    for b in 0..u32::from(w) {
-                        killed_bytes.remove(&(off + b));
-                    }
-                    continue;
-                }
-                if let Some((_, w, _)) = parse_r15_r14_load(t) {
-                    if let Some((_, off)) = r14_at[idx - start] {
-                        for b in 0..u32::from(w) {
-                            killed_bytes.remove(&(off + b));
-                        }
-                    } else {
-                        killed_bytes.clear();
-                    }
-                    continue;
-                }
-                // Check stores to `ssa_offs`.
-                if let Some(off) = parse_r15_imm_word(lhs)
-                    && is_gpr(rhs)
-                    && ssa_offs.contains(&off)
-                {
-                    if (0..4).all(|b| killed_bytes.contains(&(off + b))) {
-                        drop[idx] = true;
-                    } else if pred_depth == 0 {
-                        for b in 0..4 {
-                            killed_bytes.insert(off + b);
-                        }
-                    }
-                    continue;
-                }
-                if let Some((w, off)) = parse_r15_imm_subword(lhs)
-                    && is_gpr(rhs)
-                    && ssa_offs.contains(&off)
-                {
-                    if (0..u32::from(w)).all(|b| killed_bytes.contains(&(off + b))) {
-                        drop[idx] = true;
-                    } else if pred_depth == 0 {
-                        for b in 0..u32::from(w) {
-                            killed_bytes.insert(off + b);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(w) = parse_r15_r14_store_width(lhs)
-                    && is_gpr(rhs)
-                    && let Some((r14_idx, off)) = r14_at[idx - start]
-                    && ssa_offs.contains(&off)
-                {
-                    if (0..u32::from(w)).all(|b| killed_bytes.contains(&(off + b))) {
-                        drop[idx] = true;
-                        if r14_idx + 1 == idx {
-                            drop[r14_idx] = true;
-                        }
-                    } else if pred_depth == 0 {
-                        for b in 0..u32::from(w) {
-                            killed_bytes.insert(off + b);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let out: Vec<&str> = lines
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, l)| (!drop[i]).then_some(l))
-        .collect();
     let mut res = out.join("\n");
     if asm.ends_with('\n') {
         res.push('\n');

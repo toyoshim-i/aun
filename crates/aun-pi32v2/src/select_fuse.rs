@@ -19,6 +19,63 @@ pub(crate) struct SelectFusionPlan {
     pub(crate) skip: HashSet<usize>,
 }
 
+/// Returns `true` if `inst` may clobber `r14` via a large-offset Uchiguri frame load/store
+/// (`off > 255 / 510 / 1020`) on its destination, local slot, or any spilled/aliased operand (#539).
+fn inst_uses_r14_frame_scratch(cg: &CodegenPi32v2<'_>, fid: u32, inst: &IrInst) -> bool {
+    let fits_imm = |off: u32, sz: u16| match sz {
+        1 => off <= 255,
+        2 => off <= 510 && off.is_multiple_of(2),
+        _ => off <= 1020 && off.is_multiple_of(4),
+    };
+    let slot_needs_r14 = |slot: aun_ir::SlotId, sz: u16| -> bool {
+        !cg.cur_slot_regs.contains_key(&slot)
+            && !fits_imm(cg.layout.slot_offs[fid as usize][slot as usize], sz)
+    };
+    let val_needs_r14 = |v: ValueId| -> bool {
+        if cg.cur_val_regs.contains_key(&v)
+            || cg.cur_consts.contains_key(&v)
+            || cg.cur_remat_addrs.contains_key(&v)
+        {
+            return false;
+        }
+        if let Some(&(slot, a_sz, _)) = cg.cur_slot_aliases.get(&v) {
+            return slot_needs_r14(slot, a_sz);
+        }
+        if let Some(&off) = cg.layout.val_offs.get(&(fid, v)) {
+            let sz = cg.layout.val_sizes.get(&(fid, v)).copied().unwrap_or(4);
+            return !fits_imm(off, sz);
+        }
+        false
+    };
+    if let Some(d) = inst.dst()
+        && val_needs_r14(d)
+    {
+        return true;
+    }
+    match inst {
+        IrInst::LoadLocal { dst, slot, ty } => {
+            if (cg.cur_val_regs.contains_key(dst) || !cg.cur_slot_aliases.contains_key(dst))
+                && slot_needs_r14(*slot, type_size(cg.program, ty))
+            {
+                return true;
+            }
+        }
+        IrInst::StoreLocal { slot, ty, .. } => {
+            if slot_needs_r14(*slot, type_size(cg.program, ty)) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let mut operand_clobbers = false;
+    inst.for_each_use(|u| {
+        if val_needs_r14(u) {
+            operand_clobbers = true;
+        }
+    });
+    operand_clobbers
+}
+
 /// Returns `true` if any instruction in `(start_idx + 1)..end_idx` overwrites the physical
 /// register or Uchiguri `[r15+off]` SSA scratch slot holding `vid` (#449).
 pub(crate) fn is_val_clobbered_between(
@@ -461,24 +518,14 @@ pub(crate) fn analyze_shared_le16_bases(
                 ) {
                     return false;
                 }
-                if let Some(d) = inst.dst() {
-                    if idx < last_ii && cg.cur_val_regs.get(&d) == Some(&14) {
-                        return false;
-                    }
-                    if !cg.cur_val_regs.contains_key(&d)
-                        && !cg.cur_consts.contains_key(&d)
-                        && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
-                    {
-                        let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
-                        let fits = match sz {
-                            1 => off <= 255,
-                            2 => off <= 510 && off.is_multiple_of(2),
-                            _ => off <= 1020 && off.is_multiple_of(4),
-                        };
-                        if !fits {
-                            return false;
-                        }
-                    }
+                if let Some(d) = inst.dst()
+                    && idx < last_ii
+                    && cg.cur_val_regs.get(&d) == Some(&14)
+                {
+                    return false;
+                }
+                if inst_uses_r14_frame_scratch(cg, fid, inst) {
+                    return false;
                 }
             }
             true
@@ -1737,24 +1784,14 @@ pub(crate) fn analyze_shared_indexed_loads(
             ) {
                 return false;
             }
-            if let Some(d) = inst.dst() {
-                if idx < last_ii && cg.cur_val_regs.get(&d) == Some(&14) {
-                    return false;
-                }
-                if !cg.cur_val_regs.contains_key(&d)
-                    && !cg.cur_consts.contains_key(&d)
-                    && let Some(&off) = cg.layout.val_offs.get(&(fid, d))
-                {
-                    let sz = cg.layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
-                    let fits = match sz {
-                        1 => off <= 255,
-                        2 => off <= 510 && off.is_multiple_of(2),
-                        _ => off <= 1020 && off.is_multiple_of(4),
-                    };
-                    if !fits {
-                        return false;
-                    }
-                }
+            if let Some(d) = inst.dst()
+                && idx < last_ii
+                && cg.cur_val_regs.get(&d) == Some(&14)
+            {
+                return false;
+            }
+            if inst_uses_r14_frame_scratch(cg, fid, inst) {
+                return false;
             }
         }
         true

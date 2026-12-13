@@ -1759,6 +1759,11 @@ pub(crate) fn hoist_per_loop_spills(
         }
 
         let mut cross_busy = live_in[h_bi];
+        // #539: `preheader_loads` runs before `pre_bi`'s terminator / Phi edge copies, so never
+        // clobber any register read by a header Phi on the `(pre_bi -> h_bi)` entry edge.
+        if let Some(&pe) = phi_edge_uses.get(&(pre_bi, h_bi)) {
+            cross_busy |= pe;
+        }
         if pre_is_guard {
             // Guard block falls through/branches to an exit path too; never clobber any register
             // live on the guard's terminator or the non-loop exit edge.
@@ -2030,4 +2035,147 @@ pub(crate) fn hoist_per_loop_spills(
     }
 
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aun_ir::{ArithMode, IntType, LocalSlot};
+
+    #[test]
+    fn issue539_hoist_per_loop_spills_preserves_goto_preheader_phi_edge_reg() {
+        let u32t = IrType::Int(IntType::U32);
+        // `bb0` (Goto preheader) defines `v0` in `r5` (ONLY used as incoming Phi value on
+        // edge `bb0 -> bb1`) and `v1` (spilled loop-invariant used in `bb1`).
+        // `bb1` has Phi `v2` in `r4`; `r5` is NOT in `live_in[bb1]` or `body`, so
+        // `hoist_per_loop_spills` MUST NOT overwrite `r5` in `preheader_loads[bb0]`!
+        let f = IrFunction {
+            id: 0,
+            name: "f".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: true,
+            branch_hints: HashMap::new(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "inv".into(),
+                ty: u32t.clone(),
+                mutable: false,
+            }],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u32t.clone(),
+                            val: 99,
+                        },
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u32t.clone(),
+                            val: 32,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 2,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 0), (1, 3)],
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t,
+                            lhs: 3,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Return(Some(3)),
+                },
+            ],
+            next_val: 6,
+        };
+        let prog = IrProgram {
+            functions: vec![f.clone()],
+            ..Default::default()
+        };
+        let val_sizes = HashMap::from([(0, 4), (1, 4), (2, 4), (3, 4), (4, 1), (5, 4)]);
+        let cur_consts = HashMap::from([(5, (32u64, 4u16))]);
+        let cur_slot_regs = HashMap::new();
+        // `v0` (Phi entry incoming on `bb0 -> bb1`) lives in `r5`; `v2` & `v3` live in `r4`.
+        let cur_val_regs = HashMap::from([(0, 5u8), (2, 4u8), (3, 4u8)]);
+        let mut per_bb_intra = vec![HashMap::new(); 3];
+        let intra = IntraRealloc {
+            per_bb_free: vec![vec![5]; 3],
+            per_bb_hole_pool: vec![vec![]; 3],
+            live_out_cross: vec![1 << 5, 1 << 4, 0],
+            cross_block_vals: HashSet::from([0, 2, 3]),
+        };
+        // Only `r5` is in `avail_pool` besides `r4`; `r5` is read by `bb0 -> bb1` Phi copy!
+        let plan = hoist_per_loop_spills(
+            &prog,
+            &f,
+            &val_sizes,
+            &[4, 5],
+            &mut per_bb_intra,
+            &intra,
+            &cur_consts,
+            &cur_slot_regs,
+            &cur_val_regs,
+        );
+        let pre_regs: Vec<u8> = plan
+            .preheader_loads
+            .get(&0)
+            .map(|v| v.iter().map(|&(r, _)| r).collect())
+            .unwrap_or_default();
+        assert!(
+            !pre_regs.contains(&5),
+            "#539: must not hoist into r5 which is live on Goto preheader Phi edge: {pre_regs:?}"
+        );
+    }
 }

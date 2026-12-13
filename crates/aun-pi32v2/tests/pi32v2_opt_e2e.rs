@@ -1680,3 +1680,258 @@ pub fn osc_run_wrap(
         );
     }
 }
+
+/// Issue #539: 3-flag `osc_run_wrap` (`stop_clear`, `is_pp`, `is_16`) with byte-addressed
+/// 16-bit LE PCM, large Uchiguri frame (> 255 byte offsets using `b[r15+r14]`), and
+/// ping-pong seam reflection (`if k >= l { l2 - k } else { k }`) with `stop_clear = false`,
+/// `is_pp = true`, `is_16 = true`, `l = 40`, `p = 80`, `step = 30`.
+#[test]
+fn issue539_osc_run_wrap_pp16_stop_clear_false_parity() {
+    let src = r#"
+static mut PCM: [u8; 320] = [0u8; 320];
+static mut VOICE_OSC: [i16; 32] = [0i16; 32];
+
+pub fn init_pcm() {
+    let mut s: u32 = 0x1234_5678u32;
+    for i in 0u32..320u32 {
+        s = s *% 1664525u32 +% 1013904223u32;
+        PCM[i] = (s >> 16u32) as u8;
+    }
+}
+
+fn read_le16(byte_off: u32) -> i32 {
+    let lo: u32 = PCM[byte_off] as u32;
+    let hi: u32 = PCM[byte_off +% 1u32] as u32;
+    ((lo | (hi << 8u32)) as i16) as i32
+}
+
+fn loop_tap(
+    pcm_byte_base: u32,
+    idx: i32,
+    l: i32,
+    l2: i32,
+    p: i32,
+    is_pp: bool,
+    is_16: bool,
+) -> i32 {
+    let mut k: i32 = idx;
+    if k < 0i32 {
+        k = k +% p;
+    } else if k >= p {
+        k = k -% p;
+    }
+    let pos: i32 = if is_pp {
+        if k >= l { l2 -% k } else { k }
+    } else {
+        k
+    };
+    if is_16 {
+        read_le16(pcm_byte_base +% ((pos as u32) << 1u32))
+    } else {
+        ((PCM[pcm_byte_base +% (pos as u32)] as i8) as i32) << 8i32
+    }
+}
+
+#[hot]
+pub fn osc_run_wrap_3flag(
+    v_off: u32,
+    pcm_byte_base: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    l: i32,
+    l2: i32,
+    p: i32,
+    stop_clear: bool,
+    is_pp: bool,
+    is_16: bool,
+) -> i32 {
+    let mut pos: u32 = pos_hi_in;
+    let mut lo: u32 = pos_lo_in;
+    let mut n: u32 = 0u32;
+    while n < 32u32 {
+        let j0: i32 = pos as i32;
+        if stop_clear {
+            if j0 >= 1i32 && (j0 +% 2i32) < l {
+                break;
+            }
+        }
+        let t: i32 = (lo >> 17u32) as i32;
+        let a: i32 = loop_tap(pcm_byte_base, j0 -% 1i32, l, l2, p, is_pp, is_16);
+        let b: i32 = loop_tap(pcm_byte_base, j0, l, l2, p, is_pp, is_16);
+        let c: i32 = loop_tap(pcm_byte_base, j0 +% 1i32, l, l2, p, is_pp, is_16);
+        let d: i32 = loop_tap(pcm_byte_base, j0 +% 2i32, l, l2, p, is_pp, is_16);
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = (c3 *% t) >> 15i32;
+        let u1: i32 = ((u0 +% c2) *% t) >> 15i32;
+        let out_s: i32 = b +% (((u1 +% c1) *% t) >> 16i32);
+        VOICE_OSC[v_off +% n] = out_s as| i16;
+        let lo1: u32 = lo +% inc_lo;
+        let carry: u32 = if lo1 < lo { 1u32 } else { 0u32 };
+        let mut p1: u32 = pos +% step +% carry;
+        if p1 >= (p as u32) {
+            p1 = p1 -% (p as u32);
+        }
+        lo = lo1;
+        pos = p1;
+        n = n +% 1u32;
+    }
+    let mut acc: i32 = 0i32;
+    for i in 0u32..n {
+        acc = acc +% ((VOICE_OSC[v_off +% i] as i32) *% ((i +% 1u32) as i32));
+    }
+    acc
+}
+
+pub fn get_sample(i: u32) -> i32 {
+    VOICE_OSC[i] as i32
+}
+"#;
+
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+
+    let mut pcm = [0u8; 320];
+    let mut s = 0x1234_5678u32;
+    for byte in &mut pcm {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (s >> 16) as u8;
+    }
+    let ref_tap = |pcm_base: u32, idx: i32, l: i32, l2: i32, p: i32, is_pp: bool, is_16: bool| {
+        let mut k = idx;
+        if k < 0 {
+            k = k.wrapping_add(p);
+        } else if k >= p {
+            k = k.wrapping_sub(p);
+        }
+        let pos = if is_pp && k >= l {
+            l2.wrapping_sub(k)
+        } else {
+            k
+        };
+        if is_16 {
+            let off = pcm_base.wrapping_add((pos as u32) << 1) as usize;
+            i16::from_le_bytes([pcm[off], pcm[off + 1]]) as i32
+        } else {
+            let off = pcm_base.wrapping_add(pos as u32) as usize;
+            (pcm[off] as i8 as i32) << 8
+        }
+    };
+    let ref_run = |pcm_base: u32,
+                   pos_hi_in: u32,
+                   pos_lo_in: u32,
+                   step: u32,
+                   inc_lo: u32,
+                   l: i32,
+                   l2: i32,
+                   p: i32,
+                   stop_clear: bool,
+                   is_pp: bool,
+                   is_16: bool|
+     -> (i32, Vec<i16>) {
+        let mut pos = pos_hi_in;
+        let mut lo = pos_lo_in;
+        let mut out_samps = Vec::new();
+        for _ in 0..32u32 {
+            let j0 = pos as i32;
+            if stop_clear && j0 >= 1 && j0 + 2 < l {
+                break;
+            }
+            let t = (lo >> 17) as i32;
+            let a = ref_tap(pcm_base, j0 - 1, l, l2, p, is_pp, is_16);
+            let b = ref_tap(pcm_base, j0, l, l2, p, is_pp, is_16);
+            let c = ref_tap(pcm_base, j0 + 1, l, l2, p, is_pp, is_16);
+            let d = ref_tap(pcm_base, j0 + 2, l, l2, p, is_pp, is_16);
+            let c1 = c.wrapping_sub(a);
+            let c2 = a
+                .wrapping_mul(2)
+                .wrapping_sub(b.wrapping_mul(5))
+                .wrapping_add(c.wrapping_mul(4))
+                .wrapping_sub(d);
+            let c3 = d
+                .wrapping_sub(a)
+                .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+            let u0 = c3.wrapping_mul(t) >> 15;
+            let u1 = u0.wrapping_add(c2).wrapping_mul(t) >> 15;
+            let out_s = b.wrapping_add(u1.wrapping_add(c1).wrapping_mul(t) >> 16);
+            out_samps.push(out_s.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            let lo1 = lo.wrapping_add(inc_lo);
+            let carry = u32::from(lo1 < lo);
+            let mut p1 = pos.wrapping_add(step).wrapping_add(carry);
+            while p1 >= p as u32 {
+                p1 = p1.wrapping_sub(p as u32);
+            }
+            lo = lo1;
+            pos = p1;
+        }
+        let mut acc = 0i32;
+        for (i, &v) in out_samps.iter().enumerate() {
+            acc = acc.wrapping_add((v as i32).wrapping_mul((i + 1) as i32));
+        }
+        (acc, out_samps)
+    };
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("init_pcm", &[ctx]);
+
+    for (l, step, inc_lo, stop_clear, is_pp, is_16) in [
+        (40i32, 30u32, 0x5555_0000u32, false, true, true),
+        (40, 30, 0x0000_0000, false, true, true),
+        (40, 30, 0x5555_0000, false, true, false),
+        (40, 30, 0x5555_0000, false, false, true),
+        (40, 30, 0x5555_0000, false, false, false),
+        (64, 30, 0x5555_0000, true, true, true),
+        (70, 30, 0x5555_0000, true, true, true),
+        (40, 1, 0x4000_0000, true, true, true),
+    ] {
+        let p = if is_pp { l * 2 } else { l };
+        let l2 = l * 2 - 1;
+        let (exp_acc, exp_samps) = ref_run(
+            20,
+            0,
+            0x2000_0000,
+            step,
+            inc_lo,
+            l,
+            l2,
+            p,
+            stop_clear,
+            is_pp,
+            is_16,
+        );
+        let got_acc = vm.call(
+            "osc_run_wrap_3flag",
+            &[
+                ctx,
+                0,
+                20,
+                0,
+                0x2000_0000,
+                step,
+                inc_lo,
+                l as u32,
+                l2 as u32,
+                p as u32,
+                u32::from(stop_clear),
+                u32::from(is_pp),
+                u32::from(is_16),
+            ],
+        ) as i32;
+        if got_acc != exp_acc {
+            for (i, &exp_s) in exp_samps.iter().enumerate() {
+                let got_s = vm.call("get_sample", &[ctx, i as u32]) as i32;
+                if got_s != exp_s as i32 {
+                    panic!(
+                        "MISMATCH l={l} stop_clear={stop_clear} pp={is_pp} 16={is_16} at sample {i}: got={got_s} exp={exp_s}\n{asm}"
+                    );
+                }
+            }
+            panic!("ACC MISMATCH got={got_acc} exp={exp_acc}\n{asm}");
+        }
+    }
+}

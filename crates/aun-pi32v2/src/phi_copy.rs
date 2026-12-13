@@ -23,6 +23,17 @@ impl CodegenPi32v2<'_> {
             return;
         }
 
+        // Helper: returns the register currently holding `src` if it lives in `cur_val_regs`
+        // or aliases a loop-hoisted parameter slot in `cur_slot_regs` (#539).
+        let src_reg_of = |this: &Self, src: ValueId, sz: u16| -> Option<u8> {
+            this.cur_val_regs.get(&src).copied().or_else(|| {
+                this.cur_slot_aliases
+                    .get(&src)
+                    .filter(|&&(_, a_sz, _)| sz <= a_sz)
+                    .and_then(|&(slot, _, _)| this.cur_slot_regs.get(&slot).copied())
+            })
+        };
+
         // Partition into scalar (1/2/4-byte) and aggregate copies.
         // Aggregate copies never touch callee-saved GPRs and are independent of scalar reg cycles
         // unless their frame slots overlap (each SSA ValueId has its own distinct slot in Uchiguri).
@@ -30,7 +41,7 @@ impl CodegenPi32v2<'_> {
         for &(dst, src, sz) in copies {
             if matches!(sz, 1 | 2 | 4) {
                 let d_reg = self.cur_val_regs.get(&dst).copied();
-                let s_reg = self.cur_val_regs.get(&src).copied();
+                let s_reg = src_reg_of(self, src, sz);
                 // Drop pure register self-copies (`rX = rX`) immediately.
                 if d_reg.is_some() && d_reg == s_reg {
                     continue;
@@ -105,7 +116,7 @@ impl CodegenPi32v2<'_> {
             .into_iter()
             .map(|(dreg, _dst, src, sz)| RegCopy {
                 dreg,
-                sreg: self.cur_val_regs.get(&src).copied(),
+                sreg: src_reg_of(self, src, sz),
                 src,
                 sz,
             })

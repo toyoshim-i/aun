@@ -190,9 +190,9 @@ pub(crate) struct CodegenPi32v2<'a> {
     /// register holding the slot always stays extended to that type (#523).
     cur_canon_slots: std::collections::HashSet<SlotId>,
     /// 1-cycle rematerializable address values (`r15 + off` / ROM symbol) when spilled (#537).
-    cur_remat_addrs: HashMap<ValueId, crate::regalloc::RematAddr>,
+    pub(crate) cur_remat_addrs: HashMap<ValueId, crate::regalloc::RematAddr>,
     /// Spilled `LoadLocal` / same-width 4-byte `Cast` values aliasing immutable param slots (#537).
-    cur_slot_aliases: HashMap<ValueId, (SlotId, u16, bool)>,
+    pub(crate) cur_slot_aliases: HashMap<ValueId, (SlotId, u16, bool)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -477,7 +477,7 @@ impl<'a> CodegenPi32v2<'a> {
             return;
         }
         if let Some(&(slot, a_sz, _)) = self.cur_slot_aliases.get(&vid)
-            && sz == a_sz
+            && sz <= a_sz
         {
             self.emit_load_slot(dst, fid, slot, sz, signed);
             return;

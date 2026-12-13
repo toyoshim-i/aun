@@ -597,3 +597,93 @@ __aun_fn_0_reload:
         "#537: expected `r1 = 0` to survive predicated block:\n{out}"
     );
 }
+
+#[test]
+fn issue539_peephole_preserves_ifs_store_post_inc_base_and_live_r14() {
+    // 1. `peephole_dead_ssa_stores` must treat `ifs (...) goto` as a conditional branch barrier
+    //    so a live SSA store needed on the signed-branch target is never dropped.
+    let asm_ifs = "\
+__aun_fn_0_ifs:
+.L_f0_bb0:
+\t[r15+420] = r4
+\tr2 = [r15+420]
+\tifs (r4 >= r5) goto .L_f0_bb1
+\t[r15+420] = r6
+\tr0 = r6 + r2
+\trts
+.L_f0_bb1:
+\tr0 = [r15+420]
+\trts
+";
+    let offs_ifs = HashMap::from([("__aun_fn_0_ifs".to_string(), HashSet::from([420u32]))]);
+    let out_ifs = peephole_pi32v2(asm_ifs, &offs_ifs);
+    assert!(
+        out_ifs.contains("[r15+420] = r4"),
+        "#539: store before `ifs (...) goto` must survive:\n{out_ifs}"
+    );
+
+    // 2. Dropping a dead `b[r15+r14]` store must NOT delete `r14 = 417` when a later live
+    //    `b[r15+r14]` store in the same block still depends on `r14 == 417` (after `pass1`
+    //    deduplicated the second `r14 = 417`).
+    let asm_r14_reuse = "\
+__aun_fn_0_r14:
+.L_f0_bb0:
+\tr14 = 417
+\tb[r15+r14] = r4
+\tr14 = 417
+\tb[r15+r14] = r5
+\tr0 = b[r15+r14] (u)
+\tgoto .L_f0_bb1
+.L_f0_bb1:
+\tr14 = 417
+\tr0 = b[r15+r14] (u)
+\trts
+";
+    let offs_r14 = HashMap::from([("__aun_fn_0_r14".to_string(), HashSet::from([417u32]))]);
+    let out_r14 = peephole_pi32v2(asm_r14_reuse, &offs_r14);
+    let bb0_end = out_r14.find(".L_f0_bb1:").unwrap();
+    assert!(
+        out_r14[..bb0_end].contains("r14 = 417"),
+        "#539: live `r14 = 417` for subsequent store must not be dropped:\n{out_r14}"
+    );
+
+    // 3. `peephole_forward_and_local` (`pass4bd`) must invalidate the base register of a
+    //    post-increment store `h[r5++=2] = r3` (created by `pass3`) so `[r15+428]` is NOT
+    //    forwarded to the incremented `r5`.
+    let asm_post_inc = "\
+__aun_fn_0_pinc:
+.L_f0_bb0:
+\tr5 = [r15+428]
+\th[r5+0] = r3
+\tr5 += 2
+\tr6 = [r15+428]
+\tr0 = r5 + r6
+\trts
+";
+    let offs_pinc = HashMap::from([("__aun_fn_0_pinc".to_string(), HashSet::from([428u32]))]);
+    let out_pinc = peephole_pi32v2(asm_post_inc, &offs_pinc);
+    assert!(
+        out_pinc.contains("r6 = [r15+428]"),
+        "#539: reload after `h[r5++=2]` must not forward to incremented r5:\n{out_pinc}"
+    );
+
+    // 4. Predicated `if (...) { r14 = 404 }` must clear `r14_imm` in `peephole_dead_ssa_stores`
+    //    so a subsequent `b[r15+r14]` is treated as an unknown read rather than missing offset 417.
+    let asm_pred_r14 = "\
+__aun_fn_0_pred14:
+.L_f0_bb0:
+\tr14 = 417
+\tb[r15+r14] = r4
+\tif (r5 != 0) {
+\t\tr14 = 404
+\t}
+\tr0 = b[r15+r14] (u)
+\trts
+";
+    let offs_pred14 = HashMap::from([("__aun_fn_0_pred14".to_string(), HashSet::from([417u32]))]);
+    let out_pred14 = peephole_pi32v2(asm_pred_r14, &offs_pred14);
+    assert!(
+        out_pred14.contains("b[r15+r14] = r4"),
+        "#539: store at 417 live on untaken predicated `r14` path must survive:\n{out_pred14}"
+    );
+}
