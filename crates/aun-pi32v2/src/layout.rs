@@ -246,7 +246,8 @@ pub fn compute_layout(
     let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
     let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
     for (fid, f) in program.functions.iter().enumerate() {
-        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 4, 4);
+        let fl =
+            aun_ir::frame_alloc::layout_function_frame_with_byte_priority(program, f, 4, 4, true);
         fn_ram_size[fid] = fl.frame_size;
         fn_slot_rel.push(fl.slot_offs);
         fn_val_rel.push(fl.val_offs);

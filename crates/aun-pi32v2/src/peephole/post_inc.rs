@@ -2,6 +2,70 @@
 
 use super::{is_gpr, line_mentions_reg, parse_reg_add_imm, parse_reg_mov};
 
+// #520: after copy coalescing, the pointer used for the store may
+// already be in the register used to advance the private cursor.
+pub(super) fn fold_private_cursors(
+    asm: &str,
+    slots: &super::HashMap<String, super::HashSet<u32>>,
+) -> String {
+    let mut lines = asm.lines().peekable();
+    let mut out = Vec::new();
+    let mut private = None;
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if let Some(name) = t.strip_suffix(':')
+            && !name.starts_with('.')
+        {
+            private = slots.get(name);
+        }
+        if let Some((dst, rhs)) = t.split_once(" = ")
+            && let Some(reg) = super::parse_gpr_idx(dst)
+            && reg != 15
+            && let Some(off) = super::parse_r15_imm_word(rhs)
+            && private.is_some_and(|set| set.contains(&off))
+            && let Some((base, step @ (1 | 2 | 4))) =
+                lines.peek().and_then(|l| parse_reg_add_imm(l.trim()))
+            && dst == base
+            && cursor_still_live(&out, t, reg)
+            && super::try_fold_post_inc(&mut out, dst, step as u8)
+        {
+            lines.next();
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    let mut result = out.join("\n");
+    if asm.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+// Look back through a plain store via the cursor and independent ALU
+// instructions only. Reject post-increment, packets and unknown writes.
+fn cursor_still_live(lines: &[String], reload: &str, reg: usize) -> bool {
+    let mut stored = false;
+    for line in lines.iter().rev().take(5) {
+        let t = line.trim();
+        if t == reload {
+            return stored;
+        }
+        if let Some((lhs, rhs)) = t.split_once(" = ")
+            && super::is_gpr(rhs)
+            && let Some((base, 0)) = super::parse_pack_mem_store(lhs)
+            && base == 1 << reg
+        {
+            stored = true;
+            continue;
+        }
+        if !matches!(super::classify_packable(t), Some((super::PackKind::Alu, _, writes)) if writes & ((1 << reg) | (1 << 15)) == 0)
+        {
+            break;
+        }
+    }
+    false
+}
+
 fn is_control(t: &str) -> bool {
     t.ends_with(':')
         || t.starts_with('.')
@@ -195,4 +259,37 @@ mod tests {
             "{out}"
         );
     }
+}
+
+#[test]
+fn issue520_cursor_reload_requires_an_unchanged_base() {
+    let reload = "r3 = [r15+220]";
+    let check = |op: &str| {
+        cursor_still_live(
+            &[reload.into(), op.into(), "h[r3+0] = r5".into()],
+            reload,
+            3,
+        )
+    };
+    assert!(check("r6 += 1"));
+    for barrier in [
+        "r3 += 1",
+        "r15 += 1",
+        "call f",
+        "h[r3++=2] = r5",
+        "[r15+220] = r5",
+        ".Lexit:",
+    ] {
+        assert!(!check(barrier));
+    }
+}
+
+#[test]
+fn issue520_fold_only_private_output_cursors() {
+    let asm = "emit:\n r3 = [r15+220]\n r12 += 1\n h[r3+0] = r5\n r3 = [r15+220]\n r3 += 2\n [r15+220] = r3\n";
+    assert_eq!(fold_private_cursors(asm, &Default::default()), asm);
+    let slots = super::HashMap::from([("emit".into(), super::HashSet::from([220]))]);
+    let folded = fold_private_cursors(asm, &slots);
+    assert_eq!(folded.matches("r3 = [r15+220]").count(), 1);
+    assert!(folded.contains("h[r3++=2] = r5"), "{folded}");
 }

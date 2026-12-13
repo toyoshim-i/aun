@@ -102,6 +102,18 @@ pub fn layout_function_frame(
     max_align: u32,
     frame_align: u32,
 ) -> FunctionFrameLayout {
+    layout_function_frame_with_byte_priority(program, func, max_align, frame_align, false)
+}
+
+/// Prefer short byte displacements on targets where byte accesses have
+/// a smaller immediate range than word accesses. Pinned slots stay fixed.
+pub fn layout_function_frame_with_byte_priority(
+    program: &IrProgram,
+    func: &IrFunction,
+    max_align: u32,
+    frame_align: u32,
+    byte_first: bool,
+) -> FunctionFrameLayout {
     let mut escaped_slots: HashSet<SlotId> = HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -333,8 +345,9 @@ pub fn layout_function_frame(
     // 6. Greedy first-fit offset packing (largest alignment & size first to reduce fragmentation).
     let mut order: Vec<usize> = (0..num_objs).collect();
     order.sort_unstable_by(|&a, &b| {
-        obj_aligns[b]
-            .cmp(&obj_aligns[a])
+        (byte_first && obj_sizes[b] == 1)
+            .cmp(&(byte_first && obj_sizes[a] == 1))
+            .then_with(|| obj_aligns[b].cmp(&obj_aligns[a]))
             .then_with(|| obj_sizes[b].cmp(&obj_sizes[a]))
             .then_with(|| a.cmp(&b))
     });
@@ -523,6 +536,40 @@ mod tests {
         assert_eq!(off(0), off(2));
         assert_eq!(off(1), off(3));
         assert_ne!(off(0), off(1));
+    }
+
+    #[test]
+    fn byte_priority_keeps_flags_low_and_words_aligned() {
+        let prog = IrProgram::default();
+        let word = IrType::Int(IntType::U32);
+        let byte = IrType::Int(IntType::U8);
+        let f = make_fn(
+            "flags",
+            0,
+            vec![],
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        val: 7,
+                        ty: word,
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        val: 1,
+                        ty: byte,
+                    },
+                ],
+                term: Terminator::Return(Some(0)),
+            }],
+            2,
+        );
+        let standard = layout_function_frame(&prog, &f, 4, 4);
+        let compact = layout_function_frame_with_byte_priority(&prog, &f, 4, 4, true);
+        assert_eq!(standard.val_offs, [(0, 4, 0), (1, 1, 4)]);
+        assert_eq!(compact.val_offs, [(0, 4, 4), (1, 1, 0)]);
+        assert_eq!(compact.frame_size, standard.frame_size);
     }
 
     #[test]
