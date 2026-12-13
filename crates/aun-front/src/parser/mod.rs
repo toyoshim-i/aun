@@ -433,8 +433,19 @@ impl Parser {
         let target = segs.join("::");
         self.expect(&TokenKind::LBrace, "expected `{` after `impl` target type")?;
         let mut methods = Vec::new();
+        let mut on_blocks = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let m_attrs = self.parse_attrs();
+            if self.check(&TokenKind::On) {
+                if !m_attrs.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "attributes are not supported on `on` blocks (place attributes on methods inside `on`)",
+                        m_attrs[0].span,
+                    ));
+                }
+                self.parse_on_block_into(&mut on_blocks);
+                continue;
+            }
             let (m_pub, m_exp) = self.eat_visibility();
             let m_unsafe = self.eat(&TokenKind::Unsafe);
             if self.check(&TokenKind::Fn) {
@@ -447,7 +458,7 @@ impl Parser {
                 let span = self.peek().span;
                 self.diagnostics.push(Diagnostic::error(
                     format!(
-                        "expected `fn` inside `impl` block, found `{:?}`",
+                        "expected `fn` or `on` inside `impl` block, found `{:?}`",
                         self.peek_kind()
                     ),
                     span,
@@ -462,6 +473,7 @@ impl Parser {
             attrs,
             target,
             methods,
+            on_blocks,
             span: Span::new(start.file_id, start.start, end.end),
         })
     }
@@ -1034,6 +1046,39 @@ impl Parser {
         })
     }
 
+    fn parse_on_block_into(&mut self, on_blocks: &mut Vec<OnStateBlock>) -> Option<()> {
+        let on_start = self.bump().span; // on
+        let mut state_names = Vec::new();
+        let (first_name, _) = self.parse_state_path()?;
+        state_names.push(first_name);
+        while self.eat(&TokenKind::Pipe) {
+            let (next_name, _) = self.parse_state_path()?;
+            state_names.push(next_name);
+        }
+        self.expect(&TokenKind::LBrace, "expected `{`")?;
+        let mut smethods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let mattrs = self.parse_attrs();
+            let (mpub, mexp) = self.eat_visibility();
+            let munsafe = self.eat(&TokenKind::Unsafe);
+            if let Some(m) = self.parse_fn(mattrs, mpub, mexp, munsafe) {
+                smethods.push(m);
+            } else {
+                self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "expected `}`")?.span;
+        let span = Span::new(on_start.file_id, on_start.start, end.end);
+        for sname in state_names {
+            on_blocks.push(OnStateBlock {
+                state_name: sname,
+                methods: smethods.clone(),
+                span,
+            });
+        }
+        Some(())
+    }
+
     fn parse_machine(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<MachineDecl> {
         let start = self.bump().span; // machine
         let (name, _) = self.expect_ident("expected machine name")?;
@@ -1073,34 +1118,13 @@ impl Parser {
                     self.expect(&TokenKind::RBrace, "expected `}`")?;
                 }
                 TokenKind::On => {
-                    self.bump();
-                    let mut state_names = Vec::new();
-                    let (first_name, _) = self.parse_state_path()?;
-                    state_names.push(first_name);
-                    while self.eat(&TokenKind::Pipe) {
-                        let (next_name, _) = self.parse_state_path()?;
-                        state_names.push(next_name);
+                    if !item_attrs.is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "attributes are not supported on `on` blocks (place attributes on methods inside `on`)",
+                            item_attrs[0].span,
+                        ));
                     }
-                    self.expect(&TokenKind::LBrace, "expected `{`")?;
-                    let mut smethods = Vec::new();
-                    while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                        let mattrs = self.parse_attrs();
-                        let (mpub, mexp) = self.eat_visibility();
-                        let munsafe = self.eat(&TokenKind::Unsafe);
-                        if let Some(m) = self.parse_fn(mattrs, mpub, mexp, munsafe) {
-                            smethods.push(m);
-                        } else {
-                            self.bump();
-                        }
-                    }
-                    self.expect(&TokenKind::RBrace, "expected `}`")?;
-                    for sname in state_names {
-                        on_blocks.push(OnStateBlock {
-                            state_name: sname,
-                            methods: smethods.clone(),
-                            span: start,
-                        });
-                    }
+                    self.parse_on_block_into(&mut on_blocks);
                 }
                 TokenKind::Fn | TokenKind::Pub | TokenKind::Unsafe => {
                     let (mpub, mexp) = self.eat_visibility();

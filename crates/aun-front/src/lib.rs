@@ -540,7 +540,41 @@ fn filter_cfg(items: Vec<ast::Item>, cfg: &CfgContext) -> Result<Vec<ast::Item>,
                     }
                 }
                 imp.methods = kept;
+                for ob in &mut imp.on_blocks {
+                    let mut kept_m = Vec::with_capacity(ob.methods.len());
+                    for m in std::mem::take(&mut ob.methods) {
+                        match eval_attrs_cfg(&m.attrs, cfg) {
+                            Ok(true) => kept_m.push(m),
+                            Ok(false) => {}
+                            Err(d) => diags.push(d),
+                        }
+                    }
+                    ob.methods = kept_m;
+                }
                 out.push(ast::Item::Impl(imp));
+            }
+            ast::Item::Machine(mut mach) => {
+                let mut kept = Vec::with_capacity(mach.methods.len());
+                for m in mach.methods {
+                    match eval_attrs_cfg(&m.attrs, cfg) {
+                        Ok(true) => kept.push(m),
+                        Ok(false) => {}
+                        Err(d) => diags.push(d),
+                    }
+                }
+                mach.methods = kept;
+                for ob in &mut mach.on_blocks {
+                    let mut kept_m = Vec::with_capacity(ob.methods.len());
+                    for m in std::mem::take(&mut ob.methods) {
+                        match eval_attrs_cfg(&m.attrs, cfg) {
+                            Ok(true) => kept_m.push(m),
+                            Ok(false) => {}
+                            Err(d) => diags.push(d),
+                        }
+                    }
+                    ob.methods = kept_m;
+                }
+                out.push(ast::Item::Machine(mach));
             }
             ast::Item::ExternAsm(mut block) => {
                 let mut kept = Vec::with_capacity(block.fns.len());

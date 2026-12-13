@@ -157,8 +157,25 @@ impl Checker {
                     }
                 }
                 "overlay" => {
-                    if let Some(arg) = attr.args.first() {
-                        ef_owner_state = self.resolve_overlay_owner_state(arg.trim(), attr.span);
+                    if let Some(arg) = attr.args.first()
+                        && let Some((emid, esid)) =
+                            self.resolve_overlay_owner_state(arg.trim(), attr.span)
+                    {
+                        if let Some((omid, osid)) = owner_state
+                            && (emid != omid
+                                || !self.program.machines[omid as usize]
+                                    .ancestors(osid)
+                                    .contains(&esid))
+                        {
+                            self.error(
+                                format!(
+                                    "explicit `#[overlay({arg})]` on naked state method `{sig_name}` contradicts its enclosing `on` block"
+                                ),
+                                attr.span,
+                            );
+                        } else {
+                            ef_owner_state = Some((emid, esid));
+                        }
                     }
                 }
                 "naked" | "export_name" | "cfg" => {}
@@ -830,6 +847,14 @@ impl Checker {
     }
 
     pub(in crate::check) fn lower_functions(&mut self, file: &File) {
+        let mut machine_impls: HashMap<u32, Vec<&ImplDecl>> = HashMap::new();
+        for item in &file.items {
+            if let Item::Impl(imp) = item
+                && let Some(&mid) = self.machine_ids.get(&imp.target)
+            {
+                machine_impls.entry(mid).or_default().push(imp);
+            }
+        }
         let mut top_fn_idx = 0usize;
         for item in &file.items {
             match item {
@@ -846,16 +871,28 @@ impl Checker {
                 Item::Machine(m) => {
                     let mid = self.machine_ids[&m.name];
                     self.current_self_machine = Some(mid);
-                    for method in &m.methods {
+                    let extra_impls = machine_impls.get(&mid).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut lowered_fids: HashSet<u32> = HashSet::new();
+                    for method in m
+                        .methods
+                        .iter()
+                        .chain(extra_impls.iter().flat_map(|imp| imp.methods.iter()))
+                    {
                         let mangled = format!("{}::{}", m.name, method.name);
-                        if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+                        if let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                            && lowered_fids.insert(sig.id)
+                        {
                             let mut lowerer =
                                 FnLowerer::new(self, sig.id as usize, Some((mid, None, false)));
                             lowerer.lower_fn(method);
                         }
                     }
-                    let mut lowered_fids: HashSet<u32> = HashSet::new();
-                    for ob in &m.on_blocks {
+                    let all_on_blocks: Vec<&OnStateBlock> = m
+                        .on_blocks
+                        .iter()
+                        .chain(extra_impls.iter().flat_map(|imp| imp.on_blocks.iter()))
+                        .collect();
+                    for ob in &all_on_blocks {
                         if ob.state_name == "_" {
                             continue;
                         }
@@ -870,12 +907,17 @@ impl Checker {
                         for method in &ob.methods {
                             let mangled = format!("{}::{}::{}", m.name, ob.state_name, method.name);
                             if method.attrs.iter().any(|a| a.name == "naked") {
-                                self.lower_naked_fn_body(&mangled, method, Some((mid, sid)));
+                                if let Some(&(eid, _, _)) = self.naked_fn_extern_ids.get(&mangled)
+                                    && !self.program.naked_bodies.contains_key(&eid)
+                                {
+                                    self.lower_naked_fn_body(&mangled, method, Some((mid, sid)));
+                                }
                                 continue;
                             }
                             let is_hook = method.name == "on_enter" || method.name == "on_exit";
-                            if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
-                                lowered_fids.insert(sig.id);
+                            if let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                                && lowered_fids.insert(sig.id)
+                            {
                                 let mut lowerer = FnLowerer::new(
                                     self,
                                     sig.id as usize,
@@ -893,7 +935,7 @@ impl Checker {
                         .filter(|s| s.is_leaf)
                         .map(|s| (s.id, s.name.clone()))
                         .collect();
-                    for ob in &m.on_blocks {
+                    for ob in &all_on_blocks {
                         if ob.state_name != "_" {
                             continue;
                         }
@@ -931,6 +973,9 @@ impl Checker {
                     self.current_self_machine = None;
                 }
                 Item::Impl(imp) => {
+                    if self.machine_ids.contains_key(&imp.target) {
+                        continue;
+                    }
                     let target_opt = if let Some(&sid) = self.struct_ids.get(&imp.target) {
                         Some((imp.target.clone(), IrType::Struct(sid)))
                     } else if let Some(&(repr, _)) = self.enums.get(&imp.target) {

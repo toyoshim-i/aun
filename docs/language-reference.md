@@ -101,7 +101,7 @@ Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift am
 - **Byte-stream cursors (`Cursor` / `CursorMut`)**: Second-class local sequential byte-stream cursors created via `Cursor::new(buf)` (from `&[u8]`, `&const [u8]`, or `&[u8; N]`) and `CursorMut::new(buf)` (from `&mut [u8]` or `&mut [u8; N]`). Like slices, they cannot be stored in structs, statics, or returned (AD-3). Methods: `.peek_u8() -> u8`, `.next_u8() -> u8`, `.write_u8(v: u8)` (`CursorMut` only), `.skip(n: u8 | u16)`, `.remaining() -> u16`, and `.is_empty() -> bool`. Bounds checks run in debug / `--checks=bounds`; in `--release`, cursor advancement lowers directly to sequential pointer increments (`inc hl` on Z80, direct `PtrSpace` stepping on MCS-51) and unused remaining-length tracking is eliminated by DCE.
 
 ### 2.5 Inherent `impl` Blocks and Receiver Methods
-Structs and enums may define inherent methods and associated functions in one or more `impl` blocks:
+Structs, enums, and state machines (`machine`) may define inherent methods and associated functions in one or more `impl` blocks (including in other modules within the same compilation unit):
 
 ```rust
 impl MdxntCh {
@@ -310,6 +310,7 @@ machine Ball {
 - **Multi-state and wildcard handler sharing**:
   - `on StateA | StateB { ... }` shares a single handler body across the listed states (only shared machine fields and transitions permitted from every listed state are accessible inside the block).
   - `on _ { ... }` defines a fallback handler block for any state that does not provide a more specific `on <State>` handler for a dispatched method.
+- **Splitting handlers across modules (`impl Machine`)**: `on <State> { ... }` blocks (including `on StateA | StateB` and `on _`) and shared `fn` methods may also be written outside the `machine` body in one or more `impl Machine { ... }` blocks in the same or other modules (`use game::Game; impl Game { on Play::Stage1 { ... } }` or `impl game::Game { ... }`). Multiple `on <State>` blocks for the same state merge cleanly across the `machine` body and `impl` blocks; defining the same method (or `on_enter`/`on_exit`) twice for the same state is a compile-time error. Methods in external `impl Machine { on <State> { ... } }` blocks inherit identical state narrowing, state-scoped `static mut` visibility, static `goto` checking, and automatic `#[swap_boundary]` overlay placement.
 - If a state does not define a dispatched method `step`, either an `on _ { ... }` wildcard handler or a shared `fn step(&mut self, ...)` in the `machine` body is called; otherwise missing handlers are a compile-time error (exhaustiveness).
 - Special lifecycle hooks:
   - `fn on_enter(&mut self)`: runs after the state tag and state-local fields are initialized.

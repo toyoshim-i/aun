@@ -2020,3 +2020,167 @@ fn z80_e2e_issue482_and_483_naked_overlay_const_and_state_static_interp() {
         aun_z80::format_memory_report(report)
     );
 }
+
+#[test]
+fn z80_e2e_issue541_external_impl_machine_on_blocks_overlays_and_execution() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => swap(ops);
+        }
+        fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+
+        mod game {
+            #[dispatch(patchable)]
+            pub machine Game {
+                acc: u16,
+                state Title;
+                state Play {
+                    #[swap_boundary]
+                    state Stage1;
+                    #[swap_boundary]
+                    state Stage2;
+                    initial Stage1;
+                }
+                transitions {
+                    Title -> Play::Stage1;
+                    Play::Stage1 -> Play::Stage2;
+                    Play::Stage2 -> Title;
+                }
+                on Title {
+                    fn step(&mut self) -> u16 { self.acc }
+                }
+                initial Title;
+            }
+        }
+
+        mod stage1_a {
+            use super::game::Game;
+            impl Game {
+                on Play::Stage1 {
+                    fn step(&mut self) -> u16 {
+                        self.acc = self.acc +% 10u16;
+                        self.bonus()
+                    }
+                }
+            }
+        }
+
+        mod stage1_b {
+            use super::game::Game;
+            impl Game {
+                on Play::Stage1 {
+                    fn bonus(&mut self) -> u16 {
+                        self.acc +% 5u16
+                    }
+                }
+            }
+        }
+
+        mod stage2 {
+            use super::game::Game;
+            impl Game {
+                on Play::Stage2 {
+                    fn step(&mut self) -> u16 {
+                        self.acc = self.acc +% 100u16;
+                        self.acc
+                    }
+                    fn bonus(&mut self) -> u16 { 0u16 }
+                }
+                on Title {
+                    fn bonus(&mut self) -> u16 { 0u16 }
+                }
+            }
+        }
+
+        static mut G: game::Game = game::Game::Title;
+
+        pub fn main() -> u16 {
+            let r0: u16 = G.step();
+            G.goto(Play::Stage1);
+            let r1: u16 = G.step();
+            G.goto(Play::Stage2);
+            let r2: u16 = G.step();
+            r0 +% r1 +% r2
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #541");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 compile #541");
+    let report = &out.memory_report;
+    let s1 = report
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "game__Game::Play::Stage1")
+        .expect("Play::Stage1 overlay");
+    assert!(
+        s1.all_symbols
+            .iter()
+            .any(|s| s.name == "game__Game__Play__Stage1__step"),
+        "stage1_a step must be placed in Play::Stage1 overlay:\n{}",
+        aun_z80::format_memory_report(report)
+    );
+    assert!(
+        s1.all_symbols
+            .iter()
+            .any(|s| s.name == "game__Game__Play__Stage1__bonus"),
+        "stage1_b bonus must be placed in Play::Stage1 overlay:\n{}",
+        aun_z80::format_memory_report(report)
+    );
+    let s2 = report
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "game__Game::Play::Stage2")
+        .expect("Play::Stage2 overlay");
+    assert!(
+        s2.all_symbols
+            .iter()
+            .any(|s| s.name == "game__Game__Play__Stage2__step"),
+        "stage2 step must be placed in Play::Stage2 overlay:\n{}",
+        aun_z80::format_memory_report(report)
+    );
+
+    // Also verify end-to-end execution without swap_boundary overlays on the Z80 emulator!
+    let exec_src = src.replace("#[swap_boundary]", "");
+    let exec_prog = aun_front::compile_str(0, &exec_src).expect("front compile #541 exec");
+    let exec_out = aun_z80::compile_z80_with_external_asms(
+        &exec_prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 compile #541 exec");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[exec_out.code_origin as usize
+        ..exec_out.code_origin as usize + exec_out.resident_bin.len()]
+        .copy_from_slice(&exec_out.resident_bin);
+    let main_addr = *exec_out.symbols.get("main").expect("main sym");
+    cpu.sp = 0xF000;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = main_addr;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+    }
+    // r0 = 0, Stage1: acc=10, bonus=15 -> r1=15, Stage2: acc=110 -> r2=110. Total = 125.
+    assert_eq!(
+        cpu.hl(),
+        125,
+        "expected 0 + 15 + 110 = 125, got {}",
+        cpu.hl()
+    );
+}

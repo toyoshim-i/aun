@@ -54,6 +54,7 @@ pub struct ImplDecl {
     pub attrs: Vec<Attr>,
     pub target: String,
     pub methods: Vec<FnDecl>,
+    pub on_blocks: Vec<OnStateBlock>,
     pub span: Span,
 }
 

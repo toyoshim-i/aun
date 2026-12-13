@@ -1068,6 +1068,17 @@ impl Checker {
             );
         }
 
+        // Pre-collect `impl Machine { ... }` blocks so they merge with their target
+        // `machine` regardless of declaration or module order (#541).
+        let mut machine_impls: HashMap<u32, Vec<&ImplDecl>> = HashMap::new();
+        for item in &file.items {
+            if let Item::Impl(imp) = item
+                && let Some(&mid) = self.machine_ids.get(&imp.target)
+            {
+                machine_impls.entry(mid).or_default().push(imp);
+            }
+        }
+
         // Pass 3b: aggregate consts, statics, extern "asm", and function signatures
         for item in &file.items {
             match item {
@@ -1407,13 +1418,37 @@ impl Checker {
                             }
                         }
                     }
-                    // Register shared methods
-                    for method in &m.methods {
+                    // Register shared methods (from `machine` body and any `impl Machine` blocks)
+                    let extra_impls = machine_impls.get(&mid).map(Vec::as_slice).unwrap_or(&[]);
+                    for (method, from_impl) in m.methods.iter().map(|m| (m, false)).chain(
+                        extra_impls
+                            .iter()
+                            .flat_map(|imp| imp.methods.iter().map(|m| (m, true))),
+                    ) {
                         let mangled = format!("{}::{}", m.name, method.name);
-                        self.register_fn_decl(&mangled, method);
+                        if self.fn_sigs.contains_key(&mangled) {
+                            self.error(
+                                format!(
+                                    "duplicate method `{}` on machine `{}`",
+                                    method.name, m.name
+                                ),
+                                method.span,
+                            );
+                            continue;
+                        }
+                        let fid = self.register_fn_decl(&mangled, method);
+                        if from_impl {
+                            // `pub fn` inside `impl` controls module visibility, not C ABI root export.
+                            self.program.functions[fid as usize].is_pub = false;
+                        }
                     }
                     // Register per-state `on <State>` methods (explicit states first; `on _` wildcard after inheritance)
-                    for ob in &m.on_blocks {
+                    let all_on_blocks: Vec<&OnStateBlock> = m
+                        .on_blocks
+                        .iter()
+                        .chain(extra_impls.iter().flat_map(|imp| imp.on_blocks.iter()))
+                        .collect();
+                    for ob in &all_on_blocks {
                         if ob.state_name == "_" {
                             continue;
                         }
@@ -1433,6 +1468,31 @@ impl Checker {
                             continue;
                         };
                         for method in &ob.methods {
+                            let is_dup = {
+                                let st = &self.program.machines[mid as usize].states[sid as usize];
+                                if method.name == "on_enter" {
+                                    st.on_enter.is_some()
+                                } else if method.name == "on_exit" {
+                                    st.on_exit.is_some()
+                                } else {
+                                    st.methods.contains_key(&method.name)
+                                        || self
+                                            .program
+                                            .naked_state_methods
+                                            .get(&(mid, method.name.clone()))
+                                            .is_some_and(|mp| mp.contains_key(&sid))
+                                }
+                            };
+                            if is_dup {
+                                self.error(
+                                    format!(
+                                        "duplicate method `{}` for state `{}` on machine `{}`",
+                                        method.name, ob.state_name, m.name
+                                    ),
+                                    method.span,
+                                );
+                                continue;
+                            }
                             let mangled = format!("{}::{}::{}", m.name, ob.state_name, method.name);
                             if method.attrs.iter().any(|a| a.name == "naked") {
                                 if !self.program.machines[mid as usize].smc {
@@ -1459,6 +1519,21 @@ impl Checker {
                                     format!(
                                         "state method `{}` on `{}` cannot use `#[specialize(...)]`",
                                         method.name, m.name
+                                    ),
+                                    method.span,
+                                );
+                            }
+                            if let Some((emid, esid)) =
+                                self.program.functions[fid as usize].owner_state
+                                && (emid != mid
+                                    || !self.program.machines[mid as usize]
+                                        .ancestors(sid)
+                                        .contains(&esid))
+                            {
+                                self.error(
+                                    format!(
+                                        "explicit `#[overlay(...)]` on state method `{}` contradicts its enclosing `on {}` block",
+                                        method.name, ob.state_name
                                     ),
                                     method.span,
                                 );
@@ -1509,13 +1584,24 @@ impl Checker {
                         .filter(|s| s.is_leaf)
                         .map(|s| (s.id, s.name.clone()))
                         .collect();
-                    for ob in &m.on_blocks {
+                    let mut seen_wildcard_methods: HashSet<String> = HashSet::new();
+                    for ob in &all_on_blocks {
                         if ob.state_name != "_" {
                             continue;
                         }
-                        for (sid, sname) in &leaf_states {
-                            let sid = *sid;
-                            for method in &ob.methods {
+                        for method in &ob.methods {
+                            if !seen_wildcard_methods.insert(method.name.clone()) {
+                                self.error(
+                                    format!(
+                                        "duplicate wildcard `on _` method `{}` on machine `{}`",
+                                        method.name, m.name
+                                    ),
+                                    method.span,
+                                );
+                                continue;
+                            }
+                            for (sid, sname) in &leaf_states {
+                                let sid = *sid;
                                 let already_defined = {
                                     let st =
                                         &self.program.machines[mid as usize].states[sid as usize];
@@ -1697,7 +1783,19 @@ impl Checker {
                     self.current_self_machine = None;
                 }
                 Item::Impl(imp) => {
+                    if self.machine_ids.contains_key(&imp.target) {
+                        // Already merged into the target `Item::Machine` above (#541).
+                        continue;
+                    }
                     if let Some((tname, tty)) = self.resolve_impl_target(&imp.target, imp.span) {
+                        for ob in &imp.on_blocks {
+                            self.error(
+                                format!(
+                                    "`on` state blocks are only allowed in `impl` blocks for a `machine`, not `{tname}`"
+                                ),
+                                ob.span,
+                            );
+                        }
                         self.current_self_type = Some((tname.clone(), tty));
                         for method in &imp.methods {
                             let mangled = format!("{tname}::{}", method.name);

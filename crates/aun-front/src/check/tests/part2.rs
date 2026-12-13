@@ -2097,3 +2097,241 @@ fn issue508_register_class_asm_operands_are_validated() {
         "pinned and register-class operands mix"
     );
 }
+
+#[test]
+fn issue541_impl_machine_on_blocks_across_modules_and_overlays() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => swap(ops);
+        }
+        fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+
+        // Declared BEFORE `mod game` to prove declaration-order independence.
+        mod stage1_phys {
+            use super::game::Game;
+            impl Game {
+                on Play::Stage1 {
+                    fn on_enter(&mut self) {
+                        self.ticks = 1u8;
+                        S1_BUF = 7u8;
+                    }
+                    fn step(&mut self) -> u8 {
+                        self.ticks = self.ticks +% 1u8;
+                        S1_BUF +% self.score +% self.stage_id
+                    }
+                    #[naked]
+                    fn fast_add(x: u16 in HL) -> u16 in HL {
+                        asm!("inc hl", "ret")
+                    }
+                }
+            }
+        }
+
+        // Second `impl` targeting the SAME state merges cleanly without duplicates.
+        mod stage1_render {
+            impl super::game::Game {
+                on Play::Stage1 {
+                    fn draw(&mut self) -> u8 {
+                        self.ticks +% self.bonus()
+                    }
+                    fn advance(&mut self) {
+                        goto Play::Stage2;
+                    }
+                }
+            }
+        }
+
+        mod game {
+            #[dispatch(patchable)]
+            pub machine Game {
+                score: u8,
+                state Title;
+                state Play {
+                    stage_id: u8,
+                    #[swap_boundary]
+                    state Stage1 {
+                        ticks: u8,
+                        static mut S1_BUF: u8;
+                    }
+                    #[swap_boundary]
+                    state Stage2;
+                    initial Stage1;
+                }
+                transitions {
+                    Title -> Play::Stage1;
+                    Play::Stage1 -> Play::Stage2;
+                    Play::Stage2 -> Title;
+                }
+                on Title {
+                    fn step(&mut self) -> u8 { self.score }
+                    #[naked]
+                    fn fast_add(x: u16 in HL) -> u16 in HL {
+                        asm!("ret")
+                    }
+                }
+                on Play::Stage2 {
+                    fn step(&mut self) -> u8 { self.score +% self.stage_id }
+                    fn advance(&mut self) { goto Title; }
+                    #[naked]
+                    fn fast_add(x: u16 in HL) -> u16 in HL {
+                        asm!("dec hl", "ret")
+                    }
+                }
+                initial Title;
+            }
+        }
+
+        // Shared machine method + wildcard `on _` fallback in another module.
+        mod game_ext {
+            use super::game::Game;
+            impl Game {
+                pub fn bonus(&self) -> u8 { 10u8 }
+                on _ {
+                    fn draw(&mut self) -> u8 { self.score }
+                }
+                on Title {
+                    fn advance(&mut self) { goto Play::Stage1 { stage_id: 1u8, ticks: 0u8 }; }
+                }
+            }
+        }
+
+        static mut G: game::Game = game::Game::Title;
+        pub fn main() -> u16 {
+            G.advance();
+            let a: u8 = G.step();
+            let b: u8 = G.draw();
+            let c: u16 = G.fast_add(10u16);
+            G.advance();
+            let d: u8 = G.step();
+            (a as u16) +% (b as u16) +% c +% (d as u16)
+        }
+    "#;
+    let prog =
+        crate::compile_str(0, src).expect("issue #541 cross-module impl Machine should compile");
+    let mdef = prog
+        .machines
+        .iter()
+        .find(|m| m.name == "game__Game")
+        .expect("game__Game machine");
+    let s1 = mdef
+        .states
+        .iter()
+        .find(|s| s.name == "Play::Stage1")
+        .expect("Play::Stage1 state");
+    assert!(s1.on_enter.is_some(), "on_enter from external impl");
+    assert!(s1.methods.contains_key("step"), "step from stage1_phys");
+    assert!(s1.methods.contains_key("draw"), "draw from stage1_render");
+    assert!(
+        s1.methods.contains_key("advance"),
+        "advance from stage1_render"
+    );
+    let step_fid = s1.methods["step"];
+    assert_eq!(
+        prog.functions[step_fid as usize].owner_state,
+        Some((mdef.id, s1.id)),
+        "external impl state method must inherit state owner_state for #[swap_boundary]"
+    );
+    let draw_fid = s1.methods["draw"];
+    assert_eq!(
+        prog.functions[draw_fid as usize].owner_state,
+        Some((mdef.id, s1.id)),
+        "second external impl block must also inherit state owner_state"
+    );
+    assert!(
+        prog.naked_dispatch_externs
+            .contains_key(&(mdef.id, "fast_add".to_string())),
+        "naked method in external impl must synthesize dispatch extern"
+    );
+}
+
+#[test]
+fn issue541_impl_machine_diagnostics() {
+    // 1. Duplicate method on same state across `machine` and `impl Machine`.
+    let dup_state_method = r#"
+        machine M {
+            state A;
+            on A { fn step(&mut self) {} }
+            initial A;
+        }
+        impl M {
+            on A { fn step(&mut self) {} }
+        }
+    "#;
+    let errs = crate::compile_str(0, dup_state_method).expect_err("duplicate state method");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("duplicate method `step` for state `A`")),
+        "unexpected errors: {errs:?}"
+    );
+
+    // 2. Duplicate `on_enter` across `impl Machine` blocks.
+    let dup_hook = r#"
+        machine M { state A; initial A; }
+        impl M { on A { fn on_enter(&mut self) {} } }
+        impl M { on A { fn on_enter(&mut self) {} } }
+    "#;
+    let errs = crate::compile_str(0, dup_hook).expect_err("duplicate on_enter");
+    assert!(
+        errs.iter().any(|d| d
+            .message
+            .contains("duplicate method `on_enter` for state `A`")),
+        "unexpected errors: {errs:?}"
+    );
+
+    // 3. `on` block inside `impl Struct` is rejected.
+    let on_in_struct = r#"
+        struct S { x: u8 }
+        impl S {
+            on A { fn step(&mut self) {} }
+        }
+    "#;
+    let errs = crate::compile_str(0, on_in_struct).expect_err("on block in impl Struct");
+    assert!(
+        errs.iter().any(|d| d
+            .message
+            .contains("only allowed in `impl` blocks for a `machine`")),
+        "unexpected errors: {errs:?}"
+    );
+
+    // 4. Forbidden static `goto` inside external `impl Machine { on <State> { ... } }`.
+    let bad_goto = r#"
+        machine M {
+            state A;
+            state B;
+            transitions { A -> A; B -> A; }
+            initial A;
+        }
+        impl M {
+            on A { fn step(&mut self) { goto B; } }
+        }
+    "#;
+    let errs = crate::compile_str(0, bad_goto).expect_err("forbidden goto in external impl");
+    assert!(
+        errs.iter().any(|d| d.message.contains("transition")),
+        "unexpected errors: {errs:?}"
+    );
+
+    // 5. Contradicting explicit `#[overlay(...)]` inside `on <State>`.
+    let bad_overlay = r#"
+        machine M {
+            #[swap_boundary] state A;
+            #[swap_boundary] state B;
+            transitions { A -> B; B -> A; }
+            initial A;
+        }
+        impl M {
+            on A {
+                #[overlay(M::B)]
+                fn step(&mut self) {}
+            }
+        }
+    "#;
+    let errs = crate::compile_str(0, bad_overlay).expect_err("contradicting overlay attr");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("contradicts its enclosing `on A`")),
+        "unexpected errors: {errs:?}"
+    );
+}

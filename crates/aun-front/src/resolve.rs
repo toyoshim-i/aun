@@ -925,6 +925,11 @@ impl Resolver {
                     for method in &mut imp.methods {
                         self.rewrite_fn_body_only(mod_id, method, true);
                     }
+                    for ob in &mut imp.on_blocks {
+                        for method in &mut ob.methods {
+                            self.rewrite_fn_body_only(mod_id, method, true);
+                        }
+                    }
                 }
                 Item::Machine(m) => {
                     m.name = self.mangle(mod_id, &m.name, false, false);

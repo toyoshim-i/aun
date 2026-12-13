@@ -246,13 +246,15 @@ impl Checker {
     }
 
     pub(super) fn resolve_self_name<'a>(&'a self, name: &'a str) -> &'a str {
-        if name == "Self"
-            && let Some((ref self_name, _)) = self.current_self_type
-        {
-            self_name.as_str()
-        } else {
-            name
+        if name == "Self" {
+            if let Some((ref self_name, _)) = self.current_self_type {
+                return self_name.as_str();
+            }
+            if let Some(mid) = self.current_self_machine {
+                return self.program.machines[mid as usize].name.as_str();
+            }
         }
+        name
     }
 
     pub(super) fn resolve_impl_target(
@@ -272,7 +274,7 @@ impl Checker {
             ))
         } else {
             self.error(
-                format!("`impl` target `{target}` must be a struct or enum"),
+                format!("`impl` target `{target}` must be a struct, enum, or machine"),
                 span,
             );
             None

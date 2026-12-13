@@ -491,8 +491,10 @@ impl<'a> FnLowerer<'a> {
                         return Some((addr, v.ty));
                     }
                 }
-                if let Some(&(gid, ref gty, _)) = self.checker.global_ids.get(name) {
-                    let gty = gty.clone();
+                if let Some((gid, gty, _)) = self
+                    .lookup_state_global(name)
+                    .or_else(|| self.checker.global_ids.get(name).cloned())
+                {
                     self.check_global_irq_ownership(gid, name, expr.span);
                     if let Some(space) = self.checker.program.globals[gid as usize].space.clone() {
                         self.check_bank_mapped(&space, &format!("reading `{name}`"), expr.span);
