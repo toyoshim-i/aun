@@ -5,7 +5,8 @@
 use crate::cfg::Cfg;
 use crate::licm::ensure_loop_preheader;
 use crate::{
-    BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrUnOp, Terminator, ValueId,
+    BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator,
+    ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -26,15 +27,50 @@ fn clonable(inst: &IrInst) -> bool {
     )
 }
 
+fn inst_result_ty(inst: &IrInst) -> Option<IrType> {
+    match inst {
+        IrInst::Phi { ty, .. }
+        | IrInst::ConstInt { ty, .. }
+        | IrInst::UnOp { ty, .. }
+        | IrInst::LoadLocal { ty, .. }
+        | IrInst::LoadPtr { ty, .. }
+        | IrInst::Select { ty, .. } => Some(ty.clone()),
+        IrInst::BinOp { op, ty, .. } => Some(
+            if matches!(
+                op,
+                IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+            ) {
+                IrType::Bool
+            } else {
+                ty.clone()
+            },
+        ),
+        IrInst::Cast { to_ty, .. } => Some(to_ty.clone()),
+        IrInst::ConstBool { .. } => Some(IrType::Bool),
+        IrInst::FixedInt { base, .. } => Some(IrType::Int(*base)),
+        _ => None,
+    }
+}
+
+struct LcssaExit {
+    exit_bb: BlockId,
+    exit_preds: Vec<BlockId>,
+    escaped: Vec<(ValueId, IrType)>,
+}
+
 struct Candidate {
     header: BlockId,
     body: BTreeSet<BlockId>,
-    /// Single-branch unswitching splits into both `then` and `else` copies (`branches.len() == 1`,
-    /// `conjunctive == false`). Conjunctive unswitching specializes one fast-path copy for all
-    /// `(branch_bb, cond, then_bb, else_bb, prefer_then)` while leaving the original loop as
-    /// fallback (`conjunctive == true`).
+    /// Single-flag 2-way unswitching splits into both `then` and `else` copies (`conjunctive == false`)
+    /// for `split_cond`, folding every `Branch` and `Select` on `split_cond`. Conjunctive unswitching
+    /// specializes one fast-path copy for all `(branch_bb, cond, then_bb, else_bb, prefer_then)` while
+    /// leaving the original loop as fallback (`conjunctive == true`).
+    split_cond: Option<ValueId>,
     branches: Vec<(BlockId, ValueId, BlockId, BlockId, bool)>,
     conjunctive: bool,
+    /// Dedicated single exit block and loop-defined values escaping directly outside `body`
+    /// that require LCSSA Phis on unswitching (#537).
+    lcssa_exit: Option<LcssaExit>,
 }
 
 /// Harvests programmer-annotated `likely`/`unlikely` truth polarities from blocks outside `body`
@@ -216,10 +252,18 @@ fn find_candidate(
         .map(|(i, b)| (b.id, i))
         .collect();
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+    let mut def_ty: HashMap<ValueId, IrType> = HashMap::new();
+    let mut const_bools: HashSet<ValueId> = HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let Some(d) = inst.dst() {
                 def_block.insert(d, bb.id);
+                if let Some(ty) = inst_result_ty(inst) {
+                    def_ty.insert(d, ty);
+                }
+            }
+            if let IrInst::ConstBool { dst, .. } = inst {
+                const_bools.insert(*dst);
             }
         }
     }
@@ -243,42 +287,92 @@ fn find_candidate(
             continue;
         }
         let in_body = |v: ValueId| def_block.get(&v).is_some_and(|b| body.contains(b));
-        // Values defined in the loop may only leave it through Phis of exit blocks whose
-        // incoming edge comes from the loop; those get a matching edge from the copy.
+        // Collect loop-defined values used directly outside `body` (not via an exit-block Phi
+        // incoming from `body`). When `body` has a single dedicated exit block, we synthesize
+        // LCSSA Phis in that exit block so loops returning/storing final Phis can unswitch (#537).
+        let mut escaped_vals: BTreeSet<ValueId> = BTreeSet::new();
         for bb in &func.blocks {
             if body.contains(&bb.id) {
                 continue;
             }
             for inst in &bb.insts {
                 if let IrInst::Phi { incoming, .. } = inst {
-                    if incoming
-                        .iter()
-                        .any(|&(p, v)| in_body(v) && !body.contains(&p))
-                    {
-                        continue 'loops;
+                    for &(p, v) in incoming {
+                        if in_body(v) && !body.contains(&p) {
+                            escaped_vals.insert(v);
+                        }
                     }
                 } else {
-                    let mut esc = false;
-                    inst.for_each_use(|u| esc |= in_body(u));
-                    if esc {
-                        continue 'loops;
-                    }
+                    inst.for_each_use(|u| {
+                        if in_body(u) {
+                            escaped_vals.insert(u);
+                        }
+                    });
                 }
             }
             match bb.term {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if in_body(v) => {
-                    continue 'loops;
+                    escaped_vals.insert(v);
                 }
                 _ => {}
             }
         }
+        let lcssa_exit = if escaped_vals.is_empty() {
+            None
+        } else {
+            let mut exit_bbs: BTreeSet<BlockId> = BTreeSet::new();
+            let mut exit_preds: BTreeSet<BlockId> = BTreeSet::new();
+            for &b in &body {
+                for &s in cfg.succs(b) {
+                    if !body.contains(&s) {
+                        exit_bbs.insert(s);
+                        exit_preds.insert(b);
+                    }
+                }
+            }
+            if exit_bbs.len() != 1 {
+                continue 'loops;
+            }
+            let exit_bb = *exit_bbs.iter().next().unwrap();
+            let reachable_exit_preds = cfg.reachable_preds(exit_bb);
+            if reachable_exit_preds.is_empty()
+                || !reachable_exit_preds.iter().all(|p| body.contains(p))
+            {
+                continue 'loops;
+            }
+            let mut typed = Vec::with_capacity(escaped_vals.len());
+            for v in escaped_vals {
+                let Some(ty) = def_ty.get(&v).cloned() else {
+                    continue 'loops;
+                };
+                typed.push((v, ty));
+            }
+            let mut preds_vec: Vec<BlockId> = exit_preds.into_iter().collect();
+            preds_vec.sort_unstable();
+            Some(LcssaExit {
+                exit_bb,
+                exit_preds: preds_vec,
+                escaped: typed,
+            })
+        };
         let mut inv_branches: Vec<(BlockId, ValueId, BlockId, BlockId)> = Vec::new();
+        let mut uses_by_cond: HashMap<ValueId, usize> = HashMap::new();
+        let mut branches_by_cond: HashMap<ValueId, usize> = HashMap::new();
         for &b in &body {
+            let bb = &func.blocks[idx[&b]];
+            for inst in &bb.insts {
+                if let IrInst::Select { cond, .. } = inst
+                    && !in_body(*cond)
+                    && !const_bools.contains(cond)
+                {
+                    *uses_by_cond.entry(*cond).or_default() += 1;
+                }
+            }
             let Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
-            } = func.blocks[idx[&b]].term
+            } = bb.term
             else {
                 continue;
             };
@@ -286,30 +380,88 @@ fn find_candidate(
                 || !body.contains(&then_bb)
                 || !body.contains(&else_bb)
                 || in_body(cond)
+                || const_bools.contains(&cond)
             {
                 continue;
             }
             inv_branches.push((b, cond, then_bb, else_bb));
+            *uses_by_cond.entry(cond).or_default() += 1;
+            *branches_by_cond.entry(cond).or_default() += 1;
         }
-        if inv_branches.is_empty() {
+        if uses_by_cond.is_empty() {
             continue;
         }
-        let unique_conds: HashSet<ValueId> = inv_branches.iter().map(|&(_, c, _, _)| c).collect();
-        if unique_conds.len() == 1 && n_insts <= MAX_LOOP_INSTS {
-            let (branch_bb, cond, then_bb, else_bb) = inv_branches[0];
+        let mut unique_conds: Vec<ValueId> = uses_by_cond.keys().copied().collect();
+        unique_conds.sort_unstable();
+        let likely = collect_likely_polarities(func, cfg, &idx, &body);
+
+        // Single invariant flag: 2-way split when the loop fits `MAX_LOOP_INSTS`, or up to
+        // `MAX_CONJUNCTIVE_LOOP_INSTS` when the flag is tested multiple times (e.g. 4 inlined
+        // taps), because folding every `Branch`/`Select` on it shrinks both copies (#537).
+        if unique_conds.len() == 1 {
+            let cond = unique_conds[0];
+            let has_branch = branches_by_cond.get(&cond).copied().unwrap_or(0) > 0;
+            let count = uses_by_cond[&cond];
+            if (has_branch && n_insts <= MAX_LOOP_INSTS)
+                || (count >= 2 && n_insts <= MAX_CONJUNCTIVE_LOOP_INSTS)
+            {
+                let branches = inv_branches
+                    .into_iter()
+                    .filter(|&(_, c, _, _)| c == cond)
+                    .map(|(b, c, t, e)| (b, c, t, e, true))
+                    .collect();
+                return Some(Candidate {
+                    header,
+                    body,
+                    split_cond: Some(cond),
+                    branches,
+                    conjunctive: false,
+                    lcssa_exit,
+                });
+            }
+            continue;
+        }
+
+        // Two unhinted invariant flags tested repeatedly in a hot loop (e.g. `is_pp` + `is_16`
+        // across 4 inlined taps in `osc_run_wrap`, #537): split 2-way on the highest-impact flag
+        // so subsequent iterations specialize all 4 combinations instead of leaving 3 slow.
+        if unique_conds.len() == 2
+            && likely.is_empty()
+            && n_insts <= MAX_CONJUNCTIVE_LOOP_INSTS
+            && uses_by_cond.values().any(|&c| c >= 2)
+        {
+            let best_cond = *unique_conds
+                .iter()
+                .max_by_key(|&&c| {
+                    (
+                        branches_by_cond.get(&c).copied().unwrap_or(0),
+                        uses_by_cond[&c],
+                        std::cmp::Reverse(c),
+                    )
+                })
+                .unwrap();
+            let branches = inv_branches
+                .into_iter()
+                .filter(|&(_, c, _, _)| c == best_cond)
+                .map(|(b, c, t, e)| (b, c, t, e, true))
+                .collect();
             return Some(Candidate {
                 header,
                 body,
-                branches: vec![(branch_bb, cond, then_bb, else_bb, true)],
+                split_cond: Some(best_cond),
+                branches,
                 conjunctive: false,
+                lcssa_exit,
             });
         }
-        // Hot loop with >= 2 distinct invariant flags (`<= 256` insts): specialize once with a
-        // conjunctive guard over all loop-invariant branches to avoid 2^k code explosion (#520).
-        if unique_conds.len() < 2 || conjunctive_done.contains(&header) {
+
+        // Hot loop with >= 2 distinct invariant branch flags (`<= 256` insts): specialize once
+        // with a conjunctive guard over all loop-invariant branches to avoid 2^k code growth (#520).
+        let unique_branch_conds: HashSet<ValueId> =
+            inv_branches.iter().map(|&(_, c, _, _)| c).collect();
+        if unique_branch_conds.len() < 2 || conjunctive_done.contains(&header) {
             continue;
         }
-        let likely = collect_likely_polarities(func, cfg, &idx, &body);
         let mut pref_by_cond: HashMap<ValueId, bool> = HashMap::new();
         for &(_, cond, then_bb, else_bb) in &inv_branches {
             pref_by_cond.entry(cond).or_insert_with(|| {
@@ -328,8 +480,10 @@ fn find_candidate(
         return Some(Candidate {
             header,
             body,
+            split_cond: None,
             branches,
             conjunctive: true,
+            lcssa_exit,
         });
     }
     None
@@ -442,6 +596,56 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
             incoming.extend(extra);
         }
     }
+    // Synthesize LCSSA Phis in the dedicated exit block for directly escaping loop values (#537).
+    if let Some(LcssaExit {
+        exit_bb,
+        exit_preds,
+        escaped,
+    }) = cand.lcssa_exit
+    {
+        let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(escaped.len());
+        let mut new_phis: Vec<IrInst> = Vec::with_capacity(escaped.len());
+        for (v, ty) in escaped {
+            let dst = func.next_val;
+            func.next_val += 1;
+            let mut incoming: Vec<(BlockId, ValueId)> = Vec::with_capacity(exit_preds.len() * 2);
+            for &p in &exit_preds {
+                incoming.push((p, v));
+                incoming.push((rb(p), rv(v)));
+            }
+            new_phis.push(IrInst::Phi { dst, ty, incoming });
+            lcssa_map.insert(v, dst);
+        }
+        for bb in &mut func.blocks {
+            if cand.body.contains(&bb.id) {
+                continue;
+            }
+            for inst in &mut bb.insts {
+                if let IrInst::Phi { incoming, .. } = inst {
+                    for (p, v) in incoming.iter_mut() {
+                        if !cand.body.contains(p)
+                            && let Some(&nv) = lcssa_map.get(v)
+                        {
+                            *v = nv;
+                        }
+                    }
+                } else {
+                    inst.for_each_use_mut(|u| {
+                        if let Some(&nv) = lcssa_map.get(u) {
+                            *u = nv;
+                        }
+                    });
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = &mut bb.term
+                && let Some(&nv) = lcssa_map.get(v)
+            {
+                *v = nv;
+            }
+        }
+        let ei = idx[&exit_bb];
+        func.blocks[ei].insts.splice(0..0, new_phis);
+    }
     for (&old, &new) in &bmap {
         if let Some(&n) = func.loop_bounds.get(&old) {
             func.loop_bounds.insert(new, n);
@@ -452,20 +656,110 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
     }
 
     if !cand.conjunctive {
-        let (branch_bb, cond, then_bb, else_bb, _) = cand.branches[0];
-        // The original loop runs the `then` arm, the copy the `else` arm.
-        func.blocks[idx[&branch_bb]].term = Terminator::Goto(then_bb);
-        let clone_branch = bmap[&branch_bb];
-        for bb in &mut clones {
-            if bb.id == clone_branch {
-                bb.term = Terminator::Goto(rb(else_bb));
+        let cond = cand.split_cond.unwrap();
+        // Dedicated preheaders for both copies define `ConstBool(true)` / `ConstBool(false)` so
+        // every `Branch`, `Select`, and derived expression on `cond` folds in SCCP (#537), while
+        // preserving single Goto preheaders for a second unswitch pass and per-loop regalloc.
+        let then_pre_id = next_block;
+        next_block += 1;
+        let else_pre_id = next_block;
+        let c_true = func.next_val;
+        func.next_val += 1;
+        let c_false = func.next_val;
+        func.next_val += 1;
+        let clone_header = bmap[&cand.header];
+
+        for &b in &cand.body {
+            let bb = &mut func.blocks[idx[&b]];
+            for inst in &mut bb.insts {
+                if b == cand.header
+                    && let IrInst::Phi { incoming, .. } = inst
+                {
+                    for (p, v) in incoming.iter_mut() {
+                        if *p == pre {
+                            *p = then_pre_id;
+                        }
+                        if *v == cond {
+                            *v = c_true;
+                        }
+                    }
+                    continue;
+                }
+                inst.for_each_use_mut(|u| {
+                    if *u == cond {
+                        *u = c_true;
+                    }
+                });
+            }
+            if let Terminator::Branch { cond: c, .. } | Terminator::Return(Some(c)) = &mut bb.term
+                && *c == cond
+            {
+                *c = c_true;
             }
         }
+        for bb in &mut clones {
+            for inst in &mut bb.insts {
+                if bb.id == clone_header
+                    && let IrInst::Phi { incoming, .. } = inst
+                {
+                    for (p, v) in incoming.iter_mut() {
+                        if *p == pre {
+                            *p = else_pre_id;
+                        }
+                        if *v == cond {
+                            *v = c_false;
+                        }
+                    }
+                    continue;
+                }
+                inst.for_each_use_mut(|u| {
+                    if *u == cond {
+                        *u = c_false;
+                    }
+                });
+            }
+            if let Terminator::Branch { cond: c, .. } | Terminator::Return(Some(c)) = &mut bb.term
+                && *c == cond
+            {
+                *c = c_false;
+            }
+        }
+        // Fold all invariant branches on `cond` immediately in both copies.
+        let clone_fold: HashMap<BlockId, BlockId> = cand
+            .branches
+            .iter()
+            .map(|&(b, _, _, e, _)| (bmap[&b], rb(e)))
+            .collect();
+        for &(branch_bb, _, then_bb, _, _) in &cand.branches {
+            func.blocks[idx[&branch_bb]].term = Terminator::Goto(then_bb);
+        }
+        for bb in &mut clones {
+            if let Some(&target) = clone_fold.get(&bb.id) {
+                bb.term = Terminator::Goto(target);
+            }
+        }
+
         func.blocks[idx[&pre]].term = Terminator::Branch {
             cond,
-            then_bb: cand.header,
-            else_bb: bmap[&cand.header],
+            then_bb: then_pre_id,
+            else_bb: else_pre_id,
         };
+        func.blocks.push(BasicBlock {
+            id: then_pre_id,
+            insts: vec![IrInst::ConstBool {
+                dst: c_true,
+                val: true,
+            }],
+            term: Terminator::Goto(cand.header),
+        });
+        func.blocks.push(BasicBlock {
+            id: else_pre_id,
+            insts: vec![IrInst::ConstBool {
+                dst: c_false,
+                val: false,
+            }],
+            term: Terminator::Goto(clone_header),
+        });
         func.blocks.extend(clones);
     } else {
         // Conjunctive specialization: fold all invariant branches in the specialized clone and
@@ -562,7 +856,67 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
     }
     // Drops the arms that became unreachable and trims their Phi edges.
     let _ = crate::sccp::sccp(func);
+    // Fold `Select(ConstBool(v), t, f)` immediately so specialized loops drop dead select arms
+    // (and don't re-trigger unswitching on the newly constant condition, #537).
+    fold_const_bool_selects(func);
     true
+}
+
+fn fold_const_bool_selects(func: &mut IrFunction) {
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstBool { dst, val } = inst {
+                const_bools.insert(*dst, *val);
+            }
+        }
+    }
+    if const_bools.is_empty() {
+        return;
+    }
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &mut func.blocks {
+        bb.insts.retain(|inst| {
+            if let IrInst::Select {
+                dst,
+                cond,
+                true_val,
+                false_val,
+                ..
+            } = inst
+                && let Some(&b) = const_bools.get(cond)
+            {
+                repl.insert(*dst, if b { *true_val } else { *false_val });
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if repl.is_empty() {
+        return;
+    }
+    let resolve = |mut v: ValueId| -> ValueId {
+        for _ in 0..16 {
+            if let Some(&next) = repl.get(&v) {
+                v = next;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+    for bb in &mut func.blocks {
+        for inst in &mut bb.insts {
+            inst.for_each_use_mut(|u| *u = resolve(*u));
+        }
+        match &mut bb.term {
+            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                *cond = resolve(*cond);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -809,5 +1163,229 @@ mod tests {
             ..Default::default()
         };
         verify_program(&prog).expect("conjunctive unswitch must preserve valid SSA");
+    }
+
+    #[test]
+    fn issue537_two_flag_select_and_branch_unswitch_with_lcssa_exit() {
+        let u32t = IrType::Int(IntType::U32);
+        let boolt = IrType::Bool;
+        // Unhinted hot loop testing `flag_a` (2 Selects) and `flag_b` (2 Branches) and
+        // returning the loop-header Phi `acc` directly in the exit block (no LCSSA Phi).
+        let mut func = IrFunction {
+            id: 0,
+            name: "hot_two_flag_lcssa".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: true,
+            branch_hints: HashMap::new(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "flag_a".into(),
+                    ty: boolt.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "flag_b".into(),
+                    ty: boolt.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: boolt.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 1,
+                            ty: boolt,
+                        },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            ty: u32t.clone(),
+                            val: 32,
+                        },
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u32t.clone(),
+                            val: 7,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 6,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 2), (6, 14)],
+                        },
+                        IrInst::Phi {
+                            dst: 7,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 2), (6, 13)],
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 6,
+                            rhs: 4,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 8,
+                        then_bb: 2,
+                        else_bb: 7,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::Select {
+                            dst: 9,
+                            cond: 0,
+                            true_val: 5,
+                            false_val: 3,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::Select {
+                            dst: 10,
+                            cond: 0,
+                            true_val: 9,
+                            false_val: 5,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 1,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u32t.clone(),
+                        lhs: 7,
+                        rhs: 10,
+                        site_id: 0,
+                    }],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::BinOp {
+                        dst: 12,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u32t.clone(),
+                        lhs: 7,
+                        rhs: 10,
+                        site_id: 0,
+                    }],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![IrInst::Phi {
+                        dst: 13,
+                        ty: u32t.clone(),
+                        incoming: vec![(3, 11), (4, 12)],
+                    }],
+                    term: Terminator::Branch {
+                        cond: 1,
+                        then_bb: 6,
+                        else_bb: 6,
+                    },
+                },
+                BasicBlock {
+                    id: 6,
+                    insts: vec![IrInst::BinOp {
+                        dst: 14,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u32t,
+                        lhs: 6,
+                        rhs: 3,
+                        site_id: 0,
+                    }],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 7,
+                    insts: vec![],
+                    // Directly uses loop-header Phi `7` with no pre-existing LCSSA Phi!
+                    term: Terminator::Return(Some(7)),
+                },
+            ],
+            next_val: 15,
+        };
+        let mut done = HashSet::new();
+        let mut splits = 0usize;
+        while unswitch_hot_invariant_loop_branches_tracking(&mut func, &mut done) {
+            splits += 1;
+            assert!(splits <= 4);
+        }
+        assert_eq!(
+            splits, 3,
+            "expected 1 + 2 = 3 splits -> 4 specialized loops"
+        );
+        let cfg = Cfg::build(&func);
+        assert_eq!(
+            cfg.natural_loops().len(),
+            4,
+            "expected 4 specialized natural loops"
+        );
+        // Zero `Select` instructions should remain after SCCP folded all 4 variants.
+        assert!(
+            !func
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Select { .. }))),
+            "expected all invariant Selects folded across all 4 variants"
+        );
+        let prog = IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        };
+        verify_program(&prog).expect("2-flag LCSSA unswitch must preserve valid SSA");
     }
 }

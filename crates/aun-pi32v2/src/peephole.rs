@@ -24,7 +24,11 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass4 = peephole_rotate_loops(&pass3b);
     let pass4b = peephole_djnz_loops(&pass4);
     let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
-    let cursors = post_inc::fold_private_cursors(&pass4bc, fn_ssa_offs);
+    let pass4bd = peephole_forward_and_local(&pass4bc, fn_ssa_offs);
+    let pass4be = peephole_dead_ssa_stores(&pass4bd, fn_ssa_offs);
+    let pass4bf = peephole_const_reg_tracking(&pass4be);
+    let pass4bg = copy_coalesce::peephole_coalesce_copy_into_def(&pass4bf);
+    let cursors = post_inc::fold_private_cursors(&pass4bg, fn_ssa_offs);
     let pass4c = loop_const::peephole_loop_const_r14(&cursors, fn_ssa_offs);
     let pass4d = peephole_thread_empty_gotos(&pass4c);
     let pass5 = peephole_parallel_pack(&pass4d);
@@ -125,7 +129,22 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
     let mut reg_shift: [Option<(usize, u8)>; 16] = [None; 16];
     // #480: Track `r{dst} == r{src}.b0/l (u)/(s)` within each basic block to drop duplicate extends.
     let mut reg_ext_from: [Option<(usize, u8, bool)>; 16] = [None; 16];
-    let mut in_pred_block = false;
+    // #537: Track `r{dst} == r15 + imm` and `r{dst} == __aun_ro_N` to drop duplicate remats.
+    let mut reg_r15_add: [Option<u32>; 16] = [None; 16];
+    let mut reg_sym: [Option<&str>; 16] = [None; 16];
+    let mut pred_depth = 0usize;
+
+    let clear_all = |rc: &mut [Option<u32>; 16],
+                     rs: &mut [Option<(usize, u8)>; 16],
+                     re: &mut [Option<(usize, u8, bool)>; 16],
+                     ra: &mut [Option<u32>; 16],
+                     ry: &mut [Option<&str>; 16]| {
+        *rc = [None; 16];
+        *rs = [None; 16];
+        *re = [None; 16];
+        *ra = [None; 16];
+        *ry = [None; 16];
+    };
 
     for line in asm.lines() {
         let t = line.trim();
@@ -134,23 +153,61 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             continue;
         }
         if t == "}" {
-            in_pred_block = false;
-            reg_const = [None; 16];
-            reg_shift = [None; 16];
-            reg_ext_from = [None; 16];
+            pred_depth = pred_depth.saturating_sub(1);
             out.push(line);
             continue;
         }
-        if t.ends_with('{') {
-            in_pred_block = true;
-            reg_const = [None; 16];
-            reg_shift = [None; 16];
-            reg_ext_from = [None; 16];
+        if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+            pred_depth += 1;
             out.push(line);
             continue;
         }
-        if in_pred_block
-            || t.ends_with(':')
+        if pred_depth > 0 {
+            // Conditional write inside predicated `{ ... }`: invalidate only written GPR(s) so
+            // unaffected registers (e.g. `r1 = 0`, `r0 = r15 + 232`) survive across the block (#537).
+            if t.starts_with("r1_r0") {
+                invalidate_reg(0, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                invalidate_reg(1, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                reg_r15_add[0] = None;
+                reg_r15_add[1] = None;
+                reg_sym[0] = None;
+                reg_sym[1] = None;
+            } else if let Some((lhs, rhs)) = t.split_once(" = ") {
+                if let Some(pn) = post_inc_base(lhs).or_else(|| post_inc_base(rhs)) {
+                    invalidate_reg(pn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                    reg_r15_add[pn] = None;
+                    reg_sym[pn] = None;
+                }
+                if let Some(rn) = parse_gpr_idx(lhs.trim()) {
+                    invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
+                    if rn == 15 {
+                        reg_r15_add = [None; 16];
+                    }
+                }
+            } else if let Some(lhs) = t.split_whitespace().next()
+                && let Some(rn) = parse_gpr_idx(lhs)
+            {
+                invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                reg_r15_add[rn] = None;
+                reg_sym[rn] = None;
+                if rn == 15 {
+                    reg_r15_add = [None; 16];
+                }
+            } else {
+                clear_all(
+                    &mut reg_const,
+                    &mut reg_shift,
+                    &mut reg_ext_from,
+                    &mut reg_r15_add,
+                    &mut reg_sym,
+                );
+            }
+            out.push(line);
+            continue;
+        }
+        if t.ends_with(':')
             || t.starts_with('.')
             || t.starts_with("call ")
             || t.starts_with("goto ")
@@ -165,11 +222,17 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             if t.starts_with('[') && t.contains("= ") {
                 if let Some(rn) = post_inc_base(t) {
                     invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
                 }
             } else {
-                reg_const = [None; 16];
-                reg_shift = [None; 16];
-                reg_ext_from = [None; 16];
+                clear_all(
+                    &mut reg_const,
+                    &mut reg_shift,
+                    &mut reg_ext_from,
+                    &mut reg_r15_add,
+                    &mut reg_sym,
+                );
             }
             out.push(line);
             continue;
@@ -178,27 +241,19 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             // Subword stores do not modify GPRs (except a post-increment base).
             if let Some(rn) = post_inc_base(t) {
                 invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                reg_r15_add[rn] = None;
+                reg_sym[rn] = None;
             }
             out.push(line);
             continue;
         }
         if t.starts_with("r1_r0") {
-            reg_const[0] = None;
-            reg_const[1] = None;
-            for rs in &mut reg_shift {
-                if rs.is_some_and(|(s, _)| s == 0 || s == 1) {
-                    *rs = None;
-                }
-            }
-            reg_shift[0] = None;
-            reg_shift[1] = None;
-            for re in &mut reg_ext_from {
-                if re.is_some_and(|(s, _, _)| s == 0 || s == 1) {
-                    *re = None;
-                }
-            }
-            reg_ext_from[0] = None;
-            reg_ext_from[1] = None;
+            invalidate_reg(0, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+            invalidate_reg(1, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+            reg_r15_add[0] = None;
+            reg_r15_add[1] = None;
+            reg_sym[0] = None;
+            reg_sym[1] = None;
             out.push(line);
             continue;
         }
@@ -207,6 +262,8 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
             let rhs = rhs.trim();
             if let Some(pn) = post_inc_base(rhs) {
                 invalidate_reg(pn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+                reg_r15_add[pn] = None;
+                reg_sym[pn] = None;
             }
             if let Some(rn) = parse_gpr_idx(lhs) {
                 if let Ok(imm) = rhs.parse::<u32>() {
@@ -216,10 +273,35 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                     reg_const[rn] = Some(imm);
                     reg_shift[rn] = None;
                     reg_ext_from[rn] = None;
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
+                } else if let Some(off_s) = rhs.strip_prefix("r15 + ")
+                    && let Ok(off) = off_s.trim().parse::<u32>()
+                    && rn != 15
+                {
+                    if reg_r15_add[rn] == Some(off) {
+                        continue;
+                    }
+                    reg_const[rn] = None;
+                    reg_shift[rn] = None;
+                    reg_ext_from[rn] = None;
+                    reg_r15_add[rn] = Some(off);
+                    reg_sym[rn] = None;
+                } else if rhs.starts_with("__aun_ro_") {
+                    if reg_sym[rn] == Some(rhs) {
+                        continue;
+                    }
+                    reg_const[rn] = None;
+                    reg_shift[rn] = None;
+                    reg_ext_from[rn] = None;
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = Some(rhs);
                 } else if let Some(sn) = parse_gpr_idx(rhs) {
                     reg_const[rn] = reg_const[sn];
                     reg_shift[rn] = reg_shift[sn];
                     reg_ext_from[rn] = if rn == sn { None } else { reg_ext_from[sn] };
+                    reg_r15_add[rn] = reg_r15_add[sn];
+                    reg_sym[rn] = reg_sym[sn];
                 } else if let Some((sreg, sh_s)) = rhs.split_once(" << ")
                     && let Some(sn) = parse_gpr_idx(sreg.trim())
                     && let Ok(sh) = sh_s.trim().parse::<u8>()
@@ -231,6 +313,8 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                     reg_const[rn] = None;
                     reg_shift[rn] = Some((sn, sh));
                     reg_ext_from[rn] = None;
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
                 } else if let Some((sreg, ext_w, ext_signed)) = parse_reg_ext_rhs(rhs)
                     && let Some(sn) = parse_gpr_idx(sreg)
                     && rn != sn
@@ -241,10 +325,17 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
                     reg_const[rn] = None;
                     reg_shift[rn] = None;
                     reg_ext_from[rn] = Some((sn, ext_w, ext_signed));
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
                 } else {
                     reg_const[rn] = None;
                     reg_shift[rn] = None;
                     reg_ext_from[rn] = None;
+                    reg_r15_add[rn] = None;
+                    reg_sym[rn] = None;
+                }
+                if rn == 15 {
+                    reg_r15_add = [None; 16];
                 }
                 for rs in &mut reg_shift {
                     if rs.is_some_and(|(s, _)| s == rn) {
@@ -264,18 +355,11 @@ fn peephole_const_reg_tracking(asm: &str) -> String {
         if let Some(lhs) = t.split_whitespace().next()
             && let Some(rn) = parse_gpr_idx(lhs)
         {
-            reg_const[rn] = None;
-            reg_shift[rn] = None;
-            reg_ext_from[rn] = None;
-            for rs in &mut reg_shift {
-                if rs.is_some_and(|(s, _)| s == rn) {
-                    *rs = None;
-                }
-            }
-            for re in &mut reg_ext_from {
-                if re.is_some_and(|(s, _, _)| s == rn) {
-                    *re = None;
-                }
+            invalidate_reg(rn, &mut reg_const, &mut reg_shift, &mut reg_ext_from);
+            reg_r15_add[rn] = None;
+            reg_sym[rn] = None;
+            if rn == 15 {
+                reg_r15_add = [None; 16];
             }
         }
         out.push(line);
@@ -337,6 +421,7 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
     let mut reg_ext: HashMap<String, (u8, bool)> = HashMap::new();
     let mut last_r14_imm: Option<u32> = None;
     let mut last_r14_store: Option<(u8, u32, String)> = None; // (width, off, src_reg)
+    let mut pred_depth = 0usize;
 
     let mut i = 0;
     while i < lines.len() {
@@ -348,6 +433,58 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
             private = fn_ssa_offs.get(name).unwrap_or(&no_private);
         }
 
+        // #537: Predicated blocks `if/ifs (...) { ... }` are straight-line conditional writes;
+        // preserve cached slots/loads for untouched registers instead of flushing the whole cache.
+        if (trimmed.starts_with("if ") || trimmed.starts_with("ifs ")) && trimmed.ends_with('{') {
+            pred_depth += 1;
+            prev_mov = None;
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        if trimmed == "}" {
+            pred_depth = pred_depth.saturating_sub(1);
+            prev_mov = None;
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        if pred_depth > 0 {
+            prev_mov = None;
+            if let Some((lhs, _)) = trimmed.split_once(" = ") {
+                let lhs = lhs.trim();
+                if is_gpr(lhs) {
+                    word_stores.retain(|_, v| v != lhs);
+                    subword_stores.retain(|_, v| v != lhs);
+                    reg_ext.remove(lhs);
+                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                        last_r14_store = None;
+                    }
+                    if lhs == "r14" {
+                        last_r14_imm = None;
+                    }
+                    if lhs == "r15" {
+                        word_stores.clear();
+                        subword_stores.clear();
+                        last_r14_store = None;
+                    }
+                } else {
+                    word_stores.clear();
+                    subword_stores.clear();
+                    last_r14_store = None;
+                }
+            } else {
+                word_stores.clear();
+                subword_stores.clear();
+                reg_ext.clear();
+                last_r14_imm = None;
+                last_r14_store = None;
+            }
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+
         // Labels, directives, calls, branches, or asm barriers clear per-BB tracking.
         if trimmed.is_empty()
             || trimmed.ends_with(':')
@@ -356,7 +493,6 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
             || trimmed.starts_with("goto ")
             || trimmed.starts_with("if ")
             || trimmed.starts_with("ifs ")
-            || trimmed == "}"
             || trimmed == "rts"
             || trimmed == "cli"
             || trimmed == "sti"
@@ -589,9 +725,14 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                 && is_gpr(rhs)
             {
                 word_stores.retain(|&wo, _| off + 4 <= wo || wo + 4 <= off);
-                subword_stores.retain(|&(_, so), _| off + 4 <= so || so + 2 <= off);
+                subword_stores.retain(|&(sw, so), _| off + 4 <= so || so + u32::from(sw) <= off);
                 word_stores.insert(off, rhs.to_string());
-                last_r14_store = None;
+                if last_r14_store
+                    .as_ref()
+                    .is_some_and(|&(sw, so, _)| !(off + 4 <= so || so + u32::from(sw) <= off))
+                {
+                    last_r14_store = None;
+                }
                 prev_mov = None;
                 out.push(lines[i].to_string());
                 i += 1;
@@ -606,74 +747,171 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                 if is_gpr(rhs) {
                     subword_stores.insert((w, off), rhs.to_string());
                 }
-                last_r14_store = None;
+                if last_r14_store.as_ref().is_some_and(|&(sw, so, _)| {
+                    !(off + u32::from(w) <= so || so + u32::from(sw) <= off)
+                }) {
+                    last_r14_store = None;
+                }
                 prev_mov = None;
                 out.push(lines[i].to_string());
                 i += 1;
                 continue;
             }
 
-            // Arbitrary non-r15 memory store conservatively invalidates word cache; it cannot
-            // alias a function-private SSA slot (#523).
+            // Arbitrary non-r15 memory store conservatively invalidates non-private cache entries;
+            // it cannot alias a function-private SSA slot (#523, #537).
             if lhs.starts_with('[') || lhs.starts_with("h[") || lhs.starts_with("b[") {
-                word_stores.clear();
+                word_stores.retain(|&wo, _| private.contains(&wo));
                 subword_stores.retain(|&(_, so), _| private.contains(&so));
-                last_r14_store = None;
+                if last_r14_store
+                    .as_ref()
+                    .is_some_and(|&(_, so, _)| !private.contains(&so))
+                {
+                    last_r14_store = None;
+                }
                 prev_mov = None;
                 out.push(lines[i].to_string());
                 i += 1;
                 continue;
             }
 
-            // 3b. Direct Uchiguri 32-bit reload: `rB = [r15+off]`
+            // 3b. Direct Uchiguri 32-bit reload: `rB = [r15+off]` (also caches loads, #537).
             if is_gpr(lhs)
                 && let Some(off) = parse_r15_imm_word(rhs)
-                && let Some(sreg) = word_stores.get(&off).cloned()
             {
-                if lhs == sreg {
+                if let Some(sreg) = word_stores.get(&off).cloned() {
+                    if lhs == sreg {
+                        i += 1;
+                        continue;
+                    }
+                    word_stores.retain(|_, v| v != lhs);
+                    subword_stores.retain(|_, v| v != lhs);
+                    word_stores.insert(off, lhs.to_string());
+                    propagate_reg_ext(&mut reg_ext, lhs, &sreg);
+                    if lhs == "r14" {
+                        last_r14_imm = None;
+                    }
+                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                        last_r14_store = None;
+                    }
+                    prev_mov = Some((lhs, ""));
+                    out.push(format!("\t{lhs} = {sreg}"));
                     i += 1;
                     continue;
                 }
                 word_stores.retain(|_, v| v != lhs);
                 subword_stores.retain(|_, v| v != lhs);
-                propagate_reg_ext(&mut reg_ext, lhs, &sreg);
+                word_stores.insert(off, lhs.to_string());
+                reg_ext.remove(lhs);
                 if lhs == "r14" {
                     last_r14_imm = None;
                 }
-                last_r14_store = None;
-                prev_mov = Some((lhs, ""));
-                out.push(format!("\t{lhs} = {sreg}"));
+                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                    last_r14_store = None;
+                }
+                prev_mov = None;
+                out.push(lines[i].to_string());
                 i += 1;
                 continue;
             }
 
-            // 3c (#474). Direct Uchiguri 8/16-bit reload forwarding:
-            // `b[r15+off] = rS; ...; rD = b[r15+off] (u)/(s)` -> `rD = rS.b0 (u)/(s)` (or `rD = rS` / drop!)
+            // 3c (#474, #537). Direct Uchiguri 8/16-bit reload forwarding + load caching:
             if is_gpr(lhs)
                 && let Some((w, off, signed)) = parse_r15_imm_subword_rhs_ext(rhs)
-                && let Some(sreg) = subword_stores.get(&(w, off)).cloned()
             {
+                if let Some(sreg) = subword_stores.get(&(w, off)).cloned() {
+                    word_stores.retain(|_, v| v != lhs);
+                    subword_stores.retain(|_, v| v != lhs);
+                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                        last_r14_store = None;
+                    }
+                    if lhs == "r14" {
+                        last_r14_imm = None;
+                    }
+                    if ext_already_satisfied(reg_ext.get(&sreg).copied(), w, signed) {
+                        if lhs != sreg {
+                            propagate_reg_ext(&mut reg_ext, lhs, &sreg);
+                            subword_stores.insert((w, off), lhs.to_string());
+                            prev_mov = Some((lhs, ""));
+                            out.push(format!("\t{lhs} = {sreg}"));
+                        }
+                    } else {
+                        let kind = if w == 1 { "b0" } else { "l" };
+                        let sfx = if signed { "(s)" } else { "(u)" };
+                        reg_ext.insert(lhs.to_string(), (w, signed));
+                        subword_stores.insert((w, off), lhs.to_string());
+                        prev_mov = None;
+                        out.push(format!("\t{lhs} = {sreg}.{kind} {sfx}"));
+                    }
+                    i += 1;
+                    continue;
+                }
                 word_stores.retain(|_, v| v != lhs);
                 subword_stores.retain(|_, v| v != lhs);
-                last_r14_store = None;
+                subword_stores.insert((w, off), lhs.to_string());
+                reg_ext.insert(lhs.to_string(), (w, signed));
                 if lhs == "r14" {
                     last_r14_imm = None;
                 }
-                if ext_already_satisfied(reg_ext.get(&sreg).copied(), w, signed) {
-                    if lhs != sreg {
-                        propagate_reg_ext(&mut reg_ext, lhs, &sreg);
-                        prev_mov = Some((lhs, ""));
-                        out.push(format!("\t{lhs} = {sreg}"));
-                    }
-                } else {
-                    let kind = if w == 1 { "b0" } else { "l" };
-                    let sfx = if signed { "(s)" } else { "(u)" };
-                    reg_ext.insert(lhs.to_string(), (w, signed));
-                    prev_mov = None;
-                    out.push(format!("\t{lhs} = {sreg}.{kind} {sfx}"));
+                if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == lhs) {
+                    last_r14_store = None;
                 }
+                prev_mov = None;
+                out.push(lines[i].to_string());
                 i += 1;
                 continue;
+            }
+
+            // 3d (#537). `rD = b/h/[r15+r14]` reload forwarding when `r14` already holds `off`:
+            if let Some(off) = last_r14_imm
+                && let Some((ld_dst, ld_w, ld_signed)) = parse_r15_r14_load(trimmed)
+            {
+                if ld_w == 4
+                    && let Some(sreg) = word_stores.get(&off).cloned()
+                {
+                    if ld_dst != sreg {
+                        word_stores.retain(|_, v| v != ld_dst);
+                        subword_stores.retain(|_, v| v != ld_dst);
+                        word_stores.insert(off, ld_dst.to_string());
+                        propagate_reg_ext(&mut reg_ext, ld_dst, &sreg);
+                        if ld_dst == "r14" {
+                            last_r14_imm = None;
+                        }
+                        if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == ld_dst) {
+                            last_r14_store = None;
+                        }
+                        out.push(format!("\t{ld_dst} = {sreg}"));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(ld_w, 1 | 2)
+                    && let Some(sreg) = subword_stores.get(&(ld_w, off)).cloned()
+                {
+                    word_stores.retain(|_, v| v != ld_dst);
+                    subword_stores.retain(|_, v| v != ld_dst);
+                    if ld_dst == "r14" {
+                        last_r14_imm = None;
+                    }
+                    if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == ld_dst) {
+                        last_r14_store = None;
+                    }
+                    if ext_already_satisfied(reg_ext.get(&sreg).copied(), ld_w, ld_signed) {
+                        if ld_dst != sreg {
+                            propagate_reg_ext(&mut reg_ext, ld_dst, &sreg);
+                            subword_stores.insert((ld_w, off), ld_dst.to_string());
+                            out.push(format!("\t{ld_dst} = {sreg}"));
+                        }
+                    } else {
+                        let kind = if ld_w == 1 { "b0" } else { "l" };
+                        let sfx = if ld_signed { "(s)" } else { "(u)" };
+                        reg_ext.insert(ld_dst.to_string(), (ld_w, ld_signed));
+                        subword_stores.insert((ld_w, off), ld_dst.to_string());
+                        out.push(format!("\t{ld_dst} = {sreg}.{kind} {sfx}"));
+                    }
+                    i += 1;
+                    continue;
+                }
             }
 
             // General register write `rD = ...`: invalidate cached entries using `rD`.
@@ -727,10 +965,15 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                 }
             } else {
                 // Memory RMW (`[rA+0] += rV`) or `sp += imm`: conservatively clear memory cache
-                // except function-private SSA slots, which no pointer can reach (#523).
-                word_stores.clear();
+                // except function-private SSA slots, which no pointer can reach (#523, #537).
+                word_stores.retain(|&wo, _| private.contains(&wo));
                 subword_stores.retain(|&(_, so), _| private.contains(&so));
-                last_r14_store = None;
+                if last_r14_store
+                    .as_ref()
+                    .is_some_and(|&(_, so, _)| !private.contains(&so))
+                {
+                    last_r14_store = None;
+                }
             }
         } else if trimmed.starts_with("r1_r0 >>>=") || trimmed.starts_with("r1_r0 >>=") {
             word_stores.retain(|_, v| v != "r0" && v != "r1");

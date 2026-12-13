@@ -506,8 +506,8 @@ __aun_fn_0_floor:
         "#528: must not forward overwritten r0 into select condition:\n{out}"
     );
     assert!(
-        out.contains("r2 = b[r15+173] (u)"),
-        "#528: must reload spilled flag from b[r15+173]:\n{out}"
+        out.contains("r2 = b[r15+173] (u)") || out.contains("r2 = r14.b0 (u)"),
+        "#528: must reload spilled flag from b[r15+173] or forward live r14:\n{out}"
     );
 
     // #528 follow-up 1: `r14 = imm` overwrites `r14` and must invalidate cached stores from `r14`.
@@ -535,6 +535,7 @@ __aun_fn_0_r14_imm:
 \tr14 = 0
 \tr14 = 300
 \tr2 = [r15+r14]
+\tr3 = 9
 \tr14 = 300
 \tr4 = [r15+r14]
 \trts
@@ -547,5 +548,52 @@ __aun_fn_0_r14_imm:
     assert!(
         before_load.ends_with("r14 = 300"),
         "#528: eliding an earlier `r14 = 300` must not drop the later `r14 = 300`:\n{out_imm}"
+    );
+}
+
+#[test]
+fn issue537_caches_loads_preserves_predicated_consts_and_retains_private_slots() {
+    let asm = "\
+__aun_fn_0_reload:
+.L_f0_bb0:
+\tr1 = [r15+428]
+\tr2 = r3 - r1
+\tr1 = [r15+428]
+\tr0 = r15 + 232
+\tr4 = h[r0+r2<<1] (s)
+\th[r5+0] = r4
+\tr0 = r15 + 232
+\tr6 = [r15+428]
+\tr1 = 0
+\tifs (r4 < r1) {
+\t\tr4 = r6
+\t}
+\tr1 = 0
+\tifs (r2 < r1) {
+\t\tr2 = r6
+\t}
+\tr0 = r4 + r2
+\trts
+";
+    let offs = HashMap::from([("__aun_fn_0_reload".to_string(), HashSet::from([428u32]))]);
+    let out = peephole_pi32v2(asm, &offs);
+    // `[r15+428]` loaded once only (second `r1 = [r15+428]` dropped, `r6 = [r15+428]` forwarded
+    // across non-r15 store `h[r5+0] = r4` because 428 is private).
+    assert_eq!(
+        out.matches("[r15+428]").count(),
+        1,
+        "#537: expected [r15+428] to be loaded only once:\n{out}"
+    );
+    // `r0 = r15 + 232` computed once only.
+    assert_eq!(
+        out.matches("r15 + 232").count(),
+        1,
+        "#537: expected `r15 + 232` to be computed only once:\n{out}"
+    );
+    // `r1 = 0` survives predicated `ifs (r4 < r1) { r4 = r6 }` and is emitted once only.
+    assert_eq!(
+        out.matches("r1 = 0").count(),
+        1,
+        "#537: expected `r1 = 0` to survive predicated block:\n{out}"
     );
 }

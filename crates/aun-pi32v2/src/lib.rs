@@ -24,6 +24,7 @@ mod const_div;
 pub mod header;
 pub mod layout;
 mod peephole;
+mod phi_copy;
 mod regalloc;
 mod select_fuse;
 

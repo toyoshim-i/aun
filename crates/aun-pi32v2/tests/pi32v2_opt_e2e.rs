@@ -1228,3 +1228,455 @@ fn issue538_constant_div_rem_lowers_to_mulhi_bit_exact() {
         assert_eq!(got_7, exp_7, "unsigned_add_ind_div_rem({ux})");
     }
 }
+
+#[test]
+fn issue537_osc_fm_r16_and_osc_run_wrap_hot_loops() {
+    let src = r#"
+static mut PCM16: [i16; 256];
+static mut PCM8: [i8; 256];
+static mut PREV_Y: [i16; 32];
+static mut VOICE_OSC: [i16; 64];
+
+pub fn init_osc_tables() {
+    for i in 0u32..256u32 {
+        let v: i32 = (((i as i32) *% 251i32) -% 32000i32);
+        PCM16[i] = v as i16;
+        PCM8[i] = ((i as i32) -% 128i32) as i8;
+    }
+    for i in 0u32..32u32 {
+        PREV_Y[i] = (((i as i32) -% 16i32) *% 180i32) as i16;
+    }
+}
+
+#[inline(never)]
+fn slow_fm_tap(base: u32, idx: i32, m: i32, l: i32) -> i32 {
+    let mut k: i32 = idx -% m;
+    while k < 0i32 {
+        k = k +% l;
+    }
+    while k >= l {
+        k = k -% l;
+    }
+    PCM16[(base +% ((m +% k) as u32)) & 255u32] as i32
+}
+
+#[hot]
+pub fn osc_fm_r16(
+    v_off: u32,
+    pcm_base: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    m: i32,
+    l: i32,
+    stop_at: u32,
+) -> i32 {
+    let mut p: u32 = pos_hi_in;
+    let mut lo: u32 = pos_lo_in;
+    let l2: i32 = m +% l;
+    let mut acc: i32 = 0i32;
+    for n in 0u32..32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let fm_lo: u32 = (fm_i as u32) << 29u32;
+        let fm_hi: i32 = fm_i >> 3i32;
+        let m_lo: u32 = lo +% fm_lo;
+        let mc: i32 = if m_lo < lo { 1i32 } else { 0i32 };
+        let mut j0: i32 = (p as i32) +% fm_hi +% mc;
+        if j0 < m {
+            j0 = j0 +% l;
+        } else if j0 >= l2 {
+            j0 = j0 -% l;
+        }
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if j0 >= m && j0 < l2 {
+            let mut ia: i32 = j0 -% 1i32;
+            if ia < m { ia = ia +% l; }
+            let ib: i32 = j0;
+            let mut ic: i32 = j0 +% 1i32;
+            if ic >= l2 { ic = ic -% l; }
+            let mut id: i32 = j0 +% 2i32;
+            if id >= l2 { id = id -% l; }
+            a = PCM16[pcm_base +% (ia as u32)] as i32;
+            b = PCM16[pcm_base +% (ib as u32)] as i32;
+            c = PCM16[pcm_base +% (ic as u32)] as i32;
+            d = PCM16[pcm_base +% (id as u32)] as i32;
+        } else {
+            a = slow_fm_tap(pcm_base, j0 -% 1i32, m, l);
+            b = slow_fm_tap(pcm_base, j0, m, l);
+            c = slow_fm_tap(pcm_base, j0 +% 1i32, m, l);
+            d = slow_fm_tap(pcm_base, j0 +% 2i32, m, l);
+        }
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = (c3 *% t) >> 15i32;
+        let u1: i32 = ((u0 +% c2) *% t) >> 15i32;
+        let out_s: i32 = b +% (((u1 +% c1) *% t) >> 16i32);
+        let sat: i16 = out_s as| i16;
+        VOICE_OSC[v_off +% n] = sat;
+        acc = acc +% (sat as i32);
+        let lo1: u32 = lo +% inc_lo;
+        let carry: u32 = if lo1 < lo { 1u32 } else { 0u32 };
+        let mut p1: u32 = p +% step +% carry;
+        if p1 >= stop_at {
+            p1 = p1 -% (l as u32);
+        }
+        lo = lo1;
+        p = p1;
+    }
+    acc
+}
+
+fn loop_tap(
+    pcm_base: u32,
+    idx: i32,
+    m: i32,
+    l: i32,
+    l2: i32,
+    is_pp: bool,
+    is_16: bool,
+) -> i32 {
+    let mut k: i32 = idx -% m;
+    if k < 0i32 {
+        k = k +% l2;
+    } else if k >= l2 {
+        k = k -% l2;
+    }
+    let pos: i32 = if is_pp && k >= l {
+        l2 -% 1i32 -% k
+    } else {
+        k
+    };
+    let adr: u32 = pcm_base +% ((m +% pos) as u32);
+    if is_16 {
+        PCM16[adr] as i32
+    } else {
+        (PCM8[adr] as i32) << 8i32
+    }
+}
+
+#[hot]
+pub fn osc_run_wrap(
+    v_off: u32,
+    pcm_base: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    m: i32,
+    l: i32,
+    l2: i32,
+    is_pp: bool,
+    is_16: bool,
+) -> i32 {
+    let mut p: u32 = pos_hi_in;
+    let mut lo: u32 = pos_lo_in;
+    let mut acc: i32 = 0i32;
+    for n in 0u32..32u32 {
+        let j0: i32 = p as i32;
+        let t: i32 = (lo >> 17u32) as i32;
+        let a: i32 = loop_tap(pcm_base, j0 -% 1i32, m, l, l2, is_pp, is_16);
+        let b: i32 = loop_tap(pcm_base, j0, m, l, l2, is_pp, is_16);
+        let c: i32 = loop_tap(pcm_base, j0 +% 1i32, m, l, l2, is_pp, is_16);
+        let d: i32 = loop_tap(pcm_base, j0 +% 2i32, m, l, l2, is_pp, is_16);
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = (c3 *% t) >> 15i32;
+        let u1: i32 = ((u0 +% c2) *% t) >> 15i32;
+        let out_s: i32 = b +% (((u1 +% c1) *% t) >> 16i32);
+        let sat: i16 = out_s as| i16;
+        VOICE_OSC[v_off +% n] = sat;
+        acc = acc +% (sat as i32);
+        let lo1: u32 = lo +% inc_lo;
+        let carry: u32 = if lo1 < lo { 1u32 } else { 0u32 };
+        let mut p1: u32 = p +% step +% carry;
+        let end_p: u32 = (m +% l2) as u32;
+        if p1 >= end_p {
+            p1 = p1 -% (l2 as u32);
+        }
+        lo = lo1;
+        p = p1;
+    }
+    acc
+}
+"#;
+
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let fn_body = |name: &str| -> String {
+        let marker = format!("_{name}:");
+        let start = asm.find(&marker).expect(name);
+        let rest = &asm[start..];
+        let end = rest.find("\n\t.size\t").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let fm_asm = fn_body("osc_fm_r16");
+    let wrap_asm = fn_body("osc_run_wrap");
+
+    // #537 structural checks:
+    // 1. Neither function emits branching `.L_sel_fl_` selects (all lowered via predicated ops).
+    assert!(
+        !fm_asm.contains(".L_sel_fl_") && !wrap_asm.contains(".L_sel_fl_"),
+        "#537: expected zero branching `.L_sel_fl_` selects:\n{fm_asm}\n{wrap_asm}"
+    );
+    // 2. `osc_run_wrap` unswitches cleanly into all 4 `(is_pp, is_16)` specialized loops.
+    let wrap_backedges = wrap_asm
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("if (") && t.contains("< 32) goto .L_f")
+        })
+        .count();
+    assert_eq!(
+        wrap_backedges, 4,
+        "#537: expected 4 specialized `(is_pp, is_16)` loops in osc_run_wrap, got {wrap_backedges}:\n{wrap_asm}"
+    );
+    // 3. `osc_fm_r16` rematerializes `&PCM16` once (not 4 reloads) and avoids spilling taps
+    //    on the inline 4-tap path (4 halfword loads in `.L_f2_bb14` with zero `[r15+` stores).
+    let fm_inline_has_zero_tap_spills = fm_asm.split("\n.L_").any(|blk| {
+        let h_loads = blk
+            .lines()
+            .filter(|l| l.trim().contains("= h[") && l.trim().contains("<<1] (s)"))
+            .count();
+        let frame_stores = blk
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                t.starts_with("[r15+") || t.starts_with("h[r15+") || t.starts_with("b[r15+")
+            })
+            .count();
+        h_loads == 4 && frame_stores == 0
+    });
+    assert!(
+        fm_inline_has_zero_tap_spills,
+        "#537: expected osc_fm_r16 inline 4-tap block to have zero [r15+] stores:\n{fm_asm}"
+    );
+
+    // Reference Rust models for bit-exact VM parity.
+    let pcm16: [i16; 256] = std::array::from_fn(|i| ((i as i32 * 251) - 32000) as i16);
+    let pcm8: [i8; 256] = std::array::from_fn(|i| (i as i32 - 128) as i8);
+    let prev_y: [i16; 32] = std::array::from_fn(|i| ((i as i32 - 16) * 180) as i16);
+    let ref_slow_fm_tap = |base: u32, idx: i32, m: i32, l: i32| -> i32 {
+        let mut k = idx.wrapping_sub(m);
+        while k < 0 {
+            k = k.wrapping_add(l);
+        }
+        while k >= l {
+            k = k.wrapping_sub(l);
+        }
+        pcm16[(base.wrapping_add((m.wrapping_add(k)) as u32) & 255) as usize] as i32
+    };
+    let ref_osc_fm_r16 = |pcm_base: u32,
+                          pos_hi_in: u32,
+                          pos_lo_in: u32,
+                          step: u32,
+                          inc_lo: u32,
+                          m: i32,
+                          l: i32,
+                          stop_at: u32|
+     -> i32 {
+        let mut p = pos_hi_in;
+        let mut lo = pos_lo_in;
+        let l2 = m.wrapping_add(l);
+        let mut acc = 0i32;
+        for &fm_s in &prev_y {
+            let fm_i = fm_s as i32;
+            let fm_lo = (fm_i as u32) << 29;
+            let fm_hi = fm_i >> 3;
+            let m_lo = lo.wrapping_add(fm_lo);
+            let mc = if m_lo < lo { 1i32 } else { 0i32 };
+            let mut j0 = (p as i32).wrapping_add(fm_hi).wrapping_add(mc);
+            if j0 < m {
+                j0 = j0.wrapping_add(l);
+            } else if j0 >= l2 {
+                j0 = j0.wrapping_sub(l);
+            }
+            let t = (m_lo >> 17) as i32;
+            let (a, b, c, d) = if j0 >= m && j0 < l2 {
+                let mut ia = j0.wrapping_sub(1);
+                if ia < m {
+                    ia = ia.wrapping_add(l);
+                }
+                let ib = j0;
+                let mut ic = j0.wrapping_add(1);
+                if ic >= l2 {
+                    ic = ic.wrapping_sub(l);
+                }
+                let mut id = j0.wrapping_add(2);
+                if id >= l2 {
+                    id = id.wrapping_sub(l);
+                }
+                (
+                    pcm16[pcm_base.wrapping_add(ia as u32) as usize] as i32,
+                    pcm16[pcm_base.wrapping_add(ib as u32) as usize] as i32,
+                    pcm16[pcm_base.wrapping_add(ic as u32) as usize] as i32,
+                    pcm16[pcm_base.wrapping_add(id as u32) as usize] as i32,
+                )
+            } else {
+                (
+                    ref_slow_fm_tap(pcm_base, j0.wrapping_sub(1), m, l),
+                    ref_slow_fm_tap(pcm_base, j0, m, l),
+                    ref_slow_fm_tap(pcm_base, j0.wrapping_add(1), m, l),
+                    ref_slow_fm_tap(pcm_base, j0.wrapping_add(2), m, l),
+                )
+            };
+            let c1 = c.wrapping_sub(a);
+            let c2 = a
+                .wrapping_mul(2)
+                .wrapping_sub(b.wrapping_mul(5))
+                .wrapping_add(c.wrapping_mul(4))
+                .wrapping_sub(d);
+            let c3 = d
+                .wrapping_sub(a)
+                .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+            let u0 = c3.wrapping_mul(t) >> 15;
+            let u1 = u0.wrapping_add(c2).wrapping_mul(t) >> 15;
+            let out_s = b.wrapping_add(u1.wrapping_add(c1).wrapping_mul(t) >> 16);
+            let sat = out_s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            acc = acc.wrapping_add(sat as i32);
+            let lo1 = lo.wrapping_add(inc_lo);
+            let carry = u32::from(lo1 < lo);
+            let mut p1 = p.wrapping_add(step).wrapping_add(carry);
+            if p1 >= stop_at {
+                p1 = p1.wrapping_sub(l as u32);
+            }
+            lo = lo1;
+            p = p1;
+        }
+        acc
+    };
+    let ref_loop_tap =
+        |pcm_base: u32, idx: i32, m: i32, l: i32, l2: i32, is_pp: bool, is_16: bool| -> i32 {
+            let mut k = idx.wrapping_sub(m);
+            if k < 0 {
+                k = k.wrapping_add(l2);
+            } else if k >= l2 {
+                k = k.wrapping_sub(l2);
+            }
+            let pos = if is_pp && k >= l {
+                l2.wrapping_sub(1).wrapping_sub(k)
+            } else {
+                k
+            };
+            let adr = pcm_base.wrapping_add(m.wrapping_add(pos) as u32) as usize;
+            if is_16 {
+                pcm16[adr] as i32
+            } else {
+                (pcm8[adr] as i32) << 8
+            }
+        };
+    let ref_osc_run_wrap = |pcm_base: u32,
+                            pos_hi_in: u32,
+                            pos_lo_in: u32,
+                            step: u32,
+                            inc_lo: u32,
+                            m: i32,
+                            l: i32,
+                            l2: i32,
+                            is_pp: bool,
+                            is_16: bool|
+     -> i32 {
+        let mut p = pos_hi_in;
+        let mut lo = pos_lo_in;
+        let mut acc = 0i32;
+        for _ in 0..32usize {
+            let j0 = p as i32;
+            let t = (lo >> 17) as i32;
+            let a = ref_loop_tap(pcm_base, j0.wrapping_sub(1), m, l, l2, is_pp, is_16);
+            let b = ref_loop_tap(pcm_base, j0, m, l, l2, is_pp, is_16);
+            let c = ref_loop_tap(pcm_base, j0.wrapping_add(1), m, l, l2, is_pp, is_16);
+            let d = ref_loop_tap(pcm_base, j0.wrapping_add(2), m, l, l2, is_pp, is_16);
+            let c1 = c.wrapping_sub(a);
+            let c2 = a
+                .wrapping_mul(2)
+                .wrapping_sub(b.wrapping_mul(5))
+                .wrapping_add(c.wrapping_mul(4))
+                .wrapping_sub(d);
+            let c3 = d
+                .wrapping_sub(a)
+                .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+            let u0 = c3.wrapping_mul(t) >> 15;
+            let u1 = u0.wrapping_add(c2).wrapping_mul(t) >> 15;
+            let out_s = b.wrapping_add(u1.wrapping_add(c1).wrapping_mul(t) >> 16);
+            let sat = out_s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            acc = acc.wrapping_add(sat as i32);
+            let lo1 = lo.wrapping_add(inc_lo);
+            let carry = u32::from(lo1 < lo);
+            let mut p1 = p.wrapping_add(step).wrapping_add(carry);
+            let end_p = m.wrapping_add(l2) as u32;
+            if p1 >= end_p {
+                p1 = p1.wrapping_sub(l2 as u32);
+            }
+            lo = lo1;
+            p = p1;
+        }
+        acc
+    };
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("init_osc_tables", &[ctx]);
+
+    // 1. `osc_fm_r16` with both boundary slow-path wraps and inline fast-path samples.
+    let exp_fm = ref_osc_fm_r16(8, 40, 0x3000_0000, 1, 0x4000_0000, 20, 80, 100);
+    let r_fm = vm.call(
+        "osc_fm_r16",
+        &[ctx, 0, 8, 40, 0x3000_0000, 1, 0x4000_0000, 20, 80, 100],
+    ) as i32;
+    assert_eq!(r_fm, exp_fm, "osc_fm_r16 bit-exact parity");
+    assert!(
+        vm.last_r15_accesses <= 560,
+        "#537: expected reduced [r15+] accesses in osc_fm_r16, got {}",
+        vm.last_r15_accesses
+    );
+
+    // 2. `osc_run_wrap` across all 4 `(is_pp, is_16)` configurations (bit-exact + bounded cost).
+    for (is_pp, is_16) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
+        let l2 = if is_pp != 0 { 160 } else { 80 };
+        let exp_wrap = ref_osc_run_wrap(
+            8,
+            95,
+            0x3000_0000,
+            1,
+            0x4000_0000,
+            20,
+            80,
+            l2,
+            is_pp != 0,
+            is_16 != 0,
+        );
+        let r_wrap = vm.call(
+            "osc_run_wrap",
+            &[
+                ctx,
+                0,
+                8,
+                95,
+                0x3000_0000,
+                1,
+                0x4000_0000,
+                20,
+                80,
+                l2 as u32,
+                is_pp,
+                is_16,
+            ],
+        ) as i32;
+        assert_eq!(
+            r_wrap, exp_wrap,
+            "osc_run_wrap(pp={is_pp}, 16={is_16}) bit-exact parity"
+        );
+        assert!(
+            vm.last_r15_accesses <= 640,
+            "#537: expected reduced [r15+] accesses in osc_run_wrap(pp={is_pp}, 16={is_16}), got {}",
+            vm.last_r15_accesses
+        );
+    }
+}

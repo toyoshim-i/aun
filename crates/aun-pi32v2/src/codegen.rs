@@ -189,6 +189,10 @@ pub(crate) struct CodegenPi32v2<'a> {
     /// Narrow slots whose every `LoadLocal`/`StoreLocal` uses the declared type, so a
     /// register holding the slot always stays extended to that type (#523).
     cur_canon_slots: std::collections::HashSet<SlotId>,
+    /// 1-cycle rematerializable address values (`r15 + off` / ROM symbol) when spilled (#537).
+    cur_remat_addrs: HashMap<ValueId, crate::regalloc::RematAddr>,
+    /// Spilled `LoadLocal` / same-width 4-byte `Cast` values aliasing immutable param slots (#537).
+    cur_slot_aliases: HashMap<ValueId, (SlotId, u16, bool)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -227,6 +231,8 @@ impl<'a> CodegenPi32v2<'a> {
             cur_hoisted_consts: std::collections::HashSet::new(),
             cur_val_ext: HashMap::new(),
             cur_canon_slots: std::collections::HashSet::new(),
+            cur_remat_addrs: HashMap::new(),
+            cur_slot_aliases: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
             cur_num_callee_regs: 0,
@@ -248,7 +254,7 @@ impl<'a> CodegenPi32v2<'a> {
         self.layout.slot_offs[fid as usize][slot as usize]
     }
 
-    fn val_off(&self, fid: u32, vid: ValueId) -> u32 {
+    pub(crate) fn val_off(&self, fid: u32, vid: ValueId) -> u32 {
         self.layout.val_offs[&(fid, vid)]
     }
 
@@ -384,17 +390,17 @@ impl<'a> CodegenPi32v2<'a> {
     }
 
     /// Loads from the Uchiguri state frame (`r15 + off`).
-    fn emit_load_state(&mut self, dst: u8, off: u32, sz: u16, signed: bool) {
+    pub(crate) fn emit_load_state(&mut self, dst: u8, off: u32, sz: u16, signed: bool) {
         self.emit_load_mem(dst, 15, off, sz, signed, 14);
     }
 
     /// Stores into the Uchiguri state frame (`r15 + off`).
-    fn emit_store_state(&mut self, src: u8, off: u32, sz: u16) {
+    pub(crate) fn emit_store_state(&mut self, src: u8, off: u32, sz: u16) {
         self.emit_store_mem(src, 15, off, sz, 14);
     }
 
     /// Copies `len` bytes inside the Uchiguri state frame from `src_off` to `dst_off`.
-    fn emit_copy_state(&mut self, dst_off: u32, src_off: u32, len: u16) {
+    pub(crate) fn emit_copy_state(&mut self, dst_off: u32, src_off: u32, len: u16) {
         if len == 0 || dst_off == src_off {
             return;
         }
@@ -459,6 +465,23 @@ impl<'a> CodegenPi32v2<'a> {
             }
             return;
         }
+        if let Some(&remat) = self.cur_remat_addrs.get(&vid) {
+            match remat {
+                crate::regalloc::RematAddr::RamOff(off) => {
+                    self.emit_add_imm(dst, 15, off, 14);
+                }
+                crate::regalloc::RematAddr::RomSym(idx) => {
+                    let _ = writeln!(self.asm, "\tr{dst} = __aun_ro_{idx}");
+                }
+            }
+            return;
+        }
+        if let Some(&(slot, a_sz, _)) = self.cur_slot_aliases.get(&vid)
+            && sz == a_sz
+        {
+            self.emit_load_slot(dst, fid, slot, sz, signed);
+            return;
+        }
         let off = self.val_off(fid, vid);
         self.emit_load_state(dst, off, sz, signed);
     }
@@ -487,6 +510,13 @@ impl<'a> CodegenPi32v2<'a> {
     ) -> u8 {
         if let Some(&reg) = self.cur_val_regs.get(&vid)
             && (sz == 4 || self.cur_val_ext.get(&vid).copied() == Some((sz, signed)))
+        {
+            return reg;
+        }
+        if let Some(&(slot, a_sz, a_signed)) = self.cur_slot_aliases.get(&vid)
+            && sz == a_sz
+            && let Some(&reg) = self.cur_slot_regs.get(&slot)
+            && (sz == 4 || (self.cur_canon_slots.contains(&slot) && a_signed == signed))
         {
             return reg;
         }
@@ -894,6 +924,15 @@ impl<'a> CodegenPi32v2<'a> {
             &self.cur_slot_regs,
             &self.cur_val_regs,
         );
+        let (remat_addrs, slot_aliases) = crate::regalloc::collect_remat_and_aliases(
+            self.program,
+            self.layout,
+            fid,
+            f,
+            &self.cur_slot_regs,
+        );
+        self.cur_remat_addrs = remat_addrs;
+        self.cur_slot_aliases = slot_aliases;
         self.cur_hoisted_consts = hoisted_vids;
         max_saved_reg = max_saved_reg
             .max(intra_max_callee)
@@ -1301,54 +1340,6 @@ impl<'a> CodegenPi32v2<'a> {
         Ok(())
     }
 
-    fn emit_phi_copies_for_edge(
-        &mut self,
-        fid: u32,
-        from: BlockId,
-        to: BlockId,
-        phi_copies: &PhiCopyMap,
-    ) {
-        let Some(copies) = phi_copies.get(&(from, to)) else {
-            return;
-        };
-        if copies.is_empty() {
-            return;
-        }
-        // Snapshot all incoming sources into Uchiguri slots first if there could be register cycles,
-        // or copy directly when safe. Copying to destination Uchiguri/reg via temp r0 is simple;
-        // for multi-phi edges with register-allocated phis, stage through stack/temp to avoid cycles.
-        if copies.len() == 1 {
-            let (dst, src, sz) = copies[0];
-            if matches!(sz, 1 | 2 | 4) {
-                self.emit_load_val(0, fid, src, sz, false);
-                self.emit_store_val(0, fid, dst, sz);
-            } else {
-                let d_off = self.val_off(fid, dst);
-                let s_off = self.val_off(fid, src);
-                self.emit_copy_state(d_off, s_off, sz);
-            }
-            return;
-        }
-        // Stage all sources into their Uchiguri backing slots (for reg-allocated dsts, save to dst's
-        // Uchiguri slot first, then reload all reg-allocated dsts) — completely cycle-free!
-        for &(dst, src, sz) in copies {
-            let d_off = self.val_off(fid, dst);
-            if matches!(sz, 1 | 2 | 4) {
-                self.emit_load_val(0, fid, src, sz, false);
-                self.emit_store_state(0, d_off, sz);
-            } else {
-                let s_off = self.val_off(fid, src);
-                self.emit_copy_state(d_off, s_off, sz);
-            }
-        }
-        for &(dst, _src, sz) in copies {
-            if let Some(&reg) = self.cur_val_regs.get(&dst) {
-                let d_off = self.val_off(fid, dst);
-                self.emit_load_state(reg, d_off, sz, false);
-            }
-        }
-    }
-
     fn emit_terminator(
         &mut self,
         fid: u32,
@@ -1496,6 +1487,9 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_store_val(0, fid, *dst, sz);
             }
             IrInst::LoadLocal { dst, slot, ty } => {
+                if !self.cur_val_regs.contains_key(dst) && self.cur_slot_aliases.contains_key(dst) {
+                    return Ok(());
+                }
                 let sz = type_size(self.program, ty);
                 if matches!(sz, 1 | 2 | 4) {
                     let dr = self.dst_reg_or(*dst, 0);
@@ -1510,8 +1504,12 @@ impl<'a> CodegenPi32v2<'a> {
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
                 if matches!(sz, 1 | 2 | 4) {
-                    let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
-                    self.emit_store_slot(vr, fid, *slot, sz);
+                    if let Some(&sreg) = self.cur_slot_regs.get(slot) {
+                        self.emit_load_val(sreg, fid, *val, sz, is_signed_ty(ty));
+                    } else {
+                        let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
+                        self.emit_store_slot(vr, fid, *slot, sz);
+                    }
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
                     let d_off = self.slot_off(fid, *slot);
@@ -1519,20 +1517,28 @@ impl<'a> CodegenPi32v2<'a> {
                 }
             }
             IrInst::AddrLocal { dst, slot } => {
+                if !self.cur_val_regs.contains_key(dst) && self.cur_remat_addrs.contains_key(dst) {
+                    return Ok(());
+                }
                 let off = self.slot_off(fid, *slot);
-                self.emit_add_imm(0, 15, off, 1);
-                self.emit_store_val(0, fid, *dst, 4);
+                let dr = self.dst_reg_or(*dst, 0);
+                self.emit_add_imm(dr, 15, off, 1);
+                self.finish_dst(dr, fid, *dst, 4);
             }
             IrInst::AddrGlobal { dst, global } => {
+                if !self.cur_val_regs.contains_key(dst) && self.cur_remat_addrs.contains_key(dst) {
+                    return Ok(());
+                }
+                let dr = self.dst_reg_or(*dst, 0);
                 match self.layout.global_locs[&(*global as usize)] {
                     GlobalLoc::Ram(off) => {
-                        self.emit_add_imm(0, 15, off, 1);
+                        self.emit_add_imm(dr, 15, off, 1);
                     }
                     GlobalLoc::Rom(idx) => {
-                        let _ = writeln!(self.asm, "\tr0 = __aun_ro_{idx}");
+                        let _ = writeln!(self.asm, "\tr{dr} = __aun_ro_{idx}");
                     }
                 }
-                self.emit_store_val(0, fid, *dst, 4);
+                self.finish_dst(dr, fid, *dst, 4);
             }
             IrInst::AddrFn { dst, target } => {
                 match target {
@@ -1680,6 +1686,9 @@ impl<'a> CodegenPi32v2<'a> {
                 from_ty,
                 to_ty,
             } => {
+                if !self.cur_val_regs.contains_key(dst) && self.cur_slot_aliases.contains_key(dst) {
+                    return Ok(());
+                }
                 let from_sz = type_size(self.program, from_ty);
                 let to_sz = type_size(self.program, to_ty);
                 let from_signed = is_signed_ty(from_ty);
@@ -2038,25 +2047,7 @@ impl<'a> CodegenPi32v2<'a> {
                 false_val,
                 ty,
             } => {
-                let sz = type_size(self.program, ty);
-                let signed = is_signed_ty(ty);
-                let false_lbl = self.fresh_lbl("sel_fl");
-                let done_lbl = self.fresh_lbl("sel_dn");
-                let dr = self.dst_reg_or(*dst, 0);
-                let cr = self.load_val_or_reg(2, fid, *cond, 1, false);
-                let _ = writeln!(self.asm, "\tif (r{cr} == 0) goto {false_lbl}");
-                let tr = self.load_val_or_reg(0, fid, *true_val, sz, signed);
-                if dr != tr {
-                    let _ = writeln!(self.asm, "\tr{dr} = r{tr}");
-                }
-                let _ = writeln!(self.asm, "\tgoto {done_lbl}");
-                let _ = writeln!(self.asm, "{false_lbl}:");
-                let fr = self.load_val_or_reg(1, fid, *false_val, sz, signed);
-                if dr != fr {
-                    let _ = writeln!(self.asm, "\tr{dr} = r{fr}");
-                }
-                let _ = writeln!(self.asm, "{done_lbl}:");
-                self.finish_dst(dr, fid, *dst, sz);
+                self.emit_predicated_select(fid, *dst, *cond, *true_val, *false_val, ty);
             }
             IrInst::Panic { .. } => {
                 let trap = self.fresh_lbl("panic");

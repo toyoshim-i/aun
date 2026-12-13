@@ -925,7 +925,18 @@ impl CodegenPi32v2<'_> {
                 }
             };
 
-        if dr != lr && dr != rr && Some(dr) != tr {
+        // #537: In-place zero-move fast paths when `dr` already holds one arm (`dr == fr` or
+        // `dr == tr`). Even if `dr == lr` or `dr == rr`, `dr` is only written *inside* the
+        // predicated block after the condition is evaluated, avoiding `r14` staging completely.
+        if Some(dr) == fr && Some(dr) != tr {
+            let _ = writeln!(self.asm, "\t{kw} (r{lr} {pos_op} r{rr}) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, tr, t_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else if Some(dr) == tr && Some(dr) != fr {
+            let _ = writeln!(self.asm, "\t{kw} (r{lr} {inv_op} r{rr}) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, fr, f_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else if dr != lr && dr != rr && Some(dr) != tr {
             emit_assign(&mut self.asm, "\t", dr, fr, f_imm);
             let _ = writeln!(self.asm, "\t{kw} (r{lr} {pos_op} r{rr}) {{");
             emit_assign(&mut self.asm, "\t\t", dr, tr, t_imm);
@@ -944,6 +955,84 @@ impl CodegenPi32v2<'_> {
         }
         self.finish_dst(dr, fid, sel_dst, sel_sz);
         ii + 1
+    }
+
+    /// 0-branch predicated lowering for general (non-fused) scalar `IrInst::Select` (#537):
+    /// `rD = rF; if (rC != 0) { rD = rT }` (with in-place fast paths when `dr == fr` or `tr`).
+    pub(crate) fn emit_predicated_select(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        cond: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+        ty: &IrType,
+    ) {
+        let sz = type_size(self.program, ty);
+        let signed = is_signed_ty(ty);
+        let dr = self.dst_reg_or(dst, 0);
+        let cr = self.load_val_or_reg(2, fid, cond, 1, false);
+
+        let t_imm = self
+            .const_val_ext(true_val, sz, signed)
+            .filter(|&c| c <= 15);
+        let tr = if t_imm.is_some() {
+            None
+        } else {
+            let t_scratch = if cr == 0 { 1 } else { 0 };
+            Some(self.load_val_or_reg(t_scratch, fid, true_val, sz, signed))
+        };
+
+        let f_imm = self
+            .const_val_ext(false_val, sz, signed)
+            .filter(|&c| c <= 15);
+        let fr = if f_imm.is_some() {
+            None
+        } else {
+            let f_scratch = [1u8, 0, 14]
+                .into_iter()
+                .find(|&r| r != cr && Some(r) != tr)
+                .unwrap_or(14);
+            Some(self.load_val_or_reg(f_scratch, fid, false_val, sz, signed))
+        };
+
+        let emit_assign =
+            |asm: &mut String, indent: &str, d: u8, reg: Option<u8>, imm: Option<u32>| {
+                if let Some(r) = reg {
+                    if d != r {
+                        let _ = writeln!(asm, "{indent}r{d} = r{r}");
+                    }
+                } else if let Some(c) = imm {
+                    let _ = writeln!(asm, "{indent}r{d} = {c}");
+                }
+            };
+
+        if Some(dr) == fr && Some(dr) != tr {
+            let _ = writeln!(self.asm, "\tif (r{cr} != 0) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, tr, t_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else if Some(dr) == tr && Some(dr) != fr {
+            let _ = writeln!(self.asm, "\tif (r{cr} == 0) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, fr, f_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else if dr != cr && Some(dr) != tr {
+            emit_assign(&mut self.asm, "\t", dr, fr, f_imm);
+            let _ = writeln!(self.asm, "\tif (r{cr} != 0) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, tr, t_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else if dr != cr && Some(dr) != fr {
+            emit_assign(&mut self.asm, "\t", dr, tr, t_imm);
+            let _ = writeln!(self.asm, "\tif (r{cr} == 0) {{");
+            emit_assign(&mut self.asm, "\t\t", dr, fr, f_imm);
+            let _ = writeln!(self.asm, "\t}}");
+        } else {
+            emit_assign(&mut self.asm, "\t", 14, fr, f_imm);
+            let _ = writeln!(self.asm, "\tif (r{cr} != 0) {{");
+            emit_assign(&mut self.asm, "\t\t", 14, tr, t_imm);
+            let _ = writeln!(self.asm, "\t}}");
+            let _ = writeln!(self.asm, "\tr{dr} = r14");
+        }
+        self.finish_dst(dr, fid, dst, sz);
     }
 
     #[allow(clippy::too_many_arguments)]

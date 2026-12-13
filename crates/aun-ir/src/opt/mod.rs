@@ -695,7 +695,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     }
     crate::ssa::mem2reg(func);
     let mut conjunctive_unswitched = std::collections::HashSet::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
         changed |=

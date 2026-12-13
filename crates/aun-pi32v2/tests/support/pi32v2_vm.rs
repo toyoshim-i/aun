@@ -32,6 +32,8 @@ pub struct Pi32v2Vm {
     pub label_sections: HashMap<String, Section>,
     pub data_symbols: HashMap<String, u32>,
     pub host_next: u32,
+    pub last_steps: usize,
+    pub last_r15_accesses: usize,
 }
 
 impl Pi32v2Vm {
@@ -46,6 +48,8 @@ impl Pi32v2Vm {
             label_sections: HashMap::new(),
             data_symbols: HashMap::new(),
             host_next: HOST_BASE,
+            last_steps: 0,
+            last_r15_accesses: 0,
         };
 
         let mut cur_sec = Section::Text;
@@ -227,6 +231,7 @@ impl Pi32v2Vm {
 
         let mut pc = entry;
         let mut steps = 0usize;
+        let mut r15_accesses = 0usize;
         while pc != RETURN_SENTINEL as usize {
             steps += 1;
             assert!(
@@ -235,8 +240,13 @@ impl Pi32v2Vm {
                 self.insts.get(pc).map(|x| x.0.as_str()).unwrap_or("?")
             );
             let ins = self.insts[pc].0.clone();
+            if ins.contains("[r15+") {
+                r15_accesses += 1;
+            }
             pc = self.exec_one(&ins, pc);
         }
+        self.last_steps = steps;
+        self.last_r15_accesses = r15_accesses;
 
         assert_eq!(
             self.sp, call_sp,

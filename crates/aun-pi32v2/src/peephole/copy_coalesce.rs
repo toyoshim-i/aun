@@ -9,21 +9,28 @@ use super::{is_gpr, is_reg_dead_after, line_mentions_reg, replace_reg_token};
 const DELETED: &str = "\u{0}deleted";
 
 /// `rT = <rhs>` whose destination can be any GPR: a move, an immediate, a 3-operand ALU op,
-/// a shift by an immediate, or a multiply.
+/// a shift/mul/add by an immediate, or a non-post-increment scalar load (#509, #537).
 fn retargetable_def<'a>(t: &'a str, rt: &str) -> Option<&'a str> {
     let (lhs, rhs) = t.split_once(" = ")?;
     if lhs.trim() != rt {
         return None;
     }
     let rhs = rhs.trim();
-    if is_gpr(rhs) || rhs.parse::<u32>().is_ok() {
+    if is_gpr(rhs) || rhs.parse::<u32>().is_ok() || rhs.starts_with("__aun_ro_") {
+        return Some(rhs);
+    }
+    if (rhs.starts_with('[') || rhs.starts_with("h[") || rhs.starts_with("b["))
+        && !rhs.contains("++")
+    {
         return Some(rhs);
     }
     let parts: Vec<&str> = rhs.split_whitespace().collect();
     let ok = parts.len() == 3
         && is_gpr(parts[0])
         && match parts[1] {
-            "+" | "-" | "&" | "|" | "^" | "*" => is_gpr(parts[2]),
+            "+" => is_gpr(parts[2]) || parts[2].parse::<u32>().is_ok_and(|n| n <= 4095),
+            "-" | "&" | "|" | "^" => is_gpr(parts[2]),
+            "*" => is_gpr(parts[2]) || parts[2].parse::<u8>().is_ok_and(|n| n <= 127),
             "<<" | ">>" | ">>>" => parts[2].parse::<u8>().is_ok(),
             _ => false,
         };
@@ -41,8 +48,20 @@ pub(super) fn peephole_coalesce_copy_into_def(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let mut changed = false;
 
+    let mut pred_depth = 0usize;
     for c in 0..lines.len() {
         let t = lines[c].trim();
+        if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+            pred_depth += 1;
+            continue;
+        }
+        if t == "}" {
+            pred_depth = pred_depth.saturating_sub(1);
+            continue;
+        }
+        if pred_depth > 0 {
+            continue;
+        }
         let Some((rd, rt)) = t
             .split_once(" = ")
             .map(|(l, r)| (l.trim().to_string(), r.trim().to_string()))

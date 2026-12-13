@@ -6,7 +6,7 @@
 //!    cross an `r3`-clobbering instruction (`Call`, `MemCopy`, 32-bit fixed mul/div, etc.).
 //! 2. Any unused callee-saved registers in `avail_pool` (`r4..r13`).
 
-use crate::layout::{LayoutPi32v2, type_size};
+use crate::layout::{GlobalLoc, LayoutPi32v2, type_size};
 use aun_ir::{
     BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator,
     ValueId,
@@ -14,6 +14,112 @@ use aun_ir::{
 use std::collections::{HashMap, HashSet};
 
 pub(crate) use aun_ir::le16::CoalescedLe16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RematAddr {
+    /// `rD = r15 + off` (`off <= 4095`, 1-cycle ALU, zero memory access).
+    RamOff(u32),
+    /// `rD = __aun_ro_{idx}` (1-cycle ALU, zero memory access).
+    RomSym(usize),
+}
+
+pub(crate) type SlotAliasMap = HashMap<ValueId, (SlotId, u16, bool)>;
+
+/// #537: Collects spilled address values that are 1-cycle rematerializable (`AddrGlobal` /
+/// `AddrLocal` within `r15 + 0..=4095` or ROM symbols) and spilled `LoadLocal` / same-width
+/// 4-byte `Cast` values that alias an immutable parameter slot (avoiding duplicate `[r15]` copies).
+pub(crate) fn collect_remat_and_aliases(
+    program: &IrProgram,
+    layout: &LayoutPi32v2,
+    fid: u32,
+    f: &IrFunction,
+    cross_slot_regs: &HashMap<SlotId, u8>,
+) -> (HashMap<ValueId, RematAddr>, SlotAliasMap) {
+    let mut remat_addrs = HashMap::new();
+    let mut written_or_escaped: HashSet<SlotId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { dst, slot } => {
+                    written_or_escaped.insert(*slot);
+                    let off = layout.slot_offs[fid as usize][*slot as usize];
+                    if off <= 4095 {
+                        remat_addrs.insert(*dst, RematAddr::RamOff(off));
+                    }
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    match layout.global_locs[&(*global as usize)] {
+                        GlobalLoc::Ram(off) if off <= 4095 => {
+                            remat_addrs.insert(*dst, RematAddr::RamOff(off));
+                        }
+                        GlobalLoc::Rom(idx) => {
+                            remat_addrs.insert(*dst, RematAddr::RomSym(idx));
+                        }
+                        _ => {}
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    written_or_escaped.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let is_signed = |ty: &IrType| -> bool {
+        match ty {
+            IrType::Int(it) => it.is_signed(),
+            IrType::Fixed { base, .. } => base.is_signed(),
+            _ => false,
+        }
+    };
+
+    let mut slot_aliases: HashMap<ValueId, (SlotId, u16, bool)> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { dst, slot, ty } = inst
+                && (*slot as usize) < f.param_count
+                && !written_or_escaped.contains(slot)
+                && !cross_slot_regs.contains_key(slot)
+            {
+                let slot_ty = &f.locals[*slot as usize].ty;
+                let s_sz = type_size(program, slot_ty);
+                let l_sz = type_size(program, ty);
+                if matches!(s_sz, 1 | 2 | 4)
+                    && s_sz == l_sz
+                    && (s_sz == 4 || is_signed(slot_ty) == is_signed(ty))
+                {
+                    slot_aliases.insert(*dst, (*slot, s_sz, is_signed(slot_ty)));
+                }
+            }
+        }
+    }
+    // Propagate through same-width 4-byte `Cast`s (e.g. `l as u32` of an immutable `i32` param).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty,
+                    to_ty,
+                } = inst
+                    && !slot_aliases.contains_key(dst)
+                    && type_size(program, from_ty) == 4
+                    && type_size(program, to_ty) == 4
+                    && let Some(&(slot, 4, s_signed)) = slot_aliases.get(val)
+                {
+                    slot_aliases.insert(*dst, (slot, 4, s_signed));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    (remat_addrs, slot_aliases)
+}
 
 /// Returns the number of leading scalar parameters (`<= 4` bytes, up to 4) passed in `r0..r3`
 /// under the internal `pi32v2` register ABI (#465).
@@ -930,6 +1036,20 @@ fn alloc_bb(
         }
     };
 
+    // #537: Track which `hole_callee` registers are wanted as `StoreLocal` destinations by
+    // later intervals in this BB so unrelated temps avoid stealing them and spilling a tap.
+    let mut store_hole_wants: Vec<(usize, usize, u8)> = Vec::new();
+    for &(s, e, vid) in &intervals {
+        if e < n
+            && let IrInst::StoreLocal { slot, val, .. } = &bb.insts[e]
+            && *val == vid
+            && let Some(&r) = cross_slot_regs.get(slot)
+            && hole_callee.contains(&r)
+        {
+            store_hole_wants.push((s, e, r));
+        }
+    }
+
     let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
     let mut max_callee_reg: u8 = 0;
 
@@ -977,6 +1097,11 @@ fn alloc_bb(
                 None
             }
         });
+        let hole_conflicts_want = |r: u8| {
+            store_hole_wants
+                .iter()
+                .any(|&(ws, we, wr)| wr == r && start < we && ws < end)
+        };
         let chosen = if coalesce.is_some() {
             coalesce
         } else if !crosses_r3 && !reg_in_use(3) {
@@ -988,7 +1113,13 @@ fn alloc_bb(
         } else if let Some(r) = hole_callee
             .iter()
             .copied()
-            .find(|&r| !reg_in_use(r) && hole_ok(r, start, end))
+            .find(|&r| !reg_in_use(r) && hole_ok(r, start, end) && !hole_conflicts_want(r))
+            .or_else(|| {
+                hole_callee
+                    .iter()
+                    .copied()
+                    .find(|&r| !reg_in_use(r) && hole_ok(r, start, end))
+            })
         {
             Some(r)
         } else if !crosses_r14 && !reg_in_use(14) {
@@ -1522,7 +1653,8 @@ pub(crate) fn hoist_per_loop_spills(
             {
                 bb_def[bi] |= reg_bit(r);
             }
-            if let Some(d) = inst.dst()
+            if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                && let Some(d) = inst.dst()
                 && let Some(&r) = cur_val_regs.get(&d)
             {
                 bb_def[bi] |= reg_bit(r);
@@ -1638,7 +1770,7 @@ pub(crate) fn hoist_per_loop_spills(
             intra_mask |= bb_intra[bi];
         }
         let busy_mask = cross_busy | intra_mask;
-        let mut free_in_loop: Vec<u8> = avail_pool
+        let free_in_loop: Vec<u8> = avail_pool
             .iter()
             .copied()
             .filter(|&r| (busy_mask & reg_bit(r)) == 0)
@@ -1670,9 +1802,23 @@ pub(crate) fn hoist_per_loop_spills(
             Const(u32),
         }
         let mut uses: HashMap<Cand, usize> = HashMap::new();
+        let mut signed_zero_uses = 0usize;
+        // Count downstream IR uses per SSA value inside the loop so a GVN-deduplicated
+        // `LoadLocal(m)` used 8 times inside the loop ranks above a 1-use load (#537).
+        let mut loop_val_uses: HashMap<ValueId, usize> = HashMap::new();
         for &bi in &body_bis {
             for inst in &f.blocks[bi].insts {
-                if let IrInst::LoadLocal { slot, ty, .. } = inst
+                inst.for_each_use(|v| *loop_val_uses.entry(v).or_default() += 1);
+            }
+            if let Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) =
+                f.blocks[bi].term
+            {
+                *loop_val_uses.entry(v).or_default() += 1;
+            }
+        }
+        for &bi in &body_bis {
+            for inst in &f.blocks[bi].insts {
+                if let IrInst::LoadLocal { dst, slot, ty } = inst
                     && !cur_slot_regs.contains_key(slot)
                     && !escaped_slots.contains(slot)
                     && !written_in_loop.contains(slot)
@@ -1684,7 +1830,22 @@ pub(crate) fn hoist_per_loop_spills(
                         IrType::Fixed { base, .. } => base.is_signed(),
                         _ => false,
                     };
-                    *uses.entry(Cand::Slot(*slot, sz, signed)).or_default() += 1;
+                    let weight = loop_val_uses.get(dst).copied().unwrap_or(1).max(1);
+                    *uses.entry(Cand::Slot(*slot, sz, signed)).or_default() += weight;
+                }
+                if let IrInst::BinOp {
+                    op: IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                    && matches!(ty, IrType::Int(it) if it.is_signed())
+                    && type_size(program, ty) == 4
+                    && (cur_consts.get(lhs) == Some(&(0, 4))
+                        || cur_consts.get(rhs) == Some(&(0, 4)))
+                {
+                    signed_zero_uses += 1;
                 }
                 inst.for_each_use(|v| {
                     // #500: wide 32-bit constants need a multi-word immediate load at each use.
@@ -1706,12 +1867,16 @@ pub(crate) fn hoist_per_loop_spills(
                 });
             }
         }
+        if signed_zero_uses >= 2 {
+            uses.insert(Cand::Const(0), signed_zero_uses);
+        }
 
         let mut cands: Vec<(usize, Cand)> = uses
             .into_iter()
             .filter(|&(c, cnt)| match c {
                 Cand::Slot(_, _, _) | Cand::Val(_, _, _) => cnt >= 1,
-                Cand::Const(_) => cnt >= 2,
+                Cand::Const(0) => cnt >= 2,
+                Cand::Const(_) => cnt >= 1,
             })
             .map(|(c, cnt)| (cnt, c))
             .collect();
@@ -1720,26 +1885,77 @@ pub(crate) fn hoist_per_loop_spills(
         }
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        // #501: when invariants outnumber the free registers, re-run the loop blocks' intra
-        // allocation without the top `k` intra registers and keep the largest `k` that spills
-        // no additional temp (the allocator can fall back to `r14` and shorter reuse chains).
-        let want = cands.len().saturating_sub(free_in_loop.len());
-        for k in (1..=want.min(stealable.len())).rev() {
-            let mut excl = cross_busy;
-            for &r in free_in_loop.iter().chain(&stealable[..k]) {
-                excl |= reg_bit(r);
+        // #501 / #537: Assign free registers first, then greedily steal intra-BB registers for
+        // remaining invariants one candidate at a time whenever re-running `alloc_bb` with the
+        // hoisted invariant in `trial_slot_regs`/`trial_val_regs` introduces zero new spills.
+        let mut chosen: Vec<(Cand, u8)> = Vec::new();
+        let mut claimed_slots: HashSet<SlotId> = HashSet::new();
+        let mut excl = cross_busy;
+        let mut trial_slot_regs = cur_slot_regs.clone();
+        let mut trial_val_regs = cur_val_regs.clone();
+        let mut free_iter = free_in_loop.iter().copied();
+        let mut steal_idx = 0usize;
+
+        for (_, cand) in cands {
+            if let Cand::Slot(slot, _, _) = cand
+                && claimed_slots.contains(&slot)
+            {
+                continue;
+            }
+            if let Some(reg) = free_iter.next() {
+                excl |= reg_bit(reg);
+                match cand {
+                    Cand::Slot(slot, _, _) => {
+                        claimed_slots.insert(slot);
+                        trial_slot_regs.insert(slot, reg);
+                    }
+                    Cand::Val(vid, _, _) => {
+                        trial_val_regs.insert(vid, reg);
+                    }
+                    Cand::Const(c) => {
+                        for (&vid, &(cv, sz)) in cur_consts {
+                            if sz == 4 && cv as u32 == c && !trial_val_regs.contains_key(&vid) {
+                                trial_val_regs.insert(vid, reg);
+                            }
+                        }
+                    }
+                }
+                chosen.push((cand, reg));
+                continue;
+            }
+            if steal_idx >= stealable.len() {
+                break;
+            }
+            let reg = stealable[steal_idx];
+            let next_excl = excl | reg_bit(reg);
+            let mut next_slot_regs = trial_slot_regs.clone();
+            let mut next_val_regs = trial_val_regs.clone();
+            match cand {
+                Cand::Slot(slot, _, _) => {
+                    next_slot_regs.insert(slot, reg);
+                }
+                Cand::Val(vid, _, _) => {
+                    next_val_regs.insert(vid, reg);
+                }
+                Cand::Const(c) => {
+                    for (&vid, &(cv, sz)) in cur_consts {
+                        if sz == 4 && cv as u32 == c && !next_val_regs.contains_key(&vid) {
+                            next_val_regs.insert(vid, reg);
+                        }
+                    }
+                }
             }
             let mut new_maps = Vec::with_capacity(body_bis.len());
             let fits = body_bis.iter().all(|&bi| {
                 let pool: Vec<u8> = intra.per_bb_free[bi]
                     .iter()
                     .copied()
-                    .filter(|&r| (excl & reg_bit(r)) == 0)
+                    .filter(|&r| (next_excl & reg_bit(r)) == 0)
                     .collect();
                 let holes: Vec<u8> = intra.per_bb_hole_pool[bi]
                     .iter()
                     .copied()
-                    .filter(|&r| (excl & reg_bit(r)) == 0)
+                    .filter(|&r| (next_excl & reg_bit(r)) == 0)
                     .collect();
                 let (m, _) = alloc_bb(
                     program,
@@ -1748,8 +1964,8 @@ pub(crate) fn hoist_per_loop_spills(
                     &pool,
                     &holes,
                     intra.live_out_cross[bi],
-                    cur_slot_regs,
-                    cur_val_regs,
+                    &next_slot_regs,
+                    &next_val_regs,
                     cur_consts,
                     &intra.cross_block_vals,
                 );
@@ -1761,23 +1977,26 @@ pub(crate) fn hoist_per_loop_spills(
                 for (bi, m) in new_maps {
                     per_bb_intra_regs[bi] = m;
                 }
-                free_in_loop.extend_from_slice(&stealable[..k]);
-                break;
+                excl = next_excl;
+                trial_slot_regs = next_slot_regs;
+                trial_val_regs = next_val_regs;
+                if let Cand::Slot(slot, _, _) = cand {
+                    claimed_slots.insert(slot);
+                }
+                chosen.push((cand, reg));
+                steal_idx += 1;
             }
         }
-        if free_in_loop.is_empty() {
+        if chosen.is_empty() {
             continue;
         }
 
         let mut preloads = Vec::new();
         let mut slot_ov = HashMap::new();
         let mut val_ov = HashMap::new();
-        for ((_, cand), reg) in cands.into_iter().zip(free_in_loop) {
+        for (cand, reg) in chosen {
             match cand {
                 Cand::Slot(slot, sz, signed) => {
-                    if slot_ov.contains_key(&slot) {
-                        continue;
-                    }
                     slot_ov.insert(slot, reg);
                     preloads.push((reg, LoopPreloadSrc::Slot(slot, sz, signed)));
                 }
