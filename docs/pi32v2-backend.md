@@ -31,7 +31,9 @@ Following `aun-arm` (Pico 2 / RP2350), when a target declares an `sram_code` spa
 - All other functions are emitted into `.text` (XIP Flash).
 - This aligns with `fm1-base`'s `ram_code` verifier, which checks that `.ram_text` functions do not call out to XIP Flash during audio interrupts.
 
-## 3. AC79 Silicon Erratum Mitigation (`mul64`)
+## 3. AC79 Silicon Erratum Mitigations (`mul64` and `ifs`)
+
+### `mul64` load spacing (#529)
 
 On FM-1 hardware, loads near 32×32→64-bit multiplies can cause intermittent
 register corruption. Fixed-point multiplies can remain inline. After parallel
@@ -47,6 +49,25 @@ A trailing nop alone does not
 provide that dependency. A packet combining a load and a wide multiply is
 rejected. This is a static spacing check on the emitted listing. The exact
 silicon failure conditions and effectiveness on hardware remain unverified.
+
+### Predicated `ifs` select (`floor_div_i32`, #528)
+
+On M-VAVE FM-1 hardware, a predicated `ifs (rX >= rY) { rD = rS }` select
+emitted for inlined signed floor-division (`if r < 0 { q -% 1 } else { q }` in
+`core__update_voice_control`) deterministically failed to execute its `ifs`
+body for every non-negative remainder, leaving `rD = q - 1`. The exact same
+instruction sequence runs correctly both in the built-in `pi32v2` VM (including
+the original TSC-16 assembly) and in a standalone `asm!` function on hardware,
+indicating a context-dependent hardware/placement issue rather than a standalone
+encoding error.
+
+Because the silicon trigger is not yet confirmed, `aun-ir`
+(`fold_sign_decrements` in `crates/aun-ir/src/schedule.rs`) currently avoids
+emitting predicated `ifs` for signed conditional decrements (`r < 0 ? q -% 1 : q`
+and reversed/shared-value forms) by lowering them to a branchless sign-mask add
+(`q +% (r >> 31)`). Other predicated `ifs` selects are still emitted; if a
+general hardware rule for `ifs` placement or neighbours is later identified on
+hardware, it should be enforced in `aun-pi32v2` alongside `mul64` spacing.
 
 ## 4. Building & Linking with `fm1-base`
 
