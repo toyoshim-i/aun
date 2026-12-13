@@ -486,3 +486,42 @@ pub fn pair(p: &[u8; 256], idx: u8) -> u16 {
     let ptr = vm.alloc_host_buf(&bytes);
     assert_eq!(vm.call("pair", &[ctx, ptr, 255]), 0x1234);
 }
+
+#[test]
+fn issue521_four_bus_cluster_uses_immediate_addresses() {
+    let out = compile(
+        r#"
+static mut L: [i32; 32];
+static mut R: [i32; 32];
+static mut M: [i32; 32];
+static mut S: [i32; 32];
+#[hot]
+pub fn ramp(len: u32 in 0..=32, d: i32) -> i32 {
+    for n in 0u32..len {
+        let g = (n as i32) *% d;
+        L[n] = L[n] +% g;
+        R[n] = R[n] +% (g >> 1i32);
+        M[n] = M[n] +% (g >> 2i32);
+        S[n] = S[n] +% (g >> 3i32);
+    }
+    L[31] +% R[31] +% M[31] +% S[31]
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    assert!(asm.contains(" + 384") || asm.contains("+384]"), "{asm}");
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    let mut expected = 0i32;
+    for (len, d) in [(0, 3i32), (31, 88), (32, -37), (32, i32::MAX)] {
+        if len == 32 {
+            let g = d.wrapping_mul(31);
+            for shift in 0..4 {
+                expected = expected.wrapping_add(g >> shift);
+            }
+        }
+        assert_eq!(vm.call("ramp", &[ctx, len, d as u32]) as i32, expected);
+    }
+}

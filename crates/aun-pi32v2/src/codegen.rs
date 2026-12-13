@@ -143,7 +143,9 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
         && aun_ir::cluster_osr::osr_adjacent_static_clusters(
             prepared.as_program_mut(),
             &layout.ram_global_addrs(),
-            255,
+            // Word accesses reach 255 scaled offsets. Narrower accesses
+            // outside their range use an explicit address add.
+            255 * 4,
             aun_ir::IntType::U32,
         )
     {
@@ -293,6 +295,8 @@ impl<'a> CodegenPi32v2<'a> {
             }
         } else if dst == base && off <= 127 {
             let _ = writeln!(self.asm, "\tr{dst} += {off}");
+        } else if off <= 4095 {
+            let _ = writeln!(self.asm, "\tr{dst} = r{base} + {off}");
         } else {
             debug_assert!(tmp != base);
             self.emit_mov_u32(tmp, off);
@@ -1535,18 +1539,7 @@ impl<'a> CodegenPi32v2<'a> {
             } => {
                 let br = self.load_val_or_reg(0, fid, *base, 4, false);
                 let dr = self.dst_reg_or(*dst, 0);
-                if *byte_offset == 0 {
-                    if dr != br {
-                        let _ = writeln!(self.asm, "\tr{dr} = r{br}");
-                    }
-                } else if *byte_offset <= 127 {
-                    if dr != br {
-                        let _ = writeln!(self.asm, "\tr{dr} = r{br}");
-                    }
-                    let _ = writeln!(self.asm, "\tr{dr} += {}", *byte_offset);
-                } else {
-                    self.emit_add_imm(dr, br, u32::from(*byte_offset), 1);
-                }
+                self.emit_add_imm(dr, br, u32::from(*byte_offset), 1);
                 self.finish_dst(dr, fid, *dst, 4);
             }
             IrInst::IndexAddr {
