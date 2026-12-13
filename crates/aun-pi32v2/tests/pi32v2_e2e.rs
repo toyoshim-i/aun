@@ -2376,3 +2376,34 @@ fn issue520_sibling_reference_and_early_loop_exit() {
         assert_eq!(vm.call("phase", &[ctx, u32::MAX, n, stop]), want);
     }
 }
+
+#[test]
+fn issue528_inlined_octave_with_shared_decrement() {
+    let out = compile(
+        r#"
+pub fn pitch(p: i32) -> i32 {
+    let d = p -% 17664i32;
+    let q = d / 3072i32;
+    let r = d -% q *% 3072i32;
+    let prev = q -% 1i32;
+    let octave = if 0i32 > r { prev } else { q };
+    (d -% octave *% 3072i32) +% prev
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    assert!(!asm.contains("ifs (") && asm.contains(">>> 31"), "{asm}");
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    for p in [
+        15777i32, 16799, 18078, 18591, 19360, 19871, 14592, 17664, 20736,
+    ] {
+        let d = p - 17664;
+        assert_eq!(
+            vm.call("pitch", &[ctx, p as u32]) as i32,
+            d.rem_euclid(3072) + d / 3072 - 1
+        );
+    }
+}

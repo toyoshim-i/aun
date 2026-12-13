@@ -151,7 +151,7 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
             else {
                 continue;
             };
-            if *t != ty || uses.get(cond) != Some(&1) {
+            if *t != ty {
                 continue;
             }
             let Some(&cmp) = defs.get(cond) else { continue };
@@ -165,12 +165,14 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
             else {
                 continue;
             };
-            if *cmp_ty != ty || constants.get(rhs) != Some(&0) {
+            if *cmp_ty != ty {
                 continue;
             }
-            let (dec, q) = match op {
-                IrBinOp::Lt => (true_val, false_val),
-                IrBinOp::Ge => (false_val, true_val),
+            let (x, dec, q) = match op {
+                IrBinOp::Lt if constants.get(rhs) == Some(&0) => (lhs, true_val, false_val),
+                IrBinOp::Ge if constants.get(rhs) == Some(&0) => (lhs, false_val, true_val),
+                IrBinOp::Gt if constants.get(lhs) == Some(&0) => (rhs, true_val, false_val),
+                IrBinOp::Le if constants.get(lhs) == Some(&0) => (rhs, false_val, true_val),
                 _ => continue,
             };
             let Some(&sub) = defs.get(dec) else { continue };
@@ -186,15 +188,18 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
             else {
                 continue;
             };
-            if *sub_ty != ty
-                || base != q
-                || constants.get(one) != Some(&1)
-                || uses.get(dec) != Some(&1)
-            {
+            if *sub_ty != ty || base != q || constants.get(one) != Some(&1) {
                 continue;
             }
-            remove.extend([cmp, sub]);
-            replacements.insert(i, (*dst, *lhs, *q, *site_id));
+            // Inlined callers can also use the comparison or previous octave.
+            // Keep those definitions, but still avoid the predicated select.
+            if uses.get(cond) == Some(&1) {
+                remove.insert(cmp);
+            }
+            if uses.get(dec) == Some(&1) {
+                remove.insert(sub);
+            }
+            replacements.insert(i, (*dst, *x, *q, *site_id));
         }
         if replacements.is_empty() {
             continue;
