@@ -405,7 +405,7 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
             {
                 if ld_dst == sreg.as_str() && ld_w == 4 {
                     // Exact 32-bit self-reload: drop both `r14 = off` and the reload.
-                    last_r14_imm = Some(off);
+                    // `r14 = off` was NOT emitted, so `last_r14_imm` stays unchanged.
                     i += 2;
                     continue;
                 }
@@ -415,7 +415,9 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                     subword_stores.retain(|_, v| v != ld_dst);
                     propagate_reg_ext(&mut reg_ext, ld_dst, sreg);
                     last_r14_store = None;
-                    last_r14_imm = Some(off);
+                    if ld_dst == "r14" {
+                        last_r14_imm = None;
+                    }
                     i += 2;
                     continue;
                 }
@@ -435,7 +437,9 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                         reg_ext.insert(ld_dst.to_string(), (1, false));
                     }
                     last_r14_store = None;
-                    last_r14_imm = Some(off);
+                    if ld_dst == "r14" {
+                        last_r14_imm = None;
+                    }
                     i += 2;
                     continue;
                 }
@@ -454,7 +458,9 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
                         reg_ext.insert(ld_dst.to_string(), (2, false));
                     }
                     last_r14_store = None;
-                    last_r14_imm = Some(off);
+                    if ld_dst == "r14" {
+                        last_r14_imm = None;
+                    }
                     i += 2;
                     continue;
                 }
@@ -463,6 +469,12 @@ fn peephole_forward_and_local(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u
             if last_r14_imm == Some(off) {
                 i += 1;
                 continue;
+            }
+            // #528: `r14 = off` overwrites `r14`; invalidate any cached store sourced from `r14`.
+            word_stores.retain(|_, v| v != "r14");
+            subword_stores.retain(|_, v| v != "r14");
+            if last_r14_store.as_ref().is_some_and(|(_, _, r)| r == "r14") {
+                last_r14_store = None;
             }
             last_r14_imm = Some(off);
             reg_ext.remove("r14");

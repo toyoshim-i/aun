@@ -2407,3 +2407,53 @@ pub fn pitch(p: i32) -> i32 {
         );
     }
 }
+
+#[test]
+fn issue528_select_after_spilled_predicated_flag_preserves_condition() {
+    let out = compile(
+        r#"
+static mut SINK: [i32; 8];
+
+#[inline(never)]
+fn touch(x: i32) -> i32 { x +% 1i32 }
+
+pub fn pick_under_pressure(p: i32) -> i32 {
+    let d = p -% 17664i32;
+    let q = d / 3072i32;
+    let r = d -% q *% 3072i32;
+    let neg: bool = r < 0i32;
+    let a = touch(q);
+    let b = q -% 3i32;
+    let c = q +% 5i32;
+    SINK[0] = a;
+    SINK[1] = b;
+    SINK[2] = c;
+    let chosen = if neg { b } else { c };
+    chosen +% a +% SINK[0]
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    for p in [
+        14592i32, 15777, 16799, 17664, 18078, 18591, 19360, 19871, 20736,
+    ] {
+        let d = p - 17664;
+        let q = d / 3072;
+        let r = d - q * 3072;
+        let a = q.wrapping_add(1);
+        let chosen = if r < 0 {
+            q.wrapping_sub(3)
+        } else {
+            q.wrapping_add(5)
+        };
+        let want = chosen.wrapping_add(a).wrapping_add(a);
+        assert_eq!(
+            vm.call("pick_under_pressure", &[ctx, p as u32]) as i32,
+            want,
+            "p={p} d={d} q={q} r={r}"
+        );
+    }
+}

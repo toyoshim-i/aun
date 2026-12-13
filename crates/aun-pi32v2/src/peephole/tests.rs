@@ -472,3 +472,80 @@ fn issue520_threads_chained_empty_goto_trampolines() {
     assert!(out.contains("if (r4 < r12) goto .L_f0_bb4"), "{out}");
     assert!(!out.contains("\tgoto .L_f0_bb4\n.L_f0_bb4:"), "{out}");
 }
+
+#[test]
+fn issue528_spilled_predicated_flag_and_r14_forwarding_invalidate_clobbered_regs() {
+    // Exact #528 shape: spilled bool from `ifs (r0 < r1) { r14 = 1 }` copied through `r0`
+    // before `r0 = r10; r0 += -1; [r15+232] = r0` must reload `b[r15+173]`, never `r0.b0 (u)`.
+    let asm_select = "\
+__aun_fn_0_floor:
+.L_f0_bb0:
+\tr14 = 0
+\tifs (r0 < r1) {
+\t\tr14 = 1
+\t}
+\tr0 = r14
+\tb[r15+173] = r0
+\tr0 = r10
+\tr0 += -1
+\t[r15+232] = r0
+\tr2 = b[r15+173] (u)
+\tif (r2 == 0) goto .L_sel_fl_18
+\tr0 = [r15+232]
+\tr2 = r0
+\tgoto .L_sel_dn_19
+.L_sel_fl_18:
+\tr2 = r10
+.L_sel_dn_19:
+\trts
+";
+    let offs = HashMap::from([("__aun_fn_0_floor".to_string(), HashSet::from([173u32, 232]))]);
+    let out = peephole_pi32v2(asm_select, &offs);
+    assert!(
+        !out.contains("r2 = r0.b0 (u)"),
+        "#528: must not forward overwritten r0 into select condition:\n{out}"
+    );
+    assert!(
+        out.contains("r2 = b[r15+173] (u)"),
+        "#528: must reload spilled flag from b[r15+173]:\n{out}"
+    );
+
+    // #528 follow-up 1: `r14 = imm` overwrites `r14` and must invalidate cached stores from `r14`.
+    let asm_r14_clobber = "\
+__aun_fn_0_r14:
+.L_f0_bb0:
+\tb[r15+173] = r14
+\tr14 = 300
+\tr2 = b[r15+173] (u)
+\trts
+";
+    let out_r14 = peephole_pi32v2(asm_r14_clobber, &HashMap::new());
+    assert!(
+        out_r14.contains("r2 = b[r15+173] (u)") && !out_r14.contains("r2 = r14.b0"),
+        "#528: `r14 = 300` clobbered r14 so b[r15+173] must not forward from r14:\n{out_r14}"
+    );
+
+    // #528 follow-up 2: dropping `r14 = 300` on `last_r14_store` forwarding must not pretend
+    // `r14` now holds `300` when `r14` was overwritten in between.
+    let asm_r14_stale_imm = "\
+__aun_fn_0_r14_imm:
+.L_f0_bb0:
+\tr14 = 300
+\t[r15+r14] = r3
+\tr14 = 0
+\tr14 = 300
+\tr2 = [r15+r14]
+\tr14 = 300
+\tr4 = [r15+r14]
+\trts
+";
+    let out_imm = peephole_pi32v2(asm_r14_stale_imm, &HashMap::new());
+    // The `r14 = 300` before `r4 = [r15+r14]` MUST survive because the earlier one was elided
+    // while `r14` held `0`.
+    let load_pos = out_imm.find("r4 = [r15+r14]").unwrap();
+    let before_load = out_imm[..load_pos].trim_end();
+    assert!(
+        before_load.ends_with("r14 = 300"),
+        "#528: eliding an earlier `r14 = 300` must not drop the later `r14 = 300`:\n{out_imm}"
+    );
+}
