@@ -1110,7 +1110,16 @@ impl<'a> CodegenPi32v2<'a> {
                     let (ar, off) = if let Some(&(base_val, byte_off)) =
                         const_off_plan.mem_overrides.get(&ii)
                     {
-                        (self.load_val_or_reg(1, fid, base_val, 4, false), byte_off)
+                        let base = self.load_val_or_reg(1, fid, base_val, 4, false);
+                        // RMW displacements stop at 124. Materialize wider
+                        // addresses here, after the gain calculation, so they
+                        // need no live temporary across the multiply chain.
+                        if byte_off > 124 {
+                            self.emit_add_imm(1, base, byte_off, 0);
+                            (1, 0)
+                        } else {
+                            (base, byte_off)
+                        }
                     } else {
                         (self.load_val_or_reg(1, fid, ld_addr, 4, false), 0)
                     };

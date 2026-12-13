@@ -511,7 +511,16 @@ pub fn ramp(len: u32 in 0..=32, d: i32) -> i32 {
         true,
     );
     let asm = &out.asm_listing;
-    assert!(asm.contains(" + 384") || asm.contains("+384]"), "{asm}");
+    // Wider displacements use a scratch address at the RMW itself,
+    // never a live address spanning the gain computation.
+    assert!(
+        asm.lines()
+            .zip(asm.lines().skip(1))
+            .any(|(add, store)| add.trim().starts_with("r1 = ")
+                && add.ends_with(" + 384")
+                && store.trim().starts_with("[r1+0] += ")),
+        "{asm}"
+    );
     let mut vm = Pi32v2Vm::load(asm);
     let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
     let mut expected = 0i32;

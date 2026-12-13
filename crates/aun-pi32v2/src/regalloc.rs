@@ -660,7 +660,7 @@ fn alloc_bb(
         if let Some(addr) = rmw_add.get(&ii) {
             if let Some(&(def_ii, _, off)) = addr_defs.get(addr)
                 && def_ii < ii
-                && off <= 124
+                && off <= 4095
                 && off.is_multiple_of(4)
             {
                 *folded.entry(*addr).or_default() += 2;
