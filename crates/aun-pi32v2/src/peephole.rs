@@ -26,8 +26,89 @@ pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -
     let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
     let cursors = post_inc::fold_private_cursors(&pass4bc, fn_ssa_offs);
     let pass4c = loop_const::peephole_loop_const_r14(&cursors, fn_ssa_offs);
-    let pass5 = peephole_parallel_pack(&pass4c);
+    let pass4d = peephole_thread_empty_gotos(&pass4c);
+    let pass5 = peephole_parallel_pack(&pass4d);
     ac79::enforce(&pass5)
+}
+
+/// #520: Threads jumps past empty `.L_f*: goto .L_f*` trampolines left by self-move
+/// and dead-store elimination, then drops fallthrough gotos.
+fn peephole_thread_empty_gotos<'a>(asm: &'a str) -> String {
+    let lines: Vec<&'a str> = asm.lines().collect();
+    let mut tramp: HashMap<&'a str, &'a str> = HashMap::new();
+    for i in 0..lines.len() {
+        let t = lines[i].trim();
+        let Some(lbl) = t.strip_suffix(':').filter(|l| l.starts_with(".L_f")) else {
+            continue;
+        };
+        let mut j = i + 1;
+        while j < lines.len() {
+            let nt = lines[j].trim();
+            if nt.is_empty() || nt.starts_with(';') {
+                j += 1;
+                continue;
+            }
+            if let Some(dst) = nt.strip_prefix("goto ").map(str::trim)
+                && dst.starts_with(".L_f")
+                && dst != lbl
+            {
+                tramp.insert(lbl, dst);
+            }
+            break;
+        }
+    }
+    if tramp.is_empty() {
+        return asm.to_string();
+    }
+    let resolve = |mut lbl: &'a str| -> &'a str {
+        for _ in 0..16 {
+            if let Some(&next) = tramp.get(lbl)
+                && next != lbl
+            {
+                lbl = next;
+            } else {
+                break;
+            }
+        }
+        lbl
+    };
+    let mut rewritten: Vec<String> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let t = line.trim();
+        if let Some((prefix, raw_dst)) = t.rsplit_once("goto ") {
+            let dst = raw_dst.trim();
+            if tramp.contains_key(dst) {
+                let target = resolve(dst);
+                let indent_len = line.len() - line.trim_start().len();
+                rewritten.push(format!("{}{}goto {}", &line[..indent_len], prefix, target));
+                continue;
+            }
+        }
+        rewritten.push((*line).to_string());
+    }
+    // Drop fallthrough `goto .L` immediately followed by `.L:` (ignoring blank/comment lines).
+    let mut out: Vec<String> = Vec::with_capacity(rewritten.len());
+    for i in 0..rewritten.len() {
+        let t = rewritten[i].trim();
+        if let Some(dst) = t.strip_prefix("goto ").map(str::trim)
+            && dst.starts_with(".L_f")
+        {
+            let next_lbl = rewritten[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty() && !l.starts_with(';'))
+                .and_then(|l| l.strip_suffix(':'));
+            if next_lbl == Some(dst) {
+                continue;
+            }
+        }
+        out.push(rewritten[i].clone());
+    }
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
 }
 
 /// #466 / #475: Tracks known immediate constants and shift expressions (`rX = rY << k`)

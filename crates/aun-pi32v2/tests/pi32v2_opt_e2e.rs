@@ -734,3 +734,297 @@ pub fn interpolate(a: i32, b: i32, n: u32) -> i32 {
         }
     }
 }
+
+#[test]
+fn issue520_general_pcm_loop_unswitches_flags_and_avoids_catmull_spills() {
+    let out = compile(
+        r#"
+static mut PCM16: [i16; 64];
+static mut PCM8: [i8; 64];
+static mut PREV_Y: [i16; 32];
+static mut OUT: [i16; 32];
+static mut ACTIVE: u8 = 1u8;
+
+#[inline(never)]
+fn boundary_tap(idx: i32, is_16: bool) -> i32 {
+    let clamped: u32 = if idx < 0i32 {
+        0u32
+    } else if idx >= 64i32 {
+        63u32
+    } else {
+        idx as u32
+    };
+    if is_16 {
+        PCM16[clamped] as i32
+    } else {
+        (PCM8[clamped] as i32) << 8i32
+    }
+}
+
+#[inline(never)]
+fn fast_noop(pos_hi: &mut u32, pos_lo: &mut u32) {
+    *pos_hi = *pos_hi +% 1u32;
+    *pos_lo = *pos_lo +% 1u32;
+}
+
+pub fn init_tables() {
+    for i in 0u32..64u32 {
+        let v: i32 = ((i as i32) -% 32i32) *% 500i32;
+        PCM16[i] = v as i16;
+        PCM8[i] = ((i as i32) -% 32i32) as i8;
+    }
+    for i in 0u32..32u32 {
+        PREV_Y[i] = ((i as i32) *% 64i32) as i16;
+    }
+    ACTIVE = 1u8;
+}
+
+#[hot]
+pub fn render_gen(
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_lo: u32,
+    inc_hi: u32,
+    flags: u8,
+) -> i32 {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let is_16: bool = (flags & 1u8) != 0u8;
+    let is_loop: bool = (flags & 2u8) != 0u8;
+    let is_fm: bool = (flags & 4u8) != 0u8;
+    let mut ended: bool = (flags & 8u8) != 0u8;
+    let fast_lo: i32 = 1i32;
+    let fast_hi: i32 = 62i32;
+    let loop_limit: u32 = 60u32;
+    let loop_period: u32 = 40u32;
+
+    if likely(!ended && !is_fm && is_16 && pos_hi > 100u32) {
+        fast_noop(&mut pos_hi, &mut pos_lo);
+    } else {
+        for n in 0u32..32u32 {
+            if ACTIVE == 0u8 {
+                break;
+            }
+            let fm_i: i32 = if is_fm { PREV_Y[n] as i32 } else { 0i32 };
+            let osc: i16 = if ended {
+                0i16
+            } else {
+                let mut j0: i32 = pos_hi as i32;
+                let mut m_lo: u32 = pos_lo;
+                if fm_i != 0i32 {
+                    let fm_lo: u32 = (fm_i as u32) << 29u32;
+                    let fm_hi: i32 = fm_i >> 3i32;
+                    m_lo = pos_lo +% fm_lo;
+                    let c: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+                    j0 = j0 +% fm_hi +% c;
+                }
+                let t: i32 = (m_lo >> 17u32) as i32;
+                let mut a: i32 = 0i32;
+                let mut b: i32 = 0i32;
+                let mut c: i32 = 0i32;
+                let mut d: i32 = 0i32;
+                if j0 > fast_lo && (j0 +% 2i32) < fast_hi {
+                    if is_16 {
+                        let idx: u32 = (j0 -% 1i32) as u32;
+                        a = PCM16[idx] as i32;
+                        b = PCM16[idx +% 1u32] as i32;
+                        c = PCM16[idx +% 2u32] as i32;
+                        d = PCM16[idx +% 3u32] as i32;
+                    } else {
+                        let idx: u32 = (j0 -% 1i32) as u32;
+                        a = (PCM8[idx] as i32) << 8i32;
+                        b = (PCM8[idx +% 1u32] as i32) << 8i32;
+                        c = (PCM8[idx +% 2u32] as i32) << 8i32;
+                        d = (PCM8[idx +% 3u32] as i32) << 8i32;
+                    }
+                } else {
+                    a = boundary_tap(j0 -% 1i32, is_16);
+                    b = boundary_tap(j0, is_16);
+                    c = boundary_tap(j0 +% 1i32, is_16);
+                    d = boundary_tap(j0 +% 2i32, is_16);
+                }
+                let c1: i32 = c -% a;
+                let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                let u0: i32 = (c3 *% t) >> 15i32;
+                let u1: i32 = ((u0 +% c2) *% t) >> 15i32;
+                let out_s: i32 = b +% (((u1 +% c1) *% t) >> 16i32);
+                let lo1: u32 = pos_lo +% inc_lo;
+                let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+                let mut hi1: u32 = pos_hi +% inc_hi +% carry;
+                if is_loop {
+                    if hi1 >= loop_limit {
+                        hi1 = hi1 -% loop_period;
+                    }
+                } else if hi1 >= loop_limit {
+                    ended = true;
+                }
+                pos_lo = lo1;
+                pos_hi = hi1;
+                out_s as i16
+            };
+            OUT[n] = osc;
+        }
+    }
+    let mut sum: i32 = 0i32;
+    for n in 0u32..32u32 {
+        sum = sum +% (OUT[n] as i32);
+    }
+    sum +% (pos_hi as i32)
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    // Conjunctive unswitching should produce a specialized Catmull-Rom block (`* 5` and `* 3`)
+    // that has zero `[r15]` frame stores inside the interpolation block itself.
+    let mut found_zero_spill_catmull = false;
+    let lines: Vec<&str> = asm.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains(" * 5") {
+            let start = (0..=i)
+                .rev()
+                .find(|&k| lines[k].starts_with(".L_"))
+                .unwrap();
+            let end = (i..lines.len())
+                .find(|&k| {
+                    k > start
+                        && (lines[k].starts_with(".L_")
+                            || lines[k].trim().starts_with("goto ")
+                            || lines[k].trim().starts_with("if ("))
+                })
+                .unwrap_or(lines.len() - 1);
+            let block = &lines[start..=end];
+            if block.iter().any(|l| l.contains(" * 3"))
+                && !block.iter().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("[r15") || t.starts_with("h[r15") || t.starts_with("b[r15")
+                })
+            {
+                found_zero_spill_catmull = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        found_zero_spill_catmull,
+        "expected specialized Catmull-Rom block with zero [r15] stores:\n{asm}"
+    );
+
+    // Bit-exact VM verification across all flag combinations (specialized fast + generic fallback).
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("init_tables", &[ctx]);
+
+    let ref_render = |pos_hi_in: u32, pos_lo_in: u32, inc_lo: u32, inc_hi: u32, flags: u8| -> i32 {
+        let mut pcm16 = [0i16; 64];
+        let mut pcm8 = [0i8; 64];
+        let mut prev_y = [0i16; 32];
+        for i in 0..64 {
+            pcm16[i] = ((i as i32 - 32) * 500) as i16;
+            pcm8[i] = (i as i32 - 32) as i8;
+        }
+        for (i, slot) in prev_y.iter_mut().enumerate() {
+            *slot = (i as i32 * 64) as i16;
+        }
+        let is_16 = (flags & 1) != 0;
+        let is_loop = (flags & 2) != 0;
+        let is_fm = (flags & 4) != 0;
+        let mut ended = (flags & 8) != 0;
+        let mut pos_hi = pos_hi_in;
+        let mut pos_lo = pos_lo_in;
+        let mut out = [0i16; 32];
+        let btap = |idx: i32| -> i32 {
+            let c = idx.clamp(0, 63) as usize;
+            if is_16 {
+                pcm16[c] as i32
+            } else {
+                (pcm8[c] as i32) << 8
+            }
+        };
+        for n in 0..32 {
+            let fm_i = if is_fm { prev_y[n] as i32 } else { 0 };
+            let osc = if ended {
+                0i16
+            } else {
+                let mut j0 = pos_hi as i32;
+                let mut m_lo = pos_lo;
+                if fm_i != 0 {
+                    let fm_lo = (fm_i as u32) << 29;
+                    let fm_hi = fm_i >> 3;
+                    m_lo = pos_lo.wrapping_add(fm_lo);
+                    let c = i32::from(m_lo < pos_lo);
+                    j0 = j0.wrapping_add(fm_hi).wrapping_add(c);
+                }
+                let t = (m_lo >> 17) as i32;
+                let (a, b, c, d) = if j0 > 1 && j0 + 2 < 62 {
+                    let idx = (j0 - 1) as usize;
+                    if is_16 {
+                        (
+                            pcm16[idx] as i32,
+                            pcm16[idx + 1] as i32,
+                            pcm16[idx + 2] as i32,
+                            pcm16[idx + 3] as i32,
+                        )
+                    } else {
+                        (
+                            (pcm8[idx] as i32) << 8,
+                            (pcm8[idx + 1] as i32) << 8,
+                            (pcm8[idx + 2] as i32) << 8,
+                            (pcm8[idx + 3] as i32) << 8,
+                        )
+                    }
+                } else {
+                    (btap(j0 - 1), btap(j0), btap(j0 + 1), btap(j0 + 2))
+                };
+                let c1 = c.wrapping_sub(a);
+                let c2 = a
+                    .wrapping_mul(2)
+                    .wrapping_sub(b.wrapping_mul(5))
+                    .wrapping_add(c.wrapping_mul(4))
+                    .wrapping_sub(d);
+                let c3 = d
+                    .wrapping_sub(a)
+                    .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+                let u0 = c3.wrapping_mul(t) >> 15;
+                let u1 = u0.wrapping_add(c2).wrapping_mul(t) >> 15;
+                let out_s = b.wrapping_add(u1.wrapping_add(c1).wrapping_mul(t) >> 16);
+                let lo1 = pos_lo.wrapping_add(inc_lo);
+                let carry = u32::from(lo1 < pos_lo);
+                let mut hi1 = pos_hi.wrapping_add(inc_hi).wrapping_add(carry);
+                if is_loop {
+                    if hi1 >= 60 {
+                        hi1 = hi1.wrapping_sub(40);
+                    }
+                } else if hi1 >= 60 {
+                    ended = true;
+                }
+                pos_lo = lo1;
+                pos_hi = hi1;
+                out_s as i16
+            };
+            out[n] = osc;
+        }
+        out.iter()
+            .fold(0i32, |acc, &x| acc.wrapping_add(x as i32))
+            .wrapping_add(pos_hi as i32)
+    };
+
+    for (pos_hi, pos_lo, inc_lo, inc_hi, flags) in [
+        (50u32, 0x4000_0000u32, 0x6000_0000u32, 1u32, 3u8), // 16-bit looped (specialized!)
+        (10, 0x2000_0000, 0x8000_0000, 1, 3),               // 16-bit looped contiguous
+        (50, 0x4000_0000, 0x6000_0000, 1, 1),               // 16-bit one-shot (ends mid-block)
+        (50, 0x4000_0000, 0x6000_0000, 1, 2),               // 8-bit looped
+        (20, 0x1000_0000, 0x5000_0000, 1, 7),               // 16-bit looped + FM
+        (20, 0, 0x4000_0000, 1, 11),                        // ended = true
+    ] {
+        let got = vm.call(
+            "render_gen",
+            &[ctx, pos_hi, pos_lo, inc_lo, inc_hi, u32::from(flags)],
+        ) as i32;
+        let expected = ref_render(pos_hi, pos_lo, inc_lo, inc_hi, flags);
+        assert_eq!(got, expected, "mismatch for flags={flags} pos_hi={pos_hi}");
+    }
+}

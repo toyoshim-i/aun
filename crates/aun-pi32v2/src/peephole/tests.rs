@@ -452,3 +452,23 @@ fn issue520_rotate_immediate_bound() {
         "{rotated}"
     );
 }
+
+#[test]
+fn issue520_threads_chained_empty_goto_trampolines() {
+    let asm = "\
+.L_f0_bb1:
+\tif (r4 < r12) goto .L_f0_bb2
+\tr4 = r4 - r5
+\tgoto .L_f0_bb3
+.L_f0_bb2:
+\tgoto .L_f0_bb3
+.L_f0_bb3:
+\tgoto .L_f0_bb4
+.L_f0_bb4:
+\tr4 += 1
+\trts
+";
+    let out = peephole_thread_empty_gotos(asm);
+    assert!(out.contains("if (r4 < r12) goto .L_f0_bb4"), "{out}");
+    assert!(!out.contains("\tgoto .L_f0_bb4\n.L_f0_bb4:"), "{out}");
+}

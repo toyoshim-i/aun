@@ -194,22 +194,29 @@ pub(crate) fn allocate_intra_block_regs(
         }
     }
 
-    // #448: Compute per-BB cross-block register liveness (`live_in | live_out | touched`) so
-    // compute-dense blocks can reuse any callee-saved register in `avail_pool` that is dead
-    // across that specific block (preferring already-saved `used_cross_regs` first).
-    let busy_cross = compute_busy_cross_regs(f, cross_slot_regs, cross_val_regs);
+    // #448 / #520: Compute per-BB cross-block register liveness (`live_in`, `live_out`, `touched`)
+    // so compute-dense blocks reuse both completely-free callee-saved registers AND dead holes
+    // of cross-block registers (e.g. before a block's Phi stores or after a block's last use).
+    let (live_in_cross, live_out_cross, touch_cross) =
+        compute_cross_reg_liveness(f, cross_slot_regs, cross_val_regs);
 
     let mut per_bb_regs: Vec<HashMap<ValueId, u8>> = Vec::with_capacity(f.blocks.len());
     let mut per_bb_free: Vec<Vec<u8>> = Vec::with_capacity(f.blocks.len());
+    let mut per_bb_hole_pool: Vec<Vec<u8>> = Vec::with_capacity(f.blocks.len());
     let mut max_callee_reg: u8 = 0;
 
     for (bi, bb) in f.blocks.iter().enumerate() {
-        let busy = busy_cross[bi];
+        let busy = live_in_cross[bi] | live_out_cross[bi] | touch_cross[bi];
         let mut bb_free_callee: Vec<u8> = Vec::with_capacity(avail_pool.len());
+        let mut bb_hole_callee: Vec<u8> = Vec::new();
         // Prefer registers already saved in prologue (zero extra push/pop cost), then fresh ones.
         for &r in avail_pool {
             if (busy & (1u16 << r)) == 0 && used_cross_regs.contains(&r) {
                 bb_free_callee.push(r);
+            } else if (busy & (1u16 << r)) != 0 && used_cross_regs.contains(&r) {
+                // Cross-block register may have dead holes within `bb` (before first def,
+                // after last use, or between a last use and a later redefinition).
+                bb_hole_callee.push(r);
             }
         }
         for &r in avail_pool {
@@ -222,6 +229,8 @@ pub(crate) fn allocate_intra_block_regs(
             bb,
             fn_val_sizes,
             &bb_free_callee,
+            &bb_hole_callee,
+            live_out_cross[bi],
             cross_slot_regs,
             cross_val_regs,
             cur_consts,
@@ -230,6 +239,7 @@ pub(crate) fn allocate_intra_block_regs(
         max_callee_reg = max_callee_reg.max(bb_max);
         per_bb_regs.push(bb_map);
         per_bb_free.push(bb_free_callee);
+        per_bb_hole_pool.push(bb_hole_callee);
     }
 
     (
@@ -238,6 +248,8 @@ pub(crate) fn allocate_intra_block_regs(
         IntraRealloc {
             cross_block_vals,
             per_bb_free,
+            per_bb_hole_pool,
+            live_out_cross,
         },
     )
 }
@@ -247,16 +259,17 @@ pub(crate) fn allocate_intra_block_regs(
 pub(crate) struct IntraRealloc {
     cross_block_vals: HashSet<ValueId>,
     per_bb_free: Vec<Vec<u8>>,
+    per_bb_hole_pool: Vec<Vec<u8>>,
+    live_out_cross: Vec<u16>,
 }
 
-/// Computes a per-block bitmask of cross-block registers (`cross_slot_regs` and `cross_val_regs`)
-/// that are live-in, live-out, or touched inside each block. Any register NOT in `busy[bi]` is
-/// guaranteed dead across the entire block `bi` and safe to reuse for intra-block temporaries.
-fn compute_busy_cross_regs(
+/// Computes per-block bitmasks `(live_in, live_out, touched)` of cross-block registers
+/// (`cross_slot_regs` and `cross_val_regs`).
+fn compute_cross_reg_liveness(
     f: &IrFunction,
     cross_slot_regs: &HashMap<SlotId, u8>,
     cross_val_regs: &HashMap<ValueId, u8>,
-) -> Vec<u16> {
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     let nb = f.blocks.len();
     let id_to_idx: HashMap<BlockId, usize> = f
         .blocks
@@ -373,9 +386,7 @@ fn compute_busy_cross_regs(
         }
     }
 
-    (0..nb)
-        .map(|bi| live_in[bi] | live_out[bi] | touch_m[bi])
-        .collect()
+    (live_in, live_out, touch_m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,6 +395,8 @@ fn alloc_bb(
     bb: &BasicBlock,
     fn_val_sizes: &HashMap<ValueId, u16>,
     free_callee: &[u8],
+    hole_callee: &[u8],
+    live_out_cross: u16,
     cross_slot_regs: &HashMap<SlotId, u8>,
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
@@ -698,11 +711,13 @@ fn alloc_bb(
             *folded.entry(addr).or_default() += 1;
         }
     }
+    let mut folded_addr_base: HashMap<ValueId, ValueId> = HashMap::new();
     for (addr, (_, base, _)) in addr_defs {
         if bb_uses.get(&addr).copied().unwrap_or(0) > 0
             && folded.get(&addr).copied() == bb_uses.get(&addr).copied()
         {
             def_pos.remove(&addr);
+            folded_addr_base.insert(addr, base);
             // The folded `[rBase+imm]` reads `base` at the addresses' last use.
             if let Some(&e) = last_use.get(&addr)
                 && def_pos.contains_key(&base)
@@ -762,6 +777,159 @@ fn alloc_bb(
         _ => {}
     }
 
+    // #520: Compute per-instruction cross-block register liveness inside `bb` so intra-block
+    // temps can reuse callee-saved registers in `hole_callee` before their first def (e.g.
+    // before Phi stores) or after their last use (e.g. dead Catmull-Rom inputs).
+    let (x_use, x_def, x_live_before, x_live_after, x_term_live) =
+        if hole_callee.is_empty() || n == 0 {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                live_out_cross,
+            )
+        } else {
+            let mut x_use = vec![0u16; n];
+            let mut x_def = vec![0u16; n];
+            let mut x_term_use = 0u16;
+            // Track LoadLocal aliases (`dst -> cross reg`) so aliased reads keep `r` live to last use.
+            // Seed with `bb_regs`, which currently contains only aliased `LoadLocal`s.
+            let mut aliased_load_reg: HashMap<ValueId, u8> = bb_regs.clone();
+            let mark_cross_use = |v: ValueId, mask: &mut u16, aliases: &HashMap<ValueId, u8>| {
+                let mut cur = v;
+                for _ in 0..4 {
+                    if let Some(&r) = cross_val_regs.get(&cur).or_else(|| aliases.get(&cur)) {
+                        *mask |= 1u16 << r;
+                    }
+                    if let Some(&base) = folded_addr_base.get(&cur) {
+                        cur = base;
+                    } else {
+                        break;
+                    }
+                }
+            };
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::Phi { dst, .. } = inst {
+                    if let Some(&r) = cross_val_regs.get(dst) {
+                        x_def[ii] |= 1u16 << r;
+                    }
+                    continue;
+                }
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && let Some(&r) = cross_slot_regs.get(slot)
+                {
+                    x_use[ii] |= 1u16 << r;
+                    if aun_ir::regalloc::can_alias_load_local_to_fn_reg(
+                        bb,
+                        ii,
+                        *dst,
+                        *slot,
+                        r,
+                        cross_slot_regs,
+                        cross_val_regs,
+                    ) {
+                        aliased_load_reg.insert(*dst, r);
+                    }
+                }
+                inst.for_each_use(|v| mark_cross_use(v, &mut x_use[ii], &aliased_load_reg));
+                if let Some(&addr) = rmw_add.get(&ii) {
+                    mark_cross_use(addr, &mut x_use[ii], &aliased_load_reg);
+                }
+                if let IrInst::Select {
+                    cond,
+                    true_val,
+                    false_val,
+                    ..
+                } = inst
+                {
+                    if let Some(&(cl, cr)) = bb_cmp_ops.get(cond) {
+                        mark_cross_use(cl, &mut x_use[ii], &aliased_load_reg);
+                        mark_cross_use(cr, &mut x_use[ii], &aliased_load_reg);
+                    }
+                    for &arm in &[true_val, false_val] {
+                        if let Some(&src) = bb_cast_src.get(arm) {
+                            mark_cross_use(src, &mut x_use[ii], &aliased_load_reg);
+                        }
+                    }
+                }
+                if let IrInst::StoreLocal { slot, .. } = inst
+                    && let Some(&r) = cross_slot_regs.get(slot)
+                {
+                    x_def[ii] |= 1u16 << r;
+                }
+                if let Some(d) = inst.dst()
+                    && let Some(&r) = cross_val_regs.get(&d)
+                {
+                    x_def[ii] |= 1u16 << r;
+                }
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) => {
+                    mark_cross_use(v, &mut x_term_use, &aliased_load_reg);
+                }
+                Terminator::Branch { cond: v, .. } => {
+                    mark_cross_use(v, &mut x_term_use, &aliased_load_reg);
+                    if let Some(&(cl, cr)) = bb_cmp_ops.get(&v) {
+                        mark_cross_use(cl, &mut x_term_use, &aliased_load_reg);
+                        mark_cross_use(cr, &mut x_term_use, &aliased_load_reg);
+                    }
+                }
+                _ => {}
+            }
+            let x_term_live = live_out_cross | x_term_use;
+            let mut x_live_before = vec![0u16; n];
+            let mut x_live_after = vec![0u16; n];
+            let mut live = x_term_live;
+            for ii in (0..n).rev() {
+                x_live_after[ii] = live;
+                live = (live & !x_def[ii]) | x_use[ii];
+                x_live_before[ii] = live;
+            }
+            (x_use, x_def, x_live_before, x_live_after, x_term_live)
+        };
+    let is_multi_step_inst = |inst: &IrInst| {
+        matches!(
+            inst,
+            IrInst::Select { .. }
+                | IrInst::InlineAsm { .. }
+                | IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::BinOp {
+                    op: IrBinOp::Div | IrBinOp::Rem | IrBinOp::MulFixedTrunc,
+                    ..
+                }
+        )
+    };
+    let hole_ok = |r: u8, start: usize, end: usize| -> bool {
+        if !hole_callee.contains(&r) || x_live_after.is_empty() {
+            return false;
+        }
+        let bit = 1u16 << r;
+        if ((x_live_after[start] | x_def[start]) & bit) != 0 {
+            return false;
+        }
+        if is_multi_step_inst(&bb.insts[start]) && (x_use[start] & bit) != 0 {
+            return false;
+        }
+        for k in (start + 1)..end.min(n) {
+            if ((x_live_before[k] | x_def[k] | x_live_after[k]) & bit) != 0 {
+                return false;
+            }
+        }
+        if end < n {
+            if ((x_use[end] | x_live_before[end]) & bit) != 0 {
+                return false;
+            }
+            if is_multi_step_inst(&bb.insts[end]) && (x_def[end] & bit) != 0 {
+                return false;
+            }
+            true
+        } else {
+            (x_term_live & bit) == 0
+        }
+    };
+
     let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
     let mut max_callee_reg: u8 = 0;
 
@@ -783,17 +951,32 @@ fn alloc_bb(
                     3 => !crosses_r3,
                     2 => !crosses_r2,
                     14 => !crosses_r14,
-                    _ => free_callee.contains(&r),
+                    _ => free_callee.contains(&r) || hole_ok(r, start, end),
                 }
         };
         // #501: a `Cast` whose source dies here reuses the source register, so a no-op
         // sign/zero extension is not emitted as a copy.
+        // #520: a single-use temp whose only consumer is `StoreLocal { slot -> r, val: vid }`
+        // prefers `r` when `r` is in `hole_callee` and free across `[start, end]`, eliminating
+        // both spill and final register-to-register move!
         let coalesce = match &bb.insts[start] {
             IrInst::Cast { val, .. } if last_use.get(val) == Some(&start) => {
                 bb_regs.get(val).copied().filter(|&r| reg_ok(r))
             }
             _ => None,
-        };
+        }
+        .or_else(|| {
+            if end < n
+                && let IrInst::StoreLocal { slot, val, .. } = &bb.insts[end]
+                && *val == vid
+                && let Some(&r) = cross_slot_regs.get(slot)
+                && reg_ok(r)
+            {
+                Some(r)
+            } else {
+                None
+            }
+        });
         let chosen = if coalesce.is_some() {
             coalesce
         } else if !crosses_r3 && !reg_in_use(3) {
@@ -801,6 +984,12 @@ fn alloc_bb(
         } else if !crosses_r2 && !reg_in_use(2) {
             Some(2u8)
         } else if let Some(r) = free_callee.iter().copied().find(|&r| !reg_in_use(r)) {
+            Some(r)
+        } else if let Some(r) = hole_callee
+            .iter()
+            .copied()
+            .find(|&r| !reg_in_use(r) && hole_ok(r, start, end))
+        {
             Some(r)
         } else if !crosses_r14 && !reg_in_use(14) {
             // #476: Use caller-saved `r14` as last-resort intra-BB temporary when `r2..r13` are full.
@@ -826,7 +1015,7 @@ fn alloc_bb(
                         3 => !crosses_r3,
                         2 => !crosses_r2,
                         14 => !crosses_r14,
-                        _ => free_callee.contains(&ar),
+                        _ => free_callee.contains(&ar) || hole_ok(ar, start, end),
                     }
             })
             .max_by_key(|&&(a_end, ar, _)| (a_end, ar))
@@ -1547,11 +1736,18 @@ pub(crate) fn hoist_per_loop_spills(
                     .copied()
                     .filter(|&r| (excl & reg_bit(r)) == 0)
                     .collect();
+                let holes: Vec<u8> = intra.per_bb_hole_pool[bi]
+                    .iter()
+                    .copied()
+                    .filter(|&r| (excl & reg_bit(r)) == 0)
+                    .collect();
                 let (m, _) = alloc_bb(
                     program,
                     &f.blocks[bi],
                     val_sizes,
                     &pool,
+                    &holes,
+                    intra.live_out_cross[bi],
                     cur_slot_regs,
                     cur_val_regs,
                     cur_consts,

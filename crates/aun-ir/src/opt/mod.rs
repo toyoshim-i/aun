@@ -694,6 +694,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         return;
     }
     crate::ssa::mem2reg(func);
+    let mut conjunctive_unswitched = std::collections::HashSet::new();
     for _ in 0..4 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
@@ -708,7 +709,10 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
         changed |= dce(func);
         if cfg.unroll_small_loops {
-            changed |= crate::loop_opt::unswitch_hot_invariant_loop_branches(func);
+            changed |= crate::loop_opt::unswitch_hot_invariant_loop_branches_tracking(
+                func,
+                &mut conjunctive_unswitched,
+            );
         }
         if !changed {
             break;
