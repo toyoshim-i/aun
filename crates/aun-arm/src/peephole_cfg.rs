@@ -414,7 +414,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         }
         collapse_it_add_with_carry_cfg(&mut lines, fn_start, fn_end);
         demote_short_loop_cs_temps_cfg(&mut lines, fn_start, fn_end);
-        hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end);
+        hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end, false);
         fn_start = fn_end;
     }
     // Re-split in case loop hoisting prepended `ldr` lines before headers.
@@ -450,6 +450,29 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         }
         rotate_r9_bound_loops_cfg(&mut flat, fn_start, fn_end);
         fn_start = fn_end;
+    }
+    // #519: after rotation the guard no longer occupies scratch registers
+    // inside the loop. Recompute liveness before allocating invariant loads.
+    let mut flat: Vec<String> = flat
+        .iter()
+        .flat_map(|l| l.lines())
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut start = 0;
+    while start < flat.len() {
+        let mut end = start + 1;
+        while end < flat.len() && !flat[end].starts_with("// fn ") {
+            end += 1;
+        }
+        if flat[start..end]
+            .iter()
+            .any(|l| l.trim().starts_with("smlawb "))
+        {
+            demote_short_loop_cs_temps_cfg(&mut flat, start, end);
+            hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
+        }
+        start = end;
     }
     let mut out = String::with_capacity(asm.len());
     for l in flat {
@@ -806,7 +829,16 @@ fn demote_short_loop_cs_temps_cfg(lines: &mut [String], fn_start: usize, fn_end:
                 continue;
             }
             let (u_last, d_last) = insn_use_def(&lines[fn_start + last_o], false);
-            let cand = ["r3", "r2", "r1", "r0", "r12"].into_iter().find(|&rscr| {
+            // Keep a single-definition r1 base free for DSP loop hoisting.
+            let scratch = if lines[fn_start + h_off..=fn_start + latch_off]
+                .iter()
+                .any(|l| l.trim().starts_with("smlawb "))
+            {
+                ["r3", "r2", "r0", "r1", "r12"]
+            } else {
+                ["r3", "r2", "r1", "r0", "r12"]
+            };
+            let cand = scratch.into_iter().find(|&rscr| {
                 let m = reg_mask(rscr);
                 (live_before[def_o] & m) == 0
                     && (span_touched_before_last & m) == 0
@@ -985,7 +1017,7 @@ fn invert_arm_br(br_mn: &str) -> Option<&'static str> {
 /// Hoists read-only `[r9, #off]` word loads out of call-free fallthrough-entered loops into
 /// already-pushed callee-saved registers that are dead on entry and unused inside the loop
 /// (e.g. `svf_a1` -> `r10` in #387, `[r9, #276]` -> `r7/r8/r10/r11` in #389).
-fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize, rotated: bool) {
     let len = fn_end - fn_start;
     if len < 4 {
         return;
@@ -1019,7 +1051,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
         return;
     }
 
-    let (live_before, _) = compute_fn_liveness(lines, fn_start, fn_end);
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
     let mut label_off: HashMap<String, usize> = HashMap::new();
     let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
     for off in 0..len {
@@ -1043,7 +1075,10 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
     }
 
     let mut hoisted_any = vec![false; len];
-    for (hdr_lbl, &h_off) in &label_off {
+    // More than one loop can compete for the saved link register.
+    let mut headers: Vec<_> = label_off.iter().collect();
+    headers.sort_unstable_by_key(|&(_, off)| *off);
+    for (hdr_lbl, &h_off) in headers {
         if h_off == 0 || hoisted_any[h_off] {
             continue;
         }
@@ -1101,12 +1136,57 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
         if bad {
             continue;
         }
-        let free_cs: Vec<&'static str> = pushed_cs
+        let mut free_cs: Vec<&'static str> = pushed_cs
             .iter()
             .copied()
             .filter(|&r| ((loop_touched | live_before[h_off]) & reg_mask(r)) == 0)
             .collect();
-        if free_cs.is_empty() {
+        let body = &lines[fn_start + h_off..=fn_start + latch_off];
+        let dsp = !body.iter().any(|l| l.contains('\n'))
+            && body[..body.len() - 1].iter().all(|l| {
+                split_insn(l).is_none_or(|(m, _)| {
+                    !is_cond_branch_mn(m)
+                        && !matches!(m, "b" | "bx" | "pop" | "push")
+                        && !m.starts_with("it")
+                })
+            })
+            && body.iter().any(|l| l.trim().starts_with("smlawb "));
+        if rotated && !dsp {
+            continue;
+        }
+        if dsp
+            && body
+                .iter()
+                .any(|l| l.trim().starts_with("str") && l.contains("[r9,"))
+        {
+            continue;
+        }
+        if dsp {
+            for r in ["r1", "r0", "r2", "r3", "r12"] {
+                if (loop_touched | live_before[h_off]) & reg_mask(r) == 0 {
+                    free_cs.push(r);
+                }
+            }
+            // lr is available when saved on entry and restored via pop pc.
+            let chunk = &lines[fn_start..fn_end];
+            if chunk[..h_off]
+                .iter()
+                .find_map(|l| split_insn(l))
+                .is_some_and(|(mn, ops)| mn == "push" && ops.ends_with("lr}"))
+                && chunk
+                    .iter()
+                    .any(|l| l.trim().starts_with("pop {") && l.contains("pc}"))
+                && chunk.iter().all(|l| {
+                    l.trim().starts_with("push {")
+                        || !l
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|s| matches!(s, "lr" | "r14"))
+                })
+            {
+                free_cs.push("r14");
+            }
+        }
+        if free_cs.is_empty() && !dsp {
             continue;
         }
         let mut ro_loads: Vec<(u32, usize)> = load_counts
@@ -1118,14 +1198,55 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
             continue;
         }
         let mut prefix = String::new();
-        for ((r9off, _), &rfree) in ro_loads.into_iter().zip(free_cs.iter()) {
+        let mut free = free_cs.into_iter();
+        for (r9off, count) in ro_loads {
+            // A scratch destination with just one definition can itself
+            // carry the invariant across iterations.
+            if dsp
+                && count == 1
+                && let Some((_, dst, _)) = lines[fn_start + h_off..=fn_start + latch_off]
+                    .iter()
+                    .filter_map(|l| parse_r9_word_mem(l))
+                    .find(|&(mn, _, off)| mn == "ldr" && off == r9off)
+                && reg_mask(dst) & live_before[h_off] == 0
+                && lines[fn_start + h_off..=fn_start + latch_off]
+                    .iter()
+                    .filter(|l| insn_use_def(l, false).1 & reg_mask(dst) != 0)
+                    .count()
+                    == 1
+            {
+                let dst = dst.to_string();
+                prefix.push_str(&format!("    ldr {dst}, [r9, #{r9off}]\n"));
+                for l in &mut lines[fn_start + h_off..=fn_start + latch_off] {
+                    if parse_r9_word_mem(l) == Some(("ldr", dst.as_str(), r9off)) {
+                        l.clear();
+                    }
+                }
+                continue;
+            }
+            let Some(rfree) = free.next() else { continue };
             prefix.push_str(&format!("    ldr {rfree}, [r9, #{r9off}]\n"));
             for o in h_off..=latch_off {
                 if let Some(("ldr", rdst, loff)) = parse_r9_word_mem(&lines[fn_start + o])
                     && loff == r9off
                 {
                     let rdst = rdst.to_string();
-                    lines[fn_start + o] = format!("    mov {rdst}, {rfree}");
+                    // Feed the DSP instruction directly if the old load's
+                    // destination dies there. Keep the copy for other users.
+                    if dsp
+                        && o < latch_off
+                        && live_after[o + 1] & reg_mask(&rdst) == 0
+                        && let Some(("smlawb", ops)) = split_insn(&lines[fn_start + o + 1])
+                        && let Some((dst, args)) = ops.split_once(',')
+                        && dst.trim() != rdst
+                        && all_mentioned_mask(args) & reg_mask(&rdst) != 0
+                    {
+                        lines[fn_start + o + 1] =
+                            replace_reg_token(&lines[fn_start + o + 1], &rdst, rfree);
+                        lines[fn_start + o].clear();
+                    } else {
+                        lines[fn_start + o] = format!("    mov {rdst}, {rfree}");
+                    }
                 }
             }
         }
@@ -2272,5 +2393,47 @@ __bb2:
             out.contains("    sub r0, r12, r5, lsl #2\n") && !out.contains("mov r1, r5"),
             "#503: expected `mov r1, r5` forwarded into the shifted operand:\n{out}"
         );
+    }
+    #[test]
+    fn issue519_hoist_wet_mix_after_rotation() {
+        let asm = "// fn mix [r9_vals: 400..440]
+mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    cmp r6, r10
+    bhs done
+loop19:
+    ldr r1, [r9, #416]
+    ldrsh r3, [r1, r6, lsl #1]
+    smulwb r0, r5, r3
+    ssat r2, #16, r0
+    ldr r7, [r4, #0]
+    smlawb r12, r11, r3, r7
+    str r12, [r4, #0]
+    ldr r8, [r4, #128]
+    ldr r0, [r9, #420]
+    smlawb r12, r0, r3, r8
+    str r12, [r4, #128]
+    ldr r8, [r4, #256]
+    add r2, r8, r2
+    str r2, [r4, #256]
+    ldr r8, [r4, #384]
+    ldr r0, [r9, #428]
+    smlawb r3, r0, r3, r8
+    str r3, [r4, #384]
+    add r6, r6, #1
+    add r4, r4, #4
+    cmp r6, r10
+    blo loop19
+done:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let out = run_cfg_post_opts(asm);
+        let (pre, body) = out.split_once("loop19:").unwrap();
+        assert_eq!(pre.matches("[r9,").count(), 3, "{out}");
+        assert!(!body.contains("[r9,"), "{out}");
+        let leaf = asm.replace(", lr}", "}").replace(", pc}", "}\n    bx lr");
+        assert!(!run_cfg_post_opts(&leaf).contains("r14"));
+        let call = asm.replace("loop19:\n", "loop19:\n    bl callback\n");
+        assert!(!run_cfg_post_opts(&call).contains("r14"));
     }
 }
