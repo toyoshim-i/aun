@@ -251,12 +251,88 @@ pub(crate) fn collect_known_val_exts(
     out
 }
 
+/// #540: Per-function Uchiguri frame layout metadata used by [`alloc_bb`] to detect
+/// instructions that clobber `r14` as a large-offset frame scratch (`off > 255/510/1020`).
+pub(crate) struct R14LayoutInfo {
+    slot_offs: Vec<u32>,
+    val_needs_r14: HashSet<ValueId>,
+    alias_slot: HashMap<ValueId, (SlotId, u16)>,
+}
+
+impl R14LayoutInfo {
+    fn fits_imm(off: u32, sz: u16) -> bool {
+        match sz {
+            1 => off <= 255,
+            2 => off <= 510 && off.is_multiple_of(2),
+            4 => off <= 1020 && off.is_multiple_of(4),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn build(
+        program: &IrProgram,
+        layout: &LayoutPi32v2,
+        fid: u32,
+        f: &IrFunction,
+    ) -> Self {
+        let slot_offs = layout
+            .slot_offs
+            .get(fid as usize)
+            .cloned()
+            .unwrap_or_default();
+        let (remat_addrs, all_aliases) =
+            collect_remat_and_aliases(program, layout, fid, f, &HashMap::new());
+        let mut val_needs_r14 = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst()
+                    && !remat_addrs.contains_key(&d)
+                    && let Some(&off) = layout.val_offs.get(&(fid, d))
+                {
+                    let sz = layout.val_sizes.get(&(fid, d)).copied().unwrap_or(4);
+                    if !Self::fits_imm(off, sz) {
+                        val_needs_r14.insert(d);
+                    }
+                }
+            }
+        }
+        let alias_slot = all_aliases
+            .into_iter()
+            .map(|(v, (s, sz, _))| (v, (s, sz)))
+            .collect();
+        Self {
+            slot_offs,
+            val_needs_r14,
+            alias_slot,
+        }
+    }
+
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            slot_offs: Vec::new(),
+            val_needs_r14: HashSet::new(),
+            alias_slot: HashMap::new(),
+        }
+    }
+
+    fn slot_clobbers(&self, slot: SlotId, sz: u16, cross_slot_regs: &HashMap<SlotId, u8>) -> bool {
+        !cross_slot_regs.contains_key(&slot)
+            && self
+                .slot_offs
+                .get(slot as usize)
+                .is_some_and(|&off| !Self::fits_imm(off, sz))
+    }
+}
+
 /// Allocates intra-block SSA temporaries for every block in `f`, returning:
 /// - `per_bb_regs[bi]`: map of intra-block `ValueId -> reg` (`r3` or free `r4..r13`)
 /// - `max_callee_reg`: highest callee-saved register (`4..=13`) used by intra-block allocation (0 if none)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_intra_block_regs(
     program: &IrProgram,
+    layout: &LayoutPi32v2,
+    fid: u32,
     f: &IrFunction,
     fn_val_sizes: &HashMap<ValueId, u16>,
     avail_pool: &[u8],
@@ -265,6 +341,7 @@ pub(crate) fn allocate_intra_block_regs(
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
 ) -> (Vec<HashMap<ValueId, u8>>, u8, IntraRealloc) {
+    let r14_info = R14LayoutInfo::build(program, layout, fid, f);
     // Identify all values used in >1 block (or in any Phi). Those are cross-block and excluded.
     let mut def_block: HashMap<ValueId, usize> = HashMap::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
@@ -341,6 +418,7 @@ pub(crate) fn allocate_intra_block_regs(
             cross_val_regs,
             cur_consts,
             &cross_block_vals,
+            &r14_info,
         );
         max_callee_reg = max_callee_reg.max(bb_max);
         per_bb_regs.push(bb_map);
@@ -356,6 +434,7 @@ pub(crate) fn allocate_intra_block_regs(
             per_bb_free,
             per_bb_hole_pool,
             live_out_cross,
+            r14_info,
         },
     )
 }
@@ -367,6 +446,7 @@ pub(crate) struct IntraRealloc {
     per_bb_free: Vec<Vec<u8>>,
     per_bb_hole_pool: Vec<Vec<u8>>,
     live_out_cross: Vec<u16>,
+    r14_info: R14LayoutInfo,
 }
 
 /// Computes per-block bitmasks `(live_in, live_out, touched)` of cross-block registers
@@ -507,13 +587,14 @@ fn alloc_bb(
     cross_val_regs: &HashMap<ValueId, u8>,
     cur_consts: &HashMap<ValueId, (u64, u16)>,
     cross_block_vals: &HashSet<ValueId>,
+    r14_info: &R14LayoutInfo,
 ) -> (HashMap<ValueId, u8>, u8) {
     let n = bb.insts.len();
     let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();
     let mut r3_clobbers: Vec<usize> = Vec::new();
     let mut r2_clobbers: Vec<usize> = Vec::new();
-    let mut r14_clobbers: Vec<usize> = Vec::new();
+    let mut r14_clobbers_set: Vec<bool> = vec![false; n];
     // Track intra-BB `Cmp` operands and `Cast(i32 -> i16)` sources so that deferred `Cmp + Select`
     // (#446/#447) keeps `lhs`/`rhs`/`cast_val` live until the consuming `Select`.
     let mut bb_cmp_ops: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
@@ -527,7 +608,7 @@ fn alloc_bb(
             r2_clobbers.push(ii);
         }
         if inst_clobbers_r14(program, inst) {
-            r14_clobbers.push(ii);
+            r14_clobbers_set[ii] = true;
         }
         inst.for_each_use(|v| {
             if def_pos.contains_key(&v) {
@@ -1050,126 +1131,192 @@ fn alloc_bb(
         }
     }
 
-    let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
-    let mut max_callee_reg: u8 = 0;
-
-    for (start, end, vid) in intervals {
-        // Expire intervals whose last use is `<= start` (a register freed at `start` can be
-        // reused for the destination defined at `start`, since inputs are read before dst write).
-        active.retain(|&(a_end, _, _)| a_end > start);
-
-        // Include `c == end`: instructions like `InlineAsm` (outputs read after asm body) or
-        // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3`/`r14` at `end`.
-        let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c <= end);
-        let crosses_r2 = r2_clobbers.iter().any(|&c| c > start && c <= end);
-        let crosses_r14 = r14_clobbers.iter().any(|&c| c > start && c <= end);
-        let reg_in_use = |r: u8| active.iter().any(|&(_, ar, _)| ar == r);
-
-        let reg_ok = |r: u8| {
-            !reg_in_use(r)
-                && match r {
-                    3 => !crosses_r3,
-                    2 => !crosses_r2,
-                    14 => !crosses_r14,
-                    _ => free_callee.contains(&r) || hole_ok(r, start, end),
-                }
-        };
-        // #501: a `Cast` whose source dies here reuses the source register, so a no-op
-        // sign/zero extension is not emitted as a copy.
-        // #520: a single-use temp whose only consumer is `StoreLocal { slot -> r, val: vid }`
-        // prefers `r` when `r` is in `hole_callee` and free across `[start, end]`, eliminating
-        // both spill and final register-to-register move!
-        let coalesce = match &bb.insts[start] {
-            IrInst::Cast { val, .. } if last_use.get(val) == Some(&start) => {
-                bb_regs.get(val).copied().filter(|&r| reg_ok(r))
-            }
-            _ => None,
+    let val_frame_clobbers_r14 = |v: ValueId, regs: &HashMap<ValueId, u8>| -> bool {
+        if cross_val_regs.contains_key(&v) || cur_consts.contains_key(&v) || regs.contains_key(&v) {
+            return false;
         }
-        .or_else(|| {
-            if end < n
-                && let IrInst::StoreLocal { slot, val, .. } = &bb.insts[end]
-                && *val == vid
-                && let Some(&r) = cross_slot_regs.get(slot)
-                && reg_ok(r)
-            {
-                Some(r)
-            } else {
-                None
+        r14_info.val_needs_r14.contains(&v)
+            || r14_info
+                .alias_slot
+                .get(&v)
+                .is_some_and(|&(slot, a_sz)| r14_info.slot_clobbers(slot, a_sz, cross_slot_regs))
+    };
+    let inst_frame_clobbers_r14 = |inst: &IrInst, regs: &HashMap<ValueId, u8>| -> bool {
+        match inst {
+            IrInst::Phi { .. } => return false,
+            IrInst::LoadLocal { dst, slot, ty } => {
+                if r14_info.slot_clobbers(*slot, type_size(program, ty), cross_slot_regs) {
+                    return true;
+                }
+                return val_frame_clobbers_r14(*dst, regs);
+            }
+            IrInst::StoreLocal { slot, val, ty } => {
+                if r14_info.slot_clobbers(*slot, type_size(program, ty), cross_slot_regs) {
+                    return true;
+                }
+                return val_frame_clobbers_r14(*val, regs);
+            }
+            _ => {}
+        }
+        if let Some(d) = inst.dst()
+            && val_frame_clobbers_r14(d, regs)
+        {
+            return true;
+        }
+        let mut op_clobbers = false;
+        inst.for_each_use(|u| {
+            if val_frame_clobbers_r14(u, regs) {
+                op_clobbers = true;
             }
         });
-        let hole_conflicts_want = |r: u8| {
-            store_hole_wants
-                .iter()
-                .any(|&(ws, we, wr)| wr == r && start < we && ws < end)
-        };
-        let chosen = if coalesce.is_some() {
-            coalesce
-        } else if !crosses_r3 && !reg_in_use(3) {
-            Some(3u8)
-        } else if !crosses_r2 && !reg_in_use(2) {
-            Some(2u8)
-        } else if let Some(r) = free_callee.iter().copied().find(|&r| !reg_in_use(r)) {
-            Some(r)
-        } else if let Some(r) = hole_callee
-            .iter()
-            .copied()
-            .find(|&r| !reg_in_use(r) && hole_ok(r, start, end) && !hole_conflicts_want(r))
-            .or_else(|| {
-                hole_callee
-                    .iter()
-                    .copied()
-                    .find(|&r| !reg_in_use(r) && hole_ok(r, start, end))
-            })
-        {
-            Some(r)
-        } else if !crosses_r14 && !reg_in_use(14) {
-            // #476: Use caller-saved `r14` as last-resort intra-BB temporary when `r2..r13` are full.
-            Some(14u8)
-        } else if !crosses_r14
-            && let Some(&(a_end, _, a_vid)) = active.iter().find(|&&(_, ar, _)| ar == 14)
-            && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
-                <= uses_in_bb.get(&vid).copied().unwrap_or(1)
-            && a_end > end + 2
-        {
-            // #478: Evict a long-lived low-use `r14` holder in favor of a shorter-lived temp
-            // so short accumulator chains don't spill 10x to `[r15]`.
-            bb_regs.remove(&a_vid);
-            active.retain(|&(_, ar, _)| ar != 14);
-            Some(14u8)
-        } else if let Some(&(_, a_reg, a_vid)) = active
-            .iter()
-            .filter(|&&(a_end, ar, a_vid)| {
-                a_end > end + 2
-                    && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
-                        <= uses_in_bb.get(&vid).copied().unwrap_or(1)
-                    && match ar {
+        op_clobbers
+    };
+
+    // #540: Fixed-point linear scan. Any instruction that loads or stores an actually-spilled
+    // value or unpromoted local slot at an offset exceeding pi32v2 immediate range (> 255/510/1020)
+    // clobbers `r14`; mark such sites and re-run if any `r14`-allocated interval crossed one.
+    let aliased_bb_regs = bb_regs;
+    loop {
+        let mut bb_regs: HashMap<ValueId, u8> = aliased_bb_regs.clone();
+        let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
+        let mut max_callee_reg: u8 = 0;
+
+        for &(start, end, vid) in &intervals {
+            // Expire intervals whose last use is `<= start` (a register freed at `start` can be
+            // reused for the destination defined at `start`, since inputs are read before dst write).
+            active.retain(|&(a_end, _, _)| a_end > start);
+
+            // Include `c == end`: instructions like `InlineAsm` (outputs read after asm body) or
+            // `StorePtr` (scratch use while evaluating operands) can clobber `r2`/`r3`/`r14` at `end`.
+            let crosses_r3 = r3_clobbers.iter().any(|&c| c > start && c <= end);
+            let crosses_r2 = r2_clobbers.iter().any(|&c| c > start && c <= end);
+            let r14_end = end.min(n.saturating_sub(1));
+            let crosses_r14 =
+                start < r14_end && r14_clobbers_set[(start + 1)..=r14_end].iter().any(|&b| b);
+            let reg_in_use = |r: u8| active.iter().any(|&(_, ar, _)| ar == r);
+
+            let reg_ok = |r: u8| {
+                !reg_in_use(r)
+                    && match r {
                         3 => !crosses_r3,
                         2 => !crosses_r2,
                         14 => !crosses_r14,
-                        _ => free_callee.contains(&ar) || hole_ok(ar, start, end),
+                        _ => free_callee.contains(&r) || hole_ok(r, start, end),
                     }
-            })
-            .max_by_key(|&&(a_end, ar, _)| (a_end, ar))
-        {
-            // #523: Generalize the #478 eviction to every register: when the pool is full,
-            // spill the furthest-ending, no-more-used holder so short temps stay in registers.
-            bb_regs.remove(&a_vid);
-            active.retain(|&(_, ar, _)| ar != a_reg);
-            Some(a_reg)
-        } else {
-            None
-        };
+            };
+            // #501: a `Cast` whose source dies here reuses the source register, so a no-op
+            // sign/zero extension is not emitted as a copy.
+            // #520: a single-use temp whose only consumer is `StoreLocal { slot -> r, val: vid }`
+            // prefers `r` when `r` is in `hole_callee` and free across `[start, end]`, eliminating
+            // both spill and final register-to-register move!
+            let coalesce = match &bb.insts[start] {
+                IrInst::Cast { val, .. } if last_use.get(val) == Some(&start) => {
+                    bb_regs.get(val).copied().filter(|&r| reg_ok(r))
+                }
+                _ => None,
+            }
+            .or_else(|| {
+                if end < n
+                    && let IrInst::StoreLocal { slot, val, .. } = &bb.insts[end]
+                    && *val == vid
+                    && let Some(&r) = cross_slot_regs.get(slot)
+                    && reg_ok(r)
+                {
+                    Some(r)
+                } else {
+                    None
+                }
+            });
+            let hole_conflicts_want = |r: u8| {
+                store_hole_wants
+                    .iter()
+                    .any(|&(ws, we, wr)| wr == r && start < we && ws < end)
+            };
+            let chosen = if coalesce.is_some() {
+                coalesce
+            } else if !crosses_r3 && !reg_in_use(3) {
+                Some(3u8)
+            } else if !crosses_r2 && !reg_in_use(2) {
+                Some(2u8)
+            } else if let Some(r) = free_callee.iter().copied().find(|&r| !reg_in_use(r)) {
+                Some(r)
+            } else if let Some(r) = hole_callee
+                .iter()
+                .copied()
+                .find(|&r| !reg_in_use(r) && hole_ok(r, start, end) && !hole_conflicts_want(r))
+                .or_else(|| {
+                    hole_callee
+                        .iter()
+                        .copied()
+                        .find(|&r| !reg_in_use(r) && hole_ok(r, start, end))
+                })
+            {
+                Some(r)
+            } else if !crosses_r14 && !reg_in_use(14) {
+                // #476: Use caller-saved `r14` as last-resort intra-BB temporary when `r2..r13` are full.
+                Some(14u8)
+            } else if !crosses_r14
+                && let Some(&(a_end, _, a_vid)) = active.iter().find(|&&(_, ar, _)| ar == 14)
+                && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
+                    <= uses_in_bb.get(&vid).copied().unwrap_or(1)
+                && a_end > end + 2
+            {
+                // #478: Evict a long-lived low-use `r14` holder in favor of a shorter-lived temp
+                // so short accumulator chains don't spill 10x to `[r15]`.
+                bb_regs.remove(&a_vid);
+                active.retain(|&(_, ar, _)| ar != 14);
+                Some(14u8)
+            } else if let Some(&(_, a_reg, a_vid)) = active
+                .iter()
+                .filter(|&&(a_end, ar, a_vid)| {
+                    a_end > end + 2
+                        && uses_in_bb.get(&a_vid).copied().unwrap_or(1)
+                            <= uses_in_bb.get(&vid).copied().unwrap_or(1)
+                        && match ar {
+                            3 => !crosses_r3,
+                            2 => !crosses_r2,
+                            14 => !crosses_r14,
+                            _ => free_callee.contains(&ar) || hole_ok(ar, start, end),
+                        }
+                })
+                .max_by_key(|&&(a_end, ar, _)| (a_end, ar))
+            {
+                // #523: Generalize the #478 eviction to every register: when the pool is full,
+                // spill the furthest-ending, no-more-used holder so short temps stay in registers.
+                bb_regs.remove(&a_vid);
+                active.retain(|&(_, ar, _)| ar != a_reg);
+                Some(a_reg)
+            } else {
+                None
+            };
 
-        if let Some(r) = chosen {
-            bb_regs.insert(vid, r);
-            active.push((end, r, vid));
-            if (4..=13).contains(&r) {
-                max_callee_reg = max_callee_reg.max(r);
+            if let Some(r) = chosen {
+                bb_regs.insert(vid, r);
+                active.push((end, r, vid));
+                if (4..=13).contains(&r) {
+                    max_callee_reg = max_callee_reg.max(r);
+                }
             }
         }
-    }
 
-    (bb_regs, max_callee_reg)
+        let mut newly_clobbered = false;
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if !r14_clobbers_set[ii] && inst_frame_clobbers_r14(inst, &bb_regs) {
+                r14_clobbers_set[ii] = true;
+                newly_clobbered = true;
+            }
+        }
+        let r14_conflict = newly_clobbered
+            && intervals.iter().any(|&(s, e, vid)| {
+                let r14_end = e.min(n.saturating_sub(1));
+                bb_regs.get(&vid) == Some(&14)
+                    && s < r14_end
+                    && r14_clobbers_set[(s + 1)..=r14_end].iter().any(|&b| b)
+            });
+        if !r14_conflict {
+            return (bb_regs, max_callee_reg);
+        }
+    }
 }
 
 /// Thin `pi32v2` wrapper around [`aun_ir::le16::detect_le16_loads`] (max immediate halfword
@@ -1973,6 +2120,7 @@ pub(crate) fn hoist_per_loop_spills(
                     &next_val_regs,
                     cur_consts,
                     &intra.cross_block_vals,
+                    &intra.r14_info,
                 );
                 let ok = m.len() >= per_bb_intra_regs[bi].len();
                 new_maps.push((bi, m));
@@ -2155,6 +2303,7 @@ mod tests {
             per_bb_hole_pool: vec![vec![]; 3],
             live_out_cross: vec![1 << 5, 1 << 4, 0],
             cross_block_vals: HashSet::from([0, 2, 3]),
+            r14_info: R14LayoutInfo::empty(),
         };
         // Only `r5` is in `avail_pool` besides `r4`; `r5` is read by `bb0 -> bb1` Phi copy!
         let plan = hoist_per_loop_spills(

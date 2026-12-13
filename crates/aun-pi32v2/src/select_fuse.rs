@@ -106,6 +106,12 @@ pub(crate) fn is_val_clobbered_between(
         if v_reg == Some(2) && crate::regalloc::inst_clobbers_r2(cg.program, inst) {
             return true;
         }
+        if v_reg == Some(14)
+            && (crate::regalloc::inst_clobbers_r14(cg.program, inst)
+                || inst_uses_r14_frame_scratch(cg, fid, inst))
+        {
+            return true;
+        }
         if let IrInst::StoreLocal { slot, .. } = inst
             && let Some(vr) = v_reg
             && cg.cur_slot_regs.get(slot).copied() == Some(vr)

@@ -894,6 +894,8 @@ impl<'a> CodegenPi32v2<'a> {
         let (mut per_bb_intra_regs, intra_max_callee, intra_realloc) =
             crate::regalloc::allocate_intra_block_regs(
                 self.program,
+                self.layout,
+                fid,
                 f,
                 &fn_val_sizes,
                 &avail_pool,
