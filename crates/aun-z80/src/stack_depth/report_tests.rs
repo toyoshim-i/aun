@@ -989,6 +989,8 @@ pub fn main() {
     for src in [
         src.to_string(),
         src.replace("static mut CB: BlipFn = blip;", "struct Api { cb: BlipFn }\nstatic mut CB: BlipFn;\nstatic mut API: Api = Api { cb: blip };"),
+        src.replace("static mut CB: BlipFn = blip;", "struct Api { pad: u8, cb: BlipFn }\nstatic mut API: Api;")
+            .replace("CB(i);", "API.cb = blip; API.cb(i);"),
         src.replace(" = blip;", ";")
             .replace("CB(i);", "CB = blip; CB(i);"),
     ] {
@@ -1003,6 +1005,9 @@ pub fn main() {
         );
         let (_,_,report)=compile(&src.replace("stack(4)", "stack(8)")).unwrap();
         assert!(report.verified_targets.contains(&("blip".into(),8)));
+        if src.contains("= blip; CB(") || src.contains("= blip; API.") {
+            assert!(!report.assumptions.iter().any(|a| a.detail.contains("typed function pointer")), "{report:?}");
+        }
     }
 }
 

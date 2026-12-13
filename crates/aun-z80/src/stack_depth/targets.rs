@@ -48,9 +48,18 @@ impl StackAnalysis {
         // Register-only signatures share the same trampoline. Stacked
         // arguments get signature-specific aliases (see stack_depth).
         let mut groups = HashMap::new();
+        let interrupts = !program.isr_entries.is_empty()
+            || program
+                .functions
+                .iter()
+                .any(|f| f.interrupt_source.is_some());
         for f in &program.functions {
             let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+            if !insts().any(|i| matches!(i, IrInst::CallIndirect { .. })) {
+                continue;
+            }
             let defs: HashMap<_, _> = insts().filter_map(|i| i.dst().map(|d| (d, i))).collect();
+            let sources = stored_callbacks(program, f, interrupts);
             for inst in insts() {
                 let IrInst::CallIndirect { addr, sig, .. } = inst else {
                     continue;
@@ -98,6 +107,11 @@ impl StackAnalysis {
                         Some(IrInst::Phi { incoming, .. }) if !incoming.is_empty() => {
                             pending.extend(incoming.iter().map(|(_, v)| *v))
                         }
+                        Some(IrInst::LoadLocal { .. } | IrInst::LoadPtr { .. })
+                            if sources.contains_key(&v) =>
+                        {
+                            pending.push(sources[&v])
+                        }
                         // Host-supplied pointers and memory loads may have other targets.
                         _ => {
                             *closed = false;
@@ -118,5 +132,163 @@ impl StackAnalysis {
             }
         }
         symbols
+    }
+}
+
+// A load can reuse a checked function address only when its last store is
+// known. Forget memory at control-flow joins and possible aliasing writes.
+fn stored_callbacks(
+    program: &IrProgram,
+    f: &aun_ir::IrFunction,
+    interrupts: bool,
+) -> HashMap<u32, u32> {
+    use aun_ir::{IrInst::*, IrType};
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Root {
+        Local(u32),
+        Global(u32),
+    }
+    let mut sources = HashMap::new();
+    for bb in &f.blocks {
+        let mut addresses = HashMap::new();
+        let mut stored = HashMap::new();
+        for inst in &bb.insts {
+            match inst {
+                AddrLocal { dst, slot } => {
+                    addresses.insert(*dst, (Root::Local(*slot), 0u32));
+                }
+                AddrGlobal { dst, global } => {
+                    let g = &program.globals[*global as usize];
+                    if !g.volatile
+                        && !g.is_extern
+                        && g.fixed_addr.is_none()
+                        && g.owned_by_irq.is_none()
+                        && !interrupts
+                    {
+                        addresses.insert(*dst, (Root::Global(*global), 0));
+                    }
+                }
+                FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(root, off)) = addresses.get(base)
+                        && let Some(at) = off.checked_add(u32::from(*byte_offset))
+                        && at <= u32::from(u16::MAX)
+                    {
+                        addresses.insert(*dst, (root, at));
+                    }
+                }
+                StoreLocal { slot, val, ty } => {
+                    let root = Root::Local(*slot);
+                    stored.retain(|&(r, _), _| r != root);
+                    if let IrType::FnPtr(sig) = ty {
+                        stored.insert((root, 0), (*sig, *val));
+                    }
+                }
+                StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } => {
+                    let Some(&(root, off)) = addresses.get(addr) else {
+                        stored.clear();
+                        continue;
+                    };
+                    let size = program.type_size_u32(ty);
+                    stored.retain(|&(r, at), _| {
+                        r != root || at + 2 <= off || off.saturating_add(size) <= at
+                    });
+                    if let IrType::FnPtr(sig) = ty {
+                        stored.insert((root, off), (*sig, *val));
+                    }
+                }
+                LoadLocal {
+                    dst,
+                    slot,
+                    ty: IrType::FnPtr(sig),
+                } => {
+                    if let Some(&(id, v)) = stored.get(&(Root::Local(*slot), 0))
+                        && id == *sig
+                    {
+                        sources.insert(*dst, v);
+                    }
+                }
+                LoadPtr {
+                    dst,
+                    addr,
+                    ty: IrType::FnPtr(sig),
+                    volatile: false,
+                } => {
+                    if let Some(&(id, v)) = addresses.get(addr).and_then(|a| stored.get(a))
+                        && id == *sig
+                    {
+                        sources.insert(*dst, v);
+                    }
+                }
+                AddrFn { .. }
+                | ConstInt { .. }
+                | ConstBool { .. }
+                | BinOp { .. }
+                | Cast { .. }
+                | LoadLocal { .. }
+                | LoadPtr {
+                    volatile: false, ..
+                }
+                | Select { .. } => {}
+                _ => stored.clear(),
+            }
+        }
+    }
+    sources
+}
+
+#[test]
+fn issue526_forget_callbacks_on_possible_aliases() {
+    use aun_ir::{IntType, IrInst::*, IrType};
+    let p = aun_front::compile_str(0, "static mut CB: u16; pub fn run() {}").unwrap();
+    let mut f = p.functions[0].clone();
+    f.blocks[0].insts = vec![
+        AddrGlobal { dst: 1, global: 0 },
+        StorePtr {
+            addr: 1,
+            val: 2,
+            ty: IrType::FnPtr(0),
+            volatile: false,
+        },
+        LoadPtr {
+            addr: 1,
+            dst: 3,
+            ty: IrType::FnPtr(0),
+            volatile: false,
+        },
+    ];
+    assert_eq!(stored_callbacks(&p, &f, false).get(&3), Some(&2));
+    assert!(stored_callbacks(&p, &f, true).is_empty());
+    for barrier in [
+        StorePtr {
+            addr: 1,
+            val: 4,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        },
+        StorePtr {
+            addr: 9,
+            val: 4,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        },
+        CallIndirect {
+            dst: None,
+            addr: 2,
+            sig: None,
+            args: vec![],
+        },
+    ] {
+        f.blocks[0].insts.insert(2, barrier);
+        assert!(stored_callbacks(&p, &f, false).is_empty());
+        f.blocks[0].insts.remove(2);
     }
 }
