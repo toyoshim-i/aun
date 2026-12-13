@@ -28,6 +28,8 @@ mod register_advance;
 mod switch;
 mod targets;
 
+use code_labels::{item_byte_len, parse_dot_relative_target, resolve_dot_relative_idx};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DepthOutcome {
     bytes: u16,
@@ -114,6 +116,10 @@ pub struct StackDepths<'a> {
     labels: HashMap<&'a str, usize>,
     /// Labels defined more than once (e.g. in two overlay blobs); jumps to them are ambiguous.
     duplicates: HashSet<&'a str>,
+    /// Numeric `.equ` constants defined in `items`.
+    equs: HashMap<&'a str, u16>,
+    /// Jump sites resolved to copied local stubs inside `check_switch` (#531).
+    resolved_switch_jumps: HashSet<usize>,
     memo: HashMap<String, DepthOutcome>,
     in_progress: HashSet<String>,
     /// External routine -> bytes of stacked arguments it removes before returning.
@@ -146,11 +152,16 @@ impl<'a> StackDepths<'a> {
     pub fn new(items: &'a [LirItem]) -> Self {
         let mut labels = HashMap::new();
         let mut duplicates = HashSet::new();
+        let mut equs = HashMap::new();
         for (i, it) in items.iter().enumerate() {
-            if let LirItem::Label(l) = it
-                && labels.insert(l.as_str(), i).is_some()
-            {
-                duplicates.insert(l.as_str());
+            match it {
+                LirItem::Label(l) if labels.insert(l.as_str(), i).is_some() => {
+                    duplicates.insert(l.as_str());
+                }
+                LirItem::Equ(name, val) => {
+                    equs.insert(name.as_str(), *val);
+                }
+                _ => {}
             }
         }
         // A code label is one followed by an instruction (rather than data).
@@ -210,6 +221,8 @@ impl<'a> StackDepths<'a> {
             items,
             labels,
             duplicates,
+            equs,
+            resolved_switch_jumps: HashSet::new(),
             memo: HashMap::new(),
             in_progress: HashSet::new(),
             externs: HashMap::new(),
@@ -727,6 +740,7 @@ impl<'a> StackDepths<'a> {
                         // externals, calls and returns need the return address on the stack.
                         let local_branch = match effects.flow {
                             ControlFlow::Branch { target, .. } => {
+                                let target = self.resolve_target(target);
                                 parse_dot_relative_target(target).is_some()
                                     || (self.labels.contains_key(target)
                                         && !self.duplicates.contains(target)
@@ -742,7 +756,7 @@ impl<'a> StackDepths<'a> {
                                 target,
                                 conditional,
                             } if !self.patched.contains(&i) => self
-                                .register_advance(target, saved_reg)
+                                .register_advance(self.resolve_target(target), saved_reg)
                                 .filter(|delta| !conditional || *delta == 0),
                             _ => None,
                         };
@@ -915,6 +929,7 @@ impl<'a> StackDepths<'a> {
                 if shape_effects.unknown || self.patched.contains(&i) {
                     code_regs.clear();
                 } else if let ControlFlow::Call { target, .. } = shape_effects.flow {
+                    let target = self.resolve_target(target);
                     // Keep labels in registers the callee provably leaves unchanged.
                     code_regs.retain(|(cr, lbl, off)| {
                         let ctx = (lbl != ENTRY_VALUE).then_some((lbl.as_str(), *off));
@@ -957,14 +972,17 @@ impl<'a> StackDepths<'a> {
                         max_depth = max_depth.max(d + i32::from(target.bytes));
                         break;
                     }
-                    ControlFlow::Call { target, .. } if self.is_extern(target) => {
-                        max_depth = max_depth.max(d + call_stack_bytes(effects.stack));
-                        d -= i32::from(self.externs.get(target).copied().unwrap_or(0));
-                    }
                     ControlFlow::Call {
                         target,
                         conditional,
                     } => {
+                        let target = self.resolve_target(target);
+                        if self.is_extern(target) {
+                            max_depth = max_depth.max(d + call_stack_bytes(effects.stack));
+                            d -= i32::from(self.externs.get(target).copied().unwrap_or(0));
+                            i += 1;
+                            continue;
+                        }
                         let call_ret = call_stack_bytes(effects.stack);
                         let mut callee = self.depth_outcome(target);
                         // #518: the callee jumps through a register this call site knows.
@@ -1062,16 +1080,16 @@ impl<'a> StackDepths<'a> {
                     ControlFlow::Branch {
                         conditional,
                         target,
-                    } if self.is_extern(target) && !matches!(inst, LirInst::Djnz(_)) => {
-                        // A tail jump into an external routine returns to our caller.
-                        if !conditional {
-                            break;
-                        }
-                    }
-                    ControlFlow::Branch {
-                        conditional,
-                        target,
                     } => {
+                        let target = self.resolve_target(target);
+                        if self.is_extern(target) && !matches!(inst, LirInst::Djnz(_)) {
+                            // A tail jump into an external routine returns to our caller.
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
                         if let Some((key, bytes, detail)) = self.lookup_extern_contract(target)
                             && !matches!(inst, LirInst::Djnz(_))
                         {
@@ -1738,7 +1756,7 @@ pub fn analyze_program_with_contract(
             current_label = Some(l.as_str());
             continue;
         }
-        if sd.patched.contains(&index) {
+        if sd.patched.contains(&index) || sd.resolved_switch_jumps.contains(&index) {
             continue;
         }
         if current_label.is_some_and(|l| sd.lookup_extern_contract(l).is_some()) {
@@ -1747,15 +1765,22 @@ pub fn analyze_program_with_contract(
         if let LirItem::Inst(inst) = item
             && let ControlFlow::Call { target, .. } | ControlFlow::Branch { target, .. } =
                 inst.effects().flow
-            && !sd.labels.contains_key(target)
-            && sd.lookup_extern_contract(target).is_none()
-            && !(matches!(inst.effects().flow, ControlFlow::Branch { .. })
-                && parse_dot_relative_target(target)
-                    .is_some_and(|rel| resolve_dot_relative_idx(items, index, rel).is_some()))
         {
-            failures
-                .entry(target.to_string())
-                .or_insert_with(|| "target is outside the analyzed code".into());
+            let resolved = sd.resolve_target(target);
+            if !sd.labels.contains_key(resolved)
+                && sd.lookup_extern_contract(resolved).is_none()
+                && !(matches!(inst.effects().flow, ControlFlow::Branch { .. })
+                    && parse_dot_relative_target(resolved)
+                        .is_some_and(|rel| resolve_dot_relative_idx(items, index, rel).is_some()))
+            {
+                failures
+                    .entry(target.to_string())
+                    .or_insert_with(|| "target is outside the analyzed code".into());
+            } else if resolved != target {
+                // #531: Analyze the resolved relocated helper body even if the enclosing
+                // stub was reached only through a contracted handoff jump.
+                let _ = sd.depth_outcome(resolved);
+            }
         }
     }
     for (symbol, outcome) in &sd.memo {
@@ -2055,51 +2080,6 @@ pub(crate) fn append_naked_stack_items(
     items.extend(parse_external_asm_for_stack(ext_idx, &text));
 }
 
-fn parse_dot_relative_target(target: &str) -> Option<i32> {
-    let t = target.trim();
-    if t == "." {
-        return Some(0);
-    }
-    let rest = t.strip_prefix('.')?.trim();
-    rest.parse::<i32>().ok()
-}
-
-fn item_byte_len(item: &LirItem) -> i32 {
-    match item {
-        LirItem::Inst(inst) => inst.byte_len() as i32,
-        LirItem::DataBytes(b) => b.len() as i32,
-        LirItem::DataWords(w) => (w.len() * 2) as i32,
-        _ => 0,
-    }
-}
-
-fn resolve_dot_relative_idx(items: &[LirItem], cur_idx: usize, rel_bytes: i32) -> Option<usize> {
-    if rel_bytes == 0 {
-        return Some(cur_idx);
-    }
-    if rel_bytes > 0 {
-        let mut off = 0i32;
-        for (k, item) in items.iter().enumerate().skip(cur_idx) {
-            if k > cur_idx && off == rel_bytes {
-                return Some(k);
-            }
-            off += item_byte_len(item);
-            if k >= cur_idx && off == rel_bytes && k + 1 < items.len() {
-                return Some(k + 1);
-            }
-        }
-        return None;
-    }
-    let mut off = 0i32;
-    for k in (0..cur_idx).rev() {
-        off -= item_byte_len(&items[k]);
-        if off == rel_bytes {
-            return Some(k);
-        }
-    }
-    None
-}
-
 fn scope_ext_target(
     raw: &str,
     ext_idx: usize,
@@ -2108,6 +2088,12 @@ fn scope_ext_target(
     file_locals: &HashSet<String>,
 ) -> String {
     let t = raw.trim();
+    if let Some((org, label, base)) = code_labels::parse_relocated_target(t) {
+        let scoped_l = scope_ext_target(label, ext_idx, cur_scope, globals, file_locals);
+        let scoped_b = scope_ext_target(base, ext_idx, cur_scope, globals, file_locals);
+        let norm_org = normalize_stack_target(org);
+        return format!("{norm_org} + ({scoped_l} - {scoped_b})");
+    }
     if t.ends_with('$') {
         return format!("__aun_ext{ext_idx}::{cur_scope}::{t}");
     }

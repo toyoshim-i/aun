@@ -77,6 +77,7 @@ impl StackDepths<'_> {
                             target,
                             conditional,
                         } => {
+                            let target = self.resolve_relocated_target(target).unwrap_or(target);
                             let inner_ctx = ctx.filter(|_| delta == 0);
                             let advance =
                                 self.register_advance_inner(target, reg, inner_ctx, active)?;
@@ -100,6 +101,7 @@ impl StackDepths<'_> {
                             target,
                             conditional,
                         } => {
+                            let target = self.resolve_relocated_target(target).unwrap_or(target);
                             if self.duplicates.contains(target) {
                                 return None;
                             }

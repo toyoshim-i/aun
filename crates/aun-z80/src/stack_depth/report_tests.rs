@@ -1240,3 +1240,223 @@ pub fn main() {{
         "{report:?}"
     );
 }
+
+#[test]
+fn issue531_resolves_relocated_calls_and_jumps_and_rejects_invalid_forms() {
+    let ok_src = "\
+STUB_ORG = 0xF200
+main:
+ stub:
+  push af
+  call 0xF200 + (putcom - stub)
+  call $F200 + (getdat - stub)
+  call (putdat - stub) + 0xF200
+  call STUB_ORG + putdat - stub
+  jp z, 0xF200 + (done - stub)
+  pop af
+  ret
+ done:
+  pop af
+  ret
+ putcom:
+  push bc
+  pop bc
+ putdat:
+  push de
+  pop de
+  ret
+ getdat:
+  ret
+";
+    let items = parse_zilog_to_lir(ok_src);
+    // push af (2) + call putcom (2) + putcom[push bc (2) / pop bc (0) / push de (2)] = 6 bytes.
+    assert_eq!(StackDepths::new(&items).depth("main"), Ok(6));
+
+    // Reject invalid forms: extra offset, wrong sign, reversed order, `.org` boundary,
+    // `asm!` boundary, duplicate label, missing label, and relocated self-recursion.
+    let bad_cases = [
+        (
+            "extra_offset",
+            "f:\n stub:\n call 0xF200 + (h - stub) + 2\n ret\n h:\n ret\n",
+        ),
+        (
+            "wrong_sign",
+            "f:\n stub:\n call 0xF200 - (h - stub)\n ret\n h:\n ret\n",
+        ),
+        (
+            "reversed_order",
+            "f:\n jp stub\n h:\n ret\n stub:\n call 0xF200 + (h - stub)\n ret\n",
+        ),
+        (
+            "crosses_org",
+            "f:\n stub:\n call 0xF200 + (h - stub)\n ret\n.org 0x8000\n h:\n ret\n",
+        ),
+        (
+            "crosses_asm_region",
+            "f:\n; @aun:asm_begin\n stub:\n call 0xF200 + (h - stub)\n ret\n; @aun:asm_end\n h:\n ret\n",
+        ),
+        (
+            "duplicate_label",
+            "f:\n stub:\n call 0xF200 + (h - stub)\n ret\n h:\n ret\n h:\n ret\n",
+        ),
+        (
+            "missing_label",
+            "f:\n stub:\n call 0xF200 + (missing - stub)\n ret\n",
+        ),
+        (
+            "recursive_relocated",
+            "f:\n stub:\n call 0xF200 + (h - stub)\n ret\n h:\n call 0xF200 + (h - stub)\n ret\n",
+        ),
+    ];
+    for (name, src) in bad_cases {
+        let items = parse_zilog_to_lir(src);
+        assert!(
+            StackDepths::new(&items).depth("f").is_err(),
+            "expected `{name}` to remain unknown"
+        );
+    }
+}
+
+#[test]
+fn issue531_compiled_relocated_loader_stub_needs_no_mangled_contracts() {
+    let make_src = |extra_helper_inst: &str| {
+        format!(
+            r#"#[export_name("_launch_chain_toc")]
+pub fn launch_chain_toc() {{
+    unsafe {{
+        asm!(
+            "ld sp, 0xF1FE",
+            "ld hl, .Lchain_stub",
+            "ld de, 0xF200",
+            "ld bc, .Lchain_stub_end - .Lchain_stub",
+            "ldir",
+            "jp 0xF200",
+            ".Lchain_stub:",
+            "push af",
+            "push bc",
+            "push de",
+            "call 0xF200 + (.Lcs_putcom - .Lchain_stub)",
+            "call 0xF200 + (.Lcs_getdat - .Lchain_stub)",
+            "pop de",
+            "pop bc",
+            "pop af",
+            "jr nz, .Lchain_stub",
+            "jp 0x0100",
+            ".Lcs_putcom:",
+            "push af",
+            "pop af",
+            ".Lcs_putdat:",
+            "push af",
+            "{extra_helper_inst}",
+            "pop af",
+            "ret",
+            ".Lcs_getdat:",
+            "ret",
+            ".Lchain_stub_end:",
+        );
+    }}
+}}
+"#
+        )
+    };
+
+    // Subcase A: Only `[stack.switch]` + `"0x0100" = 0` — neither `"0xF200"` nor any
+    // mangled `"0xF200 + (...)"` key is needed.
+    let mut opts = crate::CompileOptions::release();
+    opts.stack_contract
+        .noreturn_switches
+        .insert("_launch_chain_toc".into());
+    opts.stack_contract.extern_bytes.insert("0x0100".into(), 0);
+    let program = aun_front::compile_str(0, &make_src("nop")).unwrap();
+    let (_, _, report) = crate::compile_z80_sdasz80("loader", &program, opts.clone()).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert_eq!(report.max_stack_bytes, Some(2), "{report:?}");
+    // Fresh stack on 0xF1FE: push af/bc/de (6) + call putcom (2) + putcom/putdat push af (2) = 10 B.
+    assert_eq!(
+        report
+            .switch_roots
+            .get(&("launch_chain_toc".into(), 0xF1FE)),
+        Some(&10),
+        "{report:?}"
+    );
+
+    // Subcase B: Even when `"0xF200"` itself is contracted, relocated calls inside the stub
+    // still resolve without mangled keys, AND an unknown inside a helper is still caught.
+    opts.stack_contract.extern_bytes.insert("0xF200".into(), 10);
+    let (_, _, contracted_ok) =
+        crate::compile_z80_sdasz80("loader_c", &program, opts.clone()).unwrap();
+    assert!(contracted_ok.unknowns.is_empty(), "{contracted_ok:?}");
+    assert_eq!(contracted_ok.max_stack_bytes, Some(2), "{contracted_ok:?}");
+
+    let bad_program = aun_front::compile_str(0, &make_src("call mystery_ext")).unwrap();
+    let (_, _, bad_report) = crate::compile_z80_sdasz80("loader_bad", &bad_program, opts).unwrap();
+    assert!(
+        bad_report.max_stack_bytes.is_none()
+            && bad_report
+                .unknowns
+                .iter()
+                .any(|u| u.symbol == "mystery_ext"),
+        "helper body must be analyzed even with contracted 0xF200: {bad_report:?}"
+    );
+}
+
+#[test]
+fn issue531_external_asm_relocated_chain_stub_scopes_local_labels() {
+    let ext_s = "\
+        .area _CODE
+        .globl _hal_chain_load
+_hal_chain_load::
+        di
+        ld      sp, #0xF1FE
+        push    bc
+        push    de
+        ld      hl, #_chain_stub
+        ld      de, #0xF200
+        ld      bc, #(_chain_stub_end - _chain_stub)
+        ldir
+        pop     de
+        pop     bc
+        jp      0xF200
+_chain_stub:
+        push    af
+        push    bc
+        push    de
+        call    0xF200 + (_cs_putcom - _chain_stub)
+        call    0xF200 + (_cs_putdat - _chain_stub)
+        call    0xF200 + (_cs_getdat - _chain_stub)
+        pop     de
+        pop     bc
+        pop     af
+        jr      nz, _chain_stub
+        jp      0x0100
+_cs_putcom:
+        push    af
+        pop     af
+_cs_putdat:
+        push    af
+        pop     af
+        ret
+_cs_getdat:
+        push    af
+        pop     af
+        ret
+_chain_stub_end:
+";
+    let items = parse_external_asm_for_stack(0, ext_s);
+    let mut contract = StackContract::default();
+    contract.noreturn_switches.insert("_hal_chain_load".into());
+    contract.extern_bytes.insert("0x0100".into(), 0);
+    let report = analyze_program_with_contract(
+        &items,
+        &IrProgram::default(),
+        &["_hal_chain_load".into()],
+        &contract,
+    );
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert_eq!(report.max_stack_bytes, Some(2), "{report:?}");
+    assert_eq!(
+        report.switch_roots.get(&("_hal_chain_load".into(), 0xF1FE)),
+        Some(&10),
+        "{report:?}"
+    );
+}
