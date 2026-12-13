@@ -1073,3 +1073,170 @@ fn issue526_verify_merged_targets_per_trampoline() {
     assert_eq!(report.assumptions.len(), 1);
     assert_eq!(report.assumptions[0].symbol, "__aun_jp_iy_sig1");
 }
+
+#[test]
+fn issue526_verify_callbacks_across_branches_and_loops() {
+    let compile = |s: &str| {
+        let program = aun_front::compile_str(0, s).unwrap();
+        crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release())
+    };
+    let header = r#"static mut OUT: u16 = 0u16;
+static mut FLAG: u8 = 0u8;
+
+#[stack(8)]
+pub type BlipFn = extern "asm" fn(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F);
+
+#[naked]
+fn blip1(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "push bc", "push de", "pop de", "pop bc",
+            "ld ({OUT}), bc",
+            "ret",
+        );
+    }
+}
+
+#[naked]
+fn blip2(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "push af", "push bc", "push de", "push hl", "pop hl", "pop de", "pop bc", "pop af",
+            "ld ({OUT}), bc",
+            "ret",
+        );
+    }
+}
+
+struct Api { pad: u8, cb: BlipFn }
+static mut CB: BlipFn;
+"#;
+
+    // Branch join where both arms assign checked callbacks -> verified (no assumption).
+    let both_arms = format!(
+        "{header}
+#[export_name(\"_main\")]
+pub fn main() {{
+    if FLAG != 0u8 {{
+        CB = blip1;
+    }} else {{
+        CB = blip2;
+    }}
+    CB(1u8);
+    OUT = 1u16;
+}}
+"
+    );
+    let (_, _, report) = compile(&both_arms).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert!(report.verified_targets.contains(&("blip1".into(), 8)));
+    assert!(report.verified_targets.contains(&("blip2".into(), 8)));
+    assert!(
+        !report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "{report:?}"
+    );
+
+    // Branch join where one arm leaves CB unassigned -> must keep assumption.
+    let one_arm = format!(
+        "{header}
+#[export_name(\"_main\")]
+pub fn main() {{
+    if FLAG != 0u8 {{
+        CB = blip1;
+    }}
+    CB(1u8);
+    OUT = 1u16;
+}}
+"
+    );
+    let (_, _, report) = compile(&one_arm).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert!(
+        report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "{report:?}"
+    );
+
+    // Local non-escaping struct called inside a loop -> verified across loop back-edge.
+    let local_loop = format!(
+        "{header}
+#[export_name(\"_main\")]
+pub fn main() {{
+    let mut api: Api = Api {{ pad: 0u8, cb: blip1 }};
+    if FLAG != 0u8 {{
+        api.cb = blip2;
+    }}
+    let mut i: u8 = 0u8;
+    while i < 3u8 {{
+        api.cb(i);
+        i = i + 1u8;
+    }}
+}}
+"
+    );
+    let (_, _, report) = compile(&local_loop).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert!(
+        !report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "{report:?}"
+    );
+
+    // Global CB called inside a loop: callee could mutate global CB on back-edge -> keep assumption.
+    let global_loop = format!(
+        "{header}
+#[export_name(\"_main\")]
+pub fn main() {{
+    CB = blip1;
+    let mut i: u8 = 0u8;
+    while i < 3u8 {{
+        CB(i);
+        i = i + 1u8;
+    }}
+}}
+"
+    );
+    let (_, _, report) = compile(&global_loop).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert!(
+        report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "{report:?}"
+    );
+
+    // Escaping local struct passed to a helper -> must keep assumption.
+    let escaped_local = format!(
+        "{header}
+#[inline(never)]
+fn touch(p: &mut Api) {{
+    p.pad = 1u8;
+}}
+
+#[export_name(\"_main\")]
+pub fn main() {{
+    let mut api: Api = Api {{ pad: 0u8, cb: blip1 }};
+    touch(&mut api);
+    api.cb(1u8);
+    OUT = 1u16;
+}}
+"
+    );
+    let (_, _, report) = compile(&escaped_local).unwrap();
+    assert!(report.unknowns.is_empty(), "{report:?}");
+    assert!(
+        report
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "{report:?}"
+    );
+}

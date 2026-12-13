@@ -110,7 +110,7 @@ impl StackAnalysis {
                         Some(IrInst::LoadLocal { .. } | IrInst::LoadPtr { .. })
                             if sources.contains_key(&v) =>
                         {
-                            pending.push(sources[&v])
+                            pending.extend(sources[&v].iter().copied())
                         }
                         // Host-supplied pointers and memory loads may have other targets.
                         _ => {
@@ -135,24 +135,25 @@ impl StackAnalysis {
     }
 }
 
-// A load can reuse a checked function address only when its last store is
-// known. Forget memory at control-flow joins and possible aliasing writes.
+// A callback is known only if every incoming path supplies the same
+// typed location. Merge the possible values, never discard a bad path.
 fn stored_callbacks(
     program: &IrProgram,
     f: &aun_ir::IrFunction,
     interrupts: bool,
-) -> HashMap<u32, u32> {
+) -> HashMap<u32, HashSet<u32>> {
     use aun_ir::{IrInst::*, IrType};
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum Root {
         Local(u32),
         Global(u32),
     }
-    let mut sources = HashMap::new();
-    for bb in &f.blocks {
-        let mut addresses = HashMap::new();
-        let mut stored = HashMap::new();
-        for inst in &bb.insts {
+    type Facts = HashMap<(Root, u32), (u32, HashSet<u32>)>;
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let mut addresses = HashMap::new();
+    // SSA definitions dominate uses, even if blocks are stored out of order.
+    for &bi in cfg.rpo_indices() {
+        for inst in &f.blocks[bi].insts {
             match inst {
                 AddrLocal { dst, slot } => {
                     addresses.insert(*dst, (Root::Local(*slot), 0u32));
@@ -180,11 +181,76 @@ fn stored_callbacks(
                         addresses.insert(*dst, (root, at));
                     }
                 }
+                _ => {}
+            }
+        }
+    }
+    let mut escaped_locals = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let mut mark_if_local = |v: u32| {
+                if let Some(&(Root::Local(slot), _)) = addresses.get(&v) {
+                    escaped_locals.insert(slot);
+                }
+            };
+            match inst {
+                FieldAddr { .. }
+                | LoadPtr {
+                    volatile: false, ..
+                } => {}
+                StorePtr {
+                    val,
+                    volatile: false,
+                    ..
+                } => mark_if_local(*val),
+                _ => inst.for_each_use(mark_if_local),
+            }
+        }
+    }
+    let clear_escaped = |stored: &mut Facts| {
+        stored.retain(|&(r, _), _| matches!(r, Root::Local(s) if !escaped_locals.contains(&s)));
+    };
+    let mut sources = HashMap::new();
+    let mut exits: HashMap<u32, Facts> = HashMap::new();
+    let mut work: std::collections::VecDeque<_> = cfg.rpo_indices().iter().copied().collect();
+    let index: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    while let Some(bi) = work.pop_front() {
+        let bb = &f.blocks[bi];
+        // Unvisited back edges start at top. Once visited they can only
+        // add targets or invalidate a location. The entry has no facts.
+        let mut incoming = cfg.preds(bb.id).iter().filter_map(|p| exits.get(p));
+        let mut stored = Facts::new();
+        if Some(bb.id) != cfg.entry_block() {
+            let Some(first) = incoming.next() else {
+                continue;
+            };
+            stored.clone_from(first);
+            for other in incoming {
+                stored.retain(|key, (sig, values)| {
+                    let Some((id, more)) = other.get(key) else {
+                        return false;
+                    };
+                    if id != sig {
+                        return false;
+                    }
+                    values.extend(more);
+                    true
+                });
+            }
+        }
+        for inst in &bb.insts {
+            match inst {
+                AddrLocal { .. } | AddrGlobal { .. } | FieldAddr { .. } | Phi { .. } => {}
                 StoreLocal { slot, val, ty } => {
                     let root = Root::Local(*slot);
                     stored.retain(|&(r, _), _| r != root);
                     if let IrType::FnPtr(sig) = ty {
-                        stored.insert((root, 0), (*sig, *val));
+                        stored.insert((root, 0), (*sig, HashSet::from([*val])));
                     }
                 }
                 StorePtr {
@@ -194,7 +260,7 @@ fn stored_callbacks(
                     volatile: false,
                 } => {
                     let Some(&(root, off)) = addresses.get(addr) else {
-                        stored.clear();
+                        clear_escaped(&mut stored);
                         continue;
                     };
                     let size = program.type_size_u32(ty);
@@ -202,7 +268,7 @@ fn stored_callbacks(
                         r != root || at + 2 <= off || off.saturating_add(size) <= at
                     });
                     if let IrType::FnPtr(sig) = ty {
-                        stored.insert((root, off), (*sig, *val));
+                        stored.insert((root, off), (*sig, HashSet::from([*val])));
                     }
                 }
                 LoadLocal {
@@ -210,10 +276,11 @@ fn stored_callbacks(
                     slot,
                     ty: IrType::FnPtr(sig),
                 } => {
-                    if let Some(&(id, v)) = stored.get(&(Root::Local(*slot), 0))
-                        && id == *sig
+                    sources.remove(dst);
+                    if let Some((id, v)) = stored.get(&(Root::Local(*slot), 0))
+                        && id == sig
                     {
-                        sources.insert(*dst, v);
+                        sources.insert(*dst, v.clone());
                     }
                 }
                 LoadPtr {
@@ -222,24 +289,40 @@ fn stored_callbacks(
                     ty: IrType::FnPtr(sig),
                     volatile: false,
                 } => {
-                    if let Some(&(id, v)) = addresses.get(addr).and_then(|a| stored.get(a))
-                        && id == *sig
+                    sources.remove(dst);
+                    if let Some((id, v)) = addresses.get(addr).and_then(|a| stored.get(a))
+                        && id == sig
                     {
-                        sources.insert(*dst, v);
+                        sources.insert(*dst, v.clone());
                     }
                 }
                 AddrFn { .. }
                 | ConstInt { .. }
                 | ConstBool { .. }
                 | BinOp { .. }
+                | UnOp { .. }
                 | Cast { .. }
+                | FixedInt { .. }
+                | IndexAddr { .. }
+                | MakeSlice { .. }
+                | SlicePtr { .. }
+                | SliceLen { .. }
+                | StateTag { .. }
+                | Check { .. }
+                | BcdCompare { .. }
+                | BcdByte { .. }
                 | LoadLocal { .. }
                 | LoadPtr {
                     volatile: false, ..
                 }
                 | Select { .. } => {}
-                _ => stored.clear(),
+                InlineAsm { .. } => stored.clear(),
+                _ => clear_escaped(&mut stored),
             }
+        }
+        if exits.get(&bb.id) != Some(&stored) {
+            exits.insert(bb.id, stored);
+            work.extend(cfg.succs(bb.id).iter().map(|b| index[b]));
         }
     }
     sources
@@ -265,7 +348,10 @@ fn issue526_forget_callbacks_on_possible_aliases() {
             volatile: false,
         },
     ];
-    assert_eq!(stored_callbacks(&p, &f, false).get(&3), Some(&2));
+    assert_eq!(
+        stored_callbacks(&p, &f, false).get(&3),
+        Some(&HashSet::from([2]))
+    );
     assert!(stored_callbacks(&p, &f, true).is_empty());
     for barrier in [
         StorePtr {
