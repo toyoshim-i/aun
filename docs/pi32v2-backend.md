@@ -36,10 +36,14 @@ Following `aun-arm` (Pico 2 / RP2350), when a target declares an `sram_code` spa
 On FM-1 hardware, loads near 32×32→64-bit multiplies can cause intermittent
 register corruption. Fixed-point multiplies can remain inline. After parallel
 packing, the backend checks the assembly listing, including inline assembly
-and all register pairs. It pads the two instructions before a wide multiply
-or multiply-accumulate if either contains a byte, halfword, word or doubleword
-load. If another load would precede the first product read, it reads the low
-word with a self-move to wait for the result. A trailing nop alone does not
+and all register pairs. It moves a plain load ahead of up to two independent
+ALU instructions, then pads any remaining gap so neither of the two packets
+before a wide multiply or multiply-accumulate contains a byte, halfword,
+word or doubleword load. A predicated packet may be skipped, so the check
+also considers the path around it. If a load, product overwrite or predicate
+boundary would occur before a completed product read, a self-move reads
+the low word first. A parallel load and read do not count as a prior read.
+A trailing nop alone does not
 provide that dependency. A packet combining a load and a wide multiply is
 rejected. This is a static spacing check on the emitted listing. The exact
 silicon failure conditions and effectiveness on hardware remain unverified.

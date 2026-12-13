@@ -415,3 +415,30 @@ fn issue529_audits_final_packets_and_all_register_pairs() {
         }
     }
 }
+
+#[test]
+fn issue529_schedule_independent_work_and_guard_skipped_reads() {
+    let mul = "r9_r8 = r2 * r3 (s)";
+    let load = "r2 = [r5+12]";
+    let asm = format!("r6 = r3 + r4\nr7 = r1\n{load}\n{mul}\n");
+    assert_eq!(
+        ac79::enforce(&asm),
+        format!("{load}\nr6 = r3 + r4\nr7 = r1\n{mul}\n")
+    );
+    for dep in ["r5 = r4", "r4 = r2", "r2 = r1"] {
+        let asm = format!("{dep}\n{load}\n{mul}\n");
+        assert!(ac79::enforce(&asm).starts_with(&format!("{dep}\n{load}\n")));
+    }
+    for asm in [
+        format!("{mul}\nifs (r2 < r3) {{\nr4 = r8\n}}\n{load}\n"),
+        format!("{load}\nif (r2 == 0) {{\nr4 = r3\nr6 = r7\n}}\n{mul}\n"),
+        format!("{mul}\nr4 = r8 # {load}\n"),
+        format!("{mul}\nr8 = 0\nr4 = r8\n{load}\n"),
+        format!("{mul}\nr9 = 0\nr4 = r9\n{load}\n"),
+    ] {
+        assert!(ac79::verify(&asm).is_err(), "{asm}");
+        let fixed = ac79::enforce(&asm);
+        ac79::verify(&fixed).unwrap();
+        assert_eq!(ac79::enforce(&fixed), fixed);
+    }
+}
