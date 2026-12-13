@@ -498,7 +498,7 @@ static mut S: [i32; 32];
 #[hot]
 pub fn ramp(len: u32 in 0..=32, d: i32) -> i32 {
     for n in 0u32..len {
-        let g = (n as i32) *% d;
+        let g = (n as i32) ^ d;
         L[n] = L[n] +% g;
         R[n] = R[n] +% (g >> 1i32);
         M[n] = M[n] +% (g >> 2i32);
@@ -526,12 +526,185 @@ pub fn ramp(len: u32 in 0..=32, d: i32) -> i32 {
     let mut expected = 0i32;
     for (len, d) in [(0, 3i32), (31, 88), (32, -37), (32, i32::MAX)] {
         if len == 32 {
-            let g = d.wrapping_mul(31);
+            let g = 31i32 ^ d;
             for shift in 0..4 {
                 expected = expected.wrapping_add(g >> shift);
             }
         }
         assert_eq!(vm.call("ramp", &[ctx, len, d as u32]) as i32, expected);
+    }
+}
+
+#[test]
+fn issue521_gain_ramp_strength_reduces_four_gains_without_iv_muls() {
+    let out = compile(
+        r#"
+static mut OSC: [i16; 32];
+static mut PREV_Y: [i16; 32];
+static mut BUS_L: [i32; 32];
+static mut BUS_R: [i32; 32];
+static mut BUS_M: [i32; 32];
+static mut BUS_S: [i32; 32];
+static mut P: [i32; 4];
+static mut T: [i32; 4];
+
+pub fn setup(i: u32 in 0..=31, osc: i16) {
+    OSC[i] = osc;
+}
+
+pub fn set_gains(idx: u32 in 0..=3, p: i32, t: i32) {
+    P[idx] = p;
+    T[idx] = t;
+}
+
+#[hot]
+pub fn mix_ramp(len: u32 in 0..=32, is_mod: bool) -> i32 {
+    let p_gl: i32 = P[0];
+    let p_gr: i32 = P[1];
+    let p_gm: i32 = P[2];
+    let p_gs: i32 = P[3];
+    let d_gl: i32 = T[0] -% p_gl;
+    let d_gr: i32 = T[1] -% p_gr;
+    let d_gm: i32 = T[2] -% p_gm;
+    let d_gs: i32 = T[3] -% p_gs;
+    for n in 0u32..len {
+        let filt: i32 = OSC[n] as i32;
+        let n1: i32 = (n +% 1u32) as i32;
+        let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
+        let y: i16 = ((filt *% gm_n) >> 16i32) as i16;
+        if is_mod {
+            PREV_Y[n] = y;
+        } else {
+            let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
+            let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
+            let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
+            BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+            BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+            BUS_M[n] = BUS_M[n] +% (y as i32);
+            BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
+        }
+    }
+    if is_mod {
+        PREV_Y[31] as i32
+    } else {
+        BUS_L[31] +% BUS_R[31] +% BUS_M[31] +% BUS_S[31]
+    }
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    // Carrier ramp loop shares one bus pointer (+384), uses no IV multiplies (only the 4 sample
+    // multiplies), and spills no accumulators to [r15+...].
+    assert!(
+        asm.lines()
+            .any(|l| l.trim().starts_with("r1 = ") && l.ends_with(" + 384")),
+        "expected shared 4-bus pointer in carrier ramp loop:\n{asm}"
+    );
+    // Find the carrier ramp loop block (contains `+ 384`) and verify <= 4 multiplies and 0 [r15] stores.
+    let lines: Vec<&str> = asm.lines().collect();
+    let idx384 = lines
+        .iter()
+        .position(|l| l.ends_with(" + 384"))
+        .expect("carrier loop");
+    let start = (0..=idx384)
+        .rev()
+        .find(|&i| lines[i].starts_with(".L_"))
+        .unwrap();
+    let end = (idx384..lines.len())
+        .find(|&i| lines[i].trim().starts_with("if (") && lines[i].contains(" goto "))
+        .unwrap();
+    let body = &lines[start..=end];
+    let muls = body.iter().filter(|l| l.contains(" * ")).count();
+    let frame_stores = body
+        .iter()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("[r15") || t.starts_with("h[r15") || t.starts_with("b[r15")
+        })
+        .count();
+    assert_eq!(
+        muls,
+        4,
+        "expected only 4 sample multiplies:\n{}",
+        body.join("\n")
+    );
+    assert_eq!(
+        frame_stores,
+        0,
+        "expected no frame stores in carrier ramp loop:\n{}",
+        body.join("\n")
+    );
+
+    // Bit-exact VM verification across edge lengths, signs, and modulator/carrier modes.
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    let mut osc = [0i16; 32];
+    for (i, slot) in osc.iter_mut().enumerate() {
+        let v = ((i as i32 - 15) * 2047) as i16;
+        *slot = v;
+        vm.call("setup", &[ctx, i as u32, v as u16 as u32]);
+    }
+    let gains = [
+        (12000i32, 65536i32),
+        (60000, 1000),
+        (32768, 0),
+        (500, 48000),
+    ];
+    for (i, &(p, t)) in gains.iter().enumerate() {
+        vm.call("set_gains", &[ctx, i as u32, p as u32, t as u32]);
+    }
+    let mut bl = [0i32; 32];
+    let mut br = [0i32; 32];
+    let mut bm = [0i32; 32];
+    let mut bs = [0i32; 32];
+    let mut prev_y = [0i16; 32];
+    for (len, is_mod) in [
+        (0u32, false),
+        (1, false),
+        (17, true),
+        (32, false),
+        (32, true),
+    ] {
+        for n in 0..len as usize {
+            let filt = osc[n] as i32;
+            let n1 = (n as i32).wrapping_add(1);
+            let gm = gains[2]
+                .0
+                .wrapping_add(gains[2].1.wrapping_sub(gains[2].0).wrapping_mul(n1) >> 5);
+            let y = (filt.wrapping_mul(gm) >> 16) as i16;
+            if is_mod {
+                prev_y[n] = y;
+            } else {
+                let gl = gains[0]
+                    .0
+                    .wrapping_add(gains[0].1.wrapping_sub(gains[0].0).wrapping_mul(n1) >> 5);
+                let gr = gains[1]
+                    .0
+                    .wrapping_add(gains[1].1.wrapping_sub(gains[1].0).wrapping_mul(n1) >> 5);
+                let gs = gains[3]
+                    .0
+                    .wrapping_add(gains[3].1.wrapping_sub(gains[3].0).wrapping_mul(n1) >> 5);
+                bl[n] = bl[n].wrapping_add(filt.wrapping_mul(gl) >> 16);
+                br[n] = br[n].wrapping_add(filt.wrapping_mul(gr) >> 16);
+                bm[n] = bm[n].wrapping_add(y as i32);
+                bs[n] = bs[n].wrapping_add(filt.wrapping_mul(gs) >> 16);
+            }
+        }
+        let expected = if is_mod {
+            prev_y[31] as i32
+        } else {
+            bl[31]
+                .wrapping_add(br[31])
+                .wrapping_add(bm[31])
+                .wrapping_add(bs[31])
+        };
+        assert_eq!(
+            vm.call("mix_ramp", &[ctx, len, u32::from(is_mod)]) as i32,
+            expected,
+            "mismatch for len={len}, is_mod={is_mod}"
+        );
     }
 }
 

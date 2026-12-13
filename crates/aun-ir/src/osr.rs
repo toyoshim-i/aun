@@ -17,16 +17,8 @@ struct BasicIv {
 #[derive(Clone, Copy)]
 enum SrKind {
     Mul(i64),
+    MulInv(ValueId),
     Shl(u8),
-}
-
-impl SrKind {
-    fn factor(self) -> i64 {
-        match self {
-            SrKind::Mul(k) => k,
-            SrKind::Shl(shift) => 1i64 << shift,
-        }
-    }
 }
 
 struct SrCandidate {
@@ -34,6 +26,8 @@ struct SrCandidate {
     inst_idx: usize,
     dst: ValueId,
     biv: BasicIv,
+    offset: i64,
+    target_ty: IntType,
     kind: SrKind,
 }
 
@@ -89,13 +83,17 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
             .map(|(i, b)| (b.id, i))
             .collect();
 
-        // Collect constant integers and all BinOp definitions in `body` / function.
+        // Collect constant integers, definitions inside `body`, and loop BinOps.
         let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
         let mut loop_binops: HashMap<ValueId, (IrBinOp, ArithMode, IntType, ValueId, ValueId)> =
             HashMap::new();
+        let mut def_in_body: HashSet<ValueId> = HashSet::new();
         for bb in &func.blocks {
             let in_loop = body.contains(&bb.id);
             for inst in &bb.insts {
+                if in_loop && let Some(d) = inst.dst() {
+                    def_in_body.insert(d);
+                }
                 match inst {
                     IrInst::ConstInt {
                         dst,
@@ -191,13 +189,86 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
             continue;
         }
 
-        // Scan `body` for strength-reducible `iv *% k` or `iv <<% shift`.
+        // Build linear derived IVs inside `body`: `biv`, `biv + c`, `biv - c`, and
+        // same-width signed/unsigned casts of linear IVs (e.g. `(n +% 1u32) as i32`).
+        let mut linear_ivs: HashMap<ValueId, (BasicIv, i64, IntType)> = bivs
+            .iter()
+            .map(|(&v, &biv)| (v, (biv, 0, biv.ty)))
+            .collect();
+        for &bb_id in cfg.rpo() {
+            if !body.contains(&bb_id) {
+                continue;
+            }
+            for inst in &func.blocks[bb_map[&bb_id]].insts {
+                match inst {
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping | ArithMode::Checked,
+                        ty: IrType::Int(it),
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if let Some(&(biv, off, lit)) = linear_ivs.get(lhs)
+                            && lit == *it
+                            && let Some(&(cit, c)) = const_ints.get(rhs)
+                            && cit == *it
+                        {
+                            linear_ivs
+                                .insert(*dst, (biv, truncate_int(off.wrapping_add(c), *it), *it));
+                        } else if let Some(&(biv, off, lit)) = linear_ivs.get(rhs)
+                            && lit == *it
+                            && let Some(&(cit, c)) = const_ints.get(lhs)
+                            && cit == *it
+                        {
+                            linear_ivs
+                                .insert(*dst, (biv, truncate_int(off.wrapping_add(c), *it), *it));
+                        }
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping | ArithMode::Checked,
+                        ty: IrType::Int(it),
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if let Some(&(biv, off, lit)) = linear_ivs.get(lhs)
+                            && lit == *it
+                            && let Some(&(cit, c)) = const_ints.get(rhs)
+                            && cit == *it
+                        {
+                            linear_ivs
+                                .insert(*dst, (biv, truncate_int(off.wrapping_sub(c), *it), *it));
+                        }
+                    }
+                    IrInst::Cast {
+                        dst,
+                        val,
+                        from_ty: IrType::Int(ft),
+                        to_ty: IrType::Int(tt),
+                    } if ft.bit_width() == tt.bit_width() => {
+                        if let Some(&(biv, off, lit)) = linear_ivs.get(val)
+                            && lit == *ft
+                        {
+                            linear_ivs.insert(*dst, (biv, truncate_int(off, *tt), *tt));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Scan `body` for strength-reducible `iv *% k`, `iv <<% shift`, or `inv *% (iv +% c)`.
         let mut candidates: Vec<SrCandidate> = Vec::new();
         for &bb_id in cfg.rpo() {
             if !body.contains(&bb_id) {
                 continue;
             }
             let bb = &func.blocks[bb_map[&bb_id]];
+            let executes_every_iter = cfg.dominates(bb_id, latch);
             for (inst_idx, inst) in bb.insts.iter().enumerate() {
                 let IrInst::BinOp {
                     dst,
@@ -228,6 +299,8 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                                 inst_idx,
                                 dst: *dst,
                                 biv,
+                                offset: 0,
+                                target_ty: *it,
                                 kind: SrKind::Mul(k),
                             });
                         } else if let Some(&biv) = bivs.get(rhs)
@@ -242,8 +315,40 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                                 inst_idx,
                                 dst: *dst,
                                 biv,
+                                offset: 0,
+                                target_ty: *it,
                                 kind: SrKind::Mul(k),
                             });
+                        } else if executes_every_iter {
+                            if let Some(&(biv, offset, lit)) = linear_ivs.get(lhs)
+                                && lit == *it
+                                && !def_in_body.contains(rhs)
+                                && !const_ints.contains_key(rhs)
+                            {
+                                candidates.push(SrCandidate {
+                                    bb_id,
+                                    inst_idx,
+                                    dst: *dst,
+                                    biv,
+                                    offset,
+                                    target_ty: *it,
+                                    kind: SrKind::MulInv(*rhs),
+                                });
+                            } else if let Some(&(biv, offset, lit)) = linear_ivs.get(rhs)
+                                && lit == *it
+                                && !def_in_body.contains(lhs)
+                                && !const_ints.contains_key(lhs)
+                            {
+                                candidates.push(SrCandidate {
+                                    bb_id,
+                                    inst_idx,
+                                    dst: *dst,
+                                    biv,
+                                    offset,
+                                    target_ty: *it,
+                                    kind: SrKind::MulInv(*lhs),
+                                });
+                            }
                         }
                     }
                     IrBinOp::Shl => {
@@ -259,6 +364,8 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                                 inst_idx,
                                 dst: *dst,
                                 biv,
+                                offset: 0,
+                                target_ty: *it,
                                 kind: SrKind::Shl(shift as u8),
                             });
                         }
@@ -308,63 +415,189 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
             let Some(&init_val) = biv_inits.get(&cand.biv.phi_dst) else {
                 continue;
             };
-            let ty = IrType::Int(cand.biv.ty);
-            let k = cand.kind.factor();
+            let ty = IrType::Int(cand.target_ty);
 
-            // Compute sr_init in preheader.
-            let sr_init = func.next_val;
-            func.next_val += 1;
-            if let Some(&(cit, init_c)) = const_ints.get(&init_val)
-                && cit == cand.biv.ty
-            {
-                let v = truncate_int((init_c as i128 * k as i128) as i64, cand.biv.ty);
-                pre_insts.push(IrInst::ConstInt {
-                    dst: sr_init,
-                    ty: ty.clone(),
-                    val: v,
-                });
-            } else {
-                let k_val = func.next_val;
-                func.next_val += 1;
-                match cand.kind {
-                    SrKind::Mul(factor) => {
+            let (sr_init, sr_step) = match cand.kind {
+                SrKind::Mul(_) | SrKind::Shl(_) => {
+                    let k = match cand.kind {
+                        SrKind::Mul(k) => k,
+                        SrKind::Shl(shift) => 1i64 << shift,
+                        SrKind::MulInv(_) => unreachable!(),
+                    };
+                    let sr_init = func.next_val;
+                    func.next_val += 1;
+                    if let Some(&(cit, init_c)) = const_ints.get(&init_val)
+                        && cit == cand.biv.ty
+                    {
+                        let v = truncate_int((init_c as i128 * k as i128) as i64, cand.biv.ty);
                         pre_insts.push(IrInst::ConstInt {
-                            dst: k_val,
-                            ty: ty.clone(),
-                            val: factor,
-                        });
-                        pre_insts.push(IrInst::BinOp {
                             dst: sr_init,
+                            ty: ty.clone(),
+                            val: v,
+                        });
+                    } else {
+                        let k_val = func.next_val;
+                        func.next_val += 1;
+                        match cand.kind {
+                            SrKind::Mul(factor) => {
+                                pre_insts.push(IrInst::ConstInt {
+                                    dst: k_val,
+                                    ty: ty.clone(),
+                                    val: factor,
+                                });
+                                pre_insts.push(IrInst::BinOp {
+                                    dst: sr_init,
+                                    op: IrBinOp::Mul,
+                                    mode: ArithMode::Wrapping,
+                                    ty: ty.clone(),
+                                    lhs: init_val,
+                                    rhs: k_val,
+                                    site_id: 0,
+                                });
+                            }
+                            SrKind::Shl(shift) => {
+                                pre_insts.push(IrInst::ConstInt {
+                                    dst: k_val,
+                                    ty: ty.clone(),
+                                    val: shift as i64,
+                                });
+                                pre_insts.push(IrInst::BinOp {
+                                    dst: sr_init,
+                                    op: IrBinOp::Shl,
+                                    mode: ArithMode::Wrapping,
+                                    ty: ty.clone(),
+                                    lhs: init_val,
+                                    rhs: k_val,
+                                    site_id: 0,
+                                });
+                            }
+                            SrKind::MulInv(_) => unreachable!(),
+                        }
+                    }
+                    let sr_step = func.next_val;
+                    func.next_val += 1;
+                    let step_val =
+                        truncate_int((cand.biv.step as i128 * k as i128) as i64, cand.biv.ty);
+                    latch_insts.push(IrInst::ConstInt {
+                        dst: sr_step,
+                        ty: ty.clone(),
+                        val: step_val,
+                    });
+                    (sr_init, sr_step)
+                }
+                SrKind::MulInv(inv) => {
+                    // Initial value: `((init_val +% offset) as target_ty) *% inv`.
+                    let sr_init = if let Some(&(cit, init_c)) = const_ints.get(&init_val)
+                        && cit == cand.biv.ty
+                    {
+                        let eff_c = truncate_int(init_c.wrapping_add(cand.offset), cand.target_ty);
+                        if eff_c == 0 {
+                            let z = func.next_val;
+                            func.next_val += 1;
+                            pre_insts.push(IrInst::ConstInt {
+                                dst: z,
+                                ty: ty.clone(),
+                                val: 0,
+                            });
+                            z
+                        } else if eff_c == 1 {
+                            inv
+                        } else {
+                            let c_val = func.next_val;
+                            let prod = c_val + 1;
+                            func.next_val += 2;
+                            pre_insts.push(IrInst::ConstInt {
+                                dst: c_val,
+                                ty: ty.clone(),
+                                val: eff_c,
+                            });
+                            pre_insts.push(IrInst::BinOp {
+                                dst: prod,
+                                op: IrBinOp::Mul,
+                                mode: ArithMode::Wrapping,
+                                ty: ty.clone(),
+                                lhs: inv,
+                                rhs: c_val,
+                                site_id: 0,
+                            });
+                            prod
+                        }
+                    } else {
+                        let mut base_init = init_val;
+                        if cand.biv.ty != cand.target_ty {
+                            let c = func.next_val;
+                            func.next_val += 1;
+                            pre_insts.push(IrInst::Cast {
+                                dst: c,
+                                val: base_init,
+                                from_ty: IrType::Int(cand.biv.ty),
+                                to_ty: ty.clone(),
+                            });
+                            base_init = c;
+                        }
+                        if cand.offset != 0 {
+                            let off_v = func.next_val;
+                            let sum = off_v + 1;
+                            func.next_val += 2;
+                            pre_insts.push(IrInst::ConstInt {
+                                dst: off_v,
+                                ty: ty.clone(),
+                                val: cand.offset,
+                            });
+                            pre_insts.push(IrInst::BinOp {
+                                dst: sum,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: ty.clone(),
+                                lhs: base_init,
+                                rhs: off_v,
+                                site_id: 0,
+                            });
+                            base_init = sum;
+                        }
+                        let prod = func.next_val;
+                        func.next_val += 1;
+                        pre_insts.push(IrInst::BinOp {
+                            dst: prod,
                             op: IrBinOp::Mul,
                             mode: ArithMode::Wrapping,
                             ty: ty.clone(),
-                            lhs: init_val,
-                            rhs: k_val,
+                            lhs: inv,
+                            rhs: base_init,
                             site_id: 0,
                         });
-                    }
-                    SrKind::Shl(shift) => {
+                        prod
+                    };
+
+                    // Step: `(step as target_ty) *% inv` (hoisted in preheader).
+                    let step_t = truncate_int(cand.biv.step, cand.target_ty);
+                    let sr_step = if step_t == 1 {
+                        inv
+                    } else {
+                        let s_val = func.next_val;
+                        let prod = s_val + 1;
+                        func.next_val += 2;
                         pre_insts.push(IrInst::ConstInt {
-                            dst: k_val,
+                            dst: s_val,
                             ty: ty.clone(),
-                            val: shift as i64,
+                            val: step_t,
                         });
                         pre_insts.push(IrInst::BinOp {
-                            dst: sr_init,
-                            op: IrBinOp::Shl,
+                            dst: prod,
+                            op: IrBinOp::Mul,
                             mode: ArithMode::Wrapping,
                             ty: ty.clone(),
-                            lhs: init_val,
-                            rhs: k_val,
+                            lhs: inv,
+                            rhs: s_val,
                             site_id: 0,
                         });
-                    }
+                        prod
+                    };
+                    (sr_init, sr_step)
                 }
-            }
+            };
 
             let sr_iv = func.next_val;
-            func.next_val += 1;
-            let sr_step = func.next_val;
             func.next_val += 1;
             let sr_next = func.next_val;
             func.next_val += 1;
@@ -375,12 +608,6 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                 incoming: vec![(pre_id, sr_init), (latch, sr_next)],
             });
 
-            let step_val = truncate_int((cand.biv.step as i128 * k as i128) as i64, cand.biv.ty);
-            latch_insts.push(IrInst::ConstInt {
-                dst: sr_step,
-                ty: ty.clone(),
-                val: step_val,
-            });
             latch_insts.push(IrInst::BinOp {
                 dst: sr_next,
                 op: IrBinOp::Add,
@@ -592,5 +819,152 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, IrInst::ConstInt { val: 4, .. }))
         );
+    }
+
+    #[test]
+    fn osr_reduces_invariant_mul_of_offset_cast_iv() {
+        let u32t = IrType::Int(IntType::U32);
+        let i32t = IrType::Int(IntType::I32);
+        let func = IrFunction {
+            id: 0,
+            name: "ramp".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: true,
+            branch_hints: HashMap::new(),
+            param_count: 2,
+            locals: vec![
+                crate::LocalSlot {
+                    id: 0,
+                    name: "len".into(),
+                    ty: u32t.clone(),
+                    mutable: false,
+                },
+                crate::LocalSlot {
+                    id: 1,
+                    name: "delta".into(),
+                    ty: i32t.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: i32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 2,
+                            slot: 1,
+                            ty: i32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 4,
+                            ty: u32t.clone(),
+                            incoming: vec![(0, 0), (2, 6)],
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Checked,
+                            ty: u32t.clone(),
+                            lhs: 4,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 5,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 4,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                        IrInst::Cast {
+                            dst: 7,
+                            val: 6,
+                            from_ty: u32t,
+                            to_ty: i32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Mul,
+                            mode: ArithMode::Wrapping,
+                            ty: i32t.clone(),
+                            lhs: 2,
+                            rhs: 7,
+                            site_id: 0,
+                        },
+                        IrInst::PortOut { port: 0, val: 8 },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(Some(2)),
+                },
+            ],
+            next_val: 9,
+        };
+        let mut prog = verify_prog(func);
+        assert!(osr(&mut prog.functions[0]));
+        verify_program(&prog).expect("invariant OSR output must verify");
+        // Zero multiplies remain anywhere (init is `delta`, step is `delta`).
+        assert!(!prog.functions[0].blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Mul,
+                        ..
+                    }
+                )
+            })
+        }));
     }
 }

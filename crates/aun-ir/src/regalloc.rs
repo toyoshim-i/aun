@@ -224,14 +224,31 @@ pub fn allocate_cross_block_regs(
     let mut loop_depth = vec![0u32; func.blocks.len()];
     let mut innermost_latch: Vec<Option<BlockId>> = vec![None; func.blocks.len()];
     let mut innermost_len: Vec<usize> = vec![usize::MAX; func.blocks.len()];
+    let mut simple_loop_bb = vec![false; func.blocks.len()];
     for nl in cfg.natural_loops() {
         let len = nl.body.len();
+        let is_simple = len <= 2
+            && nl.body.iter().all(|bid| {
+                bb_idx_by_id.get(bid).is_some_and(|&bi| {
+                    !func.blocks[bi].insts.iter().any(|i| {
+                        matches!(
+                            i,
+                            IrInst::Call { .. }
+                                | IrInst::ExternCall { .. }
+                                | IrInst::CallIndirect { .. }
+                                | IrInst::StateDispatch { .. }
+                                | IrInst::StateTransition { .. }
+                        )
+                    })
+                })
+            });
         for &bb_id in &nl.body {
             if let Some(&bi) = bb_idx_by_id.get(&bb_id) {
                 loop_depth[bi] = loop_depth[bi].saturating_add(1);
                 if len < innermost_len[bi] {
                     innermost_len[bi] = len;
                     innermost_latch[bi] = Some(nl.latch);
+                    simple_loop_bb[bi] = is_simple;
                 }
             }
         }
@@ -323,6 +340,8 @@ pub fn allocate_cross_block_regs(
     let mut slot_weight: Vec<u64> = vec![0; func.locals.len()];
     let mut slot_blocks: Vec<HashSet<BlockId>> = vec![HashSet::new(); func.locals.len()];
     let mut slot_accesses: Vec<u32> = vec![0; func.locals.len()];
+    let mut slot_loop_reads: Vec<bool> = vec![false; func.locals.len()];
+    let mut slot_loop_writes: Vec<bool> = vec![false; func.locals.len()];
 
     // Parameter slots are written once at entry.
     if let Some(entry_bb) = func.blocks.first() {
@@ -344,12 +363,26 @@ pub fn allocate_cross_block_regs(
         let w = bb_weight[bi];
         for inst in &bb.insts {
             match inst {
-                IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } => {
+                IrInst::LoadLocal { slot, .. } => {
                     let s = *slot as usize;
                     if s < func.locals.len() {
                         slot_weight[s] = slot_weight[s].saturating_add(w);
                         slot_blocks[s].insert(bb.id);
                         slot_accesses[s] = slot_accesses[s].saturating_add(1);
+                        if loop_depth[bi] > 0 {
+                            slot_loop_reads[s] = true;
+                        }
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < func.locals.len() {
+                        slot_weight[s] = slot_weight[s].saturating_add(w);
+                        slot_blocks[s].insert(bb.id);
+                        slot_accesses[s] = slot_accesses[s].saturating_add(1);
+                        if simple_loop_bb[bi] {
+                            slot_loop_writes[s] = true;
+                        }
                     }
                 }
                 IrInst::AddrGlobal { dst, .. } => {
@@ -442,9 +475,16 @@ pub fn allocate_cross_block_regs(
         }
         let id = objs.len();
         objs.push(RegObj::Slot(sid));
-        // `slot_weight[s]` already sums `bb_weight` for every load and store, matching
-        // `val_weight[v]` units directly (1 memory op per weight unit, #375).
-        obj_weight.push(slot_weight[s]);
+        // `slot_weight[s]` sums `bb_weight` for every load and store (#375).
+        // Spilling a loop-carried mutable slot (both read and written in a loop)
+        // also breaks intra-block load aliasing and cannot be per-loop hoisted,
+        // so weight it 2x relative to read-only invariants (#521).
+        let w = if slot_loop_reads[s] && slot_loop_writes[s] {
+            slot_weight[s].saturating_mul(2)
+        } else {
+            slot_weight[s]
+        };
+        obj_weight.push(w);
         slot_to_obj[s] = Some(id);
     }
 

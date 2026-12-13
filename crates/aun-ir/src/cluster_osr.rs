@@ -46,6 +46,9 @@ pub fn osr_adjacent_static_clusters(
         if rewrite_fn(func, global_ram_addr, effective_max_disp, ptr_ty) {
             any_changed = true;
         }
+        if coalesce_adjacent_ptr_ivs(func, global_ram_addr, effective_max_disp, ptr_ty) {
+            any_changed = true;
+        }
     }
     any_changed
 }
@@ -504,6 +507,356 @@ fn rewrite_fn(
         any_changed = true;
     }
 
+    any_changed
+}
+
+/// Coalesces already-OSR'd co-strided adjacent static-array pointer IVs in high-pressure loops
+/// into a single running pointer plus `FieldAddr` displacements (#521).
+fn coalesce_adjacent_ptr_ivs(
+    func: &mut IrFunction,
+    global_ram_addr: &HashMap<u32, u32>,
+    max_disp: u32,
+    ptr_ty: IntType,
+) -> bool {
+    let cfg = Cfg::build(func);
+    let Some(entry_id) = cfg.entry_block() else {
+        return false;
+    };
+    let bb_idx_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let escaped = func.escaped_locals();
+    let ptr_ir_ty = IrType::Int(ptr_ty);
+
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut global_off_of: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                def_bb.insert(d, bb.id);
+            }
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    consts.insert(*dst, *val);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    global_off_of.insert(*dst, (*global, 0));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(gid, off)) = global_off_of.get(base)
+                        && let Some(noff) = off.checked_add(*byte_offset)
+                    {
+                        global_off_of.insert(*dst, (gid, noff));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+    for lp in cfg.natural_loops() {
+        let e = by_header
+            .entry(lp.header)
+            .or_insert_with(|| (Vec::new(), BTreeSet::new()));
+        e.0.push(lp.latch);
+        e.1.extend(&lp.body);
+    }
+    let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+        .into_iter()
+        .filter_map(|(h, (latches, body))| {
+            (h != entry_id && latches.len() == 1).then_some((h, latches[0], body))
+        })
+        .collect();
+    loops.sort_by_key(|(h, _, body)| (body.len(), *h));
+
+    let mut any_changed = false;
+    let mut next_val = func.next_val;
+    for (header, latch, body) in loops {
+        let outside_preds: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader_id = outside_preds[0];
+        let Some(&latch_idx) = bb_idx_map.get(&latch) else {
+            continue;
+        };
+
+        // Measure loop register pressure: distinct non-escaped slots + cross-block non-const values.
+        let mut live_slots: HashSet<SlotId> = HashSet::new();
+        let mut live_vals: HashSet<ValueId> = HashSet::new();
+        let mut slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+        let mut local_loads: HashMap<ValueId, SlotId> = HashMap::new();
+        for &bid in &body {
+            let bi = bb_idx_map[&bid];
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                match inst {
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        slot_stores.entry(*slot).or_default().push((bid, ii, *val));
+                        if (*slot as usize) >= escaped.len() || !escaped[*slot as usize] {
+                            live_slots.insert(*slot);
+                        }
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        local_loads.insert(*dst, *slot);
+                        if (*slot as usize) >= escaped.len() || !escaped[*slot as usize] {
+                            live_slots.insert(*slot);
+                        }
+                    }
+                    _ => {}
+                }
+                inst.for_each_use(|v| {
+                    if !consts.contains_key(&v)
+                        && !global_off_of.contains_key(&v)
+                        && def_bb.get(&v).is_some_and(|b| !body.contains(b))
+                    {
+                        live_vals.insert(v);
+                    }
+                });
+            }
+        }
+        // Only coalesce already-OSR'd pointers when loop pressure exceeds 10 callee-saved regs.
+        if live_slots.len() + live_vals.len() <= 10 {
+            continue;
+        }
+
+        let mut add_defs: HashMap<ValueId, (usize, ValueId, ValueId)> = HashMap::new();
+        for (ii, inst) in func.blocks[latch_idx].insts.iter().enumerate() {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } = inst
+                && *ty == ptr_ir_ty
+            {
+                add_defs.insert(*dst, (ii, *lhs, *rhs));
+            }
+        }
+
+        // Find pointer IVs initialized from a static RAM global and stepped by a constant in `latch`.
+        struct PtrIv {
+            slot: SlotId,
+            step: i64,
+            ram_addr: u32,
+            init_bb: BlockId,
+            init_ii: usize,
+            latch_store_ii: usize,
+            latch_add_ii: usize,
+            latch_load_val: ValueId,
+        }
+        let mut ptr_ivs: Vec<PtrIv> = Vec::new();
+        for (&slot, stores) in &slot_stores {
+            if stores.len() != 1
+                || ((slot as usize) < escaped.len() && escaped[slot as usize])
+                || func
+                    .locals
+                    .get(slot as usize)
+                    .is_none_or(|l| l.ty != ptr_ir_ty)
+            {
+                continue;
+            }
+            let (s_bid, s_ii, next_v) = stores[0];
+            if s_bid != latch {
+                continue;
+            }
+            let Some(&(add_ii, lhs, rhs)) = add_defs.get(&next_v) else {
+                continue;
+            };
+            let (step, load_v) = if local_loads.get(&lhs) == Some(&slot) {
+                match consts.get(&rhs).copied() {
+                    Some(c) if c > 0 => (c, lhs),
+                    _ => continue,
+                }
+            } else if local_loads.get(&rhs) == Some(&slot) {
+                match consts.get(&lhs).copied() {
+                    Some(c) if c > 0 => (c, rhs),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            // Ensure `slot` is never read outside `body` or in `latch` after its increment store.
+            let read_outside = func.blocks.iter().any(|bb| {
+                !body.contains(&bb.id)
+                    && bb
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, IrInst::LoadLocal { slot: s2, .. } if *s2 == slot))
+            });
+            let read_after_store = func.blocks[latch_idx].insts[s_ii + 1..]
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadLocal { slot: s2, .. } if *s2 == slot));
+            if read_outside || read_after_store {
+                continue;
+            }
+            // Locate unique preheader initialization `slot = &GLOBAL [+ off]` within 3 single-pred hops.
+            let mut cur = preheader_id;
+            let mut found_init: Option<(BlockId, usize, u32)> = None;
+            for _ in 0..4 {
+                let bi = bb_idx_map[&cur];
+                if let Some((ii, val)) =
+                    func.blocks[bi]
+                        .insts
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(ii, i)| match i {
+                            IrInst::StoreLocal { slot: s2, val, .. } if *s2 == slot => {
+                                Some((ii, *val))
+                            }
+                            _ => None,
+                        })
+                {
+                    if let Some(&(gid, off)) = global_off_of.get(&val)
+                        && let Some(&base_addr) = global_ram_addr.get(&gid)
+                        && let Some(ram_addr) = base_addr.checked_add(u32::from(off))
+                    {
+                        found_init = Some((cur, ii, ram_addr));
+                    }
+                    break;
+                }
+                let preds = cfg.preds(cur);
+                if preds.len() == 1 && !body.contains(&preds[0]) {
+                    cur = preds[0];
+                } else {
+                    break;
+                }
+            }
+            if let Some((init_bb, init_ii, ram_addr)) = found_init {
+                ptr_ivs.push(PtrIv {
+                    slot,
+                    step,
+                    ram_addr,
+                    init_bb,
+                    init_ii,
+                    latch_store_ii: s_ii,
+                    latch_add_ii: add_ii,
+                    latch_load_val: load_v,
+                });
+            }
+        }
+
+        // Group by `step`, sort by `ram_addr`, and coalesce clusters within `max_disp`.
+        let mut by_step: HashMap<i64, Vec<PtrIv>> = HashMap::new();
+        for piv in ptr_ivs {
+            by_step.entry(piv.step).or_default().push(piv);
+        }
+        let mut replacements: HashMap<SlotId, (SlotId, u16)> = HashMap::new();
+        let mut drop_insts: HashMap<BlockId, HashSet<usize>> = HashMap::new();
+        let mut dead_latch_loads: HashSet<ValueId> = HashSet::new();
+        let mut steps: Vec<i64> = by_step.keys().copied().collect();
+        steps.sort_unstable();
+        for step in steps {
+            let mut ivs = by_step.remove(&step).unwrap();
+            ivs.sort_by_key(|p| (p.ram_addr, p.slot));
+            let mut i = 0usize;
+            while i < ivs.len() {
+                let anchor = &ivs[i];
+                let mut j = i + 1;
+                while j < ivs.len() && ivs[j].ram_addr - anchor.ram_addr <= max_disp {
+                    j += 1;
+                }
+                if j - i >= 2 {
+                    for piv in &ivs[i + 1..j] {
+                        let disp = (piv.ram_addr - anchor.ram_addr) as u16;
+                        replacements.insert(piv.slot, (anchor.slot, disp));
+                        drop_insts
+                            .entry(piv.init_bb)
+                            .or_default()
+                            .insert(piv.init_ii);
+                        let lset = drop_insts.entry(latch).or_default();
+                        lset.insert(piv.latch_store_ii);
+                        lset.insert(piv.latch_add_ii);
+                        dead_latch_loads.insert(piv.latch_load_val);
+                    }
+                }
+                i = j;
+            }
+        }
+        if replacements.is_empty() {
+            continue;
+        }
+
+        // Drop dead init stores, latch stores/adds, and single-use latch increment loads.
+        for (ii, inst) in func.blocks[latch_idx].insts.iter().enumerate() {
+            if let IrInst::LoadLocal { dst, .. } = inst
+                && dead_latch_loads.contains(dst)
+            {
+                let used_elsewhere = func.blocks.iter().any(|bb| {
+                    let drops = drop_insts.get(&bb.id);
+                    bb.insts.iter().enumerate().any(|(k, ins)| {
+                        !drops.is_some_and(|d| d.contains(&k)) && ins.uses_val(*dst)
+                    }) || matches!(bb.term, Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) if cond == *dst)
+                });
+                if !used_elsewhere {
+                    drop_insts.entry(latch).or_default().insert(ii);
+                }
+            }
+        }
+        for (bid, drops) in drop_insts {
+            let bi = bb_idx_map[&bid];
+            let mut idx = 0usize;
+            func.blocks[bi].insts.retain(|_| {
+                let keep = !drops.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+
+        // Rewrite remaining loads of coalesced pointer slots in `body`.
+        for &bid in &body {
+            let bi = bb_idx_map[&bid];
+            let old = std::mem::take(&mut func.blocks[bi].insts);
+            let mut new_insts = Vec::with_capacity(old.len() + 8);
+            for inst in old {
+                if let IrInst::LoadLocal { dst, slot, ty } = &inst
+                    && let Some(&(anchor_slot, disp)) = replacements.get(slot)
+                {
+                    if disp == 0 {
+                        new_insts.push(IrInst::LoadLocal {
+                            dst: *dst,
+                            slot: anchor_slot,
+                            ty: ty.clone(),
+                        });
+                    } else {
+                        let tmp = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::LoadLocal {
+                            dst: tmp,
+                            slot: anchor_slot,
+                            ty: ty.clone(),
+                        });
+                        new_insts.push(IrInst::FieldAddr {
+                            dst: *dst,
+                            base: tmp,
+                            byte_offset: disp,
+                        });
+                    }
+                } else {
+                    new_insts.push(inst);
+                }
+            }
+            func.blocks[bi].insts = new_insts;
+        }
+        any_changed = true;
+    }
+    func.next_val = next_val;
     any_changed
 }
 

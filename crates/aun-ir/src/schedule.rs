@@ -275,24 +275,41 @@ fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
         let mut group = vec![];
         let mut mul = false;
         for i in (end.saturating_sub(40)..end).rev() {
-            let IrInst::BinOp {
-                dst,
-                op,
-                mode,
-                rhs,
-                ty: IrType::Int(crate::IntType::I32),
-                ..
-            } = &insts[i]
-            else {
-                continue;
-            };
-            if !needed.contains(dst) || counts.get(dst) != Some(&1) || live_out.contains(dst) {
-                continue;
-            }
-            match op {
-                IrBinOp::Shr if shifts.contains(rhs) => {}
-                IrBinOp::Mul if *mode == ArithMode::Wrapping => mul = true,
-                IrBinOp::Add | IrBinOp::Sub if *mode == ArithMode::Wrapping => {}
+            match &insts[i] {
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    mode,
+                    rhs,
+                    ty: IrType::Int(crate::IntType::I32),
+                    ..
+                } => {
+                    if !needed.contains(dst)
+                        || counts.get(dst) != Some(&1)
+                        || live_out.contains(dst)
+                    {
+                        continue;
+                    }
+                    match op {
+                        IrBinOp::Shr if shifts.contains(rhs) => {}
+                        IrBinOp::Mul if *mode == ArithMode::Wrapping => mul = true,
+                        IrBinOp::Add | IrBinOp::Sub if *mode == ArithMode::Wrapping => {}
+                        _ => continue,
+                    }
+                }
+                IrInst::Cast {
+                    dst,
+                    from_ty: IrType::Int(_),
+                    to_ty: IrType::Int(_),
+                    ..
+                } => {
+                    if !needed.contains(dst)
+                        || counts.get(dst) != Some(&1)
+                        || live_out.contains(dst)
+                    {
+                        continue;
+                    }
+                }
                 _ => continue,
             }
             group.push(i);

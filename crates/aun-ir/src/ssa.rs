@@ -812,14 +812,135 @@ pub fn destruct_ssa_with_options(
         }
     }
 
-    if remat_loads && rematerialize_local_loads(func) {
-        changed = true;
-    }
+    let load_changed = if remat_loads {
+        rematerialize_local_loads(func)
+    } else {
+        sink_unused_header_local_loads(func)
+    };
+    changed |= load_changed;
     if demote_cross_block && demote_cross_block_ssa_to_locals(func) {
         changed = true;
     }
 
     changed
+}
+
+/// Sinks non-escaped `LoadLocal`s that are unused in their defining block into a
+/// single-predecessor successor dominating all uses (e.g., loop-header Phi loads
+/// that are only read inside the loop body). Keeps those loads intra-block for
+/// register aliasing and lets loop rotation / countdown passes see a clean header (#521).
+fn sink_unused_header_local_loads(func: &mut IrFunction) -> bool {
+    if func.blocks.len() < 2 {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let escaped = func.escaped_locals();
+    let bb_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut use_blocks: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
+    let mut used_in_phi: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::Phi { .. }) {
+                inst.for_each_use(|v| {
+                    used_in_phi.insert(v);
+                    use_blocks.entry(v).or_default().push(bb.id);
+                });
+            } else {
+                inst.for_each_use(|v| {
+                    use_blocks.entry(v).or_default().push(bb.id);
+                });
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                use_blocks.entry(v).or_default().push(bb.id);
+            }
+            _ => {}
+        }
+    }
+
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new(); // (from_bi, inst_idx, to_bi)
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let succs = cfg.succs(bb.id);
+        let single_pred_succs: Vec<(BlockId, usize)> = succs
+            .iter()
+            .copied()
+            .filter(|&s| s != bb.id && cfg.preds(s) == [bb.id])
+            .filter_map(|s| bb_idx.get(&s).map(|&si| (s, si)))
+            .collect();
+        if single_pred_succs.is_empty() {
+            continue;
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let IrInst::LoadLocal { dst, slot, .. } = inst else {
+                continue;
+            };
+            if (*slot as usize) < escaped.len() && escaped[*slot as usize] {
+                continue;
+            }
+            if used_in_phi.contains(dst) {
+                continue;
+            }
+            let Some(ub) = use_blocks.get(dst) else {
+                continue;
+            };
+            if ub.is_empty() || ub.contains(&bb.id) {
+                continue;
+            }
+            // No intervening store to `slot` or inline asm in `bb`.
+            let clobbered = bb.insts[ii + 1..].iter().any(|later| {
+                matches!(
+                    later,
+                    IrInst::StoreLocal { slot: s2, .. } if *s2 == *slot
+                ) || matches!(later, IrInst::InlineAsm { .. })
+            });
+            if clobbered {
+                continue;
+            }
+            if let Some(&(_, to_bi)) = single_pred_succs
+                .iter()
+                .find(|&&(s_id, _)| ub.iter().all(|&u| cfg.dominates(s_id, u)))
+            {
+                moves.push((bi, ii, to_bi));
+            }
+        }
+    }
+    if moves.is_empty() {
+        return false;
+    }
+
+    let mut by_from: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut by_to: HashMap<usize, Vec<IrInst>> = HashMap::new();
+    for (from_bi, ii, to_bi) in moves {
+        by_from.entry(from_bi).or_default().insert(ii);
+        by_to
+            .entry(to_bi)
+            .or_default()
+            .push(func.blocks[from_bi].insts[ii].clone());
+    }
+    for (from_bi, drop_set) in by_from {
+        let mut idx = 0usize;
+        func.blocks[from_bi].insts.retain(|_| {
+            let keep = !drop_set.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+    for (to_bi, moved) in by_to {
+        let phi_end = func.blocks[to_bi]
+            .insts
+            .iter()
+            .take_while(|i| matches!(i, IrInst::Phi { .. }))
+            .count();
+        func.blocks[to_bi].insts.splice(phi_end..phi_end, moved);
+    }
+    true
 }
 
 /// Coalesces non-interfering `Phi` nodes connected by Phi-to-Phi copy edges onto shared
