@@ -2020,36 +2020,81 @@ impl<'a> Codegen<'a> {
                 len,
             } => {
                 self.flush_caller_saved_regs(fid);
+                self.r12_global_base = None;
                 if *len > 0 {
-                    let lp = self.fresh_lbl("mcpy_lp");
-                    let dn = self.fresh_lbl("mcpy_dn");
+                    let words = (*len as u32) / 4;
+                    let rem = (*len as u32) % 4;
                     self.emit_load_val("r1", fid, *src_addr, 4, false);
                     self.emit_load_val("r2", fid, *dst_addr, 4, false);
-                    self.emit_mov32("r3", *len as u32);
-                    let _ = writeln!(self.asm, "{lp}:");
-                    let _ = writeln!(self.asm, "    cmp r3, #0\n    beq {dn}");
-                    let _ = writeln!(self.asm, "    ldrb r0, [r1, #0]\n    strb r0, [r2, #0]");
-                    let _ = writeln!(
-                        self.asm,
-                        "    add r1, r1, #1\n    add r2, r2, #1\n    sub r3, r3, #1\n    b {lp}\n{dn}:"
-                    );
+                    if words > 4 {
+                        let lp = self.fresh_lbl("mcpy_lp");
+                        self.emit_mov32("r3", words);
+                        let _ = writeln!(
+                            self.asm,
+                            "{lp}:\n    ldr r0, [r1], #4\n    str r0, [r2], #4\n    subs r3, r3, #1\n    bne {lp}"
+                        );
+                        for b in 0..rem {
+                            let _ = writeln!(
+                                self.asm,
+                                "    ldrb r0, [r1, #{b}]\n    strb r0, [r2, #{b}]"
+                            );
+                        }
+                    } else {
+                        for w in 0..words {
+                            let off = w * 4;
+                            let _ = writeln!(
+                                self.asm,
+                                "    ldr r0, [r1, #{off}]\n    str r0, [r2, #{off}]"
+                            );
+                        }
+                        for b in 0..rem {
+                            let off = words * 4 + b;
+                            let _ = writeln!(
+                                self.asm,
+                                "    ldrb r0, [r1, #{off}]\n    strb r0, [r2, #{off}]"
+                            );
+                        }
+                    }
                 }
             }
             IrInst::MemSet { dst_addr, val, len } => {
                 self.flush_caller_saved_regs(fid);
+                self.r12_global_base = None;
                 if *len > 0 {
-                    let lp = self.fresh_lbl("mset_lp");
-                    let dn = self.fresh_lbl("mset_dn");
+                    let words = (*len as u32) / 4;
+                    let rem = (*len as u32) % 4;
                     self.emit_load_val("r1", fid, *dst_addr, 4, false);
-                    self.emit_load_val("r0", fid, *val, 1, false);
-                    self.emit_mov32("r3", *len as u32);
-                    let _ = writeln!(self.asm, "{lp}:");
-                    let _ = writeln!(self.asm, "    cmp r3, #0\n    beq {dn}");
-                    let _ = writeln!(self.asm, "    strb r0, [r1, #0]");
-                    let _ = writeln!(
-                        self.asm,
-                        "    add r1, r1, #1\n    sub r3, r3, #1\n    b {lp}\n{dn}:"
-                    );
+                    if words > 0 {
+                        if let Some(c) = self.const_val_ext(*val, 1, false) {
+                            self.emit_mov32("r0", (c & 0xFF) * 0x0101_0101);
+                        } else {
+                            self.emit_load_val("r0", fid, *val, 1, false);
+                            self.emit_mov32("r2", 0x0101_0101);
+                            let _ = writeln!(self.asm, "    mul r0, r0, r2");
+                        }
+                    } else {
+                        self.emit_load_val("r0", fid, *val, 1, false);
+                    }
+                    if words > 4 {
+                        let lp = self.fresh_lbl("mset_lp");
+                        self.emit_mov32("r3", words);
+                        let _ = writeln!(
+                            self.asm,
+                            "{lp}:\n    str r0, [r1], #4\n    subs r3, r3, #1\n    bne {lp}"
+                        );
+                        for b in 0..rem {
+                            let _ = writeln!(self.asm, "    strb r0, [r1, #{b}]");
+                        }
+                    } else {
+                        for w in 0..words {
+                            let off = w * 4;
+                            let _ = writeln!(self.asm, "    str r0, [r1, #{off}]");
+                        }
+                        for b in 0..rem {
+                            let off = words * 4 + b;
+                            let _ = writeln!(self.asm, "    strb r0, [r1, #{off}]");
+                        }
+                    }
                 }
             }
             IrInst::MemFill {

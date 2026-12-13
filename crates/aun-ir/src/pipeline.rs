@@ -153,7 +153,7 @@ impl TargetArch {
             },
             TargetArch::Arm => TargetOptProfile {
                 opt_config: OptConfig::arm(),
-                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                loop_opt: LoopOptPolicy::wide_16_32bit(true),
                 has_hw_bcd: false,
                 has_native_saturating: false,
                 lower_bcd_before_opt: false,

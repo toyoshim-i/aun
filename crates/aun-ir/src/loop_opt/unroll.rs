@@ -9,7 +9,9 @@
 //!   5x unroll and SVF `0..32` 2x unroll), eliminating phi-swap `mov`s with zero epilogue.
 
 use crate::cfg::Cfg;
-use crate::{BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, Terminator, ValueId};
+use crate::{
+    BasicBlock, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, Terminator, ValueId,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Unrolls eligible small constant-trip inner loops in SSA form.
@@ -363,6 +365,46 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
         if escapes {
             continue;
+        }
+
+        // Preserve pure byte fill/copy loops (`for i in 0..N { dst[i] = v; }` / `dst[i] = src[i]`)
+        // for post-SSA `lower_memset_memcpy`, which lowers them to word-stride `MemSet`/`MemCopy`
+        // rather than repeated byte stores (#535).
+        if !full_local_or_iv_branch && trip_n >= 8 && body_ids.len() == 1 && phis.len() == 1 {
+            let b_insts = &func.blocks[id_to_idx[&body_ids[0]]].insts;
+            let mut n_byte_stores = 0usize;
+            let mut n_byte_loads = 0usize;
+            let mut has_byte_idx = false;
+            let mut pure_mem_idiom = true;
+            for inst in b_insts {
+                match inst {
+                    IrInst::StorePtr {
+                        ty: IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool,
+                        volatile: false,
+                        ..
+                    } => n_byte_stores += 1,
+                    IrInst::LoadPtr {
+                        ty: IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool,
+                        volatile: false,
+                        ..
+                    } => n_byte_loads += 1,
+                    IrInst::IndexAddr { elem_size: 1, .. } => has_byte_idx = true,
+                    IrInst::ConstInt { .. }
+                    | IrInst::ConstBool { .. }
+                    | IrInst::AddrGlobal { .. }
+                    | IrInst::AddrLocal { .. }
+                    | IrInst::FieldAddr { .. }
+                    | IrInst::Cast { .. } => {}
+                    IrInst::BinOp { dst, .. } if *dst == iv_back => {}
+                    _ => {
+                        pure_mem_idiom = false;
+                        break;
+                    }
+                }
+            }
+            if pure_mem_idiom && has_byte_idx && n_byte_stores == 1 && n_byte_loads <= 1 {
+                continue;
+            }
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).

@@ -881,7 +881,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
         let Some(IrInst::BinOp {
             dst: cmp_dst,
             op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le),
-            ty: IrType::Int(iv_it @ (IntType::U8 | IntType::U16)),
+            ty: IrType::Int(iv_it @ (IntType::U8 | IntType::U16 | IntType::U32)),
             lhs,
             rhs,
             ..
@@ -1003,13 +1003,18 @@ pub fn lower_memset_memcpy_loops_with_globals(
         if sl_slot != iv_slot {
             continue;
         }
+        let is_iv_load = |v: ValueId| -> bool {
+            hdr_loads.get(&v) == Some(&iv_slot)
+                || matches!(
+                    body_inst_by_dst.get(&v),
+                    Some((_, IrInst::LoadLocal { slot, .. })) if *slot == iv_slot
+                )
+        };
         let iv_step_ok = matches!(
             body_inst_by_dst.get(&sl_val),
             Some((_, IrInst::BinOp { op: IrBinOp::Add, lhs, rhs, .. }))
-                if (matches!(body_inst_by_dst.get(lhs), Some((_, IrInst::LoadLocal { slot, .. })) if *slot == iv_slot)
-                    && consts.get(rhs) == Some(&1))
-                || (matches!(body_inst_by_dst.get(rhs), Some((_, IrInst::LoadLocal { slot, .. })) if *slot == iv_slot)
-                    && consts.get(lhs) == Some(&1))
+                if (is_iv_load(*lhs) && consts.get(rhs) == Some(&1))
+                || (is_iv_load(*rhs) && consts.get(lhs) == Some(&1))
         );
         if !iv_step_ok {
             continue;
@@ -1021,18 +1026,15 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 _,
                 IrInst::Cast {
                     val,
-                    from_ty: IrType::Int(IntType::U8),
-                    to_ty: IrType::Int(IntType::U16),
+                    from_ty: IrType::Int(IntType::U8 | IntType::U16),
+                    to_ty: IrType::Int(IntType::U16 | IntType::U32),
                     ..
                 },
             )) = body_inst_by_dst.get(&cur)
             {
                 cur = *val;
             }
-            matches!(
-                body_inst_by_dst.get(&cur),
-                Some((_, IrInst::LoadLocal { slot, .. })) if *slot == iv_slot
-            )
+            is_iv_load(cur)
         };
 
         let extract_byte_indexed_base = |addr_v: ValueId| -> Option<(ValueId, Option<ValueId>)> {
@@ -1051,7 +1053,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     IrInst::BinOp {
                         op: IrBinOp::Add,
                         mode,
-                        ty: IrType::Int(IntType::U16),
+                        ty: IrType::Int(IntType::U16 | IntType::U32),
                         lhs,
                         rhs,
                         ..
@@ -1068,7 +1070,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                                 IrInst::BinOp {
                                     op: IrBinOp::Add,
                                     mode: m2,
-                                    ty: IrType::Int(IntType::U16),
+                                    ty: IrType::Int(IntType::U16 | IntType::U32),
                                     lhs: l2,
                                     rhs: r2,
                                     ..

@@ -246,3 +246,95 @@ fn rp2350_e2e_issue536_isr_preserves_high_callee_saved_asm_clobbers() {
         "#536: static stack bound must account for 3 extra saved high registers"
     );
 }
+
+#[test]
+fn rp2350_e2e_issue535_memset_and_memcpy_loop_idiom_lowering() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut BUF_ZERO: [u8; 35] @ 0x20011B00;
+        static mut BUF_FILL: [u8; 10] @ 0x20011B40;
+        static mut BUF_SRC:  [u8; 35] @ 0x20011B60;
+        static mut BUF_DST:  [u8; 35] @ 0x20011BA0;
+
+        #[inline(never)]
+        fn zero_buf() {
+            let mut i: u32 = 0u32;
+            while i < 35u32 {
+                BUF_ZERO[i] = 0u8;
+                i += 1u32;
+            }
+        }
+
+        #[inline(never)]
+        fn fill_small(v: u8) {
+            let mut i: u32 = 0u32;
+            while i < 10u32 {
+                BUF_FILL[i] = v;
+                i += 1u32;
+            }
+        }
+
+        #[inline(never)]
+        fn copy_buf() {
+            let mut i: u32 = 0u32;
+            while i < 35u32 {
+                BUF_DST[i] = BUF_SRC[i];
+                i += 1u32;
+            }
+        }
+
+        pub fn main() {
+            let mut i: u32 = 0u32;
+            while i < 35u32 {
+                BUF_ZERO[i] = 0xAAu8;
+                BUF_SRC[i] = (i +% 1u32) as u8;
+                i += 1u32;
+            }
+            zero_buf();
+            fill_small(0x5Au8);
+            copy_buf();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #535");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #535");
+    let asm = &out.asm_listing;
+    let body = |name: &str| -> String {
+        let start = asm.find(&format!("// fn {name}")).expect(name);
+        let rest = &asm[start + 1..];
+        let end = rest.find("// fn ").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let z = body("zero_buf");
+    assert!(
+        z.contains("str r0, [r1], #4") && z.contains("subs r3, r3, #1"),
+        "#535: expected word-stride MemSet loop in zero_buf:\n{z}"
+    );
+    let f = body("fill_small");
+    assert!(
+        f.contains("str r0, [r1, #0]") && f.contains("strb r0, [r1, #9]") && !f.contains("bne "),
+        "#535: expected unrolled small MemSet in fill_small:\n{f}"
+    );
+    let c = body("copy_buf");
+    assert!(
+        c.contains("ldr r0, [r1], #4") && c.contains("str r0, [r2], #4"),
+        "#535: expected word-stride MemCopy loop in copy_buf:\n{c}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    for i in 0..35u32 {
+        assert_eq!(vm.read8(0x2001_1B00 + i), 0, "BUF_ZERO[{i}]");
+        assert_eq!(vm.read8(0x2001_1BA0 + i), (i + 1) as u8, "BUF_DST[{i}]");
+    }
+    for i in 0..10u32 {
+        assert_eq!(vm.read8(0x2001_1B40 + i), 0x5A, "BUF_FILL[{i}]");
+    }
+}
