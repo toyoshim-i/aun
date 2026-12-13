@@ -442,3 +442,13 @@ fn issue529_schedule_independent_work_and_guard_skipped_reads() {
         assert_eq!(ac79::enforce(&fixed), fixed);
     }
 }
+
+#[test]
+fn issue520_rotate_immediate_bound() {
+    let asm = ".L_f0_bb1:\n\tif (r12 >= 32) goto .L_f0_bb3\n.L_f0_bb2:\n\tr12 += 1\n\tgoto .L_f0_bb1\n.L_f0_bb3:\n\trts\n";
+    let rotated = peephole_rotate_loops(asm);
+    assert!(
+        rotated.contains("if (r12 < 32) goto .L_f0_bb2"),
+        "{rotated}"
+    );
+}

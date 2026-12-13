@@ -1414,7 +1414,13 @@ impl<'a> CodegenPi32v2<'a> {
                         }
                     } else {
                         let lr = self.load_val_or_reg(0, fid, lhs, l_sz, signed);
-                        let rr = self.load_val_or_reg(1, fid, rhs, l_sz, signed);
+                        // Small loop bounds fit the compare-and-branch instruction.
+                        let right = match self.const_val_ext(rhs, l_sz, signed) {
+                            Some(c @ 1..=63) if !matches!(op, IrBinOp::Eq | IrBinOp::Ne) => {
+                                c.to_string()
+                            }
+                            _ => format!("r{}", self.load_val_or_reg(1, fid, rhs, l_sz, signed)),
+                        };
                         let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                             "ifs"
                         } else {
@@ -1430,8 +1436,8 @@ impl<'a> CodegenPi32v2<'a> {
                             _ => unreachable!(),
                         };
                         (
-                            format!("{kw} (r{lr} {sym} r{rr})"),
-                            format!("{kw} (r{lr} {inv_sym} r{rr})"),
+                            format!("{kw} (r{lr} {sym} {right})"),
+                            format!("{kw} (r{lr} {inv_sym} {right})"),
                         )
                     }
                 } else {
@@ -2176,6 +2182,18 @@ impl<'a> CodegenPi32v2<'a> {
                         } else {
                             let _ = writeln!(self.asm, "\tr{dr} = r{rr} << {sh}");
                         }
+                    } else if let Some((other, c)) =
+                        [(lhs, rhs), (rhs, lhs)]
+                            .into_iter()
+                            .find_map(|(other, value)| {
+                                self.const_val_ext(value, sz, signed)
+                                    .filter(|&c| c <= 127)
+                                    .map(|c| (other, c))
+                            })
+                    {
+                        // The interpolation coefficients need no separate register.
+                        let reg = self.load_val_or_reg(0, fid, other, sz, signed);
+                        let _ = writeln!(self.asm, "\tr{dr} = r{reg} * {c}");
                     } else {
                         let lr = self.load_val_or_reg(0, fid, lhs, sz, signed);
                         let rr = self.load_val_or_reg(1, fid, rhs, sz, signed);

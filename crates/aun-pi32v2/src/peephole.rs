@@ -1458,7 +1458,7 @@ fn parse_if_cmp_goto(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
     if !is_gpr(lhs) {
         return None;
     }
-    if !(is_gpr(rhs) || rhs == "0") {
+    if !(is_gpr(rhs) || rhs.parse::<u8>().is_ok_and(|n| n <= 63)) {
         return None;
     }
     Some((kw, lhs, op, rhs, tgt))

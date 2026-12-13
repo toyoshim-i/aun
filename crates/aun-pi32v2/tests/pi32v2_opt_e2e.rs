@@ -534,3 +534,30 @@ pub fn ramp(len: u32 in 0..=32, d: i32) -> i32 {
         assert_eq!(vm.call("ramp", &[ctx, len, d as u32]) as i32, expected);
     }
 }
+
+#[test]
+fn issue520_inline_interpolation_coefficients_and_loop_bound() {
+    let out = compile(
+        r#"
+pub fn interpolate(a: i32, b: i32, n: u32) -> i32 {
+    let c = a *% 5i32 -% 3i32 *% b;
+    if n < 32u32 { c } else { c ^ a }
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let asm = &out.asm_listing;
+    assert!(asm.contains(" * 5\n") && asm.contains(" * 3\n"), "{asm}");
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    for (a, b) in [(i32::MIN, i32::MAX), (-115, 256), (32767, -32768)] {
+        let c = a.wrapping_mul(5).wrapping_sub(b.wrapping_mul(3));
+        for n in [0, 31, 32, u32::MAX] {
+            assert_eq!(
+                vm.call("interpolate", &[ctx, a as u32, b as u32, n]) as i32,
+                if n < 32 { c } else { c ^ a }
+            );
+        }
+    }
+}
