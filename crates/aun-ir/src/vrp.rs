@@ -907,6 +907,69 @@ pub fn vrp_with_options(
                         dropped = true;
                         changed = true;
                     }
+                    // #538: Signed Div/Rem with VRP-proven `lhs >= 0 && rhs > 0` is bit-identical
+                    // to the same-width unsigned Div/Rem, enabling unsigned shift/mask (for powers
+                    // of 2) and shorter unsigned Granlund-Montgomery multiply-high sequences.
+                    if !dropped
+                        && matches!(op, IrBinOp::Div | IrBinOp::Rem)
+                        && let IrType::Int(it) = *ty
+                        && it.is_signed()
+                        && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
+                        && l.lo >= 0
+                        && r.lo > 0
+                    {
+                        let u_it = match it {
+                            IntType::I8 => IntType::U8,
+                            IntType::I16 => IntType::U16,
+                            IntType::I32 => IntType::U32,
+                            _ => unreachable!(),
+                        };
+                        let s_ty = IrType::Int(it);
+                        let u_ty = IrType::Int(u_it);
+                        let ul = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::Cast {
+                            dst: ul,
+                            val: *lhs,
+                            from_ty: s_ty.clone(),
+                            to_ty: u_ty.clone(),
+                        });
+                        env.insert(ul, l);
+                        let ur = next_val;
+                        next_val += 1;
+                        if r.lo == r.hi {
+                            new_insts.push(IrInst::ConstInt {
+                                dst: ur,
+                                ty: u_ty.clone(),
+                                val: r.lo,
+                            });
+                        } else {
+                            new_insts.push(IrInst::Cast {
+                                dst: ur,
+                                val: *rhs,
+                                from_ty: s_ty.clone(),
+                                to_ty: u_ty.clone(),
+                            });
+                        }
+                        env.insert(ur, r);
+                        let orig_dst = *dst;
+                        let ud = next_val;
+                        next_val += 1;
+                        if let Some(&div_iv) = env.get(&orig_dst) {
+                            env.insert(ud, div_iv);
+                        }
+                        *dst = ud;
+                        *ty = u_ty.clone();
+                        *lhs = ul;
+                        *rhs = ur;
+                        extra_insts.push(IrInst::Cast {
+                            dst: orig_dst,
+                            val: ud,
+                            from_ty: u_ty,
+                            to_ty: s_ty,
+                        });
+                        changed = true;
+                    }
                     if !dropped
                         && *op == IrBinOp::Shl
                         && let IrType::Int(it) = *ty

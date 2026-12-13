@@ -1028,3 +1028,203 @@ pub fn render_gen(
         assert_eq!(got, expected, "mismatch for flags={flags} pos_hi={pos_hi}");
     }
 }
+
+/// Issue #538: Constant integer division and remainder lower to Granlund-Montgomery
+/// multiply-high + shift sequences on pi32v2 with zero hardware `/` instructions,
+/// using the shorter unsigned sequence when VRP proves `lhs >= 0` and reusing the
+/// quotient for same-block `x % C`.
+#[test]
+fn issue538_constant_div_rem_lowers_to_mulhi_bit_exact() {
+    let src = r#"
+        pub fn slot_nonneg_16129(vc: i32 in 0..=32512, dc: i32 in 0..=127) -> i32 {
+            4096i32 -% (vc *% dc *% 16i32) / 16129i32
+        }
+
+        pub fn signed_divs(x: i32) -> i32 {
+            (x / 16129i32)
+                +% (x / 32512i32)
+                +% (x / 129032i32)
+                +% (x / 3072i32)
+                +% (x / 6i32)
+                +% (x / -7i32)
+                +% (x / 4i32)
+                +% (x / -4i32)
+                +% (x / 2i32)
+        }
+
+        pub fn signed_rems(x: i32) -> i32 {
+            (x % 3072i32) +% (x % 6i32) +% (x % -7i32) +% (x % 4i32)
+        }
+
+        pub fn slot_scale_32767(ux: u32) -> u32 {
+            let q: u32 = ux / 16129u32;
+            let r: u32 = ux % 16129u32;
+            (q *% 32767u32) +% ((r *% 32767u32) / 16129u32)
+        }
+
+        pub fn unsigned_add_ind_div_rem(ux: u32) -> u32 {
+            let q: u32 = ux / 7u32;
+            let r: u32 = ux % 7u32;
+            (q << 3u32) +% r
+        }
+
+        pub fn floor_div_3072(d: i32) -> i32 {
+            let q: i32 = d / 3072i32;
+            let r: i32 = d % 3072i32;
+            if r < 0i32 {
+                q -% 1i32
+            } else {
+                q
+            }
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #538");
+    let mut opts = CompileOptions::release();
+    opts.state_model = StateModel::Context;
+    let out = compile_pi32v2(&prog, opts).expect("compile_pi32v2 #538");
+    let asm = &out.asm_listing;
+
+    // Zero hardware `/` instructions should remain for any constant divisor.
+    let div_lines: Vec<&str> = asm
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with(';') && t.contains(" / ")
+        })
+        .collect();
+    assert!(
+        div_lines.is_empty(),
+        "#538: expected zero hardware `/` instructions, found:\n{div_lines:#?}\n\n{asm}"
+    );
+
+    // VRP proves `vc *% dc *% 16i32 >= 0`, so `slot_nonneg_16129` must use the unsigned mulhi `(u)`.
+    let fn_body = |name: &str| -> String {
+        let marker = format!("_{name}:");
+        let start = asm.find(&marker).expect(name);
+        let rest = &asm[start..];
+        let end = rest.find("\n\t.size\t").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let nonneg_asm = fn_body("slot_nonneg_16129");
+    assert!(
+        nonneg_asm.contains("r1_r0 = ")
+            && nonneg_asm.contains("(u)")
+            && !nonneg_asm.contains("(s)"),
+        "#538: expected unsigned mulhi `(u)` for VRP-proven non-negative i32 / 16129:\n{nonneg_asm}"
+    );
+
+    // `slot_scale_32767` has `q = ux / 16129`, `r = ux % 16129` (reusing q), and `(r * 32767) / 16129`:
+    // should emit exactly 2 `r1_r0` multiplies (not 3).
+    let scale_asm = fn_body("slot_scale_32767");
+    let scale_mul64s = scale_asm
+        .lines()
+        .filter(|l| l.trim().starts_with("r1_r0 = "))
+        .count();
+    assert_eq!(
+        scale_mul64s, 2,
+        "#538: expected ux % 16129 to reuse q = ux / 16129 (2 mul64s total):\n{scale_asm}"
+    );
+
+    // `unsigned_add_ind_div_rem` has `q = ux / 7` and `r = ux % 7`: 1 mul64 total.
+    let add7_asm = fn_body("unsigned_add_ind_div_rem");
+    let add7_mul64s = add7_asm
+        .lines()
+        .filter(|l| l.trim().starts_with("r1_r0 = "))
+        .count();
+    assert_eq!(
+        add7_mul64s, 1,
+        "#538: expected ux % 7 to reuse q = ux / 7 (1 mul64 total):\n{add7_asm}"
+    );
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes.max(16) as usize]);
+
+    for (vc, dc) in [(0, 0), (1, 1), (1000, 50), (16129, 127), (32512, 127)] {
+        let got = vm.call("slot_nonneg_16129", &[ctx, vc as u32, dc as u32]) as i32;
+        let expected = 4096i32.wrapping_sub((vc * dc * 16) / 16129);
+        assert_eq!(got, expected, "slot_nonneg_16129({vc}, {dc})");
+    }
+
+    for x in [
+        0i32,
+        1,
+        -1,
+        5,
+        -5,
+        6,
+        -6,
+        7,
+        -7,
+        -3071,
+        -3072,
+        -3073,
+        3071,
+        3072,
+        16128,
+        16129,
+        -16129,
+        32512,
+        -32512,
+        129032,
+        -129032,
+        1_000_000,
+        -1_000_000,
+        i32::MAX,
+        i32::MIN,
+        i32::MIN + 1,
+    ] {
+        let got_d = vm.call("signed_divs", &[ctx, x as u32]) as i32;
+        let exp_d = (x / 16129)
+            .wrapping_add(x / 32512)
+            .wrapping_add(x / 129032)
+            .wrapping_add(x / 3072)
+            .wrapping_add(x / 6)
+            .wrapping_add(x / -7)
+            .wrapping_add(x / 4)
+            .wrapping_add(x / -4)
+            .wrapping_add(x / 2);
+        assert_eq!(got_d, exp_d, "signed_divs({x})");
+
+        let got_r = vm.call("signed_rems", &[ctx, x as u32]) as i32;
+        let exp_r = (x % 3072)
+            .wrapping_add(x % 6)
+            .wrapping_add(x % -7)
+            .wrapping_add(x % 4);
+        assert_eq!(got_r, exp_r, "signed_rems({x})");
+
+        let got_f = vm.call("floor_div_3072", &[ctx, x as u32]) as i32;
+        let exp_f = x.div_euclid(3072);
+        assert_eq!(got_f, exp_f, "floor_div_3072({x})");
+    }
+
+    for ux in [
+        0u32,
+        1,
+        6,
+        7,
+        8,
+        16128,
+        16129,
+        16130,
+        32257,
+        100_000,
+        1_000_000,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        u32::MAX - 1,
+        u32::MAX,
+    ] {
+        let got_s = vm.call("slot_scale_32767", &[ctx, ux]);
+        let q = ux / 16129;
+        let r = ux % 16129;
+        let exp_s = q
+            .wrapping_mul(32767)
+            .wrapping_add(r.wrapping_mul(32767) / 16129);
+        assert_eq!(got_s, exp_s, "slot_scale_32767({ux})");
+
+        let got_7 = vm.call("unsigned_add_ind_div_rem", &[ctx, ux]);
+        let exp_7 = (ux / 7).wrapping_shl(3).wrapping_add(ux % 7);
+        assert_eq!(got_7, exp_7, "unsigned_add_ind_div_rem({ux})");
+    }
+}

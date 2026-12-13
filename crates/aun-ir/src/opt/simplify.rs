@@ -278,6 +278,7 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
     let mut next_val = func.next_val;
     for bb in &mut func.blocks {
         let mut new_insts: Option<Vec<IrInst>> = None;
+        let mut bb_const_divs: HashMap<(IntType, ValueId, i64), ValueId> = HashMap::new();
         let orig_len = bb.insts.len();
         for idx in 0..orig_len {
             let mut pre_insert: Option<IrInst> = None;
@@ -553,6 +554,35 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             && a != b
                         {
                             *other = b;
+                            changed = true;
+                        }
+                    }
+                    // #538: On 32-bit+ targets with fast multiply, rewrite `x % C` into
+                    // `x -% (q *% C)` when `q = x / C` was already computed in the same block.
+                    if cfg.data_layout.pointer_bytes >= 4
+                        && let Some(&(_, c)) = const_ints.get(rhs)
+                        && c != 0
+                        && !(!it.is_signed() && c > 0 && (c as u64).is_power_of_two())
+                    {
+                        if *op == IrBinOp::Div {
+                            bb_const_divs.entry((*it, *lhs, c)).or_insert(*dst);
+                        } else if *op == IrBinOp::Rem
+                            && let Some(&q_val) = bb_const_divs.get(&(*it, *lhs, c))
+                        {
+                            let prod_val = next_val;
+                            next_val += 1;
+                            pre_insert = Some(IrInst::BinOp {
+                                dst: prod_val,
+                                op: IrBinOp::Mul,
+                                mode: ArithMode::Wrapping,
+                                ty: IrType::Int(*it),
+                                lhs: q_val,
+                                rhs: *rhs,
+                                site_id: 0,
+                            });
+                            *op = IrBinOp::Sub;
+                            *mode = ArithMode::Wrapping;
+                            *rhs = prod_val;
                             changed = true;
                         }
                     }

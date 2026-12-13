@@ -2251,6 +2251,9 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
+                if self.try_emit_const_div_rem(fid, dst, op, ty, lhs, rhs, sz, signed) {
+                    return;
+                }
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,

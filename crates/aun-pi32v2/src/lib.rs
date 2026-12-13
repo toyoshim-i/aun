@@ -20,6 +20,7 @@
 //!   from preceding loads and waits for the product before subsequent loads.
 
 pub mod codegen;
+mod const_div;
 pub mod header;
 pub mod layout;
 mod peephole;
