@@ -47,6 +47,9 @@ pub struct LayoutArm {
     /// Per-function static return buffer for `> 4B` and `3B` aggregate return values
     /// (disjoint between `main` and each ISR call tree to prevent preemption corruption).
     pub fn_ret_buf: Vec<u32>,
+    /// Per-function hardware SP-relative frame size in bytes for `#[reentrant]` functions
+    /// (`None` for static `r9`-relative Uchiguri functions).
+    pub fn_sp_frame_size: Vec<Option<u32>>,
     /// Maps NVIC vector byte offset (e.g. `0x40` for IRQ 0) -> ISR function index.
     pub irq_vectors: BTreeMap<u32, usize>,
 }
@@ -75,6 +78,215 @@ pub fn resolve_variant(program: &IrProgram) -> ArmVariant {
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
     program.type_size(ty)
+}
+
+/// Number of leading scalar parameters passed in `r0..r3` for internal ARM32 calls (#266).
+pub fn reg_param_count(program: &IrProgram, fid: u32) -> usize {
+    let f = &program.functions[fid as usize];
+    if program.is_isr_root(f) {
+        return 0;
+    }
+    let mut n = 0;
+    for i in 0..f.param_count.min(4) {
+        let sz = type_size(program, &f.locals[i].ty);
+        if matches!(sz, 1 | 2 | 4) {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+/// Stack-passed overflow argument layout `(aligned_total_bytes, Vec<(param_idx, sp_off, byte_size)>)`
+/// for `#[reentrant]` callees whose parameters exceed `r0..r3` or include aggregates (#533).
+pub fn reentrant_stack_args(program: &IrProgram, fid: u32) -> (u32, Vec<(usize, u32, u16)>) {
+    let f = &program.functions[fid as usize];
+    let reg_n = reg_param_count(program, fid);
+    let mut cur = 0u32;
+    let mut args = Vec::new();
+    for i in reg_n..f.param_count {
+        let sz = type_size(program, &f.locals[i].ty);
+        args.push((i, cur, sz));
+        cur += align_up(u32::from(sz).max(1), 4);
+    }
+    (align_up(cur, 8), args)
+}
+
+fn validate_arm_isr_reachability(
+    program: &IrProgram,
+    callees: &[Vec<usize>],
+    main_roots: &[usize],
+    isr_roots: &[usize],
+    fn_sp_frame_size: &[Option<u32>],
+) -> Result<(), String> {
+    let n = program.functions.len();
+    if n == 0 || isr_roots.is_empty() {
+        return Ok(());
+    }
+    let mut main_reach = vec![false; n];
+    for &r in main_roots {
+        if r < n {
+            aun_ir::call_graph::mark_reachable(r, callees, &mut main_reach);
+        }
+    }
+    let mut isr_reaches: Vec<Vec<bool>> = Vec::with_capacity(isr_roots.len());
+    for &r in isr_roots {
+        let mut flags = vec![false; n];
+        if r < n {
+            aun_ir::call_graph::mark_reachable(r, callees, &mut flags);
+        }
+        isr_reaches.push(flags);
+    }
+    for i in 0..n {
+        let f = &program.functions[i];
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        // A hardware-SP `#[reentrant]` function with no static aggregate return buffer and no
+        // non-atomic depth-counter global is safe to share across `main` and ISRs (#533).
+        let rsz = type_size(program, &f.ret_ty);
+        let uses_static_ret_buf = rsz == 3 || rsz > 4;
+        let has_depth_global = program.reentrant_budgets.contains_key(&f.id);
+        if fn_sp_frame_size[i].is_some() && !uses_static_ret_buf && !has_depth_global {
+            continue;
+        }
+        let isr_count = isr_reaches.iter().filter(|flags| flags[i]).count();
+        if main_reach[i] && isr_count > 0 {
+            return Err(format!(
+                "re-entrancy hazard: function `{}` is reachable from both `main` and an ISR (mark non-recursive helpers `#[reentrant]` so they can be cloned)",
+                f.name
+            ));
+        }
+        if isr_count >= 2 {
+            return Err(format!(
+                "re-entrancy hazard: function `{}` is reachable from multiple ISRs",
+                f.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Cycle-aware ARM call-tree placement (#533):
+/// - Non-reentrant functions receive static `r9`-pinned *Uchiguri* frames (`fn_ram_base`).
+/// - `#[reentrant]` functions allocate hardware SP frames (`fn_sp_frame_size`), consuming 0 bytes
+///   of static `r9` SRAM and allowing recursion when every function in a cycle is `#[reentrant]`.
+/// - Returns `(worst_case_stack_bytes, unresolved_outer_cycle_backedges)`.
+#[allow(clippy::too_many_arguments)]
+fn place_arm_call_tree(
+    fn_idx: usize,
+    is_isr_root: bool,
+    program: &IrProgram,
+    callees: &[Vec<usize>],
+    fn_ram_size: &[u32],
+    fn_sp_frame_size: &[Option<u32>],
+    fn_stack_args_size: &[u32],
+    cur_ram: u32,
+    ram_limit: u32,
+    fn_ram_base: &mut [Option<u32>],
+    ram_peak: &mut u32,
+    visit_stack: &mut Vec<usize>,
+) -> Result<(u32, Vec<(usize, u32)>), String> {
+    if let Some(pos) = visit_stack.iter().position(|&w| w == fn_idx) {
+        let cycle = &visit_stack[pos..];
+        for &w in cycle {
+            if fn_sp_frame_size[w].is_none() {
+                return Err(format!(
+                    "recursive call detected without #[reentrant] on ARM (function `{}`)",
+                    program.functions[w].name
+                ));
+            }
+        }
+        let cycle_per_iter_stack: u32 = cycle.iter().fold(0u32, |acc, &w| {
+            acc.saturating_add(32)
+                .saturating_add(fn_sp_frame_size[w].unwrap_or(0))
+                .saturating_add(fn_stack_args_size[w])
+        });
+        let enforced_min = cycle
+            .iter()
+            .filter_map(|&w| program.reentrant_budgets.get(&program.functions[w].id))
+            .filter(|b| b.enforced)
+            .map(|b| u32::from(b.max_depth))
+            .min();
+        let any_min = cycle
+            .iter()
+            .filter_map(|&w| program.reentrant_budgets.get(&program.functions[w].id))
+            .map(|b| u32::from(b.max_depth))
+            .min();
+        let depth_mult = enforced_min.or(any_min).unwrap_or(1);
+        return Ok((
+            0,
+            vec![(pos, depth_mult.saturating_mul(cycle_per_iter_stack))],
+        ));
+    }
+
+    let eff_end = if fn_sp_frame_size[fn_idx].is_some() {
+        cur_ram
+    } else {
+        let actual_base = align_up(cur_ram, 4);
+        let eff = fn_ram_base[fn_idx].map_or(actual_base, |p| p.max(actual_base));
+        let end = eff
+            .checked_add(fn_ram_size[fn_idx])
+            .ok_or_else(|| "RAM address overflow during ARM Uchiguri placement".to_string())?;
+        let limit_excl = u64::from(ram_limit) + 1;
+        if u64::from(end) > limit_excl {
+            return Err(format!(
+                "RAM overflow during ARM Uchiguri placement (need 0x{end:06X}, limit 0x{ram_limit:06X})"
+            ));
+        }
+        fn_ram_base[fn_idx] = Some(eff);
+        if end > *ram_peak {
+            *ram_peak = end;
+        }
+        end
+    };
+
+    let my_pos = visit_stack.len();
+    visit_stack.push(fn_idx);
+    let mut max_child_stack = 0u32;
+    let mut self_cycle_extra = 0u32;
+    let mut outer_backedges = Vec::new();
+    for &child in &callees[fn_idx] {
+        let arg_bytes = if fn_sp_frame_size[child].is_some() {
+            fn_stack_args_size[child]
+        } else {
+            0
+        };
+        let (child_stk, child_backedges) = place_arm_call_tree(
+            child,
+            false,
+            program,
+            callees,
+            fn_ram_size,
+            fn_sp_frame_size,
+            fn_stack_args_size,
+            eff_end,
+            ram_limit,
+            fn_ram_base,
+            ram_peak,
+            visit_stack,
+        )?;
+        max_child_stack = max_child_stack.max(arg_bytes.saturating_add(child_stk));
+        for (anc_pos, extra) in child_backedges {
+            if anc_pos == my_pos {
+                self_cycle_extra = self_cycle_extra.max(extra);
+            } else {
+                outer_backedges.push((anc_pos, extra));
+            }
+        }
+    }
+    visit_stack.pop();
+
+    let self_frame_stack = if is_isr_root {
+        0
+    } else {
+        32u32.saturating_add(fn_sp_frame_size[fn_idx].unwrap_or(0))
+    };
+    let total = self_frame_stack
+        .saturating_add(self_cycle_extra)
+        .saturating_add(max_child_stack);
+    Ok((total, outer_backedges))
 }
 
 fn eval_init_bytes_le(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
@@ -333,14 +545,24 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         };
     let mut frame_cur = frame_region_start;
 
-    // Per-function local slots and SSA values via liveness-colored Uchiguri frame allocation.
+    // Per-function local slots and SSA values via liveness-colored frame allocation.
+    // Non-reentrant functions use static `r9`-pinned Uchiguri SRAM frames; `#[reentrant]`
+    // functions allocate hardware SP-relative frames (#533) and consume 0 static `r9` bytes.
     let mut fn_ram_size = vec![0u32; program.functions.len()];
+    let mut fn_sp_frame_size: Vec<Option<u32>> = vec![None; program.functions.len()];
+    let mut fn_stack_args_size = vec![0u32; program.functions.len()];
     let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
     let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
 
     for (fid, f) in program.functions.iter().enumerate() {
         let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 4, 4);
-        fn_ram_size[fid] = fl.frame_size;
+        if f.is_reentrant && !f.is_test && !f.blocks.is_empty() && !program.is_isr_root(f) {
+            fn_sp_frame_size[fid] = Some(align_up(fl.frame_size, 8));
+            fn_ram_size[fid] = 0;
+            fn_stack_args_size[fid] = reentrant_stack_args(program, fid as u32).0;
+        } else {
+            fn_ram_size[fid] = fl.frame_size;
+        }
         fn_slot_rel.push(fl.slot_offs);
         fn_val_rel.push(fl.val_offs);
     }
@@ -383,11 +605,12 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     }
 
     let main_roots: Vec<usize> = main_idx.into_iter().collect();
-    aun_ir::call_graph::validate_disjoint_isr_reachability(
+    validate_arm_isr_reachability(
         program,
         &callees,
         &main_roots,
         &isr_roots,
+        &fn_sp_frame_size,
     )?;
 
     // Partition functions into contexts (0 = main/default, 1 + i = isr_roots[i]) so each
@@ -430,23 +653,26 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
 
     let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
     let mut frame_peak = frame_cur;
-    let mut visiting = HashSet::new();
+    let mut visit_stack = Vec::new();
 
-    // Each non-ISR call pushes `{used r4..r8,r10..r11, lr}` (up to 32 bytes) onto MSP.
+    // Each non-ISR call pushes `{used r4..r8,r10..r11, lr}` (up to 32 bytes) onto MSP,
+    // plus any SP-relative frame & outgoing stack args for `#[reentrant]` functions (#533).
     let max_main_stack = if let Some(m) = main_idx {
-        aun_ir::call_graph::place_single_space_tree(
+        place_arm_call_tree(
             m,
+            false,
+            program,
             &callees,
             &fn_ram_size,
+            &fn_sp_frame_size,
+            &fn_stack_args_size,
             frame_cur,
             frame_region_limit,
-            4,
-            32,
-            "ARM",
             &mut fn_ram_base,
             &mut frame_peak,
-            &mut visiting,
+            &mut visit_stack,
         )?
+        .0
     } else {
         0
     };
@@ -467,19 +693,21 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             isr_start = end;
             frame_peak = frame_peak.max(end);
         }
-        let depth = aun_ir::call_graph::place_single_space_tree(
+        let depth = place_arm_call_tree(
             isr_root,
+            true,
+            program,
             &callees,
             &fn_ram_size,
+            &fn_sp_frame_size,
+            &fn_stack_args_size,
             isr_start,
             frame_region_limit,
-            4,
-            32,
-            "ARM",
             &mut fn_ram_base,
             &mut frame_peak,
-            &mut visiting,
-        )?;
+            &mut visit_stack,
+        )?
+        .0;
         let extra_high_bytes =
             crate::codegen::inline_asm::isr_extra_high_saved_count(&program.functions[isr_root])
                 * 4;
@@ -488,10 +716,14 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
 
     let fn_ret_buf: Vec<u32> = fn_ctx.iter().map(|&c| ctx_ret_buf[c]).collect();
 
-    // Place any remaining unreached functions (e.g. `pub` library exports).
+    // Place any remaining unreached non-reentrant functions (e.g. `pub` library exports).
     for idx in 0..program.functions.len() {
         let f = &program.functions[idx];
-        if f.is_test || f.blocks.is_empty() || fn_ram_base[idx].is_some() {
+        if f.is_test
+            || f.blocks.is_empty()
+            || fn_ram_base[idx].is_some()
+            || fn_sp_frame_size[idx].is_some()
+        {
             continue;
         }
         let base = align_up(frame_peak, 4);
@@ -536,11 +768,19 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut val_addrs = HashMap::new();
     let mut val_sizes = HashMap::new();
     for idx in 0..program.functions.len() {
-        let rb = fn_ram_base[idx].unwrap_or(frame_base);
-        slot_addrs.push(fn_slot_rel[idx].iter().map(|&rel| rb + rel).collect());
-        for &(vid, sz, rel) in &fn_val_rel[idx] {
-            val_addrs.insert((idx as u32, vid), rb + rel);
-            val_sizes.insert((idx as u32, vid), sz);
+        if fn_sp_frame_size[idx].is_some() {
+            slot_addrs.push(fn_slot_rel[idx].clone());
+            for &(vid, sz, rel) in &fn_val_rel[idx] {
+                val_addrs.insert((idx as u32, vid), rel);
+                val_sizes.insert((idx as u32, vid), sz);
+            }
+        } else {
+            let rb = fn_ram_base[idx].unwrap_or(frame_base);
+            slot_addrs.push(fn_slot_rel[idx].iter().map(|&rel| rb + rel).collect());
+            for &(vid, sz, rel) in &fn_val_rel[idx] {
+                val_addrs.insert((idx as u32, vid), rb + rel);
+                val_sizes.insert((idx as u32, vid), sz);
+            }
         }
     }
 
@@ -570,6 +810,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         val_addrs,
         val_sizes,
         fn_ret_buf,
+        fn_sp_frame_size,
         irq_vectors,
     })
 }

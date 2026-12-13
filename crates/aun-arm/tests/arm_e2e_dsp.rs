@@ -338,3 +338,330 @@ fn rp2350_e2e_issue535_memset_and_memcpy_loop_idiom_lowering() {
         assert_eq!(vm.read8(0x2001_1B40 + i), 0x5A, "BUF_FILL[{i}]");
     }
 }
+
+/// Issue #533: `#[reentrant(max_depth = N)]` functions allocate hardware SP-relative frames,
+/// supporting direct recursion (`fact`, branching `fib`), `recursion_budget_ok()` enforcement,
+/// local arrays / address-taken locals (`add rD, sp, #off`), >4 stack-passed arguments, and
+/// mutual recursion while keeping static `r9`-pinned Uchiguri frames for non-reentrant functions.
+#[test]
+fn rp2350_e2e_issue533_reentrant_sp_frames_recursion_and_budget() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT_FACT:   u32 @ 0x20012000;
+        static mut OUT_FIB:    u32 @ 0x20012004;
+        static mut OUT_CAP:    u32 @ 0x20012008;
+        static mut OUT_ARR:    u32 @ 0x2001200C;
+        static mut OUT_SUM6:   u32 @ 0x20012010;
+        static mut OUT_MUTUAL: u32 @ 0x20012014;
+        static mut OUT_LEAF:   u32 @ 0x20012018;
+        static mut OUT_PAIR_A: u32 @ 0x2001201C;
+        static mut OUT_PAIR_B: u32 @ 0x20012020;
+        static mut OUT_SLICE:  u32 @ 0x20012024;
+
+        struct Pair {
+            a: u32,
+            b: u32,
+        }
+
+        #[reentrant(max_depth = 8)]
+        fn pair_rec(a: u32, b: u32, n: u32) -> Pair {
+            if !recursion_budget_ok() || n == 0u32 {
+                return Pair { a: a, b: b };
+            }
+            let sub = pair_rec(a +% n, b +% (n *% 10u32), n -% 1u32);
+            Pair { a: sub.a, b: sub.b }
+        }
+
+        #[reentrant(max_depth = 8)]
+        fn sum_slice_rec(s: &[u32], idx: u32) -> u32 {
+            if !recursion_budget_ok() || idx >= (s.len() as u32) {
+                return 0u32;
+            }
+            s[idx] +% sum_slice_rec(s, idx +% 1u32)
+        }
+
+        #[inline(never)]
+        fn touch_pair(p: &mut [u32; 4], idx: u32, delta: u32) -> u32 {
+            p[idx] = p[idx] +% delta;
+            p[idx]
+        }
+
+        #[inline(never)]
+        fn non_reentrant_leaf(x: u32) -> u32 {
+            let mut tmp: [u32; 2] = [x, x +% 3u32];
+            tmp[0] +% tmp[1]
+        }
+
+        #[reentrant(max_depth = 12)]
+        fn fact(n: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 0xFFFFu32;
+            }
+            if n <= 1u32 {
+                return 1u32;
+            }
+            n *% fact(n -% 1u32)
+        }
+
+        #[reentrant(max_depth = 12)]
+        fn fib(n: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 0u32;
+            }
+            if n <= 1u32 {
+                return n;
+            }
+            let a = fib(n -% 1u32);
+            let b = fib(n -% 2u32);
+            a +% b
+        }
+
+        #[reentrant(max_depth = 4)]
+        fn capped_depth(n: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 999u32;
+            }
+            if n == 0u32 {
+                return 0u32;
+            }
+            1u32 +% capped_depth(n -% 1u32)
+        }
+
+        #[reentrant(max_depth = 8)]
+        fn arr_rec(depth: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 0u32;
+            }
+            let mut local_arr: [u32; 4] = [depth, depth +% 10u32, depth +% 20u32, depth +% 30u32];
+            let sub = if depth > 0u32 { arr_rec(depth -% 1u32) } else { 0u32 };
+            // Verify outer local_arr was untouched by inner recursive frames.
+            let v0 = touch_pair(&mut local_arr, 1u32, 5u32);
+            let v3 = local_arr[3];
+            sub +% v0 +% v3
+        }
+
+        #[reentrant(max_depth = 8)]
+        fn sum6(depth: u32, a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 0u32;
+            }
+            let here = a +% b +% c +% d +% e;
+            if depth == 0u32 {
+                return here;
+            }
+            here +% sum6(depth -% 1u32, a +% 1u32, b +% 2u32, c +% 3u32, d +% 4u32, e +% 5u32)
+        }
+
+        #[reentrant(max_depth = 10)]
+        fn ping(n: u32) -> u32 {
+            if !recursion_budget_ok() {
+                return 0u32;
+            }
+            if n == 0u32 {
+                return 1u32;
+            }
+            n +% pong(n -% 1u32)
+        }
+
+        #[reentrant]
+        fn pong(n: u32) -> u32 {
+            if n == 0u32 {
+                return 2u32;
+            }
+            (n *% 2u32) +% ping(n -% 1u32)
+        }
+
+        pub fn main() {
+            OUT_FACT = fact(6u32);
+            OUT_FIB = fib(10u32);
+            OUT_CAP = capped_depth(10u32);
+            OUT_ARR = arr_rec(4u32);
+            OUT_SUM6 = sum6(3u32, 1u32, 2u32, 3u32, 4u32, 5u32);
+            OUT_MUTUAL = ping(5u32);
+            OUT_LEAF = non_reentrant_leaf(20u32);
+            let pr = pair_rec(1u32, 2u32, 4u32);
+            OUT_PAIR_A = pr.a;
+            OUT_PAIR_B = pr.b;
+            let data: [u32; 4] = [10u32, 20u32, 30u32, 40u32];
+            OUT_SLICE = sum_slice_rec(&data[0..4], 0u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #533");
+    for (mode, opts) in [
+        ("release", CompileOptions::release()),
+        ("debug", CompileOptions::debug()),
+    ] {
+        let out =
+            compile_arm(&prog, opts).unwrap_or_else(|e| panic!("compile_arm #533 {mode}: {e}"));
+        let asm = &out.asm_listing;
+        let body = |name: &str| -> String {
+            let start = asm.find(&format!("// fn {name}")).expect(name);
+            let rest = &asm[start + 1..];
+            let end = rest.find("// fn ").unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+
+        // Reentrant functions with local stack slots must use SP-relative frames and [r9_vals: 0..0].
+        let arr_asm = body("arr_rec");
+        assert!(
+            arr_asm.contains("[r9_vals: 0..0]")
+                && arr_asm.contains("sub sp, sp, #")
+                && arr_asm.contains("add sp, sp, #")
+                && (arr_asm.contains("[sp, #") || arr_asm.contains(", sp, #")),
+            "#533 ({mode}): expected SP frame in arr_rec:\n{arr_asm}"
+        );
+        let sum6_asm = body("sum6");
+        assert!(
+            sum6_asm.contains("[r9_vals: 0..0]")
+                && sum6_asm.contains("sub sp, sp, #")
+                && sum6_asm.contains("add sp, sp, #")
+                && sum6_asm.contains("[sp, #"),
+            "#533 ({mode}): expected SP frame + stack-arg reads in sum6:\n{sum6_asm}"
+        );
+        // Non-reentrant leaf must still use static r9-relative Uchiguri frame (no sub sp / add sp).
+        let leaf_asm = body("non_reentrant_leaf");
+        assert!(
+            !leaf_asm.contains("sub sp, sp,") && !leaf_asm.contains("add sp, sp,"),
+            "#533 ({mode}): non_reentrant_leaf should keep static r9 Uchiguri frame:\n{leaf_asm}"
+        );
+
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        let stop = vm.run(500_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "{mode}: got {stop:?}"
+        );
+
+        // fact(6) = 720
+        assert_eq!(vm.read32(0x2001_2000), 720, "{mode}: OUT_FACT");
+        // fib(10) = 55
+        assert_eq!(vm.read32(0x2001_2004), 55, "{mode}: OUT_FIB");
+        // capped_depth(10) with max_depth=4: depths 0..3 enter (+1 each = 4), depth 4 returns 999 => 1003
+        assert_eq!(vm.read32(0x2001_2008), 1003, "{mode}: OUT_CAP");
+        // arr_rec(d): for d in 0..=4, contributes (d + 10 + 5) + (d + 30) = 2*d + 45
+        // sum_{d=0..=4} (2*d + 45) = 45 + 47 + 49 + 51 + 53 = 245
+        assert_eq!(vm.read32(0x2001_200C), 245, "{mode}: OUT_ARR");
+        // sum6(3, 1, 2, 3, 4, 5):
+        // d=3: 1+2+3+4+5 = 15
+        // d=2: 2+4+6+8+10 = 30
+        // d=1: 3+6+9+12+15 = 45
+        // d=0: 4+8+12+16+20 = 60 => total 150
+        assert_eq!(vm.read32(0x2001_2010), 150, "{mode}: OUT_SUM6");
+        // ping(5) = 5 + pong(4) = 5 + 8 + ping(3) = 13 + 3 + pong(2) = 16 + 4 + ping(1)
+        //         = 20 + 1 + pong(0) = 21 + 2 = 23
+        assert_eq!(vm.read32(0x2001_2014), 23, "{mode}: OUT_MUTUAL");
+        // non_reentrant_leaf(20) = 20 + 23 = 43
+        assert_eq!(vm.read32(0x2001_2018), 43, "{mode}: OUT_LEAF");
+        // pair_rec(1, 2, 4) = {1 + 4+3+2+1 = 11, 2 + 40+30+20+10 = 102}
+        assert_eq!(vm.read32(0x2001_201C), 11, "{mode}: OUT_PAIR_A");
+        assert_eq!(vm.read32(0x2001_2020), 102, "{mode}: OUT_PAIR_B");
+        // sum_slice_rec(&[10, 20, 30, 40], 0) = 100
+        assert_eq!(vm.read32(0x2001_2024), 100, "{mode}: OUT_SLICE");
+    }
+}
+
+/// Issue #533: verify compile-time rejection of non-reentrant recursion (direct and mutual),
+/// proportional `max_stack_bytes` scaling with `max_depth`, and stack-budget overflow detection.
+#[test]
+fn rp2350_issue533_recursion_diagnostics_and_stack_budget() {
+    // 1. Direct non-reentrant recursion must still fail.
+    let bad_direct = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+        #[inline(never)]
+        fn bad(n: u32) -> u32 {
+            if n == 0u32 { return 0u32; }
+            1u32 +% bad(n -% 1u32)
+        }
+        pub fn main() { let _ = bad(4u32); }
+    "#;
+    let prog = aun_front::compile_str(0, bad_direct).expect("front-end");
+    let err = compile_arm(&prog, CompileOptions::release()).unwrap_err();
+    assert!(
+        err.contains("recursive call detected without #[reentrant]"),
+        "expected non-reentrant recursion error, got: {err}"
+    );
+
+    // 2. Mutual recursion with one non-reentrant participant must fail.
+    let bad_mutual = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+        #[reentrant(max_depth = 4)]
+        fn a(n: u32) -> u32 {
+            if !recursion_budget_ok() || n == 0u32 { return 0u32; }
+            b(n -% 1u32)
+        }
+        #[inline(never)]
+        fn b(n: u32) -> u32 {
+            if n == 0u32 { return 1u32; }
+            a(n -% 1u32)
+        }
+        pub fn main() { let _ = a(4u32); }
+    "#;
+    let prog = aun_front::compile_str(0, bad_mutual).expect("front-end");
+    let err = compile_arm(&prog, CompileOptions::release()).unwrap_err();
+    assert!(
+        err.contains("recursive call detected without #[reentrant]"),
+        "expected mutual non-reentrant recursion error, got: {err}"
+    );
+
+    // 3. Stack budget scales with `max_depth` and overflows cleanly when budget is exceeded.
+    let mk_sized = |depth: u32| {
+        format!(
+            r#"
+        target pico2 : arm(cortex_m33) {{
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }}
+        #[reentrant(max_depth = {depth})]
+        fn deep(n: u32) -> u32 {{
+            if !recursion_budget_ok() {{ return 0u32; }}
+            let mut buf: [u32; 16] = [0u32; 16];
+            buf[0] = n;
+            if n == 0u32 {{ return buf[0]; }}
+            buf[0] +% deep(n -% 1u32)
+        }}
+        pub fn main() {{ let _ = deep(2u32); }}
+    "#
+        )
+    };
+    let out4 = compile_arm(
+        &aun_front::compile_str(0, &mk_sized(4)).expect("front-end d=4"),
+        CompileOptions::release(),
+    )
+    .expect("d=4 should fit in 4 KiB MSP");
+    let out8 = compile_arm(
+        &aun_front::compile_str(0, &mk_sized(8)).expect("front-end d=8"),
+        CompileOptions::release(),
+    )
+    .expect("d=8 should fit in 4 KiB MSP");
+    assert!(
+        out8.max_stack_bytes > out4.max_stack_bytes + 4 * 64,
+        "expected max_stack_bytes to scale with max_depth: d=4 -> {}, d=8 -> {}",
+        out4.max_stack_bytes,
+        out8.max_stack_bytes
+    );
+    let err_ovf = compile_arm(
+        &aun_front::compile_str(0, &mk_sized(60)).expect("front-end d=60"),
+        CompileOptions::release(),
+    )
+    .unwrap_err();
+    assert!(
+        err_ovf.contains("ARM hardware stack overflow"),
+        "expected stack overflow error for max_depth=60, got: {err_ovf}"
+    );
+}

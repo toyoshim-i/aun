@@ -205,7 +205,7 @@ impl Codegen<'_> {
         if outputs.len() == 1 && outputs[0].0 != "r1" && outputs[0].0 != "r12" {
             let (ref reg, addr_val, ref ty) = outputs[0];
             let sz = type_size(self.program, ty);
-            let addr_loc = self.val_addr(fid, addr_val);
+            let addr_loc = self.val_loc(fid, addr_val);
             self.emit_load_reg("r1", addr_loc, 4, false);
             let mn = match sz {
                 1 => "strb",
@@ -216,11 +216,13 @@ impl Codegen<'_> {
         } else if !outputs.is_empty() {
             for (reg, _, _) in outputs {
                 let _ = writeln!(self.asm, "    push {{{reg}}}");
+                self.sp_temp_delta += 4;
             }
             for (_, addr_val, ty) in outputs.iter().rev() {
                 let sz = type_size(self.program, ty);
-                let addr_loc = self.val_addr(fid, *addr_val);
+                let addr_loc = self.val_loc(fid, *addr_val);
                 let _ = writeln!(self.asm, "    pop {{r0}}");
+                self.sp_temp_delta -= 4;
                 self.emit_load_reg("r1", addr_loc, 4, false);
                 let mn = match sz {
                     1 => "strb",

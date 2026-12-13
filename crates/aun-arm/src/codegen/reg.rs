@@ -407,7 +407,7 @@ impl<'a> Codegen<'a> {
             }
             return;
         }
-        let addr = self.val_addr(fid, v);
+        let addr = self.val_loc(fid, v);
         self.emit_load_reg(dst_reg, addr, sz, signed);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
@@ -468,7 +468,7 @@ impl<'a> Codegen<'a> {
             }
             return out_reg;
         }
-        let addr = self.val_addr(fid, v);
+        let addr = self.val_loc(fid, v);
         let target = self
             .reg
             .try_cache_ram_load(v, sz, signed)
@@ -515,7 +515,7 @@ impl<'a> Codegen<'a> {
             }
             return src;
         }
-        let addr = self.val_addr(fid, v);
+        let addr = self.val_loc(fid, v);
         self.emit_load_reg(fallback, addr, sz, false);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
@@ -559,7 +559,7 @@ impl<'a> Codegen<'a> {
             if let Some(c) = self.reg.val_to_reg.remove(&vid)
                 && !c.in_ram
             {
-                let addr = self.val_addr(fid, vid);
+                let addr = self.val_loc(fid, vid);
                 let src = ARM_REG_POOL[c.reg_idx as usize];
                 self.emit_store_reg(src, addr, c.sz);
             }
@@ -582,7 +582,7 @@ impl<'a> Codegen<'a> {
                 && let Some(c) = self.reg.val_to_reg.remove(&vid)
                 && !c.in_ram
             {
-                let addr = self.val_addr(fid, vid);
+                let addr = self.val_loc(fid, vid);
                 let src = ARM_REG_POOL[c.reg_idx as usize];
                 self.emit_store_reg(src, addr, c.sz);
             }
