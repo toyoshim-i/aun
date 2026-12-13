@@ -496,6 +496,7 @@ impl LoopIv {
 enum TripBound {
     Const(u32),
     Runtime(ValueId),
+    Rotated { idx: usize, end: ValueId },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -891,6 +892,11 @@ pub(crate) fn try_emit_simd_loop(
     let lim_l = locs.tmp3;
     let const_vec_limit = match plan.trip_bound {
         TripBound::Const(n) => Some(n & !(plan.step_elems - 1)),
+        TripBound::Rotated { end, .. } => {
+            emit_val_read(ctx, fb, f, locs, end, 4, false);
+            fb.local_set(lim_l);
+            None
+        }
         TripBound::Runtime(bound_v) => {
             emit_val_read(ctx, fb, f, locs, bound_v, 4, false);
             fb.i32_const(!(plan.step_elems - 1) as i32);
@@ -903,15 +909,31 @@ pub(crate) fn try_emit_simd_loop(
     fb.local_set(idx_l);
     fb.block_void();
     fb.loop_void();
-    fb.local_get(idx_l);
-    if let Some(cl) = const_vec_limit {
-        fb.i32_const(cl as i32);
-    } else {
+    if let TripBound::Rotated { idx, .. } = plan.trip_bound {
+        // Leave at least one element for the original do-while tail.
+        // Compare before subtracting to avoid unsigned underflow.
+        let ptr = plan.walk_ptrs[idx];
+        let p = ptr.wasm_local(locs).unwrap();
+        fb.local_get(p);
         fb.local_get(lim_l);
+        fb.i32_ge_u();
+        fb.br_if(1);
+        fb.local_get(lim_l);
+        fb.local_get(p);
+        fb.i32_sub();
+        fb.i32_const((plan.step_elems * ptr.elem_bytes()) as i32);
+        fb.i32_le_u();
+        fb.br_if(1);
+    } else {
+        fb.local_get(idx_l);
+        if let Some(cl) = const_vec_limit {
+            fb.i32_const(cl as i32);
+        } else {
+            fb.local_get(lim_l);
+        }
+        fb.i32_ge_u();
+        fb.br_if(1);
     }
-    fb.i32_ge_u();
-    fb.br_if(1);
-
     // 3. Compute shared scaled indices (`i << 2`, `i << 1`) once per iteration (#421.3).
     if let Some(b4) = cache.idx_b4 {
         fb.local_get(idx_l);

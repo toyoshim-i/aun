@@ -371,6 +371,76 @@ pub(super) fn analyze_simd_loop(
         };
         (cond, cot, false)
     };
+    // A rotated pointer loop always executes its scalar body at least
+    // once. Check that the latch compares the updated pointer and that
+    // the end pointer is available before entering the vector prefix.
+    let rotated = || {
+        if body_blocks.len() != 1 || !continue_on_true || loop_iv.is_some() {
+            return None;
+        }
+        // Only walk independent, statically identified arrays. A pointer
+        // reload after its update may be used by the latch, not as a new
+        // memory operand within this same iteration.
+        let mut bases = HashSet::new();
+        for ptr in &walk_ptrs {
+            let WalkPtr::Slot { slot, .. } = ptr else {
+                return None;
+            };
+            let [base] = slot_outside_stores.get(slot)?.as_slice() else {
+                return None;
+            };
+            let BaseKey::Global(id, 0) = base_keys.get(base)? else {
+                return None;
+            };
+            if !bases.insert(id) {
+                return None;
+            }
+        }
+        let mut advanced = HashSet::new();
+        for inst in &hdr_bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    advanced.insert(*slot);
+                }
+                IrInst::LoadLocal { slot, dst, .. }
+                    if advanced.contains(slot)
+                        && (!def_inst.get(&exit_cond)?.uses_val(*dst)
+                            || hdr_bb
+                                .insts
+                                .iter()
+                                .any(|i| i.dst() != Some(exit_cond) && i.uses_val(*dst))) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let IrInst::BinOp {
+            op: IrBinOp::Lt,
+            ty: IrType::Int(IntType::U32),
+            lhs,
+            rhs,
+            ..
+        } = *def_inst.get(&exit_cond)?
+        else {
+            return None;
+        };
+        let &(idx, _, _, _) = walk_ptr_map.get(lhs)?;
+        let WalkPtr::Slot { slot, .. } = walk_ptrs[idx] else {
+            return None;
+        };
+        if loop_bb_set.contains(def_bb.get(rhs)?) {
+            return None;
+        }
+        let pos = hdr_bb.insts.iter().position(|i| i.dst() == Some(*lhs))?;
+        if !hdr_bb.insts[..pos]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+        {
+            return None;
+        }
+        Some(TripBound::Rotated { idx, end: *rhs })
+    };
     let trip_bound = extract_any_trip_bound(
         def_inst.get(&exit_cond)?,
         &iv_vals,
@@ -384,7 +454,8 @@ pub(super) fn analyze_simd_loop(
         &base_keys,
         &slot_outside_stores,
         &is_invariant,
-    )?;
+    )
+    .or_else(rotated)?;
     if matches!(trip_bound, TripBound::Const(0)) {
         return None;
     }
@@ -544,6 +615,7 @@ pub(super) fn analyze_simd_loop(
                 return None;
             }
         }
+        TripBound::Rotated { .. } => true,
         TripBound::Runtime(_) => {
             if !is_pretested {
                 return None;
@@ -1689,6 +1761,17 @@ fn match_i32_clamp_to_i16(
     def_inst: &HashMap<ValueId, &IrInst>,
     const_vals: &HashMap<ValueId, i64>,
 ) -> Option<ValueId> {
+    // #511: an arithmetic right shift by at least 16 already fits i16.
+    if let Some(IrInst::BinOp {
+        op: IrBinOp::Shr,
+        ty: IrType::Int(IntType::I32),
+        rhs,
+        ..
+    }) = def_inst.get(&v)
+        && matches!(const_vals.get(rhs), Some(16..=31))
+    {
+        return Some(v);
+    }
     let (op1_is_min, a1, c1) = match_const_minmax(v, phi_minmax, def_inst, const_vals)?;
     let (op2_is_min, x, c2) = match_const_minmax(a1, phi_minmax, def_inst, const_vals)?;
     if (op1_is_min && c1 == 32767 && !op2_is_min && c2 == -32768)

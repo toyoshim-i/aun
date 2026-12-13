@@ -757,3 +757,73 @@ pub fn run_test(len: u32) -> i32 {
         assert_eq!(r_simd, r_mvp, "SIMD128 vs MVP mismatch at len={len} (#419)");
     }
 }
+
+#[test]
+fn issue511_signed_high_half_runtime_mix() {
+    let src = r#"
+static mut OSC: [i16; 32];
+static mut BUS: [i32; 32];
+static mut PREV: [i16; 32];
+
+#[inline(never)]
+pub fn mix(len: u32, gain: i32, send: bool) {
+    if send {
+        for n in 0u32..len {
+            let filt: i32 = OSC[n] as i32;
+            let y: i16 = ((filt *% gain) >> 16i32) as i16;
+            BUS[n] = BUS[n] +% (y as i32);
+        }
+    } else {
+        for n in 0u32..len {
+            PREV[n] = (((OSC[n] as i32) *% gain) >> 16i32) as i16;
+        }
+    }
+}
+pub fn check(len: u32, gain: i32) -> i32 {
+    for i in 0u32..32u32 {
+        OSC[i] = ((i as i32) *% 2048i32 -% 32768i32) as i16;
+        PREV[i] = 17i16;
+        BUS[i] = 21i32;
+    }
+    mix(len,gain,true);
+    mix(len,gain,false);
+    let mut sum: i32 = 0i32;
+    for i in 0u32..32u32 {
+        sum = (sum *% 31i32) +% BUS[i] +% (PREV[i] as i32);
+    }
+    sum
+}
+"#;
+    let compile = |arch: &str| {
+        let prog = aun_front::compile_str(0, &format!("target dsp : {arch} {{}}\n{src}")).unwrap();
+        compile_wasm(&prog, CompileOptions::release()).unwrap()
+    };
+    let scalar = compile("wasm32");
+    let simd = compile("wasm32(simd128)");
+    let mix = simd
+        .wat_text
+        .split("(func $mix ")
+        .nth(1)
+        .unwrap()
+        .split("(func ")
+        .next()
+        .unwrap();
+    assert!(
+        mix.contains("i16x8.narrow_i32x4_s")
+            && mix.contains("i32x4.add")
+            && mix.contains("v128.load16x4_s"),
+        "{mix}"
+    );
+    let mut a = WasmVm::instantiate(&scalar.wasm_bytes).unwrap();
+    let mut b = WasmVm::instantiate(&simd.wasm_bytes).unwrap();
+    for len in 0..=32 {
+        for gain in [65536, -65001, i32::MAX] {
+            let args = [len, gain];
+            assert_eq!(
+                a.call_export("check", &args).unwrap(),
+                b.call_export("check", &args).unwrap(),
+                "{args:?}"
+            );
+        }
+    }
+}
