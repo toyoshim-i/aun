@@ -1460,3 +1460,283 @@ _chain_stub_end:
         "{report:?}"
     );
 }
+
+#[test]
+fn issue532_verify_fn_ptr_stack_against_linked_external_asm() {
+    let ext_s = "\
+        .module ext
+        .area _CODE
+        .globl _ext_tick
+_ext_tick::
+        push    af
+        push    bc
+        push    de
+        pop     de
+        pop     bc
+        pop     af
+        ret
+";
+    let ext_asms = |src: &str| {
+        vec![crate::ExternalAsm {
+            name: "ext.s".into(),
+            source: src.into(),
+            owner_state: None,
+            is_startup: false,
+        }]
+    };
+    let build = |aun_src: &str, asm_src: &str| {
+        let program = aun_front::compile_str(0, aun_src).unwrap();
+        crate::compile_z80_with_external_asms(
+            &program,
+            &ext_asms(asm_src),
+            crate::CompileOptions::release(),
+        )
+    };
+
+    // 1. Exact #532 repro: static initializer with understated #[stack(4)] must fail E007.
+    let repro = r#"
+static mut OUT: u8 = 0u8;
+
+#[stack(4)]
+pub type TickFn = extern "asm" fn(v: u8 in A) clobbers(A, F);
+
+extern "asm" {
+    fn _ext_tick(v: u8 in A) clobbers(A, F);
+}
+
+static mut CB: TickFn = _ext_tick;
+
+#[export_name("_main")]
+pub fn main() {
+    CB(3u8);
+    OUT = 1u8;
+}
+"#;
+    let err = build(repro, ext_s).unwrap_err();
+    assert!(
+        err.contains("E007")
+            && err.contains("_ext_tick")
+            && err.contains("needs 6")
+            && err.contains("stack(4)"),
+        "expected E007 for 6-byte _ext_tick against #[stack(4)], got: {err}"
+    );
+
+    // Fits #[stack(6)]: no warning, target verified.
+    let ok = build(&repro.replace("stack(4)", "stack(6)"), ext_s).unwrap();
+    assert!(
+        ok.memory_report.layout_warnings.is_empty(),
+        "expected no warning when linked .s target fits #[stack(6)]: {:?}",
+        ok.memory_report.layout_warnings
+    );
+    assert!(
+        ok.stack_analysis
+            .verified_targets
+            .contains(&("_ext_tick".into(), 6)),
+        "{:?}",
+        ok.stack_analysis
+    );
+
+    // 2. Closed callback assignment across a branch (forcing a real indirect call through
+    //    `__aun_jp_hl`, not devirtualized) must drop the typed function-pointer assumption
+    //    once every linked `.s` target is verified.
+    let ext_two_s = "\
+        .module ext
+        .area _CODE
+        .globl _ext_tick, _ext_tick2
+_ext_tick::
+        push    af
+        push    bc
+        push    de
+        pop     de
+        pop     bc
+        pop     af
+        ret
+_ext_tick2::
+        push    bc
+        pop     bc
+        ret
+";
+    let branch_cb = r#"
+static mut OUT: u8 = 0u8;
+static mut FLAG: u8 = 0u8;
+
+#[stack(6)]
+pub type TickFn = extern "asm" fn(v: u8 in A) clobbers(A, F);
+
+extern "asm" {
+    fn _ext_tick(v: u8 in A) clobbers(A, F);
+    fn _ext_tick2(v: u8 in A) clobbers(A, F);
+}
+
+struct Api { pad: u8, cb: TickFn }
+static mut API: Api;
+
+#[export_name("_main")]
+pub fn main() {
+    if FLAG != 0u8 {
+        API.cb = _ext_tick;
+    } else {
+        API.cb = _ext_tick2;
+    }
+    API.cb(3u8);
+    OUT = 1u8;
+}
+"#;
+    let ok_branch = build(branch_cb, ext_two_s).unwrap();
+    assert!(
+        ok_branch.asm_listing.contains("__aun_jp_hl")
+            || ok_branch.asm_listing.contains("__aun_jp_iy"),
+        "expected genuine indirect trampoline call in:\n{}",
+        ok_branch.asm_listing
+    );
+    assert!(
+        ok_branch.memory_report.layout_warnings.is_empty(),
+        "{:?}",
+        ok_branch.memory_report.layout_warnings
+    );
+    assert!(
+        ok_branch.stack_analysis.assumptions.is_empty(),
+        "expected 0 assumptions when all linked .s callbacks fit and are closed: {:?}",
+        ok_branch.stack_analysis.assumptions
+    );
+    assert!(ok_branch.stack_analysis.unknowns.is_empty());
+
+    // 3. Callee-cleanup stacked-arg `.s` callback (BBB88 `_mdxnt_ssg_blip` pattern) calling
+    //    helpers in the same `.s` module, dispatched through a genuine indirect trampoline.
+    let blip_s = "\
+        .module mdxnt
+        .area _CODE
+        .globl _mdxnt_ssg_blip, _mdxnt_ssg_blip_noop
+_mdxnt_enter_crit:
+        push    af
+        di
+        pop     af
+        ret
+_mdxnt_leave_crit:
+        ei
+        ret
+_mdxnt_ssg_blip::
+        push    ix
+        push    bc
+        push    de
+        call    _mdxnt_enter_crit
+        pop     de
+        pop     bc
+        call    _mdxnt_leave_crit
+        pop     ix
+        pop     hl
+        pop     af
+        jp      (hl)
+_mdxnt_ssg_blip_noop::
+        pop     hl
+        pop     af
+        jp      (hl)
+";
+    // Depth inside _mdxnt_ssg_blip: push ix (2) + push bc (2) + push de (2) + call (2) + push af (2) = 10B.
+    let blip_aun = |limit: u16| {
+        format!(
+            r#"
+static mut OUT: u8 = 0u8;
+static mut FLAG: u8 = 0u8;
+
+#[stack({limit})]
+pub type SsgBlipFn = extern "asm" fn(
+    ch: u8 in A,
+    tp: u16 in DE,
+    vol: u8 in stack,
+    ticks: u8 in stack
+) clobbers(A, B, C, D, E, H, L, F);
+
+extern "asm" {{
+    fn _mdxnt_ssg_blip(
+        ch: u8 in A,
+        tp: u16 in DE,
+        vol: u8 in stack,
+        ticks: u8 in stack
+    ) clobbers(A, B, C, D, E, H, L, F);
+    fn _mdxnt_ssg_blip_noop(
+        ch: u8 in A,
+        tp: u16 in DE,
+        vol: u8 in stack,
+        ticks: u8 in stack
+    ) clobbers(A, B, C, D, E, H, L, F);
+}}
+
+struct ClearTallyApi {{ ssg_blip: SsgBlipFn }}
+static mut API: ClearTallyApi;
+
+#[export_name("_main")]
+pub fn main() {{
+    if FLAG != 0u8 {{
+        API.ssg_blip = _mdxnt_ssg_blip;
+    }} else {{
+        API.ssg_blip = _mdxnt_ssg_blip_noop;
+    }}
+    API.ssg_blip(0u8, 100u16, 11u8, 2u8);
+    OUT = 1u8;
+}}
+"#
+        )
+    };
+    let blip_err = build(&blip_aun(8), blip_s).unwrap_err();
+    assert!(
+        blip_err.contains("E007")
+            && blip_err.contains("_mdxnt_ssg_blip")
+            && blip_err.contains("needs 10")
+            && blip_err.contains("stack(8)"),
+        "expected E007 for 10-byte _mdxnt_ssg_blip against #[stack(8)], got: {blip_err}"
+    );
+    let blip_ok = build(&blip_aun(10), blip_s).unwrap();
+    assert!(
+        blip_ok.asm_listing.contains("__aun_jp_hl_sig")
+            || blip_ok.asm_listing.contains("__aun_jp_iy_sig"),
+        "expected genuine stacked-arg indirect trampoline call in:\n{}",
+        blip_ok.asm_listing
+    );
+    assert!(
+        blip_ok.memory_report.layout_warnings.is_empty(),
+        "{:?}",
+        blip_ok.memory_report.layout_warnings
+    );
+    assert!(
+        blip_ok.stack_analysis.assumptions.is_empty(),
+        "expected 0 assumptions for verified _mdxnt_ssg_blip: {:?}",
+        blip_ok.stack_analysis.assumptions
+    );
+    assert!(blip_ok.stack_analysis.unknowns.is_empty());
+
+    // 4. Truly unanalyzable `.s` body (`jp (hl)`) must fall back to a warning and keep the
+    //    declared assumption without polluting image-wide `unknowns`.
+    let unanalyzable_s = "\
+        .module ext
+        .area _CODE
+        .globl _ext_tick
+_ext_tick::
+        push    bc
+        jp      (hl)
+";
+    let unan_ok = build(&repro.replace("stack(4)", "stack(6)"), unanalyzable_s).unwrap();
+    assert!(
+        unan_ok
+            .memory_report
+            .layout_warnings
+            .iter()
+            .any(|w| w.contains("_ext_tick") && w.contains("unknown stack bound")),
+        "expected fallback warning for unanalyzable .s target, got: {:?}",
+        unan_ok.memory_report.layout_warnings
+    );
+    assert!(
+        unan_ok
+            .stack_analysis
+            .assumptions
+            .iter()
+            .any(|a| a.detail.contains("typed function pointer")),
+        "expected assumption to be preserved for unanalyzable .s target: {:?}",
+        unan_ok.stack_analysis.assumptions
+    );
+    assert!(
+        unan_ok.stack_analysis.unknowns.is_empty(),
+        "probing an unanalyzable .s target must not pollute image unknowns: {:?}",
+        unan_ok.stack_analysis.unknowns
+    );
+}

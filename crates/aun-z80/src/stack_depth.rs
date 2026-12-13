@@ -1816,6 +1816,27 @@ pub fn analyze_program_with_contract(
             function_bounds.insert(symbol, bytes);
         }
     }
+    // #532: probe function-pointer `#[stack(N)]` targets defined in linked external `.s`
+    // modules using the same CALL-inclusive convention, without adding them to top-level
+    // entry roots or polluting image failures when a `.s` body is unanalyzable.
+    for (name, _) in &program.fn_stack_checks {
+        let symbol = z80_sym(name);
+        if !sd.has_label(&symbol) || function_bounds.contains_key(&symbol) {
+            continue;
+        }
+        let saved_assumptions = sd.used_assumptions.clone();
+        let outcome = sd.depth_outcome(&symbol);
+        if outcome.unknown.is_none()
+            && outcome.entry_dep.is_none()
+            && outcome.escapes.is_empty()
+            && let Some(bytes) = outcome.bytes.checked_add(2)
+        {
+            function_local_bounds.insert(symbol.clone(), outcome.local_bytes);
+            function_bounds.insert(symbol, bytes);
+        } else {
+            sd.used_assumptions = saved_assumptions;
+        }
+    }
     let total = groups.values().try_fold(main, |sum, n| sum.checked_add(*n));
     if total.is_none() {
         failures.insert(

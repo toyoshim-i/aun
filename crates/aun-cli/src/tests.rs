@@ -1223,3 +1223,106 @@ fn cli_issue171_entry_fn_in_toml_pins_code_origin_and_rejects_missing() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_issue532_fn_ptr_stack_verified_against_linked_s() {
+    let tmp = std::env::temp_dir().join(format!("aun_cli_issue532_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let ext_path = tmp.join("ext.s");
+    fs::write(
+        &ext_path,
+        "\
+        .module ext
+        .area _CODE
+        .globl _ext_tick, _ext_tick2
+_ext_tick::
+        push    af
+        push    bc
+        push    de
+        pop     de
+        pop     bc
+        pop     af
+        ret
+_ext_tick2::
+        push    bc
+        pop     bc
+        ret
+",
+    )
+    .unwrap();
+
+    let mk_aun = |limit: u16| {
+        format!(
+            r#"
+static mut OUT: u8 = 0u8;
+static mut FLAG: u8 = 0u8;
+
+#[stack({limit})]
+pub type TickFn = extern "asm" fn(v: u8 in A) clobbers(A, F);
+
+extern "asm" {{
+    fn _ext_tick(v: u8 in A) clobbers(A, F);
+    fn _ext_tick2(v: u8 in A) clobbers(A, F);
+}}
+
+static mut CB: TickFn;
+
+#[export_name("_main")]
+pub fn main() {{
+    if FLAG != 0u8 {{
+        CB = _ext_tick;
+    }} else {{
+        CB = _ext_tick2;
+    }}
+    CB(3u8);
+    OUT = 1u8;
+}}
+"#
+        )
+    };
+
+    let bad_aun = tmp.join("bad.aun");
+    fs::write(&bad_aun, mk_aun(4)).unwrap();
+    let out_dir = tmp.join("out");
+    let bad_args: Vec<String> = [
+        bad_aun.to_str().unwrap(),
+        ext_path.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(cmd_build(&bad_args), ExitCode::FAILURE);
+
+    let ok_aun = tmp.join("ok.aun");
+    fs::write(&ok_aun, mk_aun(6)).unwrap();
+    let ok_args: Vec<String> = [
+        ok_aun.to_str().unwrap(),
+        ext_path.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(cmd_build(&ok_args), ExitCode::SUCCESS);
+    let manifest = fs::read_to_string(out_dir.join("ok.manifest.json")).unwrap();
+    assert!(
+        manifest.contains("\"stack_assumptions\": [\n  ],"),
+        "expected zero stack assumptions in manifest:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("\"sym\": \"_ext_tick\", \"limit\": 6")
+            && manifest.contains("\"sym\": \"_ext_tick2\", \"limit\": 6"),
+        "expected verified .s targets in manifest:\n{manifest}"
+    );
+    assert!(
+        !manifest.contains("\"max_stack_bytes\": null"),
+        "expected proven max_stack_bytes in manifest:\n{manifest}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
