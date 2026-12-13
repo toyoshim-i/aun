@@ -170,3 +170,79 @@ fn rp2350_e2e_issue503_asm_with_clobber_list_keeps_r2_r3_temps() {
         );
     }
 }
+
+#[test]
+fn rp2350_e2e_issue536_isr_preserves_high_callee_saved_asm_clobbers() {
+    let make_src = |isr_body: &str| {
+        format!(
+            r#"
+        target pico2 : arm(cortex_m33) {{
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+            interrupt_controller Nvic {{
+                disable => asm!("cpsid i");
+                enable  => asm!("cpsie i");
+                source TimerIrq0 @ vector(0x0040);
+            }}
+        }}
+
+        static mut TICK: u32 @ 0x20011A00;
+
+        #[interrupt(TimerIrq0)]
+        fn timer_isr() {{
+            {isr_body}
+            TICK = TICK +% 1u32;
+        }}
+
+        pub fn main() {{
+            TICK = 0u32;
+        }}
+    "#
+        )
+    };
+
+    let plain_prog = aun_front::compile_str(0, &make_src("")).expect("front-end plain isr");
+    let plain_out = compile_arm(&plain_prog, CompileOptions::release()).expect("compile plain isr");
+    let plain_isr = plain_out
+        .asm_listing
+        .split("// fn timer_isr")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        plain_isr.contains("push {r4, r5, r6, r7, r9, lr}")
+            && plain_isr.contains("pop {r4, r5, r6, r7, r9, pc}"),
+        "plain ISR should keep standard save/restore list:\n{plain_isr}"
+    );
+
+    let clob_body = r#"
+        unsafe {
+            asm!("mov r8, #1", "mov r10, #2", clobbers(r8, r10));
+            asm!("mov r11, #3");
+        }
+    "#;
+    let clob_prog = aun_front::compile_str(0, &make_src(clob_body)).expect("front-end clob isr");
+    let clob_out = compile_arm(&clob_prog, CompileOptions::release()).expect("compile clob isr");
+    let clob_isr = clob_out
+        .asm_listing
+        .split("// fn timer_isr")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        clob_isr.contains("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}")
+            && clob_isr.contains("pop {r4, r5, r6, r7, r8, r9, r10, r11, pc}"),
+        "#536: ISR must save and restore clobbered r8/r10/r11:\n{clob_isr}"
+    );
+    assert_eq!(
+        clob_out.max_stack_bytes,
+        plain_out.max_stack_bytes + 12,
+        "#536: static stack bound must account for 3 extra saved high registers"
+    );
+}

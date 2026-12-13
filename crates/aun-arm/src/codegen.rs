@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 mod binop;
-mod inline_asm;
+pub(crate) mod inline_asm;
 mod le16;
 mod reg;
 use reg::*;
@@ -1410,7 +1410,6 @@ impl<'a> Codegen<'a> {
                 &label,
                 &blk.term,
                 &phi_copies,
-                is_isr,
                 fused_cmp,
             );
         }
@@ -1438,11 +1437,30 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "// fn {}{rt} [r9_vals: {lo}..{hi}]", func.name);
         let _ = writeln!(self.asm, "{label}:");
         if is_isr {
-            // Hardware already stacked r0-r3, r12, lr, pc, xpsr; preserve r4-r7, r9, lr (EXC_RETURN)
+            // Hardware already stacked r0-r3, r12, lr, pc, xpsr; preserve r4-r7, r9, lr (EXC_RETURN),
+            // plus any high callee-saved registers (`r8`, `r10`, `r11`) clobbered by inline asm (#536),
             // and ensure `r9` holds the Uchiguri state-frame base.
-            let _ = writeln!(self.asm, "    push {{r4, r5, r6, r7, r9, lr}}");
+            let mut push_regs: Vec<&str> = vec!["r4", "r5", "r6", "r7"];
+            if (self.reg.fn_used_mask & (1 << 4)) != 0 {
+                push_regs.push("r8");
+            }
+            push_regs.push("r9");
+            if (self.reg.fn_used_mask & (1 << 5)) != 0 {
+                push_regs.push("r10");
+            }
+            if (self.reg.fn_used_mask & (1 << 6)) != 0 {
+                push_regs.push("r11");
+            }
+            let mut pop_regs = push_regs.clone();
+            push_regs.push("lr");
+            pop_regs.push("pc");
+            let push_str = push_regs.join(", ");
+            let pop_str = pop_regs.join(", ");
+            let _ = writeln!(self.asm, "    push {{{push_str}}}");
             self.emit_mov32("r9", self.layout.frame_base);
-            self.asm.push_str(&body);
+            let epilogue = format!("    pop {{{pop_str}}}");
+            self.asm
+                .push_str(&body.replace("    __AUN_FN_RET__", &epilogue));
         } else {
             let mut push_regs: Vec<&str> = Vec::new();
             for (i, &r) in ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT].iter().enumerate() {
@@ -1570,7 +1588,6 @@ impl<'a> Codegen<'a> {
         fn_lbl: &str,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
-        is_isr: bool,
         fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
         self.reg.begin_inst(usize::MAX);
@@ -1687,11 +1704,7 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_bytes(ret_buf, addr, sz);
                     }
                 }
-                if is_isr {
-                    let _ = writeln!(self.asm, "    pop {{r4, r5, r6, r7, r9, pc}}");
-                } else {
-                    let _ = writeln!(self.asm, "    __AUN_FN_RET__");
-                }
+                let _ = writeln!(self.asm, "    __AUN_FN_RET__");
             }
             Terminator::Unreachable => {
                 let caller_space = self.layout.fn_code_space[fid as usize];

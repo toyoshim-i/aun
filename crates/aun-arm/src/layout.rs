@@ -480,7 +480,10 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             &mut frame_peak,
             &mut visiting,
         )?;
-        isr_stack += 60 + depth;
+        let extra_high_bytes =
+            crate::codegen::inline_asm::isr_extra_high_saved_count(&program.functions[isr_root])
+                * 4;
+        isr_stack += 60 + extra_high_bytes + depth;
     }
 
     let fn_ret_buf: Vec<u32> = fn_ctx.iter().map(|&c| ctx_ret_buf[c]).collect();

@@ -1,8 +1,121 @@
 //! ARM lowering of `asm!` blocks: operand loads, register flushes and outputs.
 
 use super::*;
+use aun_ir::{IrFunction, IrInst};
 
 type AsmOperand = (String, ValueId, IrType);
+
+fn callee_saved_pool_idx(reg: &str) -> Option<usize> {
+    match reg {
+        "r4" => Some(0),
+        "r5" => Some(1),
+        "r6" => Some(2),
+        "r7" => Some(3),
+        "r8" => Some(4),
+        "r10" | "sl" => Some(5),
+        "r11" | "fp" => Some(6),
+        _ => None,
+    }
+}
+
+fn arm_gpr_num(tok: &str) -> Option<u8> {
+    match tok {
+        "sl" => Some(10),
+        "fp" => Some(11),
+        _ => tok
+            .strip_prefix('r')
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|&n| n <= 12),
+    }
+}
+
+/// Scans an inline `asm!` template (ignoring `//`, `;`, `@` comments) for callee-saved
+/// register tokens (`r4..r8`, `r10`/`sl`, `r11`/`fp`, including `rA-rB` register ranges).
+pub(crate) fn template_callee_saved_mask(template: &str) -> u8 {
+    let mut mask = 0u8;
+    for raw_line in template.lines() {
+        let code = raw_line
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split([';', '@'])
+            .next()
+            .unwrap_or("");
+        for chunk in code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+            if let Some((a, b)) = chunk.split_once('-')
+                && let (Some(lo), Some(hi)) = (arm_gpr_num(a), arm_gpr_num(b))
+                && lo <= hi
+            {
+                for r in lo..=hi {
+                    if let Some(idx) = callee_saved_pool_idx(&format!("r{r}")) {
+                        mask |= 1 << idx;
+                    }
+                }
+                continue;
+            }
+            for tok in chunk.split('-') {
+                if let Some(idx) = callee_saved_pool_idx(tok) {
+                    mask |= 1 << idx;
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Callee-saved pool mask (`r4..r8, r10, r11` -> bits 0..7) touched by an `InlineAsm` instruction.
+pub(crate) fn inline_asm_saved_mask(
+    template: &str,
+    inputs: &[AsmOperand],
+    outputs: &[AsmOperand],
+    dst: &Option<AsmOperand>,
+    clobbers: &Option<Vec<String>>,
+) -> u8 {
+    let mut mask = 0u8;
+    for r in inputs
+        .iter()
+        .map(|(r, _, _)| r.as_str())
+        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+        .chain(
+            clobbers
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str),
+        )
+    {
+        if let Some(idx) = callee_saved_pool_idx(r) {
+            mask |= 1 << idx;
+        }
+    }
+    if clobbers.is_none() {
+        mask |= template_callee_saved_mask(template);
+    }
+    mask
+}
+
+/// Number of extra high callee-saved registers (`r8`, `r10`, `r11`) an ISR prologue must
+/// preserve due to inline `asm!` clobbers (#536).
+pub(crate) fn isr_extra_high_saved_count(func: &IrFunction) -> u32 {
+    let mut high_mask = 0u8;
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                dst,
+                clobbers,
+                ..
+            } = inst
+            {
+                high_mask |= inline_asm_saved_mask(template, inputs, outputs, dst, clobbers) & 0x70;
+            }
+        }
+    }
+    high_mask.count_ones()
+}
 
 impl Codegen<'_> {
     pub(super) fn emit_inline_asm(
@@ -65,24 +178,10 @@ impl Codegen<'_> {
                 self.evict_reg_if_live(fid, idx, None);
             }
         }
-        // Ensure any callee-saved pool register touched by inline asm is saved in prologue.
-        for r in inputs
-            .iter()
-            .map(|(r, _, _)| r.as_str())
-            .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-            .chain(dst.iter().map(|(r, _, _)| r.as_str()))
-            .chain(
-                clobbers
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(String::as_str),
-            )
-        {
-            if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
-                self.reg.fn_used_mask |= 1 << idx;
-            }
-        }
+        // Ensure any callee-saved pool register touched by inline asm is saved in prologue (#536).
+        self.reg.fn_used_mask |= u16::from(inline_asm_saved_mask(
+            template, inputs, outputs, dst, clobbers,
+        ));
         // Load inputs (load `r12` last since `emit_load_reg` uses `r12` as scratch for large offsets).
         for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r != "r12") {
             let sz = type_size(self.program, ty);
