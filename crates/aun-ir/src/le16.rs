@@ -202,10 +202,13 @@ pub fn detect_le16_loads(
                     if let Some(&di) = def_idx.get(&v)
                         && let IrInst::BinOp {
                             op: IrBinOp::Add,
+                            ty,
                             lhs: al,
                             rhs: ar,
                             ..
                         } = &insts[di]
+                        // Narrow indices can wrap between the two bytes (#530).
+                        && program.type_size(ty) == 4
                     {
                         if let Some(&(c, _)) = fn_consts.get(ar) {
                             return (*al, c);

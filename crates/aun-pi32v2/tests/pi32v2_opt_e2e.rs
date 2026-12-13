@@ -437,3 +437,52 @@ pub fn mix(len: u32 in 0..=32, is_mod: bool, p: i32, d: i32, x: i32) -> i32 {
         assert_eq!(got, want, "issue #521: mix({len}, {is_mod}, {p}, {d}, {x})");
     }
 }
+
+#[test]
+fn issue530_shared_loads_preserve_wrapping_indices() {
+    let values = (1..=256)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let src = format!(
+        r#"
+pub const T: [i16; 256] = [{values}];
+
+#[inline(never)]
+pub fn next(i: u32) -> i32 {{
+    let idx: u8 = ((i >> 2u32) & 255u32) as u8;
+    (T[idx +% 1u8] as i32) *% 1000i32 +% (T[idx] as i32)
+}}
+"#
+    );
+    let out = compile(&src, StateModel::Context, true);
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    for idx in 0..=255u32 {
+        assert_eq!(
+            vm.call("next", &[ctx, idx << 2]),
+            ((idx + 1) % 256 + 1) * 1000 + idx + 1,
+            "idx={idx}"
+        );
+    }
+}
+
+#[test]
+fn issue530_wrapping_byte_pair_is_not_contiguous() {
+    let out = compile(
+        r#"
+pub fn pair(p: &[u8; 256], idx: u8) -> u16 {
+    (p[idx] as u16) | ((p[idx +% 1u8] as u16) << 8)
+}
+"#,
+        StateModel::Context,
+        true,
+    );
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+    let mut bytes = [0; 256];
+    bytes[0] = 0x12;
+    bytes[255] = 0x34;
+    let ptr = vm.alloc_host_buf(&bytes);
+    assert_eq!(vm.call("pair", &[ctx, ptr, 255]), 0x1234);
+}

@@ -390,10 +390,13 @@ pub(crate) fn analyze_shared_le16_bases(
         if let IrInst::BinOp {
             dst,
             op: IrBinOp::Add,
+            ty,
             lhs,
             rhs,
             ..
         } = inst
+            // A displacement cannot reproduce a narrow index wrap (#530).
+            && type_size(cg.program, ty) == 4
         {
             let total = total_uses.get(dst).copied().unwrap_or(0);
             let sk = skipped_uses.get(dst).copied().unwrap_or(0);
@@ -1516,10 +1519,13 @@ pub(crate) fn analyze_shared_indexed_loads(
         if let IrInst::BinOp {
             dst,
             op: IrBinOp::Add,
+            ty,
             lhs,
             rhs,
             ..
         } = inst
+            // A displacement cannot reproduce a narrow index wrap (#530).
+            && type_size(cg.program, ty) == 4
         {
             let can_skip = total_uses.get(dst).copied().unwrap_or(0) == 1;
             if let Some(&(c, _)) = cg.cur_consts.get(rhs)
