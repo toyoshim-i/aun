@@ -1370,8 +1370,9 @@ impl Checker {
                 }
                 let expr_str = template[start..end].trim();
                 match self.resolve_asm_interp_expr(expr_str, state_ctx, span) {
-                    Some(rep) => out.push_str(&rep),
-                    None => {
+                    AsmInterpResult::Resolved(rep) => out.push_str(&rep),
+                    AsmInterpResult::Diagnosed => {}
+                    AsmInterpResult::Unresolved => {
                         self.error(
                             format!("unresolved `asm!` interpolation `{{{expr_str}}}`"),
                             span,
@@ -1422,15 +1423,16 @@ impl Checker {
         expr_str: &str,
         state_ctx: Option<(u32, u8)>,
         span: Span,
-    ) -> Option<String> {
+    ) -> AsmInterpResult {
         // 1. `sizeof(Type)`
         if let Some(inner) = expr_str
             .strip_prefix("sizeof(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            return self
-                .resolve_asm_type_size(inner, span)
-                .map(|sz| sz.to_string());
+            return match self.resolve_asm_type_size(inner, span) {
+                Some(sz) => AsmInterpResult::Resolved(sz.to_string()),
+                None => AsmInterpResult::Unresolved,
+            };
         }
         // 2. `offset_of(Type, field)`
         if let Some(inner) = expr_str
@@ -1438,37 +1440,48 @@ impl Checker {
             .and_then(|s| s.strip_suffix(')'))
         {
             let mut parts = inner.splitn(2, ',');
-            let ty_name = parts.next()?.trim();
-            let field_path = parts.next()?.trim();
+            let Some(ty_name) = parts.next().map(str::trim) else {
+                return AsmInterpResult::Unresolved;
+            };
+            let Some(field_path) = parts.next().map(str::trim) else {
+                return AsmInterpResult::Unresolved;
+            };
             let mut cur_ty = if let Some(&sid) = self.struct_ids.get(ty_name) {
                 IrType::Struct(sid)
             } else if let Some(&mid) = self.machine_ids.get(ty_name) {
                 IrType::Machine(mid)
             } else {
-                return None;
+                return AsmInterpResult::Unresolved;
             };
             let mut total_off = 0u16;
             for fseg in field_path.split('.') {
-                let (fty, off) = self.resolve_asm_field_offset(&cur_ty, fseg.trim())?;
-                total_off = total_off.checked_add(off)?;
+                let Some((fty, off)) = self.resolve_asm_field_offset(&cur_ty, fseg.trim()) else {
+                    return AsmInterpResult::Unresolved;
+                };
+                let Some(next_off) = total_off.checked_add(off) else {
+                    return AsmInterpResult::Unresolved;
+                };
+                total_off = next_off;
                 cur_ty = fty;
             }
-            return Some(total_off.to_string());
+            return AsmInterpResult::Resolved(total_off.to_string());
         }
         // 3. `Enum::Variant`
         if let Some((ename, vname)) = expr_str.split_once("::")
             && let Some((_, vs)) = self.enums.get(ename.trim())
             && let Some(&val) = vs.get(vname.trim())
         {
-            return Some(val.to_string());
+            return AsmInterpResult::Resolved(val.to_string());
         }
         // 4. Scalar `const`
         if let Some((_, cval)) = self.consts.get(expr_str) {
-            return Some(cval.to_string());
+            return AsmInterpResult::Resolved(cval.to_string());
         }
         // 5. Global or `Global.field(.subfield)*`
         let mut dot_parts = expr_str.split('.');
-        let root = dot_parts.next()?.trim();
+        let Some(root) = dot_parts.next().map(str::trim) else {
+            return AsmInterpResult::Unresolved;
+        };
         let rest_fields: Vec<&str> = dot_parts.map(str::trim).collect();
         let lookup_state_global = |mid: u32, sid: u8, var: &str| {
             let mdef = &self.program.machines[mid as usize];
@@ -1502,18 +1515,84 @@ impl Checker {
         if let Some((gid, mut cur_ty, _)) = found_global {
             let mut total_off = 0u16;
             for fseg in &rest_fields {
-                let (fty, off) = self.resolve_asm_field_offset(&cur_ty, fseg)?;
-                total_off = total_off.checked_add(off)?;
+                let Some((fty, off)) = self.resolve_asm_field_offset(&cur_ty, fseg) else {
+                    return AsmInterpResult::Unresolved;
+                };
+                let Some(next_off) = total_off.checked_add(off) else {
+                    return AsmInterpResult::Unresolved;
+                };
+                total_off = next_off;
                 cur_ty = fty;
             }
             let gname = self.program.globals[gid as usize].name.clone();
             if total_off == 0 {
-                return Some(format!("@aun_sym({gname})"));
+                return AsmInterpResult::Resolved(format!("@aun_sym({gname})"));
             } else {
-                return Some(format!("@aun_sym({gname}) + {total_off}"));
+                return AsmInterpResult::Resolved(format!("@aun_sym({gname}) + {total_off}"));
             }
         }
-        // 6. Function or extern "asm" symbol (no field access)
+        // 6. Dispatched `#[dispatch(patchable)]` machine method entry `{Machine::method}` (#542).
+        if rest_fields.is_empty()
+            && let Some((raw_mname, raw_method)) = root.split_once("::")
+            && !raw_method.contains("::")
+        {
+            let mname = self.resolve_self_name(raw_mname.trim()).to_string();
+            let method = raw_method.trim();
+            if let Some(&mid) = self.machine_ids.get(&mname) {
+                let is_naked_dispatch = self
+                    .program
+                    .naked_dispatch_externs
+                    .contains_key(&(mid, method.to_string()));
+                let regular_fids: Vec<u32> = {
+                    let mut fids = Vec::new();
+                    for st in &self.program.machines[mid as usize].states {
+                        if let Some(&fid) = st.methods.get(method)
+                            && !fids.contains(&fid)
+                        {
+                            fids.push(fid);
+                        }
+                    }
+                    fids
+                };
+                if is_naked_dispatch || !regular_fids.is_empty() {
+                    let mdef = &self.program.machines[mid as usize];
+                    let mdef_name = mdef.name.clone();
+                    if !mdef.smc {
+                        self.error(
+                            format!(
+                                "`{{{expr_str}}}` in `asm!` requires `#[dispatch(patchable)]` on `machine {mdef_name}`"
+                            ),
+                            span,
+                        );
+                        return AsmInterpResult::Diagnosed;
+                    }
+                    if is_naked_dispatch {
+                        return AsmInterpResult::Resolved(format!(
+                            "@aun_sym({mdef_name}_disp_{method})"
+                        ));
+                    }
+                    let all_zero_arg_void = regular_fids.iter().all(|&fid| {
+                        let f = &self.program.functions[fid as usize];
+                        f.param_count == 0
+                            && f.ret_ty == IrType::Unit
+                            && !self.fn_sret.contains_key(&fid)
+                    });
+                    if all_zero_arg_void {
+                        return AsmInterpResult::Resolved(format!(
+                            "@aun_sym({mdef_name}_disp_{method})"
+                        ));
+                    }
+                    self.error(
+                        format!(
+                            "dispatched machine method `{expr_str}` cannot be called directly from `asm!` because its calling convention is compiler-managed; mark the state method `#[naked]` with explicit register annotations (`in REG`), or make it a 0-argument void method without `self`"
+                        ),
+                        span,
+                    );
+                    return AsmInterpResult::Diagnosed;
+                }
+            }
+        }
+        // 7. Function or extern "asm" symbol (no field access)
         if rest_fields.is_empty()
             && let Some(sig) = self.fn_sigs.get(root)
         {
@@ -1522,8 +1601,14 @@ impl Checker {
             } else {
                 self.program.functions[sig.id as usize].name.clone()
             };
-            return Some(format!("@aun_sym({sym})"));
+            return AsmInterpResult::Resolved(format!("@aun_sym({sym})"));
         }
-        None
+        AsmInterpResult::Unresolved
     }
+}
+
+enum AsmInterpResult {
+    Resolved(String),
+    Unresolved,
+    Diagnosed,
 }

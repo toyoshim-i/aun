@@ -2335,3 +2335,137 @@ fn issue541_impl_machine_diagnostics() {
         "unexpected errors: {errs:?}"
     );
 }
+
+#[test]
+fn issue542_asm_machine_method_dispatch_interp_and_diagnostics() {
+    // 1. Valid: `#[dispatch(patchable)]` with `#[naked]` and 0-arg void state methods,
+    // including cross-module imported and qualified `{Machine::method}` interpolations.
+    let ok_src = r#"
+        mod game {
+            #[dispatch(patchable)]
+            pub machine Game {
+                state A;
+                state B;
+                transitions { A -> B; B -> A; }
+                on A {
+                    #[naked] fn step(x: u16 in HL) -> u16 in HL { asm!("inc hl", "ret") }
+                    fn render() {}
+                }
+                on B {
+                    #[naked] fn step(x: u16 in HL) -> u16 in HL { asm!("dec hl", "ret") }
+                    fn render() {}
+                }
+                initial A;
+            }
+        }
+        mod caller_mod {
+            use super::game::Game;
+            #[naked]
+            pub fn call_step() -> u16 in HL {
+                asm!("ld hl, 3", "call {Game::step}", "ret")
+            }
+            pub fn call_render() {
+                unsafe {
+                    asm!("call {super::game::Game::render}", clobbers(AF, BC, DE, HL));
+                }
+            }
+        }
+        static mut G: game::Game = game::Game::A;
+        pub fn main() -> u16 {
+            caller_mod::call_render();
+            let a: u16 = caller_mod::call_step();
+            G.goto(B);
+            a +% caller_mod::call_step()
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src)
+        .expect("issue #542 cross-module {Machine::method} should compile");
+    let caller_body = prog
+        .naked_bodies
+        .values()
+        .find(|b| b.template.contains("ld hl, 3"))
+        .expect("call_step naked body");
+    assert!(
+        caller_body
+            .template
+            .contains("call @aun_sym(game__Game_disp_step)"),
+        "expected @aun_sym(game__Game_disp_step), got: {}",
+        caller_body.template
+    );
+    let render_fn = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "caller_mod__call_render")
+        .expect("call_render fn");
+    let has_render_disp = render_fn.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                IrInst::InlineAsm { template, .. }
+                    if template.contains("call @aun_sym(game__Game_disp_render)")
+            )
+        })
+    });
+    assert!(
+        has_render_disp,
+        "expected @aun_sym(game__Game_disp_render) in inline asm"
+    );
+
+    // 2. Reject non-patchable machine.
+    let non_patchable = r#"
+        machine M {
+            state A;
+            on A { fn render() {} }
+            initial A;
+        }
+        pub fn f() { unsafe { asm!("call {M::render}"); } }
+    "#;
+    let errs = crate::compile_str(0, non_patchable).expect_err("non-patchable machine");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("requires `#[dispatch(patchable)]`")),
+        "unexpected errors: {errs:?}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|d| d.message.contains("unresolved `asm!` interpolation")),
+        "should not emit redundant unresolved error: {errs:?}"
+    );
+
+    // 3. Reject fluid-ABI regular state method (takes `&mut self` or args/return).
+    let fluid_abi = r#"
+        #[dispatch(patchable)]
+        machine M {
+            v: u8,
+            state A;
+            on A { fn tick(&mut self) { self.v = 1u8; } }
+            initial A;
+        }
+        pub fn f() { unsafe { asm!("call {M::tick}"); } }
+    "#;
+    let errs = crate::compile_str(0, fluid_abi).expect_err("fluid ABI method in asm!");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("cannot be called directly from `asm!`")),
+        "unexpected errors: {errs:?}"
+    );
+
+    // 4. Reject unknown method on machine.
+    let unknown = r#"
+        #[dispatch(patchable)]
+        machine M {
+            state A;
+            on A { fn render() {} }
+            initial A;
+        }
+        pub fn f() { unsafe { asm!("call {M::missing}"); } }
+    "#;
+    let errs = crate::compile_str(0, unknown).expect_err("unknown machine method in asm!");
+    assert!(
+        errs.iter().any(|d| d
+            .message
+            .contains("unresolved `asm!` interpolation `{M::missing}`")),
+        "unexpected errors: {errs:?}"
+    );
+}

@@ -785,8 +785,12 @@ impl Resolver {
                 self.rewrite_expr(mod_id, cond, locals);
             }
             ExprKind::InlineAsm {
-                inputs, outputs, ..
+                template,
+                inputs,
+                outputs,
+                ..
             } => {
+                self.rewrite_asm_template(mod_id, template, span);
                 for op in inputs {
                     self.rewrite_expr(mod_id, &mut op.expr, locals);
                 }
@@ -795,6 +799,112 @@ impl Resolver {
                 }
             }
         }
+    }
+
+    fn rewrite_asm_template(&mut self, mod_id: usize, template: &mut String, span: Span) {
+        if !template.contains('{') {
+            return;
+        }
+        let mut out = String::with_capacity(template.len());
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push_str("{{");
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    out.push_str(&template[i..]);
+                    break;
+                }
+                let inner = &template[start..end];
+                let rewritten = self.rewrite_asm_interp(mod_id, inner.trim(), span);
+                out.push('{');
+                out.push_str(&rewritten);
+                out.push('}');
+                i = end + 1;
+            } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                out.push_str("}}");
+                i += 2;
+            } else {
+                let ch = template[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        *template = out;
+    }
+
+    fn rewrite_asm_interp(&mut self, mod_id: usize, expr: &str, span: Span) -> String {
+        if expr.is_empty() || expr.bytes().all(|b| b.is_ascii_digit()) {
+            return expr.to_string();
+        }
+        if let Some(inner) = expr
+            .strip_prefix("sizeof(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mut ty = TypeExpr::Named(inner.trim().to_string());
+            self.rewrite_type(mod_id, &mut ty, span);
+            if let TypeExpr::Named(resolved) = ty {
+                return format!("sizeof({resolved})");
+            }
+            return expr.to_string();
+        }
+        if let Some(inner) = expr
+            .strip_prefix("offset_of(")
+            .and_then(|s| s.strip_suffix(')'))
+            && let Some((ty_name, field_path)) = inner.split_once(',')
+        {
+            let mut ty = TypeExpr::Named(ty_name.trim().to_string());
+            self.rewrite_type(mod_id, &mut ty, span);
+            if let TypeExpr::Named(resolved) = ty {
+                return format!("offset_of({resolved}, {})", field_path.trim());
+            }
+            return expr.to_string();
+        }
+        let (root, dot_tail) = match expr.find('.') {
+            Some(pos) => (expr[..pos].trim(), &expr[pos..]),
+            None => (expr, ""),
+        };
+        let new_root = if root.contains("::") {
+            let segs: Vec<String> = root.split("::").map(|s| s.trim().to_string()).collect();
+            if segs.first().is_some_and(|s| s == "Self") {
+                root.to_string()
+            } else {
+                match self.resolve_path(mod_id, &segs) {
+                    PathLookup::Found(Resolved::Def(entry)) => entry.mangled,
+                    PathLookup::StoppedAtDef { entry, remaining } => {
+                        if (matches!(entry.def_kind, DefKind::Enum | DefKind::Struct)
+                            && remaining.len() == 1)
+                            || (matches!(entry.def_kind, DefKind::Machine) && !remaining.is_empty())
+                        {
+                            format!("{}::{}", entry.mangled, remaining.join("::"))
+                        } else if remaining.is_empty() {
+                            entry.mangled
+                        } else {
+                            root.to_string()
+                        }
+                    }
+                    PathLookup::PrivacyError(msg) => {
+                        self.diagnostics.push(Diagnostic::error(msg, span));
+                        root.to_string()
+                    }
+                    PathLookup::Found(Resolved::Mod(_)) | PathLookup::NotFound => root.to_string(),
+                }
+            }
+        } else if let Some(entry) = self.lookup_single_def(mod_id, root) {
+            entry.mangled
+        } else {
+            root.to_string()
+        };
+        format!("{new_root}{dot_tail}")
     }
 
     fn rewrite_block(&mut self, mod_id: usize, blk: &mut Block, locals: &mut Vec<HashSet<String>>) {

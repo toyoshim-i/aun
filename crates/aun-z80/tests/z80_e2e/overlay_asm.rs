@@ -2184,3 +2184,129 @@ fn z80_e2e_issue541_external_impl_machine_on_blocks_overlays_and_execution() {
         cpu.hl()
     );
 }
+
+#[test]
+fn z80_e2e_issue542_asm_machine_method_dispatch_executes_and_retains_slot() {
+    // Verbatim #542 scenario (no Aun calls to G.step — only `asm!("call {M::step}")`),
+    // plus cross-module `impl Machine` (#541) with both `#[naked]` and 0-arg void handlers.
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+        }
+
+        static mut ACC: u8 = 0u8;
+
+        mod game {
+            #[dispatch(patchable)]
+            pub machine Game {
+                state A;
+                state B;
+                transitions { A -> B; B -> A; }
+                initial A;
+            }
+        }
+
+        mod handlers_a {
+            use super::game::Game;
+            impl Game {
+                on A {
+                    #[naked]
+                    fn step(x: u16 in HL) -> u16 in HL {
+                        asm!("inc hl", "ret")
+                    }
+                    fn bump() {
+                        super::ACC = super::ACC +% 10u8;
+                    }
+                }
+            }
+        }
+
+        mod handlers_b {
+            use super::game::Game;
+            impl Game {
+                on B {
+                    #[naked]
+                    fn step(x: u16 in HL) -> u16 in HL {
+                        asm!("dec hl", "ret")
+                    }
+                    fn bump() {
+                        super::ACC = super::ACC +% 20u8;
+                    }
+                }
+            }
+        }
+
+        mod asm_caller {
+            use super::game::Game;
+            #[naked]
+            pub fn call_step() -> u16 in HL {
+                asm!("ld hl, 3", "call {Game::step}", "ret")
+            }
+            pub fn call_bump() {
+                unsafe {
+                    asm!("call {Game::bump}", clobbers(AF, BC, DE, HL, IX, IY));
+                }
+            }
+        }
+
+        static mut G: game::Game = game::Game::A;
+
+        pub fn main() -> u16 {
+            asm_caller::call_bump();
+            let a: u16 = asm_caller::call_step();
+            G.goto(B);
+            asm_caller::call_bump();
+            let b: u16 = asm_caller::call_step();
+            a +% b +% (ACC as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #542");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 compile #542");
+    assert!(
+        out.symbols.contains_key("game__Game_disp_step"),
+        "expected game__Game_disp_step symbol in output"
+    );
+    assert!(
+        out.symbols.contains_key("game__Game_disp_bump"),
+        "expected game__Game_disp_bump symbol in output"
+    );
+
+    // Also verify sdasz80 backend emission succeeds cleanly.
+    let (s_asm, _, _) = aun_z80::compile_z80_sdasz80("issue542", &prog, CompileOptions::release())
+        .expect("sdasz80 compile #542");
+    assert!(
+        s_asm.contains("call game__Game_disp_step") && s_asm.contains("game__Game_disp_step:"),
+        "expected dispatch call and label in sdasz80 output"
+    );
+
+    // Execute on Z80 emulator:
+    // State A: bump (+10), step(3) = 4.
+    // goto(B) patches dispatch stubs.
+    // State B: bump (+20 -> ACC=30), step(3) = 2.
+    // Total: 4 + 2 + 30 = 36.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let main_addr = *out.symbols.get("main").expect("main sym");
+    cpu.sp = 0xF000;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = main_addr;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 36, "expected 4 + 2 + 30 = 36, got {}", cpu.hl());
+}
