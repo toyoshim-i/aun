@@ -2394,7 +2394,9 @@ pub fn pitch(p: i32) -> i32 {
         true,
     );
     let asm = &out.asm_listing;
-    assert!(!asm.contains("ifs (") && asm.contains(">>> 31"), "{asm}");
+    // #552: when `prev = q -% 1` is shared outside the select, keep the original decrement
+    // instead of introducing an extra `>>> 31` + add.
+    assert!(!asm.contains(">>> 31"), "{asm}");
     let mut vm = Pi32v2Vm::load(asm);
     let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
     for p in [

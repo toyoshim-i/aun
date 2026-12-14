@@ -116,8 +116,8 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
     }
 }
 
-/// #528: select(x < 0, q -% 1, q) equals q +% (x >> 31).
-/// Avoid a predicated move for the signed floor-division correction on AC79.
+/// Folds single-use `select(x < 0, q -% 1, q)` (and reversed-operand variants) into
+/// branchless `q +% (x >> 31)`, eliminating the comparison, zero constant, and decrement.
 pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
     let mut uses = HashMap::<ValueId, usize>::new();
     let mut constants = HashMap::new();
@@ -188,17 +188,16 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
             else {
                 continue;
             };
-            if *sub_ty != ty || base != q || constants.get(one) != Some(&1) {
+            if *sub_ty != ty
+                || base != q
+                || constants.get(one) != Some(&1)
+                || uses.get(cond) != Some(&1)
+                || uses.get(dec) != Some(&1)
+            {
                 continue;
             }
-            // Inlined callers can also use the comparison or previous octave.
-            // Keep those definitions, but still avoid the predicated select.
-            if uses.get(cond) == Some(&1) {
-                remove.insert(cmp);
-            }
-            if uses.get(dec) == Some(&1) {
-                remove.insert(sub);
-            }
+            remove.insert(cmp);
+            remove.insert(sub);
             replacements.insert(i, (*dst, *x, *q, *site_id));
         }
         if replacements.is_empty() {
