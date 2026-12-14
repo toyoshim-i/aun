@@ -106,6 +106,7 @@ pub struct Checker {
     pub(super) state_globals: HashMap<(u32, u8, String), (u32, IrType, bool)>,
     pub(super) pending_state_statics: HashMap<u32, Vec<(u8, StaticDecl)>>,
     pub(super) str_globals: HashMap<Vec<u8>, u32>,
+    pub(super) bcd_lit_globals: HashMap<(u8, Vec<u8>), u32>,
     pub(super) fn_sigs: HashMap<String, FnSig>,
     /// For functions lowered with a hidden trailing `&mut T` sret out-parameter:
     /// maps `IrFunction.id -> (sret_slot, original_aggregate_ret_ty)`.
@@ -202,6 +203,7 @@ impl Checker {
             state_globals: HashMap::new(),
             pending_state_statics: HashMap::new(),
             str_globals: HashMap::new(),
+            bcd_lit_globals: HashMap::new(),
             fn_sigs: HashMap::new(),
             fn_sret: HashMap::new(),
             top_fn_ids: Vec::new(),

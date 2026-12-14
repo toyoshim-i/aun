@@ -402,6 +402,9 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     let mut cfg = cfg.clone();
     cfg.data_layout = program.data_layout();
     let cfg = &cfg;
+    // Elide redundant BCD operand snapshots before LICM + SSA destruction can hoist and
+    // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
+    elide_bcd_operand_snapshots(program);
     for func in &mut program.functions {
         optimize_function_with_config(func, cfg);
     }

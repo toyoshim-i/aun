@@ -64,14 +64,9 @@ pub fn to_be_init_bytes(program: &IrProgram, ty: &IrType, le_bytes: &[u8]) -> Ve
             }
             raw
         }
-        IrType::Bcd { .. } => {
-            if sz == 2 {
-                raw[0..2].reverse();
-            } else if sz == 4 {
-                raw[0..4].reverse();
-            }
-            raw
-        }
+        // Packed BCD is always LSB-first byte-addressed in Aun IR (byte 0 holds digits 0..1),
+        // regardless of target scalar endianness.
+        IrType::Bcd { .. } => raw,
         IrType::Array { elem, len } => {
             let esz = type_size(program, elem) as usize;
             if esz == 0 {

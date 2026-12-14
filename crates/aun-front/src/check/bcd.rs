@@ -200,19 +200,27 @@ impl Checker {
 }
 
 impl FnLowerer<'_> {
-    pub(super) fn bcd_literal(&mut self, bytes: Vec<u8>, digits: u8) -> (ValueId, IrType) {
-        let ty = IrType::Bcd { digits };
-        let slot = self.alloc_local_slot("__bcd_literal".into(), ty.clone(), true);
-        let addr = self.fresh_val();
-        self.emit(IrInst::AddrLocal { dst: addr, slot });
-        for (i, byte) in bytes.into_iter().enumerate() {
+    pub(super) fn bcd_literal_uses_rom(&self) -> bool {
+        // Harvard MCS-51 places `in_rom` globals in `CODE` space (`movc`), while BCD
+        // helpers read `u16` pointers from `XData` (`movx`). All unified-address-space
+        // targets can read deduplicated ROM BCD literals directly without RAM staging (#545).
+        self.checker
+            .program
+            .target
+            .as_ref()
+            .and_then(|t| t.resolved_arch().ok())
+            != Some(TargetArch::Mcs51)
+    }
+
+    pub(super) fn emit_bcd_bytes_to_addr(&mut self, dst_addr: ValueId, bytes: &[u8]) {
+        for (i, &byte) in bytes.iter().enumerate() {
             let p = if i == 0 {
-                addr
+                dst_addr
             } else {
                 let p = self.fresh_val();
                 self.emit(IrInst::FieldAddr {
                     dst: p,
-                    base: addr,
+                    base: dst_addr,
                     byte_offset: i as u16,
                 });
                 p
@@ -230,6 +238,23 @@ impl FnLowerer<'_> {
                 volatile: false,
             });
         }
+    }
+
+    pub(super) fn bcd_literal(&mut self, bytes: Vec<u8>, digits: u8) -> (ValueId, IrType) {
+        let ty = IrType::Bcd { digits };
+        if self.bcd_literal_uses_rom() {
+            let gid = self.checker.intern_bcd_rom_bytes(&bytes, digits);
+            let addr = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: addr,
+                global: gid,
+            });
+            return (addr, ty);
+        }
+        let slot = self.alloc_local_slot("__bcd_literal".into(), ty.clone(), true);
+        let addr = self.fresh_val();
+        self.emit(IrInst::AddrLocal { dst: addr, slot });
+        self.emit_bcd_bytes_to_addr(addr, &bytes);
         (addr, ty)
     }
     pub(super) fn bcd_snapshot(&mut self, addr: ValueId, digits: u8) -> ValueId {

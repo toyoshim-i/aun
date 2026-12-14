@@ -1640,10 +1640,22 @@ pub fn emit_z80_lir_with_overlays(
     }
 
     // Emit ROM constant tables (`const TABLE: [T; N] = [...]`) owned by Resident code
+    let referenced_rom_gids: HashSet<usize> = program
+        .functions
+        .iter()
+        .filter(|f| !f.is_test && !f.blocks.is_empty())
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|bb| bb.insts.iter())
+        .filter_map(|inst| match inst {
+            IrInst::AddrGlobal { global, .. } => Some(*global as usize),
+            _ => None,
+        })
+        .collect();
     for (gid, g) in program.globals.iter().enumerate() {
         if !g.in_rom
             || g.is_extern
             || plan.rom_global_owner.get(gid) != Some(&OverlayOwner::Resident)
+            || (g.name.starts_with("__aun_bcd_lit_") && !referenced_rom_gids.contains(&gid))
         {
             continue;
         }

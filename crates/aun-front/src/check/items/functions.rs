@@ -1250,6 +1250,35 @@ impl Checker {
         id
     }
 
+    pub(in crate::check) fn intern_bcd_rom_bytes(&mut self, bytes: &[u8], digits: u8) -> u32 {
+        let key = (digits, bytes.to_vec());
+        if let Some(&id) = self.bcd_lit_globals.get(&key) {
+            return id;
+        }
+        let id = self.program.globals.len() as u32;
+        self.bcd_lit_globals.insert(key, id);
+        self.program.globals.push(IrGlobal {
+            name: format!("__aun_bcd_lit_{id}"),
+            ty: IrType::Bcd { digits },
+            is_pub: false,
+            mutable: false,
+            in_rom: true,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: bytes.to_vec(),
+        });
+        id
+    }
+
     pub(super) fn parse_export_name(&mut self, attrs: &[Attr], item_kind: &str) -> Option<String> {
         let attr = attrs.iter().find(|a| a.name == "export_name")?;
         if attr.args.len() != 1 || attr.args[0].is_empty() {

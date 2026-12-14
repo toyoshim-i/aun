@@ -350,6 +350,22 @@ impl<'a> FnLowerer<'a> {
         in_place_target: Option<&Expr>,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
+            (ExprKind::IntLit { .. }, IrType::Bcd { digits }) => {
+                if let Some(bytes) = self.checker.bcd_constant(expr, *digits) {
+                    if self.bcd_literal_uses_rom() {
+                        let (value, _) = self.bcd_literal(bytes, *digits);
+                        self.emit_aggregate_copy_to_addr(dst_addr, value, expected_ty);
+                    } else {
+                        self.emit_bcd_bytes_to_addr(dst_addr, &bytes);
+                    }
+                    return Some(());
+                }
+                self.checker.error(
+                    "BCD integer literal is out of range for destination width",
+                    expr.span,
+                );
+                None
+            }
             (
                 ExprKind::Cast {
                     expr: inner, ty, ..
@@ -365,8 +381,12 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 if let Some(bytes) = self.checker.bcd_constant(expr, *digits) {
-                    let (value, _) = self.bcd_literal(bytes, *digits);
-                    self.emit_aggregate_copy_to_addr(dst_addr, value, expected_ty);
+                    if self.bcd_literal_uses_rom() {
+                        let (value, _) = self.bcd_literal(bytes, *digits);
+                        self.emit_aggregate_copy_to_addr(dst_addr, value, expected_ty);
+                    } else {
+                        self.emit_bcd_bytes_to_addr(dst_addr, &bytes);
+                    }
                     return Some(());
                 }
                 let (value, source) = self.lower_expr(inner, None)?;

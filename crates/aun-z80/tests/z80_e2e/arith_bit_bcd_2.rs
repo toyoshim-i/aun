@@ -2221,3 +2221,205 @@ fn issue247_bcd8_digits_msd_padded_elides_snapshot_and_add_sat_fast() {
     }
     assert_eq!(cpu.a, 0, "issue #247 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue545_bcd_snapshot_and_const_elision() {
+    // Issue #545: Under `--release` + `OptGoal::Size`, verify all three BCD codegen patterns:
+    // 1. Immutable local BCD constant (`let zero: bcd<10> = 0;`) references ROM directly (0 ldir, 0 stores).
+    // 2. `&bcd<10>` deref comparisons (`*score >= CONST`) elide snapshot copies and compare against ROM constants.
+    // 3. In-place self-updates in a loop (`min_loss = min_loss +| 300000;`) elide the per-iteration
+    //    self-snapshot `ldir` and per-iteration constant byte stores.
+    let src = r#"
+        struct Campaign {
+            score: bcd<10>,
+        }
+        static mut G_CAMPAIGN: Campaign = Campaign { score: 0 };
+        static mut G_RANK_SCORE: bcd<10> = 0;
+        static mut G_MIN_LOSS: bcd<10> = 0;
+        static mut G_ALIAS: bcd<10> = 0;
+
+        #[inline(never)]
+        fn check_score_nz() -> u8 {
+            let zero: bcd<10> = 0;
+            let was_nz: bool = G_CAMPAIGN.score > zero;
+            if was_nz { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        fn ct_put_rank(pos: u8, score: &bcd<10>) -> u8 {
+            if *score >= 250000000 {
+                pos +% 5u8
+            } else if *score >= 110000000 {
+                pos +% 4u8
+            } else if *score >= 45000000 {
+                pos +% 3u8
+            } else if *score >= 15000000 {
+                pos +% 2u8
+            } else if *score >= 4000000 {
+                pos +% 1u8
+            } else {
+                pos
+            }
+        }
+
+        #[inline(never)]
+        fn loop_min_loss(stage: u8) {
+            let mut min_loss: bcd<10> = 300000;
+            let mut s: u8 = stage;
+            while s > 1u8 {
+                min_loss = min_loss +| 300000;
+                s = s -% 1u8;
+            }
+            G_MIN_LOSS = min_loss;
+        }
+
+        #[inline(never)]
+        fn bump_alias() -> bcd<10> {
+            G_ALIAS = G_ALIAS +| 100;
+            10
+        }
+
+        #[inline(never)]
+        fn check_alias_order() -> u8 {
+            G_ALIAS = 50;
+            // LHS `G_ALIAS` must be snapshotted (50) BEFORE `bump_alias()` mutates it to 150.
+            // Result must be 50 + 10 = 60, not 150 + 10 = 160.
+            let r: bcd<10> = G_ALIAS +| bump_alias();
+            if r == 60 { 1u8 } else { 0u8 }
+        }
+
+        pub fn main() -> u8 {
+            // 1. Local zero comparison
+            G_CAMPAIGN.score = 0;
+            if check_score_nz() != 0u8 { return 1u8; }
+            G_CAMPAIGN.score = 1;
+            if check_score_nz() != 1u8 { return 2u8; }
+
+            // 2. &bcd<10> rank ladder (all 6 tiers)
+            G_RANK_SCORE = 3999999;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 10u8 { return 3u8; }
+            G_RANK_SCORE = 4000000;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 11u8 { return 4u8; }
+            G_RANK_SCORE = 15000000;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 12u8 { return 5u8; }
+            G_RANK_SCORE = 45000000;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 13u8 { return 6u8; }
+            G_RANK_SCORE = 110000000;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 14u8 { return 7u8; }
+            G_RANK_SCORE = 250000000;
+            if ct_put_rank(10u8, &G_RANK_SCORE) != 15u8 { return 8u8; }
+
+            // 3. Loop self-update: stage=1 -> 300000, stage=4 -> 1200000
+            loop_min_loss(1u8);
+            if G_MIN_LOSS != 300000 { return 9u8; }
+            loop_min_loss(4u8);
+            if G_MIN_LOSS != 1200000 { return 10u8; }
+
+            // 4. Soundness: mutating call in RHS preserves LHS snapshot
+            if check_alias_order() != 1u8 { return 11u8; }
+
+            0u8
+        }
+    "#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+
+        let extract_fn = |label: &str| -> &str {
+            let needle = format!("{label}:");
+            let start = out
+                .asm_listing
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing label {needle} ({goal:?})"));
+            let tail = &out.asm_listing[start..];
+            let mut end = tail.len();
+            for (idx, line) in tail.lines().enumerate().skip(1) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with('.')
+                    && !trimmed.starts_with(';')
+                    && !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && trimmed.ends_with(':')
+                    && !trimmed.starts_with(&format!("{label}_"))
+                {
+                    let byte_off = tail.lines().take(idx).map(|l| l.len() + 1).sum::<usize>();
+                    end = byte_off.min(tail.len());
+                    break;
+                }
+            }
+            &tail[..end]
+        };
+
+        // Pattern 1: `check_score_nz` must not emit `ldir` or byte stores for `zero`.
+        let check_nz_asm = extract_fn("check_score_nz");
+        assert!(
+            !check_nz_asm.contains("ldir"),
+            "issue #545 ({goal:?}): check_score_nz should elide local zero copy:\n{check_nz_asm}"
+        );
+        assert!(
+            check_nz_asm.contains("__aun_bcd_lit_"),
+            "issue #545 ({goal:?}): check_score_nz should compare directly against a ROM BCD literal:\n{check_nz_asm}"
+        );
+
+        // Pattern 2: `ct_put_rank` must not emit any `ldir` snapshot copies or RAM literal setups.
+        let rank_asm = extract_fn("ct_put_rank");
+        assert!(
+            !rank_asm.contains("ldir"),
+            "issue #545 ({goal:?}): ct_put_rank must not snapshot *score with ldir:\n{rank_asm}"
+        );
+        assert!(
+            rank_asm.contains("__aun_bcd_lit_"),
+            "issue #545 ({goal:?}): ct_put_rank must compare directly against ROM BCD literals:\n{rank_asm}"
+        );
+
+        // Pattern 3: `loop_min_loss` has at most 2 `ldir` total (init + final store) and 0 inside
+        // the loop body containing `call __aun_bcd_add_10_sat`.
+        let loop_asm = extract_fn("loop_min_loss");
+        let loop_ldir_cnt = loop_asm.matches("ldir").count();
+        assert!(
+            loop_ldir_cnt <= 2,
+            "issue #545 ({goal:?}): loop_min_loss should elide per-iteration self-snapshot ldir (got {loop_ldir_cnt}):\n{loop_asm}"
+        );
+        let add_call_pos = loop_asm
+            .find("call __aun_bcd_add_10_sat")
+            .unwrap_or_else(|| panic!("missing add call in loop_min_loss ({goal:?}):\n{loop_asm}"));
+        let loop_bb_start = loop_asm[..add_call_pos]
+            .rfind("loop_min_loss_bb")
+            .unwrap_or(0);
+        let loop_bb_end = loop_asm[add_call_pos..]
+            .find("\nloop_min_loss_bb")
+            .map(|o| add_call_pos + o)
+            .unwrap_or(loop_asm.len());
+        let loop_body = &loop_asm[loop_bb_start..loop_bb_end];
+        assert!(
+            !loop_body.contains("ldir"),
+            "issue #545 ({goal:?}): loop body must not contain self-snapshot ldir:\n{loop_body}"
+        );
+        assert!(
+            loop_asm.contains("__aun_bcd_lit_"),
+            "issue #545 ({goal:?}): loop_min_loss should reference ROM constant 300000:\n{loop_asm}"
+        );
+
+        // Execute on Z80 emulator to verify all runtime behavior and evaluation-order soundness.
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.pc = out.code_origin;
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 200_000, "Z80 timeout on #545 ({goal:?})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(
+            cpu.a, 0,
+            "issue #545 ({goal:?}) runtime failed at step {}",
+            cpu.a
+        );
+    }
+}
