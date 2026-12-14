@@ -1788,3 +1788,78 @@ fn z80_e2e_issue570_extern_call_reg_reuse_and_live_a_first() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #570 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue567_static_max_update_forwards_reg_and_executes_correctly() {
+    let src = r#"
+static mut CUR_COMBO: u8 @ 0xEC89 = 0u8;
+static mut MAX_COMBO: u8 @ 0xF02E = 0u8;
+static mut MULT: u16 @ 0xF055 = 10u16;
+static mut BONUS_ON: u8 @ 0xF057 = 0u8;
+
+#[inline(never)]
+pub fn bump_combo_and_score(base: u16, extra: u16) -> u16 {
+    CUR_COMBO = CUR_COMBO +| 1u8;
+    if CUR_COMBO > MAX_COMBO {
+        MAX_COMBO = CUR_COMBO;
+    }
+    let mut s: u16 = base;
+    if BONUS_ON != 0u8 {
+        s = s +% extra;
+    }
+    s *% MULT
+}
+
+pub fn main() -> u8 {
+    CUR_COMBO = 4u8;
+    MAX_COMBO = 4u8;
+    MULT = 3u16;
+    BONUS_ON = 0u8;
+    let r1 = bump_combo_and_score(10u16, 5u16);
+    if CUR_COMBO != 5u8 || MAX_COMBO != 5u8 || r1 != 30u16 {
+        return 1u8;
+    }
+    BONUS_ON = 1u8;
+    let r2 = bump_combo_and_score(10u16, 5u16);
+    if CUR_COMBO != 6u8 || MAX_COMBO != 6u8 || r2 != 45u16 {
+        return 2u8;
+    }
+    MAX_COMBO = 20u8;
+    let r3 = bump_combo_and_score(2u16, 3u16);
+    if CUR_COMBO != 7u8 || MAX_COMBO != 20u8 || r3 != 15u16 {
+        return 3u8;
+    }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #567");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #567");
+    let body: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "bump_combo_and_score:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("bump_combo_and_score_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Must not reload `(0xEC89)` a second time when already in a register after saturating inc.
+    assert!(
+        body.matches("ld a, (0xEC89)").count() <= 1,
+        "issue #567: expected at most one ld a, (0xEC89) in bump_combo_and_score:\n{body}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(
+        cpu.a, 0,
+        "issue #567 Z80 runtime failed at check {}:\n{body}",
+        cpu.a
+    );
+}

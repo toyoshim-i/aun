@@ -397,6 +397,27 @@ fn direct_mems_may_overlap(a: &str, b: &str) -> bool {
     }
 }
 
+/// Returns `(reads, clobbers)` for Aun compiler-emitted arithmetic runtime helpers whose exact
+/// register contracts are fixed in `codegen/runtime/{mul,div}.rs` (#567).
+fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
+    let a = RegSet::r8(Reg8::A);
+    let b = RegSet::r8(Reg8::B);
+    let d = RegSet::r8(Reg8::D);
+    let e = RegSet::r8(Reg8::E);
+    let bc = RegSet::r16(Reg16::BC);
+    let de = RegSet::r16(Reg16::DE);
+    let hl = RegSet::r16(Reg16::HL);
+    match target {
+        "__aun_mul16" => Some((de | hl, a | bc | hl)),
+        "__aun_udiv16" | "__aun_urem16" | "__aun_sdiv16" | "__aun_srem16" => {
+            Some((de | hl, a | bc | de | hl))
+        }
+        "__aun_sdiv8" | "__aun_srem8" => Some((a | e, a | bc | de)),
+        "__aun_udiv8" | "__aun_urem8" | "__aun_mul8" => Some((a | e, a | b | d | e)),
+        _ => None,
+    }
+}
+
 pub(super) fn is_dead_at(
     lines: &[LirLine],
     kinds: &[RuleKind],
@@ -507,17 +528,36 @@ pub(super) fn is_dead_at(
                             }
                             return false;
                         }
-                        "call" if ops.len() == 1 && rem_flags == FlagSet::NONE => {
-                            // If explicit `uses` excludes `rem_regs`, the callee does not read them;
-                            // continue past the call so even if the callee preserves them, we prove
-                            // they are still overwritten/dead after return.
-                            if let Some(ref uses) = lines[cur].annotations.uses {
-                                let uses_set = uses
-                                    .iter()
-                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                                if !uses_set.intersects(rem_regs) {
-                                    cur += 1;
-                                    continue;
+                        "call" if ops.len() == 1 => {
+                            if let Some((reads, clobbers)) = known_runtime_call_abi(ops[0].as_str())
+                            {
+                                if rem_flags != FlagSet::NONE {
+                                    // All known arithmetic runtime helpers clobber flags without
+                                    // reading them.
+                                    rem_flags = FlagSet::NONE;
+                                }
+                                if reads.intersects(rem_regs) {
+                                    return false;
+                                }
+                                rem_regs = rem_regs.without(clobbers);
+                                if rem_regs == RegSet::NONE {
+                                    break;
+                                }
+                                cur += 1;
+                                continue;
+                            }
+                            if rem_flags == FlagSet::NONE {
+                                // If explicit `uses` excludes `rem_regs`, the callee does not read them;
+                                // continue past the call so even if the callee preserves them, we prove
+                                // they are still overwritten/dead after return.
+                                if let Some(ref uses) = lines[cur].annotations.uses {
+                                    let uses_set = uses
+                                        .iter()
+                                        .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                    if !uses_set.intersects(rem_regs) {
+                                        cur += 1;
+                                        continue;
+                                    }
                                 }
                             }
                             return false;
