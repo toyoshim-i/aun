@@ -1162,29 +1162,27 @@ pub(super) fn emit_function(
         }
     }
 
-    // Pre-collect same-block fused `FixedInt(2, 6)` -> `Cast(2 -> 1, non-Bool)` (`add hl, hl; add hl, hl; ld a, h`),
-    // and fused `BinOp(Shr, 2, const 8)` -> `Cast(2 -> 1, non-Bool)` high-byte extraction (`ld a, (src+1)`).
-    let mut fused_q10_6_u8: HashMap<ValueId, ValueId> = HashMap::new();
+    // Pre-collect same-block fused `FixedInt(2, 6)` / `BinOp(Shr, 2, const k)` -> `Cast(2 -> 1, non-Bool)`:
+    // - `k in 5..=7`: `add hl, hl` x `(8 - k); ld a, h` (no high-byte sign extension or 16-bit spill, #558)
+    // - `k == 8`: high-byte extraction (`ld a, (src+1)`)
+    // - `k in 9..=11` or `15`: high-byte extraction + 8-bit shift (`sra`/`srl` or `add a,a; sbc a,a`)
+    let mut fused_shr_u8: HashMap<ValueId, (ValueId, u8, bool)> = HashMap::new();
     let mut fused_hi8_u8: HashMap<ValueId, ValueId> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
-        let mut blk_fx6: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
+        let mut blk_shr_k: HashMap<ValueId, (usize, ValueId, u8, bool)> = HashMap::new();
         let mut blk_shr8: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
-        let mut blk_consts: HashMap<ValueId, i64> = HashMap::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
             if fused_skip_insts.contains(&(bi, ii)) {
                 continue;
             }
             match inst {
-                IrInst::ConstInt { dst, val, .. } => {
-                    blk_consts.insert(*dst, *val);
-                }
                 IrInst::FixedInt {
                     dst,
                     val,
                     base,
                     frac_bits: 6,
                 } if base.byte_size() == 2 && count_val_uses(func, *dst) == 1 => {
-                    blk_fx6.insert(*dst, (ii, *val));
+                    blk_shr_k.insert(*dst, (ii, *val, 6, false));
                 }
                 IrInst::BinOp {
                     dst,
@@ -1194,10 +1192,16 @@ pub(super) fn emit_function(
                     rhs,
                     ..
                 } if program.type_size(ty) == 2
-                    && blk_consts.get(rhs) == Some(&8)
+                    && !matches!(ty, IrType::Fixed { .. })
                     && count_val_uses(func, *dst) == 1 =>
                 {
-                    blk_shr8.insert(*dst, (ii, *lhs));
+                    if let Some(&k) = fn_consts.get(rhs) {
+                        if k == 8 {
+                            blk_shr8.insert(*dst, (ii, *lhs));
+                        } else if matches!(k, 5..=7 | 9..=11 | 15) {
+                            blk_shr_k.insert(*dst, (ii, *lhs, k as u8, is_signed_ty(ty)));
+                        }
+                    }
                 }
                 IrInst::Cast {
                     dst,
@@ -1208,15 +1212,33 @@ pub(super) fn emit_function(
                     && program.type_size(to_ty) == 1
                     && *to_ty != IrType::Bool =>
                 {
-                    // Require immediately adjacent instruction so `src_v`'s colored
-                    // scratch slot cannot be overwritten by an intervening instruction.
-                    if let Some(&(fx_ii, src_v)) = blk_fx6.get(val)
-                        && ii == fx_ii + 1
+                    // Allow only folded constants / skipped insts between shift and cast so
+                    // `src_v`'s colored scratch slot cannot be overwritten.
+                    if let Some(&(sh_ii, src_v, k, signed)) = blk_shr_k.get(val)
+                        && only_folded_consts_between(
+                            program,
+                            func,
+                            fused_cmp_dsts,
+                            bi,
+                            bb,
+                            sh_ii,
+                            ii,
+                            &fused_skip_insts,
+                        )
                     {
-                        fused_skip_insts.insert((bi, fx_ii));
-                        fused_q10_6_u8.insert(*dst, src_v);
+                        fused_skip_insts.insert((bi, sh_ii));
+                        fused_shr_u8.insert(*dst, (src_v, k, signed));
                     } else if let Some(&(sh_ii, src_v)) = blk_shr8.get(val)
-                        && ii == sh_ii + 1
+                        && only_folded_consts_between(
+                            program,
+                            func,
+                            fused_cmp_dsts,
+                            bi,
+                            bb,
+                            sh_ii,
+                            ii,
+                            &fused_skip_insts,
+                        )
                     {
                         fused_skip_insts.insert((bi, sh_ii));
                         fused_hi8_u8.insert(*dst, src_v);
@@ -1241,7 +1263,7 @@ pub(super) fn emit_function(
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit
                 | IrInst::InlineAsm { .. } => {
-                    blk_fx6.clear();
+                    blk_shr_k.clear();
                     blk_shr8.clear();
                 }
                 _ => {}
@@ -1942,7 +1964,7 @@ pub(super) fn emit_function(
         fused_reg_step: &fused_reg_step,
         fused_index_u8_cast: &fused_index_u8_cast,
         fused_xor_shift: &fused_xor_shift,
-        fused_q10_6_u8: &fused_q10_6_u8,
+        fused_shr_u8: &fused_shr_u8,
         fused_hi8_u8: &fused_hi8_u8,
         fused_u8_shl16: &fused_u8_shl16,
         fused_bitor_u8_term: &fused_bitor_u8_term,

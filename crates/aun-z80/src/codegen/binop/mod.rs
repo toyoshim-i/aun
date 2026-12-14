@@ -400,8 +400,10 @@ pub(super) fn emit_shift16_hl_const(asm: &mut LirEmission, op: IrBinOp, signed: 
 }
 
 impl<'a> EmitCtx<'a> {
-    fn emit_load_hi_byte_a_from(&mut self, v: ValueId) {
-        if let Some(&c) = self.const_vals.get(&v) {
+    pub(in crate::codegen) fn emit_load_hi_byte_a_from(&mut self, v: ValueId) {
+        if self.hl_val == Some(v) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+        } else if let Some(&c) = self.const_vals.get(&v) {
             let b = ((c as u16) >> 8) as u8;
             if b == 0 {
                 emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();

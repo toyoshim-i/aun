@@ -1446,23 +1446,51 @@ impl<'a> EmitCtx<'a> {
                     self.emit_bitpack_action(*dst, action);
                     return Ok(());
                 }
-                if let Some(&src_v) = self.fused_q10_6_u8.get(dst) {
-                    // Fused `q10_6::int() as u8`: `(x >> 6) & 0xFF == ((x << 2) >> 8) & 0xFF`
-                    // regardless of sign! Only 3 bytes (`add hl, hl; add hl, hl; ld a, h`).
+                if let Some(&(src_v, shift_k, signed)) = self.fused_shr_u8.get(dst) {
+                    // Fused `(x >> k) as u8` / `q10_6::int() as u8` without high-byte sign
+                    // extension or 16-bit spill (#558).
                     if let Some(&c) = self.const_vals.get(&src_v) {
-                        let b = ((c >> 6) & 0xFF) as u8;
+                        let b = if signed {
+                            (((c as i16) >> shift_k) & 0xFF) as u8
+                        } else {
+                            (((c as u16) >> shift_k) & 0xFF) as u8
+                        };
                         if b == 0 {
                             emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         } else {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
                         }
-                    } else {
+                    } else if (5..=7).contains(&shift_k) {
+                        // Bits `(k+7)..=k` are all below bit 15, so sign extension never enters
+                        // the low 8 bits: shift `HL` left by `8 - k` and read `H`.
                         self.emit_load_hl_from(src_v);
-                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
-                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                        for _ in 0..(8 - shift_k) {
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                .unwrap();
+                        }
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        self.clear_hl_tracking();
+                    } else {
+                        // `k >= 9`: result depends only on high byte of `src_v`.
+                        self.emit_load_hi_byte_a_from(src_v);
+                        if shift_k == 15 {
+                            if signed {
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Rlca).unwrap();
+                                emit_inst!(self.asm, And, b::imm(1)).unwrap();
+                            }
+                        } else {
+                            for _ in 0..(shift_k - 8) {
+                                if signed {
+                                    emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
+                                } else {
+                                    emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                                }
+                            }
+                        }
                     }
-                    self.clear_hl_tracking();
                     self.emit_store_dst_a(*dst);
                     return Ok(());
                 }

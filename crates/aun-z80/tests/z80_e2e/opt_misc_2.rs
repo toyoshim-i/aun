@@ -1870,3 +1870,81 @@ fn z80_e2e_issue556_byte_pack_u16_direct_hl() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #556 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue558_truncated_shr16_as_u8() {
+    let src = r#"
+        #[inline(never)]
+        pub fn shr6_u8(x: i16) -> u8 {
+            ((x >> 6i16) as u8) +% 16u8
+        }
+
+        #[inline(never)]
+        pub fn shr7_u8(x: i16) -> u8 {
+            (x >> 7i16) as u8
+        }
+
+        #[inline(never)]
+        pub fn shr9_i16_u8(x: i16) -> u8 {
+            (x >> 9i16) as u8
+        }
+
+        pub fn main() -> u8 {
+            // 0x1234 >> 6 = 0x48 = 72; +16 = 88
+            if shr6_u8(0x1234i16) != 88u8 { return 1; }
+            // -64 >> 6 = -1 (0xFF); +16 = 15
+            if shr6_u8(-64i16) != 15u8 { return 2; }
+            // -1024 >> 6 = -16 (0xF0); +16 = 0
+            if shr6_u8(-1024i16) != 0u8 { return 3; }
+            // 0x1280 >> 7 = 0x25 = 37
+            if shr7_u8(0x1280i16) != 37u8 { return 4; }
+            // -128 >> 7 = -1 (0xFF)
+            if shr7_u8(-128i16) != 0xFFu8 { return 5; }
+            // -1024 >> 9 = -2 (0xFE)
+            if shr9_i16_u8(-1024i16) != 0xFEu8 { return 6; }
+            // 0x1400 >> 9 = 10
+            if shr9_i16_u8(0x1400i16) != 10u8 { return 7; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #558");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #558");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let s6 = slice_fn("shr6_u8");
+    assert!(
+        !s6.contains("sbc a, a") && !s6.contains("rla") && !s6.contains("__aun_ram"),
+        "expected no sign-extension or RAM spill in shr6_u8:\n{s6}"
+    );
+    let s7 = slice_fn("shr7_u8");
+    assert!(
+        !s7.contains("sbc a, a") && !s7.contains("rla") && !s7.contains("__aun_ram"),
+        "expected no sign-extension or RAM spill in shr7_u8:\n{s7}"
+    );
+    let s9 = slice_fn("shr9_i16_u8");
+    assert!(
+        s9.contains("sra a") && !s9.contains("sbc a, a") && !s9.contains("__aun_ram"),
+        "expected direct high-byte sra a in shr9_i16_u8:\n{s9}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #558 Z80 runtime failed at check {}", cpu.a);
+}
