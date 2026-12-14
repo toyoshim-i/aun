@@ -883,6 +883,26 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             continue;
         }
 
+        // Pattern 7b (#557): `ld a, (hl)|(ix±d)|(iy±d); ld r, a` -> `ld r, (src)`
+        // for `r in {b,c,d,e,h,l}` when `A` is dead afterward (-1 B, -4 T).
+        if i + 1 < n
+            && let Some(("a", mem_src)) = parse_ld_pair(&out[i])
+            && (mem_src == "(hl)"
+                || ((mem_src.starts_with("(ix ") || mem_src.starts_with("(iy "))
+                    && mem_src.ends_with(')')))
+            && let Some((r, "a")) = parse_ld_pair(&out[i + 1])
+            && is_gpr8(r)
+            && is_reg8_dead_forward(&out, i + 2, "a")
+        {
+            let r_s = r.to_string();
+            let src_s = mem_src.to_string();
+            out[i] = format!("    ld {r_s}, {src_s}");
+            out[i + 1] = DELETED_LINE.to_string();
+            changed = true;
+            i += 2;
+            continue;
+        }
+
         // Pattern 8 (#325.4): Drop redundant `or a` after `inc a` / `dec a` when only Z/NZ
         // is tested afterward.
         if i + 1 < n
@@ -1799,6 +1819,46 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
             out.push(line);
         }
     }
+    // Fold newly exposed `ld a, (hl); ld r, a` -> `ld r, (hl)` and
+    // `ld a, r; [inc/dec hl]*; ld (hl), a` -> `[inc/dec hl]*; ld (hl), r` when `A` is dead (#557).
+    let out_len = out.len();
+    let mut j = 0usize;
+    while j < out_len {
+        if j + 1 < out_len
+            && let Some(("a", "(hl)")) = parse_ld_pair(&out[j])
+            && let Some((r, "a")) = parse_ld_pair(&out[j + 1])
+            && is_gpr8(r)
+            && is_reg8_dead_forward(&out, j + 2, "a")
+        {
+            let r_s = r.to_string();
+            out[j] = format!("    ld {r_s}, (hl)");
+            out[j + 1] = DELETED_LINE.to_string();
+            j += 2;
+            continue;
+        }
+        if let Some(("a", r)) = parse_ld_pair(&out[j])
+            && matches!(r, "b" | "c" | "d" | "e")
+        {
+            let mut k = j + 1;
+            while k < out_len
+                && (is_trimmed_inst(&out[k], "inc hl") || is_trimmed_inst(&out[k], "dec hl"))
+            {
+                k += 1;
+            }
+            if k < out_len
+                && parse_ld_pair(&out[k]) == Some(("(hl)", "a"))
+                && is_reg8_dead_forward(&out, k + 1, "a")
+            {
+                let r_s = r.to_string();
+                out[j] = DELETED_LINE.to_string();
+                out[k] = format!("    ld (hl), {r_s}");
+                j = k + 1;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    out.retain(|l| l != DELETED_LINE);
     (LineBuffer::from(LirLine::parse_legacy_lines(&out)), true)
 }
 
@@ -2234,6 +2294,55 @@ hud_draw_relics_row:
         assert!(
             !opt.contains("push hl") && !opt.contains("pop hl"),
             "issue #403.2: expected useless push hl / pop hl removed:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue557_folds_ld_a_hl_to_ld_r_hl_when_a_dead() {
+        let asm = "\
+s3_draw_ret_x:
+    ld a, (__aun_ram + 557)
+    ld d, a
+    ld a, (__aun_ram + 556)
+    ld e, a
+    ld a, (__aun_ram + 555)
+    ld b, a
+    ld a, (__aun_ram + 558)
+    call draw ; @uses=a,b,d,e
+    ret ; @live=a
+
+keep_live_a:
+    ld hl, __aun_ram + 557
+    ld a, (hl)
+    ld d, a
+    add a, d
+    ret ; @live=a
+";
+        let opt = optimize_asm(asm);
+        let fn1: String = opt
+            .lines()
+            .skip_while(|l| l.trim() != "s3_draw_ret_x:")
+            .skip(1)
+            .take_while(|l| l.trim() != "keep_live_a:")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fn2: String = opt
+            .lines()
+            .skip_while(|l| l.trim() != "keep_live_a:")
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            fn1.contains("ld d, (hl)") && fn1.contains("ld e, (hl)") && fn1.contains("ld b, (hl)"),
+            "issue #557: expected direct ld r, (hl) in s3_draw_ret_x:\n{fn1}"
+        );
+        assert!(
+            !fn1.contains("ld a, (hl)"),
+            "issue #557: expected no ld a, (hl) bounce in s3_draw_ret_x:\n{fn1}"
+        );
+        assert!(
+            fn2.contains("ld a, (hl)") && fn2.contains("ld d, a"),
+            "issue #557: must preserve ld a, (hl); ld d, a when A is live at ret:\n{fn2}"
         );
     }
 }
