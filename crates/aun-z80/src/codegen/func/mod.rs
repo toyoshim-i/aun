@@ -1946,6 +1946,7 @@ pub(super) fn emit_function(
         })
         .collect();
 
+    let truthy_only_bools = super::binop::compute_truthy_only_bools(func);
     let mut ctx = EmitCtx {
         program,
         analysis,
@@ -1962,6 +1963,7 @@ pub(super) fn emit_function(
         fused_index_u8_cast: &fused_index_u8_cast,
         fused_xor_shift: &fused_xor_shift,
         fused_shr_u8: &fused_shr_u8,
+        truthy_only_bools: &truthy_only_bools,
         fused_hi8_u8: &fused_hi8_u8,
         fused_u8_shl16: &fused_u8_shl16,
         fused_bitor_u8_term: &fused_bitor_u8_term,

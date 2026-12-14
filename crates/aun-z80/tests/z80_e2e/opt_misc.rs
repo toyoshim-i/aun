@@ -1603,3 +1603,104 @@ fn z80_e2e_issue571_compact_a_u8_clamp_and_dead_ld_c_a() {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(cpu.a, 0, "issue #571 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue572_elide_redundant_bool_normalization() {
+    let src = r#"
+        static mut G_FRAME: u16 = 0u16;
+        static mut G_FLAG_BYTE: u8 = 0u8;
+        static mut G_OUT: u8 = 0u8;
+
+        #[inline(never)]
+        fn bump(v: u8) {
+            G_OUT = G_OUT +% v;
+        }
+
+        // Case 1: (x & 1u16) != 0u16 already yields 0/1 -> no `add a, 0xFF; ld a, 0x00; rla`
+        // even when returned / cast to u8.
+        #[inline(never)]
+        pub fn bit0_is_odd() -> u8 {
+            let odd: bool = (G_FRAME & 1u16) != 0u16;
+            odd as u8
+        }
+
+        // Case 2: branch-only bool local `flag = G_FLAG_BYTE != 0u8` tested across calls
+        // must not normalize with `add a, 0xFF; ld a, 0x00; rla`.
+        #[inline(never)]
+        pub fn branch_only_bool() -> u8 {
+            let flag: bool = G_FLAG_BYTE != 0u8;
+            if flag {
+                bump(3u8);
+            }
+            if flag {
+                bump(5u8);
+                return 1u8;
+            }
+            0u8
+        }
+
+        // Negative case: `!flag` and `flag as u8` still require exact 0/1 normalization!
+        #[inline(never)]
+        pub fn normalized_bool_needed(v: u8) -> u8 {
+            let f: bool = v != 0u8;
+            let nf: bool = !f;
+            (f as u8) +% ((nf as u8) << 1u8)
+        }
+
+        pub fn main() -> u8 {
+            G_FRAME = 0x1234u16;
+            if bit0_is_odd() != 0u8 { return 1; }
+            G_FRAME = 0x1235u16;
+            if bit0_is_odd() != 1u8 { return 2; }
+
+            G_OUT = 0u8;
+            G_FLAG_BYTE = 0u8;
+            if branch_only_bool() != 0u8 { return 3; }
+            if G_OUT != 0u8 { return 4; }
+            G_FLAG_BYTE = 0x80u8; // non-zero high bit (not 1!)
+            if branch_only_bool() != 1u8 { return 5; }
+            if G_OUT != 8u8 { return 6; }
+
+            // Negative case: v=0x42 -> f=true(1), nf=false(0) -> 1; v=0 -> f=false(0), nf=true(1) -> 2
+            if normalized_bool_needed(0x42u8) != 1u8 { return 7; }
+            if normalized_bool_needed(0u8) != 2u8 { return 8; }
+            0u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #572");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #572");
+
+    let extract = |name: &str| -> String {
+        let lbl = format!("{name}:");
+        let pfx = format!("{name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != lbl)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&pfx)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let bit0_asm = extract("bit0_is_odd");
+    assert!(
+        !bit0_asm.contains("add a, 0xFF") && !bit0_asm.contains("rla"),
+        "issue #572: bit0_is_odd should not emit 0/1 normalization after `and 0x01`:\n{bit0_asm}"
+    );
+    let br_asm = extract("branch_only_bool");
+    assert!(
+        !br_asm.contains("add a, 0xFF") && !br_asm.contains("rla"),
+        "issue #572: branch_only_bool should not emit 0/1 normalization for branch-only bool:\n{br_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #572 Z80 runtime failed at check {}", cpu.a);
+}

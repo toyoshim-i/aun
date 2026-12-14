@@ -1,4 +1,5 @@
 mod cmp_and_u8;
+pub(in crate::codegen) use cmp_and_u8::compute_truthy_only_bools;
 mod wide;
 
 use super::runtime::emit_mul_hl_const;
@@ -1135,10 +1136,15 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Lowers `A == 0` (`want_zero = true`) or `A != 0` (`want_zero = false`) into a branchless
-    /// 5-byte `0/1` boolean in `A` and stores it to `dst` (#548):
-    /// - `A == 0`: `cp 0x01; ld a, 0x00; rla` (`0 - 1` borrows -> `CF = 1`)
-    /// - `A != 0`: `add a, 0xFF; ld a, 0x00; rla` (`1..=255 + 0xFF` carries -> `CF = 1`)
+    /// 5-byte `0/1` boolean in `A` and stores it to `dst` (#548).
+    /// When `want_zero == false` and `dst` is only consumed by truthiness tests (`Branch` /
+    /// branch-only `bool` local slots, #572), keeps `A`'s raw truthiness (`0` vs non-zero)
+    /// and skips `add a, 0xFF; ld a, 0x00; rla` (-5 B, -18 T).
     pub(super) fn emit_a_zero_bool(&mut self, want_zero: bool, dst: ValueId) {
+        if !want_zero && self.truthy_only_bools.contains(&dst) {
+            self.emit_store_dst_a(dst);
+            return;
+        }
         if want_zero {
             emit_inst!(self.asm, Cp, b::imm(1)).unwrap();
         } else {
@@ -1147,6 +1153,35 @@ impl<'a> EmitCtx<'a> {
         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
         emit_inst!(self.asm, Rla).unwrap();
         self.emit_store_dst_a(dst);
+    }
+
+    /// Loads the low byte of a 16-bit value into `A` without touching `HL` when possible (#572).
+    pub(super) fn emit_load_lo_byte_a_from(&mut self, var_v: ValueId) {
+        if let Some(&cv) = self.const_vals.get(&var_v) {
+            let lb = (cv & 0xFF) as u8;
+            if lb == 0 {
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            } else {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&lb)).unwrap();
+            }
+        } else if self.hl_val == Some(var_v) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v) {
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+        } else {
+            let lo_mem = self.fmt_val_addr_mem(var_v, 0);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&lo_mem)).unwrap();
+        }
     }
 
     fn emit_load_i16_hi_byte_to_a(&mut self, var_v: ValueId) {

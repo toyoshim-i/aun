@@ -71,7 +71,16 @@ impl<'a> EmitCtx<'a> {
             };
             if let Some((var_v, want_zero)) = zero_target {
                 self.emit_load_a_from(var_v);
-                self.emit_a_zero_bool(want_zero, dst);
+                if (self.possible_bits(var_v) & !1u16) == 0 {
+                    // #572: operand is already proven {0, 1} (`and 0x01`, bool, etc.):
+                    // `!= 0` is an identity copy; `== 0` is a 2-byte `xor 0x01`.
+                    if want_zero {
+                        emit_inst!(self.asm, Xor, b::imm(1)).unwrap();
+                    }
+                    self.emit_store_dst_a(dst);
+                } else {
+                    self.emit_a_zero_bool(want_zero, dst);
+                }
                 return;
             }
         }
@@ -176,8 +185,18 @@ impl<'a> EmitCtx<'a> {
                 None
             };
             if let Some((var_v, want_zero)) = zero_target {
-                self.emit_or_zero_16_var(var_v);
-                self.emit_a_zero_bool(want_zero, dst);
+                if (self.possible_bits(var_v) & !1u16) == 0 {
+                    // #572: 16-bit operand is already proven {0, 1} (e.g., `x & 1u16`):
+                    // high byte is 0 and low byte is already normalized 0/1.
+                    self.emit_load_lo_byte_a_from(var_v);
+                    if want_zero {
+                        emit_inst!(self.asm, Xor, b::imm(1)).unwrap();
+                    }
+                    self.emit_store_dst_a(dst);
+                } else {
+                    self.emit_or_zero_16_var(var_v);
+                    self.emit_a_zero_bool(want_zero, dst);
+                }
                 return;
             }
         }
@@ -1060,4 +1079,151 @@ impl<'a> EmitCtx<'a> {
         }
         self.emit_store_dst_a(dst);
     }
+}
+
+/// Identifies comparison-produced `bool` SSA values whose uses only observe truthiness
+/// (`0` vs non-zero: `Terminator::Branch`, `== 0`/`!= 0`, or stores into non-escaping
+/// local `bool` slots that are likewise truthy-only) (#572).
+pub(in crate::codegen) fn compute_truthy_only_bools(
+    func: &IrFunction,
+) -> std::collections::HashSet<ValueId> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut addr_taken_slots: HashSet<SlotId> = HashSet::new();
+    let mut zero_vals: HashSet<ValueId> = HashSet::new();
+    let mut slot_loads: HashMap<ValueId, SlotId> = HashMap::new();
+    let mut cmp_dsts: Vec<ValueId> = Vec::new();
+    let mut val_inst_uses: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
+    let mut val_term_uses: HashMap<ValueId, Vec<usize>> = HashMap::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::AddrLocal { slot, .. } => {
+                    addr_taken_slots.insert(*slot);
+                }
+                IrInst::ConstInt { dst, val: 0, .. }
+                | IrInst::ConstBool {
+                    dst, val: false, ..
+                } => {
+                    zero_vals.insert(*dst);
+                }
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    slot_loads.insert(*dst, *slot);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                } => {
+                    cmp_dsts.push(*dst);
+                }
+                _ => {}
+            }
+            inst.for_each_use(|v| {
+                val_inst_uses.entry(v).or_default().push((bi, ii));
+            });
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                val_term_uses.entry(cond).or_default().push(bi);
+            }
+            Terminator::Return(Some(v)) => {
+                val_term_uses.entry(v).or_default().push(bi);
+            }
+            _ => {}
+        }
+    }
+
+    let mut valid_slots: HashSet<SlotId> = func
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|&(idx, l)| {
+            idx >= func.param_count && l.ty == IrType::Bool && !addr_taken_slots.contains(&l.id)
+        })
+        .map(|(_, l)| l.id)
+        .collect();
+
+    let is_truthy_inst_use = |inst: &IrInst, v: ValueId, slots: &HashSet<SlotId>| -> bool {
+        match inst {
+            IrInst::StoreLocal { slot, val, .. } if *val == v => slots.contains(slot),
+            IrInst::BinOp {
+                op: IrBinOp::Eq | IrBinOp::Ne,
+                lhs,
+                rhs,
+                ..
+            } => (*lhs == v && zero_vals.contains(rhs)) || (*rhs == v && zero_vals.contains(lhs)),
+            _ => false,
+        }
+    };
+    let is_truthy_term_use = |term: &Terminator, v: ValueId| -> bool {
+        matches!(term, Terminator::Branch { cond, .. } if *cond == v)
+    };
+
+    let all_uses_truthy = |v: ValueId, slots: &HashSet<SlotId>| -> bool {
+        let iuses = val_inst_uses.get(&v);
+        let tuses = val_term_uses.get(&v);
+        let has_any = iuses.is_some_and(|u| !u.is_empty()) || tuses.is_some_and(|u| !u.is_empty());
+        if !has_any {
+            return false;
+        }
+        if let Some(list) = iuses {
+            for &(bi, ii) in list {
+                if !is_truthy_inst_use(&func.blocks[bi].insts[ii], v, slots) {
+                    return false;
+                }
+            }
+        }
+        if let Some(list) = tuses {
+            for &bi in list {
+                if !is_truthy_term_use(&func.blocks[bi].term, v) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Fixed-point shrink: any `LoadLocal` of a candidate slot used in a non-truthy context
+    // disqualifies that slot.
+    loop {
+        let mut removed = false;
+        for (&lv, &slot) in &slot_loads {
+            if !valid_slots.contains(&slot) {
+                continue;
+            }
+            let iuses = val_inst_uses.get(&lv);
+            let tuses = val_term_uses.get(&lv);
+            let bad = iuses.is_some_and(|list| {
+                list.iter().any(|&(bi, ii)| {
+                    !is_truthy_inst_use(&func.blocks[bi].insts[ii], lv, &valid_slots)
+                })
+            }) || tuses.is_some_and(|list| {
+                list.iter()
+                    .any(|&bi| !is_truthy_term_use(&func.blocks[bi].term, lv))
+            });
+            if bad {
+                valid_slots.remove(&slot);
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    let mut out = HashSet::new();
+    for v in cmp_dsts {
+        if all_uses_truthy(v, &valid_slots) {
+            out.insert(v);
+        }
+    }
+    out
 }
