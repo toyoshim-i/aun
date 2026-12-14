@@ -1170,42 +1170,78 @@ pub fn allocate_fn_regs_full(
                     extern_fn, args, ..
                 } => {
                     let ef = &program.externs[*extern_fn as usize];
-                    let block_c = ef
-                        .params
-                        .iter()
-                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
-                        || ef.ret.as_ref().is_some_and(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
-                        });
-                    let block_b = block_c
-                        || ef
-                            .params
-                            .iter()
-                            .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"));
-                    let block_de = ef.params.iter().any(|(_, _, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
-                    }) || ef.ret.as_ref().is_some_and(|(_, r)| {
+                    // Caller-live `DE`/`BC` are saved with `push de`/`push bc` BEFORE argument
+                    // setup and restored BEFORE storing `ef.ret` (#574). Therefore:
+                    // - Return registers still block all `live` slots in the overlapping pair.
+                    // - Parameter registers only block slots passed in `args` that could be
+                    //   overwritten by another parameter before being read (not non-arg `live`
+                    //   slots, and `b`/`c` are tracked independently).
+                    let ret_blocks_bc = ef.ret.as_ref().is_some_and(|(_, r)| {
+                        matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                    });
+                    let ret_blocks_de = ef.ret.as_ref().is_some_and(|(_, r)| {
                         matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
                     });
-                    if block_c || block_b || block_de {
-                        let mut affected: Vec<usize> = live.iter().copied().collect();
-                        for arg in args {
+                    if ret_blocks_bc || ret_blocks_de {
+                        for &s in &live {
+                            if ret_blocks_bc {
+                                blocked_b[s] = true;
+                                blocked_c[s] = true;
+                            }
+                            if ret_blocks_de {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
+                            }
+                        }
+                    }
+                    let has_4b_stack_arg = ef.params.iter().any(|(_, pty, r)| {
+                        r.eq_ignore_ascii_case("stack") && program.type_size(pty) == 4
+                    });
+                    let mut param_writes_b = false;
+                    let mut param_writes_c = false;
+                    let mut param_writes_d = has_4b_stack_arg;
+                    let mut param_writes_e = has_4b_stack_arg;
+                    for (_, _, r) in &ef.params {
+                        match r.to_ascii_lowercase().as_str() {
+                            "b" => param_writes_b = true,
+                            "c" => param_writes_c = true,
+                            "bc" => {
+                                param_writes_b = true;
+                                param_writes_c = true;
+                            }
+                            "d" => param_writes_d = true,
+                            "e" => param_writes_e = true,
+                            "de" | "hlde" | "dehl" => {
+                                param_writes_d = true;
+                                param_writes_e = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if param_writes_b || param_writes_c || param_writes_d || param_writes_e {
+                        for (arg_idx, arg) in args.iter().enumerate() {
                             if let Some(&s) = val_slot.get(arg)
                                 && s < n_slots
                             {
-                                affected.push(s);
-                            }
-                        }
-                        for s in affected {
-                            if block_c {
-                                blocked_c[s] = true;
-                            }
-                            if block_b {
-                                blocked_b[s] = true;
-                            }
-                            if block_de {
-                                blocked_d[s] = true;
-                                blocked_e[s] = true;
+                                let dst_r = ef
+                                    .params
+                                    .get(arg_idx)
+                                    .map(|(_, _, r)| r.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                let only_this_arg =
+                                    args.iter().filter(|&&a| a == *arg).count() == 1;
+                                if param_writes_b && !(only_this_arg && dst_r == "b") {
+                                    blocked_b[s] = true;
+                                }
+                                if param_writes_c && !(only_this_arg && dst_r == "c") {
+                                    blocked_c[s] = true;
+                                }
+                                if param_writes_d && !(only_this_arg && dst_r == "d") {
+                                    blocked_d[s] = true;
+                                }
+                                if param_writes_e && !(only_this_arg && dst_r == "e") {
+                                    blocked_e[s] = true;
+                                }
                             }
                         }
                     }

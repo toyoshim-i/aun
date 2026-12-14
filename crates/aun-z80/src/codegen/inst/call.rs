@@ -1307,14 +1307,15 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let has_stack_args = !stack_args.is_empty();
-                // Callee cleans stacked args in SDCC --sdcccall(1), so save live DE/BC underneath them.
-                if has_stack_args {
-                    if need_save_de {
-                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
-                    }
-                    if need_save_bc {
-                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
-                    }
+                // Always save caller-live DE/BC BEFORE loading stack or register arguments (#574):
+                // - For SDCC stack-arg calls, saves live DE/BC underneath the callee-cleaned stack args.
+                // - For register-only extern calls, allows live non-arg locals in B/C/D/E to survive
+                //   even when the extern takes parameters in those registers.
+                if need_save_de {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                 }
                 for (arg_val, psz) in stack_args.into_iter().rev() {
                     match psz {
@@ -1695,14 +1696,6 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let ef = &self.program.externs[ef_idx];
-                if !has_stack_args {
-                    if need_save_de {
-                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
-                    }
-                    if need_save_bc {
-                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
-                    }
-                }
                 let uses_annot = {
                     // Registers bound to `in <reg>` parameters (consumed by peephole liveness).
                     let mut regs: Vec<char> = Vec::new();

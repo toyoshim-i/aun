@@ -2056,3 +2056,160 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #573 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue574_call_free_diamond_spill_and_multi_loop_iv_reg() {
+    let src = r#"
+extern "asm" {
+    fn ext_push_mask(col: u8 in a, x: u8 in d, y: u8 in e, tag: u8 in c) @ 0x4000 clobbers(af, bc, de, hl);
+    fn ext_update_reticle(slot: u8 in a, x: u8 in d, y: u8 in e, kind: u8 in c) @ 0x4020 clobbers(af, bc, de, hl);
+}
+
+static mut G_FLAG: u8 = 0u8;
+static mut G_BOB_SEED: u8 = 10u8;
+static mut G_LOG: [u8; 4] @ 0xE000 = [0u8; 4];
+static mut G_RET_SUM: u16 @ 0xE010 = 0u16;
+
+#[inline(never)]
+pub fn clone_bob() -> u8 {
+    G_BOB_SEED +% 3u8
+}
+
+#[inline(never)]
+pub fn render_vfx_bob() {
+    let sy: u8 = clone_bob();
+    let col: u8 = if G_FLAG != 0u8 { 7u8 } else { 4u8 };
+    ext_push_mask(col, 8u8, sy, 1u8);
+}
+
+#[inline(never)]
+pub fn render_reticles() {
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        ext_update_reticle(i, 10u8, 20u8, 1u8);
+        i = i +% 1u8;
+    }
+    let mut j: u8 = 0u8;
+    while j < 3u8 {
+        ext_update_reticle(j, 30u8, 40u8, 2u8);
+        j = j +% 1u8;
+    }
+    let mut k: u8 = 0u8;
+    while k < 2u8 {
+        ext_update_reticle(k, 50u8, 60u8, 3u8);
+        k = k +% 1u8;
+    }
+    let mut m: u8 = 0u8;
+    while m < 4u8 {
+        ext_update_reticle(m, 70u8, 80u8, 4u8);
+        m = m +% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    G_FLAG = 1u8;
+    G_BOB_SEED = 20u8;
+    render_vfx_bob();
+    if G_LOG[0] != 7u8 || G_LOG[1] != 8u8 || G_LOG[2] != 23u8 || G_LOG[3] != 1u8 {
+        return 1u8;
+    }
+    G_FLAG = 0u8;
+    G_BOB_SEED = 40u8;
+    render_vfx_bob();
+    if G_LOG[0] != 4u8 || G_LOG[1] != 8u8 || G_LOG[2] != 43u8 || G_LOG[3] != 1u8 {
+        return 2u8;
+    }
+    G_RET_SUM = 0u16;
+    render_reticles();
+    // loop 1: i=0..4, kind=1 -> sum(i+kind) = (1+2+3+4) = 10
+    // loop 2: j=0..3, kind=2 -> (2+3+4) = 9
+    // loop 3: k=0..2, kind=3 -> (3+4) = 7
+    // loop 4: m=0..4, kind=4 -> (4+5+6+7) = 22
+    // total = 48
+    if G_RET_SUM != 48u16 {
+        return 3u8;
+    }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #574");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #574");
+
+    let extract = |name: &str| -> String {
+        let header = format!("{name}:");
+        let prefix = format!("{name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&prefix)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let vfx_body = extract("render_vfx_bob");
+    assert!(
+        !vfx_body.contains("ld (__aun_ram"),
+        "issue #574: call-free short-lived sy across 2-block diamond must not spill to __aun_ram:\n{vfx_body}"
+    );
+
+    let ret_body = extract("render_reticles");
+    assert!(
+        !ret_body.contains("__aun_ram"),
+        "issue #574: 4 disjoint loops calling extern with C param must keep IV in reg + push/pop bc, not __aun_ram:\n{ret_body}"
+    );
+    assert!(
+        ret_body.contains("push bc") && ret_body.contains("pop bc"),
+        "issue #574: expected push bc / pop bc for loop IV across extern call:\n{ret_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Stub @ 0x4000: store A, D, E, C into 0xE000..0xE003 and clobber B, C, D, E, HL.
+    let stub_mask: [u8; 25] = [
+        0x32, 0x00, 0xE0, // ld (0xE000), a
+        0x7A, // ld a, d
+        0x32, 0x01, 0xE0, // ld (0xE001), a
+        0x7B, // ld a, e
+        0x32, 0x02, 0xE0, // ld (0xE002), a
+        0x79, // ld a, c
+        0x32, 0x03, 0xE0, // ld (0xE003), a
+        0x01, 0xAA, 0xBB, // ld bc, 0xBBAA (clobber!)
+        0x11, 0xCC, 0xDD, // ld de, 0xDDCC (clobber!)
+        0x21, 0xEE, 0xFF, // ld hl, 0xFFEE (clobber!)
+        0xC9, // ret
+    ];
+    cpu.ram[0x4000..0x4000 + stub_mask.len()].copy_from_slice(&stub_mask);
+
+    // Stub @ 0x4020: G_RET_SUM (0xE010) += (A + C); clobber A, BC, DE, HL.
+    let stub_ret: [u8; 22] = [
+        0x81, // add a, c
+        0x5F, // ld e, a
+        0x16, 0x00, // ld d, 0
+        0x2A, 0x10, 0xE0, // ld hl, (0xE010)
+        0x19, // add hl, de
+        0x22, 0x10, 0xE0, // ld (0xE010), hl
+        0x01, 0x55, 0x66, // ld bc, 0x6655 (clobber!)
+        0x11, 0x77, 0x88, // ld de, 0x8877 (clobber!)
+        0x21, 0x99, 0xAA, // ld hl, 0xAA99 (clobber!)
+        0x3E, 0xEE, // ld a, 0xEE
+    ];
+    cpu.ram[0x4020..0x4020 + stub_ret.len()].copy_from_slice(&stub_ret);
+    cpu.ram[0x4020 + stub_ret.len()] = 0xC9; // ret
+
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(
+        cpu.a,
+        0,
+        "issue #574 Z80 runtime failed at check {} (G_RET_SUM={}):\nvfx:\n{vfx_body}\nret:\n{ret_body}",
+        cpu.a,
+        u16::from_le_bytes([cpu.ram[0xE010], cpu.ram[0xE011]])
+    );
+}

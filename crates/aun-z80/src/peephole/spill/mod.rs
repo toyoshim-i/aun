@@ -181,6 +181,91 @@ pub(super) fn promote_single_block_spills_to_de(
     promote_single_block_spills_to_regs(lines, fn_private_ranges, fn_sb_ranges, &[], None)
 }
 
+/// Verifies a non-escaped 1-byte private Uchiguri slot `addr` is dead on every CFG path
+/// starting at `from_idx` (overwritten by `ld (addr), a` or reaching function exit before any
+/// read, #574).
+fn priv_byte_dead_after(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    label_pos: &HashMap<String, usize>,
+    start: usize,
+    end: usize,
+    from_idx: usize,
+    addr: MemAddr,
+) -> bool {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = vec![from_idx];
+    while let Some(mut cur) = work.pop() {
+        while cur < end {
+            if !visited.insert(cur) {
+                break;
+            }
+            if visited.len() > 256 {
+                return false;
+            }
+            match &kinds[cur] {
+                RuleKind::EmptyOrComment => {
+                    if lines[cur].is_barrier() {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                RuleKind::Label(_) => {
+                    cur += 1;
+                }
+                RuleKind::Directive => return false,
+                RuleKind::Inst { mnemonic, ops, .. } => {
+                    if mnemonic == "ld" && ops.len() == 2 && memory_address(&ops[0]) == Some(addr) {
+                        // Direct overwrite kills the old value on this path.
+                        break;
+                    }
+                    if inst_touches_mem_range_sz(&kinds[cur], addr, 1) {
+                        return false;
+                    }
+                    match mnemonic.as_str() {
+                        "ret" | "reti" | "retn" | "halt" => {
+                            if ops.is_empty() {
+                                break;
+                            }
+                            cur += 1;
+                        }
+                        "jp" | "jr" if ops.len() == 1 => {
+                            if let Some(&tp) = label_pos.get(ops[0].as_str())
+                                && tp >= start
+                                && tp < end
+                            {
+                                work.push(tp);
+                                break;
+                            }
+                            // Tail call to another function: private frame is dead at tail exit.
+                            if !ops[0].trim().starts_with('(') {
+                                break;
+                            }
+                            return false;
+                        }
+                        "jp" | "jr" | "djnz" => {
+                            if let Some(t) = ops.last()
+                                && let Some(&tp) = label_pos.get(t.as_str())
+                                && tp >= start
+                                && tp < end
+                            {
+                                work.push(tp);
+                                cur += 1;
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => {
+                            cur += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn promote_single_block_spills_to_regs(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
@@ -220,7 +305,9 @@ pub(super) fn promote_single_block_spills_to_regs(
 
         let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
         let mut ref16_count: HashMap<MemAddr, usize> = HashMap::new();
+        let mut addr_imm_taken: HashSet<MemAddr> = HashSet::new();
         let mut span_label_refs: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut non_branch_labels: HashSet<String> = HashSet::new();
         for (idx, kind) in kinds[start..end].iter().enumerate() {
             let abs_idx = start + idx;
             if let RuleKind::Inst { mnemonic, ops, .. } = kind {
@@ -237,6 +324,17 @@ pub(super) fn promote_single_block_spills_to_regs(
                             if is_16 {
                                 *ref16_count.entry(a).or_insert(0) += 1;
                             }
+                        } else if uchiguri_base.is_none() {
+                            if let Some(imm) = immediate_value(op) {
+                                addr_imm_taken.insert(MemAddr::Fixed(imm));
+                            }
+                        } else if let Some(off) = uchiguri_immediate(op) {
+                            addr_imm_taken.insert(MemAddr::Uchiguri(off));
+                        }
+                    }
+                    for op in ops {
+                        if label_pos.contains_key(op.as_str()) {
+                            non_branch_labels.insert(op.to_string());
                         }
                     }
                 } else if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
@@ -250,6 +348,12 @@ pub(super) fn promote_single_block_spills_to_regs(
                             *mx = (*mx).max(abs_idx);
                         })
                         .or_insert((abs_idx, abs_idx));
+                } else {
+                    for op in ops {
+                        if label_pos.contains_key(op.as_str()) {
+                            non_branch_labels.insert(op.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -289,14 +393,15 @@ pub(super) fn promote_single_block_spills_to_regs(
                 });
                 let is_sb8 =
                     sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 1, lo, hi));
-                let is_priv8_unique = priv_ranges.is_some_and(|r| {
+                let is_priv8_byte = priv_ranges.is_some_and(|r| {
                     in_private_ranges(addr, uchiguri_base, r)
-                        && ref_count.get(&addr).copied() == Some(2)
+                        && !addr_imm_taken.contains(&addr)
                         && ref16_count.get(&addr).copied().unwrap_or(0) == 0
                         && addr
                             .sub_one()
                             .is_none_or(|p| ref16_count.get(&p).copied().unwrap_or(0) == 0)
                 });
+                let is_priv8_unique = is_priv8_byte && ref_count.get(&addr).copied() == Some(2);
                 if ops[1].eq_ignore_ascii_case("hl") && (is_sb16 || is_priv16_unique) {
                     let mut found_16: Option<(usize, String)> = None;
                     let mut crossed_syn: Vec<String> = Vec::new();
@@ -484,9 +589,11 @@ pub(super) fn promote_single_block_spills_to_regs(
                             continue;
                         }
                     }
-                } else if ops[1].eq_ignore_ascii_case("a") && (is_sb8 || is_priv8_unique) {
+                } else if ops[1].eq_ignore_ascii_case("a") && (is_sb8 || is_priv8_byte) {
                     let mut found_8: Option<(usize, char)> = None;
                     let mut crossed_syn: Vec<String> = Vec::new();
+                    let mut crossed_bb_diamond = false;
+                    let mut max_fwd_target = i;
                     for j in (i + 1)..end {
                         match &kinds[j] {
                             RuleKind::EmptyOrComment => {
@@ -495,9 +602,19 @@ pub(super) fn promote_single_block_spills_to_regs(
                                 }
                             }
                             RuleKind::Label(lbl) => {
-                                if is_bb_label(lbl)
-                                    || span_label_refs.get(lbl).is_some_and(|&(mn, _)| mn <= i)
-                                {
+                                if non_branch_labels.contains(lbl) {
+                                    break;
+                                }
+                                let refs_inside_after_i =
+                                    span_label_refs.get(lbl).is_some_and(|&(mn, _)| mn > i);
+                                if is_bb_label(lbl) {
+                                    // Allow crossing a self-contained forward diamond BB label
+                                    // for private byte spills (#574).
+                                    if !is_priv8_byte || !refs_inside_after_i {
+                                        break;
+                                    }
+                                    crossed_bb_diamond = true;
+                                } else if span_label_refs.get(lbl).is_some_and(|&(mn, _)| mn <= i) {
                                     break;
                                 }
                                 crossed_syn.push(lbl.clone());
@@ -518,6 +635,7 @@ pub(super) fn promote_single_block_spills_to_regs(
                                             dst.as_str(),
                                             "a" | "b" | "c" | "d" | "e" | "h" | "l"
                                         )
+                                        && max_fwd_target <= j
                                         && crossed_syn.iter().all(|l| {
                                             span_label_refs
                                                 .get(l)
@@ -527,6 +645,20 @@ pub(super) fn promote_single_block_spills_to_regs(
                                         found_8 = Some((j, dst.chars().next().unwrap()));
                                     }
                                     break;
+                                }
+                                // Allow forward branches inside a self-contained call-free diamond
+                                // for private 1-byte spills (#574).
+                                if is_priv8_byte
+                                    && matches!(m2.as_str(), "jr" | "jp")
+                                    && let Some(t) = ops2.last()
+                                    && !non_branch_labels.contains(t.as_str())
+                                    && let Some(&tp) = label_pos.get(t.as_str())
+                                    && tp > j
+                                    && tp < end
+                                {
+                                    max_fwd_target = max_fwd_target.max(tp);
+                                    crossed_bb_diamond = true;
+                                    continue;
                                 }
                                 if matches!(
                                     m2.as_str(),
@@ -551,7 +683,21 @@ pub(super) fn promote_single_block_spills_to_regs(
                     }
                     if let Some((load_idx, dst_char)) = found_8
                         && (is_priv8_unique
-                            || sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, 1))
+                            || (!crossed_bb_diamond
+                                && is_sb8
+                                && sb_slot_dead_after_load(
+                                    &kinds, &label_pos, load_idx, end, addr, 1,
+                                ))
+                            || (is_priv8_byte
+                                && priv_byte_dead_after(
+                                    lines,
+                                    &kinds,
+                                    &label_pos,
+                                    start,
+                                    end,
+                                    load_idx + 1,
+                                    addr,
+                                )))
                     {
                         let mut reg_order: Vec<char> = if dst_char == 'd' {
                             vec!['d', 'e']
@@ -572,8 +718,10 @@ pub(super) fn promote_single_block_spills_to_regs(
                         }
                         let mut promoted = false;
                         for r in reg_order {
-                            let untouched = ((i + 1)..load_idx)
-                                .all(|k| inst_reads_writes_reg8(&kinds[k], r) == (false, false));
+                            let untouched = ((i + 1)..load_idx).all(|k| {
+                                matches!(kinds[k], RuleKind::Label(_))
+                                    || inst_reads_writes_reg8(&kinds[k], r) == (false, false)
+                            });
                             if untouched
                                 && (dst_char == r
                                     || reg8_dead_after(lines, start, end, load_idx + 1, r))
