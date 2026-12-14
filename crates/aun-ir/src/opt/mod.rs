@@ -401,6 +401,19 @@ pub fn optimize_program(program: &mut IrProgram) {
 pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     let mut cfg = cfg.clone();
     cfg.data_layout = program.data_layout();
+    let default_model = crate::cost_model::DefaultCostModel::from_config(&cfg);
+    optimize_program_with_cost_model(program, &cfg, &default_model);
+}
+
+/// Optimizes all functions in `program` in-place with an explicit `OptConfig` and target
+/// [`crate::TargetCostModel`] (#553).
+pub fn optimize_program_with_cost_model(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    cost_model: &dyn crate::TargetCostModel,
+) {
+    let mut cfg = cfg.clone();
+    cfg.data_layout = program.data_layout();
     let cfg = &cfg;
     // Elide redundant BCD operand snapshots before LICM + SSA destruction can hoist and
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
@@ -410,11 +423,11 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     }
     elide_bcd_operand_snapshots(program);
     optimize_bcd_chains(program);
-    crate::inline::inline_functions(program, cfg);
+    crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
     crate::specialize::specialize_call_contexts(program, cfg);
     if crate::tabulate::tabulate_pure_functions(program) > 0 {
         // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
-        crate::inline::inline_functions(program, cfg);
+        crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
     }
     if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
         for func in &mut program.functions {

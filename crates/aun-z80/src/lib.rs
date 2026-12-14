@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod asm;
 pub mod codegen;
+pub mod cost_model;
 pub mod jumptable;
 pub mod lir;
 pub mod loop_opt;

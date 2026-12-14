@@ -8,8 +8,7 @@ fn align_up_usize(val: usize, align: u16) -> usize {
     if align <= 1 {
         val
     } else {
-        let a = align as usize;
-        val.div_ceil(a) * a
+        val.div_ceil(align as usize) * align as usize
     }
 }
 
@@ -176,15 +175,8 @@ pub const fn z80_opt_config() -> aun_ir::opt::OptConfig {
     aun_ir::opt::OptConfig::z80()
 }
 
-/// Shared Z80 MIR preparation pipeline used by all Z80 output paths (`--format bin`,
-/// `--format sdasz80`, and layout-equate extraction):
-///
-/// 1. Validate Z80-specific arithmetic constraints.
-/// 2. Retain/lower dynamic checks according to `CompileOptions`.
-/// 3. Run target-independent MIR optimizations with the Z80 backend policy.
-/// 4. Strip disabled assertions after VRP has harvested their range facts.
-/// 5. Run Z80 MIR preparation (`split_slice_params`, `loop_opt`, ISR reentrant splitting).
-/// 6. Verify MIR invariants in debug builds.
+/// Shared Z80 MIR preparation pipeline (`--format bin`, `--format sdasz80`, layout equates):
+/// validates fixed32, runs target-independent MIR opt with `Z80CostModel`, `loop_opt`, and verifies.
 fn prepare_z80_mir<'a>(
     program: &IrProgram,
     opts: &CompileOptions,
@@ -237,8 +229,12 @@ fn prepare_z80_mir<'a>(
         }
     }
     let excluded_for_hook = prep.excluded_private_fns.clone();
-    let prepared =
-        aun_ir::pipeline::prepare_with_hook(program, aun_ir::TargetArch::Z80, &prep, |prog| {
+    let prepared = aun_ir::pipeline::prepare_with_cost_model_and_hook(
+        program,
+        aun_ir::TargetArch::Z80,
+        &prep,
+        &crate::cost_model::Z80CostModel,
+        |prog| {
             crate::loop_opt::optimize_z80_specific_mir(prog, is_release);
             if is_whole_program_bin
                 && analysis::internalize_whole_program_pub_fns(prog, &excluded_for_hook)
@@ -247,7 +243,8 @@ fn prepare_z80_mir<'a>(
                 scfg.excluded_private_fns = excluded_for_hook.clone();
                 aun_ir::slice_params::split_slice_params(prog, &scfg);
             }
-        });
+        },
+    );
     Ok((prepared, ext_idents))
 }
 

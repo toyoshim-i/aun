@@ -5,9 +5,10 @@
 //! dead non-public callees so backends reserve zero RAM/ROM for them.
 
 use crate::{
-    BlockId, InlineHint, IntType, IrBinOp, IrFnTarget, IrFunction, IrInst, IrProgram, IrType,
-    LocalSlot, OptGoal, SlotId, Terminator, ValueId,
+    BlockId, InlineHint, IrFnTarget, IrFunction, IrInst, IrProgram, IrType, LocalSlot, OptGoal,
+    SlotId, Terminator, ValueId,
     cfg::Cfg,
+    cost_model::{DefaultCostModel, TargetCostModel, inline_asm_inst_count},
     opt::{self, InlinePolicy, OptConfig},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,228 +27,7 @@ fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
     consts
 }
 
-/// Returns `true` when `inst` lowers to a runtime helper call on 8-bit targets
-/// (clobbering caller-saved registers and emitting arg setup + `call`), so the
-/// inliner treats the containing function as non-leaf and accounts for call size.
-/// Wide 16/32/64-bit targets (`native_wide_arith`) lower wide mul/div natively
-/// (or in a few inline instructions), so tiny arithmetic helpers remain leaves (#369).
-fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>, native_wide_arith: bool) -> bool {
-    match inst {
-        IrInst::BinOp {
-            op: IrBinOp::Mul | IrBinOp::MulFixedTrunc,
-            ty,
-            lhs,
-            rhs,
-            ..
-        } if !native_wide_arith => {
-            let wide_or_fixed = matches!(
-                ty,
-                IrType::Fixed { .. }
-                    | IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
-            );
-            wide_or_fixed && !consts.contains(lhs) && !consts.contains(rhs)
-        }
-        IrInst::BinOp {
-            op: IrBinOp::Div | IrBinOp::Rem,
-            ty,
-            rhs,
-            ..
-        } if !native_wide_arith => {
-            let wide_or_fixed = matches!(
-                ty,
-                IrType::Fixed { .. }
-                    | IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
-            );
-            wide_or_fixed && !consts.contains(rhs)
-        }
-        IrInst::BcdFromInt { .. } | IrInst::BcdChain { .. } | IrInst::BcdChainConst { .. } => true,
-        _ => false,
-    }
-}
-
-/// Conservative Z80 machine-code byte estimate for a small leaf callee body
-/// (excluding its trailing `ret`). Used by `OptGoal::Size` to avoid inlining
-/// 2-3 site helpers whose IR instruction count is small but whose Z80 encoding
-/// is large (such as 16-bit shifts or signed 16-bit comparisons, #158).
-fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
-    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
-    for b in &callee.blocks {
-        for inst in &b.insts {
-            if let IrInst::ConstInt { dst, val, .. } = inst {
-                const_ints.insert(*dst, *val);
-            }
-        }
-    }
-    let ty_bytes = |ty: &IrType| -> usize {
-        match ty {
-            IrType::Int(it) => it.byte_size() as usize,
-            IrType::Fixed { base, .. } => base.byte_size() as usize,
-            IrType::Bool | IrType::Enum { .. } => 1,
-            IrType::Ref { .. }
-            | IrType::VolatileRef { .. }
-            | IrType::FnPtr(_)
-            | IrType::Handle(_) => 2,
-            _ => 4,
-        }
-    };
-    let mut bytes = 0usize;
-    for b in &callee.blocks {
-        for inst in &b.insts {
-            bytes += match inst {
-                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::Phi { .. } => 0,
-                IrInst::LoadLocal { slot, .. } if (*slot as usize) < callee.param_count => 0,
-                IrInst::LoadLocal { ty, .. } | IrInst::StoreLocal { ty, .. } => {
-                    if ty_bytes(ty) <= 1 { 2 } else { 3 }
-                }
-                IrInst::BinOp {
-                    op, mode, ty, rhs, ..
-                } => {
-                    let w = ty_bytes(ty);
-                    let is_signed = matches!(
-                        ty,
-                        IrType::Int(IntType::I8 | IntType::I16 | IntType::I32)
-                            | IrType::Fixed {
-                                base: IntType::I8 | IntType::I16 | IntType::I32,
-                                ..
-                            }
-                    );
-                    let sat_extra = if matches!(mode, crate::ArithMode::Saturating) {
-                        if w <= 1 { 4 } else { 8 }
-                    } else {
-                        0
-                    };
-                    match op {
-                        IrBinOp::Shl | IrBinOp::Shr => {
-                            let shift_amt = const_ints
-                                .get(rhs)
-                                .copied()
-                                .filter(|&v| (0..=16).contains(&v))
-                                .map(|v| v as usize);
-                            if w <= 1 {
-                                shift_amt.map_or(8, |k| k * 2)
-                            } else if w == 2 {
-                                shift_amt.map_or(12, |k| k * 4)
-                            } else {
-                                16
-                            }
-                        }
-                        IrBinOp::Eq
-                        | IrBinOp::Ne
-                        | IrBinOp::Lt
-                        | IrBinOp::Le
-                        | IrBinOp::Gt
-                        | IrBinOp::Ge => {
-                            if w <= 1 {
-                                if is_signed { 6 } else { 3 }
-                            } else if w == 2 {
-                                if is_signed { 10 } else { 6 }
-                            } else {
-                                14
-                            }
-                        }
-                        IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem => 10,
-                        IrBinOp::Add
-                        | IrBinOp::Sub
-                        | IrBinOp::BitAnd
-                        | IrBinOp::BitOr
-                        | IrBinOp::BitXor => {
-                            let base = if w <= 1 {
-                                2
-                            } else if w == 2 {
-                                if matches!(op, IrBinOp::Sub) { 5 } else { 4 }
-                            } else {
-                                10
-                            };
-                            base + sat_extra
-                        }
-                    }
-                }
-                IrInst::UnOp { ty, .. } => {
-                    let w = ty_bytes(ty);
-                    if w <= 1 {
-                        2
-                    } else if w == 2 {
-                        5
-                    } else {
-                        10
-                    }
-                }
-                IrInst::Cast { to_ty, .. } => {
-                    if ty_bytes(to_ty) <= 1 {
-                        2
-                    } else {
-                        4
-                    }
-                }
-                IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => {
-                    let w = ty_bytes(ty);
-                    if w <= 1 {
-                        3
-                    } else if w == 2 {
-                        6
-                    } else {
-                        12
-                    }
-                }
-                IrInst::AddrGlobal { .. }
-                | IrInst::AddrLocal { .. }
-                | IrInst::AddrFn { .. }
-                | IrInst::FieldAddr { .. }
-                | IrInst::IndexAddr { .. } => 4,
-                IrInst::MemCopy { .. } | IrInst::MemSet { .. } => 13,
-                IrInst::InlineAsm {
-                    template,
-                    inputs,
-                    outputs,
-                    dst,
-                    ..
-                } => {
-                    inline_asm_inst_count(template) * 2
-                        + (inputs.len() + outputs.len() + usize::from(dst.is_some())) * 2
-                }
-                _ => 10,
-            };
-        }
-        bytes += match b.term {
-            Terminator::Branch { .. } => 5,
-            Terminator::Goto(_) => 2,
-            Terminator::Return(_) | Terminator::Unreachable => 0,
-        };
-    }
-    bytes
-}
-
-/// Counts non-empty, non-comment, non-label assembly instructions in an `asm!` template.
-fn inline_asm_inst_count(template: &str) -> usize {
-    let mut count = 0usize;
-    let lines: Vec<&str> = if template.contains('\n') {
-        template.lines().collect()
-    } else {
-        template.split(';').collect()
-    };
-    for raw in lines {
-        // Strip `;` or `//` comments when multi-line.
-        let code = if template.contains('\n') {
-            raw.split(';')
-                .next()
-                .unwrap_or("")
-                .split("//")
-                .next()
-                .unwrap_or("")
-        } else {
-            raw.split("//").next().unwrap_or("")
-        };
-        let t = code.trim();
-        if t.is_empty() || t.ends_with(':') {
-            continue;
-        }
-        count += 1;
-    }
-    count
-}
-
-fn fn_inst_cost_for(f: &IrFunction, policy: &InlinePolicy) -> usize {
-    let native_wide_arith = policy.max_tiny_leaf_insts >= 10;
+fn fn_inst_cost_with(f: &IrFunction, cost_model: &dyn TargetCostModel) -> usize {
     let consts = collect_fn_const_vals(f);
     f.blocks
         .iter()
@@ -256,7 +36,7 @@ fn fn_inst_cost_for(f: &IrFunction, policy: &InlinePolicy) -> usize {
                 .insts
                 .iter()
                 .map(|i| {
-                    let rt = if is_runtime_call_inst(i, &consts, native_wide_arith) {
+                    let rt = if cost_model.is_runtime_call_inst(i, &consts) {
                         3
                     } else {
                         0
@@ -313,23 +93,22 @@ fn is_call_free_fn(f: &IrFunction) -> bool {
 
 #[cfg(test)]
 fn fn_inst_cost(f: &IrFunction) -> usize {
-    fn_inst_cost_for(f, &InlinePolicy::default_8bit())
+    fn_inst_cost_with(f, &DefaultCostModel::from_config(&OptConfig::default()))
 }
 
-fn is_leaf_fn_for(f: &IrFunction, policy: &InlinePolicy) -> bool {
-    let native_wide_arith = policy.max_tiny_leaf_insts >= 10;
+fn is_leaf_fn_with(f: &IrFunction, cost_model: &dyn TargetCostModel) -> bool {
     let consts = collect_fn_const_vals(f);
     is_call_free_fn(f)
         && !f.blocks.iter().any(|bb| {
             bb.insts
                 .iter()
-                .any(|inst| is_runtime_call_inst(inst, &consts, native_wide_arith))
+                .any(|inst| cost_model.is_runtime_call_inst(inst, &consts))
         })
 }
 
 #[cfg(test)]
 fn is_leaf_fn(f: &IrFunction) -> bool {
-    is_leaf_fn_for(f, &InlinePolicy::default_8bit())
+    is_leaf_fn_with(f, &DefaultCostModel::from_config(&OptConfig::default()))
 }
 
 fn collect_addr_taken_and_machine_fns(program: &IrProgram) -> (HashSet<u32>, HashSet<u32>) {
@@ -902,11 +681,12 @@ fn is_callee_basically_inlineable(
     machine_fns: &HashSet<u32>,
     isr_roots: &HashSet<u32>,
     policy: &InlinePolicy,
+    cost_model: &dyn TargetCostModel,
 ) -> bool {
     let pub_hot_leaf_ok =
         (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10)
-            && is_leaf_fn_for(callee, policy)
-            && fn_inst_cost_for(callee, policy) <= 24;
+            && is_leaf_fn_with(callee, cost_model)
+            && fn_inst_cost_with(callee, cost_model) <= 24;
     !(callee.blocks.is_empty()
         || callee.inline_hint == InlineHint::Never
         || (callee.is_pub && callee.inline_hint != InlineHint::Always && !pub_hot_leaf_ok)
@@ -939,6 +719,7 @@ fn callee_has_inlineable_call(
     isr_roots: &HashSet<u32>,
     callees: &[HashSet<usize>],
     policy: &InlinePolicy,
+    cost_model: &dyn TargetCostModel,
 ) -> bool {
     callee.blocks.iter().any(|bb| {
         bb.insts.iter().any(|inst| {
@@ -953,11 +734,12 @@ fn callee_has_inlineable_call(
                     machine_fns,
                     isr_roots,
                     policy,
+                    cost_model,
                 )
                 && !can_reach(sub.id as usize, callee.id as usize, callees)
             {
-                let sub_cost = fn_inst_cost_for(sub, policy);
-                let sub_leaf = is_leaf_fn_for(sub, policy);
+                let sub_cost = fn_inst_cost_with(sub, cost_model);
+                let sub_leaf = is_leaf_fn_with(sub, cost_model);
                 let sub_calls = call_counts.get(*func as usize).copied().unwrap_or(0);
                 (sub_calls == 1 && sub_cost <= policy.max_hot_single_caller_insts)
                     || (sub_leaf && sub_cost <= policy.max_hot_leaf_helper_insts)
@@ -1055,6 +837,7 @@ fn should_inline_site(
     callee_placement: FnPlacement,
     placements: &[FnPlacement],
     callee_cost: usize,
+    callee_body_bytes: usize,
     callee_is_leaf: bool,
     callee_has_inlineable: bool,
     repeated_reader: bool,
@@ -1071,6 +854,7 @@ fn should_inline_site(
     callees: &[HashSet<usize>],
     caller_ref_vals: &HashSet<ValueId>,
     policy: &InlinePolicy,
+    cost_model: &dyn TargetCostModel,
 ) -> bool {
     if callee.id == caller.id
         || caller.is_test
@@ -1083,6 +867,7 @@ fn should_inline_site(
             machine_fns,
             isr_roots,
             policy,
+            cost_model,
         )
         || can_reach(callee.id as usize, caller.id as usize, callees)
         || is_in_call_cycle(callee.id as usize, callees)
@@ -1110,7 +895,7 @@ fn should_inline_site(
     }
 
     let caller_goal = program.fn_opt_goal(caller.id);
-    let caller_cost = fn_inst_cost_for(caller, policy);
+    let caller_cost = fn_inst_cost_with(caller, cost_model);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
     // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
     // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
@@ -1124,12 +909,19 @@ fn should_inline_site(
         && callee_cost <= 24
         && (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10);
     // Tiny leaf functions (size <= max_tiny_leaf_insts) cost no more than a call site,
-    // so they always inline regardless of caller size budget (#369). On wide 32/64-bit
-    // targets, also allow `pub fn` tiny leaves outside overlays (the exported copy is kept).
+    // so they always inline regardless of caller size budget (#369). Under `OptGoal::Size`
+    // or across `Resident -> Overlay` boundaries, gate on the target cost model's encoded
+    // byte estimate so small-MIR-count ops like `MemSet`/`MemCopy` are not duplicated as
+    // large inline loops (#553). On wide 32/64-bit targets, also allow `pub fn` tiny leaves
+    // outside overlays (the exported copy is kept).
+    let tiny_leaf_bytes_ok = cost_model
+        .max_tiny_leaf_bytes(callee, caller_in_overlay, caller_goal)
+        .is_none_or(|limit| callee_body_bytes <= limit);
     let is_tiny_leaf = (!callee.is_pub || (policy.max_tiny_leaf_insts >= 10 && !caller_in_overlay))
         && call_count >= 1
         && callee_is_leaf
-        && callee_cost <= policy.max_tiny_leaf_insts;
+        && callee_cost <= policy.max_tiny_leaf_insts
+        && tiny_leaf_bytes_ok;
     let is_forwarding_wrapper = call_count >= 1
         && is_small_forwarding_wrapper(
             program,
@@ -1201,14 +993,19 @@ fn should_inline_site(
         && remaining_dup_budget >= net_dup_cost;
     // Small private leaf callee where inlining all call sites eliminates the out-of-line
     // body, `ret`, and call/arg overhead for a net size win under OptGoal::Size too (#146, #158).
-    // Gate on conservative Z80 byte estimate so 16-bit shifts / signed compares stay out-of-line.
+    // Gate on the target cost model's byte estimate so wide shifts / signed compares / MemSet
+    // stay out-of-line (#553).
     let is_size_neutral_small = caller_goal == OptGoal::Size
         && !callee.is_pub
         && callee_is_leaf
         && !callee_has_inlineable
         && callee_placement == caller_placement
-        && ((call_count == 2 && callee_cost <= 12 && estimate_callee_z80_bytes(callee) <= 10)
-            || (call_count == 3 && callee_cost <= 8 && estimate_callee_z80_bytes(callee) <= 7));
+        && ((call_count == 2
+            && callee_cost <= 12
+            && callee_body_bytes <= cost_model.max_size_neutral_bytes(2))
+            || (call_count == 3
+                && callee_cost <= 8
+                && callee_body_bytes <= cost_model.max_size_neutral_bytes(3)));
     if !is_explicit_always
         && !is_hot_small_leaf
         && !is_single_caller
@@ -1506,6 +1303,16 @@ fn inline_one_call_site(
 /// Runs bounded single-caller, tiny-leaf, and loop-hot small-helper inlining over `program`,
 /// then cleans up modified callers and eliminates unreferenced internal callees.
 pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
+    let default_model = DefaultCostModel::from_config(cfg);
+    inline_functions_with_cost_model(program, cfg, &default_model)
+}
+
+/// Runs [`inline_functions`] with an explicit target-specific [`TargetCostModel`] (#553).
+pub fn inline_functions_with_cost_model(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    cost_model: &dyn TargetCostModel,
+) -> bool {
     let (addr_taken, machine_fns) = collect_addr_taken_and_machine_fns(program);
     let isr_roots: HashSet<u32> = program
         .functions
@@ -1517,7 +1324,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
     let initial_program_insts: usize = program
         .functions
         .iter()
-        .map(|f| fn_inst_cost_for(f, policy))
+        .map(|f| fn_inst_cost_with(f, cost_model))
         .sum();
     let mut remaining_dup_budget: usize = (initial_program_insts / 5).max(340);
     let mut any_changed = false;
@@ -1534,11 +1341,15 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
         let n = program.functions.len();
         let snapshot_costs: Vec<usize> = snapshots
             .iter()
-            .map(|f| fn_inst_cost_for(f, policy))
+            .map(|f| fn_inst_cost_with(f, cost_model))
+            .collect();
+        let snapshot_body_bytes: Vec<usize> = snapshots
+            .iter()
+            .map(|f| cost_model.fn_body_bytes(f))
             .collect();
         let snapshot_is_leaf: Vec<bool> = snapshots
             .iter()
-            .map(|f| is_leaf_fn_for(f, policy))
+            .map(|f| is_leaf_fn_with(f, cost_model))
             .collect();
         let snapshot_has_inlineable_call: Vec<bool> = snapshots
             .iter()
@@ -1553,6 +1364,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                     &isr_roots,
                     &hot_info.callees,
                     policy,
+                    cost_model,
                 )
             })
             .collect();
@@ -1621,6 +1433,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             placements[callee_idx],
                             &placements,
                             callee_cost,
+                            snapshot_body_bytes[callee_idx],
                             callee_is_leaf,
                             snapshot_has_inlineable_call[callee_idx],
                             repeated_readers.contains(&(caller_idx, callee_idx)),
@@ -1637,6 +1450,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             &hot_info.callees,
                             &caller_ref_vals[caller_idx],
                             policy,
+                            cost_model,
                         ) {
                             continue;
                         }

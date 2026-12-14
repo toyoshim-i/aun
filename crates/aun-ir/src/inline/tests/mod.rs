@@ -1857,3 +1857,244 @@ fn issue550_inlines_multi_arg_forwarding_wrapper_across_all_sites_in_size_mode()
         "dead private wrapper must be eliminated"
     );
 }
+
+#[test]
+fn issue553_memset_helper_not_inlined_as_tiny_leaf_under_size_or_cross_overlay() {
+    let u8t = IrType::Int(IntType::U8);
+    let arr_ty = IrType::Array {
+        elem: Box::new(u8t.clone()),
+        len: 44,
+    };
+
+    // fn hud_fill_blank() { G_HUD = [b' '; 44]; }
+    let helper = make_test_fn(
+        0,
+        "hud_fill_blank",
+        false,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 0x20,
+                },
+                IrInst::MemSet {
+                    dst_addr: 0,
+                    val: 1,
+                    len: 44,
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        2,
+    );
+
+    // Caller 1: Resident under OptGoal::Size calling hud_fill_blank twice.
+    let res_caller = make_test_fn(
+        1,
+        "res_caller",
+        true,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![],
+                },
+                IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![],
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        0,
+    );
+
+    // Caller 2: Overlay caller (even under OptGoal::Speed) calling resident hud_fill_blank.
+    let mut ovl_caller = make_test_fn(
+        2,
+        "ovl_caller",
+        true,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![],
+            }],
+            term: Terminator::Return(None),
+        }],
+        0,
+    );
+    ovl_caller.overlay_state = Some(("Stage".into(), "S1".into()));
+
+    let mut fn_opt_goals = HashMap::new();
+    fn_opt_goals.insert(1, OptGoal::Size);
+    fn_opt_goals.insert(2, OptGoal::Speed);
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Size,
+        fn_opt_goals,
+        globals: vec![crate::IrGlobal {
+            name: "G_HUD".into(),
+            ty: arr_ty,
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![],
+        }],
+        functions: vec![helper, res_caller, ovl_caller],
+        ..Default::default()
+    };
+
+    let changed = inline_functions(&mut prog, &OptConfig::z80());
+    assert!(
+        !changed,
+        "MemSet helper must not be inlined as is_tiny_leaf into Size or Overlay callers"
+    );
+    assert!(
+        !prog.functions[0].blocks.is_empty(),
+        "hud_fill_blank must remain out-of-line"
+    );
+    for caller_idx in [1, 2] {
+        let calls = prog.functions[caller_idx]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, IrInst::Call { func: 0, .. }))
+            .count();
+        assert!(
+            calls >= 1,
+            "caller {} must retain call to hud_fill_blank",
+            prog.functions[caller_idx].name
+        );
+    }
+}
+
+#[test]
+fn issue553_custom_target_cost_model_controls_tiny_leaf_inlining() {
+    struct ZeroCostModel;
+    impl crate::TargetCostModel for ZeroCostModel {
+        fn inst_bytes(
+            &self,
+            _callee: &IrFunction,
+            _inst: &IrInst,
+            _const_ints: &HashMap<ValueId, i64>,
+        ) -> usize {
+            1
+        }
+    }
+
+    let u8t = IrType::Int(IntType::U8);
+    let arr_ty = IrType::Array {
+        elem: Box::new(u8t.clone()),
+        len: 44,
+    };
+    let helper = make_test_fn(
+        0,
+        "fill",
+        false,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 0x20,
+                },
+                IrInst::MemSet {
+                    dst_addr: 0,
+                    val: 1,
+                    len: 44,
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        2,
+    );
+    let caller = make_test_fn(
+        1,
+        "caller",
+        true,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![],
+                },
+                IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![],
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        0,
+    );
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Size,
+        globals: vec![crate::IrGlobal {
+            name: "G".into(),
+            ty: arr_ty,
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![],
+        }],
+        functions: vec![helper, caller],
+        ..Default::default()
+    };
+
+    // With a custom cost model reporting 1 byte per instruction (3 bytes total <= 7),
+    // the inliner honors the backend hook and inlines both call sites.
+    let changed = inline_functions_with_cost_model(&mut prog, &OptConfig::z80(), &ZeroCostModel);
+    assert!(changed);
+    assert!(prog.functions[0].blocks.is_empty());
+}

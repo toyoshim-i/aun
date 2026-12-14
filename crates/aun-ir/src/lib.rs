@@ -5,7 +5,10 @@ pub mod call_graph;
 pub mod cfg;
 pub mod checks;
 pub mod cluster_osr;
+pub mod cost_model;
 pub mod finite;
+
+pub use cost_model::{DefaultCostModel, TargetCostModel};
 pub mod frame_alloc;
 pub mod gvn;
 pub mod inline;

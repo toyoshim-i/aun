@@ -314,6 +314,23 @@ pub fn prepare_with_hook<F>(
 where
     F: FnOnce(&mut IrProgram),
 {
+    let default_model =
+        crate::cost_model::DefaultCostModel::from_config(&arch.opt_profile().opt_config);
+    prepare_with_cost_model_and_hook(program, arch, opts, &default_model, post_loop_hook)
+}
+
+/// Runs the unified middle-end MIR preparation pipeline for `arch` with an explicit backend
+/// [`crate::TargetCostModel`] and `post_loop_hook` (#553).
+pub fn prepare_with_cost_model_and_hook<F>(
+    program: &IrProgram,
+    arch: TargetArch,
+    opts: &PrepareOptions,
+    cost_model: &dyn crate::TargetCostModel,
+    post_loop_hook: F,
+) -> PreparedIr
+where
+    F: FnOnce(&mut IrProgram),
+{
     let profile = arch.opt_profile();
     let mut prog = program.clone();
     if prog.target.is_none() && arch == TargetArch::Pi32v2 {
@@ -367,7 +384,7 @@ where
         crate::loop_opt::lower_single_caller_state_dispatches(&mut prog);
     }
 
-    crate::opt::optimize_program_with_config(&mut prog, &opt_config);
+    crate::opt::optimize_program_with_cost_model(&mut prog, &opt_config, cost_model);
 
     if !profile.has_hw_bcd && !profile.lower_bcd_before_opt {
         crate::bcd::lower_portable(&mut prog);
