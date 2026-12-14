@@ -515,10 +515,13 @@ impl Checker {
 
         let mut sig_params = Vec::new();
         let mut param_ranges = Vec::new();
+        let mut param_elem_ranges = Vec::new();
         for p in &f.params {
             let (pty, prange) = self.resolve_type_with_range(&p.ty, p.span, true);
+            let pelem = self.resolve_array_elem_range(&p.ty, p.span);
             sig_params.push(pty);
             param_ranges.push(prange);
+            param_elem_ranges.push(pelem);
         }
         let (ret_ty, ret_range) = match &f.ret_ty {
             Some(t) => self.resolve_type_with_range(t, f.span, false),
@@ -530,6 +533,9 @@ impl Checker {
         }
         if param_ranges.iter().any(|r| r.is_some()) {
             self.fn_param_ranges.insert(id, param_ranges.clone());
+        }
+        if param_elem_ranges.iter().any(|r| r.is_some()) {
+            self.fn_param_elem_ranges.insert(id, param_elem_ranges);
         }
         if let Some(rr) = ret_range {
             self.fn_ret_ranges.insert(id, rr);

@@ -84,15 +84,21 @@ pub struct Checker {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) struct_ids: HashMap<String, u32>,
     pub(super) struct_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) struct_field_elem_ranges: HashMap<(u32, String), IntRange>,
     pub(super) machine_shared_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) machine_shared_field_elem_ranges: HashMap<(u32, String), IntRange>,
     pub(super) machine_state_field_ranges: HashMap<(u32, u8, String), IntRange>,
+    pub(super) machine_state_field_elem_ranges: HashMap<(u32, u8, String), IntRange>,
+    pub(super) global_elem_ranges: HashMap<u32, IntRange>,
     /// Declared constant default expressions for struct fields (`struct S { a: u8 = 1u8 }`).
     pub(super) struct_field_defaults: Vec<(u32, String, IrType, Option<IntRange>, Expr, Span)>,
     /// Evaluated constant default bytes for struct fields with explicit initializers.
     pub(super) struct_field_default_bytes: HashMap<(u32, String), Vec<u8>>,
     pub(super) bit_structs: HashMap<u32, Vec<BitFieldInfo>>,
     pub(super) type_aliases: HashMap<String, (IrType, Option<IntRange>)>,
+    pub(super) type_alias_elem_ranges: HashMap<String, IntRange>,
     pub(super) fn_param_ranges: HashMap<u32, Vec<Option<IntRange>>>,
+    pub(super) fn_param_elem_ranges: HashMap<u32, Vec<Option<IntRange>>>,
     pub(super) fn_ret_ranges: HashMap<u32, IntRange>,
     pub(super) machine_ids: HashMap<String, u32>,
     pub(super) enums: HashMap<String, (IntType, HashMap<String, i64>)>,
@@ -185,13 +191,19 @@ impl Checker {
             diagnostics: Vec::new(),
             struct_ids: HashMap::new(),
             struct_field_ranges: HashMap::new(),
+            struct_field_elem_ranges: HashMap::new(),
             machine_shared_field_ranges: HashMap::new(),
+            machine_shared_field_elem_ranges: HashMap::new(),
             machine_state_field_ranges: HashMap::new(),
+            machine_state_field_elem_ranges: HashMap::new(),
+            global_elem_ranges: HashMap::new(),
             struct_field_defaults: Vec::new(),
             struct_field_default_bytes: HashMap::new(),
             bit_structs: HashMap::new(),
             type_aliases: HashMap::new(),
+            type_alias_elem_ranges: HashMap::new(),
             fn_param_ranges: HashMap::new(),
+            fn_param_elem_ranges: HashMap::new(),
             fn_ret_ranges: HashMap::new(),
             machine_ids: HashMap::new(),
             enums: HashMap::new(),
@@ -322,6 +334,8 @@ struct FnLowerer<'a> {
     pub(super) match_ctx: Option<(u32, u8, SlotId, bool)>,
     /// Declared integer range per local/parameter slot (`T in a..=b`).
     pub(super) local_ranges: HashMap<SlotId, IntRange>,
+    /// Declared leaf integer element range for local/param arrays & slices (#559).
+    pub(super) local_elem_ranges: HashMap<SlotId, IntRange>,
     /// Statically inferred integer range per SSA `ValueId`.
     pub(super) val_ranges: HashMap<ValueId, IntRange>,
     /// Branch-narrowed integer ranges for local slots inside `if` branches.
@@ -377,6 +391,16 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        let mut local_elem_ranges = HashMap::new();
+        if let Some(pranges) = checker.fn_param_elem_ranges.get(&fid).cloned() {
+            for (i, r_opt) in pranges.into_iter().enumerate() {
+                if let Some(r) = r_opt
+                    && let Some(slot) = checker.program.functions[fn_idx].locals.get(i)
+                {
+                    local_elem_ranges.insert(slot.id, r);
+                }
+            }
+        }
         let mut active_banks = HashMap::new();
         if let Some(target) = &checker.program.target {
             for bg in &target.bank_groups {
@@ -401,6 +425,7 @@ impl<'a> FnLowerer<'a> {
             current_isr_source,
             sret,
             local_ranges,
+            local_elem_ranges,
             val_ranges: HashMap::new(),
             narrowed_locals: HashMap::new(),
             expected_range: None,

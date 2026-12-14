@@ -1,6 +1,46 @@
 use super::*;
 
 impl Checker {
+    pub(in crate::check) fn check_const_array_elem_range(
+        &mut self,
+        ty: &IrType,
+        bytes: &[u8],
+        range: IntRange,
+        span: Span,
+    ) {
+        let mut leaf = ty;
+        while let IrType::Array { elem, .. } = leaf {
+            leaf = elem;
+        }
+        let IrType::Int(it) = *leaf else {
+            return;
+        };
+        let sz = it.byte_size() as usize;
+        if sz == 0 || !bytes.len().is_multiple_of(sz) {
+            return;
+        }
+        for chunk in bytes.chunks_exact(sz) {
+            let val: i64 = match it {
+                IntType::U8 => chunk[0] as i64,
+                IntType::I8 => (chunk[0] as i8) as i64,
+                IntType::U16 => u16::from_le_bytes([chunk[0], chunk[1]]) as i64,
+                IntType::I16 => i16::from_le_bytes([chunk[0], chunk[1]]) as i64,
+                IntType::U32 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64,
+                IntType::I32 => i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64,
+            };
+            if !range.contains(IntRange::singleton(val)) {
+                self.error(
+                    format!(
+                        "array element value `{val}` is outside declared range `{}..={}`",
+                        range.min, range.max
+                    ),
+                    span,
+                );
+                return;
+            }
+        }
+    }
+
     pub(in crate::check) fn const_scalar_type(
         &mut self,
         expr: &Expr,

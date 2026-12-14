@@ -172,3 +172,60 @@ fn issue543_non_naked_register_abi_rejections() {
         );
     }
 }
+
+#[test]
+fn issue559_nested_array_element_ranges_preserved_and_validated() {
+    let ok = r#"
+        const S3_VFX_DPAIRS: [[u8 in 0..=2; 2]; 3] = [
+            [0u8, 1u8],
+            [1u8, 2u8],
+            [2u8, 0u8],
+        ];
+        type Row = [u8 in 0..=2; 2];
+        static mut GRID: [Row; 3] = [
+            [0u8, 1u8],
+            [1u8, 2u8],
+            [2u8, 0u8],
+        ];
+        struct Holder {
+            pairs: [[u8 in 0..=2; 2]; 3],
+        }
+        fn take_idx(i: u8 in 0..=2) -> u8 {
+            i
+        }
+        pub fn use_nested(edge: u8 in 0..=2, h: &Holder, tbl: &[[u8 in 0..=2; 2]; 3]) -> u8 {
+            let a: u8 in 0..=2 = S3_VFX_DPAIRS[edge][0u8];
+            let b: u8 in 0..=2 = GRID[edge][1u8];
+            let c: u8 in 0..=2 = h.pairs[edge][0u8];
+            let d: u8 in 0..=2 = tbl[edge][1u8];
+            let local_arr: [[u8 in 0..=2; 2]; 2] = [[0u8, 1u8], [2u8, 0u8]];
+            let e: u8 in 0..=2 = local_arr[0u8][1u8];
+            GRID[edge][0u8] = a;
+            take_idx(a) +% take_idx(b) +% take_idx(c) +% take_idx(d) +% take_idx(e)
+        }
+    "#;
+    crate::compile_str(0, ok).expect("nested array element range annotations must be preserved");
+
+    let bad_const = r#"
+        const BAD: [[u8 in 0..=2; 2]; 2] = [[0u8, 1u8], [2u8, 3u8]];
+        pub fn f() -> u8 { BAD[0u8][0u8] }
+    "#;
+    let errs = crate::compile_str(0, bad_const).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("outside declared range")),
+        "expected const array range error, got: {errs:?}"
+    );
+
+    let bad_assign = r#"
+        static mut GRID: [[u8 in 0..=2; 2]; 2] = [[0u8, 1u8], [2u8, 0u8]];
+        pub fn f(x: u8) {
+            GRID[0u8][1u8] = x;
+        }
+    "#;
+    let errs = crate::compile_str(0, bad_assign).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("range")),
+        "expected assignment range error for ranged nested array, got: {errs:?}"
+    );
+}

@@ -854,12 +854,13 @@ impl<'a> FnLowerer<'a> {
                     self.bind_local(name.clone(), ptr_slot, ptr_ty, *mutable);
                     return;
                 }
-                let (declared, declared_range) = match ty.as_ref() {
+                let (declared, declared_range, declared_elem_range) = match ty.as_ref() {
                     Some(t) => {
                         let (dt, dr) = self.checker.resolve_type_with_range(t, *span, true);
-                        (Some(dt), dr)
+                        let der = self.checker.resolve_array_elem_range(t, *span);
+                        (Some(dt), dr, der)
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
                 let direct_agg_ty = if let Some(ref exp) = declared {
                     if !exp.is_scalar() {
@@ -892,6 +893,9 @@ impl<'a> FnLowerer<'a> {
                     });
                     if self.lower_expr_into(init, dst_addr, &agg_ty).is_none() {
                         return;
+                    }
+                    if let Some(er) = declared_elem_range {
+                        self.local_elem_ranges.insert(slot, er);
                     }
                     // Bind only after lowering `init` so shadowing preserves old bindings cleanly.
                     self.bind_local(name.clone(), slot, agg_ty, *mutable);
@@ -934,6 +938,9 @@ impl<'a> FnLowerer<'a> {
                     self.local_ranges.insert(slot, r);
                 } else if !*mutable && let Some(&r) = self.val_ranges.get(&val) {
                     self.local_ranges.insert(slot, r);
+                }
+                if let Some(er) = declared_elem_range {
+                    self.local_elem_ranges.insert(slot, er);
                 }
                 if final_ty.is_scalar() {
                     self.emit(IrInst::StoreLocal {
@@ -1133,7 +1140,9 @@ impl<'a> FnLowerer<'a> {
                     }
                     return;
                 }
-                let field_range = self.struct_field_range_of_expr(target);
+                let field_range = self
+                    .struct_field_range_of_expr(target)
+                    .or_else(|| self.index_elem_range_of_expr(target));
                 if !is_volatile
                     && *op == AssignOp::Assign
                     && self.try_lower_inplace_saturating_assign(

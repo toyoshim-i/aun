@@ -34,6 +34,42 @@ impl Checker {
         self.resolve_type_with_range(ty, span, allow_ref).0
     }
 
+    /// Resolves the leaf integer element [`IntRange`] for 1D or nested array/slice types
+    /// (including references to arrays and type aliases, #559).
+    pub(in crate::check) fn resolve_array_elem_range(
+        &mut self,
+        ty: &TypeExpr,
+        span: Span,
+    ) -> Option<IntRange> {
+        fn walk(
+            checker: &mut Checker,
+            ty: &TypeExpr,
+            span: Span,
+            saw_seq: bool,
+        ) -> Option<IntRange> {
+            match ty {
+                TypeExpr::Array { elem, .. }
+                | TypeExpr::Slice { inner: elem, .. }
+                | TypeExpr::ConstSlice(elem) => walk(checker, elem, span, true),
+                TypeExpr::Ref { inner, .. } => walk(checker, inner, span, saw_seq),
+                TypeExpr::Named(name) => {
+                    if let Some(&er) = checker.type_alias_elem_ranges.get(name) {
+                        Some(er)
+                    } else if saw_seq {
+                        checker.type_aliases.get(name).and_then(|(_, r)| *r)
+                    } else {
+                        None
+                    }
+                }
+                TypeExpr::Ranged { .. } if saw_seq => {
+                    checker.resolve_type_with_range(ty, span, false).1
+                }
+                _ => None,
+            }
+        }
+        walk(self, ty, span, false)
+    }
+
     pub(in crate::check) fn resolve_type_with_range(
         &mut self,
         ty: &TypeExpr,

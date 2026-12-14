@@ -8,6 +8,67 @@ use super::*;
 impl<'a> FnLowerer<'a> {
     /// If `expr` is a struct or machine field access `base.field` whose declaration
     /// carries a range `T in a..=b`, returns that `IntRange`.
+    pub(in crate::check) fn index_elem_range_of_expr(&self, expr: &Expr) -> Option<IntRange> {
+        let mut cur = expr;
+        let mut depth = 0usize;
+        while let ExprKind::Index { base, .. } = &cur.kind {
+            cur = base;
+            depth += 1;
+        }
+        if depth == 0 {
+            return None;
+        }
+        match &cur.kind {
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    return self.local_elem_ranges.get(&v.slot).copied();
+                }
+                if let Some(&(gid, _, _)) = self.checker.global_ids.get(name) {
+                    return self.checker.global_elem_ranges.get(&gid).copied();
+                }
+                None
+            }
+            ExprKind::Field { base, field } => {
+                if let Some(sid) = self.infer_struct_id(base) {
+                    return self
+                        .checker
+                        .struct_field_elem_ranges
+                        .get(&(sid, field.clone()))
+                        .copied();
+                }
+                if let Some(mid) = self.infer_machine_id(base) {
+                    if let Some(&r) = self
+                        .checker
+                        .machine_shared_field_elem_ranges
+                        .get(&(mid, field.clone()))
+                    {
+                        return Some(r);
+                    }
+                    let state_ctx = self
+                        .match_view_for_expr(base)
+                        .map(|(m, sid, _, _)| (m, Some(sid), false))
+                        .or(self.machine_ctx);
+                    if let Some((ctx_mid, Some(sid), _)) = state_ctx
+                        && ctx_mid == mid
+                        && let Some(mdef) = self.checker.program.machines.get(mid as usize)
+                    {
+                        for anc_id in mdef.ancestors(sid).into_iter().rev() {
+                            if let Some(&r) = self.checker.machine_state_field_elem_ranges.get(&(
+                                mid,
+                                anc_id,
+                                field.clone(),
+                            )) {
+                                return Some(r);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::check) fn struct_field_range_of_expr(&self, expr: &Expr) -> Option<IntRange> {
         let ExprKind::Field { base, field } = &expr.kind else {
             return None;
@@ -706,7 +767,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Index { .. } => {
-                let field_range = self.struct_field_range_of_expr(expr);
+                let field_range = self
+                    .struct_field_range_of_expr(expr)
+                    .or_else(|| self.index_elem_range_of_expr(expr));
                 let (addr, ty, _, is_vol) = self.lower_lvalue_ext(expr)?;
                 if ty.is_scalar() {
                     let dst = self.fresh_val();
@@ -716,7 +779,9 @@ impl<'a> FnLowerer<'a> {
                         ty: ty.clone(),
                         volatile: is_vol,
                     });
-                    if let Some(r) = field_range {
+                    if matches!(ty, IrType::Int(_))
+                        && let Some(r) = field_range
+                    {
                         self.val_ranges.insert(dst, r);
                     }
                     Some((dst, ty))

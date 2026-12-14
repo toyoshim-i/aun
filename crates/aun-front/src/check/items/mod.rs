@@ -426,6 +426,9 @@ impl Checker {
         for item in &file.items {
             if let Item::TypeAlias(ta) = item {
                 let (mut ir_ty, range) = self.resolve_type_with_range(&ta.ty, ta.span, true);
+                if let Some(er) = self.resolve_array_elem_range(&ta.ty, ta.span) {
+                    self.type_alias_elem_ranges.insert(ta.name.clone(), er);
+                }
                 if let IrType::FnPtr(sig_id) = ir_ty {
                     let mut wcet = None;
                     let mut stack = None;
@@ -651,6 +654,10 @@ impl Checker {
                             if let Some(r) = frange {
                                 self.struct_field_ranges.insert((id, fname.clone()), r);
                             }
+                            if let Some(er) = self.resolve_array_elem_range(fty, *fspan) {
+                                self.struct_field_elem_ranges
+                                    .insert((id, fname.clone()), er);
+                            }
                             let fsize = self.program.type_size(&ir_ty);
                             fields.push((fname.clone(), ir_ty, offset));
                             offset += fsize;
@@ -669,6 +676,10 @@ impl Checker {
                         if let Some(r) = frange {
                             self.machine_shared_field_ranges
                                 .insert((id, fname.clone()), r);
+                        }
+                        if let Some(er) = self.resolve_array_elem_range(fty, *fspan) {
+                            self.machine_shared_field_elem_ranges
+                                .insert((id, fname.clone()), er);
                         }
                         let fsize = self.program.type_size(&ir_ty);
                         shared_fields.push((fname.clone(), ir_ty, offset));
@@ -725,6 +736,11 @@ impl Checker {
                                 checker
                                     .machine_state_field_ranges
                                     .insert((machine_id, sid, fname.clone()), r);
+                            }
+                            if let Some(er) = checker.resolve_array_elem_range(fty, *fspan) {
+                                checker
+                                    .machine_state_field_elem_ranges
+                                    .insert((machine_id, sid, fname.clone()), er);
                             }
                             let fsize = checker.program.type_size(&ir_ty);
                             sfields.push((fname.clone(), ir_ty, soff));
@@ -1097,6 +1113,10 @@ impl Checker {
                                 .and_then(|a| a.args.first().map(String::as_str))
                                 .and_then(|arg| self.resolve_overlay_owner_state(arg, c.span));
                             let id = self.program.globals.len() as u32;
+                            if let Some(er) = self.resolve_array_elem_range(&c.ty, c.span) {
+                                self.global_elem_ranges.insert(id, er);
+                                self.check_const_array_elem_range(&ty, &init, er, c.span);
+                            }
                             self.global_ids
                                 .insert(c.name.clone(), (id, ty.clone(), false));
                             self.program.globals.push(IrGlobal {
@@ -1246,6 +1266,12 @@ impl Checker {
                         .find(|a| a.name == "overlay")
                         .and_then(|a| a.args.first().map(String::as_str))
                         .and_then(|arg| self.resolve_overlay_owner_state(arg, st.span));
+                    if let Some(er) = self.resolve_array_elem_range(&st.ty, st.span) {
+                        self.global_elem_ranges.insert(id, er);
+                        if st.init.is_some() {
+                            self.check_const_array_elem_range(&ty, &storage_init, er, st.span);
+                        }
+                    }
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty: storage_ty,
@@ -1384,6 +1410,17 @@ impl Checker {
                             {
                                 storage_ty = bty;
                                 storage_init = binit;
+                            }
+                            if let Some(er) = self.resolve_array_elem_range(&st.ty, st.span) {
+                                self.global_elem_ranges.insert(gid, er);
+                                if st.init.is_some() {
+                                    self.check_const_array_elem_range(
+                                        &ty,
+                                        &storage_init,
+                                        er,
+                                        st.span,
+                                    );
+                                }
                             }
                             self.program.globals.push(IrGlobal {
                                 name: mangled.clone(),
@@ -1889,6 +1926,9 @@ impl Checker {
                         let id = self.program.globals.len() as u32;
                         self.global_ids
                             .insert(es.name.clone(), (id, ty.clone(), es.is_mut));
+                        if let Some(er) = self.resolve_array_elem_range(&es.ty, es.span) {
+                            self.global_elem_ranges.insert(id, er);
+                        }
                         self.program.globals.push(IrGlobal {
                             name: es.name.clone(),
                             ty,
