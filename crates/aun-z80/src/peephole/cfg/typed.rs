@@ -294,9 +294,38 @@ pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
         })
         .cloned()
         .collect();
+    let in_asm = compute_in_asm(&kept);
     let mut out = Vec::with_capacity(kept.len());
     let mut i = 0;
     while i < kept.len() {
+        // #569: Drop unconditional `jr/jp L` when `L` appears among consecutive labels
+        // (and trivia/comments) immediately before the next instruction or directive.
+        if !in_asm[i]
+            && let Some((_, None, target)) = direct_branch(&kept[i].item)
+        {
+            let mut k = i + 1;
+            let mut is_fallthrough = false;
+            while k < kept.len() && !in_asm[k] {
+                if is_trivia(&kept[k]) {
+                    k += 1;
+                    continue;
+                }
+                if let LirItem::Label(label) = &kept[k].item {
+                    if label == target {
+                        is_fallthrough = true;
+                        break;
+                    }
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            if is_fallthrough {
+                changed = true;
+                i += 1;
+                continue;
+            }
+        }
         if let Some((short1, Some(cond), target1)) = direct_branch(&kept[i].item)
             && (!short1 || cond.is_jr_compatible())
             && let Some(j) = next_non_trivia(&kept, i + 1)
@@ -1480,6 +1509,50 @@ main_bb16:
         assert!(
             rendered.contains("main_tail9000:"),
             "issue #492: expected shared tail label:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn issue569_drops_fallthrough_uncond_jump_across_consecutive_empty_labels() {
+        let source = "\
+render_vfx:
+ cp 0xC5
+ jr c, render_vfx_bb122
+ ld a, 0xC5
+ jr render_vfx_tail9009
+render_vfx_bb122:
+render_vfx_tail9009:
+ ld (__aun_ram + 570), a
+ ret";
+        let (out, changed) = strip_unreferenced_bb_labels_and_invert_branches(&lines(source));
+        assert!(
+            changed,
+            "issue #569: expected fallthrough jr across empty bb label to be dropped"
+        );
+        let rendered = text(out);
+        assert!(
+            !rendered.contains("jr render_vfx_tail9009"),
+            "issue #569: dead fallthrough jump must be removed:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("render_vfx_bb122:") && rendered.contains("render_vfx_tail9009:"),
+            "issue #569: labels must remain intact:\n{rendered}"
+        );
+
+        // Negative: jump across a real instruction must NOT be dropped.
+        let keep_src = "\
+f:
+ jr nz, f_bb1
+ nop
+ jr f_tail9009
+f_bb1:
+ inc a
+f_tail9009:
+ ret";
+        let (out2, changed2) = strip_unreferenced_bb_labels_and_invert_branches(&lines(keep_src));
+        assert!(
+            !changed2 && text(out2).contains("jr f_tail9009"),
+            "issue #569: must not drop non-fallthrough jump across real instruction"
         );
     }
 }
