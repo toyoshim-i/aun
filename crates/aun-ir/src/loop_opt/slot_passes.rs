@@ -290,6 +290,582 @@ pub fn coalesce_sibling_static_index_addrs_with_policy(
     true
 }
 
+/// Coalesces multiple `IndexAddr` instructions accessing the same static/local array at small
+/// constant element offsets from a shared base index (`ARR[base]`, `ARR[base +% 1]`,
+/// `ARR[base +% 2]`) into a single base `IndexAddr` + `FieldAddr` displacement chain (#577).
+///
+/// Works both inside and outside loops (including computed `u8` base indices such as `idx << 2`),
+/// while preserving `u8` wrap-freedom and debug bounds-check equivalence when `!is_release`.
+pub fn coalesce_offset_index_addrs_with_policy(
+    func: &mut IrFunction,
+    max_disp_limit: u16,
+    is_release: bool,
+) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let escaped = func.escaped_locals();
+    let mut store_counts = vec![0usize; func.locals.len()];
+    let mut single_store_loc: HashMap<SlotId, (usize, usize)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::StoreLocal { slot, .. } = inst
+                && (*slot as usize) < store_counts.len()
+            {
+                store_counts[*slot as usize] += 1;
+                single_store_loc.insert(*slot, (bi, ii));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum BaseKey {
+        Global(u32, u16),
+        Local(SlotId, u16),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum IdxKey {
+        ImmSlot(SlotId),
+        SingleStoreSlot(SlotId, usize),
+        BlockSlot(usize, SlotId, usize),
+        SsaVal(ValueId),
+    }
+
+    let mut addr_global_of: HashMap<ValueId, u32> = HashMap::new();
+    let mut addr_local_of: HashMap<ValueId, SlotId> = HashMap::new();
+    let mut field_addr_of: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    // Map `ValueId -> (IdxKey, elem_off, is_u8_wrap, idx_ty_is_u16)`
+    let mut idx_decomp: HashMap<ValueId, (IdxKey, u16, bool, bool)> = HashMap::new();
+
+    for &bi in cfg.rpo_indices() {
+        let mut block_ver: HashMap<SlotId, usize> = HashMap::new();
+        for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+            match inst {
+                IrInst::AddrGlobal { dst, global } => {
+                    addr_global_of.insert(*dst, *global);
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    addr_local_of.insert(*dst, *slot);
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    field_addr_of.insert(*dst, (*base, *byte_offset));
+                }
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    *block_ver.entry(*slot).or_insert(0) += 1;
+                }
+                IrInst::LoadLocal { dst, slot, ty }
+                    if matches!(ty, IrType::Int(IntType::U8 | IntType::U16)) =>
+                {
+                    let s = *slot as usize;
+                    let is_u16 = matches!(ty, IrType::Int(IntType::U16));
+                    let unescaped = s < store_counts.len() && (s >= escaped.len() || !escaped[s]);
+                    let key = if unescaped && store_counts[s] == 0 {
+                        IdxKey::ImmSlot(*slot)
+                    } else if unescaped
+                        && store_counts[s] == 1
+                        && let Some(&(sbi, sii)) = single_store_loc.get(slot)
+                        && ((sbi == bi && ii > sii)
+                            || (sbi != bi
+                                && cfg.dominates(func.blocks[sbi].id, func.blocks[bi].id)))
+                    {
+                        IdxKey::SingleStoreSlot(*slot, sbi)
+                    } else {
+                        let ver = block_ver.get(slot).copied().unwrap_or(0);
+                        IdxKey::BlockSlot(bi, *slot, ver)
+                    };
+                    idx_decomp.insert(*dst, (key, 0, false, is_u16));
+                }
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                } => {
+                    if let Some(&(k, off, wrap, _)) = idx_decomp.get(val) {
+                        idx_decomp.insert(*dst, (k, off, wrap, false));
+                    } else {
+                        idx_decomp.insert(*dst, (IdxKey::SsaVal(*val), 0, false, false));
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    mode,
+                    ty: IrType::Int(it @ (IntType::U8 | IntType::U16)),
+                    lhs,
+                    rhs,
+                    ..
+                } if matches!(mode, ArithMode::Wrapping | ArithMode::Checked) => {
+                    let pair = const_ints
+                        .get(rhs)
+                        .copied()
+                        .filter(|&c| (0..=max_disp_limit as i64).contains(&c))
+                        .map(|c| (*lhs, c as u16))
+                        .or_else(|| {
+                            const_ints
+                                .get(lhs)
+                                .copied()
+                                .filter(|&c| (0..=max_disp_limit as i64).contains(&c))
+                                .map(|c| (*rhs, c as u16))
+                        });
+                    if let Some((base_v, k)) = pair {
+                        let is_u8_ty = *it == IntType::U8;
+                        let step_wrap = is_u8_ty && *mode == ArithMode::Wrapping && k > 0;
+                        let (bk, boff, bwrap, bu16) = idx_decomp.get(&base_v).copied().unwrap_or((
+                            IdxKey::SsaVal(base_v),
+                            0,
+                            false,
+                            !is_u8_ty,
+                        ));
+                        if let Some(new_off) = boff.checked_add(k)
+                            && new_off <= max_disp_limit
+                        {
+                            idx_decomp.insert(*dst, (bk, new_off, bwrap || step_wrap, bu16));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let base_key_of = |mut v: ValueId| -> Option<BaseKey> {
+        let mut off = 0u16;
+        loop {
+            if let Some(&gid) = addr_global_of.get(&v) {
+                return Some(BaseKey::Global(gid, off));
+            }
+            if let Some(&slot) = addr_local_of.get(&v) {
+                return Some(BaseKey::Local(slot, off));
+            }
+            if let Some(&(inner, foff)) = field_addr_of.get(&v) {
+                off = off.checked_add(foff)?;
+                v = inner;
+            } else {
+                return None;
+            }
+        }
+    };
+
+    #[derive(Clone)]
+    struct OffSite {
+        bid: BlockId,
+        bi: usize,
+        ii: usize,
+        dst: ValueId,
+        elem_off: u16,
+        is_u8_wrap: bool,
+        idx_is_u16: bool,
+        site_id: u16,
+    }
+
+    let mut buckets: std::collections::BTreeMap<(BaseKey, IdxKey, u16, u32), Vec<OffSite>> =
+        std::collections::BTreeMap::new();
+    for &bi in cfg.rpo_indices() {
+        let bb = &func.blocks[bi];
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                len,
+                site_id,
+            } = inst
+                && (1..=4).contains(elem_size)
+                && let Some(bkey) = base_key_of(*base)
+            {
+                let (ikey, elem_off, is_u8_wrap, idx_is_u16) = idx_decomp
+                    .get(index)
+                    .copied()
+                    .unwrap_or((IdxKey::SsaVal(*index), 0, false, false));
+                buckets
+                    .entry((bkey, ikey, *elem_size, *len))
+                    .or_default()
+                    .push(OffSite {
+                        bid: bb.id,
+                        bi,
+                        ii,
+                        dst: *dst,
+                        elem_off,
+                        is_u8_wrap,
+                        idx_is_u16,
+                        site_id: *site_id,
+                    });
+            }
+        }
+    }
+
+    let is_side_effect_inst = |inst: &IrInst| {
+        matches!(
+            inst,
+            IrInst::StorePtr { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::InlineAsm { .. }
+                | IrInst::Panic { .. }
+                | IrInst::LoadPtr { volatile: true, .. }
+                | IrInst::PortIn { .. }
+                | IrInst::PortOut { .. }
+                | IrInst::PoolAlloc { .. }
+                | IrInst::PoolFree { .. }
+                | IrInst::QueuePush { .. }
+                | IrInst::QueuePop { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::StateDispatch { .. }
+        )
+    };
+
+    let u16t = IrType::Int(IntType::U16);
+    let u8t = IrType::Int(IntType::U8);
+    let mut next_slot: SlotId = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
+    let mut next_val = func.next_val;
+    let mut alloc_val = || {
+        let v = next_val;
+        next_val += 1;
+        v
+    };
+
+    let mut rewrites: HashMap<usize, Vec<(usize, Vec<IrInst>)>> = HashMap::new();
+    let mut val_remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut any_changed = false;
+
+    for ((bkey, ikey, elem_size, len), sites) in buckets {
+        let mut distinct_offs: Vec<u16> = sites.iter().map(|s| s.elem_off).collect();
+        distinct_offs.sort_unstable();
+        distinct_offs.dedup();
+        if distinct_offs.len() < 2 {
+            continue;
+        }
+        let max_elem_span = max_disp_limit / elem_size;
+        if max_elem_span == 0 {
+            continue;
+        }
+        let mut clusters: Vec<(u16, Vec<u16>)> = Vec::new();
+        for off in distinct_offs {
+            if let Some((anchor_off, offs)) = clusters.last_mut()
+                && off - *anchor_off <= max_elem_span
+            {
+                offs.push(off);
+            } else {
+                clusters.push((off, vec![off]));
+            }
+        }
+
+        for (anchor_off, offs) in clusters {
+            if offs.len() < 2 {
+                continue;
+            }
+            let max_off = *offs.last().unwrap();
+            let elem_span = max_off - anchor_off;
+            let csites: Vec<&OffSite> = sites
+                .iter()
+                .filter(|s| offs.contains(&s.elem_off))
+                .collect();
+
+            // Wrap-freedom check for wrapping u8 offset arithmetic (`base +% k`).
+            let has_u8_wrap = csites.iter().any(|s| s.is_u8_wrap);
+            if has_u8_wrap && (len == 0 || len + elem_span as u32 > 256) {
+                continue;
+            }
+            // Prevent byte displacement overflow on `(max_off - anchor_off) * elem_size`.
+            let Some(max_byte_disp) = elem_span.checked_mul(elem_size) else {
+                continue;
+            };
+            if max_byte_disp > max_disp_limit {
+                continue;
+            }
+
+            // Pick earliest dominating site in RPO, and earliest instruction inside that block.
+            let Some(dom_site) = csites
+                .iter()
+                .find(|cand| {
+                    csites
+                        .iter()
+                        .all(|other| cfg.dominates(cand.bid, other.bid))
+                })
+                .copied()
+            else {
+                continue;
+            };
+            let anchor_site = csites
+                .iter()
+                .filter(|s| s.bid == dom_site.bid)
+                .min_by_key(|s| s.ii)
+                .copied()
+                .unwrap();
+
+            let same_block = csites.iter().all(|s| s.bi == anchor_site.bi);
+
+            // In debug/bounds-checked builds (`!is_release`), preserve exact panic behavior:
+            // require all sites in the same block with no intervening side effects so tightening
+            // the anchor check to `len - elem_span` traps identically to the original sequence.
+            let anchor_len = if is_release {
+                len
+            } else {
+                if !same_block || len <= elem_span as u32 {
+                    continue;
+                }
+                let min_ii = csites.iter().map(|s| s.ii).min().unwrap();
+                let max_ii = csites.iter().map(|s| s.ii).max().unwrap();
+                let has_intervening_effect = func.blocks[anchor_site.bi].insts[min_ii..=max_ii]
+                    .iter()
+                    .any(is_side_effect_inst);
+                if has_intervening_effect {
+                    continue;
+                }
+                len - elem_span as u32
+            };
+
+            let ptr_slot_opt = if same_block {
+                None
+            } else {
+                let ps = next_slot;
+                next_slot += 1;
+                func.locals.push(LocalSlot {
+                    id: ps,
+                    name: format!("__off_ptr_{ps}"),
+                    ty: u16t.clone(),
+                    mutable: true,
+                });
+                Some(ps)
+            };
+
+            // Pre-allocate the single-block SSA base pointer value when `same_block`.
+            let ssa_base_ptr = if same_block {
+                if anchor_site.elem_off == anchor_off {
+                    Some(anchor_site.dst)
+                } else {
+                    Some(alloc_val())
+                }
+            } else {
+                None
+            };
+
+            let idx_is_u16 = anchor_site.idx_is_u16;
+            let idx_ty = if idx_is_u16 {
+                u16t.clone()
+            } else {
+                u8t.clone()
+            };
+
+            for s in &csites {
+                let mut repl = Vec::new();
+                let byte_disp = (s.elem_off - anchor_off) * elem_size;
+                if s.bi == anchor_site.bi && s.ii == anchor_site.ii {
+                    let base_v = match bkey {
+                        BaseKey::Global(gid, foff) => {
+                            let ga = alloc_val();
+                            repl.push(IrInst::AddrGlobal {
+                                dst: ga,
+                                global: gid,
+                            });
+                            if foff == 0 {
+                                ga
+                            } else {
+                                let fa = alloc_val();
+                                repl.push(IrInst::FieldAddr {
+                                    dst: fa,
+                                    base: ga,
+                                    byte_offset: foff,
+                                });
+                                fa
+                            }
+                        }
+                        BaseKey::Local(slot, foff) => {
+                            let la = alloc_val();
+                            repl.push(IrInst::AddrLocal { dst: la, slot });
+                            if foff == 0 {
+                                la
+                            } else {
+                                let fa = alloc_val();
+                                repl.push(IrInst::FieldAddr {
+                                    dst: fa,
+                                    base: la,
+                                    byte_offset: foff,
+                                });
+                                fa
+                            }
+                        }
+                    };
+                    let raw_idx = match ikey {
+                        IdxKey::ImmSlot(slot)
+                        | IdxKey::SingleStoreSlot(slot, _)
+                        | IdxKey::BlockSlot(_, slot, _) => {
+                            let iv = alloc_val();
+                            repl.push(IrInst::LoadLocal {
+                                dst: iv,
+                                slot,
+                                ty: func.locals[slot as usize].ty.clone(),
+                            });
+                            iv
+                        }
+                        IdxKey::SsaVal(v) => v,
+                    };
+                    let anchor_idx = if anchor_off == 0 {
+                        raw_idx
+                    } else {
+                        let cv = alloc_val();
+                        repl.push(IrInst::ConstInt {
+                            dst: cv,
+                            ty: idx_ty.clone(),
+                            val: anchor_off as i64,
+                        });
+                        let av = alloc_val();
+                        repl.push(IrInst::BinOp {
+                            dst: av,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: idx_ty.clone(),
+                            lhs: raw_idx,
+                            rhs: cv,
+                            site_id: s.site_id,
+                        });
+                        av
+                    };
+
+                    if let Some(ps) = ptr_slot_opt {
+                        let pv = alloc_val();
+                        repl.push(IrInst::IndexAddr {
+                            dst: pv,
+                            base: base_v,
+                            index: anchor_idx,
+                            elem_size,
+                            len: anchor_len,
+                            site_id: s.site_id,
+                        });
+                        repl.push(IrInst::StoreLocal {
+                            slot: ps,
+                            val: pv,
+                            ty: u16t.clone(),
+                        });
+                        if byte_disp == 0 {
+                            repl.push(IrInst::LoadLocal {
+                                dst: s.dst,
+                                slot: ps,
+                                ty: u16t.clone(),
+                            });
+                        } else {
+                            let lv = alloc_val();
+                            repl.push(IrInst::LoadLocal {
+                                dst: lv,
+                                slot: ps,
+                                ty: u16t.clone(),
+                            });
+                            repl.push(IrInst::FieldAddr {
+                                dst: s.dst,
+                                base: lv,
+                                byte_offset: byte_disp,
+                            });
+                        }
+                    } else {
+                        let pv = ssa_base_ptr.unwrap();
+                        repl.push(IrInst::IndexAddr {
+                            dst: pv,
+                            base: base_v,
+                            index: anchor_idx,
+                            elem_size,
+                            len: anchor_len,
+                            site_id: s.site_id,
+                        });
+                        if byte_disp > 0 {
+                            repl.push(IrInst::FieldAddr {
+                                dst: s.dst,
+                                base: pv,
+                                byte_offset: byte_disp,
+                            });
+                        }
+                    }
+                } else if let Some(ps) = ptr_slot_opt {
+                    if byte_disp == 0 {
+                        repl.push(IrInst::LoadLocal {
+                            dst: s.dst,
+                            slot: ps,
+                            ty: u16t.clone(),
+                        });
+                    } else {
+                        let lv = alloc_val();
+                        repl.push(IrInst::LoadLocal {
+                            dst: lv,
+                            slot: ps,
+                            ty: u16t.clone(),
+                        });
+                        repl.push(IrInst::FieldAddr {
+                            dst: s.dst,
+                            base: lv,
+                            byte_offset: byte_disp,
+                        });
+                    }
+                } else {
+                    let pv = ssa_base_ptr.unwrap();
+                    if byte_disp == 0 {
+                        val_remap.insert(s.dst, pv);
+                    } else {
+                        repl.push(IrInst::FieldAddr {
+                            dst: s.dst,
+                            base: pv,
+                            byte_offset: byte_disp,
+                        });
+                    }
+                }
+                rewrites.entry(s.bi).or_default().push((s.ii, repl));
+            }
+            any_changed = true;
+        }
+    }
+
+    if !any_changed {
+        return false;
+    }
+    for (bi, mut list) in rewrites {
+        list.sort_by_key(|(ii, _)| std::cmp::Reverse(*ii));
+        for (ii, repl) in list {
+            func.blocks[bi].insts.splice(ii..=ii, repl);
+        }
+    }
+    if !val_remap.is_empty() {
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                inst.for_each_use_mut(|u| {
+                    if let Some(&nv) = val_remap.get(u) {
+                        *u = nv;
+                    }
+                });
+            }
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => {
+                    if let Some(&nv) = val_remap.get(cond) {
+                        *cond = nv;
+                    }
+                }
+                Terminator::Return(Some(v)) => {
+                    if let Some(&nv) = val_remap.get(v) {
+                        *v = nv;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    func.next_val = next_val;
+    remove_dead_pure_insts(func);
+    true
+}
+
 /// Re-reads a local in each block that uses an earlier block's `LoadLocal` of it, or a field
 /// address derived from one, when no path from that load to the use writes the local. A value
 /// crossing blocks otherwise goes through a scratch slot (a store and a reload), and per-block
@@ -1490,5 +2066,139 @@ mod tests {
             !rematerialize_cross_block_local_loads(&mut func),
             "must not rematerialize preheader LoadLocal into loop header that mutates the slot on its backedge"
         );
+    }
+
+    #[test]
+    fn issue577_coalesces_adjacent_const_offset_index_addrs_into_field_addrs() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "base".into(),
+                ty: u8t.clone(),
+                mutable: false,
+            }],
+            u8t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 0, global: 0 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 2,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 4,
+                        base: 0,
+                        index: 3,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 0,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 5,
+                        addr: 4,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 6,
+                        base: 0,
+                        index: 1,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 1,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 7,
+                        addr: 6,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 8,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 9,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 8,
+                        site_id: 2,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 10,
+                        base: 0,
+                        index: 9,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 2,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 11,
+                        addr: 10,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::BinOp {
+                        dst: 12,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 5,
+                        rhs: 7,
+                        site_id: 3,
+                    },
+                    IrInst::BinOp {
+                        dst: 13,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t,
+                        lhs: 12,
+                        rhs: 11,
+                        site_id: 4,
+                    },
+                ],
+                term: Terminator::Return(Some(13)),
+            }],
+            14,
+        );
+
+        assert!(coalesce_offset_index_addrs_with_policy(
+            &mut func, 127, true
+        ));
+        let idx_count = func.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::IndexAddr { .. }))
+            .count();
+        let field_count = func.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::FieldAddr { .. }))
+            .count();
+        assert_eq!(
+            idx_count, 1,
+            "3 offset IndexAddrs must coalesce to 1 base IndexAddr"
+        );
+        assert_eq!(field_count, 2, "offsets +1 and +2 must become FieldAddrs");
     }
 }

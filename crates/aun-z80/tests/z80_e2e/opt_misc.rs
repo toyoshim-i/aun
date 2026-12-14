@@ -2213,3 +2213,113 @@ pub fn main() -> u8 {
         u16::from_le_bytes([cpu.ram[0xE010], cpu.ram[0xE011]])
     );
 }
+
+#[test]
+fn z80_e2e_issue577_shares_base_addr_across_offset_array_accesses() {
+    let src = r#"
+const LNT_INFO: [u8; 32] = [
+    10u8, 20u8, 30u8, 0u8,
+    11u8, 21u8, 31u8, 0u8,
+    12u8, 22u8, 32u8, 0u8,
+    13u8, 23u8, 33u8, 0u8,
+    14u8, 24u8, 34u8, 0u8,
+    15u8, 25u8, 35u8, 0u8,
+    16u8, 26u8, 36u8, 0u8,
+    17u8, 27u8, 37u8, 0u8,
+];
+
+static mut G_SUM: u8 = 0u8;
+
+#[inline(never)]
+pub fn read_lnt_triple(idx: u8) -> u8 {
+    let base: u8 = idx << 2u8;
+    let f2: u8 = LNT_INFO[base +% 2u8];
+    let f0: u8 = LNT_INFO[base];
+    let f1: u8 = LNT_INFO[base +% 1u8];
+    f2 -% f0 +% f1
+}
+
+#[inline(never)]
+pub fn sum_stole_segs(off: u8) -> u8 {
+    let a: u8 = LNT_INFO[off];
+    let b: u8 = LNT_INFO[off +% 1u8];
+    let c: u8 = LNT_INFO[off +% 2u8];
+    G_SUM = a +% b +% c;
+    G_SUM
+}
+
+pub fn main() -> u8 {
+    // idx=0: 30 - 10 + 20 = 40
+    if read_lnt_triple(0u8) != 40u8 { return 1u8; }
+    // idx=3: 33 - 13 + 23 = 43
+    if read_lnt_triple(3u8) != 43u8 { return 2u8; }
+    // idx=7: 37 - 17 + 27 = 47
+    if read_lnt_triple(7u8) != 47u8 { return 3u8; }
+    if sum_stole_segs(4u8) != 63u8 { return 4u8; }
+    if sum_stole_segs(8u8) != 66u8 { return 5u8; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #577");
+    for goal in [aun_ir::OptGoal::Speed, aun_ir::OptGoal::Size] {
+        prog.opt_goal = goal;
+        let opts = CompileOptions {
+            check_bounds: false,
+            ..CompileOptions::default()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #577");
+
+        let extract = |name: &str| -> String {
+            let header = format!("{name}:");
+            let prefix = format!("{name}_");
+            out.asm_listing
+                .lines()
+                .skip_while(|l| l.trim() != header)
+                .skip(1)
+                .take_while(|l| {
+                    let t = l.trim();
+                    !t.ends_with(':') || t.starts_with(&prefix)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let lnt_body = extract("read_lnt_triple");
+        let seg_body = extract("sum_stole_segs");
+        // Both functions must share one base address into IX (and under Size the outliner may
+        // even share the base computation between the two functions, leaving 0 inline refs).
+        assert!(
+            lnt_body.contains("(ix + 2)") && lnt_body.contains("(ix + 1)"),
+            "issue #577 ({goal:?}): read_lnt_triple should use indexed displacements on shared base:\n{lnt_body}"
+        );
+        assert!(
+            lnt_body.matches("LNT_INFO").count() <= 1,
+            "issue #577 ({goal:?}): read_lnt_triple must compute &LNT_INFO[base] at most once:\n{lnt_body}"
+        );
+        assert!(
+            seg_body.matches("LNT_INFO").count() <= 1,
+            "issue #577 ({goal:?}): sum_stole_segs must compute &LNT_INFO[off] at most once:\n{seg_body}"
+        );
+        let total_lnt_refs = out
+            .asm_listing
+            .lines()
+            .filter(|l| l.contains("LNT_INFO") && !l.trim().ends_with(':'))
+            .count();
+        assert!(
+            total_lnt_refs <= 2,
+            "issue #577 ({goal:?}): expected <= 2 LNT_INFO address loads total (was 6), got {total_lnt_refs}:\n{}",
+            out.asm_listing
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #577 ({goal:?}) Z80 runtime failed at check {}:\nlnt:\n{lnt_body}\nseg:\n{seg_body}",
+            cpu.a
+        );
+    }
+}
