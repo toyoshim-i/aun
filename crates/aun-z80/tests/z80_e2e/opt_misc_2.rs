@@ -2012,3 +2012,75 @@ fn z80_e2e_issue562_div_rem_fusion_across_promoted_slots() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #562 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue563_const_struct_array_field_folding() {
+    let src = r#"
+        struct TargetDef {
+            x: i16,
+            y: i16,
+            flags: u8,
+        }
+
+        const S3_TIDX_HAND_L: u8 = 2u8;
+        const S3_TARGETS: [TargetDef; 4] = [
+            TargetDef { x: 10i16, y: 20i16, flags: 1u8 },
+            TargetDef { x: -30i16, y: 40i16, flags: 2u8 },
+            TargetDef { x: 0x1234i16, y: -0x0123i16, flags: 7u8 },
+            TargetDef { x: 50i16, y: 60i16, flags: 4u8 },
+        ];
+
+        static mut OUT_X: i16 = 0;
+        static mut OUT_Y: i16 = 0;
+
+        #[inline(never)]
+        fn apply_pull(x: i16, y: i16) {
+            OUT_X = x;
+            OUT_Y = y;
+        }
+
+        #[inline(never)]
+        pub fn apply_field_forces() -> u8 {
+            apply_pull(S3_TARGETS[S3_TIDX_HAND_L].x, S3_TARGETS[S3_TIDX_HAND_L].y);
+            S3_TARGETS[S3_TIDX_HAND_L].flags
+        }
+
+        pub fn main() -> u8 {
+            let f: u8 = apply_field_forces();
+            if f != 7u8 { return 1; }
+            if OUT_X != 0x1234i16 { return 2; }
+            if OUT_Y != -0x0123i16 { return 3; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #563");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #563");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "apply_field_forces:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("apply_field_forces_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !fn_asm.contains("S3_TARGETS"),
+        "issue #563: expected S3_TARGETS[const].field to constant-fold without ROM loads:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("0x1234"),
+        "issue #563: expected immediate 0x1234 in apply_field_forces:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #563 Z80 runtime failed at check {}", cpu.a);
+}

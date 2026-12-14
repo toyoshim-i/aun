@@ -855,6 +855,164 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
     changed
 }
 
+fn decode_int_le(bytes: &[u8], off: usize, it: IntType) -> Option<i64> {
+    match it {
+        IntType::U8 => bytes.get(off).map(|&b| i64::from(b)),
+        IntType::I8 => bytes.get(off).map(|&b| i64::from(b as i8)),
+        IntType::U16 => bytes
+            .get(off..off.checked_add(2)?)
+            .map(|s| i64::from(u16::from_le_bytes([s[0], s[1]]))),
+        IntType::I16 => bytes
+            .get(off..off.checked_add(2)?)
+            .map(|s| i64::from(i16::from_le_bytes([s[0], s[1]]))),
+        IntType::U32 => bytes
+            .get(off..off.checked_add(4)?)
+            .map(|s| i64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))),
+        IntType::I32 => bytes
+            .get(off..off.checked_add(4)?)
+            .map(|s| i64::from(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))),
+    }
+}
+
+/// Constant-folds non-volatile scalar `LoadPtr` reads from immutable ROM globals (`const`
+/// aggregates / struct arrays / nested arrays) when the element/field byte offset is statically
+/// known (#563).
+pub(crate) fn fold_const_rom_loads(program: &mut IrProgram, cfg: &OptConfig) -> bool {
+    let globals = &program.globals;
+    let mut any_changed = false;
+    for func in &mut program.functions {
+        if func.blocks.is_empty() {
+            continue;
+        }
+        let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    const_ints.insert(*dst, *val);
+                }
+            }
+        }
+        let mut rom_addr: HashMap<ValueId, (u32, usize)> = HashMap::new();
+        for _ in 0..8 {
+            let before = rom_addr.len();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::AddrGlobal { dst, global } => {
+                            if let Some(g) = globals.get(*global as usize)
+                                && g.in_rom
+                                && !g.mutable
+                                && !g.volatile
+                                && !g.is_extern
+                                && g.fixed_addr.is_none()
+                                && !g.init.is_empty()
+                            {
+                                rom_addr.insert(*dst, (*global, 0));
+                            }
+                        }
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } => {
+                            if let Some(&(gid, off)) = rom_addr.get(base)
+                                && let Some(noff) = off.checked_add(*byte_offset as usize)
+                            {
+                                rom_addr.insert(*dst, (gid, noff));
+                            }
+                        }
+                        IrInst::IndexAddr {
+                            dst,
+                            base,
+                            index,
+                            elem_size,
+                            len,
+                            ..
+                        } => {
+                            if let Some(&(gid, off)) = rom_addr.get(base)
+                                && let Some(&idx) = const_ints.get(index)
+                                && idx >= 0
+                                && (idx as u64) < u64::from(*len)
+                                && let Some(delta) = (idx as usize).checked_mul(*elem_size as usize)
+                                && let Some(noff) = off.checked_add(delta)
+                            {
+                                rom_addr.insert(*dst, (gid, noff));
+                            }
+                        }
+                        IrInst::Cast {
+                            dst,
+                            val,
+                            from_ty,
+                            to_ty,
+                        } if matches!(from_ty, IrType::Ref { .. })
+                            && matches!(to_ty, IrType::Ref { .. }) =>
+                        {
+                            if let Some(&ra) = rom_addr.get(val) {
+                                rom_addr.insert(*dst, ra);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if rom_addr.len() == before {
+                break;
+            }
+        }
+        if rom_addr.is_empty() {
+            continue;
+        }
+        let mut fn_changed = false;
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                let IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } = inst
+                else {
+                    continue;
+                };
+                let Some(&(gid, off)) = rom_addr.get(addr) else {
+                    continue;
+                };
+                let bytes = &globals[gid as usize].init;
+                let replacement = match ty {
+                    IrType::Int(it)
+                    | IrType::Fixed { base: it, .. }
+                    | IrType::Enum { repr: it, .. } => {
+                        decode_int_le(bytes, off, *it).map(|val| IrInst::ConstInt {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            val,
+                        })
+                    }
+                    IrType::Bool => bytes.get(off).map(|&b| IrInst::ConstBool {
+                        dst: *dst,
+                        val: b != 0,
+                    }),
+                    IrType::Handle(_) => bytes.get(off).map(|&b| IrInst::ConstInt {
+                        dst: *dst,
+                        ty: ty.clone(),
+                        val: i64::from(b),
+                    }),
+                    _ => None,
+                };
+                if let Some(new_inst) = replacement {
+                    *inst = new_inst;
+                    fn_changed = true;
+                }
+            }
+        }
+        if fn_changed {
+            run_cleanup_loop(func, cfg);
+            any_changed = true;
+        }
+    }
+    any_changed
+}
+
 #[cfg(test)]
 mod soundness_tests {
     use super::*;

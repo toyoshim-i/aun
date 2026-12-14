@@ -965,7 +965,7 @@ fn z80_e2e_issue152_secondary_overlay_origin_excludes_sibling_state_buffers() {
 
             on Play::Stage5A {
                 fn tick(&mut self) -> u8 {
-                    ANIM_PACK[0u16] = BIG_LUT[0u16];
+                    ANIM_PACK[0u16] = BIG_LUT[ANIM_PACK[1u16] as u16];
                     ANIM_PACK[0u16]
                 }
             }

@@ -421,13 +421,16 @@ pub fn optimize_program_with_cost_model(
     for func in &mut program.functions {
         optimize_function_with_config(func, cfg);
     }
+    fold_const_rom_loads(program, cfg);
     elide_bcd_operand_snapshots(program);
     optimize_bcd_chains(program);
     crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
+    fold_const_rom_loads(program, cfg);
     crate::specialize::specialize_call_contexts(program, cfg);
     if crate::tabulate::tabulate_pure_functions(program) > 0 {
         // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
         crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
+        fold_const_rom_loads(program, cfg);
     }
     if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
         for func in &mut program.functions {
