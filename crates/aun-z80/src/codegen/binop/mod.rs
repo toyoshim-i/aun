@@ -71,15 +71,31 @@ pub(super) fn count_fn_general_signed_i16_cmps(
             let is_hi_aligned = if let Some(&c) = consts.get(rhs) {
                 let c16 = c as i16;
                 match op {
-                    IrBinOp::Lt | IrBinOp::Ge => (c16 as u16) & 0x00FF == 0,
-                    IrBinOp::Le | IrBinOp::Gt => c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0,
+                    IrBinOp::Lt | IrBinOp::Ge => {
+                        (c16 as u16) & 0x00FF == 0
+                            || (c16 > i16::MIN
+                                && (c16 - 1) != 0
+                                && ((c16 - 1) as u16) & 0x00FF == 0)
+                    }
+                    IrBinOp::Le | IrBinOp::Gt => {
+                        (c16 != 0 && (c16 as u16) & 0x00FF == 0)
+                            || (c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0)
+                    }
                     _ => false,
                 }
             } else if let Some(&c) = consts.get(lhs) {
                 let c16 = c as i16;
                 match op {
-                    IrBinOp::Gt | IrBinOp::Le => (c16 as u16) & 0x00FF == 0,
-                    IrBinOp::Ge | IrBinOp::Lt => c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0,
+                    IrBinOp::Gt | IrBinOp::Le => {
+                        (c16 as u16) & 0x00FF == 0
+                            || (c16 > i16::MIN
+                                && (c16 - 1) != 0
+                                && ((c16 - 1) as u16) & 0x00FF == 0)
+                    }
+                    IrBinOp::Ge | IrBinOp::Lt => {
+                        (c16 != 0 && (c16 as u16) & 0x00FF == 0)
+                            || (c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0)
+                    }
                     _ => false,
                 }
             } else {
@@ -2013,15 +2029,14 @@ impl<'a> EmitCtx<'a> {
             }
             2 => {
                 if signed && ordered {
-                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
-                    if !use_helper
-                        && let Some((var_v, want_gt, h_k)) =
-                            self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
+                    if let Some((var_v, want_gt, h_k)) =
+                        self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
                     {
                         self.emit_signed_i16_lo0_gt_flags(var_v, h_k);
                         emit_branch_cc(if want_gt { "c" } else { "nc" }, self.asm);
                         return;
                     }
+                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
                     let (sa, sb, want_lt) = match op {
                         IrBinOp::Lt => (lhs, rhs, true),
                         IrBinOp::Ge => (lhs, rhs, false),

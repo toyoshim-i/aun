@@ -2284,3 +2284,62 @@ fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
     }
     assert_eq!(cpu2.a, 25, "issue #546 part 2 runtime sum mismatch");
 }
+
+#[test]
+fn z80_e2e_issue565_clamp_spring_d_branchless_lo0_cmp() {
+    // Issue #565: non-#[hot] / Size-mode `d > 1024i16` (`0x0400 < d`) and `d <= 1024i16`
+    // must use the 9-byte branchless `lo == 0` sequence instead of calling `__aun_cmp_s16`.
+    let src = r#"
+        const I16_MIN: i16 = -32767i16 -% 1i16;
+
+        #[inline(never)]
+        pub fn stage_common_clamp_spring_d(d: i16) -> i16 {
+            if d > 1024i16 {
+                1024i16
+            } else if d < -1024i16 {
+                -1024i16
+            } else {
+                d
+            }
+        }
+
+        const INPUTS: [i16; 9] = [
+            I16_MIN, -1025i16, -1024i16, -1023i16, 0i16, 1023i16, 1024i16, 1025i16, 32767i16,
+        ];
+        const EXPECTED: [i16; 9] = [
+            -1024i16, -1024i16, -1024i16, -1023i16, 0i16, 1023i16, 1024i16, 1024i16, 1024i16,
+        ];
+
+        pub fn main() -> u8 {
+            for i in 0u8..9u8 {
+                if stage_common_clamp_spring_d(INPUTS[i]) != EXPECTED[i] {
+                    return i +% 1u8;
+                }
+            }
+            0u8
+        }
+    "#;
+    for (label, goal, opts) in [
+        ("size", aun_ir::OptGoal::Size, CompileOptions::default()),
+        ("speed", aun_ir::OptGoal::Speed, CompileOptions::release()),
+    ] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #565");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #565");
+        assert!(
+            !out.asm_listing.contains("call __aun_cmp_s16") && out.asm_listing.contains("sbc a, h"),
+            "issue #565 ({label}): stage_common_clamp_spring_d must not call __aun_cmp_s16:\n{}",
+            out.asm_listing
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #565 ({label}) Z80 runtime failed at case {}",
+            cpu.a
+        );
+    }
+}

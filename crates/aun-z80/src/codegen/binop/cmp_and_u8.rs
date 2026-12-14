@@ -356,15 +356,14 @@ impl<'a> EmitCtx<'a> {
             }
             2 => {
                 if signed && ordered {
-                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
-                    if !use_helper
-                        && let Some((var_v, want_gt, h_k)) =
-                            self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
+                    if let Some((var_v, want_gt, h_k)) =
+                        self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
                     {
                         self.emit_signed_i16_lo0_gt_flags(var_v, h_k);
                         self.emit_bool_from_cc(if want_gt { "c" } else { "nc" }, dst);
                         return;
                     }
+                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
                     let (sa, sb, want_lt) = match op {
                         IrBinOp::Lt => (lhs, rhs, true),
                         IrBinOp::Ge => (lhs, rhs, false),
