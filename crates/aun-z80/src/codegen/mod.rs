@@ -403,6 +403,7 @@ pub(super) struct EmitCtx<'a> {
     pub fused_divrem_partner: &'a HashMap<ValueId, (IrBinOp, ValueId)>,
     pub fused_mul16_32_cast: &'a HashMap<ValueId, (ValueId, u16)>,
     pub fused_bitor_zero_leaves: &'a HashMap<ValueId, Vec<ValueId>>,
+    pub fused_sign_diff_cmp: &'a HashMap<ValueId, (ValueId, ValueId, bool)>,
     pub u8_bound_vals: &'a HashSet<ValueId>,
     pub u16_bound_vals: &'a HashSet<ValueId>,
     pub i16_bound_vals: &'a HashSet<ValueId>,

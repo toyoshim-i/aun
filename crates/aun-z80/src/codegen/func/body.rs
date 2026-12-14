@@ -336,7 +336,7 @@ impl<'a> EmitCtx<'a> {
                 && *dst == cond
                 && fused_cmp_dsts.contains(dst)
             {
-                Some((*op, ty.clone(), *lhs, *rhs, then_bb, else_bb))
+                Some((*dst, *op, ty.clone(), *lhs, *rhs, then_bb, else_bb))
             } else {
                 None
             };
@@ -450,9 +450,10 @@ impl<'a> EmitCtx<'a> {
                 continue;
             }
 
-            if let Some((op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
+            if let Some((dst, op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
                 self.emit_fused_cmp_branch(
                     fname,
+                    dst,
                     op,
                     &ty,
                     lhs,

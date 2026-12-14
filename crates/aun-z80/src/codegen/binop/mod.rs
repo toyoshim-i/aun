@@ -1116,6 +1116,101 @@ impl<'a> EmitCtx<'a> {
         self.clear_hl_tracking();
     }
 
+    /// Lowers `A == 0` (`want_zero = true`) or `A != 0` (`want_zero = false`) into a branchless
+    /// 5-byte `0/1` boolean in `A` and stores it to `dst` (#548):
+    /// - `A == 0`: `cp 0x01; ld a, 0x00; rla` (`0 - 1` borrows -> `CF = 1`)
+    /// - `A != 0`: `add a, 0xFF; ld a, 0x00; rla` (`1..=255 + 0xFF` carries -> `CF = 1`)
+    pub(super) fn emit_a_zero_bool(&mut self, want_zero: bool, dst: ValueId) {
+        if want_zero {
+            emit_inst!(self.asm, Cp, b::imm(1)).unwrap();
+        } else {
+            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(0xFF)).unwrap();
+        }
+        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+        emit_inst!(self.asm, Rla).unwrap();
+        self.emit_store_dst_a(dst);
+    }
+
+    fn emit_load_i16_hi_byte_to_a(&mut self, var_v: ValueId) {
+        if let Some(&cv) = self.const_vals.get(&var_v) {
+            let hb = ((cv as u16) >> 8) as u8;
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hb)).unwrap();
+        } else if self.hl_val == Some(var_v) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
+            && let Some(hi_d) = disp.checked_add(1)
+        {
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+            )
+            .unwrap();
+        } else if !self.const_addrs.contains_key(&var_v)
+            && !self.rom_addrs.contains_key(&var_v)
+            && !self.ix_addrs.contains_key(&var_v)
+            && !self.iy_addrs.contains_key(&var_v)
+            && !self.outer_ix_addrs.contains_key(&var_v)
+        {
+            let hi_mem = self.fmt_val_addr_mem(var_v, 1);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_mem)).unwrap();
+        } else {
+            self.emit_load_hl_from(var_v);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+        }
+    }
+
+    /// Sets `CF = 1` iff signed 16-bit `d0` and `d1` have opposite signs (`(hi(d0) ^ hi(d1)) & 0x80 != 0`) (#548).
+    pub(super) fn emit_signed_i16_sign_diff_flags(&mut self, d0: ValueId, d1: ValueId) {
+        let is_direct_xor = |v: ValueId| {
+            self.const_vals.contains_key(&v)
+                || matches!(self.val_in_reg.get(&v), Some(RegLoc::BC | RegLoc::DE))
+                || self
+                    .ix_val_loads
+                    .get(&v)
+                    .is_some_and(|&(d, _)| d.checked_add(1).is_some())
+        };
+        let (a_v, b_v) = if !is_direct_xor(d1) && is_direct_xor(d0) {
+            (d1, d0)
+        } else {
+            (d0, d1)
+        };
+        if let Some(&cv) = self.const_vals.get(&b_v) {
+            let hb = ((cv as u16) >> 8) as u8;
+            self.emit_load_i16_hi_byte_to_a(a_v);
+            if (hb & 0x80) != 0 {
+                emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+            }
+        } else if self.val_in_reg.get(&b_v) == Some(&RegLoc::BC) {
+            self.emit_load_i16_hi_byte_to_a(a_v);
+            emit_inst!(self.asm, Xor, b::r8(Reg8::B)).unwrap();
+        } else if self.val_in_reg.get(&b_v) == Some(&RegLoc::DE) {
+            self.emit_load_i16_hi_byte_to_a(a_v);
+            emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
+        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_v)
+            && let Some(hi_d) = disp.checked_add(1)
+        {
+            self.emit_load_i16_hi_byte_to_a(a_v);
+            emit_inst!(
+                self.asm,
+                Xor,
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+            )
+            .unwrap();
+        } else {
+            self.emit_load_i16_hi_byte_to_a(b_v);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+            self.emit_load_i16_hi_byte_to_a(a_v);
+            emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
+        }
+        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    }
+
     fn emit_bool_from_cc(&mut self, cc: &str, dst: ValueId) {
         match cc {
             "c" => {
@@ -1424,9 +1519,11 @@ impl<'a> EmitCtx<'a> {
         emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_cmp_branch(
         &mut self,
         fname: &str,
+        dst: ValueId,
         op: IrBinOp,
         ty: &IrType,
         lhs: ValueId,
@@ -1459,6 +1556,13 @@ impl<'a> EmitCtx<'a> {
                 }
             }
         };
+
+        // Fast idiom 0: fused signed 16-bit sign-difference branch `(d0 < 0) != (d1 < 0)` (#548).
+        if let Some(&(d0, d1, want_diff)) = self.fused_sign_diff_cmp.get(&dst) {
+            self.emit_signed_i16_sign_diff_flags(d0, d1);
+            emit_branch_cc(if want_diff { "c" } else { "nc" }, self.asm);
+            return;
+        }
 
         // Fast idiom 1: signed 16-bit comparisons against `0` (`bit 7, h` / `ld a, h; or l`)
         if sz == 2 && signed {

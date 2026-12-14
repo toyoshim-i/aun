@@ -1371,3 +1371,107 @@ fn issue504_lifecycle_kernel_keeps_outer_countdown_init() {
     cpu.call(&mut hal, out.symbols["bench"], 0, 10_000_000);
     assert_eq!(cpu.hl(), 56710);
 }
+
+/// #548: fused `(d0 < 0) != (d1 < 0)` sign-difference test, branchless 0/1 lowering for
+/// zero / byte-equality / unsigned-range bools, and bool materialization + branch fusion.
+#[test]
+fn z80_e2e_issue548_sign_diff_branchless_bool_and_branch_fusion() {
+    let src = r#"
+        #[inline(never)]
+        fn opp_sign_branch(d0: i16, d1: i16) -> u8 {
+            if (d0 < 0) != (d1 < 0) {
+                return 1;
+            }
+            0
+        }
+
+        #[inline(never)]
+        fn same_sign_bool(d0: i16, d1: i16) -> u8 {
+            let b: bool = (d0 < 0) == (d1 < 0);
+            if b { 1 } else { 0 }
+        }
+
+        #[inline(never)]
+        fn branchless_u8_bools(x: u8) -> u8 {
+            let a: bool = x == 0;
+            let b: bool = x != 0;
+            let c: bool = x == 5;
+            let d: bool = x > 10;
+            (a as u8) + ((b as u8) << 1) + ((c as u8) << 2) + ((d as u8) << 3)
+        }
+
+        #[inline(never)]
+        fn branchless_u16_zero(w: u16) -> u8 {
+            let z: bool = w == 0;
+            let nz: bool = w != 0;
+            (z as u8) + ((nz as u8) << 1)
+        }
+
+        pub fn main() -> u8 {
+            if opp_sign_branch(10, 20) != 0 { return 1; }
+            if opp_sign_branch(-10, -20) != 0 { return 2; }
+            if opp_sign_branch(-1, 0) != 1 { return 3; }
+            if opp_sign_branch(0, -1) != 1 { return 4; }
+            if opp_sign_branch(-32767 - 1, 32767) != 1 { return 5; }
+            if same_sign_bool(-5, -1) != 1 { return 6; }
+            if same_sign_bool(-5, 0) != 0 { return 7; }
+            if same_sign_bool(0, 100) != 1 { return 8; }
+            if branchless_u8_bools(0) != 0x01 { return 9; }
+            if branchless_u8_bools(1) != 0x02 { return 10; }
+            if branchless_u8_bools(5) != 0x06 { return 11; }
+            if branchless_u8_bools(10) != 0x02 { return 12; }
+            if branchless_u8_bools(11) != 0x0A { return 13; }
+            if branchless_u8_bools(255) != 0x0A { return 14; }
+            if branchless_u16_zero(0) != 0x01 { return 15; }
+            if branchless_u16_zero(1) != 0x02 { return 16; }
+            if branchless_u16_zero(0x0100) != 0x02 { return 17; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #548");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #548");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let opp_asm = slice_fn("opp_sign_branch");
+    assert!(
+        opp_asm.contains("xor ") && opp_asm.contains("add a, a"),
+        "expected fused high-byte xor + add a, a in opp_sign_branch:\n{opp_asm}"
+    );
+    assert!(
+        !opp_asm.contains("_cmp_"),
+        "expected no bool materialization label in opp_sign_branch:\n{opp_asm}"
+    );
+
+    let u8_asm = slice_fn("branchless_u8_bools");
+    assert!(
+        u8_asm.contains("rla") && !u8_asm.contains("_cmp_"),
+        "expected branchless rla lowering without _cmp_ labels in branchless_u8_bools:\n{u8_asm}"
+    );
+
+    let u16_asm = slice_fn("branchless_u16_zero");
+    assert!(
+        u16_asm.contains("rla") && !u16_asm.contains("_cmp_"),
+        "expected branchless rla lowering without _cmp_ labels in branchless_u16_zero:\n{u16_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #548 Z80 runtime failed at check {}", cpu.a);
+}

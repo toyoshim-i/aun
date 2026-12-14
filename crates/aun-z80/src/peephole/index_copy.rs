@@ -1,7 +1,7 @@
 use super::{
     LineBuffer, LirLine, LirRegion, RuleKind, is_intra_fn_label, next_non_comment, rule_view,
 };
-use crate::lir::{ControlFlow, FlagSet, IndexReg, LirInst, LirItem, Reg16, RegSet};
+use crate::lir::{ControlFlow, FlagSet, IndexReg, LirInst, LirItem, Reg8, Reg16, RegSet};
 use std::collections::{HashMap, HashSet};
 
 /// Eliminates redundant `push iy; pop ix` (or `push ix; pop iy`) register copies when
@@ -406,15 +406,17 @@ fn is_dead_at(
     reg_mask: RegSet,
     flag_mask: FlagSet,
 ) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
+    let mut visited: HashSet<(usize, u16, u8)> = HashSet::new();
     let mut work: Vec<(usize, RegSet, FlagSet)> = vec![(from_idx, reg_mask, flag_mask)];
     while let Some((mut cur, mut rem_regs, mut rem_flags)) = work.pop() {
         while cur < end {
             if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
                 break;
             }
-            if !visited.insert(cur) {
-                // Conservatively treat revisited loop/join with remaining live requirements as live.
+            if !visited.insert((cur, rem_regs.bits(), rem_flags.bits())) {
+                break;
+            }
+            if visited.len() > 512 {
                 return false;
             }
             match &kinds[cur] {
@@ -442,7 +444,16 @@ fn is_dead_at(
                         ) {
                             return false;
                         }
-                        if eff.reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
+                        // `xor a` / `sub a` unconditionally zero `A` without depending on its input value.
+                        let eff_reads = if matches!(mnemonic.as_str(), "xor" | "sub")
+                            && ops.len() == 1
+                            && ops[0].eq_ignore_ascii_case("a")
+                        {
+                            eff.reads.without(RegSet::r8(Reg8::A))
+                        } else {
+                            eff.reads
+                        };
+                        if eff_reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
                             return false;
                         }
                         rem_regs = rem_regs.without(eff.writes);
@@ -454,8 +465,26 @@ fn is_dead_at(
                         return false;
                     }
                     match mnemonic.as_str() {
-                        "ret" | "reti" | "retn" | "halt" => {
-                            // Flags are never returned by Aun Z80 ABI; registers may be return values.
+                        "ret" => {
+                            // Flags are never returned by Aun Z80 ABI; respect `live` annotations on `ret`.
+                            let live_set = lines[cur].annotations.live.as_ref().map(|regs| {
+                                regs.iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
+                            });
+                            let reg_live = match live_set {
+                                Some(ls) => ls.intersects(rem_regs),
+                                None => rem_regs != RegSet::NONE,
+                            };
+                            if reg_live {
+                                return false;
+                            }
+                            if ops.is_empty() {
+                                break;
+                            }
+                            cur += 1;
+                            continue;
+                        }
+                        "reti" | "retn" | "halt" => {
                             if rem_regs != RegSet::NONE {
                                 return false;
                             }
@@ -494,11 +523,7 @@ fn is_dead_at(
     true
 }
 
-/// Rewrites reloads of a spilled pointer (`ld hl, (M); ld de, #k; add hl, de; ...`) to indexed
-/// `(ix + k)` / `(iy + k)` accesses whenever `IX` / `IY` is proven on all incoming CFG paths to
-/// still hold the exact pointer value stored in `M` (#547).
-pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, bool) {
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+fn collect_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
     let mut fn_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;
@@ -535,6 +560,15 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
     if cur_start < lines.len() {
         fn_spans.push((cur_start, lines.len()));
     }
+    fn_spans
+}
+
+/// Rewrites reloads of a spilled pointer (`ld hl, (M); ld de, #k; add hl, de; ...`) to indexed
+/// `(ix + k)` / `(iy + k)` accesses whenever `IX` / `IY` is proven on all incoming CFG paths to
+/// still hold the exact pointer value stored in `M` (#547).
+pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
 
     let mut out = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -994,6 +1028,396 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
     (out, changed)
 }
 
+fn invert_cond_str(cc: &str) -> Option<&'static str> {
+    match cc.to_ascii_lowercase().as_str() {
+        "z" => Some("nz"),
+        "nz" => Some("z"),
+        "c" => Some("nc"),
+        "nc" => Some("c"),
+        "pe" => Some("po"),
+        "po" => Some("pe"),
+        "p" => Some("m"),
+        "m" => Some("p"),
+        _ => None,
+    }
+}
+
+fn canonical_cond_str(cc: &str) -> Option<&'static str> {
+    match cc.to_ascii_lowercase().as_str() {
+        "z" => Some("z"),
+        "nz" => Some("nz"),
+        "c" => Some("c"),
+        "nc" => Some("nc"),
+        "pe" => Some("pe"),
+        "po" => Some("po"),
+        "p" => Some("p"),
+        "m" => Some("m"),
+        _ => None,
+    }
+}
+
+fn parse_gp_reg8(s: &str) -> Option<Reg8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "b" => Some(Reg8::B),
+        "c" => Some(Reg8::C),
+        "d" => Some(Reg8::D),
+        "e" => Some(Reg8::E),
+        "h" => Some(Reg8::H),
+        "l" => Some(Reg8::L),
+        _ => None,
+    }
+}
+
+/// Fuses materialized 0/1 boolean sequences immediately followed by `or a; jr|jp z|nz, tgt`
+/// back into a direct conditional branch whenever `A` (and any optional single-register copy)
+/// and flags are dead along both successor paths (#548):
+/// - Form A: `ld a, 1; jr|jp <cc>, L; xor a; L: [ld r, a]; or a; jr|jp z|nz, tgt`
+/// - Form B: `[ccf]; ld a, 0; rla; [ld r, a]; or a; jr|jp z|nz, tgt` (with `cp 1` / `add a, 0xFF` simplification)
+pub(super) fn fuse_bool_materialization_branches(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        let mut label_refs: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            match kind {
+                RuleKind::Label(lbl) => {
+                    label_pos.insert(lbl.as_str(), start + idx);
+                }
+                RuleKind::Inst { ops, .. } => {
+                    for op in ops {
+                        *label_refs.entry(op.as_str()).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let next_non_comment = |mut p: usize| -> Option<usize> {
+            while p < end {
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => {
+                        if lines[p].is_barrier() {
+                            return None;
+                        }
+                        p += 1;
+                    }
+                    _ => return Some(p),
+                }
+            }
+            None
+        };
+        let prev_non_comment = |mut p: usize| -> Option<usize> {
+            while p > start {
+                p -= 1;
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => {
+                        if lines[p].is_barrier() {
+                            return None;
+                        }
+                    }
+                    RuleKind::Inst { .. } => return Some(p),
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let is_ld_a_imm = |i: usize, want: u16| -> bool {
+            matches!(&kinds[i], RuleKind::Inst { mnemonic, ops, .. }
+                if mnemonic == "ld" && ops.len() == 2 && ops[0].eq_ignore_ascii_case("a")
+                && parse_u16_imm(&ops[1]) == Some(want))
+        };
+        let is_or_a = |i: usize| -> bool {
+            matches!(&kinds[i], RuleKind::Inst { mnemonic, ops, .. }
+                if mnemonic == "or" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a"))
+        };
+        let is_xor_a = |i: usize| -> bool {
+            matches!(&kinds[i], RuleKind::Inst { mnemonic, ops, .. }
+                if mnemonic == "xor" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a"))
+        };
+        let is_op0 = |i: usize, m: &str| -> bool {
+            matches!(&kinds[i], RuleKind::Inst { mnemonic, ops, .. }
+                if mnemonic == m && ops.is_empty())
+        };
+        struct TailBranch<'a> {
+            or_idx: usize,
+            br_idx: usize,
+            dst_reg: Option<Reg8>,
+            br_mnem: &'a str,
+            br_cc: &'a str,
+            tgt: &'a str,
+        }
+        let match_tail_branch = |start_after: usize| -> Option<TailBranch<'_>> {
+            let mut cur = next_non_comment(start_after)?;
+            let mut dst_reg: Option<Reg8> = None;
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[cur]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && ops[1].eq_ignore_ascii_case("a")
+                && let Some(r) = parse_gp_reg8(&ops[0])
+            {
+                dst_reg = Some(r);
+                cur = next_non_comment(cur + 1)?;
+            }
+            if !is_or_a(cur) {
+                return None;
+            }
+            let or_idx = cur;
+            let br_idx = next_non_comment(or_idx + 1)?;
+            let RuleKind::Inst { mnemonic, ops, .. } = &kinds[br_idx] else {
+                return None;
+            };
+            if !matches!(mnemonic.as_str(), "jr" | "jp") || ops.len() != 2 {
+                return None;
+            }
+            let br_cc = ops[0].as_str();
+            if !br_cc.eq_ignore_ascii_case("z") && !br_cc.eq_ignore_ascii_case("nz") {
+                return None;
+            }
+            let tgt = ops[1].as_str();
+            if !label_pos.contains_key(tgt) {
+                return None;
+            }
+            Some(TailBranch {
+                or_idx,
+                br_idx,
+                dst_reg,
+                br_mnem: mnemonic.as_str(),
+                br_cc,
+                tgt,
+            })
+        };
+
+        let mut replace_spans: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
+        let mut idx = start;
+        let mut in_asm = false;
+        while idx < end {
+            if lines[idx].annotations.region == Some(LirRegion::AsmBegin) {
+                in_asm = true;
+                idx += 1;
+                continue;
+            }
+            if lines[idx].annotations.region == Some(LirRegion::AsmEnd) {
+                in_asm = false;
+                idx += 1;
+                continue;
+            }
+            if in_asm {
+                idx += 1;
+                continue;
+            }
+
+            // Form A: `ld a, 1; jr|jp <cc>, L; xor a; L: [ld r, a]; or a; jr|jp z|nz, tgt`
+            if is_ld_a_imm(idx, 1)
+                && let Some(j_idx) = next_non_comment(idx + 1)
+                && let RuleKind::Inst {
+                    mnemonic: j_mnem,
+                    ops: j_ops,
+                    ..
+                } = &kinds[j_idx]
+                && matches!(j_mnem.as_str(), "jr" | "jp")
+                && j_ops.len() == 2
+                && let Some(cc) = canonical_cond_str(&j_ops[0])
+                && let Some(xor_idx) = next_non_comment(j_idx + 1)
+                && is_xor_a(xor_idx)
+                && let Some(lbl_idx) = next_non_comment(xor_idx + 1)
+                && let RuleKind::Label(lbl) = &kinds[lbl_idx]
+                && lbl.as_str() == j_ops[1].as_str()
+                && label_refs.get(lbl.as_str()).copied() == Some(1)
+                && let Some(TailBranch {
+                    or_idx,
+                    br_idx,
+                    dst_reg,
+                    br_mnem,
+                    br_cc,
+                    tgt,
+                }) = match_tail_branch(lbl_idx + 1)
+            {
+                let tgt_pos = label_pos[tgt];
+                let fall_pos = br_idx + 1;
+                let need_regs =
+                    dst_reg.map_or(RegSet::r8(Reg8::A), |r| RegSet::r8(Reg8::A) | RegSet::r8(r));
+                let eff_cc = if br_cc.eq_ignore_ascii_case("nz") {
+                    Some(cc)
+                } else {
+                    invert_cond_str(cc)
+                };
+                if let Some(eff_cc) = eff_cc
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        tgt_pos,
+                        need_regs,
+                        FlagSet::ALL,
+                    )
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        fall_pos,
+                        need_regs,
+                        FlagSet::ALL,
+                    )
+                {
+                    let out_mnem = if br_mnem == "jr" && matches!(eff_cc, "pe" | "po" | "p" | "m") {
+                        "jp"
+                    } else {
+                        br_mnem
+                    };
+                    let text = format!("    {out_mnem} {eff_cc}, {tgt}");
+                    let parsed = LirLine::parse_legacy_lines(&[text]);
+                    if parsed.len() == 1
+                        && !matches!(parsed[0].item, LirItem::Inst(LirInst::Raw(_)))
+                    {
+                        replace_spans.insert(idx, (br_idx + 1, parsed));
+                        changed = true;
+                        idx = br_idx + 1;
+                        continue;
+                    }
+                } else if cc == "nz"
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        tgt_pos,
+                        RegSet::NONE,
+                        FlagSet::ALL,
+                    )
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        fall_pos,
+                        RegSet::NONE,
+                        FlagSet::ALL,
+                    )
+                {
+                    // `jr nz, L` leaves Z=0, `xor a` leaves Z=1, and `ld r, a` preserves Z;
+                    // drop the redundant `or a` before `jr|jp z|nz, tgt`.
+                    replace_spans.insert(or_idx, (or_idx + 1, Vec::new()));
+                    changed = true;
+                    idx = br_idx + 1;
+                    continue;
+                }
+            }
+
+            // Form B: `[ccf]; ld a, 0; rla; [ld r, a]; or a; jr|jp z|nz, tgt`
+            let form_b = if is_op0(idx, "ccf") {
+                next_non_comment(idx + 1)
+                    .filter(|&ld0| is_ld_a_imm(ld0, 0))
+                    .map(|ld0| (true, ld0))
+            } else if is_ld_a_imm(idx, 0) {
+                Some((false, idx))
+            } else {
+                None
+            };
+            if let Some((has_ccf, ld0_idx)) = form_b
+                && let Some(rla_idx) = next_non_comment(ld0_idx + 1)
+                && is_op0(rla_idx, "rla")
+                && let Some(TailBranch {
+                    br_idx,
+                    dst_reg,
+                    br_mnem,
+                    br_cc,
+                    tgt,
+                    ..
+                }) = match_tail_branch(rla_idx + 1)
+            {
+                let tgt_pos = label_pos[tgt];
+                let fall_pos = br_idx + 1;
+                let need_regs =
+                    dst_reg.map_or(RegSet::r8(Reg8::A), |r| RegSet::r8(Reg8::A) | RegSet::r8(r));
+                if is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    tgt_pos,
+                    need_regs,
+                    FlagSet::ALL,
+                ) && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    fall_pos,
+                    need_regs,
+                    FlagSet::ALL,
+                ) {
+                    let want_c = br_cc.eq_ignore_ascii_case("nz") ^ has_ccf;
+                    let eff_cc = if want_c { "c" } else { "nc" };
+                    let mut span_start = idx;
+                    let mut repl_texts = vec![format!("    {br_mnem} {eff_cc}, {tgt}")];
+                    // If preceded by `cp 0x01` or `add a, 0xFF` (from branchless zero-bool lowering),
+                    // fold the pair into the shorter 1-byte `or a; jr|jp z|nz, tgt`.
+                    if !has_ccf
+                        && let Some(prev_idx) = prev_non_comment(idx)
+                        && !replace_spans.contains_key(&prev_idx)
+                        && let RuleKind::Inst { mnemonic, ops, .. } = &kinds[prev_idx]
+                    {
+                        if mnemonic == "cp" && ops.len() == 1 && parse_u16_imm(&ops[0]) == Some(1) {
+                            let z_cc = if want_c { "z" } else { "nz" };
+                            span_start = prev_idx;
+                            repl_texts = vec![
+                                "    or a".to_string(),
+                                format!("    {br_mnem} {z_cc}, {tgt}"),
+                            ];
+                        } else if mnemonic == "add"
+                            && ops.len() == 2
+                            && ops[0].eq_ignore_ascii_case("a")
+                            && parse_u16_imm(&ops[1]) == Some(0xFF)
+                        {
+                            let z_cc = if want_c { "nz" } else { "z" };
+                            span_start = prev_idx;
+                            repl_texts = vec![
+                                "    or a".to_string(),
+                                format!("    {br_mnem} {z_cc}, {tgt}"),
+                            ];
+                        }
+                    }
+                    let parsed = LirLine::parse_legacy_lines(&repl_texts);
+                    if parsed.len() == repl_texts.len()
+                        && parsed
+                            .iter()
+                            .all(|l| !matches!(l.item, LirItem::Inst(LirInst::Raw(_))))
+                    {
+                        replace_spans.insert(span_start, (br_idx + 1, parsed));
+                        changed = true;
+                        idx = br_idx + 1;
+                        continue;
+                    }
+                }
+            }
+
+            idx += 1;
+        }
+
+        let mut idx = start;
+        while idx < end {
+            if let Some((after_idx, repl)) = replace_spans.remove(&idx) {
+                for l in repl {
+                    out.push(l);
+                }
+                idx = after_idx;
+            } else {
+                out.push(lines[idx].clone());
+                idx += 1;
+            }
+        }
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1427,81 @@ mod tests {
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let (out, _) = rewrite_live_ix_ram_reloads(&lines);
         out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+    }
+
+    fn run_fuse_bool(asm: &str) -> String {
+        let lines =
+            LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
+        let (out, _) = fuse_bool_materialization_branches(&lines);
+        out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn issue548_fuses_branching_bool_materialization_into_direct_branch() {
+        let src = "\
+f_test:
+    or a
+    ld a, 0x01
+    jr nz, f_test_cmp_0
+    xor a
+f_test_cmp_0:
+    or a
+    jr z, f_test_bb2
+    ld a, 0x05
+    ret ; live: a
+f_test_bb2:
+    xor a
+    ret ; live: a";
+        let got = run_fuse_bool(src);
+        assert!(
+            got.contains("jr z, f_test_bb2"),
+            "expected direct branch:\n{got}"
+        );
+        assert!(
+            !got.contains("f_test_cmp_0"),
+            "dead bool label should be eliminated:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue548_fuses_rla_zero_bool_with_cp1_into_or_a_branch() {
+        let src = "\
+f_test:
+    cp 0x01
+    ld a, 0x00
+    rla
+    or a
+    jr z, f_test_bb2
+    ld a, 0x01
+    ret ; live: a
+f_test_bb2:
+    ld a, 0x02
+    ret ; live: a";
+        let got = run_fuse_bool(src);
+        assert!(
+            got.contains("or a\n    jr nz, f_test_bb2"),
+            "expected cp 1 + rla + jr z to fold to or a; jr nz:\n{got}"
+        );
+        assert!(!got.contains("rla"), "rla should be fused away:\n{got}");
+    }
+
+    #[test]
+    fn issue548_preserves_bool_when_a_is_live_after_branch() {
+        let src = "\
+f_keep:
+    cp 0x01
+    ld a, 0x00
+    rla
+    or a
+    jr z, f_keep_bb2
+    ret ; live: a
+f_keep_bb2:
+    ret ; live: a";
+        let got = run_fuse_bool(src);
+        assert!(
+            got.contains("rla"),
+            "must preserve bool materialization when A is live at ret:\n{got}"
+        );
     }
 
     #[test]

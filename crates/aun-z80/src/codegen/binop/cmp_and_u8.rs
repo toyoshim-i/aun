@@ -48,29 +48,32 @@ impl<'a> EmitCtx<'a> {
         lhs: ValueId,
         rhs: ValueId,
     ) {
-        let done = self.fresh_label("cmp");
-        let sz = self.program.type_size(ty);
-        // Fast idioms for comparisons against 0 / constants (0 scratch spills!)
-        if sz == 1
-            && self.const_vals.get(&rhs) == Some(&0)
-            && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
-                || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
-        {
-            self.emit_load_a_from(lhs);
-            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-            let cc = match op {
-                IrBinOp::Eq | IrBinOp::Le => "z",
-                IrBinOp::Ne | IrBinOp::Gt => "nz",
-                _ => unreachable!(),
-            };
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-            emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
-            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-            self.asm
-                .emit_item(crate::lir::LirItem::Label(done.to_string()))
-                .unwrap();
-            self.emit_store_dst_a(dst);
+        if let Some(&(d0, d1, want_diff)) = self.fused_sign_diff_cmp.get(&dst) {
+            self.emit_signed_i16_sign_diff_flags(d0, d1);
+            self.emit_bool_from_cc(if want_diff { "c" } else { "nc" }, dst);
             return;
+        }
+        let sz = self.program.type_size(ty);
+        // Fast idioms for comparisons against 0 / constants (0 scratch spills, branchless #548!)
+        if sz == 1 {
+            let zero_target = if self.const_vals.get(&rhs) == Some(&0)
+                && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                    || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
+            {
+                Some((lhs, matches!(op, IrBinOp::Eq | IrBinOp::Le)))
+            } else if self.const_vals.get(&lhs) == Some(&0)
+                && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                    || (!signed && matches!(op, IrBinOp::Lt | IrBinOp::Ge)))
+            {
+                Some((rhs, matches!(op, IrBinOp::Eq | IrBinOp::Ge)))
+            } else {
+                None
+            };
+            if let Some((var_v, want_zero)) = zero_target {
+                self.emit_load_a_from(var_v);
+                self.emit_a_zero_bool(want_zero, dst);
+                return;
+            }
         }
         if sz == 2 && signed {
             let zero_cmp = if self.const_vals.get(&rhs) == Some(&0) {
@@ -103,6 +106,7 @@ impl<'a> EmitCtx<'a> {
                         return;
                     }
                     IrBinOp::Gt => {
+                        let done = self.fresh_label("cmp");
                         self.emit_load_hl_from(var_v);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
                         emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
@@ -120,6 +124,7 @@ impl<'a> EmitCtx<'a> {
                         return;
                     }
                     IrBinOp::Le => {
+                        let done = self.fresh_label("cmp");
                         self.emit_load_hl_from(var_v);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
                         emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
@@ -156,25 +161,25 @@ impl<'a> EmitCtx<'a> {
                 return;
             }
         }
-        if sz == 2
-            && self.const_vals.get(&rhs) == Some(&0)
-            && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
-                || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
-        {
-            self.emit_or_zero_16_var(lhs);
-            let cc = match op {
-                IrBinOp::Eq | IrBinOp::Le => "z",
-                IrBinOp::Ne | IrBinOp::Gt => "nz",
-                _ => unreachable!(),
+        if sz == 2 {
+            let zero_target = if self.const_vals.get(&rhs) == Some(&0)
+                && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                    || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
+            {
+                Some((lhs, matches!(op, IrBinOp::Eq | IrBinOp::Le)))
+            } else if self.const_vals.get(&lhs) == Some(&0)
+                && (matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                    || (!signed && matches!(op, IrBinOp::Lt | IrBinOp::Ge)))
+            {
+                Some((rhs, matches!(op, IrBinOp::Eq | IrBinOp::Ge)))
+            } else {
+                None
             };
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-            emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
-            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-            self.asm
-                .emit_item(crate::lir::LirItem::Label(done.to_string()))
-                .unwrap();
-            self.emit_store_dst_a(dst);
-            return;
+            if let Some((var_v, want_zero)) = zero_target {
+                self.emit_or_zero_16_var(var_v);
+                self.emit_a_zero_bool(want_zero, dst);
+                return;
+            }
         }
         if sz == 2
             && !signed
@@ -203,7 +208,7 @@ impl<'a> EmitCtx<'a> {
                 if hi_k == 1 {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
                     emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
-                    self.emit_bool_from_cc(if want_lt { "z" } else { "nz" }, dst);
+                    self.emit_a_zero_bool(want_lt, dst);
                 } else {
                     emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&hi_k)).unwrap();
                     emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
@@ -245,13 +250,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
                 emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
                 emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-                emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
-                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-                self.asm
-                    .emit_item(crate::lir::LirItem::Label(done.to_string()))
-                    .unwrap();
-                self.emit_store_dst_a(dst);
+                self.emit_a_zero_bool(cc == "z", dst);
                 return;
             }
         }
@@ -264,13 +263,7 @@ impl<'a> EmitCtx<'a> {
             self.emit_load_a_from(lhs);
             emit_inst!(self.asm, Cp, b::arg(&((c_raw + 1) as u8))).unwrap();
             let cc = if op == IrBinOp::Gt { "nc" } else { "c" };
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-            emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
-            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-            self.asm
-                .emit_item(crate::lir::LirItem::Label(done.to_string()))
-                .unwrap();
-            self.emit_store_dst_a(dst);
+            self.emit_bool_from_cc(cc, dst);
             return;
         }
 
@@ -286,7 +279,34 @@ impl<'a> EmitCtx<'a> {
         let ordered = !matches!(op, IrBinOp::Eq | IrBinOp::Ne);
         match sz {
             1 => {
-                if !signed || !ordered {
+                if !ordered {
+                    // Branchless 8-bit `==` / `!=`: `sub rhs` leaves `A == 0` iff equal (#548).
+                    if let Some(&c) = self.const_vals.get(&b_val) {
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Sub, b::arg(&((c & 0xFF) as u8))).unwrap();
+                    } else if let Some(&reg) = self.val_in_reg.get(&b_val)
+                        && reg.byte_size() == 1
+                    {
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Sub, b::arg(&reg.reg8_name())).unwrap();
+                    } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_val) {
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(
+                            self.asm,
+                            Sub,
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                        )
+                        .unwrap();
+                    } else {
+                        self.emit_load_a_from(b_val);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::D)).unwrap();
+                    }
+                    self.emit_a_zero_bool(op == IrBinOp::Eq, dst);
+                    return;
+                }
+                if !signed {
                     if let Some(&c) = self.const_vals.get(&b_val) {
                         self.emit_load_a_from(a_val);
                         emit_inst!(self.asm, Cp, b::arg(&((c & 0xFF) as u8))).unwrap();
@@ -389,6 +409,13 @@ impl<'a> EmitCtx<'a> {
         lhs: ValueId,
         rhs: ValueId,
     ) {
+        if op == IrBinOp::BitXor
+            && let Some(&(d0, d1, want_diff)) = self.fused_sign_diff_cmp.get(&dst)
+        {
+            self.emit_signed_i16_sign_diff_flags(d0, d1);
+            self.emit_bool_from_cc(if want_diff { "c" } else { "nc" }, dst);
+            return;
+        }
         if matches!(op, IrBinOp::Shl | IrBinOp::Shr) {
             if let Some(&k_raw) = self.const_vals.get(&rhs) {
                 let k = k_raw.clamp(0, 8) as u8;

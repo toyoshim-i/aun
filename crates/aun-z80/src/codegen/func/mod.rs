@@ -1650,6 +1650,142 @@ pub(super) fn emit_function(
         }
     }
 
+    // Pre-collect same-block signed 16-bit sign-difference comparisons:
+    // `(d0 < 0) != (d1 < 0)` / `(d0 < 0) == (d1 < 0)` / `(d0 < 0) ^ (d1 < 0)` (and `>= 0` variants)
+    // so codegen lowers them directly to `ld a, hi(d0); xor hi(d1); add a, a` (#548).
+    let mut fused_sign_diff_cmp: HashMap<ValueId, (ValueId, ValueId, bool)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut blk_sign_tests: HashMap<ValueId, (usize, ValueId, bool)> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if fused_skip_insts.contains(&(bi, ii)) {
+                continue;
+            }
+            match inst {
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if program.type_size(ty) == 2
+                    && is_signed_ty(ty)
+                    && count_val_uses(func, *dst) == 1 =>
+                {
+                    let sign_test = if fn_consts.get(rhs) == Some(&0) {
+                        match op {
+                            IrBinOp::Lt => Some((*lhs, true)),
+                            IrBinOp::Ge => Some((*lhs, false)),
+                            _ => None,
+                        }
+                    } else if fn_consts.get(lhs) == Some(&0) {
+                        match op {
+                            IrBinOp::Gt => Some((*rhs, true)),
+                            IrBinOp::Le => Some((*rhs, false)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((var_v, want_neg)) = sign_test {
+                        blk_sign_tests.insert(*dst, (ii, var_v, want_neg));
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: op @ (IrBinOp::Eq | IrBinOp::Ne | IrBinOp::BitXor),
+                    ty: IrType::Bool,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if let (Some(&(ii0, d0, neg0)), Some(&(ii1, d1, neg1))) =
+                        (blk_sign_tests.get(lhs), blk_sign_tests.get(rhs))
+                        && ii0 != ii1
+                    {
+                        let min_ii = ii0.min(ii1);
+                        let src_offs: Vec<u16> = [d0, d1]
+                            .into_iter()
+                            .filter_map(|v| {
+                                val_offsets
+                                    .get(v as usize)
+                                    .copied()
+                                    .filter(|&o| o != u16::MAX)
+                            })
+                            .collect();
+                        let safe = (min_ii + 1..ii).all(|mid_ii| {
+                            if mid_ii == ii0
+                                || mid_ii == ii1
+                                || fused_skip_insts.contains(&(bi, mid_ii))
+                            {
+                                return true;
+                            }
+                            let mid = &bb.insts[mid_ii];
+                            let is_pure_or_read = matches!(
+                                mid,
+                                IrInst::ConstInt { .. }
+                                    | IrInst::ConstBool { .. }
+                                    | IrInst::AddrLocal { .. }
+                                    | IrInst::AddrGlobal { .. }
+                                    | IrInst::FieldAddr { .. }
+                                    | IrInst::IndexAddr { .. }
+                                    | IrInst::LoadLocal { .. }
+                                    | IrInst::LoadPtr { .. }
+                                    | IrInst::Cast { .. }
+                                    | IrInst::BinOp { .. }
+                            );
+                            if !is_pure_or_read {
+                                return false;
+                            }
+                            if let Some(mdst) = mid.dst()
+                                && let Some(&moff) = val_offsets.get(mdst as usize)
+                                && moff != u16::MAX
+                            {
+                                for &soff in &src_offs {
+                                    if moff < soff.saturating_add(2)
+                                        && soff < moff.saturating_add(4)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        });
+                        if safe {
+                            let want_diff =
+                                matches!(op, IrBinOp::Ne | IrBinOp::BitXor) ^ (neg0 != neg1);
+                            fused_skip_insts.insert((bi, ii0));
+                            fused_skip_insts.insert((bi, ii1));
+                            fused_sign_diff_cmp.insert(*dst, (d0, d1, want_diff));
+                        }
+                    }
+                }
+                IrInst::StoreLocal { .. }
+                | IrInst::StorePtr { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::PoolAlloc { .. }
+                | IrInst::PoolFree { .. }
+                | IrInst::QueuePush { .. }
+                | IrInst::QueuePop { .. }
+                | IrInst::BankEnter { .. }
+                | IrInst::BankExit { .. }
+                | IrInst::CriticalEnter
+                | IrInst::CriticalExit
+                | IrInst::InlineAsm { .. } => {
+                    blk_sign_tests.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Pre-collect single-predecessor blocks where a signed 16-bit `(ix + d)` field is known >= 0.
     let mut nonneg_ix_blocks: HashMap<BlockId, i8> = HashMap::new();
     if ix_param_slot == Some(0) && !func.blocks.is_empty() {
@@ -1811,6 +1947,7 @@ pub(super) fn emit_function(
         fused_divrem_partner: &fused_divrem_partner,
         fused_mul16_32_cast: &fused_mul16_32_cast,
         fused_bitor_zero_leaves: &fused_bitor_zero_leaves,
+        fused_sign_diff_cmp: &fused_sign_diff_cmp,
         u8_bound_vals: &u8_bound_vals,
         u16_bound_vals: &u16_bound_vals,
         i16_bound_vals: &i16_bound_vals,
