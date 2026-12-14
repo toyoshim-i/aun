@@ -1381,3 +1381,160 @@ tvram_update:
         "issue #308: --opt=size should outline 5B `ld c, 0x04; call put_str` into tail-jumped helper:\n{out}"
     );
 }
+
+#[test]
+fn issue564_skips_outlining_in_speed_budget_and_bcd_runtime_fns() {
+    let mut prog = aun_ir::IrProgram {
+        opt_goal: aun_ir::OptGoal::Size,
+        ..Default::default()
+    };
+    let make_stub = |id: u32, name: &str, is_hot: bool, budget: Option<(Option<String>, u32)>| {
+        aun_ir::IrFunction {
+            id,
+            name: name.to_string(),
+            is_pub: true,
+            inline_hint: aun_ir::InlineHint::default(),
+            is_hot,
+            param_count: 0,
+            locals: Vec::new(),
+            ret_ty: aun_ir::IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: budget,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+            blocks: Vec::new(),
+            next_val: 0,
+        }
+    };
+    prog.functions
+        .push(make_stub(0, "Game::Play::s3_speed", false, None));
+    prog.fn_opt_goals.insert(0, aun_ir::OptGoal::Speed);
+    prog.functions.push(make_stub(
+        1,
+        "step_spring",
+        false,
+        Some((Some("frame".to_string()), 2500)),
+    ));
+    prog.functions
+        .push(make_stub(2, "cold_size_fn", false, None));
+
+    let asm = "\
+Game__Play__s3_speed:
+    ld h, 0x00
+    add hl, hl
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld h, 0x00
+    add hl, hl
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld h, 0x00
+    add hl, hl
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ret
+
+step_spring:
+    ld de, 0x0004
+    add hl, de
+    ex de, hl
+    ld hl, 0x0008
+    or a
+    sbc hl, de
+    ld de, 0x0004
+    add hl, de
+    ex de, hl
+    ld hl, 0x0008
+    or a
+    sbc hl, de
+    ld de, 0x0004
+    add hl, de
+    ex de, hl
+    ld hl, 0x0008
+    or a
+    sbc hl, de
+    ret
+
+__aun_bcd_add_10_sat:
+    ld a, (bc)
+    adc a, (hl)
+    daa
+    ld (de), a
+    inc hl
+    inc bc
+    inc de
+    ld a, (bc)
+    adc a, (hl)
+    daa
+    ld (de), a
+    inc hl
+    inc bc
+    inc de
+    ld a, (bc)
+    adc a, (hl)
+    daa
+    ld (de), a
+    inc hl
+    inc bc
+    inc de
+    ret
+
+cold_size_fn:
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ret
+";
+    let mut items = parse_zilog_to_lir(asm);
+    let helpers = outline_lir_for_program(&prog, &mut items, &HashSet::new(), "__aun_out_", None);
+    let out = crate::lir::format_zilog_lir(&items);
+    let extract = |label: &str| -> String {
+        out.lines()
+            .skip_while(|l| l.trim() != label)
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        helpers >= 1 && extract("cold_size_fn:").contains("__aun_out_"),
+        "cold size-mode function should still be outlined:\n{out}"
+    );
+    assert!(
+        !extract("Game__Play__s3_speed:").contains("__aun_out_"),
+        "issue #564: [opt] speed function must not be outlined:\n{out}"
+    );
+    assert!(
+        !extract("step_spring:").contains("__aun_out_"),
+        "issue #564: #[budget] function must not be outlined:\n{out}"
+    );
+    assert!(
+        !extract("__aun_bcd_add_10_sat:").contains("__aun_out_"),
+        "issue #564: BCD runtime helper must not be outlined:\n{out}"
+    );
+}

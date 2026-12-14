@@ -338,7 +338,7 @@ pub(super) fn outline_inline_arg_calls(
                 .get(idx)
                 .and_then(|&o| o)
                 .and_then(|fi| hot.fn_names.get(fi))
-                .is_some_and(|fn_name| hot_fns.contains(fn_name))
+                .is_some_and(|fn_name| super::is_protected_fn_label(fn_name, hot_fns))
         {
             continue;
         }

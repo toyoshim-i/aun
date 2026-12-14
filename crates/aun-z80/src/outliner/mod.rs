@@ -862,10 +862,15 @@ pub fn outline_lir_with_options_and_annots(
     )
 }
 
-/// Outlines repeated LIR sequences respecting `program.opt_goal` and explicit `#[hot]`
-/// function annotations (#308). Under `OptGoal::Size`, allows 4-5 byte call-setup/guard
-/// fragments (with `>= 3 B` net savings) and outlines non-`#[hot]` functions even when
-/// called from an outer loop (still skipping instructions strictly inside loops).
+pub(super) fn is_protected_fn_label(name: &str, hot_fns: &HashSet<String>) -> bool {
+    hot_fns.contains(name) || name.starts_with("__aun_bcd_") || name.starts_with("___aun_bcd_")
+}
+
+/// Outlines repeated LIR sequences respecting `program.opt_goal`, per-function
+/// `[opt] speed` / `#[hot]` / `#[budget(...)]` protection, and BCD runtime helpers (#308, #564).
+/// Under `OptGoal::Size`, allows 4-5 byte call-setup/guard fragments (with `>= 3 B` net savings)
+/// and outlines unprotected functions even when called from an outer loop (still skipping
+/// instructions strictly inside loops).
 pub fn outline_lir_for_program(
     program: &aun_ir::IrProgram,
     items: &mut Vec<LirItem>,
@@ -874,18 +879,28 @@ pub fn outline_lir_for_program(
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     let size_mode = program.opt_goal == aun_ir::OptGoal::Size;
-    let hot_fns: HashSet<String> = program
-        .functions
-        .iter()
-        .filter(|f| f.is_hot)
-        .map(|f| f.name.clone())
-        .collect();
+    let mut protected_fns: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        if f.is_hot
+            || program.fn_opt_goals.get(&f.id) == Some(&aun_ir::OptGoal::Speed)
+            || f.cycle_budget.is_some()
+        {
+            protected_fns.insert(f.name.clone());
+            let zsym = crate::codegen::z80_sym(&f.name);
+            protected_fns.insert(format!("_{zsym}"));
+            protected_fns.insert(zsym);
+            if let Some(exp) = &f.export_name {
+                protected_fns.insert(exp.clone());
+                protected_fns.insert(format!("_{exp}"));
+            }
+        }
+    }
     let mut created = 0usize;
     if size_mode {
         created += inline_args::outline_inline_arg_calls(
             items,
             forbidden_calls,
-            &hot_fns,
+            &protected_fns,
             helper_prefix,
             annots.as_deref_mut(),
         );
@@ -897,7 +912,7 @@ pub fn outline_lir_for_program(
             helper_prefix,
             annots,
             size_mode,
-            &hot_fns,
+            &protected_fns,
         )
 }
 
@@ -923,9 +938,12 @@ pub fn outline_lir_with_goal_and_annots(
     for _ in 0..MAX_ITERS {
         let hot = analyze_hotness(items);
         let is_eligible = |i: usize| -> bool {
+            if hot.item_fn[i].is_some_and(|fid| is_protected_fn_label(&hot.fn_names[fid], hot_fns))
+            {
+                return false;
+            }
             if size_mode {
                 !hot.in_loop[i]
-                    && !hot.item_fn[i].is_some_and(|fid| hot_fns.contains(&hot.fn_names[fid]))
             } else {
                 !hot.is_hot(i)
             }
