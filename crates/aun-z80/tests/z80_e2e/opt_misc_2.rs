@@ -794,6 +794,26 @@ fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
         }
 
         #[inline(never)]
+        fn clobber_bc_cold(n: u16) -> u16 {
+            let mut s: u16 = n;
+            for i in 0u8..4u8 {
+                s = s +% LUT_A[i as u16];
+            }
+            s
+        }
+
+        #[inline(never)]
+        pub fn multi_lut_hoist(a: u8, b: u8, c: u8) -> u16 {
+            if a == 255u8 {
+                return clobber_bc_cold(b as u16);
+            }
+            let i0: u16 = (a & 0x03u8) as u16;
+            let i1: u16 = (b & 0x03u8) as u16;
+            let i2: u16 = (c & 0x03u8) as u16;
+            (POS_X[i0] as u16) +% LUT_A[i1] +% LUT_B[i2]
+        }
+
+        #[inline(never)]
         pub fn capsule_sum(ball: &mut Cap) -> u16 {
             let mut acc: u16 = ball.a as u16;
             for i in 0u8..6u8 {
@@ -812,6 +832,8 @@ fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
             }
             // multi_lut(2): 2*(30+3)=66; multi_lut(3): 2*(40+4)=88 -> 154
             if s != 154u16 { return 1u8; }
+            // multi_lut_hoist(2, 2, 3): POS_X[2](30) + LUT_A[2](30) + LUT_B[3](4) = 64
+            if multi_lut_hoist(2u8, 2u8, 3u8) != 64u16 { return 3u8; }
             // capsule_sum(&mut CAPS[0]): 1 + (10+20+30+40+50+60=210) + (100+..+600=2100) + (5+6+7+8+9+10=45) = 2356
             if capsule_sum(&mut CAPS[0]) != 2356u16 { return 2u8; }
             0u8
@@ -845,10 +867,10 @@ fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
         body.join("\n")
     };
 
-    let lut_asm = extract_fn("multi_lut");
+    let lut_asm = extract_fn("multi_lut_hoist");
     assert!(
-        lut_asm.contains("ld h, b"),
-        "issue #194: multi_lut must hoist `ld b, 0` and reuse `ld h, b` for narrowed LUT indices:\n{lut_asm}"
+        lut_asm.contains("ld b, 0x00") && lut_asm.contains("ld h, b"),
+        "issue #194: multi_lut_hoist must hoist `ld b, 0` and reuse `ld h, b` for narrowed LUT indices:\n{lut_asm}"
     );
 
     let cap_asm = extract_fn("capsule_sum");
@@ -1474,4 +1496,71 @@ fn z80_e2e_issue548_sign_diff_branchless_bool_and_branch_fusion() {
         .copy_from_slice(&out.resident_bin);
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #548 Z80 runtime failed at check {}", cpu.a);
+}
+
+/// #549: eliminate BC<->HL phi round-trip copies and prefer 1-byte `ex de, hl` when source pair is dead.
+#[test]
+fn z80_e2e_issue549_bc_hl_phi_coalesce_and_ex_de_hl() {
+    let src = r#"
+        #[inline(never)]
+        fn clamp_phi(x: i16, limit: i16) -> i16 {
+            let mut r: i16 = x;
+            if r < 0 {
+                r = 0;
+            }
+            if r > limit {
+                r = limit;
+            }
+            r
+        }
+
+        #[inline(never)]
+        fn select_add_or_const(flag: u8, a: u16, b: u16) -> u16 {
+            let mut out: u16 = 0x0040;
+            if flag != 0 {
+                out = a +% b;
+            }
+            out
+        }
+
+        pub fn main() -> u8 {
+            if clamp_phi(-5, 100) != 0 { return 1; }
+            if clamp_phi(50, 100) != 50 { return 2; }
+            if clamp_phi(200, 100) != 100 { return 3; }
+            if select_add_or_const(0, 10, 20) != 0x0040 { return 4; }
+            if select_add_or_const(1, 10, 20) != 30 { return 5; }
+            if select_add_or_const(2, 0x1234, 0x0111) != 0x1345 { return 6; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #549");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #549");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let sel_asm = slice_fn("select_add_or_const");
+    assert!(
+        !sel_asm.contains("ld h, b") && !sel_asm.contains("ld b, h"),
+        "expected no BC<->HL phi round-trip in select_add_or_const:\n{sel_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #549 Z80 runtime failed at check {}", cpu.a);
 }

@@ -397,7 +397,7 @@ fn direct_mems_may_overlap(a: &str, b: &str) -> bool {
     }
 }
 
-fn is_dead_at(
+pub(super) fn is_dead_at(
     lines: &[LirLine],
     kinds: &[RuleKind],
     end: usize,
@@ -507,6 +507,21 @@ fn is_dead_at(
                             }
                             return false;
                         }
+                        "call" if ops.len() == 1 && rem_flags == FlagSet::NONE => {
+                            // If explicit `uses` excludes `rem_regs`, the callee does not read them;
+                            // continue past the call so even if the callee preserves them, we prove
+                            // they are still overwritten/dead after return.
+                            if let Some(ref uses) = lines[cur].annotations.uses {
+                                let uses_set = uses
+                                    .iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                if !uses_set.intersects(rem_regs) {
+                                    cur += 1;
+                                    continue;
+                                }
+                            }
+                            return false;
+                        }
                         "call" | "rst" => return false,
                         _ => {
                             cur += 1;
@@ -523,7 +538,7 @@ fn is_dead_at(
     true
 }
 
-fn collect_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
+pub(super) fn collect_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
     let mut fn_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;

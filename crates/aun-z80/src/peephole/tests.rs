@@ -1852,7 +1852,11 @@ foo:
     ret ; @live=a
 ";
     let got = optimize_asm(input);
-    assert!(got.contains("ld h, d"), "{got}");
+    assert!(
+        got.contains("ld (__aun_ram + 4), hl")
+            && (got.contains("ex de, hl") || got.contains("ld h, d")),
+        "{got}"
+    );
 }
 
 #[test]
@@ -2246,7 +2250,10 @@ store_ix_live:
 ";
     let got_live = optimize_asm(live_hl);
     assert!(
-        got_live.contains("ld h, d") && got_live.contains("ld l, e"),
+        got_live.contains("ld (ix + 0), l")
+            && got_live.contains("ld (ix + 1), h")
+            && (got_live.contains("ex de, hl")
+                || (got_live.contains("ld h, d") && got_live.contains("ld l, e"))),
         "issue #203: live HL copy must be preserved:\n{got_live}"
     );
 }
