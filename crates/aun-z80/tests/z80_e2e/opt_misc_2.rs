@@ -2084,3 +2084,129 @@ fn z80_e2e_issue563_const_struct_array_field_folding() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #563 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue561_early_return_guard_no_prologue_spills() {
+    let src = r#"
+        struct State1 {
+            time_left: u16,
+            fever_timer: u16,
+            combo: u8,
+        }
+        struct Cap {
+            fever_gauge: u8,
+        }
+        struct HudCache {
+            prev_tl: u16,
+            prev_ft: u16,
+            prev_cm: u8,
+            prev_fg: u8,
+            redraws: u8,
+            last_sum: u16,
+        }
+
+        pub static mut G_STATE: State1 = State1 { time_left: 0, fever_timer: 0, combo: 0 };
+        pub static mut G_CAP: Cap = Cap { fever_gauge: 0 };
+        static mut G_HUD: HudCache = HudCache {
+            prev_tl: 0,
+            prev_ft: 0,
+            prev_cm: 0,
+            prev_fg: 0,
+            redraws: 0,
+            last_sum: 0,
+        };
+
+        #[inline(never)]
+        fn clobber_and_draw(v: u16) {
+            G_HUD.redraws = G_HUD.redraws +% 1u8;
+            // Mutate G_STATE/G_CAP on the slow path to verify snapshot semantics!
+            G_STATE.time_left = G_STATE.time_left +% 1u16;
+            G_STATE.combo = G_STATE.combo +% 1u8;
+            G_HUD.last_sum = v;
+        }
+
+        #[inline(never)]
+        pub fn hud_update_time(force: bool) {
+            let tl: u16 = G_STATE.time_left;
+            let ft: u16 = G_STATE.fever_timer;
+            let cm: u8 = G_STATE.combo;
+            let fg: u8 = G_CAP.fever_gauge;
+            if !force
+                && tl == G_HUD.prev_tl
+                && ft == G_HUD.prev_ft
+                && cm == G_HUD.prev_cm
+                && fg == G_HUD.prev_fg
+            {
+                return;
+            }
+            G_HUD.prev_tl = tl;
+            G_HUD.prev_ft = ft;
+            G_HUD.prev_cm = cm;
+            G_HUD.prev_fg = fg;
+            clobber_and_draw(tl +% ft);
+            // Read snapshot values AFTER the mutating slow-path call: must reflect pre-call values!
+            G_HUD.last_sum = G_HUD.last_sum +% tl +% (cm as u16) +% (fg as u16);
+        }
+
+        pub fn main() -> u8 {
+            G_STATE.time_left = 100u16;
+            G_STATE.fever_timer = 20u16;
+            G_STATE.combo = 5u8;
+            G_CAP.fever_gauge = 3u8;
+            G_HUD.prev_tl = 100u16;
+            G_HUD.prev_ft = 20u16;
+            G_HUD.prev_cm = 5u8;
+            G_HUD.prev_fg = 3u8;
+            G_HUD.redraws = 0u8;
+            // Fast path: nothing changed -> must early-return with 0 redraws
+            hud_update_time(false);
+            if G_HUD.redraws != 0u8 { return 1; }
+            // Slow path: force=true -> clobber_and_draw mutates G_STATE, but post-call uses
+            // must observe the pre-call snapshots (100+20) + 100 + 5 + 3 = 228.
+            hud_update_time(true);
+            if G_HUD.redraws != 1u8 { return 2; }
+            if G_HUD.last_sum != 228u16 { return 3; }
+            // G_STATE was mutated to 101 / 6; calling with force=false now takes slow path.
+            hud_update_time(false);
+            if G_HUD.redraws != 2u8 { return 4; }
+            // (101+20) + 101 + 6 + 3 = 231
+            if G_HUD.last_sum != 231u16 { return 5; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #561");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #561");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "hud_update_time:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("hud_update_time_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Entry block before the first branch must NOT eagerly spill `force` or the 4 static locals.
+    let entry_before_branch: String = fn_asm
+        .lines()
+        .take_while(|l| {
+            let t = l.trim();
+            !t.starts_with("jr ") && !t.starts_with("jp ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !entry_before_branch.contains("ld (__aun_ram"),
+        "issue #561: entry block before early-return guard must not spill to __aun_ram:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #561 Z80 runtime failed at check {}", cpu.a);
+}
