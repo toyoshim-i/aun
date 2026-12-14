@@ -2310,3 +2310,135 @@ fn z80_e2e_issue542_asm_machine_method_dispatch_executes_and_retains_slot() {
     }
     assert_eq!(cpu.hl(), 36, "expected 4 + 2 + 30 = 36, got {}", cpu.hl());
 }
+
+#[test]
+fn z80_e2e_issue543_non_naked_register_abi_machine_method_from_asm() {
+    // Tests #543:
+    // 1. Verbatim `on_nudge(dir: i8 in A)` called from BOTH Aun (`G.on_nudge`) and `asm!`.
+    // 2. 2-arg non-void `calc(a: u16 in HL, b: u8 in E) -> u16 in HL` called ONLY from `asm!`
+    //    (0 Aun call sites, verifying `smc_self_dropped` and `uses_reg_param1` stay pinned).
+    // 3. Pointer param `touch(p: &mut u8 in HL)` called ONLY from `asm!`
+    //    (verifying `ix_in_reg` is NOT hijacked to `IX`).
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+        }
+
+        static mut NUDGE_ACC: u8 = 0u8;
+        static mut CELL: u8 = 0u8;
+
+        #[dispatch(patchable)]
+        machine M {
+            state A;
+            state B;
+            initial A;
+            transitions { A -> B; B -> A; }
+            on A {
+                fn on_nudge(_dir: i8 in A) {}
+                fn calc(a: u16 in HL, b: u8 in E) -> u16 in HL {
+                    a +% (b as u16)
+                }
+                fn touch(p: &mut u8 in HL) {
+                    *p = *p +% 2u8;
+                }
+            }
+            on B {
+                fn on_nudge(dir: i8 in A) {
+                    if dir > 0i8 {
+                        NUDGE_ACC = NUDGE_ACC +% (dir as u8);
+                    } else if dir < 0i8 {
+                        NUDGE_ACC = NUDGE_ACC +% 10u8;
+                    }
+                }
+                fn calc(a: u16 in HL, b: u8 in E) -> u16 in HL {
+                    a -% (b as u16)
+                }
+                fn touch(p: &mut u8 in HL) {
+                    *p = *p +% 5u8;
+                }
+            }
+        }
+
+        static mut G: M = M::A;
+
+        #[naked]
+        pub fn asm_nudge(dir: i8 in A) clobbers(A, B, C, D, E, H, L, IX, IY, F) {
+            asm!("call {M::on_nudge}", "ret")
+        }
+
+        #[naked]
+        pub fn asm_calc(a: u16 in HL, b: u8 in E) -> u16 in HL
+            clobbers(A, B, C, D, E, H, L, IX, IY, F)
+        {
+            asm!("call {M::calc}", "ret")
+        }
+
+        #[naked]
+        pub fn asm_touch() clobbers(A, B, C, D, E, H, L, IX, IY, F) {
+            asm!("ld hl, {CELL}", "call {M::touch}", "ret")
+        }
+
+        pub fn main() -> u16 {
+            CELL = 1u8;
+            // State A: on_nudge is no-op, calc(20, 4) = 24, touch: CELL = 1 + 2 = 3.
+            G.on_nudge(3i8);
+            asm_nudge(5i8);
+            let r0: u16 = asm_calc(20u16, 4u8);
+            asm_touch();
+
+            // Transition A -> B: patches M_disp_on_nudge, M_disp_calc, M_disp_touch.
+            G.goto(B);
+
+            // State B: G.on_nudge(2) -> +2, asm_nudge(-1) -> +10 => NUDGE_ACC = 12.
+            // calc(20, 4) = 16, touch: CELL = 3 + 5 = 8.
+            G.on_nudge(2i8);
+            asm_nudge(-1i8);
+            let r1: u16 = asm_calc(20u16, 4u8);
+            asm_touch();
+
+            // Expected: r0 (24) + r1 (16) + NUDGE_ACC (12) + CELL (8) = 60.
+            r0 +% r1 +% (NUDGE_ACC as u16) +% (CELL as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #543");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 compile #543");
+
+    // Verify sdasz80 backend emission as well.
+    let (s_asm, _, _) = aun_z80::compile_z80_sdasz80("issue543", &prog, CompileOptions::release())
+        .expect("sdasz80 compile #543");
+    assert!(
+        s_asm.contains("call M_disp_on_nudge") && s_asm.contains("call M_disp_calc"),
+        "expected dispatch calls in sdasz80 output"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let main_addr = *out.symbols.get("main").expect("main sym");
+    cpu.sp = 0xF000;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = main_addr;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(
+        cpu.hl(),
+        60,
+        "expected 24 + 16 + 12 + 8 = 60, got {}",
+        cpu.hl()
+    );
+}

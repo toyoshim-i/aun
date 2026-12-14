@@ -1538,6 +1538,7 @@ impl Checker {
                                     method.span,
                                 );
                             }
+                            self.program.functions[fid as usize].is_pub = false;
                             self.program.functions[fid as usize].owner_state = Some((mid, sid));
                             let bnd_overlay = {
                                 let mdef = &self.program.machines[mid as usize];
@@ -1654,6 +1655,7 @@ impl Checker {
                                         method.span,
                                     );
                                 }
+                                self.program.functions[fid as usize].is_pub = false;
                                 self.program.functions[fid as usize].owner_state = Some((mid, sid));
                                 let bnd_overlay = {
                                     let mdef = &self.program.machines[mid as usize];
@@ -1676,6 +1678,71 @@ impl Checker {
                                 } else {
                                     st.methods.insert(method.name.clone(), fid);
                                 }
+                            }
+                        }
+                    }
+                    // Validate cross-state consistency for non-naked state methods with explicit
+                    // register ABI (`in REG` / `-> T in REG`) (#543).
+                    let regular_method_names: std::collections::BTreeSet<String> =
+                        self.program.machines[mid as usize]
+                            .states
+                            .iter()
+                            .flat_map(|st| st.methods.keys().cloned())
+                            .collect();
+                    for mname in regular_method_names {
+                        let mut fids: Vec<u32> = Vec::new();
+                        for st in &self.program.machines[mid as usize].states {
+                            if let Some(&fid) = st.methods.get(&mname)
+                                && !fids.contains(&fid)
+                            {
+                                fids.push(fid);
+                            }
+                        }
+                        if !fids
+                            .iter()
+                            .any(|fid| self.program.fixed_abi_fns.contains(fid))
+                        {
+                            continue;
+                        }
+                        if !self.program.machines[mid as usize].smc {
+                            self.error(
+                                format!(
+                                    "explicit register ABI on state method `{mname}` of `{}` requires `#[dispatch(patchable)]` on `machine {}`",
+                                    m.name, m.name
+                                ),
+                                m.span,
+                            );
+                        }
+                        let base_fid = fids[0];
+                        let base_all_fixed = self.program.fixed_abi_fns.contains(&base_fid);
+                        let base_params: Vec<IrType> = {
+                            let bf = &self.program.functions[base_fid as usize];
+                            bf.locals[..bf.param_count]
+                                .iter()
+                                .map(|l| l.ty.clone())
+                                .collect()
+                        };
+                        let base_ret = self.program.functions[base_fid as usize].ret_ty.clone();
+                        for &fid in &fids[1..] {
+                            let f = &self.program.functions[fid as usize];
+                            let params_match = f.param_count == base_params.len()
+                                && f.locals[..f.param_count]
+                                    .iter()
+                                    .zip(base_params.iter())
+                                    .all(|(l, bt)| l.ty == *bt);
+                            if !base_all_fixed
+                                || !self.program.fixed_abi_fns.contains(&fid)
+                                || !params_match
+                                || f.ret_ty != base_ret
+                            {
+                                self.error(
+                                    format!(
+                                        "state method `{mname}` on `{}` has mismatched register ABI across states",
+                                        m.name
+                                    ),
+                                    m.span,
+                                );
+                                break;
                             }
                         }
                     }

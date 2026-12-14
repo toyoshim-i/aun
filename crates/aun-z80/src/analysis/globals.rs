@@ -1493,12 +1493,12 @@ pub(super) fn uses_reg_param1(
     if !matches!(p0_sz, 1 | 2) || !matches!(p1_sz, 1 | 2) {
         return false;
     }
+    if smc_self_dropped_fns.contains(&(func.id as usize)) {
+        return true;
+    }
     // SDCC `--sdcccall 1` passes `(u16, u8)` as `(HL, stack 1B)` with callee cleanup, not `(HL, E)`.
     if func.is_pub && p0_sz == 2 && p1_sz == 1 {
         return false;
-    }
-    if smc_self_dropped_fns.contains(&(func.id as usize)) {
-        return true;
     }
     for mdef in &program.machines {
         for st in &mdef.states {
@@ -1534,6 +1534,7 @@ pub(super) fn uses_reg_param2(
         || func.owner_state.is_some()
         || addr_taken_fns.contains(&(func.id as usize))
         || machine_method_fns.contains(&(func.id as usize))
+        || program.fixed_abi_fns.contains(&func.id)
     {
         return false;
     }

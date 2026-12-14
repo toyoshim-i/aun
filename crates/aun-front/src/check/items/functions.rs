@@ -290,16 +290,225 @@ impl Checker {
         );
     }
 
-    pub(in crate::check) fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
-        if f.params.iter().any(|p| p.reg.is_some()) || f.ret_reg.is_some() || !f.clobbers.is_empty()
+    fn validate_non_naked_reg_abi(
+        &mut self,
+        sig_name: &str,
+        f: &FnDecl,
+        sig_params: &[IrType],
+        ret_ty: &IrType,
+        id: u32,
+    ) {
+        let mut ok = true;
+        if self
+            .program
+            .target
+            .as_ref()
+            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
         {
             self.error(
                 format!(
-                    "register ABI (`in REG` / `clobbers(...)`) on `{sig_name}` requires `#[naked]`"
+                    "explicit register ABI (`in REG`) on non-naked function `{sig_name}` is only supported on `z80` targets"
+                ),
+                f.span,
+            );
+            ok = false;
+        }
+        if f.params.iter().any(|p| p.name == "self") {
+            self.error(
+                format!(
+                    "explicit register ABI (`in REG`) on `{sig_name}` cannot take a `self` receiver"
+                ),
+                f.span,
+            );
+            ok = false;
+        }
+        if f.attrs.iter().any(|a| a.name == "specialize") {
+            self.error(
+                format!(
+                    "explicit register ABI (`in REG`) on `{sig_name}` cannot be combined with `#[specialize(...)]`"
+                ),
+                f.span,
+            );
+            ok = false;
+        }
+        if sig_params.len() > 2 {
+            self.error(
+                format!(
+                    "non-naked Z80 register ABI on `{sig_name}` supports at most 2 register parameters (use `#[naked]` for custom conventions)"
+                ),
+                f.span,
+            );
+            ok = false;
+        }
+        let is_reg_scalar = |ty: &IrType| {
+            ty.is_scalar() && !matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
+        };
+        let mut p0_sz = 0u16;
+        for (i, (p, pty)) in f.params.iter().zip(sig_params.iter()).enumerate() {
+            let Some(reg) = p.reg.as_deref() else {
+                self.error(
+                    format!(
+                        "parameter `{}` of explicit-ABI function `{sig_name}` must specify `in REG`",
+                        p.name
+                    ),
+                    p.span,
+                );
+                ok = false;
+                continue;
+            };
+            if !is_reg_scalar(pty) {
+                self.error(
+                    format!(
+                        "parameter `{}` of `{sig_name}` has non-register type `{pty:?}`",
+                        p.name
+                    ),
+                    p.span,
+                );
+                ok = false;
+                continue;
+            }
+            let sz = self.program.type_size(pty);
+            match i {
+                0 => {
+                    p0_sz = sz;
+                    let valid = match sz {
+                        1 => reg.eq_ignore_ascii_case("A"),
+                        2 => reg.eq_ignore_ascii_case("HL"),
+                        4 => reg.eq_ignore_ascii_case("DEHL") || reg.eq_ignore_ascii_case("HLDE"),
+                        _ => false,
+                    };
+                    if !valid {
+                        let expected = match sz {
+                            1 => "`in A`",
+                            2 => "`in HL`",
+                            4 => "`in DEHL`",
+                            _ => "a supported Z80 register",
+                        };
+                        self.error(
+                            format!(
+                                "non-naked Z80 parameter 0 `{}` ({sz}B) on `{sig_name}` must use {expected}, found `in {reg}` (use `#[naked]` for custom registers)",
+                                p.name
+                            ),
+                            p.span,
+                        );
+                        ok = false;
+                    }
+                }
+                1 => {
+                    if p0_sz == 4 {
+                        self.error(
+                            format!(
+                                "non-naked Z80 function `{sig_name}` with 4B parameter 0 in `DEHL` cannot take a 2nd register parameter"
+                            ),
+                            p.span,
+                        );
+                        ok = false;
+                    } else if f.is_exported
+                        && self.current_self_machine.is_none()
+                        && p0_sz == 2
+                        && sz == 1
+                    {
+                        self.error(
+                            format!(
+                                "`pub fn {sig_name}` with (2B, 1B) parameters uses SDCC stack passing for parameter 1 and cannot declare `in {reg}`"
+                            ),
+                            p.span,
+                        );
+                        ok = false;
+                    } else {
+                        let valid = match sz {
+                            1 => reg.eq_ignore_ascii_case("E"),
+                            2 => reg.eq_ignore_ascii_case("DE"),
+                            _ => false,
+                        };
+                        if !valid {
+                            let expected = match sz {
+                                1 => "`in E`",
+                                2 => "`in DE`",
+                                _ => "a supported Z80 register",
+                            };
+                            self.error(
+                                format!(
+                                    "non-naked Z80 parameter 1 `{}` ({sz}B) on `{sig_name}` must use {expected}, found `in {reg}` (use `#[naked]` for custom registers)",
+                                    p.name
+                                ),
+                                p.span,
+                            );
+                            ok = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if *ret_ty == IrType::Unit {
+            if let Some(ref rreg) = f.ret_reg {
+                self.error(
+                    format!(
+                        "unit-returning function `{sig_name}` cannot specify return register `in {rreg}`"
+                    ),
+                    f.span,
+                );
+                ok = false;
+            }
+        } else {
+            let Some(rreg) = f.ret_reg.as_deref() else {
+                self.error(
+                    format!(
+                        "explicit-ABI function `{sig_name}` with non-unit return type must specify `-> T in REG`"
+                    ),
+                    f.span,
+                );
+                return;
+            };
+            if !is_reg_scalar(ret_ty) {
+                self.error(
+                    format!(
+                        "explicit-ABI function `{sig_name}` return type `{ret_ty:?}` is not register-returned"
+                    ),
+                    f.span,
+                );
+                ok = false;
+            } else {
+                let rsz = self.program.type_size(ret_ty);
+                let valid = match rsz {
+                    1 => rreg.eq_ignore_ascii_case("A"),
+                    2 => rreg.eq_ignore_ascii_case("HL"),
+                    4 => rreg.eq_ignore_ascii_case("DEHL") || rreg.eq_ignore_ascii_case("HLDE"),
+                    _ => false,
+                };
+                if !valid {
+                    let expected = match rsz {
+                        1 => "`in A`",
+                        2 => "`in HL`",
+                        4 => "`in DEHL`",
+                        _ => "a supported Z80 register",
+                    };
+                    self.error(
+                        format!(
+                            "non-naked Z80 return value ({rsz}B) on `{sig_name}` must use {expected}, found `in {rreg}` (use `#[naked]` for custom registers)"
+                        ),
+                        f.span,
+                    );
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            self.program.fixed_abi_fns.insert(id);
+        }
+    }
+
+    pub(in crate::check) fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
+        if !f.clobbers.is_empty() {
+            self.error(
+                format!(
+                    "`clobbers(...)` on `{sig_name}` requires `#[naked]` (non-naked functions have compiler-computed clobbers)"
                 ),
                 f.span,
             );
         }
+        let has_reg_abi = f.params.iter().any(|p| p.reg.is_some()) || f.ret_reg.is_some();
         if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {
             self.error("function name uses the reserved BCD helper prefix", f.span);
         }
@@ -316,6 +525,9 @@ impl Checker {
             None => (IrType::Unit, None),
         };
         let id = self.program.functions.len() as u32;
+        if has_reg_abi {
+            self.validate_non_naked_reg_abi(sig_name, f, &sig_params, &ret_ty, id);
+        }
         if param_ranges.iter().any(|r| r.is_some()) {
             self.fn_param_ranges.insert(id, param_ranges.clone());
         }

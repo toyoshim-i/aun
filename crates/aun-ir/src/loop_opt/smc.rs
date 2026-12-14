@@ -103,6 +103,9 @@ pub fn specialize_smc_singleton_methods(program: &mut IrProgram) {
     }
 
     for (fid, singleton_gid) in work {
+        if program.fixed_abi_fns.contains(&fid) {
+            continue;
+        }
         let Some(func) = program.functions.get_mut(fid as usize) else {
             continue;
         };
@@ -244,6 +247,7 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
             let all_ok = fids.iter().all(|&fid| {
                 if direct_fns.contains(&fid)
                     || hook_fns.contains(&fid)
+                    || program.fixed_abi_fns.contains(&fid)
                     || fid_machine_count.get(&fid).copied().unwrap_or(0) != 1
                 {
                     return false;

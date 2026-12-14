@@ -1577,14 +1577,17 @@ impl Checker {
                             && f.ret_ty == IrType::Unit
                             && !self.fn_sret.contains_key(&fid)
                     });
-                    if all_zero_arg_void {
+                    let all_fixed_abi = regular_fids
+                        .iter()
+                        .all(|&fid| self.program.fixed_abi_fns.contains(&fid));
+                    if all_zero_arg_void || all_fixed_abi {
                         return AsmInterpResult::Resolved(format!(
                             "@aun_sym({mdef_name}_disp_{method})"
                         ));
                     }
                     self.error(
                         format!(
-                            "dispatched machine method `{expr_str}` cannot be called directly from `asm!` because its calling convention is compiler-managed; mark the state method `#[naked]` with explicit register annotations (`in REG`), or make it a 0-argument void method without `self`"
+                            "dispatched machine method `{expr_str}` cannot be called directly from `asm!` because its calling convention is compiler-managed; declare an explicit register ABI (`in REG` / `-> T in REG`, without `self`), mark the state method `#[naked]`, or make it a 0-argument void method without `self`"
                         ),
                         span,
                     );

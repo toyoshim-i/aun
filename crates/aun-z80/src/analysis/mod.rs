@@ -444,7 +444,16 @@ impl ProgramAnalysis {
                 if fids.is_empty() {
                     continue;
                 }
-                let dropped = if let Some(&arity) = dispatch_arity.get(&(mdef.id, mname.clone())) {
+                let all_fixed_abi = fids.iter().all(|&fid| {
+                    program.fixed_abi_fns.contains(&(fid as u32))
+                        && program
+                            .functions
+                            .get(fid)
+                            .is_some_and(|f| !f.blocks.is_empty())
+                });
+                let dropped = if all_fixed_abi {
+                    true
+                } else if let Some(&arity) = dispatch_arity.get(&(mdef.id, mname.clone())) {
                     fids.iter().all(|&fid| {
                         program
                             .functions
@@ -596,7 +605,8 @@ impl ProgramAnalysis {
                 && func.overlay_state.is_none()
                 && func.owner_state.is_none()
                 && !addr_taken_fns.contains(&i)
-                && !machine_method_fns.contains(&i);
+                && !machine_method_fns.contains(&i)
+                && !program.fixed_abi_fns.contains(&func.id);
             if let Some(pslot) = ix_param_slot {
                 let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
                 let (local_score, local_in_loop) = cand_ix_local
@@ -764,7 +774,8 @@ impl ProgramAnalysis {
                 && func.overlay_state.is_none()
                 && func.owner_state.is_none()
                 && !addr_taken_fns.contains(&i)
-                && !machine_method_fns.contains(&i);
+                && !machine_method_fns.contains(&i)
+                && !program.fixed_abi_fns.contains(&func.id);
             let ix_slots_set: HashSet<SlotId> = ix_param_slot
                 .into_iter()
                 .chain(ix_local_slot)
@@ -1255,7 +1266,8 @@ impl ProgramAnalysis {
                     && !func.is_test
                     && func.interrupt_source.is_none()
                     && !addr_taken_fns.contains(&i)
-                    && !machine_method_fns.contains(&i);
+                    && !machine_method_fns.contains(&i)
+                    && !program.fixed_abi_fns.contains(&func.id);
                 if normal_call_count[i] == 0 && is_private_direct {
                     fns[i].ix_static_only_fast = true;
                 }

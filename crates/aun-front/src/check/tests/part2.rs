@@ -1605,10 +1605,12 @@ fn issue130_reentrant_max_depth_validation_and_enforcement() {
 
 #[test]
 fn issue177_asm_operands_and_naked_fn_validation() {
-    // Reject register ABI without #[naked], missing register on #[naked], mismatched operand width,
-    // immutable out operand, unresolved interpolation, and #[naked] state method on non-#[smc] machine.
+    // Reject non-standard register ABI or `clobbers(...)` without #[naked], missing register on #[naked],
+    // mismatched operand width, immutable out operand, unresolved interpolation, and #[naked] state method
+    // on non-#[dispatch(patchable)] machine.
     for bad in [
-        "fn f(x: u8 in A) {}",
+        "fn f(x: u8 in B) {}",
+        "fn f(x: u8 in A) clobbers(A) {}",
         "#[naked] fn f(x: u8) { asm!(\"ret\"); }",
         "#[naked] fn f() -> u8 { asm!(\"ret\"); }",
         "#[naked] fn f(x: u8 in A) { let y: u8 = 1u8; asm!(\"ret\"); }",

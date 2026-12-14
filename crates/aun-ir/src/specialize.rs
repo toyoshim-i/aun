@@ -161,6 +161,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
             || f.owner_state.is_some()
+            || program.fixed_abi_fns.contains(&f.id)
             || f.param_count == 0
             || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
             || fn_inst_count(program, fid)
