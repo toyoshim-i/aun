@@ -232,7 +232,8 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
         }
     };
 
-    // Maps `dst -> (base, it, c, mode, bb_idx, new_insts_idx)`
+    // Maps `dst -> (base, it, signed_offset, mode, bb_idx, new_insts_idx)` where `signed_offset`
+    // is the effective wrapping additive delta (`+c` for `Add`, `-c` for wrapping `Sub`).
     let mut add_defs: HashMap<ValueId, (ValueId, IntType, i64, ArithMode, usize, usize)> =
         HashMap::new();
     let mut changed = false;
@@ -243,24 +244,32 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
         for inst in std::mem::take(&mut bb.insts) {
             if let IrInst::BinOp {
                 dst,
-                op: IrBinOp::Add,
+                op: op @ (IrBinOp::Add | IrBinOp::Sub),
                 mode,
                 ty: IrType::Int(it),
                 lhs,
                 rhs,
                 site_id,
             } = inst
+                && (op == IrBinOp::Add || mode == ArithMode::Wrapping)
             {
-                let pair = const_ints
-                    .get(&rhs)
-                    .filter(|&&(cit, _)| cit == it)
-                    .map(|&(_, c)| (lhs, c))
-                    .or_else(|| {
-                        const_ints
-                            .get(&lhs)
-                            .filter(|&&(cit, _)| cit == it)
-                            .map(|&(_, c)| (rhs, c))
-                    });
+                let pair = match op {
+                    IrBinOp::Add => const_ints
+                        .get(&rhs)
+                        .filter(|&&(cit, _)| cit == it)
+                        .map(|&(_, c)| (lhs, truncate_int(c, it)))
+                        .or_else(|| {
+                            const_ints
+                                .get(&lhs)
+                                .filter(|&&(cit, _)| cit == it)
+                                .map(|&(_, c)| (rhs, truncate_int(c, it)))
+                        }),
+                    IrBinOp::Sub => const_ints
+                        .get(&rhs)
+                        .filter(|&&(cit, _)| cit == it)
+                        .map(|&(_, c)| (lhs, truncate_int(0i64.wrapping_sub(c), it))),
+                    _ => None,
+                };
                 if let Some((mid, c2)) = pair {
                     if let Some(&(base, it1, c1, mode1, mid_bi, mid_idx)) = add_defs.get(&mid)
                         && it1 == it
@@ -299,19 +308,38 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
                             {
                                 dropped[mid_idx] = true;
                             }
+                            // For wrapping negative small offsets (e.g. `-1..-4` or unsigned
+                            // wrap-around `0xFE`/`0xFFFE`), emit `Sub(base, neg)` so Z80/16-bit
+                            // backends can use `dec a`/`dec hl` instead of adding `0xFFFE` (#575).
+                            let neg = truncate_int(0i64.wrapping_sub(sum), it);
+                            let use_sub = mode == ArithMode::Wrapping
+                                && sum != 0
+                                && match it {
+                                    IntType::U8 | IntType::U16 | IntType::U32 => {
+                                        neg > 0 && neg <= 4 && neg < sum
+                                    }
+                                    IntType::I8 | IntType::I16 | IntType::I32 => {
+                                        sum < 0 && neg > 0 && neg <= 4
+                                    }
+                                };
+                            let (emit_op, emit_c) = if use_sub {
+                                (IrBinOp::Sub, neg)
+                            } else {
+                                (IrBinOp::Add, sum)
+                            };
                             let c_vid = next_val;
                             next_val += 1;
-                            const_ints.insert(c_vid, (it, sum));
+                            const_ints.insert(c_vid, (it, emit_c));
                             new_insts.push(IrInst::ConstInt {
                                 dst: c_vid,
                                 ty: IrType::Int(it),
-                                val: sum,
+                                val: emit_c,
                             });
                             dropped.push(false);
                             let dst_idx = new_insts.len();
                             new_insts.push(IrInst::BinOp {
                                 dst,
-                                op: IrBinOp::Add,
+                                op: emit_op,
                                 mode,
                                 ty: IrType::Int(it),
                                 lhs: base,
@@ -329,7 +357,7 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
                 }
                 new_insts.push(IrInst::BinOp {
                     dst,
-                    op: IrBinOp::Add,
+                    op,
                     mode,
                     ty: IrType::Int(it),
                     lhs,
@@ -1288,5 +1316,159 @@ mod tests {
             prog.functions[0].blocks[1].insts.last(),
             Some(IrInst::StorePtr { addr: 3, .. })
         ));
+    }
+
+    #[test]
+    fn issue575_reassociates_wrapping_add_sub_const_chains() {
+        let u8t = IrType::Int(IntType::U8);
+        // x = load slot 0
+        // a = x +% 16
+        // b = a -% 2   -> x +% 14
+        // c = (x -% 10) +% 3 -> x +% 249
+        // d = (x -% 1) -% 2  -> x -% 3
+        let mut func = base_fn(
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 16,
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 2,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 2,
+                        rhs: 3,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 10,
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 5,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 7,
+                        ty: u8t.clone(),
+                        val: 3,
+                    },
+                    IrInst::BinOp {
+                        dst: 8,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 6,
+                        rhs: 7,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 9,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 10,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 9,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 10,
+                        rhs: 3,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 12,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 4,
+                        rhs: 8,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 13,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 12,
+                        rhs: 11,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(13)),
+            }],
+            14,
+        );
+        func.param_count = 1;
+        func.locals = vec![crate::LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8t,
+            mutable: false,
+        }];
+        let mut prog = verify_prog(func);
+        assert!(gvn(&mut prog.functions[0]));
+        verify_program(&prog).expect("reassociated GVN output must verify");
+
+        let insts = &prog.functions[0].blocks[0].insts;
+        let const_of = |vid: ValueId| -> Option<i64> {
+            insts.iter().find_map(|i| match *i {
+                IrInst::ConstInt { dst, val, .. } if dst == vid => Some(val),
+                _ => None,
+            })
+        };
+        // dst 4 = x +% 14
+        assert!(insts.iter().any(|i| matches!(
+            *i,
+            IrInst::BinOp { dst: 4, op: IrBinOp::Add, lhs: 0, rhs, .. } if const_of(rhs) == Some(14)
+        )));
+        // dst 8 = x +% 249
+        assert!(insts.iter().any(|i| matches!(
+            *i,
+            IrInst::BinOp { dst: 8, op: IrBinOp::Add, lhs: 0, rhs, .. } if const_of(rhs) == Some(249)
+        )));
+        // dst 11 = x -% 3
+        assert!(insts.iter().any(|i| matches!(
+            *i,
+            IrInst::BinOp { dst: 11, op: IrBinOp::Sub, lhs: 0, rhs, .. } if const_of(rhs) == Some(3)
+        )));
     }
 }
