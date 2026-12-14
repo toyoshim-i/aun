@@ -13,7 +13,7 @@ use crate::cfg::Cfg;
 use crate::{
     ArithMode, BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, IrUnOp, Terminator, ValueId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_ARM_INSTS: usize = 4;
 const MAX_DIFF_PHIS: usize = 2;
@@ -616,6 +616,733 @@ fn merge_single_pred_block(func: &mut IrFunction, merge_id: BlockId) {
     }
 }
 
+fn is_mem_write_or_barrier(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::StorePtr { .. }
+            | IrInst::MemCopy { .. }
+            | IrInst::MemSet { .. }
+            | IrInst::MemFill { .. }
+            | IrInst::Call { .. }
+            | IrInst::CallIndirect { .. }
+            | IrInst::ExternCall { .. }
+            | IrInst::InlineAsm { .. }
+            | IrInst::BcdFromInt { .. }
+            | IrInst::BcdChain { .. }
+            | IrInst::BcdChainConst { .. }
+            | IrInst::Panic { .. }
+            | IrInst::LoadPtr { volatile: true, .. }
+    )
+}
+
+fn vals_equiv_ro(
+    a: ValueId,
+    b: ValueId,
+    def_inst: &HashMap<ValueId, &IrInst>,
+    def_block: &HashMap<ValueId, BlockId>,
+    b0: BlockId,
+    m1: BlockId,
+    depth: u8,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let (Some(ia), Some(ib)) = (def_inst.get(&a), def_inst.get(&b)) else {
+        return false;
+    };
+    match (ia, ib) {
+        (
+            IrInst::ConstInt {
+                ty: t1, val: v1, ..
+            },
+            IrInst::ConstInt {
+                ty: t2, val: v2, ..
+            },
+        ) => t1 == t2 && v1 == v2,
+        (IrInst::ConstBool { val: v1, .. }, IrInst::ConstBool { val: v2, .. }) => v1 == v2,
+        (IrInst::AddrGlobal { global: g1, .. }, IrInst::AddrGlobal { global: g2, .. }) => g1 == g2,
+        (
+            IrInst::LoadPtr {
+                addr: a1,
+                ty: t1,
+                volatile: false,
+                ..
+            },
+            IrInst::LoadPtr {
+                addr: a2,
+                ty: t2,
+                volatile: false,
+                ..
+            },
+        ) => {
+            // Only equate non-volatile LoadPtrs when `a` is defined in `B0` and `b` in `M1`
+            // (so caller's mem-write check guarantees no store occurred between them).
+            t1 == t2
+                && def_block.get(&a) == Some(&b0)
+                && def_block.get(&b) == Some(&m1)
+                && vals_equiv_ro(*a1, *a2, def_inst, def_block, b0, m1, depth - 1)
+        }
+        (
+            IrInst::BinOp {
+                op: o1,
+                mode: m1_,
+                ty: t1,
+                lhs: l1,
+                rhs: r1,
+                ..
+            },
+            IrInst::BinOp {
+                op: o2,
+                mode: m2_,
+                ty: t2,
+                lhs: l2,
+                rhs: r2,
+                ..
+            },
+        ) => {
+            o1 == o2
+                && m1_ == m2_
+                && t1 == t2
+                && vals_equiv_ro(*l1, *l2, def_inst, def_block, b0, m1, depth - 1)
+                && vals_equiv_ro(*r1, *r2, def_inst, def_block, b0, m1, depth - 1)
+        }
+        (
+            IrInst::UnOp {
+                op: o1,
+                mode: m1_,
+                ty: t1,
+                val: v1,
+                ..
+            },
+            IrInst::UnOp {
+                op: o2,
+                mode: m2_,
+                ty: t2,
+                val: v2,
+                ..
+            },
+        ) => {
+            o1 == o2
+                && m1_ == m2_
+                && t1 == t2
+                && vals_equiv_ro(*v1, *v2, def_inst, def_block, b0, m1, depth - 1)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_hoistable_mid_inst(inst: &IrInst, allow_ro_load: bool) -> bool {
+    match inst {
+        IrInst::LoadPtr {
+            volatile: false, ..
+        } => allow_ro_load,
+        IrInst::ConstInt { .. }
+        | IrInst::ConstBool { .. }
+        | IrInst::AddrLocal { .. }
+        | IrInst::AddrGlobal { .. }
+        | IrInst::FieldAddr { .. }
+        | IrInst::Cast { .. }
+        | IrInst::FixedInt { .. }
+        | IrInst::Select { .. }
+        | IrInst::MakeSlice { .. }
+        | IrInst::SlicePtr { .. }
+        | IrInst::SliceLen { .. } => true,
+        IrInst::UnOp { op, mode, .. } => *op == IrUnOp::Not || *mode != ArithMode::Checked,
+        IrInst::BinOp { op, mode, .. } => {
+            matches!(
+                op,
+                IrBinOp::Eq
+                    | IrBinOp::Ne
+                    | IrBinOp::Lt
+                    | IrBinOp::Le
+                    | IrBinOp::Gt
+                    | IrBinOp::Ge
+                    | IrBinOp::BitAnd
+                    | IrBinOp::BitOr
+                    | IrBinOp::BitXor
+                    | IrBinOp::Shl
+                    | IrBinOp::Shr
+            ) || (*mode != ArithMode::Checked && !matches!(op, IrBinOp::Div | IrBinOp::Rem))
+        }
+        _ => false,
+    }
+}
+
+fn replace_val_in_inst(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
+    inst.for_each_use_mut(|u| {
+        if let Some(&nv) = map.get(u) {
+            *u = nv;
+        }
+    });
+}
+
+fn replace_val_in_term(term: &mut Terminator, map: &HashMap<ValueId, ValueId>) {
+    match term {
+        Terminator::Branch { cond, .. } => {
+            if let Some(&nv) = map.get(cond) {
+                *cond = nv;
+            }
+        }
+        Terminator::Return(Some(v)) => {
+            if let Some(&nv) = map.get(v) {
+                *v = nv;
+            }
+        }
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+/// Collapses trivial single-predecessor `A -> Goto(B)` chains in SSA form (where `B` has no
+/// `Phi`s and `A` is `B`'s sole predecessor) so inner `else if` merge blocks become directly
+/// adjacent to the following `Branch` for `fuse_same_cond_diamonds` (#573).
+fn merge_single_pred_gotos_ssa(func: &mut IrFunction) -> bool {
+    let mut any = false;
+    loop {
+        let cfg = Cfg::build(func);
+        let Some(entry_id) = cfg.entry_block() else {
+            break;
+        };
+        let bb_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut pair: Option<(BlockId, BlockId)> = None;
+        for bb in &func.blocks {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            if let Terminator::Goto(succ) = bb.term
+                && succ != bb.id
+                && succ != entry_id
+                && cfg.preds(succ) == [bb.id]
+                && let Some(&si) = bb_idx.get(&succ)
+                && !func.blocks[si]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::Phi { .. }))
+            {
+                pair = Some((bb.id, succ));
+                break;
+            }
+        }
+        let Some((a, b)) = pair else {
+            break;
+        };
+        let bi = bb_idx[&b];
+        let b_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let b_term = func.blocks[bi].term.clone();
+        let ai = bb_idx[&a];
+        func.blocks[ai].insts.extend(b_insts);
+        func.blocks[ai].term = b_term;
+        for blk in &mut func.blocks {
+            for inst in &mut blk.insts {
+                let IrInst::Phi { incoming, .. } = inst else {
+                    break;
+                };
+                for (pred, _) in incoming.iter_mut() {
+                    if *pred == b {
+                        *pred = a;
+                    }
+                }
+                incoming.sort_by_key(|&(p, _)| p);
+            }
+        }
+        func.blocks.retain(|blk| blk.id != b);
+        any = true;
+    }
+    any
+}
+
+/// Fuses adjacent SSA CFG branch diamonds (and nested `if / else if / else` ladders) that test
+/// the same boolean condition (or its `UnOp::Not` negation) into a single branch (#573).
+///
+/// Runs inside `optimize_function_ssa_with_config` so `gvn` + `forward_memory_loads` have already
+/// unified identical pure conditions (including repeated static loads like `fuma_act != 0`).
+pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+
+    for _ in 0..32 {
+        let cfg = Cfg::build(func);
+        let bb_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+
+        let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+        let mut def_inst: HashMap<ValueId, &IrInst> = HashMap::new();
+        let mut not_of: HashMap<ValueId, ValueId> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst() {
+                    def_block.insert(d, bb.id);
+                    def_inst.insert(d, inst);
+                }
+                if let IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Not,
+                    val,
+                    ..
+                } = inst
+                {
+                    not_of.insert(*dst, *val);
+                }
+            }
+        }
+
+        let branches: Vec<(BlockId, ValueId, BlockId, BlockId)> = func
+            .blocks
+            .iter()
+            .filter_map(|bb| {
+                if !cfg.is_reachable(bb.id) {
+                    return None;
+                }
+                if let Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } = bb.term
+                    && then_bb != else_bb
+                    && then_bb != bb.id
+                    && else_bb != bb.id
+                {
+                    Some((bb.id, cond, then_bb, else_bb))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut fused_one = false;
+
+        'outer: for &(b0, c1, t1, e1) in &branches {
+            if cfg.preds(t1) != [b0] || cfg.preds(e1) != [b0] {
+                continue;
+            }
+            for &(m1, c2, t2_raw, e2_raw) in &branches {
+                if m1 == b0 || m1 == t1 || m1 == e1 {
+                    continue;
+                }
+                if !cfg.dominates(b0, m1) {
+                    continue;
+                }
+                let region_is_mem_ro = !func.blocks.iter().any(|bb| {
+                    (bb.id == b0
+                        || cfg.dominates(t1, bb.id)
+                        || cfg.dominates(e1, bb.id)
+                        || bb.id == m1)
+                        && bb.insts.iter().any(is_mem_write_or_barrier)
+                });
+                let swapped = if c2 == c1 {
+                    false
+                } else if not_of.get(&c2) == Some(&c1) || not_of.get(&c1) == Some(&c2) {
+                    true
+                } else if region_is_mem_ro
+                    && vals_equiv_ro(c1, c2, &def_inst, &def_block, b0, m1, 4)
+                {
+                    false
+                } else if region_is_mem_ro
+                    && not_of.get(&c2).is_some_and(|&inner| {
+                        vals_equiv_ro(c1, inner, &def_inst, &def_block, b0, m1, 4)
+                    })
+                {
+                    true
+                } else {
+                    continue;
+                };
+                let (t2, e2) = if swapped {
+                    (e2_raw, t2_raw)
+                } else {
+                    (t2_raw, e2_raw)
+                };
+                if [b0, t1, e1, m1].contains(&t2) || [b0, t1, e1, m1].contains(&e2) {
+                    continue;
+                }
+                if cfg.preds(t2) != [m1] || cfg.preds(e2) != [m1] {
+                    continue;
+                }
+
+                let m1_preds = cfg.preds(m1);
+                if m1_preds.len() < 2 {
+                    continue;
+                }
+                let mut then_preds_1: Vec<BlockId> = Vec::new();
+                let mut else_preds_1: Vec<BlockId> = Vec::new();
+                let mut preds_ok = true;
+                for &p in m1_preds {
+                    if cfg.dominates(m1, p) {
+                        preds_ok = false;
+                        break;
+                    }
+                    let Some(&pi) = bb_idx.get(&p) else {
+                        preds_ok = false;
+                        break;
+                    };
+                    if !matches!(func.blocks[pi].term, Terminator::Goto(g) if g == m1) {
+                        preds_ok = false;
+                        break;
+                    }
+                    let in_t = cfg.dominates(t1, p);
+                    let in_e = cfg.dominates(e1, p);
+                    if in_t && !in_e {
+                        then_preds_1.push(p);
+                    } else if in_e && !in_t {
+                        else_preds_1.push(p);
+                    } else {
+                        preds_ok = false;
+                        break;
+                    }
+                }
+                if !preds_ok || then_preds_1.is_empty() || else_preds_1.is_empty() {
+                    continue;
+                }
+
+                let m1i = bb_idx[&m1];
+                let phi_count = func.blocks[m1i]
+                    .insts
+                    .iter()
+                    .take_while(|i| matches!(i, IrInst::Phi { .. }))
+                    .count();
+                let m1_phis = &func.blocks[m1i].insts[..phi_count];
+                let mid_insts = &func.blocks[m1i].insts[phi_count..];
+
+                let m1_phi_ids: HashSet<ValueId> = m1_phis.iter().filter_map(IrInst::dst).collect();
+                let mut phi_inputs_ok = true;
+                for phi in m1_phis {
+                    if let IrInst::Phi { incoming, .. } = phi {
+                        for &(_, v) in incoming {
+                            if m1_phi_ids.contains(&v) {
+                                phi_inputs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !phi_inputs_ok {
+                    continue;
+                }
+
+                let mut hoisted_defs: HashSet<ValueId> = HashSet::new();
+                let mut mid_ok = true;
+                for inst in mid_insts {
+                    if !is_pure_hoistable_mid_inst(inst, region_is_mem_ro) {
+                        mid_ok = false;
+                        break;
+                    }
+                    let mut ops_ok = true;
+                    inst.for_each_use(|u| {
+                        if hoisted_defs.contains(&u) {
+                            return;
+                        }
+                        if let Some(&db) = def_block.get(&u)
+                            && !cfg.dominates(db, b0)
+                        {
+                            ops_ok = false;
+                        }
+                    });
+                    if !ops_ok {
+                        mid_ok = false;
+                        break;
+                    }
+                    if let Some(d) = inst.dst() {
+                        hoisted_defs.insert(d);
+                    }
+                }
+                if !mid_ok {
+                    continue;
+                }
+
+                let mut dom_t2: HashSet<BlockId> = HashSet::new();
+                let mut dom_e2: HashSet<BlockId> = HashSet::new();
+                for bb in &func.blocks {
+                    if cfg.is_reachable(bb.id) {
+                        if cfg.dominates(t2, bb.id) {
+                            dom_t2.insert(bb.id);
+                        } else if cfg.dominates(e2, bb.id) {
+                            dom_e2.insert(bb.id);
+                        }
+                    }
+                }
+                let mut exit_targets: BTreeSet<BlockId> = BTreeSet::new();
+                for &b in dom_t2.iter().chain(dom_e2.iter()) {
+                    for &s in cfg.succs(b) {
+                        if !dom_t2.contains(&s) && !dom_e2.contains(&s) {
+                            exit_targets.insert(s);
+                        }
+                    }
+                }
+
+                let mut has_outside_non_phi_use = false;
+                let mut has_outside_phi_use = false;
+                let mut outside_use_bbs: Vec<BlockId> = Vec::new();
+                let mut outside_phi_bbs: BTreeSet<BlockId> = BTreeSet::new();
+                let mut outside_phi_preds: Vec<BlockId> = Vec::new();
+                let mut outside_phi_only_from_t2e2 = true;
+
+                if !m1_phi_ids.is_empty() {
+                    for bb in &func.blocks {
+                        if bb.id == m1 || dom_t2.contains(&bb.id) || dom_e2.contains(&bb.id) {
+                            continue;
+                        }
+                        for inst in &bb.insts {
+                            if let IrInst::Phi { incoming, .. } = inst {
+                                for &(pred, v) in incoming {
+                                    if m1_phi_ids.contains(&v) {
+                                        has_outside_phi_use = true;
+                                        outside_phi_bbs.insert(bb.id);
+                                        outside_phi_preds.push(pred);
+                                        if !dom_t2.contains(&pred) && !dom_e2.contains(&pred) {
+                                            outside_phi_only_from_t2e2 = false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut used = false;
+                                inst.for_each_use(|u| {
+                                    if m1_phi_ids.contains(&u) {
+                                        used = true;
+                                    }
+                                });
+                                if used {
+                                    has_outside_non_phi_use = true;
+                                    outside_use_bbs.push(bb.id);
+                                }
+                            }
+                        }
+                        if let Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) =
+                            bb.term
+                            && m1_phi_ids.contains(&v)
+                        {
+                            has_outside_non_phi_use = true;
+                            outside_use_bbs.push(bb.id);
+                        }
+                    }
+                }
+
+                enum OutsideStrategy {
+                    None,
+                    RewriteM2PhisOnly(BlockId),
+                    PlacePhisAtM2(BlockId),
+                }
+
+                let strategy = if !has_outside_non_phi_use && !has_outside_phi_use {
+                    OutsideStrategy::None
+                } else if !has_outside_non_phi_use
+                    && outside_phi_only_from_t2e2
+                    && outside_phi_bbs.len() == 1
+                {
+                    let m2 = *outside_phi_bbs.iter().next().unwrap();
+                    if m2 == b0 || m2 == m1 || cfg.dominates(m2, b0) {
+                        continue;
+                    }
+                    OutsideStrategy::RewriteM2PhisOnly(m2)
+                } else if exit_targets.len() == 1 {
+                    let m2 = *exit_targets.iter().next().unwrap();
+                    if m2 == b0
+                        || m2 == m1
+                        || cfg.dominates(m2, b0)
+                        || !cfg.dominates(m1, m2)
+                        || cfg
+                            .preds(m2)
+                            .iter()
+                            .any(|p| !dom_t2.contains(p) && !dom_e2.contains(p))
+                        || outside_use_bbs.iter().any(|&u| !cfg.dominates(m2, u))
+                        || outside_phi_preds.iter().any(|&p| {
+                            !dom_t2.contains(&p) && !dom_e2.contains(&p) && !cfg.dominates(m2, p)
+                        })
+                    {
+                        continue;
+                    }
+                    OutsideStrategy::PlacePhisAtM2(m2)
+                } else {
+                    continue;
+                };
+
+                struct PhiInfo {
+                    dst: ValueId,
+                    ty: IrType,
+                    incoming: Vec<(BlockId, ValueId)>,
+                }
+                let m1_phis_owned: Vec<PhiInfo> = m1_phis
+                    .iter()
+                    .map(|inst| match inst {
+                        IrInst::Phi { dst, ty, incoming } => PhiInfo {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            incoming: incoming.clone(),
+                        },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let mid_owned: Vec<IrInst> = mid_insts.to_vec();
+
+                if !mid_owned.is_empty() {
+                    func.blocks[bb_idx[&b0]].insts.extend(mid_owned);
+                }
+
+                let mut then_map: HashMap<ValueId, ValueId> = HashMap::new();
+                let mut else_map: HashMap<ValueId, ValueId> = HashMap::new();
+                let mut t2_new_phis: Vec<IrInst> = Vec::new();
+                let mut e2_new_phis: Vec<IrInst> = Vec::new();
+
+                for PhiInfo { dst, ty, incoming } in &m1_phis_owned {
+                    let mut t_inc: Vec<(BlockId, ValueId)> = incoming
+                        .iter()
+                        .copied()
+                        .filter(|(p, _)| then_preds_1.contains(p))
+                        .collect();
+                    t_inc.sort_by_key(|&(p, _)| p);
+                    let t_val = if t_inc.len() == 1 || t_inc.windows(2).all(|w| w[0].1 == w[1].1) {
+                        t_inc[0].1
+                    } else {
+                        let nv = func.next_val;
+                        func.next_val += 1;
+                        t2_new_phis.push(IrInst::Phi {
+                            dst: nv,
+                            ty: ty.clone(),
+                            incoming: t_inc,
+                        });
+                        nv
+                    };
+                    then_map.insert(*dst, t_val);
+
+                    let mut e_inc: Vec<(BlockId, ValueId)> = incoming
+                        .iter()
+                        .copied()
+                        .filter(|(p, _)| else_preds_1.contains(p))
+                        .collect();
+                    e_inc.sort_by_key(|&(p, _)| p);
+                    let e_val = if e_inc.len() == 1 || e_inc.windows(2).all(|w| w[0].1 == w[1].1) {
+                        e_inc[0].1
+                    } else {
+                        let nv = func.next_val;
+                        func.next_val += 1;
+                        e2_new_phis.push(IrInst::Phi {
+                            dst: nv,
+                            ty: ty.clone(),
+                            incoming: e_inc,
+                        });
+                        nv
+                    };
+                    else_map.insert(*dst, e_val);
+                }
+
+                if !t2_new_phis.is_empty() {
+                    let t2i = bb_idx[&t2];
+                    func.blocks[t2i].insts.splice(0..0, t2_new_phis);
+                }
+                if !e2_new_phis.is_empty() {
+                    let e2i = bb_idx[&e2];
+                    func.blocks[e2i].insts.splice(0..0, e2_new_phis);
+                }
+
+                for bb in &mut func.blocks {
+                    if dom_t2.contains(&bb.id) {
+                        for inst in &mut bb.insts {
+                            replace_val_in_inst(inst, &then_map);
+                        }
+                        replace_val_in_term(&mut bb.term, &then_map);
+                    } else if dom_e2.contains(&bb.id) {
+                        for inst in &mut bb.insts {
+                            replace_val_in_inst(inst, &else_map);
+                        }
+                        replace_val_in_term(&mut bb.term, &else_map);
+                    }
+                }
+
+                match strategy {
+                    OutsideStrategy::None => {}
+                    OutsideStrategy::RewriteM2PhisOnly(m2) => {
+                        let m2i = bb_idx[&m2];
+                        for inst in &mut func.blocks[m2i].insts {
+                            let IrInst::Phi { incoming, .. } = inst else {
+                                break;
+                            };
+                            for (pred, v) in incoming.iter_mut() {
+                                if dom_t2.contains(pred) {
+                                    if let Some(&nv) = then_map.get(v) {
+                                        *v = nv;
+                                    }
+                                } else if dom_e2.contains(pred)
+                                    && let Some(&nv) = else_map.get(v)
+                                {
+                                    *v = nv;
+                                }
+                            }
+                        }
+                    }
+                    OutsideStrategy::PlacePhisAtM2(m2) => {
+                        let m2i = bb_idx[&m2];
+                        for inst in &mut func.blocks[m2i].insts {
+                            let IrInst::Phi { incoming, .. } = inst else {
+                                break;
+                            };
+                            for (pred, v) in incoming.iter_mut() {
+                                if dom_t2.contains(pred) {
+                                    if let Some(&nv) = then_map.get(v) {
+                                        *v = nv;
+                                    }
+                                } else if dom_e2.contains(pred)
+                                    && let Some(&nv) = else_map.get(v)
+                                {
+                                    *v = nv;
+                                }
+                            }
+                        }
+                        let m2_preds: Vec<BlockId> = cfg.preds(m2).to_vec();
+                        let mut carried_phis: Vec<IrInst> = Vec::with_capacity(m1_phis_owned.len());
+                        for PhiInfo { dst, ty, .. } in &m1_phis_owned {
+                            let mut inc: Vec<(BlockId, ValueId)> = m2_preds
+                                .iter()
+                                .map(|&q| {
+                                    let v = if dom_t2.contains(&q) {
+                                        then_map[dst]
+                                    } else {
+                                        else_map[dst]
+                                    };
+                                    (q, v)
+                                })
+                                .collect();
+                            inc.sort_by_key(|&(p, _)| p);
+                            carried_phis.push(IrInst::Phi {
+                                dst: *dst,
+                                ty: ty.clone(),
+                                incoming: inc,
+                            });
+                        }
+                        func.blocks[m2i].insts.splice(0..0, carried_phis);
+                    }
+                }
+
+                for &p in &then_preds_1 {
+                    func.blocks[bb_idx[&p]].term = Terminator::Goto(t2);
+                }
+                for &p in &else_preds_1 {
+                    func.blocks[bb_idx[&p]].term = Terminator::Goto(e2);
+                }
+                func.blocks.retain(|b| b.id != m1);
+                merge_single_pred_gotos_ssa(func);
+
+                any_changed = true;
+                fused_one = true;
+                break 'outer;
+            }
+        }
+
+        if !fused_one {
+            break;
+        }
+    }
+
+    any_changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +1478,139 @@ mod tests {
             .count();
         assert_eq!(sel_count, 2);
         assert!(crate::verify::verify_program(&prog).is_ok());
+    }
+
+    #[test]
+    fn issue573_fuses_adjacent_same_cond_diamonds() {
+        let u8t = IrType::Int(IntType::U8);
+        let func = IrFunction {
+            id: 0,
+            name: "fuse_two".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "is_sm".into(),
+                ty: IrType::Bool,
+                mutable: false,
+            }],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: IrType::Bool,
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 3,
+                    }],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 4,
+                    }],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::Phi {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        incoming: vec![(1, 1), (2, 2)],
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 4,
+                        else_bb: 5,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 20,
+                    }],
+                    term: Terminator::Goto(6),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 28,
+                    }],
+                    term: Terminator::Goto(6),
+                },
+                BasicBlock {
+                    id: 6,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 6,
+                            ty: u8t.clone(),
+                            incoming: vec![(4, 4), (5, 5)],
+                        },
+                        IrInst::BinOp {
+                            dst: 7,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t,
+                            lhs: 3,
+                            rhs: 6,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(7)),
+                },
+            ],
+            next_val: 8,
+        };
+        let mut prog = IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        };
+        assert!(fuse_same_cond_diamonds(&mut prog.functions[0]));
+        crate::verify::verify_program(&prog).expect("fused diamonds must verify");
+        let branch_count = prog.functions[0]
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Terminator::Branch { .. }))
+            .count();
+        assert_eq!(
+            branch_count, 1,
+            "two same-cond diamonds must fuse to 1 branch"
+        );
     }
 }

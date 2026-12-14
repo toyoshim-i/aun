@@ -724,6 +724,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= narrow_index_addr_u8_casts(func);
         changed |= crate::gvn::gvn(func);
         changed |= forward_memory_loads(func, cfg.data_layout);
+        changed |= crate::select::fuse_same_cond_diamonds(func);
         changed |= crate::licm::licm_with_options(
             func,
             !cfg.rematerialize_local_loads,

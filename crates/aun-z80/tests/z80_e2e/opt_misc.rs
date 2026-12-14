@@ -1939,3 +1939,120 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #568 Z80 runtime failed:\n{body}");
 }
+
+#[test]
+fn z80_e2e_issue573_fuses_adjacent_same_cond_diamonds_and_ladders() {
+    let src = r#"
+static mut G_FUMA_ACT: u8 = 0u8;
+static mut G_OUT: [u8; 5] = [0u8; 5];
+
+#[inline(never)]
+pub fn s4_lnt_dims(is_sm: bool) {
+    let w: u8 = if is_sm { 3u8 } else { 4u8 };
+    let h: u8 = if is_sm { 20u8 } else { 28u8 };
+    let stride: u8 = if is_sm { 60u8 } else { 112u8 };
+    G_OUT[0] = w;
+    G_OUT[1] = h;
+    G_OUT[2] = stride;
+}
+
+#[inline(never)]
+pub fn boss_slots(chest_purged: bool, seal_broken: bool) {
+    let bslot: u8 = if chest_purged {
+        1u8
+    } else if seal_broken {
+        2u8
+    } else {
+        3u8
+    };
+    let hslot: u8 = if chest_purged {
+        10u8
+    } else if seal_broken {
+        20u8
+    } else {
+        30u8
+    };
+    G_OUT[3] = bslot;
+    G_OUT[4] = hslot;
+}
+
+#[inline(never)]
+pub fn vfx_fuma_pair() -> u8 {
+    let start_c: u8 = if G_FUMA_ACT != 0u8 { 5u8 } else { 1u8 };
+    let cnt: u8 = if G_FUMA_ACT != 0u8 { 9u8 } else { 2u8 };
+    start_c +% cnt
+}
+
+pub fn main() -> u8 {
+    s4_lnt_dims(true);
+    if G_OUT[0] != 3u8 || G_OUT[1] != 20u8 || G_OUT[2] != 60u8 { return 1u8; }
+    s4_lnt_dims(false);
+    if G_OUT[0] != 4u8 || G_OUT[1] != 28u8 || G_OUT[2] != 112u8 { return 2u8; }
+
+    boss_slots(true, false);
+    if G_OUT[3] != 1u8 || G_OUT[4] != 10u8 { return 3u8; }
+    boss_slots(false, true);
+    if G_OUT[3] != 2u8 || G_OUT[4] != 20u8 { return 4u8; }
+    boss_slots(false, false);
+    if G_OUT[3] != 3u8 || G_OUT[4] != 30u8 { return 5u8; }
+
+    G_FUMA_ACT = 0u8;
+    if vfx_fuma_pair() != 3u8 { return 6u8; }
+    G_FUMA_ACT = 1u8;
+    if vfx_fuma_pair() != 14u8 { return 7u8; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #573");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #573");
+
+    let extract = |name: &str| -> String {
+        let header = format!("{name}:");
+        let prefix = format!("{name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&prefix)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let count_cond_branches = |body: &str| -> usize {
+        body.lines()
+            .filter(|l| {
+                let t = l.trim();
+                (t.starts_with("jr ") || t.starts_with("jp ")) && t.contains(',')
+            })
+            .count()
+    };
+
+    let lnt_body = extract("s4_lnt_dims");
+    assert_eq!(
+        count_cond_branches(&lnt_body),
+        1,
+        "issue #573: 3 consecutive same-cond selects in s4_lnt_dims must fuse to 1 branch:\n{lnt_body}"
+    );
+    let boss_body = extract("boss_slots");
+    assert!(
+        count_cond_branches(&boss_body) <= 2,
+        "issue #573: repeated if/else-if/else ladder in boss_slots must fuse to <=2 branches:\n{boss_body}"
+    );
+    let fuma_body = extract("vfx_fuma_pair");
+    assert_eq!(
+        count_cond_branches(&fuma_body),
+        1,
+        "issue #573: repeated G_FUMA_ACT != 0 selects must fuse to 1 branch:\n{fuma_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #573 Z80 runtime failed at check {}", cpu.a);
+}
