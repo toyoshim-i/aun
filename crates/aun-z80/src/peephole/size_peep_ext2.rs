@@ -41,6 +41,162 @@ pub(super) fn fold_adjacent_hl_sym_addrs_final(buf: &LineBuffer) -> LineBuffer {
     LineBuffer::from(LirLine::parse_legacy_lines(&lines))
 }
 
+/// #560: coalesces consecutive `pop rr; <middle>; push rr` save/restore boundaries for `BC`/`DE`
+/// across back-to-back calls in the same basic block.
+///
+/// Removing both `pop rr` and `push rr` keeps the previously pushed value of `rr` on top of the
+/// stack across `<middle>` without restoring it into `rr` yet. This is sound when:
+/// 1. `<middle>` never reads or writes `rr`, never transfers control, never observes `SP` directly,
+///    and keeps `SP` balanced (`sp_depth >= 0` throughout and `0` at `push rr`); and
+/// 2. Every sub-register of `rr` is dead immediately after `push rr` (overwritten before any read,
+///    with `call` instructions checked against their `@uses=` annotation).
+pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
+    use crate::lir::{ControlFlow, LirInst, LirItem, Reg16, RegSet, StackEffect};
+
+    let mut lines: Vec<LirLine> = buf.to_vec();
+    let mut any_changed = false;
+
+    for _ in 0..8 {
+        let n = lines.len();
+        let mut deleted = vec![false; n];
+        let mut pass_changed = false;
+        let mut i = 0usize;
+        while i < n {
+            if deleted[i] || lines[i].inline_asm || lines[i].annotations.barrier {
+                i += 1;
+                continue;
+            }
+            let reg = match lines[i].item {
+                LirItem::Inst(LirInst::Pop(r @ (Reg16::BC | Reg16::DE))) => r,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let reg_bits = RegSet::r16(reg);
+            let sp_bits = RegSet::r16(Reg16::SP);
+
+            let mut sp_depth: i32 = 0;
+            let mut matched_push: Option<usize> = None;
+            for (k, line) in lines.iter().enumerate().skip(i + 1) {
+                if deleted[k] {
+                    continue;
+                }
+                if line.inline_asm || line.annotations.barrier || line.annotations.region.is_some()
+                {
+                    break;
+                }
+                match &line.item {
+                    LirItem::Comment(_) | LirItem::Blank => continue,
+                    LirItem::Inst(inst) => {
+                        if matches!(inst, LirInst::Push(r2) if *r2 == reg) && sp_depth == 0 {
+                            matched_push = Some(k);
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown || eff.flow != ControlFlow::Next {
+                            break;
+                        }
+                        if eff.reads.intersects(reg_bits) || eff.writes.intersects(reg_bits) {
+                            break;
+                        }
+                        if matches!(inst, LirInst::ExSpHl | LirInst::ExSpIndex(_)) {
+                            break;
+                        }
+                        match inst {
+                            LirInst::Push(_) => {
+                                sp_depth += 2;
+                            }
+                            LirInst::Pop(_) => {
+                                if sp_depth < 2 {
+                                    break;
+                                }
+                                sp_depth -= 2;
+                            }
+                            _ => {
+                                if eff.stack != StackEffect::Adjust(0)
+                                    || eff.reads.intersects(sp_bits)
+                                    || eff.writes.intersects(sp_bits)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            if let Some(push_idx) = matched_push {
+                // Verify every sub-register of `reg` is overwritten before being read after `push_idx`.
+                let mut need = reg_bits;
+                let mut dead = false;
+                for (m, line) in lines.iter().enumerate().skip(push_idx + 1) {
+                    if deleted[m] {
+                        continue;
+                    }
+                    if line.inline_asm
+                        || line.annotations.barrier
+                        || line.annotations.region.is_some()
+                    {
+                        break;
+                    }
+                    match &line.item {
+                        LirItem::Comment(_) | LirItem::Blank => continue,
+                        LirItem::Inst(LirInst::Call { cond: None, .. }) => {
+                            let Some(uses) = &line.annotations.uses else {
+                                break;
+                            };
+                            let mut call_reads = RegSet::NONE;
+                            for &r8 in uses {
+                                call_reads |= RegSet::r8(r8);
+                            }
+                            if call_reads.intersects(need) {
+                                break;
+                            }
+                        }
+                        LirItem::Inst(inst) => {
+                            let eff = inst.effects();
+                            if eff.unknown || eff.flow != ControlFlow::Next {
+                                break;
+                            }
+                            if eff.reads.intersects(need) {
+                                break;
+                            }
+                            need = need.without(eff.writes);
+                            if need == RegSet::NONE {
+                                dead = true;
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if dead {
+                    deleted[i] = true;
+                    deleted[push_idx] = true;
+                    pass_changed = true;
+                    i = push_idx + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        if !pass_changed {
+            break;
+        }
+        any_changed = true;
+        lines = lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, line)| (!deleted[idx]).then_some(line))
+            .collect();
+    }
+
+    (LineBuffer::from(lines), any_changed)
+}
+
 fn optimize_lines(lines: &mut Vec<String>) -> bool {
     let mut any_changed = false;
 
@@ -1587,5 +1743,114 @@ pub fn hud_update_hand_472() -> u8 {
             !asm.contains("ld a, (0xF020)\n    ld (__aun_ram"),
             "issue #472: expected G_CAMPAIGN.fev_mult (0xF020) to rematerialize without __aun_ram spill:\n{asm}"
         );
+    }
+
+    #[test]
+    fn issue560_coalesce_pop_push_pairs_positive_and_negative_soundness() {
+        use super::{LineBuffer, LirLine, coalesce_pop_push_pairs};
+        // Positive: consecutive calls with dead BC/DE in between collapse both pop/push pairs.
+        let pos = "\
+foo:
+    push de
+    push bc
+    call f1 ; @uses=a,e
+    pop bc
+    pop de
+    push de
+    ld e, 0x05
+    ld a, 0x0A
+    push bc
+    call f2 ; @uses=a,e
+    pop bc
+    pop de
+    ret ; @live=a
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &pos.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (out, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(
+            changed,
+            "expected nested DE and BC pop/push pairs to coalesce"
+        );
+        let text = LirLine::into_legacy_lines(out.to_vec()).join("\n");
+        assert_eq!(
+            text.matches("push bc").count(),
+            1,
+            "expected 1 push bc:\n{text}"
+        );
+        assert_eq!(
+            text.matches("pop bc").count(),
+            1,
+            "expected 1 pop bc:\n{text}"
+        );
+        assert_eq!(
+            text.matches("push de").count(),
+            1,
+            "expected 1 push de:\n{text}"
+        );
+        assert_eq!(
+            text.matches("pop de").count(),
+            1,
+            "expected 1 pop de:\n{text}"
+        );
+
+        // Negative 1: middle instruction reads B -> must NOT drop pop bc / push bc.
+        let neg_mid = "\
+foo:
+    push bc
+    call f1 ; @uses=a
+    pop bc
+    ld a, b
+    push bc
+    call f2 ; @uses=a
+    pop bc
+    ret ; @live=a
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &neg_mid.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(!changed, "must not coalesce when middle reads B");
+
+        // Negative 2: post-push call reads B via @uses=a,b -> must NOT drop pop bc / push bc.
+        let neg_after = "\
+foo:
+    push bc
+    call f1 ; @uses=a
+    pop bc
+    ld a, 0x01
+    push bc
+    call f2 ; @uses=a,b
+    pop bc
+    ret ; @live=a
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &neg_after.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(
+            !changed,
+            "must not coalesce when callee reads B after push bc"
+        );
+
+        // Negative 3: unbalanced stack depth between pop bc and push bc -> must NOT coalesce.
+        let neg_sp = "\
+foo:
+    push bc
+    call f1 ; @uses=a
+    pop bc
+    push de
+    push bc
+    call f2 ; @uses=a
+    pop bc
+    pop de
+    ret ; @live=a
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &neg_sp.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(!changed, "must not coalesce across unbalanced push de");
     }
 }

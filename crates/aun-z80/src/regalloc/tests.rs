@@ -1173,3 +1173,59 @@ fn issue250_allocates_hot_loop_scalars_across_cold_conditional_calls() {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue560_cold_branch_loop_calls_retain_hot_loop_regs_under_size() {
+    let src = r#"
+        extern "asm" {
+            fn vdp_spr(slot: u8 in a, val: u8 in e) @ 0x4000 clobbers(af, bc, de, hl);
+        }
+        static mut G_CUR: [u8; 4] = [0u8; 4];
+        static mut G_PREV: [u8; 4] = [0u8; 4];
+        static mut G_TOG: u8 = 0u8;
+
+        pub fn update_bits_sprites(force: u8) -> u8 {
+            let tog: u8 = G_TOG;
+            let mut c: u8 = 0u8;
+            let mut drawn: u8 = 0u8;
+            while c < 4u8 {
+                let cur: u8 = G_CUR[c];
+                if force == 0u8 && cur == G_PREV[c] {
+                    c = c +% 1u8;
+                    continue;
+                }
+                G_PREV[c] = cur;
+                let base: u8 = c << 2u8;
+                vdp_spr(base, 16u8);
+                vdp_spr(base +% 1u8, cur);
+                vdp_spr(base +% 2u8, tog);
+                vdp_spr(base +% 3u8, cur ^ tog);
+                drawn = drawn +% 1u8;
+                c = c +% 1u8;
+            }
+            return drawn;
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("should compile");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = crate::CompileOptions {
+        check_bounds: false,
+        ..crate::CompileOptions::default()
+    };
+    let out = crate::compile_z80_with_options(&prog, &[], opts).expect("size compile");
+    let push_bc_count = out
+        .asm_listing
+        .lines()
+        .filter(|l| l.trim() == "push bc")
+        .count();
+    let pop_bc_count = out
+        .asm_listing
+        .lines()
+        .filter(|l| l.trim() == "pop bc")
+        .count();
+    assert!(
+        push_bc_count == 1 && pop_bc_count == 1,
+        "issue #560: expected hot loop locals in BC with 1 coalesced push/pop across 4 cold calls (got push={push_bc_count}, pop={pop_bc_count}):\n{}",
+        out.asm_listing
+    );
+}

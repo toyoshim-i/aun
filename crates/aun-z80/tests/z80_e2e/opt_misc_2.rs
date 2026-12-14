@@ -2210,3 +2210,116 @@ fn z80_e2e_issue561_early_return_guard_no_prologue_spills() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #561 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue560_cold_branch_loop_calls_keep_hot_regs() {
+    let src = r#"
+        static mut G_CUR: [u8; 4] = [0u8; 4];
+        static mut G_PREV: [u8; 4] = [0u8; 4];
+        static mut G_TOG: u8 = 0u8;
+        static mut G_LOG: [u8; 32] = [0u8; 32];
+        static mut G_LOG_LEN: u8 = 0u8;
+
+        // Force full BC+DE clobber via inline asm so calls genuinely clobber caller regs.
+        #[inline(never)]
+        fn vdp_spr(slot: u8, val: u8) {
+            let idx: u8 = G_LOG_LEN;
+            G_LOG[idx] = slot ^ val;
+            G_LOG_LEN = idx +% 1u8;
+            unsafe {
+                asm!("ld bc, 0x5A5A\nld de, 0xA5A5", clobbers(bc, de));
+            }
+        }
+
+        #[inline(never)]
+        pub fn update_bits_sprites(force: u8) -> u8 {
+            let tog: u8 = G_TOG;
+            let mut c: u8 = 0u8;
+            let mut drawn: u8 = 0u8;
+            while c < 4u8 {
+                let cur: u8 = G_CUR[c];
+                if force == 0u8 && cur == G_PREV[c] {
+                    c = c +% 1u8;
+                    continue;
+                }
+                G_PREV[c] = cur;
+                let base: u8 = c << 2u8;
+                vdp_spr(base, 0x10u8);
+                vdp_spr(base +% 1u8, cur);
+                vdp_spr(base +% 2u8, tog);
+                vdp_spr(base +% 3u8, cur ^ tog);
+                drawn = drawn +% 1u8;
+                c = c +% 1u8;
+            }
+            return drawn;
+        }
+
+        pub fn main() -> u8 {
+            G_CUR[0] = 1u8;
+            G_CUR[1] = 2u8;
+            G_CUR[2] = 3u8;
+            G_CUR[3] = 4u8;
+            G_PREV[0] = 1u8;
+            G_PREV[1] = 9u8; // differs -> 1 cold redraw, 3 hot skips
+            G_PREV[2] = 3u8;
+            G_PREV[3] = 4u8;
+            G_TOG = 0x50u8;
+            G_LOG_LEN = 0u8;
+
+            let d1: u8 = update_bits_sprites(0u8);
+            if d1 != 1u8 { return 1; }
+            if G_LOG_LEN != 4u8 { return 2; }
+            if G_PREV[1] != 2u8 { return 3; }
+            // base = 1 << 2 = 4: entries are 4^0x10=0x14, 5^2=7, 6^0x50=0x56, 7^(2^0x50)=0x55
+            if G_LOG[0] != 0x14u8 { return 4; }
+            if G_LOG[1] != 0x07u8 { return 5; }
+            if G_LOG[2] != 0x56u8 { return 6; }
+            if G_LOG[3] != 0x55u8 { return 7; }
+
+            // Second pass with force=0: all 4 iterations take the hot skip path.
+            let d2: u8 = update_bits_sprites(0u8);
+            if d2 != 0u8 { return 8; }
+            if G_LOG_LEN != 4u8 { return 9; }
+
+            // Third pass with force=1: all 4 iterations redraw (16 more log entries -> 20).
+            let d3: u8 = update_bits_sprites(1u8);
+            if d3 != 4u8 { return 10; }
+            if G_LOG_LEN != 20u8 { return 11; }
+            // Last entry (c=3, base=12, cur=4, tog=0x50): 15 ^ (4 ^ 0x50) = 15 ^ 0x54 = 0x5B
+            if G_LOG[19] != 0x5Bu8 { return 12; }
+            0
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #560");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        check_bounds: false,
+        ..CompileOptions::default()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #560");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "update_bits_sprites:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("update_bits_sprites_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let push_bc_count = fn_asm.lines().filter(|l| l.trim() == "push bc").count();
+    let pop_bc_count = fn_asm.lines().filter(|l| l.trim() == "pop bc").count();
+    assert!(
+        push_bc_count == 1 && pop_bc_count == 1,
+        "issue #560: expected 1 coalesced push/pop bc across 4 cold calls in update_bits_sprites:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #560 Z80 runtime failed at check {}", cpu.a);
+}

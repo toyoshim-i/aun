@@ -364,23 +364,37 @@ impl Cfg {
     }
 
     /// Computes static per-block execution weights with loop-depth scaling and
-    /// loop-conditional arm discounting (#250, #252).
+    /// loop-conditional arm discounting (#250, #252, #560).
+    ///
+    /// Natural loops sharing the same header (e.g. a `while` loop with early
+    /// `continue` back-edges) are merged so `loop_depth` is not double-counted
+    /// and cold arms that fail to dominate every loop latch are discounted.
     ///
     /// Blocks at loop depth `d` receive base weight `1 << (d + 1).min(4)`.
     /// Blocks inside conditional arms of their innermost natural loop (neither
-    /// the loop header nor dominating the loop latch) are discounted by half
+    /// the loop header nor dominating all loop latches) are discounted by half
     /// (minimum 1) relative to unconditional loop-body / latch blocks.
     pub fn block_weights(&self, func: &IrFunction) -> Vec<usize> {
         let n = func.blocks.len();
-        let mut loop_depth = vec![0u32; n];
-        let mut innermost_loop: Vec<Option<(usize, BlockId, BlockId)>> = vec![None; n];
+        let mut merged_loops: HashMap<BlockId, (BTreeSet<BlockId>, Vec<BlockId>)> = HashMap::new();
         for lp in self.natural_loops() {
-            let len = lp.body.len();
-            for &b in &lp.body {
+            let entry = merged_loops.entry(lp.header).or_default();
+            entry.0.extend(lp.body.iter().copied());
+            if !entry.1.contains(&lp.latch) {
+                entry.1.push(lp.latch);
+            }
+        }
+        let mut loop_depth = vec![0u32; n];
+        let mut innermost_loop: Vec<Option<(usize, BlockId)>> = vec![None; n];
+        for (&header, (body, _)) in &merged_loops {
+            let len = body.len();
+            for &b in body {
                 if let Some(&bi) = self.id_to_idx.get(&b) {
                     loop_depth[bi] += 1;
-                    if innermost_loop[bi].is_none_or(|(best_len, _, _)| len < best_len) {
-                        innermost_loop[bi] = Some((len, lp.header, lp.latch));
+                    if innermost_loop[bi]
+                        .is_none_or(|(best_len, best_hdr)| (len, header) < (best_len, best_hdr))
+                    {
+                        innermost_loop[bi] = Some((len, header));
                     }
                 }
             }
@@ -390,9 +404,10 @@ impl Cfg {
             .enumerate()
             .map(|(bi, bb)| {
                 let bw = 1usize << (loop_depth[bi] + 1).min(4);
-                if let Some((_, hdr, latch)) = innermost_loop[bi]
+                if let Some((_, hdr)) = innermost_loop[bi]
                     && bb.id != hdr
-                    && !self.dominates(bb.id, latch)
+                    && let Some((_, latches)) = merged_loops.get(&hdr)
+                    && !latches.iter().all(|&l| self.dominates(bb.id, l))
                 {
                     (bw / 2).max(1)
                 } else {

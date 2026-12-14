@@ -691,6 +691,7 @@ pub fn allocate_fn_regs_full(
     let mut addr_taken = vec![false; n_slots];
     let mut uses = vec![0usize; n_slots];
     let mut w_uses = vec![0usize; n_slots];
+    let mut max_use_bw = vec![0usize; n_slots];
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
     // Values proven to alias `IX + disp` (`disp <= 127`) so `FieldAddr` and 2-byte `LoadPtr`/`StorePtr`
     // on them are folded into `(ix + disp)` without clobbering `DE`.
@@ -732,6 +733,7 @@ pub fn allocate_fn_regs_full(
                     if s < n_slots {
                         uses[s] += 1;
                         w_uses[s] += bw;
+                        max_use_bw[s] = max_use_bw[s].max(bw);
                         if !def_sets[bi].contains(&s) {
                             use_sets[bi].insert(s);
                         }
@@ -783,6 +785,7 @@ pub fn allocate_fn_regs_full(
                     if s < n_slots {
                         uses[s] += 1;
                         w_uses[s] += bw;
+                        max_use_bw[s] = max_use_bw[s].max(bw);
                         def_sets[bi].insert(s);
                     }
                 }
@@ -916,6 +919,42 @@ pub fn allocate_fn_regs_full(
         let bb = &func.blocks[bi];
         let call_bw = bb_weight[bi];
         let mut live = live_out[bi].clone();
+        // Per-block coalesced call-save clusters (#560): consecutive calls in the same basic
+        // block with no intervening use/def of slot `s` (or asm/pool/state barriers) coalesce
+        // `pop rr; ...; push rr` into a single save/restore pair for `s`.
+        let mut cluster_c = vec![false; n_slots];
+        let mut cluster_b = vec![false; n_slots];
+        let mut cluster_bc = vec![false; n_slots];
+        let mut cluster_d = vec![false; n_slots];
+        let mut cluster_e = vec![false; n_slots];
+        let mut cluster_de = vec![false; n_slots];
+        let clear_slot_clusters = |s: usize,
+                                   cc: &mut [bool],
+                                   cb: &mut [bool],
+                                   cbc: &mut [bool],
+                                   cd: &mut [bool],
+                                   ce: &mut [bool],
+                                   cde: &mut [bool]| {
+            cc[s] = false;
+            cb[s] = false;
+            cbc[s] = false;
+            cd[s] = false;
+            ce[s] = false;
+            cde[s] = false;
+        };
+        let clear_all_clusters = |cc: &mut [bool],
+                                  cb: &mut [bool],
+                                  cbc: &mut [bool],
+                                  cd: &mut [bool],
+                                  ce: &mut [bool],
+                                  cde: &mut [bool]| {
+            cc.fill(false);
+            cb.fill(false);
+            cbc.fill(false);
+            cd.fill(false);
+            ce.fill(false);
+            cde.fill(false);
+        };
         if let Some(&bm) = bcl_bb_clobbers.get(&bi) {
             for &s in &live {
                 if bm.intersects(RegMask::B) {
@@ -937,6 +976,15 @@ pub fn allocate_fn_regs_full(
                 IrInst::StoreLocal { slot, val, ty } => {
                     let s = *slot as usize;
                     if s < n_slots {
+                        clear_slot_clusters(
+                            s,
+                            &mut cluster_c,
+                            &mut cluster_b,
+                            &mut cluster_bc,
+                            &mut cluster_d,
+                            &mut cluster_e,
+                            &mut cluster_de,
+                        );
                         for &other in &live {
                             if other != s {
                                 adj[s].insert(other);
@@ -977,29 +1025,35 @@ pub fn allocate_fn_regs_full(
                         .and_then(|m| m.get(*cid as usize).copied())
                         .unwrap_or(RegMask::BC.union(RegMask::DE));
                     for &s in &live {
-                        if cm.intersects(RegMask::C) {
+                        if cm.intersects(RegMask::C) && !cluster_c[s] {
                             live_c[s] += 1;
                             w_live_c[s] += call_bw;
+                            cluster_c[s] = true;
                         }
-                        if cm.intersects(RegMask::B) {
+                        if cm.intersects(RegMask::B) && !cluster_b[s] {
                             live_b[s] += 1;
                             w_live_b[s] += call_bw;
+                            cluster_b[s] = true;
                         }
-                        if cm.intersects(RegMask::BC) {
+                        if cm.intersects(RegMask::BC) && !cluster_bc[s] {
                             live_bc[s] += 1;
                             w_live_bc[s] += call_bw;
+                            cluster_bc[s] = true;
                         }
-                        if cm.intersects(RegMask::D) {
+                        if cm.intersects(RegMask::D) && !cluster_d[s] {
                             live_d[s] += 1;
                             w_live_d[s] += call_bw;
+                            cluster_d[s] = true;
                         }
-                        if cm.intersects(RegMask::E) {
+                        if cm.intersects(RegMask::E) && !cluster_e[s] {
                             live_e[s] += 1;
                             w_live_e[s] += call_bw;
+                            cluster_e[s] = true;
                         }
-                        if cm.intersects(RegMask::DE) {
+                        if cm.intersects(RegMask::DE) && !cluster_de[s] {
                             live_de[s] += 1;
                             w_live_de[s] += call_bw;
+                            cluster_de[s] = true;
                         }
                     }
                     if !live.is_empty() {
@@ -1100,6 +1154,14 @@ pub fn allocate_fn_regs_full(
                             w_live_de[s] += call_bw;
                         }
                     }
+                    clear_all_clusters(
+                        &mut cluster_c,
+                        &mut cluster_b,
+                        &mut cluster_bc,
+                        &mut cluster_d,
+                        &mut cluster_e,
+                        &mut cluster_de,
+                    );
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
@@ -1148,31 +1210,53 @@ pub fn allocate_fn_regs_full(
                         }
                     }
                     let em = extern_clobber_mask(ef);
+                    let ext_uses_known = ef.params.iter().all(|(_, _, reg)| {
+                        let r = reg.to_ascii_lowercase();
+                        r == "stack"
+                            || r.chars()
+                                .all(|c| matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l'))
+                    });
                     for &s in &live {
-                        if em.intersects(RegMask::C) {
+                        if em.intersects(RegMask::C) && (!ext_uses_known || !cluster_c[s]) {
                             live_c[s] += 1;
                             w_live_c[s] += call_bw;
+                            cluster_c[s] = ext_uses_known;
                         }
-                        if em.intersects(RegMask::B) {
+                        if em.intersects(RegMask::B) && (!ext_uses_known || !cluster_b[s]) {
                             live_b[s] += 1;
                             w_live_b[s] += call_bw;
+                            cluster_b[s] = ext_uses_known;
                         }
-                        if em.intersects(RegMask::BC) {
+                        if em.intersects(RegMask::BC) && (!ext_uses_known || !cluster_bc[s]) {
                             live_bc[s] += 1;
                             w_live_bc[s] += call_bw;
+                            cluster_bc[s] = ext_uses_known;
                         }
-                        if em.intersects(RegMask::D) {
+                        if em.intersects(RegMask::D) && (!ext_uses_known || !cluster_d[s]) {
                             live_d[s] += 1;
                             w_live_d[s] += call_bw;
+                            cluster_d[s] = ext_uses_known;
                         }
-                        if em.intersects(RegMask::E) {
+                        if em.intersects(RegMask::E) && (!ext_uses_known || !cluster_e[s]) {
                             live_e[s] += 1;
                             w_live_e[s] += call_bw;
+                            cluster_e[s] = ext_uses_known;
                         }
-                        if em.intersects(RegMask::DE) {
+                        if em.intersects(RegMask::DE) && (!ext_uses_known || !cluster_de[s]) {
                             live_de[s] += 1;
                             w_live_de[s] += call_bw;
+                            cluster_de[s] = ext_uses_known;
                         }
+                    }
+                    if !ext_uses_known {
+                        clear_all_clusters(
+                            &mut cluster_c,
+                            &mut cluster_b,
+                            &mut cluster_bc,
+                            &mut cluster_d,
+                            &mut cluster_e,
+                            &mut cluster_de,
+                        );
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
@@ -1185,6 +1269,14 @@ pub fn allocate_fn_regs_full(
                     clobbers,
                     ..
                 } => {
+                    clear_all_clusters(
+                        &mut cluster_c,
+                        &mut cluster_b,
+                        &mut cluster_bc,
+                        &mut cluster_d,
+                        &mut cluster_e,
+                        &mut cluster_de,
+                    );
                     let am = inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
                     // Block clobbered registers for all slots live across the asm! block,
                     // as well as output address slots (used after the asm! body executes).
@@ -1256,6 +1348,15 @@ pub fn allocate_fn_regs_full(
                         }
                     }
                     if s < n_slots {
+                        clear_slot_clusters(
+                            s,
+                            &mut cluster_c,
+                            &mut cluster_b,
+                            &mut cluster_bc,
+                            &mut cluster_d,
+                            &mut cluster_e,
+                            &mut cluster_de,
+                        );
                         live.insert(s);
                     }
                 }
@@ -1264,6 +1365,14 @@ pub fn allocate_fn_regs_full(
                 | IrInst::PoolElemAddr { .. }
                 | IrInst::StateTransition { .. }
                 | IrInst::StateDispatch { .. } => {
+                    clear_all_clusters(
+                        &mut cluster_c,
+                        &mut cluster_b,
+                        &mut cluster_bc,
+                        &mut cluster_d,
+                        &mut cluster_e,
+                        &mut cluster_de,
+                    );
                     let mut affected: Vec<usize> = live.iter().copied().collect();
                     inst.for_each_use(|v| {
                         if let Some(&s) = val_slot.get(&v)
@@ -1348,11 +1457,21 @@ pub fn allocate_fn_regs_full(
                 }
             }
             // Any SSA value loaded from a local slot (`val_slot`) aliases that slot's register
-            // until its last use; mark the backing slot live at every use site.
+            // until its last use; mark the backing slot live at every use site and end any
+            // coalesced call-save cluster for that slot since its register is read here.
             inst.for_each_use(|v| {
                 if let Some(&s) = val_slot.get(&v)
                     && s < n_slots
                 {
+                    clear_slot_clusters(
+                        s,
+                        &mut cluster_c,
+                        &mut cluster_b,
+                        &mut cluster_bc,
+                        &mut cluster_d,
+                        &mut cluster_e,
+                        &mut cluster_de,
+                    );
                     live.insert(s);
                 }
             });
@@ -1383,9 +1502,10 @@ pub fn allocate_fn_regs_full(
         let mut reg_params: Vec<usize> = Vec::new();
         for s in 0..func.param_count {
             if is_reg_param(s) && !addr_taken[s] && !ix_excluded_slots.contains(&(s as SlotId)) {
-                // Only add the implicit entry-store cost for params used 2+ times in the body;
-                // single-use params stay in A/E/HL or RAM so leaf callees keep clean IPRA masks.
-                if uses[s] >= 2 {
+                // Only add the implicit entry-store cost for params used 2+ times in the body
+                // (or read inside a loop, #560); single-use straight-line params stay in
+                // A/E/HL or RAM so leaf callees keep clean IPRA masks.
+                if uses[s] >= 2 || (uses[s] == 1 && max_use_bw[s] > 2) {
                     uses[s] += 1;
                     w_uses[s] += entry_bw;
                 }
@@ -1436,6 +1556,13 @@ pub fn allocate_fn_regs_full(
             u >= 2
         } else if u > lc + 1 {
             true
+        } else if max_use_bw[s] > 2 && u >= 2 && w_uses[s] >= 2 * wlc {
+            // Hot loop locals whose uses outweigh discounted cold-branch call saves (#560):
+            // 1-byte locals break even or shrink at `u >= lc` (2B+ saved per use vs 2B per
+            // coalesced push/pop) and eliminate 13 T/access RAM spills on hot skip paths;
+            // 2-byte locals require `u > lc`.
+            let sz = program.type_size(&func.locals[s].ty);
+            if sz == 1 { u >= lc } else { u > lc }
         } else if speed_goal && u >= 2 {
             let wu = w_uses[s];
             if countdown_slots.contains(&(s as SlotId)) {

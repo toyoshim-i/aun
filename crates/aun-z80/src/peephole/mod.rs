@@ -162,7 +162,8 @@ fn optimize_lines(
         let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
         let (next4c, changed4c) = size_peep_ext::optimize_z80_size_peepholes_ext(&next4b);
         let (next4d, changed4d) = size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c);
-        let (next4e, changed4e) = optimize_pair_copies(&next4d);
+        let (next4d2, changed4d2) = size_peep_ext2::coalesce_pop_push_pairs(&next4d);
+        let (next4e, changed4e) = optimize_pair_copies(&next4d2);
         let (next5, changed5) = optimize_cfg(&next4e);
         lines = next5;
         if !changed1
@@ -182,6 +183,7 @@ fn optimize_lines(
             && !changed4b
             && !changed4c
             && !changed4d
+            && !changed4d2
             && !changed4e
             && !changed5
         {
