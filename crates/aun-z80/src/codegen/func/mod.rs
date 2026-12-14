@@ -1397,7 +1397,6 @@ pub(super) fn emit_function(
                     IrInst::BinOp {
                         dst: d1,
                         op: op1 @ (IrBinOp::Div | IrBinOp::Rem),
-                        mode: m1,
                         ty: ty1 @ (IrType::Int(IntType::U32) | IrType::Int(IntType::U16)),
                         lhs: l1,
                         rhs: r1,
@@ -1406,7 +1405,6 @@ pub(super) fn emit_function(
                     IrInst::BinOp {
                         dst: d2,
                         op: op2 @ (IrBinOp::Div | IrBinOp::Rem),
-                        mode: m2,
                         ty: ty2,
                         lhs: l2,
                         rhs: r2,
@@ -1414,7 +1412,6 @@ pub(super) fn emit_function(
                     },
                 ) = (&bb.insts[ii], &bb.insts[ii + 1])
                 && op1 != op2
-                && m1 == m2
                 && ty1 == ty2
                 && !is_signed_ty(ty1)
                 && l1 == l2

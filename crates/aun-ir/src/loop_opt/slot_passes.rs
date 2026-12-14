@@ -992,15 +992,14 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
 
         let mut i = 0;
         while i < bb.insts.len() {
-            let Some((op1, mode1, ty1, lhs1, rhs1)) = (match &bb.insts[i] {
+            let Some((op1, ty1, lhs1, rhs1)) = (match &bb.insts[i] {
                 IrInst::BinOp {
                     op: op @ (IrBinOp::Div | IrBinOp::Rem),
-                    mode,
                     ty: ty @ (IrType::Int(IntType::U32) | IrType::Int(IntType::U16)),
                     lhs,
                     rhs,
                     ..
-                } => Some((*op, *mode, ty.clone(), *lhs, *rhs)),
+                } => Some((*op, ty.clone(), *lhs, *rhs)),
                 _ => None,
             }) else {
                 i += 1;
@@ -1051,12 +1050,11 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
                     }
                     IrInst::BinOp {
                         op: op2 @ (IrBinOp::Div | IrBinOp::Rem),
-                        mode: mode2,
                         ty: ty2,
                         lhs: lhs2,
                         rhs: rhs2,
                         ..
-                    } if *op2 != op1 && *mode2 == mode1 && *ty2 == ty1 => {
+                    } if *op2 != op1 && *ty2 == ty1 => {
                         let lhs_eq = *lhs2 == lhs1
                             || (lhs1_const.is_some() && fn_consts.get(lhs2).cloned() == lhs1_const)
                             || (!lhs1_slot_clobbered

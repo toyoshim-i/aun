@@ -1948,3 +1948,67 @@ fn z80_e2e_issue558_truncated_shr16_as_u8() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #558 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue562_div_rem_fusion_across_promoted_slots() {
+    let src = r#"
+        static mut OUT_M: u8 = 0;
+        static mut OUT_S: u8 = 0;
+
+        #[inline(never)]
+        fn sink(v: u8) {
+            OUT_M = OUT_M +% v;
+        }
+
+        #[inline(never)]
+        pub fn format_time(rem_sec: u16) {
+            let mins: u8 = (rem_sec / 60u16) as u8;
+            let secs: u8 = (rem_sec -% (mins as u16) *% 60u16) as u8;
+            sink(mins);
+            sink(secs);
+            OUT_S = mins +% secs;
+        }
+
+        pub fn main() -> u8 {
+            OUT_M = 0;
+            OUT_S = 0;
+            format_time(185u16); // mins=3, secs=5
+            if OUT_M != 8u8 { return 1; }
+            if OUT_S != 8u8 { return 2; }
+            format_time(659u16); // mins=10, secs=59
+            if OUT_S != 69u8 { return 3; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #562");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #562");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "format_time:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("format_time_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        fn_asm.matches("call __aun_udivmod16").count(),
+        1,
+        "issue #562: expected single fused __aun_udivmod16 call in format_time:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("call __aun_udiv16") && !fn_asm.contains("call __aun_urem16"),
+        "issue #562: expected no separate __aun_udiv16 / __aun_urem16 calls:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #562 Z80 runtime failed at check {}", cpu.a);
+}

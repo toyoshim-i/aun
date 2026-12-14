@@ -34,6 +34,9 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
         colocate_div_rem(func);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
         rematerialize_cross_block_local_loads(func);
+        // Re-colocate `(Div, Rem)` pairs separated by `StoreLocal`/`LoadLocal` inserted
+        // during slot promotion or cross-block rematerialization (#562).
+        colocate_div_rem(func);
     }
 }
 
