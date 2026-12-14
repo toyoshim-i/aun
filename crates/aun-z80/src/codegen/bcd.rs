@@ -614,6 +614,59 @@ impl EmitCtx<'_> {
                     }
                 }
             }
+        } else if let Some(&(la, lu)) = self.const_addrs.get(&lhs) {
+            let l_fold = top_off == 0 || !lu || self.is_in_global_addr(la);
+            let l_imm = self.fmt_addr_imm(if l_fold { la.wrapping_add(top_off) } else { la }, lu);
+            self.emit_load_hl_from(rhs);
+            if n > 1 {
+                if top_off <= 3 {
+                    for _ in 0..top_off {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&top_off)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                }
+            }
+            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&l_imm)).unwrap();
+            if !l_fold {
+                if top_off <= 3 {
+                    for _ in 0..top_off {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&top_off)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                }
+            }
+        } else if let Some(&(ra, ru)) = self.const_addrs.get(&rhs) {
+            let r_fold = top_off == 0 || !ru || self.is_in_global_addr(ra);
+            let r_imm = self.fmt_addr_imm(if r_fold { ra.wrapping_add(top_off) } else { ra }, ru);
+            self.emit_load_hl_from(lhs);
+            if n > 1 {
+                if top_off <= 3 {
+                    for _ in 0..top_off {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&top_off)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                }
+            }
+            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&r_imm)).unwrap();
+            if !r_fold {
+                if top_off <= 3 {
+                    for _ in 0..top_off {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&top_off)).unwrap();
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                }
+            }
         } else {
             self.emit_load_hl_from(lhs);
             emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();

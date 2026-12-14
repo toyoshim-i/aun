@@ -52,7 +52,19 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     1
                 };
-                // Write arguments ram_start..N directly into callee's Uchiguri parameter slots
+                // Write arguments ram_start..N directly into callee's Uchiguri parameter slots,
+                // skipping dead parameter slots (e.g., unused `site: u16` in saturating or
+                // unchecked BCD helpers, #566).
+                let callee_can_skip_dead_params = {
+                    let callee = &self.program.functions[cidx];
+                    !callee.blocks.is_empty()
+                        && !self.program.naked_bodies.contains_key(&callee.id)
+                        && !callee.blocks.iter().any(|bb| {
+                            bb.insts
+                                .iter()
+                                .any(|inst| matches!(inst, IrInst::InlineAsm { .. }))
+                        })
+                };
                 for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
                     if skip_fast_idx_slot == Some(idx as SlotId)
                         || callee_fa.extra_reg_params.iter().any(|&(p, _)| p == idx)
@@ -61,11 +73,25 @@ impl<'a> EmitCtx<'a> {
                     }
                     let slot_info = {
                         let callee = &self.program.functions[cidx];
-                        callee.locals.get(idx).map(|p| {
-                            (
+                        callee.locals.get(idx).and_then(|p| {
+                            if callee_can_skip_dead_params
+                                && !callee.blocks.iter().any(|bb| {
+                                    bb.insts.iter().any(|inst| {
+                                        matches!(
+                                            inst,
+                                            IrInst::LoadLocal { slot, .. }
+                                                | IrInst::AddrLocal { slot, .. }
+                                                if *slot == p.id
+                                        )
+                                    })
+                                })
+                            {
+                                return None;
+                            }
+                            Some((
                                 self.layout.slot_addrs[&(callee.id, p.id)],
                                 self.program.type_size(&p.ty),
-                            )
+                            ))
                         })
                     };
                     if let Some((pa, psz)) = slot_info {

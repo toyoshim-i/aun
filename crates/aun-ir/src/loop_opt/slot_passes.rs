@@ -542,6 +542,11 @@ pub fn promote_multi_use_ssa_to_slots(
     }
     let mut defs: HashMap<ValueId, (usize, usize, DefKind)> = HashMap::new();
     let mut uses: HashMap<ValueId, Vec<(usize, Option<usize>)>> = HashMap::new();
+    // Compile-time constant addresses (`AddrGlobal`/`AddrLocal` + `FieldAddr`/`Cast` chains)
+    // should never be promoted into local slots/registers across calls (#566): re-loading an
+    // immediate address (`ld hl, 0xF050`) is cheaper than saving/restoring `BC` and enables
+    // downstream constant offset folding (e.g., static BCD MSB addresses `0xF054`).
+    let mut const_addr_vals: HashSet<ValueId> = HashSet::new();
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         for (ii, inst) in bb.insts.iter().enumerate() {
@@ -551,10 +556,17 @@ pub fn promote_multi_use_ssa_to_slots(
                         *c += 1;
                     }
                 }
-                IrInst::AddrLocal { slot, .. } => {
+                IrInst::AddrLocal { dst, slot } => {
                     if let Some(f) = addr_taken.get_mut(*slot as usize) {
                         *f = true;
                     }
+                    const_addr_vals.insert(*dst);
+                }
+                IrInst::AddrGlobal { dst, .. } => {
+                    const_addr_vals.insert(*dst);
+                }
+                IrInst::FieldAddr { dst, base, .. } if const_addr_vals.contains(base) => {
+                    const_addr_vals.insert(*dst);
                 }
                 _ => {}
             }
@@ -590,8 +602,14 @@ pub fn promote_multi_use_ssa_to_slots(
                 IrInst::UnOp { dst, ty, .. } if is_promotable_scalar(ty) => {
                     defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
                 }
-                IrInst::Cast { dst, to_ty, .. } if is_promotable_scalar(to_ty) => {
-                    defs.insert(*dst, (bi, ii, DefKind::Computed(to_ty.clone())));
+                IrInst::Cast {
+                    dst, val, to_ty, ..
+                } => {
+                    if const_addr_vals.contains(val) {
+                        const_addr_vals.insert(*dst);
+                    } else if is_promotable_scalar(to_ty) {
+                        defs.insert(*dst, (bi, ii, DefKind::Computed(to_ty.clone())));
+                    }
                 }
                 IrInst::LoadPtr {
                     dst,

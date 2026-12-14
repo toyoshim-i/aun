@@ -1441,3 +1441,88 @@ fn z80_e2e_issue125_djnz_and_live_iv_narrowing() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue566_bcd_dead_site_store_and_static_msb_fold() {
+    let src = r#"
+        struct Campaign {
+            score: bcd<10>,
+            pad: [u8; 13],
+            peak_score: bcd<10>,
+        }
+        static mut G_CAMPAIGN: Campaign @ 0xF050 = Campaign {
+            score: 0,
+            pad: [0u8; 13],
+            peak_score: 0,
+        };
+
+        #[inline(never)]
+        pub fn add_score_raw(pts: u16) -> u8 {
+            let mut delta: bcd<10> = pts as bcd<10>;
+            delta = delta << 1u8;
+            G_CAMPAIGN.score = G_CAMPAIGN.score +| delta;
+            if G_CAMPAIGN.score > G_CAMPAIGN.peak_score {
+                G_CAMPAIGN.peak_score = G_CAMPAIGN.score;
+                return 1u8;
+            }
+            0u8
+        }
+
+        pub fn main() -> u8 {
+            G_CAMPAIGN.score = 100;
+            G_CAMPAIGN.peak_score = 250;
+            // 100 + (50 << 1) = 100 + 500 = 600 > 250 -> returns 1, peak = 600
+            if add_score_raw(50u16) != 1u8 { return 1; }
+            if G_CAMPAIGN.score != (600u16 as bcd<10>) { return 2; }
+            if G_CAMPAIGN.peak_score != (600u16 as bcd<10>) { return 3; }
+            // Reset score below peak, add small delta -> no new peak
+            G_CAMPAIGN.score = 10;
+            if add_score_raw(5u16) != 0u8 { return 4; }
+            if G_CAMPAIGN.score != (60u16 as bcd<10>) { return 5; }
+            if G_CAMPAIGN.peak_score != (600u16 as bcd<10>) { return 6; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #566");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #566");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "add_score_raw:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("add_score_raw_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Static bcd<10> MSB comparison must fold 0xF050 + 4 = 0xF054 and 0xF062 + 4 = 0xF066
+    // directly into immediate loads (no runtime `ld bc, 0x0004; add hl, bc`).
+    assert!(
+        fn_asm.contains("0xF054") && fn_asm.contains("0xF066") && !fn_asm.contains("ld bc, 0x0004"),
+        "issue #566: expected folded static BCD MSB addresses 0xF054 and 0xF066:\n{fn_asm}"
+    );
+    // Dead `site: u16` stores into callee param slot before `__aun_bcd_add_10_sat` /
+    // `__aun_bcd_shl_10_1` must be elided (no `ld hl, 0x00..; ld (__aun_ram + ...), hl` right before call).
+    let lines: Vec<&str> = fn_asm.lines().map(|l| l.trim()).collect();
+    for (idx, &line) in lines.iter().enumerate() {
+        if line.starts_with("call __aun_bcd_add_10_sat")
+            || line.starts_with("call __aun_bcd_shl_10_1")
+        {
+            let window = &lines[idx.saturating_sub(6)..idx];
+            assert!(
+                !window.iter().any(|l| l.starts_with("ld (__aun_ram +")),
+                "issue #566: unexpected dead RAM param store before {line}:\n{fn_asm}"
+            );
+        }
+    }
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #566 Z80 runtime failed at check {}", cpu.a);
+}
