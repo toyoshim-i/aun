@@ -1564,3 +1564,103 @@ fn z80_e2e_issue549_bc_hl_phi_coalesce_and_ex_de_hl() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #549 Z80 runtime failed at check {}", cpu.a);
 }
+
+/// #550: inline small multi-arg forwarding wrappers at all call sites and avoid 4-byte
+/// `ld bc, (nn)` when reloading a 1-byte spilled `a2` argument into `C`.
+#[test]
+fn z80_e2e_issue550_multi_arg_wrapper_inlining_and_1b_arg_load() {
+    let src = r#"
+        static mut ACC: u16 = 0u16;
+
+        #[inline(never)]
+        fn sink_5(a: u8, b: u8, c: u8, d: u8, e: u8) {
+            ACC = ACC +% (a as u16) +% ((b as u16) << 1) +% ((c as u16) << 2) +% (d as u16) +% (e as u16);
+        }
+
+        fn s1_reticle(slot: u8, tidx: u8, active: u8, hi: u8, lo: u8) {
+            sink_5(slot, tidx, active, hi, lo);
+        }
+
+        #[inline(never)]
+        fn render_6(base: u8, active: u8) {
+            s1_reticle(0, base, active, 4, 4);
+            s1_reticle(1, base +% 1, active, 4, 4);
+            s1_reticle(2, base +% 2, active, 5, 5);
+            s1_reticle(3, base +% 3, active, 5, 5);
+            s1_reticle(4, base +% 4, active, 6, 6);
+            s1_reticle(5, base +% 5, active, 6, 6);
+        }
+
+        #[inline(never)]
+        fn spill_a2_caller(x: u8, y: u8) -> u8 {
+            let mut s: u8 = x +% 3;
+            let t: u8 = y +% 7;
+            // Force `s` and `t` across calls so `a2` reloads from RAM while `a0` is a 1-byte arg.
+            sink_5(1, y, s, 2, 3);
+            sink_5(2, x, t, 4, 5);
+            s = s +% t;
+            s
+        }
+
+        pub fn main() -> u8 {
+            ACC = 0;
+            render_6(1, 1);
+            // Each call adds slot + 2*(base+slot) + 4*1 + hi + lo:
+            // slot 0: 0 + 2 + 4 + 8 = 14
+            // slot 1: 1 + 4 + 4 + 8 = 17
+            // slot 2: 2 + 6 + 4 + 10 = 22
+            // slot 3: 3 + 8 + 4 + 10 = 25
+            // slot 4: 4 + 10 + 4 + 12 = 30
+            // slot 5: 5 + 12 + 4 + 12 = 33
+            // total = 141
+            if ACC != 141 { return 1; }
+            let r: u8 = spill_a2_caller(10, 20);
+            if r != 40 { return 2; }
+            // sink_5(1,20,13,2,3) = 1+40+52+5 = 98
+            // sink_5(2,10,27,4,5) = 2+20+108+9 = 139
+            // total = 141 + 98 + 139 = 378
+            if ACC != 378 { return 3; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #550");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #550");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let render_asm = slice_fn("render_6");
+    assert!(
+        !render_asm.contains("call s1_reticle"),
+        "expected all 6 calls to s1_reticle wrapper to be inlined:\n{render_asm}"
+    );
+    assert!(
+        !out.asm_listing.contains("\ns1_reticle:"),
+        "expected dead private wrapper s1_reticle to be eliminated"
+    );
+
+    let caller_asm = slice_fn("spill_a2_caller");
+    assert!(
+        !caller_asm.contains("ld bc, (__aun_ram"),
+        "expected 1-byte spilled arg2 to avoid 4-byte ld bc, (__aun_ram + ...):\n{caller_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #550 Z80 runtime failed at check {}", cpu.a);
+}

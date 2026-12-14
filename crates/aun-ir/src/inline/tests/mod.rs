@@ -1724,3 +1724,136 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         "guard_right_divider and clamp_ball_speed have no remaining callers and must be eliminated"
     );
 }
+
+#[test]
+fn issue550_inlines_multi_arg_forwarding_wrapper_across_all_sites_in_size_mode() {
+    let u8t = IrType::Int(IntType::U8);
+    // 0: private 5-arg forwarding wrapper calling extern `_update_reticle_slot`
+    let mut wrap_insts = Vec::new();
+    let mut wrap_locals = Vec::new();
+    let mut args = Vec::new();
+    for i in 0..5u32 {
+        wrap_locals.push(LocalSlot {
+            id: i,
+            name: format!("p{i}"),
+            ty: u8t.clone(),
+            mutable: false,
+        });
+        wrap_insts.push(IrInst::LoadLocal {
+            dst: i,
+            slot: i,
+            ty: u8t.clone(),
+        });
+        args.push(i);
+    }
+    wrap_insts.push(IrInst::ExternCall {
+        dst: None,
+        extern_fn: 0,
+        args,
+    });
+    let wrapper = make_test_fn(
+        0,
+        "s1_reticle",
+        false,
+        5,
+        wrap_locals,
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: wrap_insts,
+            term: Terminator::Return(None),
+        }],
+        5,
+    );
+
+    // 1: pub caller under OptGoal::Size invoking `s1_reticle` 6 times
+    let mut caller_insts = Vec::new();
+    let mut nv = 0u32;
+    for site in 0..6u8 {
+        let mut cargs = Vec::new();
+        for a in 0..5u8 {
+            caller_insts.push(IrInst::ConstInt {
+                dst: nv,
+                val: (site + a) as i64,
+                ty: u8t.clone(),
+            });
+            cargs.push(nv);
+            nv += 1;
+        }
+        caller_insts.push(IrInst::Call {
+            dst: None,
+            func: 0,
+            args: cargs,
+        });
+    }
+    let caller = make_test_fn(
+        1,
+        "render_reticles",
+        true,
+        0,
+        vec![],
+        IrType::Unit,
+        vec![BasicBlock {
+            id: 0,
+            insts: caller_insts,
+            term: Terminator::Return(None),
+        }],
+        nv,
+    );
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Size,
+        externs: vec![crate::IrExternFn {
+            name: "_update_reticle_slot".into(),
+            params: vec![
+                ("slot".into(), u8t.clone(), "a".into()),
+                ("tidx".into(), u8t.clone(), "c".into()),
+                ("active".into(), u8t.clone(), "b".into()),
+                ("c_hi".into(), u8t.clone(), "d".into()),
+                ("c_lo".into(), u8t.clone(), "e".into()),
+            ],
+            ret: None,
+            clobbers: None,
+            requires_di: false,
+            requires_banks: vec![],
+            fixed_addr: None,
+            no_callback: true,
+            owner_state: None,
+            wcet_tstates: None,
+            stack_bytes: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        }],
+        functions: vec![wrapper, caller],
+        ..Default::default()
+    };
+
+    let changed = inline_functions(&mut prog, &OptConfig::default());
+    assert!(changed);
+    verify::verify_program(&prog).expect("MIR must verify");
+
+    let remaining_wrapper_calls = prog.functions[1]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, IrInst::Call { func: 0, .. }))
+        .count();
+    let extern_calls = prog.functions[1]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, IrInst::ExternCall { extern_fn: 0, .. }))
+        .count();
+    assert_eq!(
+        remaining_wrapper_calls, 0,
+        "all 6 calls to 5-arg forwarding wrapper must be inlined"
+    );
+    assert_eq!(
+        extern_calls, 6,
+        "all 6 sites must forward directly to extern"
+    );
+    assert!(
+        prog.functions[0].blocks.is_empty(),
+        "dead private wrapper must be eliminated"
+    );
+}

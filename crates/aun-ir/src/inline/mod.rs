@@ -969,6 +969,82 @@ fn callee_has_inlineable_call(
     })
 }
 
+/// Returns `true` when `callee` is a tiny single-block tail-forwarding wrapper around a single
+/// `Call` or `ExternCall` (e.g. a 3–5 argument helper forwarding to an `extern "asm"` routine
+/// or out-of-line callee). Inlining such wrappers replaces the outer call + spilled-arg setup
+/// directly with the inner call, shrinking both code size and call overhead (#550).
+fn is_small_forwarding_wrapper(
+    program: &IrProgram,
+    callee: &IrFunction,
+    callee_cost: usize,
+    callee_has_inlineable: bool,
+    caller_placement: FnPlacement,
+    callee_placement: FnPlacement,
+    placements: &[FnPlacement],
+) -> bool {
+    if callee.is_pub || callee.blocks.len() != 1 || callee_has_inlineable {
+        return false;
+    }
+    let bb = &callee.blocks[0];
+    let mut call_info: Option<(Option<ValueId>, Option<u32>)> = None;
+    let mut extra_work = 0usize;
+    for inst in &bb.insts {
+        match inst {
+            IrInst::Call { dst, func, .. } => {
+                if call_info.is_some() {
+                    return false;
+                }
+                call_info = Some((*dst, Some(*func)));
+            }
+            IrInst::ExternCall { dst, .. } => {
+                if call_info.is_some() {
+                    return false;
+                }
+                call_info = Some((*dst, None));
+            }
+            IrInst::CallIndirect { .. }
+            | IrInst::StateDispatch { .. }
+            | IrInst::StateTransition { .. } => return false,
+            IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
+            IrInst::LoadLocal { slot, .. } if (*slot as usize) < callee.param_count => {}
+            _ => {
+                if call_info.is_some() {
+                    return false;
+                }
+                extra_work += 1;
+            }
+        }
+    }
+    let Some((call_dst, inner_fn_opt)) = call_info else {
+        return false;
+    };
+    let tail_ok = match bb.term {
+        Terminator::Return(None) => call_dst.is_none(),
+        Terminator::Return(Some(rv)) => call_dst == Some(rv),
+        _ => false,
+    };
+    if !tail_ok {
+        return false;
+    }
+    if callee_placement != caller_placement {
+        if callee_placement != FnPlacement::Resident {
+            return false;
+        }
+        if let Some(fid) = inner_fn_opt {
+            let inner_ok = placements.get(fid as usize).copied() == Some(FnPlacement::Resident)
+                && program
+                    .functions
+                    .get(fid as usize)
+                    .is_some_and(|f| f.overlay_state.is_none() && f.owner_state.is_none());
+            if !inner_ok {
+                return false;
+            }
+        }
+    }
+    (callee.param_count >= 3 && extra_work <= 3 && callee_cost <= 16)
+        || (callee.param_count >= 2 && extra_work == 0 && callee_cost <= 10)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_inline_site(
     program: &IrProgram,
@@ -977,6 +1053,7 @@ fn should_inline_site(
     caller_bb_id: BlockId,
     callee: &IrFunction,
     callee_placement: FnPlacement,
+    placements: &[FnPlacement],
     callee_cost: usize,
     callee_is_leaf: bool,
     callee_has_inlineable: bool,
@@ -1053,12 +1130,23 @@ fn should_inline_site(
         && call_count >= 1
         && callee_is_leaf
         && callee_cost <= policy.max_tiny_leaf_insts;
+    let is_forwarding_wrapper = call_count >= 1
+        && is_small_forwarding_wrapper(
+            program,
+            callee,
+            callee_cost,
+            callee_has_inlineable,
+            caller_placement,
+            callee_placement,
+            placements,
+        );
     if callee.is_pub && !is_explicit_always && !is_hot_small_leaf && !is_tiny_leaf {
         return false;
     }
     if caller_in_overlay
         && callee_placement == FnPlacement::Resident
         && !is_tiny_leaf
+        && !is_forwarding_wrapper
         && !is_explicit_always
     {
         return false;
@@ -1125,6 +1213,7 @@ fn should_inline_site(
         && !is_hot_small_leaf
         && !is_single_caller
         && !is_tiny_leaf
+        && !is_forwarding_wrapper
         && !is_size_neutral_small
         && !is_hot_small
     {
@@ -1138,6 +1227,7 @@ fn should_inline_site(
     if !is_explicit_always
         && !is_hot_small_leaf
         && !is_tiny_leaf
+        && !is_forwarding_wrapper
         && (!is_single_caller || callee_cost > policy.max_single_caller_insts)
         && caller_cost + callee_cost > caller_limit
     {
@@ -1529,6 +1619,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             bb.id,
                             callee,
                             placements[callee_idx],
+                            &placements,
                             callee_cost,
                             callee_is_leaf,
                             snapshot_has_inlineable_call[callee_idx],

@@ -204,7 +204,21 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
-                // Pass argument 0 in A (1-byte) or HL (2-byte) when not passed in IX
+                // Pass argument 0 in A (1-byte) or HL (2-byte) when not passed in IX.
+                // Defer a 1-byte `a0` load past a 1-byte RAM-spilled `a2` (`ld a, (nn); ld c, a`)
+                // whenever `a0` does not live in `A` (`entry_a_val`) or `C`/`BC`, avoiding
+                // `push af; ld a, (nn); ld c, a; pop af` and 4-byte `ld bc, (nn)` (#550).
+                let mut deferred_a0: Option<ValueId> = None;
+                let a2_is_1b_ram = reg_p2
+                    && skip_fast_idx_slot != Some(2)
+                    && args.get(2).is_some_and(|&a2| {
+                        self.program
+                            .type_size(&self.program.functions[cidx].locals[2].ty)
+                            == 1
+                            && !self.const_vals.contains_key(&a2)
+                            && !self.val_in_reg.contains_key(&a2)
+                            && !self.ix_val_loads.contains_key(&a2)
+                    });
                 if ix_reg_slot != Some(0)
                     && skip_fast_idx_slot != Some(0)
                     && let Some(&a0) = args.first()
@@ -219,6 +233,15 @@ impl<'a> EmitCtx<'a> {
                             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                         } else {
                             match sz {
+                                1 if a2_is_1b_ram
+                                    && self.entry_a_val != Some(a0)
+                                    && !matches!(
+                                        self.val_in_reg.get(&a0),
+                                        Some(RegLoc::C | RegLoc::BC)
+                                    ) =>
+                                {
+                                    deferred_a0 = Some(a0);
+                                }
                                 1 => self.emit_load_a_from(a0),
                                 2 => self.emit_load_hl_from(a0),
                                 4 => self.emit_load_hlde_from(a0),
@@ -257,7 +280,8 @@ impl<'a> EmitCtx<'a> {
                     let p2_sz = self
                         .program
                         .type_size(&self.program.functions[cidx].locals[2].ty);
-                    let a0_in_a = ix_reg_slot != Some(0)
+                    let a0_in_a = deferred_a0.is_none()
+                        && ix_reg_slot != Some(0)
                         && skip_fast_idx_slot != Some(0)
                         && self.program.functions[cidx]
                             .locals
@@ -412,6 +436,9 @@ impl<'a> EmitCtx<'a> {
                             }
                         }
                     }
+                }
+                if let Some(a0) = deferred_a0 {
+                    self.emit_load_a_from(a0);
                 }
                 // Pass shared-IX argument directly in IX (without clobbering already-loaded A/HL, E/DE, or C/BC)
                 let mut caller_saved_ix = false;
