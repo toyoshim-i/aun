@@ -315,79 +315,6 @@ fn count_size_memzero_sites(program: &IrProgram, layout: &RamLayout) -> (usize, 
     (sites_8, sites_16)
 }
 
-fn count_cold_signed_i16_cmps(program: &IrProgram, analysis: &ProgramAnalysis) -> usize {
-    let mut count = 0usize;
-    for (fi, f) in program.functions.iter().enumerate() {
-        let size_goal =
-            program.fn_opt_goal(f.id) == aun_ir::OptGoal::Size && f.cycle_budget.is_none();
-        if f.is_test
-            || f.blocks.is_empty()
-            || (!size_goal && analysis.fns.get(fi).is_some_and(|fa| fa.is_loop_hot))
-        {
-            continue;
-        }
-        let cfg = aun_ir::cfg::Cfg::build(f);
-        let mut loop_bbs: HashSet<BlockId> = HashSet::new();
-        if !size_goal {
-            for lp in cfg.natural_loops() {
-                loop_bbs.extend(lp.body.iter().copied());
-            }
-        }
-        let mut consts: HashMap<ValueId, i64> = HashMap::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::ConstInt { dst, val, .. } = inst {
-                    consts.insert(*dst, *val);
-                }
-            }
-        }
-        for bb in &f.blocks {
-            if loop_bbs.contains(&bb.id) {
-                continue;
-            }
-            for inst in &bb.insts {
-                let IrInst::BinOp {
-                    op, ty, lhs, rhs, ..
-                } = inst
-                else {
-                    continue;
-                };
-                if !matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
-                    || program.type_size(ty) != 2
-                    || !crate::analysis::is_signed_ty(ty)
-                {
-                    continue;
-                }
-                let is_hi_aligned = if let Some(&c) = consts.get(rhs) {
-                    let c16 = c as i16;
-                    match op {
-                        IrBinOp::Lt | IrBinOp::Ge => (c16 as u16) & 0x00FF == 0,
-                        IrBinOp::Le | IrBinOp::Gt => {
-                            c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0
-                        }
-                        _ => false,
-                    }
-                } else if let Some(&c) = consts.get(lhs) {
-                    let c16 = c as i16;
-                    match op {
-                        IrBinOp::Gt | IrBinOp::Le => (c16 as u16) & 0x00FF == 0,
-                        IrBinOp::Ge | IrBinOp::Lt => {
-                            c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if !is_hi_aligned {
-                    count += 1;
-                }
-            }
-        }
-    }
-    count
-}
-
 /// Returns `true` when all `size` bytes at `(ix/iy + disp)` fit within the signed `i8`
 /// displacement range `-128..=127`.
 pub(crate) fn index_disp_fits(disp: i8, size: u16) -> bool {
@@ -523,7 +450,7 @@ pub(super) struct EmitCtx<'a> {
     pub cur_bb_is_tail_return_none: bool,
     pub cur_bb_in_loop: bool,
     pub cur_bb_inst_len: usize,
-    pub use_cmp_s16_helper: bool,
+    pub cmp_s16_helper_mode: binop::CmpS16HelperMode,
     pub use_memzero_helper: bool,
     pub use_mul16_helper: bool,
     pub tail_jumped_trampoline: bool,
@@ -1303,7 +1230,7 @@ pub fn emit_z80_lir_with_overlays(
         .map(|(k, _)| k)
         .collect();
 
-    let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
@@ -1796,7 +1723,7 @@ pub fn emit_overlay_blob_z80_lir(
     let mut runtime_needs = RuntimeNeeds::default();
     let empty_muls = BTreeSet::new();
     let empty_resolved: HashMap<String, u16> = HashMap::new();
-    let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
@@ -2110,7 +2037,7 @@ pub fn emit_overlay_z80_lir(
     let empty_muls = BTreeSet::new();
     let plan = crate::overlay::partition_program(program, &[])?;
     let empty_resolved: HashMap<String, u16> = HashMap::new();
-    let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, &plan) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;

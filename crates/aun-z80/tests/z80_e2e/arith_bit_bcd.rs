@@ -2036,3 +2036,251 @@ copy_blob_stub::
         sec_blob.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
+    // Issue #546 Part 1: symmetric `lo == 0x00` signed 16-bit constant compares (`x > 0x0400`,
+    // `0x0400 < x`, `x <= 0x0400`, `x >= 0x0401`, `x > -0x0400`, `x <= 0x7F00`, `x > -32768`)
+    // lower to the 9-byte branchless byte-level sequence without `_cmp_ovf_` stubs, and match
+    // exact i16 semantics at every boundary.
+    let lo0_src = r#"
+        const I16_MIN: i16 = -32767i16 -% 1i16;
+        struct Vec2 {
+            x: i16,
+            y: i16,
+        }
+        static mut V: Vec2 = Vec2 { x: 0i16, y: 0i16 };
+
+        #[inline(never)]
+        #[hot]
+        fn check_lo0_branches(x: i16) -> u8 {
+            let mut m: u8 = 0u8;
+            if 0x0400i16 < x { m = m | 1u8; }
+            if x <= 0x0400i16 { m = m | 2u8; }
+            if x >= 0x0401i16 { m = m | 4u8; }
+            if x < 0x0401i16 { m = m | 8u8; }
+            if x > -1024i16 { m = m | 16u8; }
+            if x <= -1024i16 { m = m | 32u8; }
+            if x > I16_MIN { m = m | 64u8; }
+            if x <= 0x7F00i16 { m = m | 128u8; }
+            m
+        }
+
+        #[inline(never)]
+        #[hot]
+        fn check_lo0_ix_and_bool(v: &Vec2) -> u8 {
+            let mut m: u8 = 0u8;
+            if v.x > 0x0400i16 { m = m | 1u8; }
+            if v.y <= -1024i16 { m = m | 2u8; }
+            let b: bool = v.x > 0x0400i16;
+            if b { m = m | 4u8; }
+            m
+        }
+
+        const CASES: [i16; 14] = [
+            I16_MIN, -32767i16, -1025i16, -1024i16, -1023i16,
+            -1i16, 0i16, 1i16,
+            1023i16, 1024i16, 1025i16,
+            32512i16, 32513i16, 32767i16,
+        ];
+        const EXPECTED: [u8; 14] = [
+            // b0:(>1024) b1:(<=1024) b2:(>=1025) b3:(<1025) b4:(>-1024) b5:(<=-1024) b6:(>-32768) b7:(<=32512)
+            0xAAu8, // -32768: b1,b3,b5,b7
+            0xEAu8, // -32767: b1,b3,b5,b6,b7
+            0xEAu8, // -1025:  b1,b3,b5,b6,b7
+            0xEAu8, // -1024:  b1,b3,b5,b6,b7
+            0xDAu8, // -1023:  b1,b3,b4,b6,b7
+            0xDAu8, // -1:     b1,b3,b4,b6,b7
+            0xDAu8, // 0:      b1,b3,b4,b6,b7
+            0xDAu8, // 1:      b1,b3,b4,b6,b7
+            0xDAu8, // 1023:   b1,b3,b4,b6,b7
+            0xDAu8, // 1024:   b1,b3,b4,b6,b7
+            0xD5u8, // 1025:   b0,b2,b4,b6,b7
+            0xD5u8, // 32512:  b0,b2,b4,b6,b7
+            0x55u8, // 32513:  b0,b2,b4,b6
+            0x55u8, // 32767:  b0,b2,b4,b6
+        ];
+
+        pub fn main() -> u8 {
+            for i in 0u8..14u8 {
+                let x: i16 = CASES[i];
+                if check_lo0_branches(x) != EXPECTED[i] {
+                    return i +% 1u8;
+                }
+            }
+            V.x = 1024i16;
+            V.y = -1024i16;
+            if check_lo0_ix_and_bool(&V) != 2u8 { return 30u8; }
+            V.x = 1025i16;
+            V.y = -1023i16;
+            if check_lo0_ix_and_bool(&V) != 5u8 { return 31u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, lo0_src).expect("front lo0");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile lo0");
+    // In `check_lo0_branches` and `check_lo0_ix_and_bool` (`#[hot]`), every `lo == 0` compare
+    // must take the 9-byte branchless `xor 0x80; ld h, a; xor a; sub lo; ld a, cb; sbc a, h`
+    // fast path — zero `_cmp_ovf_` stubs and zero `__aun_cmp_s16` calls.
+    assert!(
+        !out.asm_listing.contains("_cmp_ovf_")
+            && !out.asm_listing.contains("call __aun_cmp_s16")
+            && out.asm_listing.contains("sbc a, h")
+            && out.asm_listing.contains("sub (ix"),
+        "issue #546: #[hot] lo==0 signed constant compares should emit branchless sub/sbc a,h fast path:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 200_000, "Z80 timeout on #546 part 1");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #546 part 1 failed at case {}", cpu.a);
+
+    // Issue #546 Part 2: under OptGoal::Speed, loop-hot functions with many general s16 compares
+    // (>= 6 outside loops, >= 10 everywhere) share `__aun_cmp_s16`, while `#[hot]` and small
+    // loop-hot helpers (<= 5 compares) stay inline.
+    let policy_src = r#"
+        static mut X: [i16; 12] = [0i16; 12];
+        static mut ACC: u8 = 0u8;
+
+        #[inline(never)]
+        fn many_cmps_loop_hot(n: u8) {
+            for i in 0u8..n {
+                let v: i16 = X[i];
+                if v < 11i16 { ACC = ACC +% 1u8; }
+                if v > 22i16 { ACC = ACC +% 1u8; }
+                if v <= 33i16 { ACC = ACC +% 1u8; }
+                if v >= 44i16 { ACC = ACC +% 1u8; }
+                if v < 55i16 { ACC = ACC +% 1u8; }
+                if v > 66i16 { ACC = ACC +% 1u8; }
+                if v <= 77i16 { ACC = ACC +% 1u8; }
+                if v >= 88i16 { ACC = ACC +% 1u8; }
+                if v < 99i16 { ACC = ACC +% 1u8; }
+                if v > 111i16 { ACC = ACC +% 1u8; }
+            }
+        }
+
+        #[inline(never)]
+        fn med_cmps_loop_hot(v: i16) {
+            if v < 11i16 { ACC = ACC +% 1u8; }
+            if v > 22i16 { ACC = ACC +% 1u8; }
+            if v <= 33i16 { ACC = ACC +% 1u8; }
+            if v >= 44i16 { ACC = ACC +% 1u8; }
+            if v < 55i16 { ACC = ACC +% 1u8; }
+            if v > 66i16 { ACC = ACC +% 1u8; }
+        }
+
+        #[inline(never)]
+        #[hot]
+        fn hot_explicit(v: i16) {
+            if v < 11i16 { ACC = ACC +% 1u8; }
+            if v > 22i16 { ACC = ACC +% 1u8; }
+            if v <= 33i16 { ACC = ACC +% 1u8; }
+            if v >= 44i16 { ACC = ACC +% 1u8; }
+            if v < 55i16 { ACC = ACC +% 1u8; }
+            if v > 66i16 { ACC = ACC +% 1u8; }
+        }
+
+        #[inline(never)]
+        fn small_loop_hot(v: i16) {
+            if v < 11i16 { ACC = ACC +% 1u8; }
+            if v > 22i16 { ACC = ACC +% 1u8; }
+            if v <= 33i16 { ACC = ACC +% 1u8; }
+        }
+
+        pub fn main() -> u8 {
+            ACC = 0u8;
+            X[0] = 50i16;
+            X[1] = 10i16;
+            for i in 0u8..2u8 {
+                med_cmps_loop_hot(X[i]);
+                hot_explicit(X[i]);
+                small_loop_hot(X[i]);
+            }
+            many_cmps_loop_hot(2u8);
+            ACC
+        }
+    "#;
+    let mut prog2 = aun_front::compile_str(0, policy_src).expect("front policy");
+    prog2.opt_goal = aun_ir::OptGoal::Speed;
+    let out2 = aun_z80::compile_z80_with_options(&prog2, &[], CompileOptions::release())
+        .expect("compile policy");
+
+    let extract = |name: &str| -> &str {
+        let needle = format!("{name}:");
+        let start = out2.asm_listing.find(&needle).expect(&needle);
+        let tail = &out2.asm_listing[start..];
+        let mut end = tail.len();
+        for (idx, line) in tail.lines().enumerate().skip(1) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('.')
+                && !trimmed.starts_with(';')
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && trimmed.ends_with(':')
+                && !trimmed.starts_with(&format!("{name}_"))
+            {
+                end = tail
+                    .lines()
+                    .take(idx)
+                    .map(|l| l.len() + 1)
+                    .sum::<usize>()
+                    .min(tail.len());
+                break;
+            }
+        }
+        &tail[..end]
+    };
+
+    let many_asm = extract("many_cmps_loop_hot");
+    assert!(
+        many_asm.contains("call __aun_cmp_s16") && !many_asm.contains("_cmp_ovf_"),
+        "issue #546: >=10 s16 compares under Speed must use __aun_cmp_s16 even in loops:\n{many_asm}"
+    );
+    let med_asm = extract("med_cmps_loop_hot");
+    assert!(
+        med_asm.contains("call __aun_cmp_s16") && !med_asm.contains("_cmp_ovf_"),
+        "issue #546: >=6 non-loop s16 compares in loop-hot fn under Speed must use __aun_cmp_s16:\n{med_asm}"
+    );
+    let hot_asm = extract("hot_explicit");
+    assert!(
+        !hot_asm.contains("call __aun_cmp_s16") && hot_asm.contains("_cmp_ovf_"),
+        "issue #546: #[hot] fn must keep inline s16 compares:\n{hot_asm}"
+    );
+    let small_asm = extract("small_loop_hot");
+    assert!(
+        !small_asm.contains("call __aun_cmp_s16") && small_asm.contains("_cmp_ovf_"),
+        "issue #546: small (<=5) loop-hot resident helper must keep inline s16 compares:\n{small_asm}"
+    );
+
+    // Execute Part 2 on Z80 to confirm exact runtime sum:
+    // X[0]=50: med(4: >22,>=44,<55? yes: >22(1),>=44(1),<55(1) = 3), hot(3), small(1: >22) -> 7
+    // X[1]=10: med(3: <11,<=33,<55), hot(3), small(2: <11,<=33) -> 8
+    // many(50): >22,>=44,<55,<=77,<99 = 5; many(10): <11,<=33,<55,<=77,<99 = 5 -> 10
+    // Total = 7 + 8 + 10 = 25.
+    let mut cpu2 = Z80::new();
+    let mut hal2 = MockHal::default();
+    cpu2.ram[out2.code_origin as usize..out2.code_origin as usize + out2.resident_bin.len()]
+        .copy_from_slice(&out2.resident_bin);
+    cpu2.pc = out2.code_origin;
+    cpu2.sp = 0xBFFF;
+    cpu2.write8(0xFFFF, 0x76);
+    cpu2.push16(0xFFFF);
+    cpu2.halted = false;
+    while !cpu2.halted {
+        assert!(cpu2.steps < 200_000, "Z80 timeout on #546 part 2");
+        cpu2.step(&mut hal2);
+    }
+    assert_eq!(cpu2.a, 25, "issue #546 part 2 runtime sum mismatch");
+}

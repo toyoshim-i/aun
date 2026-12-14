@@ -1820,10 +1820,12 @@ pub(super) fn emit_function(
         cur_bb_is_tail_return_none: false,
         cur_bb_in_loop: false,
         cur_bb_inst_len: 0,
-        use_cmp_s16_helper: env.use_cmp_s16_helper
-            && ((program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
-                && func.cycle_budget.is_none())
-                || !fa.is_loop_hot),
+        cmp_s16_helper_mode: if env.use_cmp_s16_helper {
+            let (total_cmps, _) = super::binop::count_fn_general_signed_i16_cmps(program, func);
+            super::binop::fn_cmp_s16_helper_mode(program, func, fa, env.plan, total_cmps)
+        } else {
+            super::binop::CmpS16HelperMode::Inline
+        },
         use_memzero_helper: env.use_memzero_helper
             && program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
             && func.cycle_budget.is_none(),

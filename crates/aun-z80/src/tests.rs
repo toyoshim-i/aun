@@ -1368,11 +1368,13 @@ fn issue43_signed_i16_fallthrough_ovf_tail_and_high_byte_cmps() {
                 && (aligned_slice.contains("cp 0x84") || aligned_slice.contains("cp #0x84")),
             "256B-aligned compares should lower via high-byte H without sbc hl, de in {label}:\n{aligned_slice}"
         );
-        // `x <= 0x0400` is NOT equivalent to high-byte compare, so `unaligned_le` keeps 16-bit compare.
+        // `x <= 0x0400` is NOT equivalent to high-byte-only compare; it must inspect both `l`
+        // and `h` (either via the 9-byte `sub l; sbc a, h` fast path (#546) or 16-bit `sbc hl, de`).
         let unaligned_slice = &text[fn_aligned_end..];
         assert!(
-            unaligned_slice.contains("sbc hl, de"),
-            "unaligned x <= 0x0400 must still emit 16-bit sbc hl, de in {label}:\n{unaligned_slice}"
+            unaligned_slice.contains("sbc hl, de")
+                || (unaligned_slice.contains("sub l") && unaligned_slice.contains("sbc a, h")),
+            "unaligned x <= 0x0400 must still test both low and high bytes in {label}:\n{unaligned_slice}"
         );
     }
 }

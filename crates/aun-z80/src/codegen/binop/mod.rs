@@ -2,12 +2,159 @@ mod cmp_and_u8;
 mod wide;
 
 use super::runtime::emit_mul_hl_const;
-use super::{BitPackAction, EmitCtx, U8PackTerm};
-use crate::analysis::is_signed_ty;
+use super::{BitPackAction, EmitCtx, U8PackTerm, index_disp_fits};
+use crate::analysis::{FnAnalysis, ProgramAnalysis, is_signed_ty};
 use crate::lir::builder as b;
 use crate::lir::{LirEmission, Reg8, Reg16};
+use crate::overlay::{OverlayOwner, OverlayPlan};
 use crate::regalloc::RegLoc;
 use aun_ir::*;
+use std::collections::{HashMap, HashSet};
+
+/// Policy for lowering general signed 16-bit ordered comparisons in a function (#546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmpS16HelperMode {
+    /// Keep inline `sbc hl, de` / branchless `lo == 0` comparisons everywhere.
+    Inline,
+    /// Use `__aun_cmp_s16` outside natural loops; keep natural-loop blocks inline.
+    ColdBlocksOnly,
+    /// Use `__aun_cmp_s16` in all blocks (including natural loops).
+    AllBlocks,
+}
+
+impl CmpS16HelperMode {
+    pub(super) fn uses_helper(self, in_loop: bool) -> bool {
+        match self {
+            Self::Inline => false,
+            Self::ColdBlocksOnly => !in_loop,
+            Self::AllBlocks => true,
+        }
+    }
+}
+
+/// Counts `(total_general_cmps, non_loop_general_cmps)` in `f` that are NOT handled by the
+/// 1-byte high-byte-only fast path (`match_signed_i16_high_byte_cmp`).
+pub(super) fn count_fn_general_signed_i16_cmps(
+    program: &IrProgram,
+    f: &IrFunction,
+) -> (usize, usize) {
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        loop_bbs.extend(lp.body.iter().copied());
+    }
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+        }
+    }
+    let mut total = 0usize;
+    let mut non_loop = 0usize;
+    for bb in &f.blocks {
+        let in_loop = loop_bbs.contains(&bb.id);
+        for inst in &bb.insts {
+            let IrInst::BinOp {
+                op, ty, lhs, rhs, ..
+            } = inst
+            else {
+                continue;
+            };
+            if !matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
+                || program.type_size(ty) != 2
+                || !is_signed_ty(ty)
+            {
+                continue;
+            }
+            let is_hi_aligned = if let Some(&c) = consts.get(rhs) {
+                let c16 = c as i16;
+                match op {
+                    IrBinOp::Lt | IrBinOp::Ge => (c16 as u16) & 0x00FF == 0,
+                    IrBinOp::Le | IrBinOp::Gt => c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0,
+                    _ => false,
+                }
+            } else if let Some(&c) = consts.get(lhs) {
+                let c16 = c as i16;
+                match op {
+                    IrBinOp::Gt | IrBinOp::Le => (c16 as u16) & 0x00FF == 0,
+                    IrBinOp::Ge | IrBinOp::Lt => c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !is_hi_aligned {
+                total += 1;
+                if !in_loop {
+                    non_loop += 1;
+                }
+            }
+        }
+    }
+    (total, non_loop)
+}
+
+/// Decides whether `func` should call `__aun_cmp_s16` or expand inline (#154, #546):
+/// - `#[hot]` and `#[cycle_budget]` functions always expand inline.
+/// - `OptGoal::Size` functions use `__aun_cmp_s16` in all blocks.
+/// - Under `OptGoal::Speed`:
+///   - Functions with `>= 10` general s16 compares use `__aun_cmp_s16` everywhere to avoid
+///     100–150+ B of inline `_cmp_ovf_` bloat in large physics/collision routines.
+///   - Non-loop-hot functions, overlay functions, and functions with `>= 6` general s16 compares
+///     use `__aun_cmp_s16` outside natural loops while keeping tight inner loops inline.
+///   - Small loop-hot resident helpers (`<= 5` compares) keep inline expansion.
+pub(super) fn fn_cmp_s16_helper_mode(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    plan: &OverlayPlan,
+    total_cmps: usize,
+) -> CmpS16HelperMode {
+    if func.cycle_budget.is_some() || func.is_hot {
+        return CmpS16HelperMode::Inline;
+    }
+    if program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size {
+        return CmpS16HelperMode::AllBlocks;
+    }
+    let is_overlay = plan.fn_owner.get(func.id as usize) != Some(&OverlayOwner::Resident)
+        || func.overlay_state.is_some()
+        || func.owner_state.is_some();
+    if total_cmps >= 10 {
+        CmpS16HelperMode::AllBlocks
+    } else if !fa.is_loop_hot || is_overlay || total_cmps >= 6 {
+        CmpS16HelperMode::ColdBlocksOnly
+    } else {
+        CmpS16HelperMode::Inline
+    }
+}
+
+pub(super) fn count_cold_signed_i16_cmps(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    plan: &OverlayPlan,
+) -> usize {
+    let mut count = 0usize;
+    for (fi, f) in program.functions.iter().enumerate() {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let Some(fa) = analysis.fns.get(fi) else {
+            continue;
+        };
+        let (total, non_loop) = count_fn_general_signed_i16_cmps(program, f);
+        if total == 0 {
+            continue;
+        }
+        match fn_cmp_s16_helper_mode(program, f, fa, plan, total) {
+            CmpS16HelperMode::Inline => {}
+            CmpS16HelperMode::ColdBlocksOnly => count += non_loop,
+            CmpS16HelperMode::AllBlocks => count += total,
+        }
+    }
+    count
+}
 
 fn invert_cc(cc: &'static str) -> &'static str {
     match cc {
@@ -875,6 +1022,100 @@ impl<'a> EmitCtx<'a> {
         emit_inst!(self.asm, Cp, b::arg(&cb)).unwrap();
     }
 
+    /// Matches signed 16-bit constant comparisons whose boundary sits immediately above a
+    /// `lo == 0x00` non-zero multiple of 256 (`x > C` / `x <= C` with `C = h_k << 8`, `h_k != 0`,
+    /// or `x >= C + 1` / `x < C + 1`), returning `(var_v, want_gt, h_k)` (#546).
+    ///
+    /// Unlike `match_signed_i16_high_byte_cmp`, these require checking `lo != 0` when `hi == h_k`,
+    /// so we lower them to a 9-byte branchless byte-level sequence (`CF = (var_v > (h_k << 8))`)
+    /// instead of a 15-byte inline `sbc hl, de; jp pe, _cmp_ovf_` sequence with overflow stub.
+    pub(super) fn match_signed_i16_lo0_gt_cmp(
+        &self,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<(ValueId, bool, i8)> {
+        let (norm_op, var_v, c_raw) =
+            if self.const_vals.contains_key(&lhs) && !self.const_vals.contains_key(&rhs) {
+                let flipped = match op {
+                    IrBinOp::Lt => IrBinOp::Gt,
+                    IrBinOp::Le => IrBinOp::Ge,
+                    IrBinOp::Gt => IrBinOp::Lt,
+                    IrBinOp::Ge => IrBinOp::Le,
+                    _ => return None,
+                };
+                (flipped, rhs, *self.const_vals.get(&lhs)?)
+            } else if self.const_vals.contains_key(&rhs) && !self.const_vals.contains_key(&lhs) {
+                (op, lhs, *self.const_vals.get(&rhs)?)
+            } else {
+                return None;
+            };
+        if self.const_addrs.contains_key(&var_v) || self.rom_addrs.contains_key(&var_v) {
+            return None;
+        }
+        let c_i16 = c_raw as i16;
+        match norm_op {
+            IrBinOp::Gt | IrBinOp::Le if c_i16 != 0 && (c_i16 as u16) & 0x00FF == 0 => {
+                Some((var_v, norm_op == IrBinOp::Gt, (c_i16 >> 8) as i8))
+            }
+            IrBinOp::Ge | IrBinOp::Lt
+                if c_i16 > i16::MIN && (c_i16 - 1) != 0 && ((c_i16 - 1) as u16) & 0x00FF == 0 =>
+            {
+                Some((var_v, norm_op == IrBinOp::Ge, ((c_i16 - 1) >> 8) as i8))
+            }
+            _ => None,
+        }
+    }
+
+    /// Computes unsigned borrow `CF = ((h_k << 8) < var_v)` (exact for all `i16` values) in 9 B
+    /// without touching `BC`, `DE`, `IX`, or `IY` (#546):
+    /// `H = hi ^ 0x80; CF1 = (0 - lo != 0); CF = ((h_k ^ 0x80) - H - CF1 < 0)`.
+    pub(super) fn emit_signed_i16_lo0_gt_flags(&mut self, var_v: ValueId, h_k: i8) {
+        let cb = (h_k as u8) ^ 0x80;
+        if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Sub, b::r8(Reg8::C)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Sub, b::r8(Reg8::E)).unwrap();
+        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
+            && index_disp_fits(disp, 2)
+        {
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
+            )
+            .unwrap();
+            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_inst!(
+                self.asm,
+                Sub,
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+        } else {
+            self.emit_load_hl_from(var_v);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+        }
+        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&cb)).unwrap();
+        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+        self.clear_hl_tracking();
+    }
+
     fn emit_bool_from_cc(&mut self, cc: &str, dst: ValueId) {
         match cc {
             "c" => {
@@ -1666,6 +1907,15 @@ impl<'a> EmitCtx<'a> {
             }
             2 => {
                 if signed && ordered {
+                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
+                    if !use_helper
+                        && let Some((var_v, want_gt, h_k)) =
+                            self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
+                    {
+                        self.emit_signed_i16_lo0_gt_flags(var_v, h_k);
+                        emit_branch_cc(if want_gt { "c" } else { "nc" }, self.asm);
+                        return;
+                    }
                     let (sa, sb, want_lt) = match op {
                         IrBinOp::Lt => (lhs, rhs, true),
                         IrBinOp::Ge => (lhs, rhs, false),
@@ -1676,11 +1926,7 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_hl_from(sa);
                     self.emit_load_de_from(sb);
                     self.clear_hl_tracking();
-                    if self.use_cmp_s16_helper
-                        && ((self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
-                            && self.func.cycle_budget.is_none())
-                            || !self.cur_bb_in_loop)
-                    {
+                    if use_helper {
                         self.runtime_needs.cmp_s16 = true;
                         emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string())).unwrap();
                         let cc = if want_lt { "c" } else { "nc" };

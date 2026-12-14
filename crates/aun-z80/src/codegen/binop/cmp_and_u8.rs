@@ -336,6 +336,15 @@ impl<'a> EmitCtx<'a> {
             }
             2 => {
                 if signed && ordered {
+                    let use_helper = self.cmp_s16_helper_mode.uses_helper(self.cur_bb_in_loop);
+                    if !use_helper
+                        && let Some((var_v, want_gt, h_k)) =
+                            self.match_signed_i16_lo0_gt_cmp(op, lhs, rhs)
+                    {
+                        self.emit_signed_i16_lo0_gt_flags(var_v, h_k);
+                        self.emit_bool_from_cc(if want_gt { "c" } else { "nc" }, dst);
+                        return;
+                    }
                     let (sa, sb, want_lt) = match op {
                         IrBinOp::Lt => (lhs, rhs, true),
                         IrBinOp::Ge => (lhs, rhs, false),
@@ -345,11 +354,7 @@ impl<'a> EmitCtx<'a> {
                     };
                     self.emit_load_hl_from(sa);
                     self.emit_load_de_from(sb);
-                    if self.use_cmp_s16_helper
-                        && ((self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
-                            && self.func.cycle_budget.is_none())
-                            || !self.cur_bb_in_loop)
-                    {
+                    if use_helper {
                         self.runtime_needs.cmp_s16 = true;
                         emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string())).unwrap();
                         let cc = if want_lt { "c" } else { "nc" };
