@@ -227,6 +227,9 @@ fn optimize_lines(lines: &mut Vec<String>) -> bool {
     if fold_hoist_ptr_inc_across_gap(lines) {
         any_changed = true;
     }
+    if fold_two_sided_u8_clamp_in_a(lines) {
+        any_changed = true;
+    }
 
     any_changed
 }
@@ -1441,6 +1444,260 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
         i += 1;
     }
 
+    changed
+}
+
+/// #571: Folds a 20-byte scratch-register two-sided `u8` clamp (`x as| u8 in LO..=HI`):
+/// ```z80
+///     ld r, a
+///     cp LO
+///     jr c, L_lo
+///     cp HI+1
+///     jr c, L_done
+///     ld r, HI
+///     jr L_done
+/// L_lo:
+///     ld r, LO
+/// L_done:
+///     ld a, r      ; r dead afterward (or `ld dst, r` when dst != r)
+/// ```
+/// (and the symmetric upper-first order) into a compact 12-byte `A`-register clamp:
+/// ```z80
+///     cp LO
+///     jr nc, L_lo
+///     ld a, LO
+/// L_lo:
+///     cp HI+1
+///     jr c, L_done
+///     ld a, HI
+/// L_done:
+/// ```
+fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
+    // Count explicit jump references to every label so we only rewrite clamps whose
+    // internal labels `L_lo` and `L_done` have no external predecessors.
+    let mut ref_counts: HashMap<String, usize> = HashMap::new();
+    for line in lines.iter() {
+        let t = strip_comment(line);
+        if let Some((_, tgt)) = t.split_once(',') {
+            if t.starts_with("jr ") || t.starts_with("jp ") {
+                *ref_counts.entry(tgt.trim().to_string()).or_insert(0) += 1;
+            }
+        } else if let Some(rest) = t
+            .strip_prefix("jr ")
+            .or_else(|| t.strip_prefix("jp "))
+            .or_else(|| t.strip_prefix("djnz "))
+        {
+            *ref_counts.entry(rest.trim().to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let parse_cp_imm = |t: &str| -> Option<u8> { parse_u8_imm(t.strip_prefix("cp ")?.trim()) };
+    let parse_ld_r_imm = |t: &str, r: &str| -> Option<u8> {
+        let rest = t.strip_prefix("ld ")?;
+        let (dst, src) = rest.split_once(',')?;
+        if dst.trim() != r {
+            return None;
+        }
+        parse_u8_imm(src.trim())
+    };
+    fn parse_cond_jr_jp(t: &str) -> Option<(&str, &str)> {
+        let rest = t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp "))?;
+        let (cc, tgt) = rest.split_once(',')?;
+        Some((cc.trim(), tgt.trim()))
+    }
+    fn parse_uncond_jr_jp(t: &str) -> Option<&str> {
+        let rest = t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp "))?;
+        if rest.contains(',') {
+            return None;
+        }
+        Some(rest.trim())
+    }
+    fn parse_lbl(t: &str) -> Option<&str> {
+        if t.ends_with(':') && !t.ends_with("::") && !t.contains(' ') {
+            Some(&t[..t.len() - 1])
+        } else {
+            None
+        }
+    }
+
+    let next_code_idx = |lines: &[String], mut k: usize| -> Option<usize> {
+        while k < lines.len() {
+            if lines[k] != DELETED && !strip_comment(&lines[k]).is_empty() {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    };
+
+    let n = lines.len();
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < n {
+        if lines[i] == DELETED {
+            i += 1;
+            continue;
+        }
+        let t0 = strip_comment(&lines[i]);
+        let Some(rest0) = t0.strip_prefix("ld ") else {
+            i += 1;
+            continue;
+        };
+        let Some((r_raw, src_raw)) = rest0.split_once(',') else {
+            i += 1;
+            continue;
+        };
+        let r = r_raw.trim();
+        if src_raw.trim() != "a" || !matches!(r, "b" | "c" | "d" | "e" | "h" | "l") {
+            i += 1;
+            continue;
+        }
+        let mut idxs = [0usize; 11];
+        idxs[0] = i;
+        let mut ok_seq = true;
+        for slot in 1..11 {
+            if let Some(nk) = next_code_idx(lines, idxs[slot - 1] + 1) {
+                idxs[slot] = nk;
+            } else {
+                ok_seq = false;
+                break;
+            }
+        }
+        if !ok_seq {
+            break;
+        }
+        let t1 = strip_comment(&lines[idxs[1]]);
+        let t2 = strip_comment(&lines[idxs[2]]);
+        let t3 = strip_comment(&lines[idxs[3]]);
+        let t4 = strip_comment(&lines[idxs[4]]);
+        let t5 = strip_comment(&lines[idxs[5]]);
+        let t6 = strip_comment(&lines[idxs[6]]);
+        let t7 = strip_comment(&lines[idxs[7]]);
+        let t8 = strip_comment(&lines[idxs[8]]);
+        let t9 = strip_comment(&lines[idxs[9]]);
+
+        let Some(c1) = parse_cp_imm(t1) else {
+            i += 1;
+            continue;
+        };
+        let Some((cc1, l_mid)) = parse_cond_jr_jp(t2) else {
+            i += 1;
+            continue;
+        };
+        let Some(c2) = parse_cp_imm(t3) else {
+            i += 1;
+            continue;
+        };
+        let Some((cc2, l_done)) = parse_cond_jr_jp(t4) else {
+            i += 1;
+            continue;
+        };
+        let Some(v_fall) = parse_ld_r_imm(t5, r) else {
+            i += 1;
+            continue;
+        };
+        let Some(l_jump) = parse_uncond_jr_jp(t6) else {
+            i += 1;
+            continue;
+        };
+        let Some(lbl7) = parse_lbl(t7) else {
+            i += 1;
+            continue;
+        };
+        let Some(v_mid) = parse_ld_r_imm(t8, r) else {
+            i += 1;
+            continue;
+        };
+        let Some(lbl9) = parse_lbl(t9) else {
+            i += 1;
+            continue;
+        };
+        if l_jump != l_done
+            || lbl7 != l_mid
+            || lbl9 != l_done
+            || l_mid == l_done
+            || ref_counts.get(l_mid).copied().unwrap_or(0) != 1
+            || ref_counts.get(l_done).copied().unwrap_or(0) != 2
+        {
+            i += 1;
+            continue;
+        }
+
+        // Order A: `cp LO; jr c, L_lo; cp HI+1; jr c, L_done; ld r, HI; jr L_done; L_lo: ld r, LO`
+        // Order B: `cp HI+1; jr nc, L_hi; cp LO; jr nc, L_done; ld r, LO; jr L_done; L_hi: ld r, HI`
+        let bounds = if cc1 == "c"
+            && cc2 == "c"
+            && v_mid == c1
+            && c1 > 0
+            && v_fall < 255
+            && c2 == v_fall + 1
+            && c1 <= v_fall
+        {
+            Some((c1, v_fall))
+        } else if cc1 == "nc"
+            && cc2 == "nc"
+            && v_fall == c2
+            && c2 > 0
+            && v_mid < 255
+            && c1 == v_mid + 1
+            && c2 <= v_mid
+        {
+            Some((c2, v_mid))
+        } else {
+            None
+        };
+        let Some((lo, hi)) = bounds else {
+            i += 1;
+            continue;
+        };
+
+        // Check `idxs[10]`: `ld a, r` (or `ld dst, r` for another 8-bit reg when `r` is dead).
+        let t10 = strip_comment(&lines[idxs[10]]);
+        let Some(rest10) = t10.strip_prefix("ld ") else {
+            i += 1;
+            continue;
+        };
+        let Some((dst10_raw, src10_raw)) = rest10.split_once(',') else {
+            i += 1;
+            continue;
+        };
+        let dst10 = dst10_raw.trim();
+        if src10_raw.trim() != r || !matches!(dst10, "a" | "b" | "c" | "d" | "e" | "h" | "l") {
+            i += 1;
+            continue;
+        }
+        if !super::size_peep::is_reg8_dead_forward(lines, idxs[10] + 1, r) {
+            i += 1;
+            continue;
+        }
+
+        let hi_plus_1 = hi + 1;
+        let l_mid_s = l_mid.to_string();
+        let l_done_s = l_done.to_string();
+        let dst10_s = dst10.to_string();
+
+        lines[idxs[0]] = format!("    cp 0x{lo:02X}");
+        lines[idxs[1]] = format!("    jr nc, {l_mid_s}");
+        lines[idxs[2]] = format!("    ld a, 0x{lo:02X}");
+        lines[idxs[3]] = format!("{l_mid_s}:");
+        lines[idxs[4]] = format!("    cp 0x{hi_plus_1:02X}");
+        lines[idxs[5]] = format!("    jr c, {l_done_s}");
+        lines[idxs[6]] = format!("    ld a, 0x{hi:02X}");
+        lines[idxs[7]] = format!("{l_done_s}:");
+        mark_deleted(&mut lines[idxs[8]]);
+        mark_deleted(&mut lines[idxs[9]]);
+        if dst10_s == "a" {
+            mark_deleted(&mut lines[idxs[10]]);
+        } else {
+            lines[idxs[10]] = format!("    ld {dst10_s}, a");
+        }
+        changed = true;
+        i = idxs[10] + 1;
+    }
+
+    if changed {
+        lines.retain(|l| l != DELETED);
+    }
     changed
 }
 

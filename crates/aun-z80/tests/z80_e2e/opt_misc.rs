@@ -1526,3 +1526,80 @@ fn z80_e2e_issue566_bcd_dead_site_store_and_static_msb_fold() {
     cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
     assert_eq!(cpu.a, 0, "issue #566 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue571_compact_a_u8_clamp_and_dead_ld_c_a() {
+    let src = r#"
+        static mut G_OUT: u8 = 0u8;
+
+        #[inline(never)]
+        fn sink_u8(v: u8) {
+            G_OUT = v;
+        }
+
+        #[inline(never)]
+        pub fn draw_clamp(x: u8) {
+            let cx: u8 = x as| u8 in 16u8..=238u8;
+            sink_u8(cx);
+        }
+
+        #[inline(never)]
+        pub fn return_clamp(x: u8) -> u8 {
+            let sx: u8 = x +% 16u8;
+            return sx as| u8 in 22u8..=252u8;
+        }
+
+        pub fn main() -> u8 {
+            let mut i: u8 = 0u8;
+            loop {
+                draw_clamp(i);
+                let exp_d: u8 = if i < 16u8 { 16u8 } else if i > 238u8 { 238u8 } else { i };
+                if G_OUT != exp_d { return 1u8; }
+
+                let sx: u8 = i +% 16u8;
+                let exp_r: u8 = if sx < 22u8 { 22u8 } else if sx > 252u8 { 252u8 } else { sx };
+                if return_clamp(i) != exp_r { return 2u8; }
+
+                if i == 255u8 { break; }
+                i = i +% 1u8;
+            }
+            0u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #571");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #571");
+
+    let extract = |name: &str| -> String {
+        let lbl = format!("{name}:");
+        let pfx = format!("{name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != lbl)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&pfx)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let draw_asm = extract("draw_clamp");
+    assert!(
+        !draw_asm.contains("ld c, a") && !draw_asm.contains("ld a, c"),
+        "issue #571: draw_clamp should emit compact A-register clamp without C bounce:\n{draw_asm}"
+    );
+    let ret_asm = extract("return_clamp");
+    assert!(
+        !ret_asm.contains("ld c, a"),
+        "issue #571: return_clamp must eliminate dead ld c, a before cp:\n{ret_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.a, 0, "issue #571 Z80 runtime failed at check {}", cpu.a);
+}

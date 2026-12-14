@@ -2101,12 +2101,15 @@ pub(super) fn ret_live_annot(
     clobbers: crate::regalloc::RegMask,
 ) -> Option<Vec<crate::lir::Reg8>> {
     use crate::regalloc::RegMask;
-    let mut regs: Vec<&str> = vec!["b", "c"];
+    let mut regs: Vec<&str> = vec!["b"];
     match ret_sz {
         0 => {}
         1 => regs.push("a"),
         2 => regs.extend(["h", "l"]),
         _ => regs.extend(["d", "e", "h", "l"]),
+    }
+    if !clobbers.contains(RegMask::C) {
+        regs.push("c");
     }
     if !clobbers.contains(RegMask::D) {
         regs.push("d");

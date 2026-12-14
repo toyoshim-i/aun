@@ -8,7 +8,11 @@ use super::buffer::LineBuffer;
 use crate::lir::LirLine;
 
 pub(super) fn is_trimmed_inst(line: &str, expected: &str) -> bool {
-    line.trim().eq_ignore_ascii_case(expected)
+    line.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case(expected)
 }
 
 pub(super) fn parse_cond_jump(line: &str) -> Option<(&str, &str, &str)> {
@@ -400,6 +404,17 @@ fn is_reg8_dead_forward_rec(
             continue;
         }
         if let Some((_, tgt)) = parse_uncond_jump(t) {
+            // Tail call with explicit `@uses=` and `@live=` annotations carries the caller's
+            // own live-out mask: consult it before jumping into a local callee whose IPRA
+            // `@live=` mask may preserve more registers than the caller does (#571).
+            if !in_callee
+                && let (Some(uses), Some(live)) = (
+                    parse_annot_reg_list(comment, "@uses="),
+                    parse_annot_reg_list(comment, "@live="),
+                )
+            {
+                return !uses.contains(&reg) && !live.contains(&reg);
+            }
             if let Some(ti) = find_label_idx(lines, tgt) {
                 return is_reg8_dead_forward_rec(
                     lines,
@@ -410,17 +425,6 @@ fn is_reg8_dead_forward_rec(
                     allow_unannotated_bc_ret,
                     in_callee,
                 );
-            }
-            if in_callee {
-                return false;
-            }
-            // Tail call with `@uses=` and `@live=` annotations: `reg` is dead iff neither
-            // read by the callee nor live-out on return.
-            if let (Some(uses), Some(live)) = (
-                parse_annot_reg_list(comment, "@uses="),
-                parse_annot_reg_list(comment, "@live="),
-            ) {
-                return !uses.contains(&reg) && !live.contains(&reg);
             }
             return false;
         }

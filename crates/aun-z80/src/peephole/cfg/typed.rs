@@ -97,7 +97,7 @@ pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
 }
 
 pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
-    let mut pure_ret_labels = HashSet::new();
+    let mut pure_ret_labels: HashMap<&String, Option<Vec<crate::lir::Reg8>>> = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         let LirItem::Label(label) = &line.item else {
             continue;
@@ -109,11 +109,10 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
         while k < lines.len() && is_trivia(&lines[k]) {
             k += 1;
         }
-        if matches!(
-            lines.get(k).map(|line| &line.item),
-            Some(LirItem::Inst(LirInst::Ret(None)))
-        ) {
-            pure_ret_labels.insert(label);
+        if let Some(ret_line) = lines.get(k)
+            && matches!(ret_line.item, LirItem::Inst(LirInst::Ret(None)))
+        {
+            pure_ret_labels.insert(label, ret_line.annotations.live.clone());
         }
     }
     let mut changed = false;
@@ -122,10 +121,10 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
         .map(|line| {
             if let LirItem::Inst(LirInst::Jp { cond, target } | LirInst::Jr { cond, target }) =
                 &line.item
-                && pure_ret_labels.contains(target)
+                && let Some(live) = pure_ret_labels.get(target)
             {
                 changed = true;
-                return line.rewrite_instruction(LirInst::Ret(*cond));
+                return line.rewrite_instruction_with_live(LirInst::Ret(*cond), live.clone());
             }
             line.clone()
         })
@@ -141,7 +140,10 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
             && let LirItem::Label(label) = &rewritten[k].item
             && label == target
         {
-            out.push(rewritten[i].rewrite_instruction(LirInst::Ret(Some(cond.inverted()))));
+            out.push(rewritten[i].rewrite_instruction_with_live(
+                LirInst::Ret(Some(cond.inverted())),
+                rewritten[j].annotations.live.clone(),
+            ));
             out.extend_from_slice(&rewritten[i + 1..j]);
             changed = true;
             i = j + 1;

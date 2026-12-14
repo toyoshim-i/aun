@@ -138,6 +138,36 @@ impl LirLine {
         }
     }
 
+    pub(crate) fn rewrite_instruction_with_live(
+        &self,
+        inst: LirInst,
+        live: Option<Vec<Reg8>>,
+    ) -> Self {
+        let mut spelling = format!("    {}", inst.format_zilog());
+        if let Some(ref regs) = live {
+            spelling.push_str(" ; @live=");
+            if regs.is_empty() {
+                spelling.push('-');
+            } else {
+                for (idx, r) in regs.iter().enumerate() {
+                    if idx > 0 {
+                        spelling.push(',');
+                    }
+                    spelling.push_str(r.as_str());
+                }
+            }
+        }
+        Self {
+            spelling,
+            item: LirItem::Inst(inst),
+            annotations: LirAnnotations {
+                live,
+                ..LirAnnotations::default()
+            },
+            inline_asm: self.inline_asm,
+        }
+    }
+
     pub(crate) fn into_legacy_lines(lines: Vec<Self>) -> Vec<String> {
         lines.into_iter().map(|line| line.spelling).collect()
     }
