@@ -1863,3 +1863,79 @@ pub fn main() -> u8 {
         cpu.a
     );
 }
+
+#[test]
+fn z80_e2e_issue568_licm_avoids_hoisting_widening_cast_and_branch_local_u8_spills() {
+    let src = r#"
+static mut G_ACC: i16 = 0i16;
+
+#[inline(never)]
+pub fn sink_side(side: u8, d: u8, x: i16) {
+    G_ACC = G_ACC +% ((side as i16) +% (d as i16) +% x);
+}
+
+#[inline(never)]
+pub fn check_proj_flipper(px: u8, flen: u8, bound: u8) {
+    let mut side: u8 = 0u8;
+    while side < 2u8 {
+        let dist: u8 = if side == 0u8 {
+            px -% 55u8
+        } else {
+            185u8 -% px
+        };
+        let x: i16 = (px as i16) +% (flen as i16) -% (bound as i16);
+        sink_side(side, dist, x);
+        side = side +% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    G_ACC = 0i16;
+    check_proj_flipper(100u8, 20u8, 30u8);
+    // side 0: dist=45, x=90 -> 0+45+90 = 135
+    // side 1: dist=85, x=90 -> 1+85+90 = 176
+    // total = 311
+    if G_ACC != 311i16 {
+        return 1u8;
+    }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #568");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #568");
+    let body: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "check_proj_flipper:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("check_proj_flipper_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Before the loop label, we must NOT hoist 2-byte zero-extension spills (`ld (__aun_ram + N), hl`)
+    // for `px as i16` / `flen as i16` / `bound as i16` or both arms of `px -% 55` / `185 -% px`.
+    let preheader = body.split("check_proj_flipper_bb").next().unwrap_or("");
+    let preheader_hl_spills = preheader
+        .lines()
+        .filter(|l| l.contains("ld (__aun_ram") && l.ends_with(", hl"))
+        .count();
+    assert!(
+        preheader_hl_spills <= 1,
+        "issue #568: LICM should not hoist widening u8->i16 casts into preheader spills:\n{body}"
+    );
+    assert!(
+        !preheader.contains("sub 0x37") && !preheader.contains("ld a, 0xB9"),
+        "issue #568: LICM should not hoist branch-local u8 immediate ops into preheader:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #568 Z80 runtime failed:\n{body}");
+}

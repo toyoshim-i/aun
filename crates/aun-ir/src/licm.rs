@@ -2,7 +2,8 @@
 
 use crate::cfg::Cfg;
 use crate::{
-    ArithMode, BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrUnOp, Terminator, ValueId,
+    ArithMode, BasicBlock, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp,
+    Terminator, ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -134,16 +135,83 @@ fn is_speculatively_hoistable_compute(inst: &IrInst) -> bool {
     }
 }
 
+/// Returns `true` when `inst` is a cheap, rematerializable operation whose Z80 spill cost
+/// (preheader compute + RAM slot + loop reload) exceeds in-place recomputation (#568):
+/// - zero-extending 1-byte -> 2-byte or narrowing 2-byte -> 1-byte `Cast` (unless `func.is_hot`
+///   and executed unconditionally on every iteration), or
+/// - 1-byte wrapping `Add`/`Sub` or bitwise `BitAnd`/`BitOr`/`BitXor` with an immediate operand
+///   living inside a conditional branch (`branch_local`) of the loop.
+fn is_cheap_z80_spill_op(
+    inst: &IrInst,
+    branch_local: bool,
+    is_hot_fn: bool,
+    const_int_vals: &HashSet<ValueId>,
+) -> bool {
+    match inst {
+        IrInst::Cast { from_ty, to_ty, .. } => {
+            let from_u8_like = matches!(
+                from_ty,
+                IrType::Int(IntType::U8) | IrType::Bool | IrType::Enum { .. }
+            );
+            let to_16 = matches!(
+                to_ty,
+                IrType::Int(IntType::U16 | IntType::I16)
+                    | IrType::Fixed {
+                        base: IntType::U16 | IntType::I16,
+                        ..
+                    }
+            );
+            let narrowing_16_to_8 = matches!(
+                from_ty,
+                IrType::Int(IntType::U16 | IntType::I16)
+                    | IrType::Fixed {
+                        base: IntType::U16 | IntType::I16,
+                        ..
+                    }
+            ) && matches!(to_ty, IrType::Int(IntType::U8 | IntType::I8));
+            (from_u8_like && to_16 && (!is_hot_fn || branch_local)) || narrowing_16_to_8
+        }
+        IrInst::BinOp {
+            op,
+            mode,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } if branch_local => {
+            let is_byte = matches!(ty, IrType::Int(IntType::U8 | IntType::I8));
+            let is_cheap_op = match op {
+                IrBinOp::Add | IrBinOp::Sub => *mode == ArithMode::Wrapping,
+                IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => true,
+                _ => false,
+            };
+            is_byte && is_cheap_op && (const_int_vals.contains(lhs) || const_int_vals.contains(rhs))
+        }
+        _ => false,
+    }
+}
+
 /// Hoists loop-invariant pure, non-trapping computations into dedicated loop preheaders
 /// from innermost natural loops outward.
 pub fn licm(func: &mut IrFunction) -> bool {
-    licm_with_config(func, false)
+    licm_with_options(func, false, false)
 }
 
 /// Hoists loop-invariant pure computations (and, when `hoist_invariant_locals` is `true` on
 /// wide-register targets, loop-invariant non-escaped scalar/ref `LoadLocal`s, #282) to loop
 /// preheaders.
 pub fn licm_with_config(func: &mut IrFunction, hoist_invariant_locals: bool) -> bool {
+    licm_with_options(func, hoist_invariant_locals, false)
+}
+
+/// Target-cost-aware LICM (#282, #568): when `avoid_cheap_spill_hoist` is `true` (register-starved
+/// 8-bit targets such as Z80), keeps leaf widening casts and branch-local immediate byte ops in
+/// place rather than creating live-across-loop RAM spills.
+pub fn licm_with_options(
+    func: &mut IrFunction,
+    hoist_invariant_locals: bool,
+    avoid_cheap_spill_hoist: bool,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -158,17 +226,20 @@ pub fn licm_with_config(func: &mut IrFunction, hoist_invariant_locals: bool) -> 
         };
 
         // Merge back-edges sharing the same header into one natural loop body.
-        let mut by_header: HashMap<BlockId, BTreeSet<BlockId>> = HashMap::new();
+        let mut by_header: HashMap<BlockId, (BTreeSet<BlockId>, Vec<BlockId>)> = HashMap::new();
         for lp in cfg.natural_loops() {
-            by_header.entry(lp.header).or_default().extend(&lp.body);
+            let entry = by_header.entry(lp.header).or_default();
+            entry.0.extend(&lp.body);
+            entry.1.push(lp.latch);
         }
-        let mut loops: Vec<(BlockId, BTreeSet<BlockId>)> = by_header
+        let mut loops: Vec<(BlockId, BTreeSet<BlockId>, Vec<BlockId>)> = by_header
             .into_iter()
             .filter(|(h, _)| *h != entry_id && !processed_headers.contains(h))
+            .map(|(h, (body, latches))| (h, body, latches))
             .collect();
-        loops.sort_by_key(|(h, body)| (body.len(), *h));
+        loops.sort_by_key(|(h, body, _)| (body.len(), *h));
 
-        let Some((header, body)) = loops.into_iter().next() else {
+        let Some((header, body, latches)) = loops.into_iter().next() else {
             break;
         };
         processed_headers.insert(header);
@@ -297,6 +368,47 @@ pub fn licm_with_config(func: &mut IrFunction, hoist_invariant_locals: bool) -> 
 
         if compute_hoist.is_empty() {
             continue;
+        }
+
+        // On register-starved 8-bit targets (#568), prune leaf hoisted instructions whose
+        // spill/reload cost exceeds in-place recomputation. Iterate to fixed point so pruning
+        // a leaf Cast can also expose an underlying branch-local immediate byte op.
+        if avoid_cheap_spill_hoist {
+            let mut const_int_vals: HashSet<ValueId> = HashSet::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::ConstInt { dst, .. } = inst {
+                        const_int_vals.insert(*dst);
+                    }
+                }
+            }
+            loop {
+                let mut used_by_hoisted: HashSet<ValueId> = HashSet::new();
+                for &(bb_id, idx) in &compute_hoist {
+                    func.blocks[bb_map[&bb_id]].insts[idx].for_each_use(|u| {
+                        used_by_hoisted.insert(u);
+                    });
+                }
+                let before = compute_hoist.len();
+                compute_hoist.retain(|&(bb_id, idx)| {
+                    let inst = &func.blocks[bb_map[&bb_id]].insts[idx];
+                    if let Some(dst) = inst.dst()
+                        && !used_by_hoisted.contains(&dst)
+                    {
+                        let branch_local = !latches.iter().all(|&l| cfg.dominates(bb_id, l));
+                        if is_cheap_z80_spill_op(inst, branch_local, func.is_hot, &const_int_vals) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if compute_hoist.len() == before {
+                    break;
+                }
+            }
+            if compute_hoist.is_empty() {
+                continue;
+            }
         }
 
         // Only hoist loop-defined constants that are actually required by hoisted computations.
@@ -662,5 +774,99 @@ mod tests {
         assert!(!licm(&mut prog.functions[0]));
         verify_program(&prog).expect("non-hoistable loop must verify");
         assert_eq!(prog.functions[0].blocks[2].insts.len(), 3);
+    }
+
+    #[test]
+    fn issue568_avoids_hoisting_widening_cast_and_branch_local_u8_imm_on_z80() {
+        let u8t = IrType::Int(IntType::U8);
+        let i16t = IrType::Int(IntType::I16);
+        // bb0: px = LoadLocal(0), cond_loop = ConstBool(true), cond_arm = ConstBool(true), c55 = 55
+        // bb1 (header): Branch(cond_loop, bb2, bb5)
+        // bb2 (uncond body): Branch(cond_arm, bb3, bb4)
+        // bb3 (branch-local arm): sub = px -% 55; wide = Cast(px -> i16); Goto(bb4)
+        // bb4 (latch): Goto(bb1)
+        // bb5: Return(px)
+        let func = base_fn(
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstBool { dst: 1, val: true },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: u8t.clone(),
+                            val: 55,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 1,
+                        then_bb: 2,
+                        else_bb: 5,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 1,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 2,
+                            site_id: 0,
+                        },
+                        IrInst::Cast {
+                            dst: 4,
+                            val: 0,
+                            from_ty: u8t,
+                            to_ty: i16t,
+                        },
+                    ],
+                    term: Terminator::Goto(4),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![],
+                    term: Terminator::Return(Some(0)),
+                },
+            ],
+            5,
+        );
+
+        // Wide target (`avoid_cheap_spill_hoist = false`) hoists both.
+        let mut wide = verify_prog(func.clone());
+        assert!(licm_with_options(&mut wide.functions[0], false, false));
+        assert!(wide.functions[0].blocks[3].insts.is_empty());
+
+        // Z80 (`avoid_cheap_spill_hoist = true`) keeps both in bb3 to avoid spills.
+        let mut z80 = verify_prog(func);
+        assert!(!licm_with_options(&mut z80.functions[0], false, true));
+        verify_program(&z80).expect("Z80 LICM output must verify");
+        assert_eq!(z80.functions[0].blocks[3].insts.len(), 2);
     }
 }
