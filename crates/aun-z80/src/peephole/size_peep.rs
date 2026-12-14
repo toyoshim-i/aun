@@ -343,6 +343,25 @@ fn is_reg8_dead_forward_rec(
             // in standard ABI, unless IPRA/inline-asm preserves them.
             return allow_unannotated_bc_ret && matches!(reg, "b" | "c");
         }
+        if let Some(("ret", cc)) = t.split_once(' ')
+            && matches!(cc.trim(), "z" | "nz" | "c" | "nc" | "po" | "pe" | "p" | "m")
+        {
+            // Conditional return: `reg` must be dead both on the taken return edge and on
+            // the fallthrough path (#571, #576).
+            if in_callee {
+                return false;
+            }
+            let dead_on_ret = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
+                !live_regs.contains(&reg)
+            } else {
+                allow_unannotated_bc_ret && matches!(reg, "b" | "c")
+            };
+            if !dead_on_ret {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
         if is_trimmed_inst(t, "ex de, hl") {
             if matches!(reg, "d" | "e" | "h" | "l") {
                 return false;
@@ -897,6 +916,26 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             let r_s = r.to_string();
             let src_s = mem_src.to_string();
             out[i] = format!("    ld {r_s}, {src_s}");
+            out[i + 1] = DELETED_LINE.to_string();
+            changed = true;
+            i += 2;
+            continue;
+        }
+
+        // Pattern 7c (#576): `ld r, (ix±d)|(iy±d)|(hl); ld a, r` -> `ld a, (src)`
+        // for `r in {b,c,d,e,h,l}` when `r` is dead afterward (-1 B, -4 T).
+        if i + 1 < n
+            && let Some((r, mem_src)) = parse_ld_pair(&out[i])
+            && is_gpr8(r)
+            && (mem_src == "(hl)"
+                || ((mem_src.starts_with("(ix ") || mem_src.starts_with("(iy "))
+                    && mem_src.ends_with(')')))
+            && let Some(("a", r2)) = parse_ld_pair(&out[i + 1])
+            && r2 == r
+            && is_reg8_dead_forward(&out, i + 2, r)
+        {
+            let src_s = mem_src.to_string();
+            out[i] = format!("    ld a, {src_s}");
             out[i + 1] = DELETED_LINE.to_string();
             changed = true;
             i += 2;
@@ -2343,6 +2382,55 @@ keep_live_a:
         assert!(
             fn2.contains("ld a, (hl)") && fn2.contains("ld d, a"),
             "issue #557: must preserve ld a, (hl); ld d, a when A is live at ret:\n{fn2}"
+        );
+    }
+
+    #[test]
+    fn issue576_folds_ld_r_ix_ld_a_r_when_r_dead() {
+        let asm = "\
+fold_dead_c:
+    ld c, (ix + 4)
+    ld a, c
+    cp 0xC5
+    ret c ; @live=a
+    ld a, 0xC5
+    ret ; @live=a
+
+fold_dead_d_iy:
+    ld d, (iy + 2)
+    ld a, d
+    add a, 0x01
+    ret ; @live=a
+
+keep_live_c:
+    ld c, (ix + 4)
+    ld a, c
+    add a, c
+    ret ; @live=a
+";
+        let opt = optimize_asm(asm);
+        let extract = |name: &str, next: Option<&str>| -> String {
+            opt.lines()
+                .skip_while(|l| l.trim() != name)
+                .skip(1)
+                .take_while(|l| next.is_none_or(|n| l.trim() != n))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let fn1 = extract("fold_dead_c:", Some("fold_dead_d_iy:"));
+        let fn2 = extract("fold_dead_d_iy:", Some("keep_live_c:"));
+        let fn3 = extract("keep_live_c:", None);
+        assert!(
+            fn1.contains("ld a, (ix + 4)") && !fn1.contains("ld c, (ix + 4)"),
+            "issue #576: expected direct ld a, (ix + 4):\n{fn1}"
+        );
+        assert!(
+            fn2.contains("ld a, (iy + 2)") && !fn2.contains("ld d, (iy + 2)"),
+            "issue #576: expected direct ld a, (iy + 2):\n{fn2}"
+        );
+        assert!(
+            fn3.contains("ld c, (ix + 4)") && fn3.contains("ld a, c"),
+            "issue #576: must keep ld c, (ix + 4); ld a, c when C is live:\n{fn3}"
         );
     }
 }
