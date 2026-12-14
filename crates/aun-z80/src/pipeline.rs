@@ -2167,13 +2167,13 @@ fn compute_resident_fn_tstates(
         let sym = analysis::z80_sym(&f.name);
         if !f.is_test
             && !plan.is_fn_in_overlay(f.id as usize)
-            && let Some(&addr) = assembled.symbols.get(&sym)
+            && let Some(&addr) = assembled.code_symbols.get(&sym)
         {
             top_syms.push((addr, f.name.clone()));
         }
     }
     for e in &program.externs {
-        if let Some(&addr) = assembled.symbols.get(&e.name) {
+        if let Some(&addr) = assembled.code_symbols.get(&e.name) {
             top_syms.push((addr, e.name.clone()));
         }
     }
@@ -2184,11 +2184,11 @@ fn compute_resident_fn_tstates(
         "__aun_panic",
         "__aun_jtbl_dispatch",
     ] {
-        if let Some(&addr) = assembled.symbols.get(sym_rt) {
+        if let Some(&addr) = assembled.code_symbols.get(sym_rt) {
             top_syms.push((addr, sym_rt.to_string()));
         }
     }
-    for (sym, &addr) in &assembled.symbols {
+    for (sym, &addr) in &assembled.code_symbols {
         if sym.starts_with("__aun_out_") {
             top_syms.push((addr, sym.clone()));
         }

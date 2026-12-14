@@ -934,4 +934,55 @@ mod tests {
             format_memory_report(&linked.memory_report)
         );
     }
+
+    #[test]
+    fn resident_fn_tstates_ignores_equ_extern_addresses() {
+        // A fixed-address extern whose numeric value happens to fall inside `main`'s code
+        // range must not split `main`'s `fn_tstates` span or appear as a resident T-state entry.
+        let make_src = |addr: u16| {
+            format!(
+                r#"
+                target t : z80 {{
+                    space MainRam @ 0x0100..0x7FFF;
+                    stack MainStack @ 0x7F80..0x7FFF;
+                }}
+                extern "asm" {{
+                    fn ext_fixed(x: u8 in A) -> u8 in A @ 0x{addr:04X} clobbers(A, F);
+                }}
+                pub fn main(x: u8) -> u8 {{
+                    let a: u8 = x +% 1u8;
+                    let b: u8 = a +% 2u8;
+                    let c: u8 = b +% 3u8;
+                    ext_fixed(c) +% a +% b
+                }}
+            "#
+            )
+        };
+        let compile = |addr: u16| {
+            let prog = aun_front::compile_str(0, &make_src(addr)).expect("front compile");
+            crate::compile_z80_with_external_asms(
+                &prog,
+                &[],
+                crate::CompileOptions {
+                    code_origin: 0x0100,
+                    ram_base: 0x7000,
+                    ..crate::CompileOptions::release()
+                },
+            )
+            .expect("z80 compile")
+        };
+        let far = compile(0x8000);
+        let main_addr = *far.symbols.get("main").expect("main sym");
+        let overlap = compile(main_addr.wrapping_add(4));
+        assert!(
+            !overlap.fn_tstates.contains_key("ext_fixed"),
+            "fixed-addr extern equate must not appear in resident fn_tstates: {:?}",
+            overlap.fn_tstates
+        );
+        assert_eq!(
+            overlap.fn_tstates.get("main"),
+            far.fn_tstates.get("main"),
+            "fixed-addr extern inside main's PC span must not split main's fn_tstates"
+        );
+    }
 }
