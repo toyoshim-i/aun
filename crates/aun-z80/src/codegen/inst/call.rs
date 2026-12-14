@@ -1340,10 +1340,81 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
+                let live_a_on_entry = if has_stack_args {
+                    self.last_a_val = None;
+                    None
+                } else {
+                    self.last_a_val.take()
+                };
+
+                // #570: Track 8-bit registers populated during `ExternCall` arg setup so duplicate
+                // 1-byte arguments (same `ValueId` or same 1-byte RAM slot) reuse an already-loaded
+                // register (`ld dst, prev_r`) instead of reloading from RAM, and move any non-`A`
+                // 1-byte arg whose value is already live in `A` into its destination register first
+                // before `ld a, (nn)` clobbers `A`.
+                let mut loaded_reg8: Vec<(ValueId, Option<u16>, String)> = Vec::new();
+                let mut loaded_a_val: Option<(ValueId, Option<u16>)> =
+                    live_a_on_entry.map(|v| (v, self.try_val_addr(v)));
+                let mut already_loaded = vec![false; param_count];
+
+                let evict_reg_overlap = |loaded: &mut Vec<(ValueId, Option<u16>, String)>,
+                                         reg_name: &str| {
+                    loaded.retain(|(_, _, lr)| match reg_name {
+                        "bc" => lr != "b" && lr != "c",
+                        "de" => lr != "d" && lr != "e",
+                        "hl" => lr != "h" && lr != "l",
+                        other => lr != other,
+                    });
+                };
+
+                // Pre-pass: move any non-`A` 1-byte arg whose value is already live in `A`
+                // into its target register first, provided that target register does not hold
+                // another pending argument's `val_in_reg` source.
+                if let Some(live_a) = live_a_on_entry {
+                    for (arg_val, i) in args.iter().zip(0..param_count) {
+                        if *arg_val != live_a {
+                            continue;
+                        }
+                        let (psz, r) = {
+                            let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                            (self.program.type_size(pty), reg.to_ascii_lowercase())
+                        };
+                        if psz != 1 || !matches!(r.as_str(), "b" | "c" | "d" | "e" | "h" | "l") {
+                            continue;
+                        }
+                        let r_mask = match r.as_str() {
+                            "b" => RegMask::B,
+                            "c" => RegMask::C,
+                            "d" => RegMask::D,
+                            "e" => RegMask::E,
+                            _ => RegMask::NONE,
+                        };
+                        let conflicts_pending_src = r_mask != RegMask::NONE
+                            && args.iter().zip(0..param_count).any(|(other_arg, j)| {
+                                j != i
+                                    && !already_loaded[j]
+                                    && self
+                                        .val_in_reg
+                                        .get(other_arg)
+                                        .is_some_and(|vr| vr.mask().intersects(r_mask))
+                            });
+                        if conflicts_pending_src {
+                            continue;
+                        }
+                        emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                        evict_reg_overlap(&mut loaded_reg8, &r);
+                        loaded_reg8.push((*arg_val, None, r));
+                        already_loaded[i] = true;
+                    }
+                }
+
                 // Load non-A arguments first so `ld a, (addr); ld r, a` never clobbers an `in A` argument
                 let mut deferred_a: Option<ValueId> = None;
                 let mut deferred_hlde: Option<ValueId> = None;
                 for (arg_val, i) in args.iter().zip(0..param_count) {
+                    if already_loaded[i] {
+                        continue;
+                    }
                     let (psz, r) = {
                         let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
                         (self.program.type_size(pty), reg.to_ascii_lowercase())
@@ -1358,9 +1429,24 @@ impl<'a> EmitCtx<'a> {
                             } else if let Some(&c) = self.const_vals.get(arg_val) {
                                 emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
                                     .unwrap();
+                                evict_reg_overlap(&mut loaded_reg8, &r);
+                                loaded_reg8.push((*arg_val, None, r));
                             } else if let Some(&reg) = self.val_in_reg.get(arg_val) {
-                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&reg.reg8_name()))
-                                    .unwrap();
+                                let src_r = reg.reg8_name();
+                                if src_r != r {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&src_r)).unwrap();
+                                }
+                                evict_reg_overlap(&mut loaded_reg8, &r);
+                                loaded_reg8.push((*arg_val, None, r));
+                            } else if let Some((_, _, prev_r)) =
+                                loaded_reg8.iter().find(|(v, _, _)| *v == *arg_val)
+                            {
+                                let prev_r = prev_r.clone();
+                                if prev_r != r {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&prev_r)).unwrap();
+                                }
+                                evict_reg_overlap(&mut loaded_reg8, &r);
+                                loaded_reg8.push((*arg_val, None, r));
                             } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val) {
                                 emit_inst!(
                                     self.asm,
@@ -1369,12 +1455,43 @@ impl<'a> EmitCtx<'a> {
                                     b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
                                 )
                                 .unwrap();
+                                evict_reg_overlap(&mut loaded_reg8, &r);
+                                loaded_reg8.push((*arg_val, None, r));
                             } else {
-                                self.emit_load_a_from(*arg_val);
-                                emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                let mem_key = (!self.const_vals.contains_key(arg_val)
+                                    && !self.val_in_reg.contains_key(arg_val)
+                                    && !self.ix_val_loads.contains_key(arg_val))
+                                .then(|| self.try_val_addr(*arg_val))
+                                .flatten();
+                                if let Some(mk) = mem_key
+                                    && let Some((_, _, prev_r)) =
+                                        loaded_reg8.iter().find(|(_, m, _)| *m == Some(mk))
+                                {
+                                    let prev_r = prev_r.clone();
+                                    if prev_r != r {
+                                        emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&prev_r))
+                                            .unwrap();
+                                    }
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                } else if loaded_a_val.is_some_and(|(av, am)| {
+                                    av == *arg_val || (mem_key.is_some() && am == mem_key)
+                                }) {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                } else {
+                                    self.emit_load_a_from(*arg_val);
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                    loaded_a_val = Some((*arg_val, mem_key));
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                }
                             }
                         }
                         2 => {
+                            evict_reg_overlap(&mut loaded_reg8, &r);
+                            loaded_a_val = None;
                             if let Some(&c) = self.const_vals.get(arg_val) {
                                 emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&(c as u16))).unwrap();
                             } else if let Some(&(addr, is_u)) = self.const_addrs.get(arg_val) {
@@ -1554,9 +1671,28 @@ impl<'a> EmitCtx<'a> {
                 }
                 if let Some(hv) = deferred_hlde {
                     self.emit_load_hlde_from(hv);
+                    evict_reg_overlap(&mut loaded_reg8, "hl");
+                    evict_reg_overlap(&mut loaded_reg8, "de");
+                    loaded_a_val = None;
                 }
                 if let Some(av) = deferred_a {
-                    self.emit_load_a_from(av);
+                    let mem_key = (!self.const_vals.contains_key(&av)
+                        && !self.val_in_reg.contains_key(&av)
+                        && !self.ix_val_loads.contains_key(&av))
+                    .then(|| self.try_val_addr(av))
+                    .flatten();
+                    if loaded_a_val.is_some_and(|(lav, lam)| {
+                        lav == av || (mem_key.is_some() && lam == mem_key)
+                    }) {
+                        // Already in A!
+                    } else if let Some((_, _, prev_r)) = loaded_reg8
+                        .iter()
+                        .find(|(v, m, _)| *v == av || (mem_key.is_some() && *m == mem_key))
+                    {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(prev_r)).unwrap();
+                    } else {
+                        self.emit_load_a_from(av);
+                    }
                 }
                 let ef = &self.program.externs[ef_idx];
                 if !has_stack_args {

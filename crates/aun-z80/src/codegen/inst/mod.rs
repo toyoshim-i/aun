@@ -118,6 +118,11 @@ impl<'a> EmitCtx<'a> {
                 | IrInst::Cast { .. }
                 | IrInst::Assert { .. }
         );
+        let prev_a_val = self.last_a_val;
+        let asm_len_before = self.asm.len();
+        if !matches!(inst, IrInst::ExternCall { .. }) {
+            self.last_a_val = None;
+        }
         if !preserves_hl {
             self.clear_hl_tracking();
         }
@@ -262,6 +267,9 @@ impl<'a> EmitCtx<'a> {
             IrInst::Select { .. } => {
                 return Err("unexpected Select in Z80 codegen".to_string());
             }
+        }
+        if self.asm.len() == asm_len_before && self.last_a_val.is_none() {
+            self.last_a_val = prev_a_val;
         }
         Ok(())
     }

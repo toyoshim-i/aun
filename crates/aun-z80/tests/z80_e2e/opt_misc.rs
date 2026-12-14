@@ -1704,3 +1704,87 @@ fn z80_e2e_issue572_elide_redundant_bool_normalization() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #572 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue570_extern_call_reg_reuse_and_live_a_first() {
+    let src = r#"
+        extern "asm" {
+            fn push_xor_line(
+                x0: u8 in d,
+                y0: u8 in e,
+                x1: u8 in b,
+                y1: u8 in c,
+                color: u8 in a,
+            ) @ 0x4000 clobbers(af, bc, de, hl);
+        }
+        static mut G_X: u8 = 0u8;
+        static mut G_Y: u8 = 0u8;
+        static mut G_RES: [u8; 5] @ 0xE000 = [0u8; 5];
+
+        #[inline(never)]
+        pub fn draw_cross(dx: u8) {
+            let sx: u8 = G_X +% dx;
+            let sy: u8 = G_Y +% 4u8;
+            push_xor_line(sx -% 2u8, sy, sx +% 2u8, sy, 7u8);
+        }
+
+        pub fn main() -> u8 {
+            G_X = 20u8;
+            G_Y = 30u8;
+            draw_cross(10u8);
+            // sx = 30, sy = 34 -> D=28, E=34, B=32, C=34, A=7
+            if G_RES[0] != 28u8 { return 1; }
+            if G_RES[1] != 34u8 { return 2; }
+            if G_RES[2] != 32u8 { return 3; }
+            if G_RES[3] != 34u8 { return 4; }
+            if G_RES[4] != 7u8 { return 5; }
+            0u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #570");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #570");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "draw_cross:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("draw_cross_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Must not stack-spill A via `push af` / `pop af` and must reuse `E` into `C` (`ld c, e`).
+    assert!(
+        !fn_asm.contains("push af") && !fn_asm.contains("pop af"),
+        "issue #570: draw_cross must not emit push af / pop af shuffle:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("ld c, e") || fn_asm.contains("ld e, c"),
+        "issue #570: draw_cross should reuse already-loaded sy register (`ld c, e`):\n{fn_asm}"
+    );
+
+    // Install Z80 stub at 0x4000: store D, E, B, C, A into 0xE000..0xE004 and ret.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let stub: [u8; 20] = [
+        0x32, 0x04, 0xE0, // ld (0xE004), a
+        0x7A, // ld a, d
+        0x32, 0x00, 0xE0, // ld (0xE000), a
+        0x7B, // ld a, e
+        0x32, 0x01, 0xE0, // ld (0xE001), a
+        0x78, // ld a, b
+        0x32, 0x02, 0xE0, // ld (0xE002), a
+        0x79, // ld a, c
+        0x32, 0x03, 0xE0, // ld (0xE003), a
+        0xC9, // ret
+    ];
+    cpu.ram[0x4000..0x4000 + stub.len()].copy_from_slice(&stub);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #570 Z80 runtime failed at check {}", cpu.a);
+}

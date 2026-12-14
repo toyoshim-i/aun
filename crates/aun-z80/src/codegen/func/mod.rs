@@ -1992,6 +1992,7 @@ pub(super) fn emit_function(
         const_addr_srcs: HashMap::new(),
         const_addr_loads: HashMap::new(),
         entry_a_val: None,
+        last_a_val: None,
         rom_addrs: HashMap::new(),
         val_aliases: HashMap::new(),
         val_from_local: HashMap::new(),

@@ -244,6 +244,9 @@ impl LirEmission {
         Self::default()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.lines.len()
+    }
     pub(crate) fn emit_item(&mut self, item: LirItem) -> fmt::Result {
         let spelling = super::format_zilog_lir(std::slice::from_ref(&item));
         self.lines.push(LirLine {

@@ -427,6 +427,9 @@ pub(super) struct EmitCtx<'a> {
     pub const_addr_loads: HashMap<ValueId, (u16, bool)>,
     /// Single-use `bb0` `LoadLocal` value currently sitting directly in `A` from param 0 (#150).
     pub entry_a_val: Option<ValueId>,
+    /// SSA value currently live in `A` right after `emit_store_dst_a` (cleared on any emitted
+    /// instruction that does not end with `emit_store_dst_a`, #570).
+    pub last_a_val: Option<ValueId>,
     pub rom_addrs: HashMap<ValueId, (String, u16)>,
     pub val_aliases: HashMap<ValueId, u16>,
     pub val_from_local: HashMap<ValueId, SlotId>,
@@ -558,6 +561,7 @@ impl<'a> EmitCtx<'a> {
         self.aligned256_addrs.clear();
         self.val_in_reg.clear();
         self.entry_a_val = None;
+        self.last_a_val = None;
         self.nonneg_vals.clear();
         self.local_possible_bits.clear();
         self.de_d_init = false;
@@ -679,6 +683,7 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_load_a_from(&mut self, v: ValueId) {
         if self.entry_a_val == Some(v) {
             self.entry_a_val = None;
+            self.last_a_val = None;
             return;
         }
         if let Some(&c) = self.const_vals.get(&v) {
@@ -991,6 +996,7 @@ impl<'a> EmitCtx<'a> {
             let da_mem = self.fmt_dst_mem(dst);
             emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
         }
+        self.last_a_val = Some(dst);
     }
 
     pub(super) fn emit_store_dst_hl(&mut self, dst: ValueId) {
