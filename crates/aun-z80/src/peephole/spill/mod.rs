@@ -219,14 +219,24 @@ pub(super) fn promote_single_block_spills_to_regs(
             no_bc_fns.is_some_and(|s| matches!(&kinds[start], RuleKind::Label(l) if s.contains(l)));
 
         let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
+        let mut ref16_count: HashMap<MemAddr, usize> = HashMap::new();
         let mut span_label_refs: HashMap<String, (usize, usize)> = HashMap::new();
         for (idx, kind) in kinds[start..end].iter().enumerate() {
             let abs_idx = start + idx;
             if let RuleKind::Inst { mnemonic, ops, .. } = kind {
                 if mnemonic == "ld" && ops.len() == 2 {
+                    let is_16 = ops.iter().any(|op| {
+                        matches!(
+                            op.trim().to_ascii_lowercase().as_str(),
+                            "hl" | "de" | "bc" | "ix" | "iy" | "sp"
+                        )
+                    });
                     for op in ops {
                         if let Some(a) = memory_address(op) {
                             *ref_count.entry(a).or_insert(0) += 1;
+                            if is_16 {
+                                *ref16_count.entry(a).or_insert(0) += 1;
+                            }
                         }
                     }
                 } else if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
@@ -282,9 +292,10 @@ pub(super) fn promote_single_block_spills_to_regs(
                 let is_priv8_unique = priv_ranges.is_some_and(|r| {
                     in_private_ranges(addr, uchiguri_base, r)
                         && ref_count.get(&addr).copied() == Some(2)
+                        && ref16_count.get(&addr).copied().unwrap_or(0) == 0
                         && addr
                             .sub_one()
-                            .is_none_or(|p| ref_count.get(&p).copied().unwrap_or(0) == 0)
+                            .is_none_or(|p| ref16_count.get(&p).copied().unwrap_or(0) == 0)
                 });
                 if ops[1].eq_ignore_ascii_case("hl") && (is_sb16 || is_priv16_unique) {
                     let mut found_16: Option<(usize, String)> = None;

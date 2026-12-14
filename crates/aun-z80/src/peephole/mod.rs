@@ -34,7 +34,7 @@ use index_copy::{
 };
 use local::run_pass;
 use pair_copy::optimize_pair_copies;
-use reg_cache::eliminate_redundant_reg_reloads;
+use reg_cache::eliminate_redundant_reg_reloads_with_bc;
 use spill::{
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
     eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores, hoist_zero_reg_b,
@@ -106,8 +106,12 @@ fn optimize_lines(
         let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
         let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
         let (next, changed1a3) = fuse_bool_materialization_branches(&next);
-        let (next1b, changed1b) =
-            eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
+        let (next1b, changed1b) = eliminate_redundant_reg_reloads_with_bc(
+            &next,
+            fn_private_ranges,
+            fn_sb_ranges,
+            no_bc_fns,
+        );
         let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
             (next1b, false)
         } else {
@@ -187,7 +191,12 @@ fn optimize_lines(
     }
     if !converged {
         let (next, _) = run_pass(&lines);
-        let (next, _) = eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
+        let (next, _) = eliminate_redundant_reg_reloads_with_bc(
+            &next,
+            fn_private_ranges,
+            fn_sb_ranges,
+            no_bc_fns,
+        );
         lines = next;
     }
     if !fn_private_ranges.is_empty() {

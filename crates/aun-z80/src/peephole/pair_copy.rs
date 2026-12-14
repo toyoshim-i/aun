@@ -133,7 +133,9 @@ pub(super) fn optimize_pair_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
     let (s1, c1) = fold_intra_block_bc_hl_roundtrips(lines);
     let (s2, c2) = coalesce_cfg_join_bc_to_hl(&s1);
     let (s3, c3) = shrink_dead_source_de_hl_copies(&s2);
-    (s3, c1 || c2 || c3)
+    let (s4, c4) = fold_srl_bit0_extract(&s3);
+    let (s5, c5) = fold_page_aligned_ldir_pos_spill(&s4);
+    (s5, c1 || c2 || c3 || c4 || c5)
 }
 
 /// Pass 1: Within a single fall-through sequence (may cross conditional `jr`/`jp`/`ret cc`
@@ -702,6 +704,334 @@ fn shrink_dead_source_de_hl_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
     (out, changed)
 }
 
+/// Pass 4: Exploits the carry bit shifted out by `srl a` (`CF = x & 1`) when `x` was saved
+/// immediately before `srl a` and later reloaded solely for `and 0x01` across flag-neutral
+/// instructions (#551):
+/// `ld <src>, a; [ld a, <src>]; srl a; <flag-neutral>; ld a, <src>; and 0x01`
+/// -> replaces `ld a, <src>; and 0x01` with 3-byte `ld a, 0x00; rla` when flags are dead after.
+fn fold_srl_bit0_extract(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + idx);
+            }
+        }
+        let mut replace_spans: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
+        let mut idx = start;
+        let mut in_asm = false;
+        while idx < end {
+            if lines[idx].annotations.region == Some(LirRegion::AsmBegin) {
+                in_asm = true;
+                idx += 1;
+                continue;
+            }
+            if lines[idx].annotations.region == Some(LirRegion::AsmEnd) {
+                in_asm = false;
+                idx += 1;
+                continue;
+            }
+            if in_asm {
+                idx += 1;
+                continue;
+            }
+
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && ops[1].eq_ignore_ascii_case("a")
+            {
+                let saved_loc = ops[0].trim();
+                let is_gp8 = matches!(
+                    saved_loc.to_ascii_lowercase().as_str(),
+                    "b" | "c" | "d" | "e" | "h" | "l"
+                );
+                let is_direct_mem = saved_loc.starts_with('(')
+                    && saved_loc.ends_with(')')
+                    && !saved_loc.to_ascii_lowercase().contains("hl")
+                    && !saved_loc.to_ascii_lowercase().contains("de")
+                    && !saved_loc.to_ascii_lowercase().contains("bc")
+                    && !saved_loc.to_ascii_lowercase().contains("ix")
+                    && !saved_loc.to_ascii_lowercase().contains("iy");
+                if is_gp8 || is_direct_mem {
+                    let mut cur = next_inst_in_block(lines, &kinds, end, idx + 1);
+                    if let Some(c0) = cur
+                        && let RuleKind::Inst {
+                            mnemonic: m0,
+                            ops: o0,
+                            ..
+                        } = &kinds[c0]
+                        && m0 == "ld"
+                        && o0.len() == 2
+                        && o0[0].eq_ignore_ascii_case("a")
+                        && o0[1].trim().eq_ignore_ascii_case(saved_loc)
+                    {
+                        cur = next_inst_in_block(lines, &kinds, end, c0 + 1);
+                    }
+                    if let Some(srl_idx) = cur
+                        && let RuleKind::Inst {
+                            mnemonic: ms,
+                            ops: os,
+                            ..
+                        } = &kinds[srl_idx]
+                        && ms == "srl"
+                        && os.len() == 1
+                        && os[0].eq_ignore_ascii_case("a")
+                    {
+                        let mut scan = srl_idx + 1;
+                        let mut matched_end: Option<usize> = None;
+                        for _ in 0..5 {
+                            let Some(k0) = next_inst_in_block(lines, &kinds, end, scan) else {
+                                break;
+                            };
+                            if let RuleKind::Inst {
+                                mnemonic: mk,
+                                ops: ok,
+                                ..
+                            } = &kinds[k0]
+                                && mk == "ld"
+                                && ok.len() == 2
+                                && ok[0].eq_ignore_ascii_case("a")
+                                && ok[1].trim().eq_ignore_ascii_case(saved_loc)
+                                && let Some(k1) = next_inst_in_block(lines, &kinds, end, k0 + 1)
+                                && let RuleKind::Inst {
+                                    mnemonic: ma,
+                                    ops: oa,
+                                    ..
+                                } = &kinds[k1]
+                                && ma == "and"
+                                && oa.len() == 1
+                                && oa[0].immediate() == Some(1)
+                                && is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    end,
+                                    &label_pos,
+                                    k1 + 1,
+                                    RegSet::NONE,
+                                    FlagSet::ALL,
+                                )
+                            {
+                                let repl_texts =
+                                    vec!["    ld a, 0x00".to_string(), "    rla".to_string()];
+                                if let Some(parsed) = parse_lines_checked(&repl_texts) {
+                                    replace_spans.insert(k0, (k1 + 1, parsed));
+                                    changed = true;
+                                    matched_end = Some(k1 + 1);
+                                    break;
+                                }
+                            }
+                            let LirItem::Inst(ref inst) = lines[k0].item else {
+                                break;
+                            };
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.flow != ControlFlow::Next
+                                || eff.flags_written != FlagSet::NONE
+                                || eff.flags_read != FlagSet::NONE
+                            {
+                                break;
+                            }
+                            if let RuleKind::Inst {
+                                mnemonic: mk,
+                                ops: ok,
+                                ..
+                            } = &kinds[k0]
+                                && mk == "ld"
+                                && ok.len() == 2
+                                && ok[0].trim().eq_ignore_ascii_case(saved_loc)
+                            {
+                                break;
+                            }
+                            scan = k0 + 1;
+                        }
+                        if let Some(next_i) = matched_end {
+                            idx = next_i;
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        let mut i = start;
+        while i < end {
+            if let Some((after, repl)) = replace_spans.remove(&i) {
+                for l in repl {
+                    out.push(l);
+                }
+                i = after;
+            } else {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+/// Pass 5: Eliminates the remaining single-byte position spill in page-aligned `ldir` copy
+/// helpers after `m_src`/`m_len` have already been promoted to registers (#422, #551):
+/// `ld (M), a; ld a, c; or a; ret z; ex de, hl; ld a, (M); ld d, 0xHH; ld e, a; ld b, 0x00; ldir; ret`
+/// -> `ld l, a; ld a, c; or a; ret z; ld h, 0xHH; ex de, hl; ld b, 0x00; ldir; ret` (-6 B, 0 RAM spills).
+fn fold_page_aligned_ldir_pos_spill(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let mut mem_refs: HashMap<&str, usize> = HashMap::new();
+        for kind in &kinds[start..end] {
+            if let RuleKind::Inst { ops, .. } = kind {
+                for op in ops {
+                    let t = op.trim();
+                    if t.starts_with("(__aun_ram") {
+                        *mem_refs.entry(t).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut replace_spans: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
+        let mut idx = start;
+        let mut in_asm = false;
+        while idx < end {
+            if lines[idx].annotations.region == Some(LirRegion::AsmBegin) {
+                in_asm = true;
+                idx += 1;
+                continue;
+            }
+            if lines[idx].annotations.region == Some(LirRegion::AsmEnd) {
+                in_asm = false;
+                idx += 1;
+                continue;
+            }
+            if in_asm {
+                idx += 1;
+                continue;
+            }
+
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && ops[0].trim().starts_with("(__aun_ram")
+                && ops[1].eq_ignore_ascii_case("a")
+                && mem_refs.get(ops[0].trim()).copied() == Some(2)
+            {
+                let m_pos = ops[0].trim();
+                let mut seq: [usize; 7] = [0; 7];
+                let mut ok = true;
+                let mut cur = idx;
+                for slot in &mut seq {
+                    if let Some(ni) = next_inst_in_block(lines, &kinds, end, cur + 1) {
+                        *slot = ni;
+                        cur = ni;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok
+                    && matches!(&kinds[seq[0]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ld" && o.len() == 2 && o[0].eq_ignore_ascii_case("a") && o[1].eq_ignore_ascii_case("c"))
+                    && matches!(&kinds[seq[1]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "or" && o.len() == 1 && o[0].eq_ignore_ascii_case("a"))
+                    && matches!(&kinds[seq[2]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ret" && o.len() == 1 && o[0].eq_ignore_ascii_case("z"))
+                    && lines[seq[2]]
+                        .annotations
+                        .live
+                        .as_ref()
+                        .is_none_or(|regs| !regs.iter().any(|&r| matches!(r, Reg8::H | Reg8::L)))
+                    && matches!(&kinds[seq[3]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ex" && o.len() == 2 && o[0].eq_ignore_ascii_case("de") && o[1].eq_ignore_ascii_case("hl"))
+                    && matches!(&kinds[seq[4]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ld" && o.len() == 2 && o[0].eq_ignore_ascii_case("a") && o[1].trim() == m_pos)
+                    && let RuleKind::Inst {
+                        mnemonic: md,
+                        ops: od,
+                        ..
+                    } = &kinds[seq[5]]
+                    && md == "ld"
+                    && od.len() == 2
+                    && od[0].eq_ignore_ascii_case("d")
+                    && od[1].immediate().is_some_and(|v| v <= 0xFF)
+                    && matches!(&kinds[seq[6]], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ld" && o.len() == 2 && o[0].eq_ignore_ascii_case("e") && o[1].eq_ignore_ascii_case("a"))
+                    && let Some(mut i_b0) = next_inst_in_block(lines, &kinds, end, seq[6] + 1)
+                {
+                    // Skip optional dead `ld a, c` before `ld b, 0x00; ldir; ret`.
+                    if matches!(&kinds[i_b0], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ld" && o.len() == 2 && o[0].eq_ignore_ascii_case("a") && o[1].eq_ignore_ascii_case("c"))
+                        && let Some(ni) = next_inst_in_block(lines, &kinds, end, i_b0 + 1)
+                    {
+                        i_b0 = ni;
+                    }
+                    if matches!(&kinds[i_b0], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                        if m == "ld" && o.len() == 2 && o[0].eq_ignore_ascii_case("b") && o[1].immediate() == Some(0))
+                        && let Some(i_ldir) = next_inst_in_block(lines, &kinds, end, i_b0 + 1)
+                        && matches!(&kinds[i_ldir], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                            if m == "ldir" && o.is_empty())
+                        && let Some(i_ret) = next_inst_in_block(lines, &kinds, end, i_ldir + 1)
+                        && matches!(&kinds[i_ret], RuleKind::Inst { mnemonic: m, ops: o, .. }
+                            if m == "ret" && o.is_empty())
+                        && lines[i_ret].annotations.live.as_ref().is_none_or(|regs| {
+                            !regs.iter().any(|&r| matches!(r, Reg8::H | Reg8::L))
+                        })
+                    {
+                        let hi_str = od[1].trim().to_string();
+                        let repl_texts = vec![
+                            "    ld l, a".to_string(),
+                            "    ld a, c".to_string(),
+                            "    or a".to_string(),
+                        ];
+                        let mid_texts =
+                            vec![format!("    ld h, {hi_str}"), "    ex de, hl".to_string()];
+                        if let (Some(mut parsed), Some(mid_parsed)) = (
+                            parse_lines_checked(&repl_texts),
+                            parse_lines_checked(&mid_texts),
+                        ) {
+                            parsed.push(lines[seq[2]].clone());
+                            parsed.extend(mid_parsed);
+                            parsed.push(lines[i_b0].clone());
+                            parsed.push(lines[i_ldir].clone());
+                            parsed.push(lines[i_ret].clone());
+                            replace_spans.insert(idx, (i_ret + 1, parsed));
+                            changed = true;
+                            idx = i_ret + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        let mut i = start;
+        while i < end {
+            if let Some((after, repl)) = replace_spans.remove(&i) {
+                for l in repl {
+                    out.push(l);
+                }
+                i = after;
+            } else {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,6 +1127,48 @@ f_chain:
         assert!(
             got.contains("ex de, hl") && !got.contains("ld b, d") && !got.contains("ld h, b"),
             "DE->BC->HL chain with BC and DE dead should collapse to ex de, hl:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue551_folds_srl_bit0_extract_using_carry_flag() {
+        let src = "\
+f_bits:
+    ld (__aun_ram + 808), a
+    srl a
+    ld l, a
+    ld a, (__aun_ram + 808)
+    and 0x01
+    ld (__aun_ram + 808), a
+    ld a, l
+    or a
+    ret ; @live=a";
+        let got = run_pair_opt(src);
+        assert!(
+            got.contains("ld a, 0x00\n    rla") && !got.contains("and 0x01"),
+            "expected srl carry bit0 extraction via ld a, 0x00; rla:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue551_folds_page_aligned_ldir_pos_spill() {
+        let src = "\
+hud_put_str_fixed:
+    ld (__aun_ram + 42), a
+    ld a, c
+    or a
+    ret z
+    ex de, hl
+    ld a, (__aun_ram + 42)
+    ld d, 0xF1
+    ld e, a
+    ld b, 0x00
+    ldir
+    ret";
+        let got = run_pair_opt(src);
+        assert!(
+            got.contains("ld l, a") && got.contains("ld h, 0xF1") && !got.contains("__aun_ram"),
+            "expected page-aligned ldir pos spill to fold:\n{got}"
         );
     }
 }

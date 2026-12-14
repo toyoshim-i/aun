@@ -824,10 +824,15 @@ fn find_cp_idx(items: &[LirItem], mut idx: usize) -> usize {
     while idx < items.len() {
         if matches!(
             items[idx],
-            LirItem::Inst(LirInst::Alu8 {
-                op: AluOp8::Cp,
-                src: Op8::Imm(_),
-            })
+            LirItem::Inst(
+                LirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    src: Op8::Imm(_),
+                } | LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::A),
+                }
+            )
         ) {
             return idx;
         }
@@ -904,16 +909,18 @@ fn parse_entry(
         }
         load_inst = Some(inst.clone());
         idx += 1;
-    } else if !is_first && expected_load.is_some() {
-        return None;
     }
 
-    let LirItem::Inst(LirInst::Alu8 {
-        op: AluOp8::Cp,
-        src: Op8::Imm(imm),
-    }) = items.get(idx)?
-    else {
-        return None;
+    let imm = match items.get(idx)? {
+        LirItem::Inst(LirInst::Alu8 {
+            op: AluOp8::Cp,
+            src: Op8::Imm(imm),
+        }) => *imm,
+        LirItem::Inst(LirInst::Alu8 {
+            op: AluOp8::Or,
+            src: Op8::Reg(Reg8::A),
+        }) => 0,
+        _ => return None,
     };
     idx += 1;
 
@@ -933,7 +940,7 @@ fn parse_entry(
     Some(ChainEntry {
         start_idx,
         load_inst,
-        imm: *imm,
+        imm,
         target,
         end_idx: idx,
     })
@@ -1311,6 +1318,68 @@ c7: ld a, 17
         assert_eq!(
             compress_jump_tables(&p3, &mut parse_zilog_to_lir(min0_holes)),
             0
+        );
+    }
+
+    #[test]
+    fn issue551_compresses_or_a_zero_leading_load_0_to_7_chain_into_jump_table() {
+        let asm = "\
+stage1_hit:
+    ld a, (__aun_ram + 809)
+    or a
+    jp z, stage1_hit_bb1
+    cp 0x01
+    jp z, stage1_hit_bb2
+    cp 0x02
+    jp z, stage1_hit_bb3
+    cp 0x03
+    jp z, stage1_hit_bb4
+    cp 0x04
+    jp z, stage1_hit_bb5
+    cp 0x05
+    jp z, stage1_hit_bb6
+    cp 0x06
+    jp z, stage1_hit_bb7
+    cp 0x07
+    jp z, stage1_hit_bb8
+    ret
+stage1_hit_bb1:
+    ret
+stage1_hit_bb2:
+    ret
+stage1_hit_bb3:
+    ret
+stage1_hit_bb4:
+    ret
+stage1_hit_bb5:
+    ret
+stage1_hit_bb6:
+    ret
+stage1_hit_bb7:
+    ret
+stage1_hit_bb8:
+    ret
+";
+        let mut prog = IrProgram::default();
+        prog.functions.push(dummy_fn("stage1_hit", IrType::Unit));
+        let mut items = parse_zilog_to_lir(asm);
+        let n = compress_jump_tables(&prog, &mut items);
+        assert_eq!(n, 1, "expected 0..=7 or-a + cp chain to form 1 jump table");
+        assert!(items.iter().any(|it| matches!(
+            it,
+            LirItem::Label(l) if l == "__aun_jtbl_dispatch"
+        )));
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, LirItem::DataWords(w) if w.len() == 8)),
+            "expected 8-entry jump table for cases 0..=7"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, .. }))),
+            "leading ld a, (__aun_ram + 809) must be preserved"
         );
     }
 }

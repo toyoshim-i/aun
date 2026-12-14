@@ -1664,3 +1664,134 @@ fn z80_e2e_issue550_multi_arg_wrapper_inlining_and_1b_arg_load() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #550 Z80 runtime failed at check {}", cpu.a);
 }
+
+/// #551: store-to-load forwarding for `(ix + d)` fields across `DE`-using updates, `srl a`
+/// carry-bit extraction for `x >> 1` / `x & 1`, and dense `0..=7` `if/else` jump-table compression.
+#[test]
+fn z80_e2e_issue551_ix_store_forward_bit_extract_and_dense_jump_table() {
+    let src = r#"
+        struct Ball {
+            active: u8,
+            x: i16,
+            y: i16,
+            vx: i16,
+            vy: i16,
+        }
+
+        static mut SCORE: u16 = 0u16;
+
+        #[inline(never)]
+        fn add_pts(v: u8, side: u8) {
+            SCORE = SCORE +% (v as u16) +% ((side as u16) << 4);
+        }
+
+        #[inline(never)]
+        fn on_target_hit(tidx: u8) {
+            let pair: u8 = tidx >> 1;
+            let side: u8 = tidx & 1;
+            if pair == 0 {
+                add_pts(1, side);
+                add_pts(10, side);
+            } else if pair == 1 {
+                add_pts(2, side);
+                add_pts(20, side);
+            } else if pair == 2 {
+                add_pts(3, side);
+                add_pts(30, side);
+            } else if pair == 3 {
+                add_pts(4, side);
+                add_pts(40, side);
+            } else if pair == 4 {
+                add_pts(5, side);
+                add_pts(50, side);
+            } else if pair == 5 {
+                add_pts(6, side);
+                add_pts(60, side);
+            } else if pair == 6 {
+                add_pts(7, side);
+                add_pts(70, side);
+            } else if pair == 7 {
+                add_pts(8, side);
+                add_pts(80, side);
+            } else {
+                add_pts(99, side);
+            }
+        }
+
+        #[inline(never)]
+        fn nudge_ball(b: &mut Ball, dvx: i16, dvy: i16) {
+            b.vx = b.vx +% dvx;
+            b.vy = b.vy +% dvy;
+            if b.vx < -234 {
+                b.vx = -234;
+            } else if b.vx > 234 {
+                b.vx = 234;
+            }
+            if b.vy < -234 {
+                b.vy = -234;
+            } else if b.vy > 234 {
+                b.vy = 234;
+            }
+        }
+
+        pub fn main() -> u8 {
+            SCORE = 0;
+            let mut t: u8 = 0;
+            while t < 16 {
+                on_target_hit(t);
+                t = t +% 1;
+            }
+            // For each pair p in 0..8, two hits (side=0 and side=1):
+            // each call does add_pts(p+1, side) + add_pts(10*(p+1), side) = 11*(p+1) + 32*side
+            // sum over p=0..8, side=0..2: 2 * 11 * 36 + 8 * 32 = 792 + 256 = 1048
+            if SCORE != 1048 { return 1; }
+
+            let mut ball: Ball = Ball { active: 1, x: 0, y: 0, vx: 200, vy: -200 };
+            nudge_ball(&mut ball, 100, -100);
+            if ball.vx != 234 { return 2; }
+            if ball.vy != -234 { return 3; }
+            nudge_ball(&mut ball, -500, 300);
+            if ball.vx != -234 { return 4; }
+            if ball.vy != 66 { return 5; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #551");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #551");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let hit_asm = slice_fn("on_target_hit");
+    assert!(
+        hit_asm.contains("srl a") && hit_asm.contains("rla") && !hit_asm.contains("__aun_ram"),
+        "expected srl+rla bit extraction with zero RAM spills in on_target_hit:\n{hit_asm}"
+    );
+    assert!(
+        hit_asm.contains("__aun_jt_0") && out.asm_listing.contains("__aun_jtbl_dispatch"),
+        "expected dense 0..=7 if/else chain to compress into jump table:\n{hit_asm}"
+    );
+    assert!(
+        !hit_asm.contains("cp 0x01"),
+        "expected linear cp 0x01 chain to be replaced by jump table:\n{hit_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #551 Z80 runtime failed at check {}", cpu.a);
+}

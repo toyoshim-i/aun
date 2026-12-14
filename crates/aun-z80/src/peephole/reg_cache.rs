@@ -466,6 +466,235 @@ fn should_save_ix_store_to_de(
     false
 }
 
+fn inst_touches_bc(inst: &crate::lir::LirInst) -> bool {
+    use crate::lir::{LirInst, Reg16, RegSet};
+    let effects = inst.effects();
+    effects.unknown
+        || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::BC))
+        || matches!(inst, LirInst::Djnz(_))
+}
+
+/// Conservative CFG check within `fn_start..fn_end`: returns `true` iff `B` and `C` are never
+/// read along any reachable path from `from_idx` before being overwritten or returning from a
+/// function that is already permitted to clobber `BC` (`!no_bc_fns`).
+fn bc_dead_after_in_clobber_fn(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_start: usize,
+    fn_end: usize,
+    from_idx: usize,
+) -> bool {
+    use crate::lir::{ControlFlow, Reg16, RegSet};
+    let mut label_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, kind) in kinds[fn_start..fn_end].iter().enumerate() {
+        if let RuleKind::Label(lbl) = kind {
+            label_pos.insert(lbl.as_str(), fn_start + idx);
+        }
+    }
+    let mut visited: HashSet<(usize, u16)> = HashSet::new();
+    let mut work: Vec<(usize, RegSet)> = vec![(from_idx, RegSet::r16(Reg16::BC))];
+    while let Some((mut cur, mut rem)) = work.pop() {
+        while cur < fn_end {
+            if rem == RegSet::NONE {
+                break;
+            }
+            if !visited.insert((cur, rem.bits())) {
+                break;
+            }
+            if visited.len() > 256 {
+                return false;
+            }
+            match &kinds[cur] {
+                RuleKind::EmptyOrComment => {
+                    if matches!(
+                        lines[cur].annotations.region,
+                        Some(LirRegion::AsmBegin | LirRegion::VolatileBegin)
+                    ) {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                RuleKind::Label(_) => cur += 1,
+                RuleKind::Directive => return false,
+                RuleKind::Inst {
+                    mnemonic,
+                    ops,
+                    inst,
+                } => {
+                    let eff = inst.effects();
+                    if eff.unknown
+                        || matches!(
+                            eff.flow,
+                            ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                        )
+                        || eff.reads.intersects(rem)
+                    {
+                        return false;
+                    }
+                    rem = rem.without(eff.writes);
+                    if rem == RegSet::NONE {
+                        break;
+                    }
+                    match mnemonic.as_str() {
+                        "ret" => {
+                            if ops.is_empty() {
+                                break;
+                            }
+                            cur += 1;
+                        }
+                        "reti" | "retn" | "halt" | "call" | "rst" => return false,
+                        "jp" | "jr" if ops.len() == 1 => {
+                            let Some(&tp) = label_pos.get(ops[0].as_str()) else {
+                                return false;
+                            };
+                            work.push((tp, rem));
+                            break;
+                        }
+                        "jp" | "jr" | "djnz" => {
+                            let Some(t) = ops.last() else {
+                                return false;
+                            };
+                            let Some(&tp) = label_pos.get(t.as_str()) else {
+                                return false;
+                            };
+                            work.push((tp, rem));
+                            cur += 1;
+                        }
+                        _ => cur += 1,
+                    }
+                }
+            }
+        }
+        if cur >= fn_end && rem != RegSet::NONE {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
+/// clobbers `HL` and reloads `(ix + wd)` into `HL` or `DE` while `BC` is completely unused
+/// in between and dead along all subsequent paths in a `BC`-clobbering function (#551).
+#[allow(clippy::too_many_arguments)]
+fn should_save_ix_store_to_bc(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    start_idx: usize,
+    wd: i8,
+    fn_start: usize,
+    fn_end: usize,
+    cur_private: Option<&Vec<(u16, u16)>>,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    let mut hl_clobbered = false;
+    let mut j = start_idx;
+    while j < kinds.len() {
+        match &kinds[j] {
+            RuleKind::EmptyOrComment => {
+                if lines[j].is_barrier() {
+                    return false;
+                }
+                j += 1;
+            }
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            RuleKind::Inst {
+                mnemonic,
+                ops,
+                inst,
+            } => {
+                let effects = inst.effects();
+                if effects.unknown || effects.flow != crate::lir::ControlFlow::Next {
+                    return false;
+                }
+                if mnemonic == "ld"
+                    && ops.len() == 2
+                    && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
+                    && ix_displacement(&ops[1]) == Some(wd)
+                    && let Some(nj) = next_non_comment(kinds, j + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[nj]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
+                        || (ops[0].eq_ignore_ascii_case("e") && ops2[0].eq_ignore_ascii_case("d")))
+                    && ix_displacement(&ops2[1]) == wd.checked_add(1)
+                {
+                    if !hl_clobbered {
+                        return false;
+                    }
+                    return bc_dead_after_in_clobber_fn(lines, kinds, fn_start, fn_end, nj + 1);
+                }
+                if inst_touches_bc(inst) {
+                    return false;
+                }
+                if effects
+                    .writes
+                    .intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX))
+                {
+                    return false;
+                }
+                for access in effects.memory.iter().flatten() {
+                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
+                    if access.kind == MemoryKind::Read {
+                        continue;
+                    }
+                    match access.address {
+                        MemoryAddress::Indirect {
+                            base: Reg16::SP, ..
+                        } => {}
+                        MemoryAddress::Indirect {
+                            base: Reg16::IX,
+                            displacement,
+                        } if matches!(inst, LirInst::LdInd8 { .. }) => {
+                            let MemorySize::Bytes(width) = access.size else {
+                                return false;
+                            };
+                            let start = i32::from(displacement);
+                            let end = start + i32::from(width);
+                            let target = i32::from(wd);
+                            if start < target + 2 && target < end {
+                                return false;
+                            }
+                        }
+                        MemoryAddress::Fixed(expr) => {
+                            let Some(addr) = view::expression_address(expr) else {
+                                return false;
+                            };
+                            let MemorySize::Bytes(width) = access.size else {
+                                return false;
+                            };
+                            let start = match (addr, uchiguri_base) {
+                                (MemAddr::Fixed(a), None) => Some(a),
+                                (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
+                                _ => None,
+                            };
+                            if !start.is_some_and(|start| {
+                                cur_private.is_some_and(|ranges| {
+                                    ranges.iter().any(|&(lo, hi)| {
+                                        start >= lo
+                                            && u32::from(start) + u32::from(width) <= u32::from(hi)
+                                    })
+                                })
+                            }) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                if inst_writes_hl(inst) {
+                    hl_clobbered = true;
+                }
+                j += 1;
+            }
+        }
+    }
+    false
+}
+
 fn immediate_value(op: &Operand) -> Option<u16> {
     op.immediate()
 }
@@ -485,10 +714,20 @@ fn next_plain_inst(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Optio
     None
 }
 
+#[cfg(test)]
 pub(super) fn eliminate_redundant_reg_reloads(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    eliminate_redundant_reg_reloads_with_bc(lines, fn_private_ranges, fn_sb_ranges, &HashSet::new())
+}
+
+pub(super) fn eliminate_redundant_reg_reloads_with_bc(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -599,6 +838,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
     let mut cur_private: Option<&Vec<(u16, u16)>> = None;
     let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_fn_prefix: Option<String> = None;
+    let mut cur_can_use_bc = false;
     let mut reachable = true;
     let mut in_volatile = false;
     let mut in_asm = false;
@@ -629,6 +869,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 cur_private = None;
                 cur_sb = None;
                 cur_fn_prefix = None;
+                cur_can_use_bc = false;
                 reachable = true;
                 out.push(lines[i].clone());
                 i += 1;
@@ -638,6 +879,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     cur_private = Some(ranges);
                     cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_fn_prefix = Some(format!("{lbl}_"));
+                    cur_can_use_bc = !no_bc_fns.contains(lbl);
                 } else if !cur_fn_prefix.as_deref().is_some_and(|p| lbl.starts_with(p))
                     && !lbl.starts_with("__scan_cold_save_")
                     && !lbl.starts_with("__scan_reenter_")
@@ -645,6 +887,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     cur_private = None;
                     cur_sb = None;
                     cur_fn_prefix = None;
+                    cur_can_use_bc = false;
                 }
                 if is_bb_label(lbl) && !has_back_edge.contains(lbl) {
                     if reachable {
@@ -1475,6 +1718,36 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                         cache.de_ix_disp = Some(wd);
                                         cache.de_imm = None;
                                         changed = true;
+                                    } else if cur_can_use_bc
+                                        && should_save_ix_store_to_bc(
+                                            lines,
+                                            &kinds,
+                                            ni + 1,
+                                            wd,
+                                            fn_start,
+                                            fn_end,
+                                            cur_private,
+                                            uchiguri_base,
+                                        )
+                                    {
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![
+                                                b::Arg::R8(crate::lir::Reg8::B),
+                                                b::Arg::R8(crate::lir::Reg8::H),
+                                            ],
+                                        )));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![
+                                                b::Arg::R8(crate::lir::Reg8::C),
+                                                b::Arg::R8(crate::lir::Reg8::L),
+                                            ],
+                                        )));
+                                        cache.invalidate_r8("bc");
+                                        cache.bc_ix_disp = Some(wd);
+                                        cache.a_eq_reg = None;
+                                        changed = true;
                                     }
                                 }
                                 i = ni + 1;
@@ -2054,4 +2327,84 @@ pub(super) fn eliminate_redundant_reg_reloads(
         }
     }
     (out, changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue551_forwards_ix_store_through_bc_across_de_clobber_and_bb_edge() {
+        let asm = "\
+__aun_ram = 0xC000
+nudge:
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld de, (__aun_ram + 10)
+    add hl, de
+    ld (ix + 5), l
+    ld (ix + 6), h
+    ld l, (ix + 7)
+    ld h, (ix + 8)
+    ld de, (__aun_ram + 12)
+    add hl, de
+    ld (ix + 7), l
+    ld (ix + 8), h
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld de, 0xFF16
+    or a
+    sbc hl, de
+    jp nc, nudge_bb42
+    ret
+nudge_bb42:
+    ld hl, 0x00EA
+    ld e, (ix + 5)
+    ld d, (ix + 6)
+    or a
+    sbc hl, de
+    ret";
+        let lines =
+            LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("nudge".to_string(), vec![(0xC000u16, 0xC020u16)]);
+        let (out, changed) = eliminate_redundant_reg_reloads_with_bc(
+            &lines,
+            &priv_ranges,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        assert!(changed);
+        let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            text.contains("ld b, h\n    ld c, l")
+                && text.contains("ld h, b\n    ld l, c")
+                && text.contains("ld d, b\n    ld e, c"),
+            "expected BC store-to-load forwarding for both reloads:\n{text}"
+        );
+        assert_eq!(
+            text.matches("ld l, (ix + 5)").count(),
+            1,
+            "second (ix + 5) reload should be forwarded from BC:\n{text}"
+        );
+        assert!(
+            !text.contains("ld e, (ix + 5)"),
+            "bb42 (ix + 5) reload should be forwarded from BC:\n{text}"
+        );
+
+        // When `nudge` is in `no_bc_fns`, BC must NOT be touched.
+        let mut no_bc = HashSet::new();
+        no_bc.insert("nudge".to_string());
+        let (out_no_bc, _) =
+            eliminate_redundant_reg_reloads_with_bc(&lines, &priv_ranges, &HashMap::new(), &no_bc);
+        let text_no_bc = out_no_bc
+            .iter()
+            .map(|l| &**l)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text_no_bc.contains("ld b, h"),
+            "no_bc_fns function must not use BC for forwarding:\n{text_no_bc}"
+        );
+    }
 }
