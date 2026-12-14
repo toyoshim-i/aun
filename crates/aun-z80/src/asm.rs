@@ -13,6 +13,9 @@ pub struct AsmOutput {
     pub bytes: Vec<u8>,
     pub origin: u16,
     pub symbols: HashMap<String, u16>,
+    /// Public labels defined in code/ROM sections (excluding `.equ` constants and
+    /// `.area _DATA`/`_BSS` RAM labels) for accurate code-region size attribution (#544).
+    pub code_symbols: HashMap<String, u16>,
     pub total_tstates: u32,
     /// `(pc, tstates)` for every assembled instruction in address order.
     pub inst_tstates: Vec<(u16, u8)>,
@@ -881,6 +884,7 @@ fn assemble_parsed(
 
     // Pass 2: emit bytes and count T-states
     let mut bytes = Vec::new();
+    let mut code_symbols: HashMap<String, u16> = HashMap::new();
     let mut total_tstates = 0u32;
     let mut inst_tstates = Vec::new();
     let mut alignment_pads = Vec::new();
@@ -914,6 +918,9 @@ fn assemble_parsed(
             ParsedLine::Equ { .. } => {}
             ParsedLine::Label { name, is_global } => {
                 let (sym_key, _) = resolve_def_key(name, *is_global, cur_ext_file);
+                if !in_data_area && !sym_key.starts_with("__aun_ext") {
+                    code_symbols.insert(sym_key.clone(), pc);
+                }
                 current_scope = sym_key;
             }
             ParsedLine::LocalLabel(_) => {}
@@ -1017,6 +1024,7 @@ fn assemble_parsed(
         bytes,
         origin,
         symbols,
+        code_symbols,
         total_tstates,
         inst_tstates,
         alignment_pads,

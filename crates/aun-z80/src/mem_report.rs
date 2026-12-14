@@ -776,7 +776,7 @@ mod tests {
         let rows = compute_region_top_symbols(
             out.origin,
             out.bytes.len(),
-            &out.symbols,
+            &out.code_symbols,
             &HashSet::new(),
             &HashSet::new(),
             &out.alignment_pads,
@@ -789,5 +789,149 @@ mod tests {
         assert_eq!(by_name.get("_before"), Some(&("asm", 10)));
         assert_eq!(by_name.get("<pad before _QSQ_LO0>"), Some(&("pad", 246)));
         assert_eq!(by_name.get("_QSQ_LO0"), Some(&("asm", 16)));
+    }
+
+    #[test]
+    fn issue544_overlay_memory_report_excludes_sibling_ram_buffers_and_equates() {
+        // 1. Direct assembler check: `.equ` constants and `.area _DATA` labels whose numeric
+        //    values fall inside `[origin, origin + len)` must not split `_CODE` spans.
+        let asm = "\
+            SIBLING_RAM_EQU .equ 0xE210\n\
+            .area _DATA\n\
+            .org 0xE220\n\
+            _data_buf::\n\
+                .ds 8\n\
+            .area _CODE\n\
+            .org 0xE200\n\
+            _real_fn::\n\
+                .ds 64\n\
+        ";
+        let out = crate::asm::assemble_z80(asm, 0xE200).expect("assemble");
+        assert!(out.symbols.contains_key("SIBLING_RAM_EQU"));
+        assert!(out.symbols.contains_key("_data_buf"));
+        assert!(!out.code_symbols.contains_key("SIBLING_RAM_EQU"));
+        assert!(!out.code_symbols.contains_key("_data_buf"));
+        let rows = compute_region_top_symbols(
+            out.origin,
+            out.bytes.len(),
+            &out.code_symbols,
+            &HashSet::new(),
+            &HashSet::new(),
+            &out.alignment_pads,
+            usize::MAX,
+        );
+        assert_eq!(rows.len(), 1, "unexpected rows: {rows:?}");
+        assert_eq!(rows[0].name, "_real_fn");
+        assert_eq!(rows[0].bytes, 64);
+
+        // 2. Full pipeline check: sibling `#[swap_boundary(HighMainRam)]` states where StageA
+        //    owns a `#[space(HighMainRam)] static mut` buffer whose address falls inside StageB's
+        //    `HighMainRam` code overlay window.
+        let src = r#"
+            target t : z80 {
+                space MainRam @ 0x0100..0x7FFF;
+                space HighMainRam @ 0xC000..0xEBFF;
+                stack MainStack @ 0x7F80..0x7FFF;
+                on_swap(ops: &const [LoadOp]) => swap(ops);
+            }
+            fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+            static mut ACC: u8 = 0u8;
+
+            machine Game {
+                state Title;
+                #[swap_boundary(HighMainRam)]
+                state StageA {
+                    #[space(HighMainRam)]
+                    static mut S5A_PAD: [u8; 12];
+                    #[space(HighMainRam)]
+                    #[export_name = "S5A_FUSION_CHS"]
+                    static mut S5A_BUF: [u8; 32];
+                }
+                #[swap_boundary(HighMainRam)]
+                state StageB {
+                    #[space(HighMainRam)]
+                    static mut S5B_SMALL: [u8; 8];
+                }
+                transitions {
+                    Title -> StageA | StageB;
+                    StageA -> StageB | Title;
+                    StageB -> StageA | Title;
+                }
+                on Title { fn step(&mut self) {} }
+                on StageA {
+                    fn step(&mut self) {
+                        S5A_PAD[0] = 1u8;
+                        S5A_BUF[0] = S5A_PAD[0];
+                        ACC = ACC +% S5A_BUF[0];
+                    }
+                }
+                on StageB {
+                    fn step(&mut self) {
+                        let mut i: u8 = 0u8;
+                        while i < 8u8 {
+                            S5B_SMALL[i] = i +% ACC;
+                            ACC = ACC +% S5B_SMALL[i];
+                            i = i +% 1u8;
+                        }
+                    }
+                }
+                initial Title;
+            }
+
+            static mut G: Game = Game::Title;
+            pub fn main() {
+                G.step();
+                G.goto(StageA);
+                G.step();
+                G.goto(StageB);
+                G.step();
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile #544");
+        let linked = crate::compile_z80_with_external_asms(
+            &prog,
+            &[],
+            crate::CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x7000,
+                ..crate::CompileOptions::release()
+            },
+        )
+        .expect("z80 compile #544");
+        let stage_b = linked
+            .memory_report
+            .overlays
+            .iter()
+            .find(|o| o.state_name == "Game::StageB")
+            .expect("Game::StageB overlay");
+        // Confirm the sibling RAM buffer address genuinely overlaps StageB's code window!
+        let s5a_buf_addr = *linked
+            .symbols
+            .get("S5A_FUSION_CHS")
+            .expect("S5A_FUSION_CHS sym");
+        assert!(
+            s5a_buf_addr >= stage_b.origin
+                && (s5a_buf_addr as usize) < (stage_b.origin as usize) + stage_b.size,
+            "expected S5A_FUSION_CHS (0x{s5a_buf_addr:04X}) to overlap StageB (0x{:04X}..0x{:04X})",
+            stage_b.origin,
+            stage_b.origin as usize + stage_b.size
+        );
+        // Neither StageA's RAM static nor its export alias may appear in StageB's code symbols.
+        for sym in &stage_b.all_symbols {
+            assert!(
+                !sym.name.contains("S5A_"),
+                "issue #544: sibling RAM buffer `{}` leaked into StageB overlay report:\n{}",
+                sym.name,
+                format_memory_report(&linked.memory_report)
+            );
+        }
+        assert!(
+            stage_b
+                .all_symbols
+                .iter()
+                .any(|s| s.name == "Game__StageB__step" && s.kind == "fn"),
+            "expected Game__StageB__step in StageB report:\n{}",
+            format_memory_report(&linked.memory_report)
+        );
     }
 }

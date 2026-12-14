@@ -1036,7 +1036,7 @@ pub fn compile_z80_with_external_asms(
     let resident_all = mem_report::compute_region_top_symbols(
         assembled.origin,
         assembled.bytes.len(),
-        &assembled.symbols,
+        &assembled.code_symbols,
         &env.fn_sym_names,
         &env.rom_sym_names,
         &assembled.alignment_pads,
@@ -1465,7 +1465,7 @@ fn link_overlays(
             ovl_input.push_external_text(&external_text);
             let ovl_assembled =
                 asm::assemble_input(&ovl_input, origin, 0xC000, implicit_global_externs)?;
-            Ok((ovl_assembled.bytes.len(), ovl_assembled.symbols))
+            Ok((ovl_assembled.bytes.len(), ovl_assembled.code_symbols))
         };
 
         type MultiSpaceSpillResult = (overlay::OverlayPlan, HashMap<(u32, u8), usize>);
@@ -1934,7 +1934,7 @@ fn link_overlays(
                 let ovl_all_syms = mem_report::compute_region_top_symbols(
                     origin,
                     size,
-                    &ovl_assembled.symbols,
+                    &ovl_assembled.code_symbols,
                     fn_sym_names,
                     rom_sym_names,
                     &ovl_assembled.alignment_pads,
@@ -2004,7 +2004,7 @@ fn link_overlays(
                         let res_top = mem_report::compute_region_top_symbols(
                             assembled.origin,
                             assembled.bytes.len(),
-                            &assembled.symbols,
+                            &assembled.code_symbols,
                             fn_sym_names,
                             rom_sym_names,
                             &assembled.alignment_pads,
@@ -2013,7 +2013,7 @@ fn link_overlays(
                         let res_sizes = mem_report::compute_symbol_size_map(
                             assembled.origin,
                             assembled.bytes.len(),
-                            &assembled.symbols,
+                            &assembled.code_symbols,
                             fn_sym_names,
                             rom_sym_names,
                             &assembled.alignment_pads,
