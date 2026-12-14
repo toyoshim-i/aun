@@ -54,6 +54,281 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     true
 }
 
+/// Promotes a second read-only `&T`/`&mut T` parameter (e.g. `seg: &WallSeg` in
+/// `collide_wall_seg(b: &mut Ball, seg: &WallSeg)` when `IX` already holds `b`) to `IY`
+/// across the whole function, along with any single-store local alias slots derived from it (#547).
+pub(super) fn detect_iy_param(
+    program: &IrProgram,
+    func: &IrFunction,
+    reg_p1: bool,
+    reg_p2: bool,
+    ix_slots: &HashSet<SlotId>,
+    ix_param_alias_slots: &HashMap<SlotId, i8>,
+    ix_static_elem: Option<&IxStaticElem>,
+) -> Option<(SlotId, HashMap<SlotId, i8>)> {
+    if func.param_count == 0 || func.blocks.is_empty() {
+        return None;
+    }
+    let mut addr_escaped = vec![false; func.locals.len()];
+    let mut store_counts = vec![0usize; func.locals.len()];
+    let mut addr_local_defs: HashMap<ValueId, SlotId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { dst, slot } if (*slot as usize) < addr_escaped.len() => {
+                    addr_local_defs.insert(*dst, *slot);
+                }
+                IrInst::StoreLocal { slot, .. } if (*slot as usize) < store_counts.len() => {
+                    store_counts[*slot as usize] += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            for (&av, &slot) in &addr_local_defs {
+                if inst.uses_val(av)
+                    && !matches!(inst, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == av)
+                {
+                    addr_escaped[slot as usize] = true;
+                }
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&slot) = addr_local_defs.get(&v)
+        {
+            addr_escaped[slot as usize] = true;
+        }
+    }
+
+    let num_returns = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Return(_)))
+        .count();
+    let iy_save_overhead = 2 + 2 * num_returns;
+
+    type IyParamCand = (SlotId, HashMap<SlotId, i8>);
+    let mut best: Option<(IyParamCand, usize)> = None;
+    for p in 0..func.param_count {
+        let cslot = p as SlotId;
+        if ix_slots.contains(&cslot)
+            || ix_param_alias_slots.contains_key(&cslot)
+            || ix_static_elem.is_some_and(|ise| ise.alias_slots.contains_key(&cslot))
+            || store_counts[p] > 0
+            || addr_escaped[p]
+            || program.type_size(&func.locals[p].ty) != 2
+            || !matches!(func.locals[p].ty, IrType::Ref { .. })
+        {
+            continue;
+        }
+        let mut iy_vals: HashMap<ValueId, i32> = HashMap::new();
+        let mut alias_slots: HashMap<SlotId, i8> = HashMap::new();
+        let mut bad_alias_slots: HashSet<SlotId> = HashSet::new();
+        let mut addr_of_p: HashMap<ValueId, ()> = HashMap::new();
+        let mut addr_of_alias: HashMap<ValueId, i8> = HashMap::new();
+        let mut bad = false;
+
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrLocal { dst, slot } if *slot == cslot => {
+                        addr_of_p.insert(*dst, ());
+                    }
+                    IrInst::AddrLocal { dst, slot }
+                        if alias_slots.contains_key(slot) && !bad_alias_slots.contains(slot) =>
+                    {
+                        addr_of_alias.insert(*dst, alias_slots[slot]);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } if *slot == cslot => {
+                        iy_vals.insert(*dst, 0);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. }
+                        if alias_slots.contains_key(slot) && !bad_alias_slots.contains(slot) =>
+                    {
+                        iy_vals.insert(*dst, alias_slots[slot] as i32);
+                    }
+                    IrInst::StoreLocal { slot, val, .. }
+                        if (*slot as usize) >= func.param_count
+                            && (*slot as usize) < addr_escaped.len()
+                            && !addr_escaped[*slot as usize]
+                            && store_counts[*slot as usize] == 1
+                            && !ix_slots.contains(slot)
+                            && !ix_param_alias_slots.contains_key(slot)
+                            && !ix_static_elem
+                                .is_some_and(|ise| ise.alias_slots.contains_key(slot))
+                            && !bad_alias_slots.contains(slot) =>
+                    {
+                        if let Some(&disp) = iy_vals.get(val)
+                            && (-128..=124).contains(&disp)
+                        {
+                            let d8 = disp as i8;
+                            match alias_slots.get(slot) {
+                                Some(&prev) if prev != d8 => {
+                                    alias_slots.remove(slot);
+                                    bad_alias_slots.insert(*slot);
+                                }
+                                None => {
+                                    alias_slots.insert(*slot, d8);
+                                }
+                                _ => {}
+                            }
+                        } else if alias_slots.remove(slot).is_some() {
+                            bad_alias_slots.insert(*slot);
+                        }
+                    }
+                    IrInst::LoadPtr { dst, addr, .. } if addr_of_p.contains_key(addr) => {
+                        iy_vals.insert(*dst, 0);
+                    }
+                    IrInst::LoadPtr { dst, addr, .. } if addr_of_alias.contains_key(addr) => {
+                        iy_vals.insert(*dst, addr_of_alias[addr] as i32);
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } if iy_vals.contains_key(base) => {
+                        let new_disp = iy_vals[base] + (*byte_offset as i32);
+                        if !(-128..=124).contains(&new_disp) {
+                            bad = true;
+                            break;
+                        }
+                        iy_vals.insert(*dst, new_disp);
+                    }
+                    _ => {}
+                }
+            }
+            if bad {
+                break;
+            }
+        }
+        if bad || iy_vals.is_empty() {
+            continue;
+        }
+
+        let mut accesses = 0usize;
+        let mut wide_accesses = 0usize;
+        let mut access_blocks: HashSet<BlockId> = HashSet::new();
+        let mut est_savings = 0usize;
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                for &av in addr_of_p.keys().chain(addr_of_alias.keys()) {
+                    if inst.uses_val(av)
+                        && !matches!(inst, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == av)
+                    {
+                        bad = true;
+                        break;
+                    }
+                }
+                if bad {
+                    break;
+                }
+                for (&v, &disp) in &iy_vals {
+                    if inst.uses_val(v) {
+                        let ok = match inst {
+                            IrInst::FieldAddr { base, .. } => *base == v,
+                            IrInst::IndexAddr { base, index, .. } => *base == v && *index != v,
+                            IrInst::LoadPtr {
+                                addr,
+                                ty,
+                                volatile: false,
+                                ..
+                            } if *addr == v => {
+                                let sz = program.type_size(ty);
+                                if matches!(sz, 1 | 2 | 4)
+                                    && crate::codegen::index_disp_fits(disp as i8, sz)
+                                {
+                                    accesses += 1;
+                                    if sz >= 2 {
+                                        wide_accesses += 1;
+                                    }
+                                    access_blocks.insert(bb.id);
+                                    est_savings += if disp == 0 { 2 } else { 5 };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IrInst::StorePtr {
+                                addr,
+                                val,
+                                ty,
+                                volatile: false,
+                            } if *addr == v && *val != v => {
+                                let sz = program.type_size(ty);
+                                if matches!(sz, 1 | 2 | 4)
+                                    && crate::codegen::index_disp_fits(disp as i8, sz)
+                                {
+                                    accesses += 1;
+                                    if sz >= 2 {
+                                        wide_accesses += 1;
+                                    }
+                                    access_blocks.insert(bb.id);
+                                    est_savings += if disp == 0 { 2 } else { 5 };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IrInst::MemSet { dst_addr, val, .. } => *dst_addr == v && *val != v,
+                            IrInst::MemCopy {
+                                dst_addr, src_addr, ..
+                            } => *dst_addr == v || *src_addr == v,
+                            IrInst::StoreLocal { slot, val, .. } => {
+                                *val == v && alias_slots.contains_key(slot)
+                            }
+                            IrInst::Call { .. } => disp == 0,
+                            _ => false,
+                        };
+                        if !ok {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    break;
+                }
+            }
+            if bad {
+                break;
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && (addr_of_p.contains_key(&v) || iy_vals.contains_key(&v))
+            {
+                bad = true;
+                break;
+            }
+        }
+        if bad || accesses < 2 || (access_blocks.len() < 2 && wide_accesses < 2) {
+            continue;
+        }
+        let invalid_alias = func.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    IrInst::LoadLocal { dst, slot, .. }
+                        if alias_slots.contains_key(slot) && !iy_vals.contains_key(dst)
+                )
+            })
+        });
+        if invalid_alias {
+            continue;
+        }
+        let is_reg_p = p == 0 || (p == 1 && reg_p1) || (p == 2 && reg_p2);
+        let init_overhead = if is_reg_p { 0 } else { 4 };
+        // Account for eliminated spill stores on alias slots too (+3 B each).
+        let total_savings = est_savings + alias_slots.len() * 3;
+        if total_savings > iy_save_overhead + init_overhead
+            && best.as_ref().is_none_or(|(_, s)| total_savings > *s)
+        {
+            best = Some(((cslot, alias_slots), total_savings));
+        }
+    }
+    best.map(|(pair, _)| pair)
+}
+
 /// Promotes a single multi-block local pointer slot (from `demote_cross_block_ssa` on a
 /// secondary `IndexAddr`) to `IY` across the whole function (e.g. `&S1_TARGETS[ti]` in
 /// `check_target_hit_bi` when `IX` already holds `&BALLS[bi]`).

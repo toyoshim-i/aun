@@ -431,6 +431,7 @@ pub(super) struct EmitCtx<'a> {
     pub inner_ix_addrs: HashMap<ValueId, i8>,
     pub outer_ix_addrs: HashMap<ValueId, i8>,
     pub ix_param_addr_vals: HashMap<ValueId, i8>,
+    pub iy_param_addr_vals: HashMap<ValueId, i8>,
     pub outer_ix_param_addr_vals: HashMap<ValueId, i8>,
     pub in_inner_ix_region: bool,
     pub outer_ix_spill_addr: Option<u16>,
@@ -534,7 +535,9 @@ impl<'a> EmitCtx<'a> {
             }
         }
         self.ix_val_loads.clear();
-        if (self.fa.iy_local_slot.is_none() && self.fa.iy_fn_ptr.is_none())
+        if (self.fa.iy_param_slot.is_none()
+            && self.fa.iy_local_slot.is_none()
+            && self.fa.iy_fn_ptr.is_none())
             || self.fa.iy_stepped_slot.is_some()
         {
             let keep_iy_inner = self

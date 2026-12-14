@@ -27,7 +27,7 @@ mod spill;
 mod tests;
 
 use cfg::optimize_cfg;
-use index_copy::eliminate_redundant_index_reg_copies;
+use index_copy::{eliminate_redundant_index_reg_copies, rewrite_live_ix_ram_reloads};
 use local::run_pass;
 use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
@@ -99,6 +99,7 @@ fn optimize_lines(
     for _ in 0..24 {
         let (next, changed1) = run_pass(&lines);
         let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
+        let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
         let (next1b, changed1b) =
             eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
         let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
@@ -155,6 +156,7 @@ fn optimize_lines(
         lines = next5;
         if !changed1
             && !changed1a
+            && !changed1a2
             && !changed1b
             && !changed1c
             && !changed1d

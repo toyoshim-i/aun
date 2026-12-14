@@ -380,10 +380,15 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
             }
             IrInst::LoadLocal { dst, slot, ty } => {
-                if self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
+                if self.fa.iy_param_slot == Some(*slot)
+                    || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
                     || self.fa.is_iy_stepped_slot(*slot)
                 {
                     self.iy_addrs.insert(*dst, 0);
+                    return Ok(());
+                }
+                if let Some(disp) = self.fa.iy_alias_slot_disp(*slot) {
+                    self.iy_addrs.insert(*dst, disp);
                     return Ok(());
                 }
                 if self.fa.uses_iy_inner_region() {
@@ -607,6 +612,7 @@ impl<'a> EmitCtx<'a> {
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 if self.fa.is_ix_alias_slot(*slot)
+                    || self.fa.is_iy_alias_slot(*slot)
                     || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
                     || self.fa.remat_global_slots.contains_key(slot)
                 {
@@ -905,6 +911,14 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             IrInst::AddrLocal { dst, slot } => {
+                if self.fa.iy_param_slot == Some(*slot) {
+                    self.iy_param_addr_vals.insert(*dst, 0);
+                    return Ok(());
+                }
+                if let Some(disp) = self.fa.iy_alias_slot_disp(*slot) {
+                    self.iy_param_addr_vals.insert(*dst, disp);
+                    return Ok(());
+                }
                 if self.in_inner_ix_region {
                     let inner_local_slot = self.fa.ix_inner_region.as_ref().and_then(|r| {
                         matches!(r.kind, crate::analysis::IxInnerKind::LocalSlot { .. })

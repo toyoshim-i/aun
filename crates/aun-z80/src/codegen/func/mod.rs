@@ -608,12 +608,16 @@ pub(super) fn emit_function(
     };
     let p0_read = slot_is_read(func, 0);
     let p1_read = slot_is_read(func, 1);
+    let iy_param_slot = fa.iy_param_slot;
     let save_iy = fa.uses_iy();
+    let mut ix_saved = ix_param_slot.is_none() && body_save_ix;
+    let mut iy_saved = false;
     let mut p0_unpacked = false;
     // Whether storing params 1 and 3.. leaves `A` alone.
     let rest_of_prologue_keeps_a = (!fa.uses_reg_param1
         || !p1_read
         || ix_param_slot == Some(1)
+        || iy_param_slot == Some(1)
         || fa.reg_alloc.slot_reg(1).is_some()
         || fa.entry_direct_params.contains_key(&1)
         || program.type_size(&func.locals[1].ty) != 1)
@@ -623,9 +627,40 @@ pub(super) fn emit_function(
                 || fa.entry_direct_params.contains_key(&(p as SlotId))
         });
 
+    // Save `IX` (if needed) then `IY` and load `iy_param_slot` before unpacking other params so
+    // stack order stays `push ix; push iy` (matching epilogue `pop iy; pop ix`) and no incoming
+    // register (`HL`/`DE`/`BC`) is clobbered before being transferred to `IY` (#547).
+    if let Some(iy_p) = iy_param_slot {
+        if ix_param_slot.is_some() && !fa.ix_in_reg && save_ix && !ix_saved {
+            emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
+            ix_saved = true;
+        }
+        if save_iy {
+            emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
+            iy_saved = true;
+        }
+        if iy_p == 0 {
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
+        } else if iy_p == 1 && fa.uses_reg_param1 {
+            emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
+        } else if iy_p == 2 && fa.uses_reg_param2 {
+            emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
+        } else {
+            let m_iy = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, iy_p)]);
+            emit_inst!(asm, Ld, b::r16(Reg16::IY), b::arg(&m_iy)).unwrap();
+        }
+    }
+
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
-    if fa.uses_reg_param2 && fast_skip_slot != Some(2) && !fa.entry_direct_params.contains_key(&2) {
+    if fa.uses_reg_param2
+        && fast_skip_slot != Some(2)
+        && iy_param_slot != Some(2)
+        && !fa.entry_direct_params.contains_key(&2)
+    {
         let p2 = &func.locals[2];
         let p2_sz = program.type_size(&p2.ty);
         match fa.reg_alloc.slot_reg(2) {
@@ -698,6 +733,7 @@ pub(super) fn emit_function(
     }
     if func.param_count > 0
         && fast_skip_slot != Some(0)
+        && iy_param_slot != Some(0)
         && !p0_unpacked
         && !fa.entry_direct_params.contains_key(&0)
         && (p0_read || ix_param_slot == Some(0))
@@ -706,7 +742,7 @@ pub(super) fn emit_function(
         let p0_addr = layout.slot_addrs[&(func.id, p0.id)];
         if ix_param_slot == Some(0) {
             if !fa.ix_in_reg {
-                if save_ix {
+                if save_ix && !ix_saved {
                     emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
                 }
                 emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
@@ -755,6 +791,7 @@ pub(super) fn emit_function(
     }
     if fa.uses_reg_param1
         && fast_skip_slot != Some(1)
+        && iy_param_slot != Some(1)
         && !fa.entry_direct_params.contains_key(&1)
         && (p1_read || ix_param_slot == Some(1))
     {
@@ -762,7 +799,7 @@ pub(super) fn emit_function(
         let p1_addr = layout.slot_addrs[&(func.id, p1.id)];
         if ix_param_slot == Some(1) {
             if !fa.ix_in_reg {
-                if save_ix {
+                if save_ix && !ix_saved {
                     emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
                 }
                 emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
@@ -813,7 +850,7 @@ pub(super) fn emit_function(
             emit_inst!(asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
         }
     }
-    if save_iy {
+    if save_iy && !iy_saved {
         emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
     }
 
@@ -1801,6 +1838,7 @@ pub(super) fn emit_function(
         inner_ix_addrs: HashMap::new(),
         outer_ix_addrs: HashMap::new(),
         ix_param_addr_vals: HashMap::new(),
+        iy_param_addr_vals: HashMap::new(),
         outer_ix_param_addr_vals: HashMap::new(),
         in_inner_ix_region: false,
         outer_ix_spill_addr: layout.fn_outer_ix_spill_addrs.get(&func.id).copied(),

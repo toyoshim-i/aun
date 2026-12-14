@@ -1115,7 +1115,11 @@ fn color_fn_locals(
 
     for (s, local) in func.locals.iter().enumerate() {
         let sz = program.type_size(&local.ty).max(1);
+        let is_reg_param = s < func.param_count
+            && (s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s));
         if fa.is_ix_slot(s as SlotId)
+            || (fa.iy_param_slot == Some(s as SlotId) && is_reg_param)
+            || fa.is_iy_alias_slot(s as SlotId)
             || fa.iy_local_slot.is_some_and(|(is, _)| is == s as SlotId)
             || fa.is_iy_stepped_slot(s as SlotId)
             || fa.is_ix_alias_slot(s as SlotId)
@@ -1123,12 +1127,10 @@ fn color_fn_locals(
             || fa.remat_global_slots.contains_key(&(s as SlotId))
             || fa.entry_direct_params.contains_key(&(s as SlotId))
         {
-            // Kept in register (`IX`/`B`/`C`/`BC`), rematerialized from a global, or consumed
+            // Kept in register (`IX`/`IY`/`B`/`C`/`BC`), rematerialized from a global, or consumed
             // directly from its entry register in `bb0`; never stored in RAM.
             continue;
         }
-        let is_reg_param = s < func.param_count
-            && (s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s));
         if (s < func.param_count && !is_reg_param) || addr_escaped[s] {
             offsets[s] = dedicated_end;
             dedicated_end = dedicated_end.wrapping_add(sz);

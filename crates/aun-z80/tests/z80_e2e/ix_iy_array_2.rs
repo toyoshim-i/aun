@@ -2335,3 +2335,101 @@ fn z80_e2e_issue209_sibling_ptr_does_not_displace_ix_static_elem_or_fast_callee(
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue547_dual_struct_param_iy_and_live_ix_reload() {
+    // Issue #547: Two simultaneous struct pointer params (`b: &mut Ball`, `seg: &WallSeg`)
+    // promote `b` to `IX` and `seg` to `IY`, eliminating all `ld hl, (__aun_ram + N); add hl, de`
+    // reloads and alias spills on `seg`, while preserving caller `IY` and runtime exactness.
+    let src = r#"
+        struct Ball {
+            active: u8,
+            pad0: u8,
+            x: i16,
+            y: i16,
+            vx: i16,
+            vy: i16,
+            extra: i16,
+        }
+        struct WallSeg {
+            x1: i16,
+            y1: i16,
+            x2: i16,
+            y2: i16,
+            nx: i16,
+            ny: i16,
+            len: i16,
+        }
+        static mut B: Ball = Ball {
+            active: 1u8, pad0: 0u8, x: 100i16, y: 200i16, vx: 10i16, vy: -5i16, extra: 0i16,
+        };
+        static mut S: WallSeg = WallSeg {
+            x1: 30i16, y1: 40i16, x2: 90i16, y2: 120i16, nx: 7i16, ny: 13i16, len: 55i16,
+        };
+
+        #[inline(never)]
+        fn collide_wall_seg(b: &mut Ball, seg: &WallSeg) -> i16 {
+            let dx: i16 = b.x -% seg.x1;
+            let dy: i16 = b.y -% seg.y1;
+            let ex: i16 = seg.x2 -% seg.x1;
+            let ey: i16 = seg.y2 -% seg.y1;
+            let d: i16 = dx +% dy +% ex +% ey +% seg.nx +% seg.ny +% seg.len;
+            if d > 0i16 {
+                b.vx = b.vx +% seg.nx;
+                b.vy = b.vy +% seg.ny;
+                b.extra = seg.len;
+            }
+            d
+        }
+
+        pub fn main() -> u8 {
+            // dx=70, dy=160, ex=60, ey=80, nx=7, ny=13, len=55 -> d = 445
+            let d: i16 = collide_wall_seg(&mut B, &S);
+            if d != 445i16 { return 1u8; }
+            if B.vx != 17i16 { return 2u8; }
+            if B.vy != 8i16 { return 3u8; }
+            if B.extra != 55i16 { return 4u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #547");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #547");
+    let cw_start = out
+        .asm_listing
+        .find("collide_wall_seg:")
+        .expect("collide_wall_seg:");
+    let cw_end = out.asm_listing[cw_start + 1..]
+        .find("\nmain:")
+        .map(|o| cw_start + 1 + o)
+        .unwrap_or(out.asm_listing.len());
+    let cw_asm = &out.asm_listing[cw_start..cw_end];
+    assert!(
+        cw_asm.contains("push iy") && cw_asm.contains("(iy + ") && cw_asm.contains("(ix + "),
+        "issue #547: collide_wall_seg must promote 2nd struct pointer param to IY:\n{cw_asm}"
+    );
+    assert!(
+        !cw_asm.contains("add hl, de\n    ld e, (hl)"),
+        "issue #547: collide_wall_seg should not spill seg pointer or emit add hl, de field loads:\n{cw_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.iy = 0xCAFE;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #547");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #547 runtime failed at step {}", cpu.a);
+    assert_eq!(cpu.iy, 0xCAFE, "issue #547 must preserve caller IY");
+}

@@ -28,6 +28,11 @@ impl<'a> EmitCtx<'a> {
                 if self.fa.remat_dead_loads.contains(dst) {
                     return Ok(());
                 }
+                // If reading an IY-promoted param/alias pointer itself, `dst` IS `IY + disp`!
+                if !*volatile && let Some(&disp) = self.iy_param_addr_vals.get(addr) {
+                    self.iy_addrs.insert(*dst, disp);
+                    return Ok(());
+                }
                 // If reading an IX-promoted param/alias pointer itself, `dst` IS `IX + disp`!
                 if !*volatile && let Some(&disp) = self.ix_param_addr_vals.get(addr) {
                     if let Some(&reg) = self.fa.direct_reg_dsts.get(dst) {

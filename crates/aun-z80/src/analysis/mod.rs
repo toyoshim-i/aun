@@ -158,6 +158,10 @@ pub struct FnAnalysis {
     pub save_ix: bool,
     /// Per-block single-block SSA pointer promoted to `IY` at its definition.
     pub iy_bb_ptrs: HashMap<usize, ValueId>,
+    /// Second read-only `&T`/`&mut T` parameter promoted to `IY` across the function (#547).
+    pub iy_param_slot: Option<SlotId>,
+    /// Non-escaping local slots that solely alias `IY + disp` for `iy_param_slot` (#547).
+    pub iy_param_alias_slots: HashMap<SlotId, i8>,
     /// Function-wide multi-block local pointer slot promoted to `IY` (`(slot, index_val)`).
     pub iy_local_slot: Option<(SlotId, ValueId)>,
     /// Multi-store loop-carried 2-byte local pointer (e.g. OSR stride pointer) promoted to `IY`
@@ -253,6 +257,10 @@ impl FnAnalysis {
         }
         s.extend(self.ix_extra_local_slots.iter().copied());
         s.extend(self.ix_param_alias_slots.keys().copied());
+        if let Some(slot) = self.iy_param_slot {
+            s.insert(slot);
+        }
+        s.extend(self.iy_param_alias_slots.keys().copied());
         if let Some(ref ise) = self.ix_static_elem {
             s.extend(ise.alias_slots.keys().copied());
         }
@@ -303,10 +311,21 @@ impl FnAnalysis {
             .chain(self.iy_extra_stepped_slots.iter().copied())
     }
 
+    /// Returns `true` when `slot` is an `iy_param_slot` alias local.
+    pub fn is_iy_alias_slot(&self, slot: SlotId) -> bool {
+        self.iy_param_alias_slots.contains_key(&slot)
+    }
+
+    /// Returns the displacement if `slot` aliases `iy_param_slot`.
+    pub fn iy_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
+        self.iy_param_alias_slots.get(&slot).copied()
+    }
+
     /// Returns `true` when this function uses `IY` and must save/restore it.
     pub fn uses_iy(&self) -> bool {
         !self.iy_bb_ptrs.is_empty()
             || self.uses_iy_inner_region()
+            || self.iy_param_slot.is_some()
             || self.iy_local_slot.is_some()
             || self.iy_stepped_slot.is_some()
             || self.iy_fn_ptr.is_some()
@@ -824,6 +843,8 @@ impl ProgramAnalysis {
                 ix_static_fast_calls: HashSet::new(),
                 save_ix: false,
                 iy_bb_ptrs,
+                iy_param_slot: None,
+                iy_param_alias_slots: HashMap::new(),
                 iy_local_slot: None,
                 iy_stepped_slot: None,
                 iy_extra_stepped_slots: Vec::new(),
@@ -1130,6 +1151,8 @@ impl ProgramAnalysis {
                 reg.use_iy = true;
                 reg.spill_outer_ix = false;
                 fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_param_slot = None;
+                fns[i].iy_param_alias_slots.clear();
                 fns[i].iy_local_slot = None;
                 fns[i].iy_stepped_slot = None;
                 fns[i].iy_extra_stepped_slots.clear();
@@ -1140,6 +1163,25 @@ impl ProgramAnalysis {
                 .into_iter()
                 .chain(fns[i].ix_local_slots())
                 .collect();
+            if fns[i].uses_ix()
+                && let Some((iy_p, iy_aliases)) = detect_iy_param(
+                    program,
+                    func,
+                    fns[i].uses_reg_param1,
+                    fns[i].uses_reg_param2,
+                    &ix_slots_set,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                )
+            {
+                fns[i].iy_param_slot = Some(iy_p);
+                fns[i].iy_param_alias_slots = iy_aliases;
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                fns[i].iy_stepped_slot = None;
+                fns[i].iy_extra_stepped_slots.clear();
+                continue;
+            }
             if fns[i].uses_ix()
                 && let Some((stepped, extras)) = detect_iy_stepped_slot(
                     program,

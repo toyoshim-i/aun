@@ -25,6 +25,9 @@ impl RegSet {
     pub fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 
     pub fn r8(reg: Reg8) -> Self {
         Self(
@@ -75,6 +78,9 @@ impl FlagSet {
     }
     pub fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
+    }
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     pub fn condition(cond: Cond) -> Self {
