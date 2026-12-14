@@ -399,6 +399,7 @@ pub(super) struct EmitCtx<'a> {
     pub fused_hi8_u8: &'a HashMap<ValueId, ValueId>,
     pub fused_u8_shl16: &'a HashMap<ValueId, U8PackTerm>,
     pub fused_bitor_u8_term: &'a HashMap<ValueId, (ValueId, U8PackTerm)>,
+    pub fused_byte_pack: &'a HashMap<ValueId, (ValueId, ValueId)>,
     pub bitpack_actions: &'a HashMap<ValueId, BitPackAction>,
     pub fused_divrem_partner: &'a HashMap<ValueId, (IrBinOp, ValueId)>,
     pub fused_mul16_32_cast: &'a HashMap<ValueId, (ValueId, u16)>,

@@ -643,8 +643,67 @@ pub fn promote_multi_use_ssa_to_slots(
         }
     }
 
-    // Decide which SSA values to promote.
+    // Decide which SSA values to promote, and identify cheap 16-bit `u8 -> u16` /
+    // `(u8 -> u16) << 8` byte-pack halves backed by an unmodified 1-byte `LocalSlot` so we
+    // rematerialize them at each `BitOr`/`Add` instead of spilling 2-byte zero-padded slots (#556).
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut u8_cast_from_slot: HashMap<ValueId, (usize, usize, SlotId, IrType, IrType)> =
+        HashMap::new();
+    let mut u8_shl8_from_slot: HashMap<ValueId, (usize, usize, ValueId, SlotId, IrType, IrType)> =
+        HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty,
+                    to_ty,
+                } if matches!(from_ty, IrType::Int(IntType::U8))
+                    && matches!(to_ty, IrType::Int(IntType::U16 | IntType::I16)) =>
+                {
+                    if let Some(&(lbi, lii, DefKind::ImmutableLoad(slot, ref lty))) = defs.get(val)
+                        && lbi == bi
+                    {
+                        u8_cast_from_slot.insert(*dst, (bi, lii, slot, lty.clone(), to_ty.clone()));
+                    } else if let Some(IrInst::LoadLocal { slot, ty, .. }) =
+                        bb.insts[..ii].iter().find(|i| i.dst() == Some(*val))
+                    {
+                        let lii = bb.insts[..ii]
+                            .iter()
+                            .position(|i| i.dst() == Some(*val))
+                            .unwrap();
+                        u8_cast_from_slot.insert(*dst, (bi, lii, *slot, ty.clone(), to_ty.clone()));
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Shl,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if matches!(ty, IrType::Int(IntType::U16 | IntType::I16))
+                    && const_ints.get(rhs) == Some(&8) =>
+                {
+                    if let Some(&(cbi, lii, slot, ref lty, ref uty)) = u8_cast_from_slot.get(lhs)
+                        && cbi == bi
+                    {
+                        u8_shl8_from_slot
+                            .insert(*dst, (bi, lii, *lhs, slot, lty.clone(), uty.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut to_promote: HashMap<ValueId, (SlotId, IrType, bool)> = HashMap::new(); // (slot, ty, drop_def)
+    let mut remat_byte_half: HashMap<ValueId, (SlotId, IrType, IrType, bool)> = HashMap::new();
+    let mut drop_dead_vals: HashSet<ValueId> = HashSet::new();
     let mut def_order: Vec<ValueId> = defs.keys().copied().collect();
     def_order.sort_unstable();
 
@@ -685,6 +744,62 @@ pub fn promote_multi_use_ssa_to_slots(
                 }
             }
             DefKind::Computed(ty) => {
+                // Rematerialize cheap `u8 -> u16` / `(u8 -> u16) << 8` byte-pack halves from their
+                // 1-byte `LocalSlot` when every use is a 16-bit `BitOr`/`Add` and the source slot
+                // is unmodified across all uses (#556).
+                let all_bytepack_uses = u_list.iter().all(|&(ubi, oii)| {
+                    oii.is_some_and(|uii| {
+                        matches!(
+                            &func.blocks[ubi].insts[uii],
+                            IrInst::BinOp {
+                                op: IrBinOp::BitOr | IrBinOp::Add,
+                                ty: bty,
+                                ..
+                            } if matches!(bty, IrType::Int(IntType::U16 | IntType::I16))
+                        )
+                    })
+                });
+                let slot_unmodified = |slot: SlotId, load_bi: usize, load_ii: usize| -> bool {
+                    let s = slot as usize;
+                    if s >= n_slots || addr_taken[s] {
+                        return false;
+                    }
+                    if store_counts[s] == 0 {
+                        return true;
+                    }
+                    if cross_bb || load_bi != def_bi {
+                        return false;
+                    }
+                    let last_ii = u_list
+                        .iter()
+                        .map(|&(_, oii)| oii.unwrap_or(func.blocks[def_bi].insts.len()))
+                        .max()
+                        .unwrap_or(def_ii);
+                    !func.blocks[def_bi].insts[load_ii + 1..last_ii]
+                        .iter()
+                        .any(|i| matches!(i, IrInst::StoreLocal { slot: st, .. } if *st == slot))
+                };
+                if all_bytepack_uses {
+                    if let Some(&(lbi, lii, cast_v, slot, ref u8_ty, ref u16_ty)) =
+                        u8_shl8_from_slot.get(&v)
+                        && slot_unmodified(slot, lbi, lii)
+                    {
+                        remat_byte_half.insert(v, (slot, u8_ty.clone(), u16_ty.clone(), true));
+                        drop_dead_vals.insert(v);
+                        if uses.get(&cast_v).is_some_and(|cu| cu.len() == 1) {
+                            drop_dead_vals.insert(cast_v);
+                        }
+                        continue;
+                    }
+                    if let Some(&(lbi, lii, slot, ref u8_ty, ref u16_ty)) =
+                        u8_cast_from_slot.get(&v)
+                        && slot_unmodified(slot, lbi, lii)
+                    {
+                        remat_byte_half.insert(v, (slot, u8_ty.clone(), u16_ty.clone(), false));
+                        drop_dead_vals.insert(v);
+                        continue;
+                    }
+                }
                 // Leave single-block 16-bit pointer bases (`v + const` -> `LoadPtr`/`StorePtr`)
                 // intact so `analysis::detect_iy_bb_ptrs` can promote them to `IY` displacement addressing.
                 let is_u16 = matches!(ty, IrType::Int(it) if it.byte_size() == 2);
@@ -729,29 +844,76 @@ pub fn promote_multi_use_ssa_to_slots(
         }
     }
 
-    if to_promote.is_empty() {
+    if to_promote.is_empty() && remat_byte_half.is_empty() {
         return false;
     }
 
-    // Rewrite blocks: insert StoreLocal after promoted computed defs, drop promoted ImmutableLoads,
-    // and insert fresh LoadLocal before every use of a promoted ValueId.
+    // Rewrite blocks: insert StoreLocal after promoted computed defs, drop promoted ImmutableLoads
+    // and rematerialized byte-pack halves, and insert fresh loads/packs before every use.
     for bi in 0..func.blocks.len() {
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
         for (ii, mut inst) in old_insts.into_iter().enumerate() {
-            // Check if this instruction itself is a dropped ImmutableLoad.
+            // Check if this instruction itself is a dropped ImmutableLoad or rematerialized half.
             if let IrInst::LoadLocal { dst, .. } = &inst
                 && let Some(&(_, _, true)) = to_promote.get(dst)
             {
                 continue;
             }
-            // Collect promoted operands used by this instruction.
+            if inst.dst().is_some_and(|d| drop_dead_vals.contains(&d)) {
+                continue;
+            }
+            // Collect promoted / rematerialized operands used by this instruction.
             let mut remap: Vec<(ValueId, ValueId)> = Vec::new();
+            let mut remat_ops: Vec<(ValueId, ValueId)> = Vec::new();
             inst.for_each_use(|v| {
                 if to_promote.contains_key(&v) && !remap.iter().any(|&(old, _)| old == v) {
                     let fresh = func.next_val;
                     func.next_val += 1;
                     remap.push((v, fresh));
+                } else if remat_byte_half.contains_key(&v)
+                    && !remat_ops.iter().any(|&(old, _)| old == v)
+                {
+                    let (slot, ref u8_ty, ref u16_ty, shift8) = remat_byte_half[&v];
+                    let v_u8 = func.next_val;
+                    func.next_val += 1;
+                    let v_u16 = func.next_val;
+                    func.next_val += 1;
+                    new_insts.push(IrInst::LoadLocal {
+                        dst: v_u8,
+                        slot,
+                        ty: u8_ty.clone(),
+                    });
+                    new_insts.push(IrInst::Cast {
+                        dst: v_u16,
+                        val: v_u8,
+                        from_ty: u8_ty.clone(),
+                        to_ty: u16_ty.clone(),
+                    });
+                    let final_v = if shift8 {
+                        let v_k = func.next_val;
+                        func.next_val += 1;
+                        let v_shl = func.next_val;
+                        func.next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: v_k,
+                            ty: u16_ty.clone(),
+                            val: 8,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: v_shl,
+                            op: IrBinOp::Shl,
+                            mode: ArithMode::Wrapping,
+                            ty: u16_ty.clone(),
+                            lhs: v_u16,
+                            rhs: v_k,
+                            site_id: 0,
+                        });
+                        v_shl
+                    } else {
+                        v_u16
+                    };
+                    remat_ops.push((v, final_v));
                 }
             });
             for &(old_v, fresh_v) in &remap {
@@ -762,9 +924,13 @@ pub fn promote_multi_use_ssa_to_slots(
                     ty: ty.clone(),
                 });
             }
-            if !remap.is_empty() {
+            if !remap.is_empty() || !remat_ops.is_empty() {
                 inst.for_each_use_mut(|v| {
                     if let Some(&(_, fresh_v)) = remap.iter().find(|&&(old_v, _)| old_v == *v) {
+                        *v = fresh_v;
+                    } else if let Some(&(_, fresh_v)) =
+                        remat_ops.iter().find(|&&(old_v, _)| old_v == *v)
+                    {
                         *v = fresh_v;
                     }
                 });

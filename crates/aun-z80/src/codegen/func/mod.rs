@@ -1338,6 +1338,7 @@ pub(super) fn emit_function(
     // `BitOr` chains, and fallback `u16 | ((u8 as u16) << k)` packs.
     let mut fused_u8_shl16: HashMap<ValueId, U8PackTerm> = HashMap::new();
     let mut fused_bitor_u8_term: HashMap<ValueId, (ValueId, U8PackTerm)> = HashMap::new();
+    let mut fused_byte_pack: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
     let mut bitpack_actions: HashMap<ValueId, BitPackAction> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
         let limit_ii =
@@ -1349,6 +1350,7 @@ pub(super) fn emit_function(
             val_offsets,
             &fn_consts,
             fused_cmp_dsts,
+            &addr_taken_locals,
             &countdown_branches,
             bi,
             bb,
@@ -1356,6 +1358,7 @@ pub(super) fn emit_function(
             &mut fused_skip_insts,
             &mut fused_u8_shl16,
             &mut fused_bitor_u8_term,
+            &mut fused_byte_pack,
             &mut bitpack_actions,
         );
     }
@@ -1943,6 +1946,7 @@ pub(super) fn emit_function(
         fused_hi8_u8: &fused_hi8_u8,
         fused_u8_shl16: &fused_u8_shl16,
         fused_bitor_u8_term: &fused_bitor_u8_term,
+        fused_byte_pack: &fused_byte_pack,
         bitpack_actions: &bitpack_actions,
         fused_divrem_partner: &fused_divrem_partner,
         fused_mul16_32_cast: &fused_mul16_32_cast,

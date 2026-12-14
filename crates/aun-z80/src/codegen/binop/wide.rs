@@ -106,6 +106,42 @@ impl<'a> EmitCtx<'a> {
             self.emit_store_dst_hl(dst);
             return;
         }
+        // Direct 2-byte `((hi as u16) << 8) | (lo as u16)` composition into `H`/`L` (#556).
+        if matches!(op, IrBinOp::BitOr | IrBinOp::Add)
+            && let Some(&(hi_v, lo_v)) = self.fused_byte_pack.get(&dst)
+        {
+            let load_byte = |ctx: &mut Self, reg: Reg8, v: ValueId| {
+                if ctx.entry_a_val == Some(v) {
+                    ctx.entry_a_val = None;
+                    emit_inst!(ctx.asm, Ld, b::r8(reg), b::r8(Reg8::A)).unwrap();
+                } else if let Some(&c) = ctx.const_vals.get(&v) {
+                    emit_inst!(ctx.asm, Ld, b::r8(reg), b::arg(&((c & 0xFF) as u8))).unwrap();
+                } else if let Some(&src_r) = ctx.val_in_reg.get(&v) {
+                    emit_inst!(ctx.asm, Ld, b::r8(reg), b::arg(&src_r.reg8_name())).unwrap();
+                } else if let Some(&(disp, _)) = ctx.ix_val_loads.get(&v) {
+                    emit_inst!(
+                        ctx.asm,
+                        Ld,
+                        b::r8(reg),
+                        b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                    )
+                    .unwrap();
+                } else {
+                    ctx.emit_load_a_from(v);
+                    emit_inst!(ctx.asm, Ld, b::r8(reg), b::r8(Reg8::A)).unwrap();
+                }
+            };
+            if self.entry_a_val == Some(lo_v) {
+                load_byte(self, Reg8::L, lo_v);
+                load_byte(self, Reg8::H, hi_v);
+            } else {
+                load_byte(self, Reg8::H, hi_v);
+                load_byte(self, Reg8::L, lo_v);
+            }
+            self.clear_hl_tracking();
+            self.emit_store_dst_hl(dst);
+            return;
+        }
         // DE-accumulated `u16` bit-pack `BitOr` chains
         if let Some(action) = self.bitpack_actions.get(&dst).cloned() {
             self.emit_bitpack_action(dst, action);
@@ -124,16 +160,22 @@ impl<'a> EmitCtx<'a> {
             if term_bits == 0 {
                 self.emit_load_hl_from(acc_v);
             } else if (term_bits & 0xFF00) == 0 {
+                let acc_lo_zero = (self.possible_bits(acc_v) & 0x00FF) == 0;
                 self.emit_load_hl_from(acc_v);
                 let eff = self.emit_load_masked_u8_term_into_a(term);
                 emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
-                emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                if !acc_lo_zero {
+                    emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                }
                 emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
             } else if (term_bits & 0x00FF) == 0 {
+                let acc_hi_zero = (self.possible_bits(acc_v) & 0xFF00) == 0;
                 self.emit_load_hl_from(acc_v);
                 let eff = self.emit_load_masked_u8_term_into_a(term);
                 emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
-                emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                if !acc_hi_zero {
+                    emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                }
                 emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
             } else {
                 self.emit_load_hl_from(acc_v);
@@ -1017,6 +1059,67 @@ impl<'a> EmitCtx<'a> {
             }
             if r_bits == 0 {
                 self.emit_load_hl_from(lhs);
+                self.emit_store_dst_hl(dst);
+                return;
+            }
+            // Disjoint high-byte + low-byte composition without redundant `or l` / `or h` (#556).
+            let disjoint_hi_lo = if (l_bits & 0x00FF) == 0 && (r_bits & 0xFF00) == 0 {
+                Some((lhs, rhs))
+            } else if (r_bits & 0x00FF) == 0 && (l_bits & 0xFF00) == 0 {
+                Some((rhs, lhs))
+            } else {
+                None
+            };
+            if let Some((hi_op, lo_op)) = disjoint_hi_lo
+                && !self.const_addrs.contains_key(&hi_op)
+                && !self.rom_addrs.contains_key(&hi_op)
+                && !self.const_addrs.contains_key(&lo_op)
+                && !self.rom_addrs.contains_key(&lo_op)
+                && self
+                    .ix_val_loads
+                    .get(&hi_op)
+                    .is_none_or(|&(disp, _)| disp <= 126)
+            {
+                let load_hi = |ctx: &mut Self, v: ValueId| {
+                    if let Some(&c) = ctx.const_vals.get(&v) {
+                        emit_inst!(
+                            ctx.asm,
+                            Ld,
+                            b::r8(Reg8::H),
+                            b::arg(&(((c >> 8) & 0xFF) as u8))
+                        )
+                        .unwrap();
+                    } else if let Some(&src_r) = ctx.val_in_reg.get(&v) {
+                        let hi_r = match src_r {
+                            RegLoc::BC => Reg8::B,
+                            RegLoc::DE => Reg8::D,
+                            _ => {
+                                ctx.emit_load_hi_byte_a_from(v);
+                                emit_inst!(ctx.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                                return;
+                            }
+                        };
+                        emit_inst!(ctx.asm, Ld, b::r8(Reg8::H), b::r8(hi_r)).unwrap();
+                    } else {
+                        ctx.emit_load_hi_byte_a_from(v);
+                        emit_inst!(ctx.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                    }
+                };
+                let load_lo = |ctx: &mut Self, v: ValueId| {
+                    if let Some(&c) = ctx.const_vals.get(&v) {
+                        emit_inst!(ctx.asm, Ld, b::r8(Reg8::L), b::arg(&((c & 0xFF) as u8)))
+                            .unwrap();
+                    } else if let Some(&src_r) = ctx.val_in_reg.get(&v) {
+                        emit_inst!(ctx.asm, Ld, b::r8(Reg8::L), b::arg(&src_r.reg8_name()))
+                            .unwrap();
+                    } else {
+                        ctx.emit_load_a_from(v);
+                        emit_inst!(ctx.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                    }
+                };
+                load_hi(self, hi_op);
+                load_lo(self, lo_op);
+                self.clear_hl_tracking();
                 self.emit_store_dst_hl(dst);
                 return;
             }

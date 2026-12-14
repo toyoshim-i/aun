@@ -1795,3 +1795,78 @@ fn z80_e2e_issue551_ix_store_forward_bit_extract_and_dense_jump_table() {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #551 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue556_byte_pack_u16_direct_hl() {
+    let src = r#"
+        static mut ACC: u16 = 0;
+
+        #[inline(never)]
+        fn record(p0: u16, p1: u16) {
+            ACC = ACC +% p0 ^ p1;
+        }
+
+        #[inline(never)]
+        pub fn pack_pair(cx: u8, cy: u8, r: u8) -> u16 {
+            let x0: u8 = cx -% r;
+            let y0: u8 = cy -% r;
+            ((x0 as u16) << 8u16) | (y0 as u16)
+        }
+
+        #[inline(never)]
+        pub fn draw_ret_x(x0: u8, y0: u8, x1: u8, y1: u8) {
+            record(((x0 as u16) << 8u16) | (y0 as u16), ((x1 as u16) << 8u16) | (y1 as u16));
+            record(((x0 as u16) << 8u16) | (y1 as u16), ((x1 as u16) << 8u16) | (y0 as u16));
+        }
+
+        pub fn main() -> u8 {
+            let p: u16 = pack_pair(0x55, 0x33, 0x11);
+            if p != 0x4422 { return 1; }
+            ACC = 0;
+            draw_ret_x(0x12, 0x34, 0x56, 0x78);
+            let e1: u16 = 0x1234u16 ^ 0x5678u16;
+            let e2: u16 = (e1 +% 0x1278u16) ^ 0x5634u16;
+            if ACC != e2 { return 2; }
+            0
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #556");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #556");
+
+    let slice_fn = |name: &str| -> String {
+        let header = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != header)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let pack_asm = slice_fn("pack_pair");
+    assert!(
+        !pack_asm.contains("or l") && !pack_asm.contains("or h"),
+        "expected direct H/L composition without OR in pack_pair:\n{pack_asm}"
+    );
+    let ret_asm = slice_fn("draw_ret_x");
+    assert!(
+        !ret_asm.contains("or l") && !ret_asm.contains("or h"),
+        "expected direct H/L composition without OR in draw_ret_x:\n{ret_asm}"
+    );
+    assert!(
+        !ret_asm.contains("ld l, 0x00") && !ret_asm.contains("ld h, 0x00"),
+        "expected no zero-padded 16-bit half materialization in draw_ret_x:\n{ret_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #556 Z80 runtime failed at check {}", cpu.a);
+}

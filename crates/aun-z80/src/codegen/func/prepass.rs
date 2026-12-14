@@ -1283,6 +1283,181 @@ pub(super) fn inst_preserves_de(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn can_read_u8_val_across(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &crate::analysis::FnAnalysis,
+    val_offsets: &[u16],
+    fn_consts: &HashMap<ValueId, i64>,
+    fused_cmp_dsts: &BTreeSet<ValueId>,
+    addr_taken_locals: &HashSet<SlotId>,
+    def_ii_in_bb: &HashMap<ValueId, usize>,
+    bi: usize,
+    bb: &BasicBlock,
+    from_ii: usize,
+    to_ii: usize,
+    x_v: ValueId,
+    skip_set: &HashSet<(usize, usize)>,
+) -> bool {
+    if fn_consts.contains_key(&x_v) {
+        return true;
+    }
+    if only_folded_consts_between(
+        program,
+        func,
+        fused_cmp_dsts,
+        bi,
+        bb,
+        from_ii,
+        to_ii,
+        skip_set,
+    ) {
+        return true;
+    }
+
+    let reg_preserved = |reg: RegLoc, watch_slot: Option<SlotId>| -> bool {
+        let mask = reg.mask();
+        for m_ii in (from_ii + 1)..to_ii {
+            if skip_set.contains(&(bi, m_ii)) {
+                continue;
+            }
+            let inst_m = &bb.insts[m_ii];
+            if matches!(
+                inst_m,
+                IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. }
+                    if crate::analysis::is_const_always_folded(
+                        program,
+                        func,
+                        *dst,
+                        fused_cmp_dsts,
+                        skip_set,
+                    )
+            ) {
+                continue;
+            }
+            match inst_m {
+                IrInst::StoreLocal { slot, .. } => {
+                    if watch_slot == Some(*slot) {
+                        return false;
+                    }
+                    if fa
+                        .reg_alloc
+                        .slot_reg(*slot)
+                        .is_some_and(|r| r.mask().intersects(mask))
+                    {
+                        return false;
+                    }
+                }
+                IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::PoolAlloc { .. }
+                | IrInst::PoolFree { .. }
+                | IrInst::QueuePush { .. }
+                | IrInst::QueuePop { .. }
+                | IrInst::BankEnter { .. }
+                | IrInst::BankExit { .. }
+                | IrInst::CriticalEnter
+                | IrInst::CriticalExit
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::InlineAsm { .. } => return false,
+                _ => {}
+            }
+            if crate::regalloc::inst_internal_clobber_mask(program, inst_m, fn_consts)
+                .intersects(mask)
+            {
+                return false;
+            }
+            if let Some(m_dst) = inst_m.dst()
+                && fa
+                    .direct_reg_dsts
+                    .get(&m_dst)
+                    .is_some_and(|r| r.mask().intersects(mask))
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    if let Some(&def_ii) = def_ii_in_bb.get(&x_v)
+        && let IrInst::LoadLocal { slot, .. } = &bb.insts[def_ii]
+    {
+        if bi == 0
+            && let Some(&ep_reg) = fa.entry_direct_params.get(slot)
+        {
+            return match ep_reg {
+                crate::analysis::EntryParamReg::A => false,
+                crate::analysis::EntryParamReg::Reg(reg) => reg_preserved(reg, Some(*slot)),
+            };
+        }
+        if let Some(reg) = fa.reg_alloc.slot_reg(*slot) {
+            return reg_preserved(reg, Some(*slot));
+        }
+        let escaped = addr_taken_locals.contains(slot);
+        for m_ii in (from_ii + 1)..to_ii {
+            if skip_set.contains(&(bi, m_ii)) {
+                continue;
+            }
+            match &bb.insts[m_ii] {
+                IrInst::StoreLocal { slot: s, .. } if s == slot => return false,
+                IrInst::StorePtr { .. }
+                | IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::InlineAsm { .. }
+                    if escaped =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+
+    if let Some(&reg) = fa.direct_reg_dsts.get(&x_v) {
+        return reg_preserved(reg, None);
+    }
+
+    let xa = val_offsets.get(x_v as usize).copied().unwrap_or(u16::MAX);
+    if xa == u16::MAX {
+        return false;
+    }
+    let xsz = fa.val_sizes.get(&x_v).copied().unwrap_or(1).clamp(1, 4);
+    for m_ii in (from_ii + 1)..to_ii {
+        if skip_set.contains(&(bi, m_ii)) {
+            continue;
+        }
+        let inst_m = &bb.insts[m_ii];
+        if matches!(inst_m, IrInst::InlineAsm { .. }) {
+            return false;
+        }
+        if let Some(m_dst) = inst_m.dst()
+            && !fa.direct_reg_dsts.contains_key(&m_dst)
+            && !fused_cmp_dsts.contains(&m_dst)
+            && let Some(&ma) = val_offsets.get(m_dst as usize)
+            && ma != u16::MAX
+        {
+            let msz = fa.val_sizes.get(&m_dst).copied().unwrap_or(2).clamp(1, 4);
+            if xa < ma.saturating_add(msz) && ma < xa.saturating_add(xsz) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_bb_bitpack_plans(
     program: &IrProgram,
     func: &IrFunction,
@@ -1290,6 +1465,7 @@ pub(super) fn collect_bb_bitpack_plans(
     val_offsets: &[u16],
     fn_consts: &HashMap<ValueId, i64>,
     fused_cmp_dsts: &BTreeSet<ValueId>,
+    addr_taken_locals: &HashSet<SlotId>,
     countdown_branches: &[Option<CountdownBranch>],
     bi: usize,
     bb: &BasicBlock,
@@ -1297,6 +1473,7 @@ pub(super) fn collect_bb_bitpack_plans(
     fused_skip_insts: &mut HashSet<(usize, usize)>,
     fused_u8_shl16: &mut HashMap<ValueId, U8PackTerm>,
     fused_bitor_u8_term: &mut HashMap<ValueId, (ValueId, U8PackTerm)>,
+    fused_byte_pack: &mut HashMap<ValueId, (ValueId, ValueId)>,
     bitpack_actions: &mut HashMap<ValueId, BitPackAction>,
 ) {
     let _ = countdown_branches;
@@ -1304,8 +1481,140 @@ pub(super) fn collect_bb_bitpack_plans(
     let mut known_const_or_rom: HashSet<ValueId> = HashSet::new();
     let mut ix_param_addr_vals: HashMap<ValueId, i8> = HashMap::new();
     let mut def_ii_in_bb: HashMap<ValueId, usize> = HashMap::new();
+    let mut all_u8_casts: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
+    let mut all_u8_shl8: HashMap<ValueId, (usize, usize, ValueId, ValueId)> = HashMap::new();
     let mut u8_terms: HashMap<ValueId, (usize, U8PackTerm)> = HashMap::new();
     let mut bitor_nodes: HashMap<ValueId, (usize, ValueId, ValueId)> = HashMap::new();
+
+    // Pre-scan direct `((hi as u16) << 8) | (lo as u16)` (and `+`) byte-pair packs (#556).
+    // Unlike the `DE`-accumulator chain below, direct `ld h, hi; ld l, lo` composition does
+    // not clobber `DE` and handles multi-use CSE'd `(x as u16) << 8` / `(y as u16)` halves.
+    for (ii, inst) in bb.insts[..limit_ii].iter().enumerate() {
+        if let Some(d) = inst.dst() {
+            def_ii_in_bb.insert(d, ii);
+        }
+        if fused_skip_insts.contains(&(bi, ii)) {
+            continue;
+        }
+        match inst {
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty,
+                to_ty,
+            } if !is_signed_ty(from_ty)
+                && !matches!(from_ty, IrType::Fixed { .. })
+                && !matches!(to_ty, IrType::Fixed { .. })
+                && program.type_size(from_ty) == 1
+                && program.type_size(to_ty) == 2
+                && *to_ty != IrType::Bool =>
+            {
+                all_u8_casts.insert(*dst, (ii, *val));
+            }
+            IrInst::BinOp {
+                dst,
+                op: IrBinOp::Shl,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if program.type_size(ty) == 2
+                && !matches!(ty, IrType::Fixed { .. })
+                && fn_consts.get(rhs) == Some(&8) =>
+            {
+                if let Some(&(cast_ii, x_v)) = all_u8_casts.get(lhs) {
+                    all_u8_shl8.insert(*dst, (ii, cast_ii, *lhs, x_v));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut byte_pack_uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut byte_pack_roots: HashSet<usize> = HashSet::new();
+    for (ii, inst) in bb.insts[..limit_ii].iter().enumerate() {
+        if fused_skip_insts.contains(&(bi, ii)) {
+            continue;
+        }
+        let IrInst::BinOp {
+            dst,
+            op: IrBinOp::BitOr | IrBinOp::Add,
+            mode,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } = inst
+        else {
+            continue;
+        };
+        if program.type_size(ty) != 2
+            || matches!(ty, IrType::Fixed { .. })
+            || *mode == ArithMode::Saturating
+            || *lhs == *rhs
+        {
+            continue;
+        }
+        for &(hi_cand, lo_cand) in &[(*lhs, *rhs), (*rhs, *lhs)] {
+            if let Some(&(_shl_ii, hi_cast_ii, _hi_cast_v, hi_v)) = all_u8_shl8.get(&hi_cand)
+                && let Some(&(lo_cast_ii, lo_v)) = all_u8_casts.get(&lo_cand)
+                && can_read_u8_val_across(
+                    program,
+                    func,
+                    fa,
+                    val_offsets,
+                    fn_consts,
+                    fused_cmp_dsts,
+                    addr_taken_locals,
+                    &def_ii_in_bb,
+                    bi,
+                    bb,
+                    hi_cast_ii,
+                    ii,
+                    hi_v,
+                    fused_skip_insts,
+                )
+                && can_read_u8_val_across(
+                    program,
+                    func,
+                    fa,
+                    val_offsets,
+                    fn_consts,
+                    fused_cmp_dsts,
+                    addr_taken_locals,
+                    &def_ii_in_bb,
+                    bi,
+                    bb,
+                    lo_cast_ii,
+                    ii,
+                    lo_v,
+                    fused_skip_insts,
+                )
+            {
+                fused_byte_pack.insert(*dst, (hi_v, lo_v));
+                byte_pack_roots.insert(ii);
+                *byte_pack_uses.entry(hi_cand).or_insert(0) += 1;
+                *byte_pack_uses.entry(lo_cand).or_insert(0) += 1;
+                break;
+            }
+        }
+    }
+    for (&shl_v, &(shl_ii, _cast_ii, cast_v, _x_v)) in &all_u8_shl8 {
+        if byte_pack_uses.get(&shl_v).copied().unwrap_or(0) == count_val_uses(func, shl_v)
+            && count_val_uses(func, shl_v) > 0
+            && !fa.direct_reg_dsts.contains_key(&shl_v)
+        {
+            fused_skip_insts.insert((bi, shl_ii));
+            *byte_pack_uses.entry(cast_v).or_insert(0) += 1;
+        }
+    }
+    for (&cast_v, &(cast_ii, _x_v)) in &all_u8_casts {
+        if byte_pack_uses.get(&cast_v).copied().unwrap_or(0) == count_val_uses(func, cast_v)
+            && count_val_uses(func, cast_v) > 0
+            && !fa.direct_reg_dsts.contains_key(&cast_v)
+        {
+            fused_skip_insts.insert((bi, cast_ii));
+        }
+    }
 
     let in_inner = fa
         .ix_inner_region
@@ -1504,7 +1813,8 @@ pub(super) fn collect_bb_bitpack_plans(
                 ..
             } if program.type_size(ty) == 2
                 && !matches!(ty, IrType::Fixed { .. })
-                && *lhs != *rhs =>
+                && *lhs != *rhs
+                && !byte_pack_roots.contains(&ii) =>
             {
                 bitor_nodes.insert(*dst, (ii, *lhs, *rhs));
             }
@@ -1736,7 +2046,10 @@ pub(super) fn collect_bb_bitpack_plans(
 
     // Fallback for remaining single `BitOr(other, u8_term)` not covered by a `DE` chain.
     for (ii, inst) in bb.insts[..limit_ii].iter().enumerate() {
-        if used_in_de_chain[ii] || fused_skip_insts.contains(&(bi, ii)) {
+        if used_in_de_chain[ii]
+            || byte_pack_roots.contains(&ii)
+            || fused_skip_insts.contains(&(bi, ii))
+        {
             continue;
         }
         if let IrInst::BinOp {
