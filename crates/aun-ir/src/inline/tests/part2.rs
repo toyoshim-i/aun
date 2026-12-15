@@ -83,7 +83,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
             addr: 3,
             val: cur_val,
             ty: u16t.clone(),
-            volatile: false,
+            volatile: true,
         });
         make_test_fn(
             id,

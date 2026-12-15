@@ -613,6 +613,10 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
     let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
     let mut is_const_val: HashSet<ValueId> = HashSet::new();
     let mut ptr_map: HashMap<ValueId, (MemBase, u16)> = HashMap::new();
+    // Maps pointer SSA values to `(root_base_val, const_byte_offset)` through `FieldAddr` chains
+    // so intra-BB dead-store elimination can identify identical or provably-disjoint struct fields
+    // on arbitrary base pointers (e.g. `&mut T` parameters in `#625`).
+    let mut field_origin: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
 
     for &bi in rpo_indices {
         for inst in &func.blocks[bi].insts {
@@ -639,6 +643,10 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                         && let Some(noff) = off.checked_add(*byte_offset)
                     {
                         ptr_map.insert(*dst, (b, noff));
+                    }
+                    let (root, base_off) = field_origin.get(base).copied().unwrap_or((*base, 0));
+                    if let Some(noff) = base_off.checked_add(*byte_offset) {
+                        field_origin.insert(*dst, (root, noff));
                     }
                 }
                 IrInst::IndexAddr {
@@ -708,6 +716,10 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
             HashMap::new()
         };
         let mut drops = vec![false; bb.insts.len()];
+        // Intra-BB dead `StorePtr` tracking (#625): stores that have not been observed by any
+        // aliasing load, call, barrier, or trap instruction since they were issued.
+        let mut pending_base: HashMap<(MemBase, u16), (usize, u16)> = HashMap::new();
+        let mut pending_field: HashMap<(ValueId, u16), (usize, u16)> = HashMap::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
                 IrInst::LoadPtr {
@@ -725,6 +737,8 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                                 b != base || !mem_ranges_overlap(o, esz, off, sz)
                             });
                             exact_state.clear();
+                            pending_base.clear();
+                            pending_field.clear();
                         } else if let Some((cty, cval, _)) = state.get(&(base, off))
                             && cty == ty
                         {
@@ -733,6 +747,33 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             changed = true;
                         } else {
                             state.insert((base, off), (ty.clone(), *dst, sz));
+                            let load_local_unaliased = matches!(
+                                base,
+                                MemBase::Local(s)
+                                    if !escaped_locals.get(s as usize).copied().unwrap_or(true)
+                            );
+                            pending_base.retain(|&(b, o), &mut (_, psz)| {
+                                if b == base {
+                                    !mem_ranges_overlap(o, psz, off, sz)
+                                } else {
+                                    load_local_unaliased
+                                        || matches!(
+                                            (base, b),
+                                            (MemBase::Global(_), MemBase::Global(_))
+                                        )
+                                        || matches!(
+                                            b,
+                                            MemBase::Local(s)
+                                                if !escaped_locals
+                                                    .get(s as usize)
+                                                    .copied()
+                                                    .unwrap_or(true)
+                                        )
+                                }
+                            });
+                            if !load_local_unaliased {
+                                pending_field.clear();
+                            }
                         }
                     } else if sz > 0 && !is_const_val.contains(addr) {
                         // Exact-SSA-address intra-BB store-to-load / load-to-load forwarding
@@ -740,6 +781,8 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                         // Never forward raw `ConstInt` MMIO addresses.
                         if *volatile {
                             exact_state.clear();
+                            pending_base.clear();
+                            pending_field.clear();
                         } else if let Some((cty, cval)) = exact_state.get(addr)
                             && cty == ty
                         {
@@ -748,7 +791,22 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             changed = true;
                         } else {
                             exact_state.insert(*addr, (ty.clone(), *dst));
+                            pending_base.retain(|&(b, _), _| {
+                                matches!(
+                                    b,
+                                    MemBase::Local(s)
+                                        if !escaped_locals.get(s as usize).copied().unwrap_or(true)
+                                )
+                            });
+                            let (lroot, loff) =
+                                field_origin.get(addr).copied().unwrap_or((*addr, 0));
+                            pending_field.retain(|&(proot, poff), &mut (_, psz)| {
+                                proot == lroot && !mem_ranges_overlap(poff, psz, loff, sz)
+                            });
                         }
+                    } else {
+                        pending_base.clear();
+                        pending_field.clear();
                     }
                 }
                 IrInst::StorePtr {
@@ -759,6 +817,32 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 } => {
                     let sz = scalar_mem_size(ty, layout);
                     exact_state.clear();
+                    if *volatile {
+                        pending_base.clear();
+                        pending_field.clear();
+                    } else if sz > 0
+                        && let Some(&(base, off)) = ptr_map.get(addr)
+                    {
+                        if let Some(&(prev_ii, prev_sz)) = pending_base.get(&(base, off))
+                            && prev_sz <= sz
+                        {
+                            drops[prev_ii] = true;
+                            changed = true;
+                        }
+                        pending_base.insert((base, off), (ii, sz));
+                    } else if sz > 0 && !is_const_val.contains(addr) {
+                        let fkey = field_origin.get(addr).copied().unwrap_or((*addr, 0));
+                        if let Some(&(prev_ii, prev_sz)) = pending_field.get(&fkey)
+                            && prev_sz <= sz
+                        {
+                            drops[prev_ii] = true;
+                            changed = true;
+                        }
+                        pending_field.insert(fkey, (ii, sz));
+                    } else {
+                        pending_base.clear();
+                        pending_field.clear();
+                    }
                     if sz > 0
                         && let Some(&(base, off)) = ptr_map.get(addr)
                     {
@@ -787,12 +871,37 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                         }
                     }
                 }
+                IrInst::LoadLocal { slot, .. } => {
+                    pending_base.retain(|&(b, _), _| b != MemBase::Local(*slot));
+                    if escaped_locals.get(*slot as usize).copied().unwrap_or(true) {
+                        pending_field.clear();
+                    }
+                }
                 IrInst::StoreLocal { slot, .. } => {
                     state.retain(|&(b, _), _| b != MemBase::Local(*slot));
+                    pending_base.retain(|&(b, _), _| b != MemBase::Local(*slot));
                     if escaped_locals.get(*slot as usize).copied().unwrap_or(true) {
                         exact_state.clear();
                     }
                 }
+                IrInst::Phi { .. }
+                | IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::AddrLocal { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. }
+                | IrInst::AddrFn { .. }
+                | IrInst::MakeSlice { .. }
+                | IrInst::SlicePtr { .. }
+                | IrInst::SliceLen { .. }
+                | IrInst::Select { .. }
+                | IrInst::FixedInt { .. }
+                | IrInst::Cast { .. } => {}
+                IrInst::BinOp { op, mode, .. }
+                    if *mode != ArithMode::Checked
+                        && !matches!(op, IrBinOp::Div | IrBinOp::Rem) => {}
+                IrInst::UnOp { mode, .. } if *mode != ArithMode::Checked => {}
                 IrInst::BcdRight { .. }
                 | IrInst::BcdFromInt { .. }
                 | IrInst::BcdChain { .. }
@@ -815,6 +924,8 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit => {
                     exact_state.clear();
+                    pending_base.clear();
+                    pending_field.clear();
                     state.retain(|&(b, _), _| {
                         matches!(
                             b,
@@ -826,8 +937,13 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 IrInst::InlineAsm { .. } => {
                     exact_state.clear();
                     state.clear();
+                    pending_base.clear();
+                    pending_field.clear();
                 }
-                _ => {}
+                _ => {
+                    pending_base.clear();
+                    pending_field.clear();
+                }
             }
         }
         drop_blocks.insert(bi, drops);
@@ -1209,5 +1325,103 @@ mod soundness_tests {
             "issue #361: StorePtr followed by LoadPtr on identical dynamic IndexAddr should forward"
         );
         assert!(matches!(func.blocks[0].term, Terminator::Return(Some(3))));
+    }
+
+    #[test]
+    fn issue625_eliminates_dead_store_ptr_and_preserves_volatile_or_observed() {
+        let u8t = IrType::Int(IntType::U8);
+        let ptr_t = IrType::Ref {
+            inner: Box::new(u8t.clone()),
+            mutable: true,
+        };
+        let make_pair = |volatile: bool, with_call: bool| {
+            let mut insts = vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: ptr_t.clone(),
+                },
+                IrInst::FieldAddr {
+                    dst: 1,
+                    base: 0,
+                    byte_offset: 4,
+                },
+                IrInst::ConstInt {
+                    dst: 2,
+                    ty: u8t.clone(),
+                    val: 0x08,
+                },
+                IrInst::StorePtr {
+                    addr: 1,
+                    val: 2,
+                    ty: u8t.clone(),
+                    volatile,
+                },
+            ];
+            if with_call {
+                insts.push(IrInst::Call {
+                    dst: None,
+                    func: 0,
+                    args: vec![],
+                });
+            }
+            insts.extend([
+                IrInst::FieldAddr {
+                    dst: 3,
+                    base: 0,
+                    byte_offset: 4,
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    ty: u8t.clone(),
+                    val: 0x18,
+                },
+                IrInst::StorePtr {
+                    addr: 3,
+                    val: 4,
+                    ty: u8t.clone(),
+                    volatile,
+                },
+            ]);
+            make_fn(
+                vec![LocalSlot {
+                    id: 0,
+                    name: "sl".into(),
+                    ty: ptr_t.clone(),
+                    mutable: false,
+                }],
+                IrType::Unit,
+                vec![BasicBlock {
+                    id: 0,
+                    insts,
+                    term: Terminator::Return(None),
+                }],
+                5,
+            )
+        };
+
+        let mut f_dead = make_pair(false, false);
+        assert!(forward_memory_loads(
+            &mut f_dead,
+            TargetArch::Z80.data_layout()
+        ));
+        let stores = f_dead.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::StorePtr { .. }))
+            .count();
+        assert_eq!(stores, 1, "expected dead overwritten StorePtr eliminated");
+
+        let mut f_vol = make_pair(true, false);
+        assert!(!forward_memory_loads(
+            &mut f_vol,
+            TargetArch::Z80.data_layout()
+        ));
+
+        let mut f_call = make_pair(false, true);
+        assert!(!forward_memory_loads(
+            &mut f_call,
+            TargetArch::Z80.data_layout()
+        ));
     }
 }

@@ -112,6 +112,8 @@ fn optimize_lines(
         let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
         let (next, changed1a3) = fuse_bool_materialization_branches(&next);
         let (next, changed1a4) = opt_wave::simplify_zero_init_loop_guards(&next);
+        let (next, changed1a5) =
+            opt_wave::eliminate_dead_indexed_stores(&next, fn_private_ranges, fn_sb_ranges);
         let (next1b, changed1b) = eliminate_redundant_reg_reloads_with_bc(
             &next,
             fn_private_ranges,
@@ -188,6 +190,7 @@ fn optimize_lines(
             && !changed1a2
             && !changed1a3
             && !changed1a4
+            && !changed1a5
             && !changed1b
             && !changed1c
             && !changed1d

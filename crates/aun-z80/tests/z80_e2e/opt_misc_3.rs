@@ -170,3 +170,77 @@ fn z80_e2e_issue626_zero_init_unsigned_loop_guard() {
         &[1, 27, 27 + 36, 27 + 36 + 46, 27 + 36 + 46 + 56]
     );
 }
+
+#[test]
+fn z80_e2e_issue625_consecutive_bits_field_writes_no_dead_ix_store() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        #[bits]
+        struct TeleMeta {
+            color: u8 in 0..=7,
+            seen: bool,
+            phase: u8 in 0..=15,
+        }
+
+        struct TeleSlot {
+            x: u8,
+            y: u8,
+            vx: u8,
+            vy: u8,
+            meta: TeleMeta,
+        }
+
+        static mut SLOT: TeleSlot @ 0xC100;
+        static mut OUT_OLD_PH: u8 @ 0xC110;
+        static mut OUT_META: u8 @ 0xC111;
+
+        #[inline(never)]
+        fn tele_step(sl: &mut TeleSlot, dx: u8) {
+            sl.x = sl.x +% dx;
+            let ph: u8 = sl.meta.phase;
+            sl.meta.seen = true;
+            sl.meta.phase = (ph +% 1u8) & 15u8;
+            OUT_OLD_PH = ph;
+        }
+
+        pub fn main() {
+            SLOT.x = 10u8;
+            SLOT.y = 20u8;
+            SLOT.vx = 1u8;
+            SLOT.vy = 2u8;
+            SLOT.meta.color = 5u8;
+            SLOT.meta.seen = false;
+            SLOT.meta.phase = 6u8;
+            tele_step(&mut SLOT, 3u8);
+            OUT_META = (SLOT.meta.color) | (if SLOT.meta.seen { 8u8 } else { 0u8 }) | (SLOT.meta.phase << 4u8);
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #625");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #625");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("tele_step:").expect("tele_step");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    let store_count = body.matches("ld (ix + 4), ").count();
+    assert!(
+        store_count <= 1,
+        "issue #625: expected at most one writeback to (ix + 4) on consecutive #[bits] writes, got {store_count}:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 13);
+    assert_eq!(cpu.ram[0xC110], 6);
+    assert_eq!(cpu.ram[0xC111], 5 | 8 | (7 << 4));
+}
