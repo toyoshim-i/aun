@@ -507,3 +507,109 @@ take_bcde:
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(&cpu.ram[0xC100..0xC104], &[88, 6, 11, 23]);
 }
+
+#[test]
+fn z80_e2e_issue619_remat_unmodified_static_across_no_cb_extern_and_ix_fields() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        struct BossState {
+            hp: u8,
+            atk_mode: u8,
+            timer: u8,
+        }
+
+        struct Proj {
+            kind: u8,
+            pad0: u8,
+            pad1: u8,
+            pad2: u8,
+            sx: u8,
+            sy: u8,
+        }
+
+        static mut BOSS: BossState;
+        static mut OUT: [u8; 4] @ 0xC100;
+
+        #[no_callback]
+        extern "asm" {
+            fn put_spr(x: u8 in a, y: u8 in e) clobbers(a, f, b, c, d, e, h, l);
+        }
+
+        #[inline(never)]
+        fn render_boss_anim() {
+            let am: u8 = BOSS.atk_mode;
+            put_spr(1u8, am);
+            if am == 2u8 {
+                put_spr(2u8, BOSS.timer);
+            } else {
+                put_spr(3u8, am);
+            }
+            OUT[3] = am;
+        }
+
+        #[inline(never)]
+        fn render_proj(p: &mut Proj) {
+            let sx: u8 = p.sx;
+            let sy: u8 = p.sy;
+            if p.kind == 1u8 {
+                OUT[0] = sx;
+                OUT[1] = sy;
+            } else {
+                OUT[0] = sy;
+                OUT[1] = sx;
+            }
+            OUT[2] = sx +% sy;
+        }
+
+        static mut PROJ: Proj @ 0xC120;
+
+        pub fn main() {
+            BOSS.hp = 10u8;
+            BOSS.atk_mode = 3u8;
+            BOSS.timer = 7u8;
+            render_boss_anim();
+            PROJ.kind = 1u8;
+            PROJ.sx = 12u8;
+            PROJ.sy = 34u8;
+            render_proj(&mut PROJ);
+        }
+    "#;
+    let ext_asm = r#"
+put_spr:
+    ld (0xC130), a
+    ld a, e
+    ld (0xC131), a
+    ret
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #619");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
+        .expect("z80 #619");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("render_boss_anim:").expect("render_boss_anim");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    // `am` should be rematerialized directly from `BOSS.atk_mode`, not stored to a separate spill slot!
+    assert!(
+        !body.contains("ld (__aun_ram +"),
+        "issue #619: expected unmodified private static BOSS.atk_mode rematerialized without __aun_ram spill:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 12);
+    assert_eq!(cpu.ram[0xC101], 34);
+    assert_eq!(cpu.ram[0xC102], 46);
+    assert_eq!(cpu.ram[0xC103], 3);
+    assert_eq!(cpu.ram[0xC130], 3);
+    assert_eq!(cpu.ram[0xC131], 3);
+}

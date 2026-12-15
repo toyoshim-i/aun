@@ -132,6 +132,15 @@ fn optimize_lines(
         } else {
             rematerialize_indexed_spills(&next1c, fn_sb_ranges)
         };
+        let (next1c, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+            (next1c, false)
+        } else {
+            global_reload::rematerialize_u8_indexed_and_static_spills(
+                &next1c,
+                fn_private_ranges,
+                fn_sb_ranges,
+            )
+        };
         let (next1d, changed1d) = if fn_private_ranges.is_empty() {
             (next1c, false)
         } else {
@@ -199,6 +208,7 @@ fn optimize_lines(
             && !changed1c
             && !changed1d
             && !changed1e
+            && !changed1e2
             && !changed2
             && !changed2b
             && !changed2c

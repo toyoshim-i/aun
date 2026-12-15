@@ -398,6 +398,87 @@ pub(super) fn callee_may_write_global(
     callee_may_write_global_range(program, start_cid, &[], target_gid, None)
 }
 
+fn global_escapes_to_extern(program: &IrProgram, target_gid: u32) -> bool {
+    let gdef = &program.globals[target_gid as usize];
+    if gdef.is_extern
+        || gdef.is_pub
+        || gdef.export_name.is_some()
+        || gdef.export_asm_layout.is_some()
+        || gdef.fixed_addr.is_some()
+    {
+        return true;
+    }
+    for f in &program.functions {
+        let g_bases = collect_global_bases(f);
+        let refers_target = |v: ValueId| g_bases.get(&v) == Some(&target_gid);
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::ExternCall { args, .. } => {
+                        if args.iter().any(|&a| refers_target(a)) {
+                            return true;
+                        }
+                    }
+                    IrInst::CallIndirect { args, .. } => {
+                        if args.iter().any(|(a, _)| refers_target(*a)) {
+                            return true;
+                        }
+                    }
+                    IrInst::InlineAsm { inputs, .. } => {
+                        if inputs.iter().any(|(_, v, _)| refers_target(*v)) {
+                            return true;
+                        }
+                    }
+                    IrInst::StorePtr { val, .. } => {
+                        if refers_target(*val) {
+                            return true;
+                        }
+                    }
+                    IrInst::Cast { val, .. } => {
+                        if refers_target(*val) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extern_call_may_write_global(
+    program: &IrProgram,
+    extern_fn: u32,
+    args: &[ValueId],
+    ptr_bases: &HashMap<ValueId, PtrBase>,
+    target_gid: u32,
+) -> bool {
+    let gdef = &program.globals[target_gid as usize];
+    if !gdef.mutable {
+        return false;
+    }
+    if gdef.volatile || gdef.owned_by_irq.is_some() {
+        return true;
+    }
+    let is_no_cb = program
+        .externs
+        .get(extern_fn as usize)
+        .is_some_and(|e| e.no_callback);
+    if !is_no_cb {
+        return true;
+    }
+    if global_escapes_to_extern(program, target_gid) {
+        return true;
+    }
+    args.iter().any(|a| {
+        matches!(
+            ptr_bases.get(a),
+            Some(PtrBase::Global { gid, .. }) if *gid == target_gid
+        )
+    })
+}
+
 fn callee_may_write_global_range(
     program: &IrProgram,
     start_cid: u32,
@@ -448,8 +529,20 @@ fn callee_may_write_global_range(
                             args.iter().map(|a| c_ptr_bases.get(a).copied()).collect();
                         stack.push((*next_cid, next_origins));
                     }
-                    IrInst::ExternCall { .. }
-                    | IrInst::CallIndirect { .. }
+                    IrInst::ExternCall {
+                        extern_fn, args, ..
+                    } => {
+                        if extern_call_may_write_global(
+                            program,
+                            *extern_fn,
+                            args,
+                            &c_ptr_bases,
+                            target_gid,
+                        ) {
+                            return true;
+                        }
+                    }
+                    IrInst::CallIndirect { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
                     | IrInst::InlineAsm { .. } => return true,
@@ -479,8 +572,10 @@ fn inst_may_write_global_range(
                 args.iter().map(|a| fn_ptr_bases.get(a).copied()).collect();
             callee_may_write_global_range(program, *cid, &arg_origins, gid, target_range)
         }
-        IrInst::ExternCall { .. }
-        | IrInst::CallIndirect { .. }
+        IrInst::ExternCall {
+            extern_fn, args, ..
+        } => extern_call_may_write_global(program, *extern_fn, args, fn_ptr_bases, gid),
+        IrInst::CallIndirect { .. }
         | IrInst::StateDispatch { .. }
         | IrInst::StateTransition { .. }
         | IrInst::InlineAsm { .. }
