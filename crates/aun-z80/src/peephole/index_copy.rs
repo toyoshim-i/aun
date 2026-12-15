@@ -399,7 +399,7 @@ fn direct_mems_may_overlap(a: &str, b: &str) -> bool {
 
 /// Returns `(reads, clobbers)` for Aun compiler-emitted arithmetic runtime helpers whose exact
 /// register contracts are fixed in `codegen/runtime/{mul,div}.rs` (#567).
-fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
+pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
     let a = RegSet::r8(Reg8::A);
     let b = RegSet::r8(Reg8::B);
     let d = RegSet::r8(Reg8::D);

@@ -1,0 +1,641 @@
+use crate::peephole::optimize_asm;
+
+#[test]
+fn issue306_branches_directly_on_bcd_equality_compare() {
+    let asm = "\
+tvram_update:
+tvram_update_bcd_cmp_lp_2:
+    ld a, (de)
+    cp (hl)
+    jr nz, tvram_update_bcd_cmp_diff_0
+    dec hl
+    dec de
+    djnz tvram_update_bcd_cmp_lp_2
+    xor a
+    jr tvram_update_bcd_cmp_done_1
+tvram_update_bcd_cmp_diff_0:
+    ld a, 0x01
+tvram_update_bcd_cmp_done_1:
+    or a
+    jr nz, tvram_update_bb1
+    ret
+tvram_update_bb1:
+    ld a, 0x05
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("jr nz, tvram_update_bb1")
+            && !opt.contains("tvram_update_bcd_cmp_diff_0")
+            && !opt.contains("or a"),
+        "issue #306: expected direct branch on BCD mismatch without 0/1 materialization:\n{opt}"
+    );
+}
+
+#[test]
+fn issue307_commutable_cp_pair_imm16_and_a_targeted_ternary() {
+    let asm = "\
+tvram_update:
+    ld a, (__aun_ram + 421)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb168
+    ld d, 0x00
+    ld a, 0x01
+    ret
+tvram_update_bb168:
+    ld d, 0x00
+    ld c, 0x3D
+    ld b, 0xC8
+    ld a, 0x00
+    ld e, 0x2B
+    jr nc, tvram_update_bb73
+    ld e, 0x20
+tvram_update_bb73:
+    ld a, e
+    ld (__aun_ram + 382), a
+    ld e, 0x00
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("ld a, (__aun_ram + 421)\n    cp c\n    jr z, tvram_update_bb168")
+            || opt.contains(
+                "ld a, (__aun_ram + 421)\n        cp c\n        jr z, tvram_update_bb168"
+            ),
+        "issue #307(1): expected commutable cp without temporary ld d, a:\n{opt}"
+    );
+    assert!(
+        opt.contains("ld bc, 0xC83D"),
+        "issue #307(2): expected combined ld bc, 0xC83D:\n{opt}"
+    );
+    assert!(
+        opt.contains("ld a, 0x2B") && opt.contains("ld a, 0x20") && !opt.contains("ld a, e"),
+        "issue #307(3): expected A-targeted ternary select without ld a, e:\n{opt}"
+    );
+}
+
+#[test]
+fn issues322_323_325_z80_size_peepholes() {
+    let asm = "\
+tvram_update:
+    ; #322: adjacent 8-bit imm stores -> ld hl, imm16; ld (addr), hl
+    ld a, 0x24
+    ld (0xFE68), a
+    ld a, 0xE8
+    ld (0xFE69), a
+    ; #323: static 8-bit dec -> ld hl, m; dec (hl) preserving nz branch
+    ld a, (__aun_ram + 891)
+    dec a
+    ld (__aun_ram + 891), a
+    jp nz, tvram_update_bb208
+    ; #325.1: commutable cp with ALU/branch in successor blocks
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+    ld a, (__aun_ram + 416)
+    and 0x01
+    jr nz, tvram_update_bb88
+    ld a, (__aun_ram + 416)
+    and 0x02
+    jr z, tvram_update_bb88
+    ld d, 0x00
+    ; #325.3: ld a, b; ld (hl), a -> ld (hl), b
+    ld hl, (__aun_ram + 948)
+    ld a, b
+    ld (hl), a
+    ; #325.4: dec a; or a -> drop or a before jr z
+    ld a, (__aun_ram + 892)
+    dec a
+    or a
+    ld b, a
+    ld a, 0x01
+    jr z, tvram_update_bb88
+    ; #325.5: ld d, e; add a, d -> add a, e
+    ld d, e
+    add a, d
+    ld d, 0x00
+    ret
+tvram_update_bb208:
+    ld hl, 0x0000
+    ld a, 0x00
+    ret
+tvram_update_bb88:
+    ld hl, 0x0000
+    ld d, 0x00
+    ld a, 0x00
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
+        "issue #322: expected coalesced 16-bit store ld hl, 0xE824; ld (0xFE68), hl:\n{opt}"
+    );
+    assert!(
+        opt.contains("ld hl, __aun_ram + 891") && opt.contains("dec (hl)"),
+        "issue #323: expected ld hl, __aun_ram + 891; dec (hl):\n{opt}"
+    );
+    assert!(
+        opt.contains("ld a, (__aun_ram + 415)\n    cp c\n    jr z, tvram_update_bb88")
+            || opt
+                .contains("ld a, (__aun_ram + 415)\n        cp c\n        jr z, tvram_update_bb88"),
+        "issue #325.1: expected commutable cp c without ld d, a:\n{opt}"
+    );
+    assert!(
+        opt.contains("bit 0, a") && opt.matches("ld a, (__aun_ram + 416)").count() == 1,
+        "issue #325.2: expected bit 0, a eliminating reload of (__aun_ram + 416):\n{opt}"
+    );
+    assert!(
+        opt.contains("ld (hl), b"),
+        "issue #325.3: expected ld (hl), b:\n{opt}"
+    );
+    assert!(
+        !opt.lines().any(|l| l.trim() == "or a"),
+        "issue #325.4: expected redundant or a after dec a to be dropped:\n{opt}"
+    );
+    assert!(
+        opt.contains("add a, e") && !opt.lines().any(|l| l.trim() == "ld d, e"),
+        "issue #325.5: expected ld d, e; add a, d -> add a, e:\n{opt}"
+    );
+}
+
+#[test]
+fn issues340_342_fallthrough_label_commutable_cp_call_dead_hl_and_hl_sharing() {
+    let asm = "\
+tvram_update:
+    ld a, 0x24
+    ld (0xFE68), a
+    ld a, 0xE8
+    ld (0xFE69), a
+    ld a, 0x02
+    call helper_clobbers_hl
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+tvram_update_bb87:
+    ld d, 0x00
+    ld a, (0xF055)
+    ld b, a
+    ld a, (0xF056)
+    add a, b
+    ld b, a
+    ld a, (0xF057)
+    add a, b
+    ld b, a
+    ld a, (0xF058)
+    add a, b
+    ld hl, 0x0000
+    ret
+tvram_update_bb88:
+    ld d, 0x00
+    ld a, 0x00
+    ret
+helper_clobbers_hl:
+    ld hl, 0x1234
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
+        "issue #340.2: expected #322 coalescing across local call that overwrites HL:\n{opt}"
+    );
+    assert!(
+        opt.contains("cp c\n    jr z, tvram_update_bb88")
+            || opt.contains("cp c\n        jr z, tvram_update_bb88"),
+        "issue #340.3: expected commutable cp across fallthrough label tvram_update_bb87:\n{opt}"
+    );
+    assert!(
+        opt.contains("ld hl, 0xF055")
+            && opt.contains("ld a, (hl)")
+            && opt.contains("inc hl")
+            && !opt.contains("ld a, (0xF056)")
+            && !opt.contains("ld a, (0xF057)")
+            && !opt.contains("ld a, (0xF058)"),
+        "issue #342: expected HL base pointer sharing across 0xF055..0xF058:\n{opt}"
+    );
+}
+
+#[test]
+fn issue347_commutable_cp_fires_across_deep_branch_chain() {
+    let asm = "\
+tvram_update:
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+tvram_update_bb87:
+    sla c
+    ld a, 0x01
+    ld de, 0x1000
+    ret
+tvram_update_bb88:
+    ld a, (__aun_ram + 392)
+    or a
+    jr nz, tvram_update_bb90
+    jr z, tvram_update_bb91
+tvram_update_bb90:
+    or a
+    jr nz, tvram_update_bb92
+tvram_update_bb91:
+    or a
+    jr nz, tvram_update_bb92
+tvram_update_bb92:
+    or a
+    jr nz, tvram_update_bb93
+tvram_update_bb93:
+    ld d, 0x00
+    ld a, 0x00
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("cp c\n    jr z, tvram_update_bb88")
+            || opt.contains("cp c\n        jr z, tvram_update_bb88"),
+        "issue #347: expected commutable cp across deep branch chain + sla:\n{opt}"
+    );
+}
+
+#[test]
+fn issue351_elides_duplicate_hl_const_and_folds_pm1_to_inc_dec() {
+    let asm = "\
+tvram_force_redraw:
+    ld hl, 0x0001
+    ld (__aun_ram + 400), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 402), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 404), hl
+    ld hl, 0x0001
+    ld (__aun_ram + 406), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 408), hl
+    ld hl, 0xFFFF
+    ld (__aun_ram + 410), hl
+    ret
+";
+    let opt = optimize_asm(asm);
+    assert_eq!(
+        opt.matches("ld hl, 0x0000").count(),
+        0,
+        "issue #351: duplicate/adjacent 0x0000 reloads should fold to dec hl / drop:\n{opt}"
+    );
+    assert!(
+        opt.contains("dec hl") && opt.contains("inc hl"),
+        "issue #351: expected inc hl and dec hl for ±1 deltas:\n{opt}"
+    );
+    assert!(
+        !opt.contains("ld hl, 0xFFFF"),
+        "issue #351: 0x0000 -> 0xFFFF should fold to dec hl:\n{opt}"
+    );
+}
+
+#[test]
+fn issues393_to_397_z80_peepholes() {
+    let asm = "\
+hud_test:
+    ; #393: stack-saved arg folds to ld b, c
+    ld a, c
+    push af
+    ld a, (__aun_ram + 664)
+    ld e, a
+    ld a, 0x04
+    ld c, 0x3E
+    ex (sp), hl
+    ld b, h
+    pop hl
+    call tvram_flush ; @uses=a,e,c,b @live=
+    ; #394: adjacent arr[c+3] / arr[c+4] -> inc hl
+    ld a, c
+    add a, 0x03
+    ld l, a
+    ld h, 0x00
+    ld de, __aun_ram + 348
+    add hl, de
+    ld (hl), 0x5B
+    ld a, c
+    add a, 0x04
+    ld l, a
+    ld h, 0x00
+    ld de, __aun_ram + 348
+    add hl, de
+    ld (hl), 0x5D
+    ; #395: static-RAM dec before void call -> ld hl, m; dec (hl)
+    ld a, (__aun_ram + 814)
+    dec a
+    ld (__aun_ram + 814), a
+    call tvram_flush ; @uses= @live=
+    ; #396.2: ld (ram), hl; ld ix, (ram) -> push hl; pop ix (when ram overwritten in block)
+    ld hl, 0x1234
+    ld (__aun_ram + 694), hl
+    ld ix, (__aun_ram + 694)
+    ld (__aun_ram + 694), hl
+    ; #397.1: dead ld hl, (mem) before ld l, c; ld h, b
+    ld hl, (__aun_ram + 648)
+    ld l, c
+    ld h, b
+    ; #397.3: known-zero OR and dead reg move
+    ld e, 0x00
+    ld d, e
+    ld a, h
+    or d
+    ld h, a
+    ld a, c
+    and 0xC0
+    ld d, a
+    or e
+    ld e, a
+    ret ; @live=h,l,e
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        !opt.contains("ex (sp), hl") && opt.contains("ld b, c"),
+        "issue #393: expected ld b, c without push/ex/pop:\n{opt}"
+    );
+    assert!(
+        opt.contains("inc hl") && !opt.contains("add a, 0x04"),
+        "issue #394: expected inc hl for adjacent arr[c+4]:\n{opt}"
+    );
+    assert!(
+        opt.contains("dec (hl)"),
+        "issue #395: expected ld hl, __aun_ram + 814; dec (hl):\n{opt}"
+    );
+    assert!(
+        opt.contains("push hl")
+            && opt.contains("pop ix")
+            && !opt.contains("ld ix, (__aun_ram + 694)"),
+        "issue #396: expected push hl; pop ix:\n{opt}"
+    );
+    assert!(
+        !opt.contains("ld hl, (__aun_ram + 648)"),
+        "issue #397.1: expected dead ld hl, (__aun_ram + 648) removed:\n{opt}"
+    );
+    assert!(
+        !opt.contains("or d") && !opt.contains("ld d, a"),
+        "issue #397.3: expected known-zero or d and dead ld d, a removed:\n{opt}"
+    );
+}
+
+#[test]
+fn issues401_and_403_ix_store_page_aligned_inc_l_and_push_pop_hl() {
+    let asm = "\
+hud_draw_relics_row:
+    ; #401.3: ld a, b; ld (ix + 1), a -> ld (ix + 1), b
+    ld a, b
+    ld (ix + 1), a
+    ; #403.1: page-aligned 0xF100 array
+    ld a, (__aun_ram + 601)
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 0)
+    ld (hl), a
+    ld a, (__aun_ram + 601)
+    inc a
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 1)
+    ld (hl), a
+    ld a, (__aun_ram + 601)
+    inc a
+    inc a
+    ld l, a
+    ld h, 0xF1
+    ld a, (ix + 2)
+    ld (hl), a
+    ; #403.2: redundant save/restore around bc/d loads
+    push hl
+    ld bc, 0x0000
+    ld d, 0x00
+    pop hl
+    ret ; @live=h,l
+";
+    let opt = optimize_asm(asm);
+    assert!(
+        opt.contains("ld (ix + 1), b"),
+        "issue #401.3: expected ld (ix + 1), b:\n{opt}"
+    );
+    assert_eq!(
+        opt.matches("inc l").count(),
+        2,
+        "issue #403.1: expected two `inc l` steps for page-aligned array:\n{opt}"
+    );
+    assert!(
+        !opt.contains("push hl") && !opt.contains("pop hl"),
+        "issue #403.2: expected useless push hl / pop hl removed:\n{opt}"
+    );
+}
+
+#[test]
+fn issue557_folds_ld_a_hl_to_ld_r_hl_when_a_dead() {
+    let asm = "\
+s3_draw_ret_x:
+    ld a, (__aun_ram + 557)
+    ld d, a
+    ld a, (__aun_ram + 556)
+    ld e, a
+    ld a, (__aun_ram + 555)
+    ld b, a
+    ld a, (__aun_ram + 558)
+    call draw ; @uses=a,b,d,e
+    ret ; @live=a
+
+keep_live_a:
+    ld hl, __aun_ram + 557
+    ld a, (hl)
+    ld d, a
+    add a, d
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let fn1: String = opt
+        .lines()
+        .skip_while(|l| l.trim() != "s3_draw_ret_x:")
+        .skip(1)
+        .take_while(|l| l.trim() != "keep_live_a:")
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fn2: String = opt
+        .lines()
+        .skip_while(|l| l.trim() != "keep_live_a:")
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fn1.contains("ld d, (hl)") && fn1.contains("ld e, (hl)") && fn1.contains("ld b, (hl)"),
+        "issue #557: expected direct ld r, (hl) in s3_draw_ret_x:\n{fn1}"
+    );
+    assert!(
+        !fn1.contains("ld a, (hl)"),
+        "issue #557: expected no ld a, (hl) bounce in s3_draw_ret_x:\n{fn1}"
+    );
+    assert!(
+        fn2.contains("ld a, (hl)") && fn2.contains("ld d, a"),
+        "issue #557: must preserve ld a, (hl); ld d, a when A is live at ret:\n{fn2}"
+    );
+}
+
+#[test]
+fn issue576_folds_ld_r_ix_ld_a_r_when_r_dead() {
+    let asm = "\
+fold_dead_c:
+    ld c, (ix + 4)
+    ld a, c
+    cp 0xC5
+    ret c ; @live=a
+    ld a, 0xC5
+    ret ; @live=a
+
+fold_dead_d_iy:
+    ld d, (iy + 2)
+    ld a, d
+    add a, 0x01
+    ret ; @live=a
+
+keep_live_c:
+    ld c, (ix + 4)
+    ld a, c
+    add a, c
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let extract = |name: &str, next: Option<&str>| -> String {
+        opt.lines()
+            .skip_while(|l| l.trim() != name)
+            .skip(1)
+            .take_while(|l| next.is_none_or(|n| l.trim() != n))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let fn1 = extract("fold_dead_c:", Some("fold_dead_d_iy:"));
+    let fn2 = extract("fold_dead_d_iy:", Some("keep_live_c:"));
+    let fn3 = extract("keep_live_c:", None);
+    assert!(
+        fn1.contains("ld a, (ix + 4)") && !fn1.contains("ld c, (ix + 4)"),
+        "issue #576: expected direct ld a, (ix + 4):\n{fn1}"
+    );
+    assert!(
+        fn2.contains("ld a, (iy + 2)") && !fn2.contains("ld d, (iy + 2)"),
+        "issue #576: expected direct ld a, (iy + 2):\n{fn2}"
+    );
+    assert!(
+        fn3.contains("ld c, (ix + 4)") && fn3.contains("ld a, c"),
+        "issue #576: must keep ld c, (ix + 4); ld a, c when C is live:\n{fn3}"
+    );
+}
+
+#[test]
+fn issue580_reg_input_clamp_direct_store_clamp_and_dead_ld_c_a() {
+    let asm = "\
+f_reg_in:
+    ld a, c
+    cp 0x1A
+    jr c, f_reg_in_bb134
+    cp 0xF7
+    jr c, f_reg_in_bb138
+    ld c, 0xF6
+    jr f_reg_in_bb138
+f_reg_in_bb134:
+    ld c, 0x1A
+f_reg_in_bb138:
+    ld a, c
+    ret ; @live=a
+
+f_ram_store:
+    cp 0x06
+    jr c, f_ram_store_bb21
+    cp 0xBB
+    jr c, f_ram_store_tail9000
+    ld a, 0xBA
+f_ram_store_tail9000:
+    ld (__aun_ram + 778), a
+    jr f_ram_store_bb25
+f_ram_store_bb21:
+    ld a, 0x06
+    ld (__aun_ram + 778), a
+f_ram_store_bb25:
+    ret ; @live=
+
+f_dead_ld_c_a:
+    ld a, (0xF021)
+    ld c, a
+    cp 0x03
+    jr c, f_dead_ld_c_a_bb7
+    ld a, 0x03
+f_dead_ld_c_a_bb7:
+f_dead_ld_c_a_tail9000:
+    ld (__aun_ram + 769), a
+    ld b, 0x04
+f_dead_ld_c_a_lp:
+    push bc
+    ld a, b
+    call _ext_fn ; @uses=a
+    pop bc
+    djnz f_dead_ld_c_a_lp
+    ret ; @live=b
+
+f_live_ld_c_a_in_push_bc:
+    ld a, (0xF021)
+    ld c, a
+    push bc
+    ld a, 0x01
+    call _ext_fn ; @uses=a,c
+    pop bc
+    ld a, c
+    ret ; @live=a,b
+";
+    let opt = optimize_asm(asm);
+    let extract = |name: &str, next: Option<&str>| -> String {
+        opt.lines()
+            .skip_while(|l| l.trim() != name)
+            .skip(1)
+            .take_while(|l| next.is_none_or(|n| l.trim() != n))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let fn1 = extract("f_reg_in:", Some("f_ram_store:"));
+    let fn2 = extract("f_ram_store:", Some("f_dead_ld_c_a:"));
+    let fn3 = extract("f_dead_ld_c_a:", Some("f_live_ld_c_a_in_push_bc:"));
+    let fn4 = extract("f_live_ld_c_a_in_push_bc:", None);
+
+    // #580.1: `ld a, c` two-sided clamp folds to A-register sequence without `ld c, imm` / trailing `ld a, c`.
+    assert!(
+        fn1.contains("ld a, c")
+            && fn1.contains("ld a, 0x1A")
+            && fn1.contains("ld a, 0xF6")
+            && !fn1.contains("ld c, 0x"),
+        "issue #580.1: expected compact A-register clamp from ld a, c:\n{fn1}"
+    );
+    assert_eq!(
+        fn1.matches("ld a, c").count(),
+        1,
+        "issue #580.1: expected trailing ld a, c eliminated:\n{fn1}"
+    );
+
+    // #580.2: Direct-store two-sided clamp emits single `ld (__aun_ram + 778), a`.
+    assert_eq!(
+        fn2.matches("ld (__aun_ram + 778), a").count(),
+        1,
+        "issue #580.2: expected single RAM store after two-sided clamp:\n{fn2}"
+    );
+    assert!(
+        fn2.contains("ld a, 0x06") && fn2.contains("ld a, 0xBA"),
+        "issue #580.2: expected both clamp bounds in A:\n{fn2}"
+    );
+
+    // #580.3: Dead `ld c, a` before one-sided clamp eliminated even across `push bc ... pop bc` and `djnz`.
+    assert!(
+        !fn3.contains("ld c, a"),
+        "issue #580.3: expected dead ld c, a removed:\n{fn3}"
+    );
+
+    // Negative soundness: `ld c, a` read inside/after `push bc ... pop bc` must be preserved.
+    assert!(
+        fn4.contains("ld c, a"),
+        "issue #580.3 soundness: must preserve ld c, a when C is live:\n{fn4}"
+    );
+}

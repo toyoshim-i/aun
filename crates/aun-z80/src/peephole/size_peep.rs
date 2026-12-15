@@ -258,16 +258,142 @@ fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) ->
     is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, false, false)
 }
 
+fn reg8_bit(reg: &str) -> Option<crate::lir::RegSet> {
+    use crate::lir::{Reg8, RegSet};
+    match reg {
+        "a" => Some(RegSet::r8(Reg8::A)),
+        "b" => Some(RegSet::r8(Reg8::B)),
+        "c" => Some(RegSet::r8(Reg8::C)),
+        "d" => Some(RegSet::r8(Reg8::D)),
+        "e" => Some(RegSet::r8(Reg8::E)),
+        "h" => Some(RegSet::r8(Reg8::H)),
+        "l" => Some(RegSet::r8(Reg8::L)),
+        _ => None,
+    }
+}
+
+/// Scans a straight-line caller-save region `push <pair> ... pop <pair>` starting at `push_idx`,
+/// returning `Some(pop_idx)` when the pushed value is popped back into the same `<pair>` with no
+/// intervening reads of `reg` (before an inner overwrite) and no stack/control-flow escapes.
+fn match_caller_save_pair_span(
+    lines: &[String],
+    push_idx: usize,
+    reg: &str,
+    pair: &str,
+) -> Option<usize> {
+    let pair_mem = format!("({pair})");
+    let mut sp_depth: i32 = 1;
+    let mut overwritten_inside = false;
+    let mut k = push_idx + 1;
+    let mut steps = 0usize;
+    while k < lines.len() && steps < 32 {
+        let raw = lines[k].trim();
+        if raw.contains("@aun:asm_begin") {
+            return None;
+        }
+        if raw.is_empty() || raw.starts_with(';') {
+            k += 1;
+            continue;
+        }
+        let (t, comment) = match raw.split_once(';') {
+            Some((a, b)) => (a.trim(), b),
+            None => (raw, ""),
+        };
+        if t.is_empty() {
+            k += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            return None;
+        }
+        steps += 1;
+        if let Some((mn, rest)) = t.split_once(' ') {
+            let op = rest.trim();
+            if mn == "push" {
+                if op == pair && !overwritten_inside {
+                    return None;
+                }
+                sp_depth += 1;
+                k += 1;
+                continue;
+            }
+            if mn == "pop" {
+                sp_depth -= 1;
+                if sp_depth == 0 {
+                    return (op == pair).then_some(k);
+                }
+                if sp_depth < 0 {
+                    return None;
+                }
+                if op == pair {
+                    overwritten_inside = true;
+                }
+                k += 1;
+                continue;
+            }
+            if matches!(mn, "jr" | "jp" | "djnz" | "ret" | "rst") || t.contains("sp") {
+                return None;
+            }
+            if mn == "call" && !op.contains(',') {
+                if !overwritten_inside {
+                    if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
+                        if uses.contains(&reg) {
+                            return None;
+                        }
+                    } else if let Some((uses, clobbers)) =
+                        super::index_copy::known_runtime_call_abi(op)
+                        && let Some(rb) = reg8_bit(reg)
+                    {
+                        if uses.intersects(rb) {
+                            return None;
+                        }
+                        if clobbers.intersects(rb) {
+                            overwritten_inside = true;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+        } else if matches!(t, "ret" | "reti" | "retn" | "exx") || t.contains("sp") {
+            return None;
+        }
+        if !overwritten_inside {
+            if let Some((dst, src)) = parse_ld_pair(t) {
+                if src == reg || src == pair || src == pair_mem || src.contains(&format!("({reg})"))
+                {
+                    return None;
+                }
+                if dst == reg || dst == pair {
+                    overwritten_inside = true;
+                } else if dst == pair_mem {
+                    return None;
+                }
+            } else if is_trimmed_inst(t, "xor a") {
+                if reg == "a" {
+                    overwritten_inside = true;
+                }
+            } else if t.contains(reg) || t.contains(pair) {
+                return None;
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
 fn is_reg8_dead_forward_rec(
     lines: &[String],
     start_idx: usize,
     reg: &str,
-    depth: u8,
+    callee_depth: u8,
     visited: &mut std::collections::HashSet<usize>,
     allow_unannotated_bc_ret: bool,
     in_callee: bool,
 ) -> bool {
-    if depth > 12 {
+    if callee_depth > 4 {
         return false;
     }
     let pair = pair_for_reg(reg);
@@ -276,295 +402,337 @@ fn is_reg8_dead_forward_rec(
     } else {
         format!("({pair})")
     };
-    let mut j = start_idx;
-    let mut steps = 0usize;
-    while j < lines.len() && steps < 64 {
-        if !visited.insert(j) {
-            return true;
-        }
-        let raw_line = lines[j].trim();
-        if raw_line.contains("@aun:asm_begin") {
-            return false;
-        }
-        if raw_line.is_empty() || raw_line.starts_with(';') {
-            j += 1;
-            continue;
-        }
-        let (t, comment) = match raw_line.split_once(';') {
-            Some((a, b)) => (a.trim(), b),
-            None => (raw_line, ""),
-        };
-        if t.is_empty() {
-            j += 1;
-            continue;
-        }
-        // Labels are fallthrough no-ops (#340.3); directives stop scanning.
-        if t.ends_with(':') {
-            j += 1;
-            continue;
-        }
-        if t.starts_with('.') {
-            return false;
-        }
-        steps += 1;
-        if is_trimmed_inst(t, "xor a") {
-            if reg == "a" {
-                return true;
+    let mut work: Vec<usize> = vec![start_idx];
+    let mut total_steps = 0usize;
+    'work: while let Some(mut j) = work.pop() {
+        while j < lines.len() {
+            if !visited.insert(j) {
+                continue 'work;
             }
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "or a")
-            || is_trimmed_inst(t, "and a")
-            || is_trimmed_inst(t, "cpl")
-            || is_trimmed_inst(t, "neg")
-            || is_trimmed_inst(t, "daa")
-            || is_trimmed_inst(t, "rla")
-            || is_trimmed_inst(t, "rra")
-            || is_trimmed_inst(t, "rlca")
-            || is_trimmed_inst(t, "rrca")
-        {
-            if reg == "a" {
+            let raw_line = lines[j].trim();
+            if raw_line.contains("@aun:asm_begin") {
                 return false;
             }
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "scf") || is_trimmed_inst(t, "ccf") || is_trimmed_inst(t, "nop") {
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "ret") {
-            // Inside a local callee scanned via `call`, returning without overwriting `reg`
-            // means the callee preserves `reg` for the caller — it is NOT dead!
-            if in_callee {
-                return false;
+            if raw_line.is_empty() || raw_line.starts_with(';') {
+                j += 1;
+                continue;
             }
-            if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
-                return !live_regs.contains(&reg);
-            }
-            // Z80 ABI returns u8 in A, u16 in HL, u32 in DE:HL; B and C are never return regs
-            // in standard ABI, unless IPRA/inline-asm preserves them.
-            return allow_unannotated_bc_ret && matches!(reg, "b" | "c");
-        }
-        if let Some(("ret", cc)) = t.split_once(' ')
-            && matches!(cc.trim(), "z" | "nz" | "c" | "nc" | "po" | "pe" | "p" | "m")
-        {
-            // Conditional return: `reg` must be dead both on the taken return edge and on
-            // the fallthrough path (#571, #576).
-            if in_callee {
-                return false;
-            }
-            let dead_on_ret = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
-                !live_regs.contains(&reg)
-            } else {
-                allow_unannotated_bc_ret && matches!(reg, "b" | "c")
+            let (t, comment) = match raw_line.split_once(';') {
+                Some((a, b)) => (a.trim(), b),
+                None => (raw_line, ""),
             };
-            if !dead_on_ret {
+            if t.is_empty() {
+                j += 1;
+                continue;
+            }
+            // Labels are fallthrough no-ops (#340.3); directives stop scanning.
+            if t.ends_with(':') {
+                j += 1;
+                continue;
+            }
+            if t.starts_with('.') {
                 return false;
             }
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "ex de, hl") {
-            if matches!(reg, "d" | "e" | "h" | "l") {
+            total_steps += 1;
+            if total_steps > 512 {
                 return false;
             }
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "ex (sp), hl") {
-            if matches!(reg, "h" | "l") {
-                return false;
+            if is_trimmed_inst(t, "xor a") {
+                if reg == "a" {
+                    continue 'work;
+                }
+                j += 1;
+                continue;
             }
-            j += 1;
-            continue;
-        }
-        if is_trimmed_inst(t, "ldir") || is_trimmed_inst(t, "lddr") {
-            if reg != "a" {
-                return false;
-            }
-            j += 1;
-            continue;
-        }
-        if let Some((dst, src)) = parse_ld_pair(t) {
-            let src_reads = src == reg
-                || (!pair.is_empty() && (src == pair || src == pair_mem))
-                || src.contains(&format!("({reg})"));
-            if src_reads {
-                return false;
-            }
-            if dst == reg || (!pair.is_empty() && dst == pair) {
-                return true;
-            }
-            if !pair.is_empty() && dst == pair_mem {
-                return false;
-            }
-            j += 1;
-            continue;
-        }
-        if let Some((_, tgt)) = parse_uncond_jump(t) {
-            // Tail call with explicit `@uses=` and `@live=` annotations carries the caller's
-            // own live-out mask: consult it before jumping into a local callee whose IPRA
-            // `@live=` mask may preserve more registers than the caller does (#571).
-            if !in_callee
-                && let (Some(uses), Some(live)) = (
-                    parse_annot_reg_list(comment, "@uses="),
-                    parse_annot_reg_list(comment, "@live="),
-                )
+            if is_trimmed_inst(t, "or a")
+                || is_trimmed_inst(t, "and a")
+                || is_trimmed_inst(t, "cpl")
+                || is_trimmed_inst(t, "neg")
+                || is_trimmed_inst(t, "daa")
+                || is_trimmed_inst(t, "rla")
+                || is_trimmed_inst(t, "rra")
+                || is_trimmed_inst(t, "rlca")
+                || is_trimmed_inst(t, "rrca")
             {
-                return !uses.contains(&reg) && !live.contains(&reg);
+                if reg == "a" {
+                    return false;
+                }
+                j += 1;
+                continue;
             }
-            if let Some(ti) = find_label_idx(lines, tgt) {
-                return is_reg8_dead_forward_rec(
-                    lines,
-                    ti + 1,
-                    reg,
-                    depth + 1,
-                    visited,
-                    allow_unannotated_bc_ret,
-                    in_callee,
-                );
+            if is_trimmed_inst(t, "scf")
+                || is_trimmed_inst(t, "ccf")
+                || is_trimmed_inst(t, "nop")
+                || is_trimmed_inst(t, "ei")
+                || is_trimmed_inst(t, "di")
+            {
+                j += 1;
+                continue;
             }
-            return false;
-        }
-        if let Some((_, _, tgt)) = parse_cond_jump(t) {
-            return is_reg8_dead_forward_rec(
-                lines,
-                j + 1,
-                reg,
-                depth + 1,
-                visited,
-                allow_unannotated_bc_ret,
-                in_callee,
-            ) && find_label_idx(lines, tgt).is_some_and(|ti| {
-                is_reg8_dead_forward_rec(
-                    lines,
-                    ti + 1,
-                    reg,
-                    depth + 1,
-                    visited,
-                    allow_unannotated_bc_ret,
-                    in_callee,
-                )
-            });
-        }
-        if let Some((mn, rest)) = t.split_once(' ') {
-            let op = rest.trim();
-            if mn == "call" && !op.contains(',') {
-                if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
-                    if uses.contains(&reg) {
+            if is_trimmed_inst(t, "ret") {
+                // Inside a local callee scanned via `call`, returning without overwriting `reg`
+                // means the callee preserves `reg` for the caller — it is NOT dead!
+                if in_callee {
+                    return false;
+                }
+                let dead = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
+                    !live_regs.contains(&reg)
+                } else {
+                    allow_unannotated_bc_ret && matches!(reg, "b" | "c")
+                };
+                if !dead {
+                    return false;
+                }
+                continue 'work;
+            }
+            if let Some(("ret", cc)) = t.split_once(' ')
+                && matches!(cc.trim(), "z" | "nz" | "c" | "nc" | "po" | "pe" | "p" | "m")
+            {
+                // Conditional return: `reg` must be dead both on the taken return edge and on
+                // the fallthrough path (#571, #576).
+                if in_callee {
+                    return false;
+                }
+                let dead_on_ret = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
+                    !live_regs.contains(&reg)
+                } else {
+                    allow_unannotated_bc_ret && matches!(reg, "b" | "c")
+                };
+                if !dead_on_ret {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if is_trimmed_inst(t, "ex de, hl") {
+                if matches!(reg, "d" | "e" | "h" | "l") {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if is_trimmed_inst(t, "ex (sp), hl") {
+                if matches!(reg, "h" | "l") {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if is_trimmed_inst(t, "ldir") || is_trimmed_inst(t, "lddr") {
+                if reg != "a" {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if let Some((dst, src)) = parse_ld_pair(t) {
+                let src_reads = src == reg
+                    || (!pair.is_empty() && (src == pair || src == pair_mem))
+                    || src.contains(&format!("({reg})"));
+                if src_reads {
+                    return false;
+                }
+                if dst == reg || (!pair.is_empty() && dst == pair) {
+                    continue 'work;
+                }
+                if !pair.is_empty() && dst == pair_mem {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if let Some((_, tgt)) = parse_uncond_jump(t) {
+                // Tail call with explicit `@uses=` and `@live=` annotations carries the caller's
+                // own live-out mask: consult it before jumping into a local callee whose IPRA
+                // `@live=` mask may preserve more registers than the caller does (#571).
+                if !in_callee
+                    && let (Some(uses), Some(live)) = (
+                        parse_annot_reg_list(comment, "@uses="),
+                        parse_annot_reg_list(comment, "@live="),
+                    )
+                {
+                    if uses.contains(&reg) || live.contains(&reg) {
                         return false;
                     }
-                    // Callee does not read `reg`. Whether it clobbers or preserves `reg` (IPRA),
-                    // `reg` is dead here if either the local callee overwrites it or it is dead
-                    // after the call (#395).
+                    continue 'work;
+                }
+                if let Some(ti) = find_label_idx(lines, tgt) {
+                    j = ti + 1;
+                    continue;
+                }
+                return false;
+            }
+            if let Some((_, _, tgt)) = parse_cond_jump(t) {
+                let Some(ti) = find_label_idx(lines, tgt) else {
+                    return false;
+                };
+                work.push(ti + 1);
+                j += 1;
+                continue;
+            }
+            if let Some((mn, rest)) = t.split_once(' ') {
+                let op = rest.trim();
+                if mn == "djnz" && reg != "b" {
+                    let Some(ti) = find_label_idx(lines, op) else {
+                        return false;
+                    };
+                    work.push(ti + 1);
+                    j += 1;
+                    continue;
+                }
+                if mn == "out" && !op.contains("(c)") && op.ends_with(", a") {
+                    if reg == "a" {
+                        return false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if mn == "in" && !op.contains("(c)") && op.starts_with("a,") {
+                    if reg == "a" {
+                        continue 'work;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if mn == "call" && !op.contains(',') {
+                    if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
+                        if uses.contains(&reg) {
+                            return false;
+                        }
+                        // Callee does not read `reg`. Whether it clobbers or preserves `reg` (IPRA),
+                        // `reg` is dead here if either the local callee overwrites it or it is dead
+                        // after the call (#395).
+                        if find_label_idx(lines, op).is_some_and(|ti| {
+                            let mut callee_visited = std::collections::HashSet::new();
+                            is_reg8_dead_forward_rec(
+                                lines,
+                                ti + 1,
+                                reg,
+                                callee_depth + 1,
+                                &mut callee_visited,
+                                allow_unannotated_bc_ret,
+                                true,
+                            )
+                        }) {
+                            continue 'work;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if let Some((uses, clobbers)) = super::index_copy::known_runtime_call_abi(op)
+                        && let Some(rb) = reg8_bit(reg)
+                    {
+                        if uses.intersects(rb) {
+                            return false;
+                        }
+                        if clobbers.intersects(rb) {
+                            continue 'work;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    // Local module callee (#340.2): if the callee immediately overwrites `reg`
+                    // before reading it, `reg` is dead at the call site.
                     if find_label_idx(lines, op).is_some_and(|ti| {
                         let mut callee_visited = std::collections::HashSet::new();
                         is_reg8_dead_forward_rec(
                             lines,
                             ti + 1,
                             reg,
-                            depth + 1,
+                            callee_depth + 1,
                             &mut callee_visited,
                             allow_unannotated_bc_ret,
                             true,
                         )
                     }) {
-                        return true;
+                        continue 'work;
+                    }
+                    return false;
+                }
+                if matches!(mn, "djnz" | "call" | "rst") {
+                    return false;
+                }
+                if mn == "pop" {
+                    if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
+                        continue 'work;
                     }
                     j += 1;
                     continue;
                 }
-                // Local module callee (#340.2): if the callee immediately overwrites `reg`
-                // before reading it, `reg` is dead at the call site.
-                return find_label_idx(lines, op).is_some_and(|ti| {
-                    is_reg8_dead_forward_rec(
-                        lines,
-                        ti + 1,
-                        reg,
-                        depth + 1,
-                        visited,
-                        allow_unannotated_bc_ret,
-                        true,
-                    )
-                });
-            }
-            if matches!(mn, "djnz" | "call" | "rst") {
-                return false;
-            }
-            if mn == "pop" {
-                if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
-                    return true;
-                }
-                j += 1;
-                continue;
-            }
-            if mn == "push" {
-                if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if matches!(
-                mn,
-                "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
-            ) {
-                if op == reg || (!pair.is_empty() && (op == pair || op == pair_mem)) {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if matches!(mn, "cp" | "and" | "or" | "xor" | "sub") {
-                if reg == "a" || op == reg || (!pair.is_empty() && op == pair_mem) {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if matches!(mn, "add" | "adc" | "sbc")
-                && let Some((lhs, rhs)) = op.split_once(',')
-            {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                if lhs == "a" {
-                    if reg == "a" || rhs == reg || (!pair.is_empty() && rhs == pair_mem) {
+                if mn == "push" {
+                    if !pair.is_empty() && op == pair {
+                        if let Some(pop_idx) = match_caller_save_pair_span(lines, j, reg, pair) {
+                            j = pop_idx + 1;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if reg == "a" && op == "af" {
                         return false;
                     }
                     j += 1;
                     continue;
                 }
-                if lhs == "hl" {
-                    if matches!(reg, "h" | "l") || (!pair.is_empty() && rhs == pair) {
+                if matches!(
+                    mn,
+                    "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
+                ) {
+                    if op == reg || (!pair.is_empty() && (op == pair || op == pair_mem)) {
                         return false;
                     }
                     j += 1;
                     continue;
                 }
-                if matches!(lhs, "ix" | "iy") {
-                    if !pair.is_empty() && rhs == pair {
+                if matches!(mn, "cp" | "and" | "or" | "xor" | "sub") {
+                    if reg == "a" || op == reg || (!pair.is_empty() && op == pair_mem) {
+                        return false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if matches!(mn, "add" | "adc" | "sbc")
+                    && let Some((lhs, rhs)) = op.split_once(',')
+                {
+                    let lhs = lhs.trim();
+                    let rhs = rhs.trim();
+                    if lhs == "a" {
+                        if reg == "a" || rhs == reg || (!pair.is_empty() && rhs == pair_mem) {
+                            return false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if lhs == "hl" {
+                        if matches!(reg, "h" | "l") || (!pair.is_empty() && rhs == pair) {
+                            return false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(lhs, "ix" | "iy") {
+                        if !pair.is_empty() && rhs == pair {
+                            return false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                }
+                if matches!(mn, "bit" | "set" | "res")
+                    && let Some((_, target)) = op.split_once(',')
+                {
+                    let target = target.trim();
+                    if target == reg || (!pair.is_empty() && target == pair_mem) {
                         return false;
                     }
                     j += 1;
                     continue;
                 }
             }
-            if matches!(mn, "bit" | "set" | "res")
-                && let Some((_, target)) = op.split_once(',')
-            {
-                let target = target.trim();
-                if target == reg || (!pair.is_empty() && target == pair_mem) {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
+            return false;
         }
         return false;
     }
-    false
+    true
 }
 
 fn parse_annot_reg_list<'a>(comment: &'a str, key: &str) -> Option<Vec<&'a str>> {
@@ -1906,535 +2074,5 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::peephole::optimize_asm;
-
-    #[test]
-    fn issue306_branches_directly_on_bcd_equality_compare() {
-        let asm = "\
-tvram_update:
-tvram_update_bcd_cmp_lp_2:
-    ld a, (de)
-    cp (hl)
-    jr nz, tvram_update_bcd_cmp_diff_0
-    dec hl
-    dec de
-    djnz tvram_update_bcd_cmp_lp_2
-    xor a
-    jr tvram_update_bcd_cmp_done_1
-tvram_update_bcd_cmp_diff_0:
-    ld a, 0x01
-tvram_update_bcd_cmp_done_1:
-    or a
-    jr nz, tvram_update_bb1
-    ret
-tvram_update_bb1:
-    ld a, 0x05
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("jr nz, tvram_update_bb1")
-                && !opt.contains("tvram_update_bcd_cmp_diff_0")
-                && !opt.contains("or a"),
-            "issue #306: expected direct branch on BCD mismatch without 0/1 materialization:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue307_commutable_cp_pair_imm16_and_a_targeted_ternary() {
-        let asm = "\
-tvram_update:
-    ld a, (__aun_ram + 421)
-    ld d, a
-    ld a, c
-    cp d
-    jr z, tvram_update_bb168
-    ld d, 0x00
-    ld a, 0x01
-    ret
-tvram_update_bb168:
-    ld d, 0x00
-    ld c, 0x3D
-    ld b, 0xC8
-    ld a, 0x00
-    ld e, 0x2B
-    jr nc, tvram_update_bb73
-    ld e, 0x20
-tvram_update_bb73:
-    ld a, e
-    ld (__aun_ram + 382), a
-    ld e, 0x00
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("ld a, (__aun_ram + 421)\n    cp c\n    jr z, tvram_update_bb168")
-                || opt.contains(
-                    "ld a, (__aun_ram + 421)\n        cp c\n        jr z, tvram_update_bb168"
-                ),
-            "issue #307(1): expected commutable cp without temporary ld d, a:\n{opt}"
-        );
-        assert!(
-            opt.contains("ld bc, 0xC83D"),
-            "issue #307(2): expected combined ld bc, 0xC83D:\n{opt}"
-        );
-        assert!(
-            opt.contains("ld a, 0x2B") && opt.contains("ld a, 0x20") && !opt.contains("ld a, e"),
-            "issue #307(3): expected A-targeted ternary select without ld a, e:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issues322_323_325_z80_size_peepholes() {
-        let asm = "\
-tvram_update:
-    ; #322: adjacent 8-bit imm stores -> ld hl, imm16; ld (addr), hl
-    ld a, 0x24
-    ld (0xFE68), a
-    ld a, 0xE8
-    ld (0xFE69), a
-    ; #323: static 8-bit dec -> ld hl, m; dec (hl) preserving nz branch
-    ld a, (__aun_ram + 891)
-    dec a
-    ld (__aun_ram + 891), a
-    jp nz, tvram_update_bb208
-    ; #325.1: commutable cp with ALU/branch in successor blocks
-    ld a, (__aun_ram + 415)
-    ld d, a
-    ld a, c
-    cp d
-    jr z, tvram_update_bb88
-    ld a, (__aun_ram + 416)
-    and 0x01
-    jr nz, tvram_update_bb88
-    ld a, (__aun_ram + 416)
-    and 0x02
-    jr z, tvram_update_bb88
-    ld d, 0x00
-    ; #325.3: ld a, b; ld (hl), a -> ld (hl), b
-    ld hl, (__aun_ram + 948)
-    ld a, b
-    ld (hl), a
-    ; #325.4: dec a; or a -> drop or a before jr z
-    ld a, (__aun_ram + 892)
-    dec a
-    or a
-    ld b, a
-    ld a, 0x01
-    jr z, tvram_update_bb88
-    ; #325.5: ld d, e; add a, d -> add a, e
-    ld d, e
-    add a, d
-    ld d, 0x00
-    ret
-tvram_update_bb208:
-    ld hl, 0x0000
-    ld a, 0x00
-    ret
-tvram_update_bb88:
-    ld hl, 0x0000
-    ld d, 0x00
-    ld a, 0x00
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
-            "issue #322: expected coalesced 16-bit store ld hl, 0xE824; ld (0xFE68), hl:\n{opt}"
-        );
-        assert!(
-            opt.contains("ld hl, __aun_ram + 891") && opt.contains("dec (hl)"),
-            "issue #323: expected ld hl, __aun_ram + 891; dec (hl):\n{opt}"
-        );
-        assert!(
-            opt.contains("ld a, (__aun_ram + 415)\n    cp c\n    jr z, tvram_update_bb88")
-                || opt.contains(
-                    "ld a, (__aun_ram + 415)\n        cp c\n        jr z, tvram_update_bb88"
-                ),
-            "issue #325.1: expected commutable cp c without ld d, a:\n{opt}"
-        );
-        assert!(
-            opt.contains("bit 0, a") && opt.matches("ld a, (__aun_ram + 416)").count() == 1,
-            "issue #325.2: expected bit 0, a eliminating reload of (__aun_ram + 416):\n{opt}"
-        );
-        assert!(
-            opt.contains("ld (hl), b"),
-            "issue #325.3: expected ld (hl), b:\n{opt}"
-        );
-        assert!(
-            !opt.lines().any(|l| l.trim() == "or a"),
-            "issue #325.4: expected redundant or a after dec a to be dropped:\n{opt}"
-        );
-        assert!(
-            opt.contains("add a, e") && !opt.lines().any(|l| l.trim() == "ld d, e"),
-            "issue #325.5: expected ld d, e; add a, d -> add a, e:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issues340_342_fallthrough_label_commutable_cp_call_dead_hl_and_hl_sharing() {
-        let asm = "\
-tvram_update:
-    ld a, 0x24
-    ld (0xFE68), a
-    ld a, 0xE8
-    ld (0xFE69), a
-    ld a, 0x02
-    call helper_clobbers_hl
-    ld a, (__aun_ram + 415)
-    ld d, a
-    ld a, c
-    cp d
-    jr z, tvram_update_bb88
-tvram_update_bb87:
-    ld d, 0x00
-    ld a, (0xF055)
-    ld b, a
-    ld a, (0xF056)
-    add a, b
-    ld b, a
-    ld a, (0xF057)
-    add a, b
-    ld b, a
-    ld a, (0xF058)
-    add a, b
-    ld hl, 0x0000
-    ret
-tvram_update_bb88:
-    ld d, 0x00
-    ld a, 0x00
-    ret
-helper_clobbers_hl:
-    ld hl, 0x1234
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
-            "issue #340.2: expected #322 coalescing across local call that overwrites HL:\n{opt}"
-        );
-        assert!(
-            opt.contains("cp c\n    jr z, tvram_update_bb88")
-                || opt.contains("cp c\n        jr z, tvram_update_bb88"),
-            "issue #340.3: expected commutable cp across fallthrough label tvram_update_bb87:\n{opt}"
-        );
-        assert!(
-            opt.contains("ld hl, 0xF055")
-                && opt.contains("ld a, (hl)")
-                && opt.contains("inc hl")
-                && !opt.contains("ld a, (0xF056)")
-                && !opt.contains("ld a, (0xF057)")
-                && !opt.contains("ld a, (0xF058)"),
-            "issue #342: expected HL base pointer sharing across 0xF055..0xF058:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue347_commutable_cp_fires_across_deep_branch_chain() {
-        let asm = "\
-tvram_update:
-    ld a, (__aun_ram + 415)
-    ld d, a
-    ld a, c
-    cp d
-    jr z, tvram_update_bb88
-tvram_update_bb87:
-    sla c
-    ld a, 0x01
-    ld de, 0x1000
-    ret
-tvram_update_bb88:
-    ld a, (__aun_ram + 392)
-    or a
-    jr nz, tvram_update_bb90
-    jr z, tvram_update_bb91
-tvram_update_bb90:
-    or a
-    jr nz, tvram_update_bb92
-tvram_update_bb91:
-    or a
-    jr nz, tvram_update_bb92
-tvram_update_bb92:
-    or a
-    jr nz, tvram_update_bb93
-tvram_update_bb93:
-    ld d, 0x00
-    ld a, 0x00
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("cp c\n    jr z, tvram_update_bb88")
-                || opt.contains("cp c\n        jr z, tvram_update_bb88"),
-            "issue #347: expected commutable cp across deep branch chain + sla:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue351_elides_duplicate_hl_const_and_folds_pm1_to_inc_dec() {
-        let asm = "\
-tvram_force_redraw:
-    ld hl, 0x0001
-    ld (__aun_ram + 400), hl
-    ld hl, 0x0000
-    ld (__aun_ram + 402), hl
-    ld hl, 0x0000
-    ld (__aun_ram + 404), hl
-    ld hl, 0x0001
-    ld (__aun_ram + 406), hl
-    ld hl, 0x0000
-    ld (__aun_ram + 408), hl
-    ld hl, 0xFFFF
-    ld (__aun_ram + 410), hl
-    ret
-";
-        let opt = optimize_asm(asm);
-        assert_eq!(
-            opt.matches("ld hl, 0x0000").count(),
-            0,
-            "issue #351: duplicate/adjacent 0x0000 reloads should fold to dec hl / drop:\n{opt}"
-        );
-        assert!(
-            opt.contains("dec hl") && opt.contains("inc hl"),
-            "issue #351: expected inc hl and dec hl for ±1 deltas:\n{opt}"
-        );
-        assert!(
-            !opt.contains("ld hl, 0xFFFF"),
-            "issue #351: 0x0000 -> 0xFFFF should fold to dec hl:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issues393_to_397_z80_peepholes() {
-        let asm = "\
-hud_test:
-    ; #393: stack-saved arg folds to ld b, c
-    ld a, c
-    push af
-    ld a, (__aun_ram + 664)
-    ld e, a
-    ld a, 0x04
-    ld c, 0x3E
-    ex (sp), hl
-    ld b, h
-    pop hl
-    call tvram_flush ; @uses=a,e,c,b @live=
-    ; #394: adjacent arr[c+3] / arr[c+4] -> inc hl
-    ld a, c
-    add a, 0x03
-    ld l, a
-    ld h, 0x00
-    ld de, __aun_ram + 348
-    add hl, de
-    ld (hl), 0x5B
-    ld a, c
-    add a, 0x04
-    ld l, a
-    ld h, 0x00
-    ld de, __aun_ram + 348
-    add hl, de
-    ld (hl), 0x5D
-    ; #395: static-RAM dec before void call -> ld hl, m; dec (hl)
-    ld a, (__aun_ram + 814)
-    dec a
-    ld (__aun_ram + 814), a
-    call tvram_flush ; @uses= @live=
-    ; #396.2: ld (ram), hl; ld ix, (ram) -> push hl; pop ix (when ram overwritten in block)
-    ld hl, 0x1234
-    ld (__aun_ram + 694), hl
-    ld ix, (__aun_ram + 694)
-    ld (__aun_ram + 694), hl
-    ; #397.1: dead ld hl, (mem) before ld l, c; ld h, b
-    ld hl, (__aun_ram + 648)
-    ld l, c
-    ld h, b
-    ; #397.3: known-zero OR and dead reg move
-    ld e, 0x00
-    ld d, e
-    ld a, h
-    or d
-    ld h, a
-    ld a, c
-    and 0xC0
-    ld d, a
-    or e
-    ld e, a
-    ret ; @live=h,l,e
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            !opt.contains("ex (sp), hl") && opt.contains("ld b, c"),
-            "issue #393: expected ld b, c without push/ex/pop:\n{opt}"
-        );
-        assert!(
-            opt.contains("inc hl") && !opt.contains("add a, 0x04"),
-            "issue #394: expected inc hl for adjacent arr[c+4]:\n{opt}"
-        );
-        assert!(
-            opt.contains("dec (hl)"),
-            "issue #395: expected ld hl, __aun_ram + 814; dec (hl):\n{opt}"
-        );
-        assert!(
-            opt.contains("push hl")
-                && opt.contains("pop ix")
-                && !opt.contains("ld ix, (__aun_ram + 694)"),
-            "issue #396: expected push hl; pop ix:\n{opt}"
-        );
-        assert!(
-            !opt.contains("ld hl, (__aun_ram + 648)"),
-            "issue #397.1: expected dead ld hl, (__aun_ram + 648) removed:\n{opt}"
-        );
-        assert!(
-            !opt.contains("or d") && !opt.contains("ld d, a"),
-            "issue #397.3: expected known-zero or d and dead ld d, a removed:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issues401_and_403_ix_store_page_aligned_inc_l_and_push_pop_hl() {
-        let asm = "\
-hud_draw_relics_row:
-    ; #401.3: ld a, b; ld (ix + 1), a -> ld (ix + 1), b
-    ld a, b
-    ld (ix + 1), a
-    ; #403.1: page-aligned 0xF100 array
-    ld a, (__aun_ram + 601)
-    ld l, a
-    ld h, 0xF1
-    ld a, (ix + 0)
-    ld (hl), a
-    ld a, (__aun_ram + 601)
-    inc a
-    ld l, a
-    ld h, 0xF1
-    ld a, (ix + 1)
-    ld (hl), a
-    ld a, (__aun_ram + 601)
-    inc a
-    inc a
-    ld l, a
-    ld h, 0xF1
-    ld a, (ix + 2)
-    ld (hl), a
-    ; #403.2: redundant save/restore around bc/d loads
-    push hl
-    ld bc, 0x0000
-    ld d, 0x00
-    pop hl
-    ret ; @live=h,l
-";
-        let opt = optimize_asm(asm);
-        assert!(
-            opt.contains("ld (ix + 1), b"),
-            "issue #401.3: expected ld (ix + 1), b:\n{opt}"
-        );
-        assert_eq!(
-            opt.matches("inc l").count(),
-            2,
-            "issue #403.1: expected two `inc l` steps for page-aligned array:\n{opt}"
-        );
-        assert!(
-            !opt.contains("push hl") && !opt.contains("pop hl"),
-            "issue #403.2: expected useless push hl / pop hl removed:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue557_folds_ld_a_hl_to_ld_r_hl_when_a_dead() {
-        let asm = "\
-s3_draw_ret_x:
-    ld a, (__aun_ram + 557)
-    ld d, a
-    ld a, (__aun_ram + 556)
-    ld e, a
-    ld a, (__aun_ram + 555)
-    ld b, a
-    ld a, (__aun_ram + 558)
-    call draw ; @uses=a,b,d,e
-    ret ; @live=a
-
-keep_live_a:
-    ld hl, __aun_ram + 557
-    ld a, (hl)
-    ld d, a
-    add a, d
-    ret ; @live=a
-";
-        let opt = optimize_asm(asm);
-        let fn1: String = opt
-            .lines()
-            .skip_while(|l| l.trim() != "s3_draw_ret_x:")
-            .skip(1)
-            .take_while(|l| l.trim() != "keep_live_a:")
-            .collect::<Vec<_>>()
-            .join("\n");
-        let fn2: String = opt
-            .lines()
-            .skip_while(|l| l.trim() != "keep_live_a:")
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            fn1.contains("ld d, (hl)") && fn1.contains("ld e, (hl)") && fn1.contains("ld b, (hl)"),
-            "issue #557: expected direct ld r, (hl) in s3_draw_ret_x:\n{fn1}"
-        );
-        assert!(
-            !fn1.contains("ld a, (hl)"),
-            "issue #557: expected no ld a, (hl) bounce in s3_draw_ret_x:\n{fn1}"
-        );
-        assert!(
-            fn2.contains("ld a, (hl)") && fn2.contains("ld d, a"),
-            "issue #557: must preserve ld a, (hl); ld d, a when A is live at ret:\n{fn2}"
-        );
-    }
-
-    #[test]
-    fn issue576_folds_ld_r_ix_ld_a_r_when_r_dead() {
-        let asm = "\
-fold_dead_c:
-    ld c, (ix + 4)
-    ld a, c
-    cp 0xC5
-    ret c ; @live=a
-    ld a, 0xC5
-    ret ; @live=a
-
-fold_dead_d_iy:
-    ld d, (iy + 2)
-    ld a, d
-    add a, 0x01
-    ret ; @live=a
-
-keep_live_c:
-    ld c, (ix + 4)
-    ld a, c
-    add a, c
-    ret ; @live=a
-";
-        let opt = optimize_asm(asm);
-        let extract = |name: &str, next: Option<&str>| -> String {
-            opt.lines()
-                .skip_while(|l| l.trim() != name)
-                .skip(1)
-                .take_while(|l| next.is_none_or(|n| l.trim() != n))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let fn1 = extract("fold_dead_c:", Some("fold_dead_d_iy:"));
-        let fn2 = extract("fold_dead_d_iy:", Some("keep_live_c:"));
-        let fn3 = extract("keep_live_c:", None);
-        assert!(
-            fn1.contains("ld a, (ix + 4)") && !fn1.contains("ld c, (ix + 4)"),
-            "issue #576: expected direct ld a, (ix + 4):\n{fn1}"
-        );
-        assert!(
-            fn2.contains("ld a, (iy + 2)") && !fn2.contains("ld d, (iy + 2)"),
-            "issue #576: expected direct ld a, (iy + 2):\n{fn2}"
-        );
-        assert!(
-            fn3.contains("ld c, (ix + 4)") && fn3.contains("ld a, c"),
-            "issue #576: must keep ld c, (ix + 4); ld a, c when C is live:\n{fn3}"
-        );
-    }
-}
+#[path = "size_peep_tests.rs"]
+mod tests;

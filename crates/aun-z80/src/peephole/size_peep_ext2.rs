@@ -1539,19 +1539,119 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
             continue;
         }
         let t0 = strip_comment(&lines[i]);
+
+        // Form 2 (#580.2): Direct-store two-sided clamp duplicating `ld <dst>, a`:
+        //   cp LO; jr c, L_lo; cp HI+1; jr c, L_st; ld a, HI; L_st: ld <dst>, a; jr L_done;
+        //   L_lo: ld a, LO; ld <dst>, a; L_done:
+        // (and symmetric upper-first order) -> compact single-store A-register clamp.
+        if let Some(c1) = parse_cp_imm(t0) {
+            let mut idxs = [0usize; 12];
+            idxs[0] = i;
+            let mut ok_seq = true;
+            for slot in 1..12 {
+                if let Some(nk) = next_code_idx(lines, idxs[slot - 1] + 1) {
+                    idxs[slot] = nk;
+                } else {
+                    ok_seq = false;
+                    break;
+                }
+            }
+            if ok_seq {
+                fn parse_store_a(t: &str) -> Option<&str> {
+                    let rest = t.strip_prefix("ld ")?;
+                    let (dst, src) = rest.split_once(',')?;
+                    let dst = dst.trim();
+                    (src.trim() == "a" && dst != "a").then_some(dst)
+                }
+                if let Some((cc1, l_mid)) = parse_cond_jr_jp(strip_comment(&lines[idxs[1]]))
+                    && let Some(c2) = parse_cp_imm(strip_comment(&lines[idxs[2]]))
+                    && let Some((cc2, l_st)) = parse_cond_jr_jp(strip_comment(&lines[idxs[3]]))
+                    && let Some(v_fall) = parse_ld_r_imm(strip_comment(&lines[idxs[4]]), "a")
+                    && let Some(lbl5) = parse_lbl(strip_comment(&lines[idxs[5]]))
+                    && let Some(dst6) = parse_store_a(strip_comment(&lines[idxs[6]]))
+                    && let Some(l_jmp) = parse_uncond_jr_jp(strip_comment(&lines[idxs[7]]))
+                    && let Some(lbl8) = parse_lbl(strip_comment(&lines[idxs[8]]))
+                    && let Some(v_mid) = parse_ld_r_imm(strip_comment(&lines[idxs[9]]), "a")
+                    && let Some(dst10) = parse_store_a(strip_comment(&lines[idxs[10]]))
+                    && let Some(lbl11) = parse_lbl(strip_comment(&lines[idxs[11]]))
+                    && lbl5 == l_st
+                    && lbl8 == l_mid
+                    && lbl11 == l_jmp
+                    && dst6 == dst10
+                    && l_mid != l_st
+                    && l_mid != l_jmp
+                    && l_st != l_jmp
+                    && ref_counts.get(l_mid).copied().unwrap_or(0) == 1
+                    && ref_counts.get(l_st).copied().unwrap_or(0) == 1
+                {
+                    let bounds = if cc1 == "c"
+                        && cc2 == "c"
+                        && v_mid == c1
+                        && c1 > 0
+                        && v_fall < 255
+                        && c2 == v_fall + 1
+                        && c1 <= v_fall
+                    {
+                        Some((c1, v_fall))
+                    } else if cc1 == "nc"
+                        && cc2 == "nc"
+                        && v_fall == c2
+                        && c2 > 0
+                        && v_mid < 255
+                        && c1 == v_mid + 1
+                        && c2 <= v_mid
+                    {
+                        Some((c2, v_mid))
+                    } else {
+                        None
+                    };
+                    if let Some((lo, hi)) = bounds {
+                        let hi_plus_1 = hi + 1;
+                        let l_mid_s = l_mid.to_string();
+                        let l_st_s = l_st.to_string();
+                        let dst_s = dst6.to_string();
+                        lines[idxs[0]] = format!("    cp 0x{lo:02X}");
+                        lines[idxs[1]] = format!("    jr nc, {l_mid_s}");
+                        lines[idxs[2]] = format!("    ld a, 0x{lo:02X}");
+                        lines[idxs[3]] = format!("{l_mid_s}:");
+                        lines[idxs[4]] = format!("    cp 0x{hi_plus_1:02X}");
+                        lines[idxs[5]] = format!("    jr c, {l_st_s}");
+                        lines[idxs[6]] = format!("    ld a, 0x{hi:02X}");
+                        lines[idxs[7]] = format!("{l_st_s}:");
+                        lines[idxs[8]] = format!("    ld {dst_s}, a");
+                        mark_deleted(&mut lines[idxs[9]]);
+                        mark_deleted(&mut lines[idxs[10]]);
+                        changed = true;
+                        i = idxs[11] + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Form 1 (#571, #580.1): Scratch-register two-sided clamp entered via either
+        // `ld r, a` (input already in A) or `ld a, r` (input already in r).
         let Some(rest0) = t0.strip_prefix("ld ") else {
             i += 1;
             continue;
         };
-        let Some((r_raw, src_raw)) = rest0.split_once(',') else {
+        let Some((lhs0_raw, rhs0_raw)) = rest0.split_once(',') else {
             i += 1;
             continue;
         };
-        let r = r_raw.trim();
-        if src_raw.trim() != "a" || !matches!(r, "b" | "c" | "d" | "e" | "h" | "l") {
-            i += 1;
-            continue;
-        }
+        let lhs0 = lhs0_raw.trim();
+        let rhs0 = rhs0_raw.trim();
+        let (r, entry_from_reg) =
+            if rhs0 == "a" && matches!(lhs0, "b" | "c" | "d" | "e" | "h" | "l") {
+                (lhs0, false)
+            } else if lhs0 == "a" && matches!(rhs0, "b" | "c" | "d" | "e" | "h" | "l") {
+                (rhs0, true)
+            } else {
+                i += 1;
+                continue;
+            };
         let mut idxs = [0usize; 11];
         idxs[0] = i;
         let mut ok_seq = true;
@@ -1676,16 +1776,18 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
         let l_done_s = l_done.to_string();
         let dst10_s = dst10.to_string();
 
-        lines[idxs[0]] = format!("    cp 0x{lo:02X}");
-        lines[idxs[1]] = format!("    jr nc, {l_mid_s}");
-        lines[idxs[2]] = format!("    ld a, 0x{lo:02X}");
-        lines[idxs[3]] = format!("{l_mid_s}:");
-        lines[idxs[4]] = format!("    cp 0x{hi_plus_1:02X}");
-        lines[idxs[5]] = format!("    jr c, {l_done_s}");
-        lines[idxs[6]] = format!("    ld a, 0x{hi:02X}");
-        lines[idxs[7]] = format!("{l_done_s}:");
-        mark_deleted(&mut lines[idxs[8]]);
-        mark_deleted(&mut lines[idxs[9]]);
+        let base = usize::from(entry_from_reg);
+        lines[idxs[base]] = format!("    cp 0x{lo:02X}");
+        lines[idxs[base + 1]] = format!("    jr nc, {l_mid_s}");
+        lines[idxs[base + 2]] = format!("    ld a, 0x{lo:02X}");
+        lines[idxs[base + 3]] = format!("{l_mid_s}:");
+        lines[idxs[base + 4]] = format!("    cp 0x{hi_plus_1:02X}");
+        lines[idxs[base + 5]] = format!("    jr c, {l_done_s}");
+        lines[idxs[base + 6]] = format!("    ld a, 0x{hi:02X}");
+        lines[idxs[base + 7]] = format!("{l_done_s}:");
+        for del_slot in (base + 8)..10 {
+            mark_deleted(&mut lines[idxs[del_slot]]);
+        }
         if dst10_s == "a" {
             mark_deleted(&mut lines[idxs[10]]);
         } else {
