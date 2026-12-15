@@ -1567,10 +1567,15 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
     }
     // Pass 1: CFG-backed peepholes (#386, #387, #388, #398, #399).
     let (_live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
     let mut it_rem = 0usize;
     let mut off = 0usize;
     while off < len {
         let abs = fn_start + off;
+        if in_asm[abs] {
+            off += 1;
+            continue;
+        }
         let t = lines[abs].trim().to_string();
         if let Some((mn, _)) = split_insn(&t) {
             if it_rem > 0 {
@@ -1668,7 +1673,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let bmask = reg_mask(&base_r);
                 let mut found_add: Option<(usize, u32)> = None;
                 for step in 1..=5usize {
-                    if off + step >= len {
+                    if off + step >= len || in_asm[abs + step] {
                         break;
                     }
                     let lt = lines[abs + step].trim();
@@ -1713,6 +1718,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
 
         // #386 item 3: `lsl rT, rN, #k; add rD, rM, rT` -> `add rD, rM, rN, lsl #k`
         if off + 1 < len
+            && !in_asm[abs + 1]
             && let Some(("lsl", lops)) = split_insn(&t)
             && let Some(("add", aops)) = split_insn(&lines[abs + 1])
         {
@@ -1754,7 +1760,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             let rt_m = reg_mask(&rt);
             let rs_m = reg_mask(&rs);
             for step in 1..=5usize {
-                if off + step >= len {
+                if off + step >= len || in_asm[abs + step] {
                     break;
                 }
                 let lt = lines[abs + step].trim();
@@ -1816,19 +1822,19 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 // #503: `mov rT, rS; <alu> rD, rN, rM[, shift]` reading `rT` -> read `rS`.
                 if matches!(lmn, "add" | "sub" | "rsb" | "and" | "orr" | "eor" | "bic") {
                     let p: Vec<&str> = lops.split(',').map(str::trim).collect();
-                    if (p.len() == 3 || p.len() == 4)
-                        && (p[1] == rt || p[2] == rt)
-                        && p.get(3)
+                    if (p.len() == 3 || p.len() == 4) && (p[1] == rt || p[2] == rt) {
+                        if p.get(3)
                             .is_none_or(|sh| (all_mentioned_mask(sh) & rt_m) == 0)
-                        && (p[0] == rt || (live_after[off + step] & rt_m) == 0)
-                    {
-                        let na = if p[1] == rt { rs.as_str() } else { p[1] };
-                        let nb = if p[2] == rt { rs.as_str() } else { p[2] };
-                        let tail = p.get(3).map(|sh| format!(", {sh}")).unwrap_or_default();
-                        lines[abs + step] = format!("    {lmn} {}, {na}, {nb}{tail}", p[0]);
-                        lines[abs].clear();
+                            && (p[0] == rt || (live_after[off + step] & rt_m) == 0)
+                        {
+                            let na = if p[1] == rt { rs.as_str() } else { p[1] };
+                            let nb = if p[2] == rt { rs.as_str() } else { p[2] };
+                            let tail = p.get(3).map(|sh| format!(", {sh}")).unwrap_or_default();
+                            lines[abs + step] = format!("    {lmn} {}, {na}, {nb}{tail}", p[0]);
+                            lines[abs].clear();
+                        }
+                        break;
                     }
-                    break;
                 }
                 if matches!(lmn, "cmp" | "cmn" | "tst") {
                     let p: Vec<&str> = lops.split(',').map(str::trim).collect();
@@ -1883,6 +1889,10 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
     let mut off1b = 0usize;
     while off1b + 1 < len {
         let abs = fn_start + off1b;
+        if in_asm[abs] {
+            off1b += 1;
+            continue;
+        }
         if let Some((mn, _)) = split_insn(&lines[abs]) {
             if it_rem_1b > 0 {
                 it_rem_1b -= 1;
@@ -1982,7 +1992,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                         break;
                     }
                 }
-                if let Some(e_off) = end_off {
+                if let Some(e_off) = end_off
+                    && !((m2_off + 1)..=e_off).any(|cur| in_asm[fn_start + cur])
+                {
                     let total_touched = span1_touched | span2_touched;
                     let free_reg = ["r0", "r12", "r1", "r2", "r3"].into_iter().find(|&cand| {
                         let cm = reg_mask(cand);

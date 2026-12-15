@@ -4,22 +4,10 @@
 //! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 fn parse_arm_reg_idx(reg: &str) -> Option<usize> {
-    match reg.trim() {
-        "r0" => Some(0),
-        "r1" => Some(1),
-        "r2" => Some(2),
-        "r3" => Some(3),
-        "r4" => Some(4),
-        "r5" => Some(5),
-        "r6" => Some(6),
-        "r7" => Some(7),
-        "r8" => Some(8),
-        "r9" => Some(9),
-        "r10" => Some(10),
-        "r11" => Some(11),
-        "r12" => Some(12),
-        _ => None,
-    }
+    reg.trim()
+        .strip_prefix('r')
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n <= 12)
 }
 
 fn arm_reg_name(idx: usize) -> &'static str {
@@ -108,14 +96,21 @@ fn parse_two_reg_op<'a>(
 /// - CSEs repeated 32-bit `movw`/`movt` constants within a basic block.
 /// - Fuses `lsl rA, rB, #k` + `orr rA, rC, rA` (or `orr rA, rA, rC`) into `orr rA, rC, rB, lsl #k`.
 pub(crate) fn peephole_arm(asm: &str) -> String {
-    // Pass 1: store-to-reload folding (including across intervening register `mov`s)
-    // + self/ping-pong move elision + redundant `b L` right before `L:` (#267, #296).
+    let (tagged, inline_asm_blocks) = crate::codegen::inline_asm::snapshot_inline_asm_blocks(asm);
+    let asm = tagged.as_str();
     let raw_lines: Vec<&str> = asm.lines().collect();
     let mut pass1: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut prev_mov: Option<(&str, &str)> = None;
     let mut slot_cache: std::collections::HashMap<String, (&str, &str)> =
         std::collections::HashMap::new();
+    let mut in_asm1 = false;
     for (idx, &line) in raw_lines.iter().enumerate() {
+        if crate::codegen::inline_asm::step_inline_asm_state(line, &mut in_asm1) {
+            slot_cache.clear();
+            prev_mov = None;
+            pass1.push(line.to_string());
+            continue;
+        }
         // Drop redundant unconditional branch to the immediately following label.
         if let Some(tgt) = parse_uncond_branch(line)
             && idx + 1 < raw_lines.len()
@@ -207,8 +202,21 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
 
     let n = pass1.len();
     let mut i = 0usize;
+    let mut in_asm2 = false;
     while i < n {
         let line = &pass1[i];
+        if crate::codegen::inline_asm::step_inline_asm_state(line, &mut in_asm2) {
+            crate::codegen::inline_asm::track_inline_asm_pass2_state(
+                line,
+                &mut zext_bits,
+                &mut sext_bits,
+                &mut known_const,
+            );
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
         let t = line.trim();
 
         // Preserve empty lines and comments without disturbing BB state.
@@ -645,7 +653,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         sat3
     };
     let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
-    crate::schedule::schedule_cortex_m33_loops(&post)
+    let scheduled = crate::schedule::schedule_cortex_m33_loops(&post);
+    crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&scheduled, &inline_asm_blocks)
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {

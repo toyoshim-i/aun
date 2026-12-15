@@ -210,9 +210,14 @@ fn is_reg_dead_in_bb(lines: &[String], start: usize, reg: &str) -> bool {
 /// right after flag-free ALU instructions (#371) when `rT` is dead afterwards.
 pub(crate) fn fold_mov_before_store_and_alu(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
     let n = lines.len();
     let mut i = 0usize;
     while i + 1 < n {
+        if in_asm[i] || in_asm[i + 1] {
+            i += 1;
+            continue;
+        }
         // Skip instructions immediately after an `it*` prefix so we never alter IT blocks.
         if i > 0 && lines[i - 1].trim().starts_with("it") {
             i += 1;
@@ -642,7 +647,13 @@ fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {
     let mut last_lsl: [Option<(usize, u32)>; 13] = [None; 13];
     let mut it_skip = 0usize;
     let mut i = 0usize;
+    let mut in_asm = false;
     while i < n {
+        if crate::codegen::inline_asm::step_inline_asm_state(&lines[i], &mut in_asm) {
+            last_lsl = [None; 13];
+            i += 1;
+            continue;
+        }
         let t = lines[i].trim().to_string();
         if t.is_empty() || t.starts_with("//") {
             i += 1;

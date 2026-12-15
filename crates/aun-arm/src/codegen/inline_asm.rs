@@ -191,12 +191,14 @@ impl Codegen<'_> {
             let sz = type_size(self.program, ty);
             self.emit_load_val(reg, fid, *val, sz, is_signed_ty(ty));
         }
+        let _ = writeln!(self.asm, "    // __AUN_INLINE_ASM_BEGIN__");
         for line in template.lines() {
             let t = line.trim();
             if !t.is_empty() {
                 let _ = writeln!(self.asm, "    {t}");
             }
         }
+        let _ = writeln!(self.asm, "    // __AUN_INLINE_ASM_END__");
         if let Some((reg, dst_v, ty)) = dst {
             let sz = type_size(self.program, ty);
             self.emit_inline_asm_dst(reg, fid, *dst_v, sz);
@@ -233,4 +235,137 @@ impl Codegen<'_> {
             }
         }
     }
+}
+
+pub(crate) const INLINE_ASM_BEGIN_PREFIX: &str = "// __AUN_INLINE_ASM_BEGIN__";
+pub(crate) const INLINE_ASM_END_PREFIX: &str = "// __AUN_INLINE_ASM_END__";
+
+/// Updates an `in_asm` state flag when visiting `line` and returns `true` if `line` is
+/// inside (or delimits) an inline `asm!` block (#633).
+pub(crate) fn step_inline_asm_state(line: &str, in_asm: &mut bool) -> bool {
+    let t = line.trim();
+    if t.starts_with(INLINE_ASM_BEGIN_PREFIX) {
+        *in_asm = true;
+        return true;
+    }
+    if t.starts_with(INLINE_ASM_END_PREFIX) {
+        *in_asm = false;
+        return true;
+    }
+    *in_asm
+}
+
+/// Computes a per-line boolean mask where `true` marks lines inside or delimiting an inline
+/// `asm!` block (#633).
+pub(crate) fn inline_asm_line_mask(lines: &[String]) -> Vec<bool> {
+    let mut mask = vec![false; lines.len()];
+    let mut in_asm = false;
+    for (i, line) in lines.iter().enumerate() {
+        mask[i] = step_inline_asm_state(line, &mut in_asm);
+    }
+    mask
+}
+
+/// Snapshots the verbatim contents of every inline `asm!` block delimited by
+/// `INLINE_ASM_BEGIN_PREFIX` / `INLINE_ASM_END_PREFIX`, tagging each block with a unique ID
+/// so passes can inspect `asm!` read-only (for liveness/extension tracking) without modifying
+/// it, and [`strip_and_restore_inline_asm_blocks`] guarantees byte-exact emission (#633).
+pub(crate) fn snapshot_inline_asm_blocks(asm: &str) -> (String, Vec<String>) {
+    if !asm.contains(INLINE_ASM_BEGIN_PREFIX) {
+        return (asm.to_string(), Vec::new());
+    }
+    let mut tagged = String::with_capacity(asm.len() + 64);
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur_block: Option<(usize, String)> = None;
+
+    for line in asm.lines() {
+        let t = line.trim();
+        if t == INLINE_ASM_BEGIN_PREFIX {
+            let id = blocks.len();
+            cur_block = Some((id, String::new()));
+            let _ = writeln!(tagged, "    {INLINE_ASM_BEGIN_PREFIX} {id}");
+            continue;
+        }
+        if t == INLINE_ASM_END_PREFIX {
+            if let Some((id, body)) = cur_block.take() {
+                blocks.push(body);
+                let _ = writeln!(tagged, "    {INLINE_ASM_END_PREFIX} {id}");
+            }
+            continue;
+        }
+        if let Some((_, body)) = cur_block.as_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+        tagged.push_str(line);
+        tagged.push('\n');
+    }
+    (tagged, blocks)
+}
+
+/// Updates `peephole.rs` Pass 2 register-tracking arrays conservatively for a verbatim inline
+/// `asm!` line (clearing `known_const`/`zext_bits`/`sext_bits`, while preserving known 16-bit
+/// sign-extension from `ssat rD, #16, ...` so compiler-generated `sxth` after `asm!` still
+/// elides cleanly as in #503).
+pub(crate) fn track_inline_asm_pass2_state(
+    line: &str,
+    zext_bits: &mut [u8; 13],
+    sext_bits: &mut [u8; 13],
+    known_const: &mut [Option<u32>; 13],
+) {
+    let t = line.trim();
+    if t.starts_with(INLINE_ASM_BEGIN_PREFIX) || t.starts_with(INLINE_ASM_END_PREFIX) {
+        return;
+    }
+    *known_const = [None; 13];
+    *zext_bits = [32u8; 13];
+    *sext_bits = [32u8; 13];
+    if let Some(rest) = t.strip_prefix("ssat ") {
+        let mut parts = rest.split(',').map(str::trim);
+        if let (Some(rd_s), Some("#16")) = (parts.next(), parts.next())
+            && let Some(r) = arm_gpr_num(rd_s)
+        {
+            sext_bits[r as usize] = 16;
+        }
+    }
+}
+
+/// Strips inline `asm!` delimiter comments (`// __AUN_INLINE_ASM_BEGIN__` / `END__`) after
+/// all peephole/CFG/scheduler passes have completed, asserting in debug/test builds that no
+/// pass modified any instruction inside an `asm!` block (#633).
+pub(crate) fn strip_and_verify_inline_asm_blocks(asm: &str, blocks: &[String]) -> String {
+    if blocks.is_empty() {
+        return asm.to_string();
+    }
+    let mut out = String::with_capacity(asm.len());
+    let mut cur: Option<(usize, String)> = None;
+    for line in asm.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(INLINE_ASM_BEGIN_PREFIX)
+            && let Ok(id) = rest.trim().parse::<usize>()
+        {
+            cur = Some((id, String::new()));
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix(INLINE_ASM_END_PREFIX)
+            && let Ok(id) = rest.trim().parse::<usize>()
+            && let Some((cid, got)) = cur.take()
+            && cid == id
+        {
+            debug_assert_eq!(
+                got, blocks[id],
+                "inline asm block {id} was modified by an ARM peephole/scheduler pass"
+            );
+            out.push_str(&got);
+            continue;
+        }
+        if let Some((_, ref mut body)) = cur {
+            body.push_str(line);
+            body.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }

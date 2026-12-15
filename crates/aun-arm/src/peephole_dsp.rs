@@ -328,10 +328,16 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(String::from).collect();
     // Run up to 3 passes so `movw #mask; and -> ubfx/uxth` feeds `pkhbt`, `tst`, and `uxt` elision.
     for _ in 0..3 {
+        let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
         let mut changed = false;
         while i < lines.len() {
+            if in_asm[i] || (i + 1 < lines.len() && in_asm[i + 1]) {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
             // 1. `movw rTmp, #mask` + `and rD, rN, rTmp` (where mask = 2^w - 1, 1 <= w <= 16)
             //    -> `uxth` (w=16), `uxtb` (w=8), or `ubfx rD, rN, #0, #w` (#298, #301).
             if i + 1 < lines.len()
@@ -783,7 +789,13 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
 fn strip_redundant_uxt_by_bits(lines: Vec<String>) -> Vec<String> {
     let mut max_bits = [32u8; 13];
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut in_asm = false;
     for line in lines {
+        if crate::codegen::inline_asm::step_inline_asm_state(&line, &mut in_asm) {
+            max_bits = [32u8; 13];
+            out.push(line);
+            continue;
+        }
         let t = line.trim();
         if t.is_empty() || t.starts_with('@') || t.starts_with('.') || t.starts_with("//") {
             out.push(line);
@@ -955,10 +967,16 @@ fn parse_mov_rr(line: &str) -> Option<(&str, &str)> {
 /// `mov rA, rB` directly into the immediately following instruction's source operand (#302).
 fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
     for _ in 0..4 {
+        let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
         let mut changed = false;
         while i < lines.len() {
+            if in_asm[i] {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
             if let Some((ra, rb)) = parse_mov_rr(&lines[i]) {
                 if ra == rb {
                     i += 1;
@@ -989,6 +1007,9 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                 let mut forwarded = false;
                 let max_k = (i + 4).min(lines.len());
                 for k in (i + 1)..max_k {
+                    if in_asm[k] {
+                        break;
+                    }
                     let tk = lines[k].trim();
                     if tk.is_empty() || tk.ends_with(':') || tk.starts_with('.') {
                         break;

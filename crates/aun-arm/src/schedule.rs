@@ -867,8 +867,14 @@ fn schedule_function_lines(fn_lines: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(fn_lines.len());
     let mut i = 0usize;
     let mut skip_it = 0usize;
+    let mut in_asm = false;
 
     while i < fn_lines.len() {
+        if crate::codegen::inline_asm::step_inline_asm_state(fn_lines[i], &mut in_asm) {
+            out.push(fn_lines[i].to_string());
+            i += 1;
+            continue;
+        }
         let t = fn_lines[i].trim();
         if skip_it > 0 {
             out.push(fn_lines[i].to_string());

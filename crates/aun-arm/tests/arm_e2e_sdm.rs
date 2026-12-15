@@ -336,3 +336,71 @@ fn arm_e2e_issue632_single_channel_sdm_fills_usat_to_lsl16_shadow() {
     assert_eq!(vm.read32(0x2001_0300) as i32, e1, "ST1[0] mismatch");
     assert_eq!(vm.read32(0x2001_0304) as i32, e2, "ST1[1] mismatch");
 }
+
+#[test]
+fn arm_e2e_issue633_inline_asm_preserves_repeated_lsl_verbatim() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        #[space(SramCode)]
+        #[inline(never)]
+        fn narrow_lsl() {
+            unsafe {
+                asm!(
+                    "lsl r0, r1, #4\nadds r3, r1, r2\nlsl r0, r1, #4\nadds r3, r1, r2\nlsl r0, r1, #4\nadds r3, r1, r2\nlsl r0, r1, #4\nadds r3, r1, r2",
+                    clobbers(r0, r1, r2, r3)
+                );
+            }
+        }
+
+        #[space(SramCode)]
+        #[inline(never)]
+        fn wide_lsl() {
+            unsafe {
+                asm!(
+                    "lsl.w r0, r1, #4\nadds r3, r1, r2\nlsl.w r0, r1, #4\nadds r3, r1, r2\nlsl.w r0, r1, #4\nadds r3, r1, r2\nlsl.w r0, r1, #4\nadds r3, r1, r2",
+                    clobbers(r0, r1, r2, r3)
+                );
+            }
+        }
+
+        pub fn main() {
+            narrow_lsl();
+            wide_lsl();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #633");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #633");
+    let asm = &out.asm_listing;
+
+    let body = |name: &str| -> String {
+        let start = asm.find(&format!("// fn {name}")).expect(name);
+        let rest = &asm[start + 1..];
+        let end = rest.find("// fn ").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let narrow = body("narrow_lsl");
+    let wide = body("wide_lsl");
+    assert_eq!(
+        narrow
+            .matches("    lsl r0, r1, #4\n    adds r3, r1, r2\n")
+            .count(),
+        4,
+        "issue #633: all 4 repeated `lsl r0, r1, #4` + `adds` pairs must be emitted verbatim:\n{narrow}"
+    );
+    assert_eq!(
+        wide.matches("    lsl.w r0, r1, #4\n    adds r3, r1, r2\n")
+            .count(),
+        4,
+        "issue #633: all 4 repeated `lsl.w` pairs must be emitted verbatim:\n{wide}"
+    );
+    assert!(
+        !asm.contains(".aun_inline_asm") && !asm.contains("__AUN_INLINE_ASM_"),
+        "issue #633: internal inline-asm markers must not leak into final listing:\n{asm}"
+    );
+}

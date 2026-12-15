@@ -80,25 +80,15 @@ fn fold_shift_into_sat_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
         return;
     }
     let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
     let mut it_rem = 0usize;
-    let mut in_asm = false;
     let mut off = 0usize;
     while off < len {
+        if in_asm[fn_start + off] {
+            off += 1;
+            continue;
+        }
         let t = lines[fn_start + off].trim();
-        if t.contains("@aun_asm_begin") {
-            in_asm = true;
-            off += 1;
-            continue;
-        }
-        if t.contains("@aun_asm_end") {
-            in_asm = false;
-            off += 1;
-            continue;
-        }
-        if in_asm {
-            off += 1;
-            continue;
-        }
         if let Some((mn, _)) = split_insn(t) {
             if mn.starts_with("it")
                 && mn.len() <= 5
@@ -122,7 +112,8 @@ fn fold_shift_into_sat_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
             let rt = rt.to_string();
             let rn = rn.to_string();
             // Form A: `asr/lsl rT, rN, #k; ssat/usat rD, #bits, rT`
-            if let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[fn_start + n1])
+            if !in_asm[fn_start + n1]
+                && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[fn_start + n1])
                 && sat_rn == rt
                 && (rd == rt || (live_after[n1] & reg_mask(&rt)) == 0)
             {
@@ -133,9 +124,11 @@ fn fold_shift_into_sat_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
                 continue;
             }
             // Form B: `asr/lsl rT, rN, #k; mov rM, rT; ssat/usat rD, #bits, rM`
-            if let Some((rm, mov_src)) = parse_mov_rr(&lines[fn_start + n1])
+            if !in_asm[fn_start + n1]
+                && let Some((rm, mov_src)) = parse_mov_rr(&lines[fn_start + n1])
                 && mov_src == rt
                 && let Some(n2) = next_insn_in_bb(lines, fn_start, n1 + 1, len)
+                && !in_asm[fn_start + n2]
                 && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[fn_start + n2])
                 && sat_rn == rm
                 && (rd == rt || (live_after[n2] & reg_mask(&rt)) == 0)
@@ -182,25 +175,15 @@ fn forward_mov_into_store_cfg(lines: &mut [String], fn_start: usize, fn_end: usi
         return;
     }
     let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
     let mut it_rem = 0usize;
-    let mut in_asm = false;
     let mut off = 0usize;
     while off < len {
+        if in_asm[fn_start + off] {
+            off += 1;
+            continue;
+        }
         let t = lines[fn_start + off].trim();
-        if t.contains("@aun_asm_begin") {
-            in_asm = true;
-            off += 1;
-            continue;
-        }
-        if t.contains("@aun_asm_end") {
-            in_asm = false;
-            off += 1;
-            continue;
-        }
-        if in_asm {
-            off += 1;
-            continue;
-        }
         if let Some((mn, _)) = split_insn(t) {
             if mn.starts_with("it")
                 && mn.len() <= 5
@@ -220,6 +203,7 @@ fn forward_mov_into_store_cfg(lines: &mut [String], fn_start: usize, fn_end: usi
         if let Some((rt, rs)) = parse_mov_rr(&lines[fn_start + off])
             && rt != rs
             && let Some(n1) = next_insn_in_bb(lines, fn_start, off + 1, len)
+            && !in_asm[fn_start + n1]
             && let Some((smn, sval, sbase, smem)) = parse_store_base(&lines[fn_start + n1])
             && sval == rt
             && (all_mentioned_mask(smem) & reg_mask(rt)) == 0
@@ -280,26 +264,16 @@ fn coalesce_alu_mov_across_independent_cfg(lines: &mut [String], fn_start: usize
     }
     for _ in 0..4 {
         let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+        let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
         let mut changed = false;
         let mut it_rem = 0usize;
-        let mut in_asm = false;
         let mut off = 0usize;
         while off < len {
+            if in_asm[fn_start + off] {
+                off += 1;
+                continue;
+            }
             let t = lines[fn_start + off].trim();
-            if t.contains("@aun_asm_begin") {
-                in_asm = true;
-                off += 1;
-                continue;
-            }
-            if t.contains("@aun_asm_end") {
-                in_asm = false;
-                off += 1;
-                continue;
-            }
-            if in_asm {
-                off += 1;
-                continue;
-            }
             if let Some((mn, ops)) = split_insn(t) {
                 if mn.starts_with("it")
                     && mn.len() <= 5
@@ -328,11 +302,11 @@ fn coalesce_alu_mov_across_independent_cfg(lines: &mut [String], fn_start: usize
                     let mut j = off + 1;
                     let mut matched: Option<(usize, String)> = None;
                     while j < len && steps < 16 {
+                        if in_asm[fn_start + j] {
+                            break;
+                        }
                         let jt = lines[fn_start + j].trim();
                         if jt.is_empty() || jt.starts_with("//") {
-                            if jt.contains("@aun_asm_begin") {
-                                break;
-                            }
                             j += 1;
                             continue;
                         }
