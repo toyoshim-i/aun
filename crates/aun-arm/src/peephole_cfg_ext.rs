@@ -1,6 +1,6 @@
 //! Extended CFG-liveness-backed ARM Thumb-2 post-DSP optimizations (#628, #630).
 
-use crate::peephole_cfg::{compute_fn_liveness, reg_mask, split_insn};
+use crate::peephole_cfg::{all_mentioned_mask, compute_fn_liveness, reg_mask, split_insn};
 
 fn is_arm_reg(r: &str) -> bool {
     reg_mask(r) != 0
@@ -151,8 +151,92 @@ fn fold_shift_into_sat_cfg(lines: &mut [String], fn_start: usize, fn_end: usize)
     }
 }
 
+fn store_has_writeback(mem: &str) -> bool {
+    mem.ends_with('!') || mem.contains("],")
+}
+
+fn parse_store_base(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let (mn, ops) = split_insn(line)?;
+    if !matches!(mn, "str" | "strh" | "strb") {
+        return None;
+    }
+    let (val_r, mem) = ops.split_once(',')?;
+    let val_r = val_r.trim();
+    let mem = mem.trim();
+    if !is_arm_reg(val_r) || !mem.starts_with('[') {
+        return None;
+    }
+    let inner = mem.strip_prefix('[')?.split(']').next()?;
+    let base_r = inner.split(',').next()?.trim();
+    Some((mn, val_r, base_r, mem))
+}
+
+/// #629: Forward `mov rT, rS` into an immediately following `str`/`strh`/`strb rT, [rBase...]`
+/// using exact CFG liveness when `rT` dies after the store, does not appear in the addressing
+/// operand, and forwarding `rS` does not trigger ARM UNPREDICTABLE writeback (`Rt == Rn`).
+fn forward_mov_into_store_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut it_rem = 0usize;
+    let mut in_asm = false;
+    let mut off = 0usize;
+    while off < len {
+        let t = lines[fn_start + off].trim();
+        if t.contains("@aun_asm_begin") {
+            in_asm = true;
+            off += 1;
+            continue;
+        }
+        if t.contains("@aun_asm_end") {
+            in_asm = false;
+            off += 1;
+            continue;
+        }
+        if in_asm {
+            off += 1;
+            continue;
+        }
+        if let Some((mn, _)) = split_insn(t) {
+            if mn.starts_with("it")
+                && mn.len() <= 5
+                && mn[2..].bytes().all(|b| b == b't' || b == b'e')
+            {
+                it_rem = mn.len() - 1;
+                off += 1;
+                continue;
+            }
+            if it_rem > 0 {
+                it_rem -= 1;
+                off += 1;
+                continue;
+            }
+        }
+
+        if let Some((rt, rs)) = parse_mov_rr(&lines[fn_start + off])
+            && rt != rs
+            && let Some(n1) = next_insn_in_bb(lines, fn_start, off + 1, len)
+            && let Some((smn, sval, sbase, smem)) = parse_store_base(&lines[fn_start + n1])
+            && sval == rt
+            && (all_mentioned_mask(smem) & reg_mask(rt)) == 0
+            && !(store_has_writeback(smem) && sbase == rs)
+            && (live_after[n1] & reg_mask(rt)) == 0
+        {
+            let new_store = format!("    {smn} {rs}, {smem}");
+            lines[fn_start + off].clear();
+            lines[fn_start + n1] = new_store;
+            off = n1 + 1;
+            continue;
+        }
+        off += 1;
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
+    forward_mov_into_store_cfg(lines, fn_start, fn_end);
 }
 
 #[cfg(test)]
@@ -235,6 +319,75 @@ alias:
             got_alias.contains("    ssat r8, #16, r8, asr #8")
                 && !got_alias.contains("asr r8, r8, #8"),
             "issue #628: in-place aliasing ssat must fold:\n{got_alias}"
+        );
+    }
+
+    #[test]
+    fn issue629_forwards_usat_mov_into_strh_and_guards_writeback_and_address_regs() {
+        // Exact SDM sequence from #629:
+        let sdm = "\
+// fn sdm [r9_vals: 0..0] [ret_live: 0x0]
+__bb6:
+    add r12, r2, #32768
+    usat r12, #7, r12, asr #16
+    mov r11, r12
+    strh r11, [r4, #4]
+    sub r11, r2, r12, lsl #16
+    add r2, r5, r11, lsl #1
+    bx lr
+";
+        let got = run_ext(sdm);
+        assert!(
+            got.contains("    usat r12, #7, r12, asr #16\n    strh r12, [r4, #4]\n    sub r11, r2, r12, lsl #16")
+                && !got.contains("mov r11, r12"),
+            "issue #629: expected mov r11, r12 forwarded into strh r12, [r4, #4]:\n{got}"
+        );
+        crate::asm::assemble_arm(&got, 0x1000_0000, 0x2008_1000, None, None)
+            .expect("strh r12, [r4, #4] must assemble cleanly");
+
+        // Soundness: writeback aliasing (`mov r11, r4; strh r11, [r4], #2`) MUST NOT fold to UNPREDICTABLE `strh r4, [r4], #2`.
+        let wb_alias = "\
+// fn wb [r9_vals: 0..0] [ret_live: 0x0]
+wb:
+    mov r11, r4
+    strh r11, [r4], #2
+    mov r11, #0
+    bx lr
+";
+        let got_wb = run_ext(wb_alias);
+        assert!(
+            got_wb.contains("    mov r11, r4\n    strh r11, [r4], #2"),
+            "issue #629 soundness: writeback Rt == Rn must not be produced:\n{got_wb}"
+        );
+
+        // Soundness: addressing operand using `r11` (`strh r11, [r4, r11]`) MUST NOT drop `mov r11, r12`.
+        let addr_use = "\
+// fn addr [r9_vals: 0..0] [ret_live: 0x0]
+addr:
+    mov r11, r12
+    strh r11, [r4, r11]
+    mov r11, #0
+    bx lr
+";
+        let got_addr = run_ext(addr_use);
+        assert!(
+            got_addr.contains("    mov r11, r12\n    strh r11, [r4, r11]"),
+            "issue #629 soundness: store address mentioning r11 must keep mov:\n{got_addr}"
+        );
+
+        // Soundness: if `r11` is live after store, MUST NOT drop `mov r11, r12`.
+        let live_rt = "\
+// fn live [r9_vals: 0..0] [ret_live: 0x1]
+live:
+    mov r11, r12
+    strh r11, [r4, #4]
+    mov r0, r11
+    bx lr
+";
+        let got_live = run_ext(live_rt);
+        assert!(
+            got_live.contains("    mov r11, r12\n    strh r11, [r4, #4]"),
+            "issue #629 soundness: live r11 must keep mov:\n{got_live}"
         );
     }
 }

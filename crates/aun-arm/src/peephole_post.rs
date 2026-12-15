@@ -23,6 +23,10 @@ fn parse_mov_rr(line: &str) -> Option<(&str, &str)> {
     (is_gp_reg(rd) && is_gp_reg(rs)).then_some((rd, rs))
 }
 
+fn store_has_writeback(mem: &str) -> bool {
+    mem.ends_with('!') || mem.contains("],")
+}
+
 /// Parses `str|strh|strb rVal, [rBase...]` (not IT-predicated), returning `(mn, val_reg, base_reg, mem_rest)`.
 fn parse_store_base(line: &str) -> Option<(&str, &str, &str, &str)> {
     let t = line.trim();
@@ -214,16 +218,17 @@ pub(crate) fn fold_mov_before_store_and_alu(asm: &str) -> String {
             i += 1;
             continue;
         }
-        // Pattern 1 (#370): `mov rT, rS; str/strh/strb rT, [base, #off]` -> `str* rS, [base, #off]`
+        // Pattern 1 (#370, #629): `mov rT, rS; str/strh/strb rT, [base, ...]` -> `str* rS, [base, ...]`
+        // Works for any GP `rT` when `rT` dies right after the store and does not appear in the
+        // addressing mode, guarding against ARM UNPREDICTABLE `Rt == Rn` with writeback.
         if let Some((rt, rs)) = parse_mov_rr(&lines[i])
-            && is_scratch_temp(rt)
             && rt != rs
             && let Some((smn, sval, sbase, smem)) = parse_store_base(&lines[i + 1])
             && sval == rt
             && !mentions_reg(smem, rt)
+            && !(store_has_writeback(smem) && sbase == rs)
             && is_reg_dead_in_bb(&lines, i + 2, rt)
         {
-            let _ = sbase;
             let new_store = format!("    {smn} {rs}, {smem}");
             lines[i].clear();
             lines[i + 1] = new_store;
