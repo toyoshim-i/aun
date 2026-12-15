@@ -2039,3 +2039,59 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
         ovl.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue597_no_dead_push_pop_and_clean_sequential_hl_walk() {
+    let src = r#"
+        target test597 : z80 {
+            space MainRam : flat @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+        }
+        static mut A: [u8; 3] = [10u8, 0u8, 5u8];
+        #[inline(never)]
+        pub fn s5a_dec3(a: &mut [u8; 3]) {
+            a[0] = a[0] -| 1u8;
+            a[1] = a[1] -| 1u8;
+            a[2] = a[2] -| 1u8;
+        }
+        pub fn main() -> u8 {
+            s5a_dec3(&mut A);
+            A[0] +% A[1] +% A[2]
+        }
+    "#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #597");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #597");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "s5a_dec3:")
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("s5a_dec3_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("push") && !body.contains("pop") && !body.contains("__aun_ram"),
+            "issue #597 ({goal:?}): s5a_dec3 must walk (hl) with inc hl without push/pop or RAM traffic:\n{body}"
+        );
+        assert_eq!(
+            body.matches("inc hl").count(),
+            2,
+            "issue #597 ({goal:?}): expected exactly 2 inc hl steps in 3-element walk:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init_addr) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init_addr, 0, 50_000);
+        }
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 13,
+            "issue #597 ({goal:?}) runtime mismatch (expected 9+0+4=13):\n{body}"
+        );
+    }
+}

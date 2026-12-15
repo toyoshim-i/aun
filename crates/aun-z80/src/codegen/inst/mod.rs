@@ -118,12 +118,16 @@ impl<'a> EmitCtx<'a> {
                 | IrInst::Cast { .. }
                 | IrInst::Assert { .. }
         );
+        // 8-bit `BinOp`/`UnOp` instructions rarely touch `HL`; keep `hl_ptr`/`hl_val` across
+        // emission and invalidate afterward only if any emitted instruction actually writes
+        // `H`/`L` (or `B`/`C` when tracking `HlBase::BcReg`) (#597).
+        let check_hl_after = matches!(inst, IrInst::BinOp { .. } | IrInst::UnOp { .. });
         let prev_a_val = self.last_a_val;
         let asm_len_before = self.asm.len();
         if !matches!(inst, IrInst::ExternCall { .. }) {
             self.last_a_val = None;
         }
-        if !preserves_hl {
+        if !preserves_hl && !check_hl_after {
             self.clear_hl_tracking();
         }
 
@@ -266,6 +270,51 @@ impl<'a> EmitCtx<'a> {
             }
             IrInst::Select { .. } => {
                 return Err("unexpected Select in Z80 codegen".to_string());
+            }
+        }
+        if check_hl_after && (self.hl_ptr.is_some() || self.hl_val.is_some()) {
+            use crate::lir::{LirInst, LirItem, RegSet};
+            let hl_bits = RegSet::r16(Reg16::HL);
+            let bc_bits = RegSet::r16(Reg16::BC);
+            let mut hl_clobbered = false;
+            let mut bc_clobbered = false;
+            for line in &self.asm.lines()[asm_len_before..] {
+                if line.inline_asm || line.annotations.barrier || line.annotations.region.is_some()
+                {
+                    hl_clobbered = true;
+                    break;
+                }
+                match &line.item {
+                    LirItem::Comment(_) | LirItem::Blank | LirItem::Label(_) => {}
+                    LirItem::Inst(li) => {
+                        let eff = li.effects();
+                        if eff.unknown
+                            || matches!(
+                                li,
+                                LirInst::Call { .. }
+                                    | LirInst::Ret(_)
+                                    | LirInst::Reti
+                                    | LirInst::Retn
+                            )
+                            || eff.writes.intersects(hl_bits)
+                        {
+                            hl_clobbered = true;
+                            break;
+                        }
+                        if eff.writes.intersects(bc_bits) {
+                            bc_clobbered = true;
+                        }
+                    }
+                    _ => {
+                        hl_clobbered = true;
+                        break;
+                    }
+                }
+            }
+            if hl_clobbered {
+                self.clear_hl_tracking();
+            } else if bc_clobbered && matches!(self.hl_ptr, Some((HlBase::BcReg, _))) {
+                self.hl_ptr = None;
             }
         }
         if self.asm.len() == asm_len_before && self.last_a_val.is_none() {

@@ -66,6 +66,42 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
                 i += 1;
                 continue;
             }
+            // Eliminate adjacent no-op `push rr; pop rr` pairs (e.g. `push af; pop af` left behind
+            // after dead-store elimination removes an intervening instruction, #597).
+            if lines[i].annotations.region.is_none()
+                && let LirItem::Inst(LirInst::Push(r_push)) = lines[i].item
+            {
+                let mut j = i + 1;
+                while j < n {
+                    if deleted[j] {
+                        j += 1;
+                        continue;
+                    }
+                    if lines[j].inline_asm
+                        || lines[j].annotations.barrier
+                        || lines[j].annotations.region.is_some()
+                    {
+                        break;
+                    }
+                    match lines[j].item {
+                        LirItem::Comment(_) | LirItem::Blank => {
+                            j += 1;
+                        }
+                        LirItem::Inst(LirInst::Pop(r_pop)) if r_pop == r_push => {
+                            deleted[i] = true;
+                            deleted[j] = true;
+                            pass_changed = true;
+                            any_changed = true;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if deleted[i] {
+                    i += 1;
+                    continue;
+                }
+            }
             let reg = match lines[i].item {
                 LirItem::Inst(LirInst::Pop(r @ (Reg16::BC | Reg16::DE))) => r,
                 _ => {
@@ -2211,5 +2247,56 @@ foo:
         ));
         let (_, changed) = coalesce_pop_push_pairs(&buf);
         assert!(!changed, "must not coalesce across unbalanced push de");
+    }
+
+    #[test]
+    fn issue597_eliminates_adjacent_noop_push_pop_pairs() {
+        use super::{LineBuffer, LirLine, coalesce_pop_push_pairs};
+
+        let pos = "\
+foo:
+    ld a, (hl)
+    push bc
+    push af
+    pop af
+    pop bc
+    sub 0x01
+    ret
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &pos.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (out, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(changed);
+        let text = LirLine::into_legacy_lines(out.to_vec()).join("\n");
+        assert!(
+            !text.contains("push") && !text.contains("pop"),
+            "adjacent nested push/pop pairs must be eliminated:\n{text}"
+        );
+
+        let neg_mismatch = "\
+foo:
+    push hl
+    pop de
+    ret
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &neg_mismatch.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(!changed, "mismatched push hl; pop de must not be dropped");
+
+        let neg_label = "\
+foo:
+    push af
+mid:
+    pop af
+    ret
+";
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &neg_label.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert!(!changed, "must not drop push/pop across a label");
     }
 }
