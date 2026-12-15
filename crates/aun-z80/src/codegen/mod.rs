@@ -472,11 +472,14 @@ impl<'a> EmitCtx<'a> {
         if let Some(&c) = self.const_vals.get(&v) {
             return c as u16;
         }
-        self.possible_bits
-            .get(&v)
-            .copied()
-            .or_else(|| self.fn_possible_bits.get(&v).copied())
-            .unwrap_or(0xFFFF)
+        match (
+            self.possible_bits.get(&v).copied(),
+            self.fn_possible_bits.get(&v).copied(),
+        ) {
+            (Some(a), Some(b)) => a & b,
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0xFFFF,
+        }
     }
 
     pub(super) fn iy_target_matches(&self, dst: ValueId) -> bool {

@@ -14,7 +14,7 @@ use crate::regalloc::{
 use aun_ir::*;
 use std::collections::HashMap;
 
-pub(super) use aun_ir::known_bits::{eval_inst_possible_bits, type_possible_mask};
+pub(super) use aun_ir::known_bits::{eval_inst_possible_bits, mask_up_to, type_possible_mask};
 
 impl<'a> EmitCtx<'a> {
     pub(super) fn clear_hl_tracking(&mut self) {
@@ -73,7 +73,13 @@ impl<'a> EmitCtx<'a> {
             |v| self.const_vals.get(&v).copied(),
             |v| self.possible_bits(v),
             |slot, ty| {
-                let mask = type_possible_mask(self.program, ty)?;
+                let mut mask = type_possible_mask(self.program, ty)?;
+                if let Some(&(lo, hi)) = self.program.local_ranges.get(&(self.func.id, slot))
+                    && lo >= 0
+                    && hi <= 0xFFFF
+                {
+                    mask &= mask_up_to(hi as u16);
+                }
                 if let Some(&b) = self.local_possible_bits.get(&slot) {
                     Some(b & mask)
                 } else if let Some(&b) = self.fn_slot_possible_bits.get(&slot) {

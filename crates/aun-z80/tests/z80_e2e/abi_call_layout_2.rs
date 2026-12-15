@@ -2120,3 +2120,90 @@ _update_reticle_slot:
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue606_ranged_u8_widened_to_u16_avoids_mul16() {
+    let src = r#"
+#[inline(never)]
+pub fn s5b_tele_lerp_pair(p0: u8, p1: u8, k: u8 in 0..=7) -> u16 {
+    let neg: bool = p1 < p0;
+    let diff: u16 = (if neg { p0 -% p1 } else { p1 -% p0 }) as u16;
+    let prod0: u16 = diff *% (k as u16);
+    let q: u16 = prod0 >> 3u16;
+    if neg {
+        (p0 as u16) -% q
+    } else {
+        (p0 as u16) +% q
+    }
+}
+
+#[inline(never)]
+pub fn mul_u16_by_ranged_u8_15(x: u16, k: u8 in 0..=15) -> u16 {
+    x *% (k as u16)
+}
+
+pub fn main() -> u8 {
+    let mut k: u8 in 0..=7 = 0u8;
+    loop {
+        let a = s5b_tele_lerp_pair(20u8, 180u8, k);
+        let exp_a: u16 = 20u16 +% ((160u16 *% (k as u16)) >> 3u16);
+        if a != exp_a {
+            return 1u8;
+        }
+        let b = s5b_tele_lerp_pair(220u8, 60u8, k);
+        let exp_b: u16 = 220u16 -% ((160u16 *% (k as u16)) >> 3u16);
+        if b != exp_b {
+            return 2u8;
+        }
+        if k == 7u8 {
+            break;
+        }
+        k = (k +% 1u8) as| u8 in 0..=7;
+    }
+    if mul_u16_by_ranged_u8_15(1234u16, 13u8) != 16042u16 {
+        return 3u8;
+    }
+    if mul_u16_by_ranged_u8_15(1234u16, 0u8) != 0u16 {
+        return 4u8;
+    }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #606");
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #606");
+        let fn_body = |name: &str| {
+            out.asm_listing
+                .lines()
+                .skip_while(|l| l.trim() != format!("{name}:"))
+                .skip(1)
+                .take_while(|l| {
+                    !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let b1 = fn_body("s5b_tele_lerp_pair");
+        let b2 = fn_body("mul_u16_by_ranged_u8_15");
+        assert!(
+            !b1.contains("__aun_mul16"),
+            "issue #606 ({goal:?}): s5b_tele_lerp_pair must avoid __aun_mul16:\n{b1}"
+        );
+        assert!(
+            !b2.contains("__aun_mul16"),
+            "issue #606 ({goal:?}): mul_u16_by_ranged_u8_15 must avoid __aun_mul16:\n{b2}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #606 ({goal:?}) runtime failed at check {}",
+            cpu.a
+        );
+    }
+}

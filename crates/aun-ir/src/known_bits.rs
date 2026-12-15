@@ -212,6 +212,19 @@ pub fn eval_inst_possible_bits(
                 Some(acc & mask)
             }
         }
+        IrInst::Select {
+            ty,
+            true_val,
+            false_val,
+            ..
+        } => {
+            if *ty == IrType::Bool {
+                Some(1)
+            } else {
+                let mask = type_possible_mask(program, ty)?;
+                Some((get_bits(*true_val) | get_bits(*false_val)) & mask)
+            }
+        }
         IrInst::LoadPtr { ty, .. } | IrInst::UnOp { ty, .. } => type_possible_mask(program, ty),
         IrInst::FixedInt {
             base, frac_bits, ..
