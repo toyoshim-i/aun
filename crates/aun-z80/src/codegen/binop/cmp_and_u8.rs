@@ -455,6 +455,15 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
                     }
                     (IrBinOp::Shl, 1..=7) => emit_shift_a_left_const(self.asm, k),
+                    (IrBinOp::Shr, 2..=3) if !signed => {
+                        // #590: `rrca` x k + `and (0xFF >> k)` is faster for k=2 (4 B / 15 T vs
+                        // 4 B / 16 T) and both smaller and faster for k=3 (5 B / 19 T vs
+                        // 6 B / 24 T), also avoiding Size-mode 6 B micro-outlining.
+                        for _ in 0..k {
+                            emit_inst!(self.asm, Rrca).unwrap();
+                        }
+                        emit_inst!(self.asm, And, b::arg(&(0xFFu8 >> k))).unwrap();
+                    }
                     (IrBinOp::Shr, 1..=3) => {
                         for _ in 0..k {
                             if signed {

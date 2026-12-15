@@ -2428,3 +2428,49 @@ _update_reticle_slot:
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue590_u8_shr2_shr3_use_rrca_and() {
+    let src = r#"
+#[inline(never)] pub fn shr2(x: u8) -> u8 { x >> 2u8 }
+#[inline(never)] pub fn shr3(x: u8) -> u8 { x >> 3u8 }
+#[inline(never)] pub fn shr3_s(x: i8) -> i8 { x >> 3i8 }
+pub fn main() -> u8 {
+    for i in 0u16..256u16 {
+        let x: u8 = i as u8;
+        if shr2(x) != (i >> 2u16) as u8 { return 1u8; }
+        if shr3(x) != (i >> 3u16) as u8 { return 2u8; }
+    }
+    if shr3_s(-16i8) != -2i8 || shr3_s(24i8) != 3i8 { return 3u8; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #590");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let cfg = aun_ir::opt::OptConfig::z80();
+    aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #590");
+    assert!(
+        out.asm_listing.contains("rrca") && out.asm_listing.contains("and 0x1F"),
+        "issue #590: u8 >> 3 should use rrca x3 + and 0x1F:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("and 0x3F"),
+        "issue #590: u8 >> 2 should use rrca x2 + and 0x3F:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("srl a"),
+        "issue #590: unsigned u8 >> 2/3 must not emit srl a:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #590 Z80 runtime failed at check {}", cpu.a);
+}

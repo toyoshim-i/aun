@@ -1486,6 +1486,12 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Rlca).unwrap();
                                 emit_inst!(self.asm, And, b::imm(1)).unwrap();
                             }
+                        } else if !signed && matches!(shift_k, 10 | 11) {
+                            let sh = shift_k - 8;
+                            for _ in 0..sh {
+                                emit_inst!(self.asm, Rrca).unwrap();
+                            }
+                            emit_inst!(self.asm, And, b::arg(&(0xFFu8 >> sh))).unwrap();
                         } else {
                             for _ in 0..(shift_k - 8) {
                                 if signed {
