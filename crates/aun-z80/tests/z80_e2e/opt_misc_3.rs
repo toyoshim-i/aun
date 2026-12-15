@@ -422,3 +422,88 @@ fn z80_e2e_issue622_defer_a_call_arg_avoids_push_pop_af() {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(&cpu.ram[0xC110..0xC113], &[5, 40, 60]);
 }
+
+#[test]
+fn z80_e2e_issue623_walks_consecutive_ram_arg_loads_via_hl() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        static mut OUT: [u8; 4] @ 0xC100;
+        static mut SEED: [u8; 4] @ 0xC110;
+
+        #[inline(never)]
+        fn clobber_all() {
+            OUT[3] = OUT[3] +% 1u8;
+            if OUT[3] == 99u8 {
+                SEED[0] = 0u8;
+                SEED[1] = 0u8;
+                SEED[2] = 0u8;
+                SEED[3] = 0u8;
+            }
+        }
+
+        extern "asm" {
+            fn take_bcde(b: u8 in b, c: u8 in c, d: u8 in d, e: u8 in e) clobbers(a, f, b, c, d, e, h, l);
+        }
+
+        #[inline(never)]
+        fn dispatch_four(p0: u8, p1: u8, p2: u8, p3: u8, p4: u8, p5: u8) {
+            let x0: u8 = p0 +% 1u8;
+            let x1: u8 = p1 +% 2u8;
+            let x2: u8 = p2 +% 3u8;
+            let x3: u8 = p3 +% 4u8;
+            take_bcde(x0, x1, x2, x3);
+            if OUT[0] != 0u8 {
+                clobber_all();
+                take_bcde(x0, x1, x2, x3);
+                take_bcde(p4, p5, x0, x1);
+            }
+            OUT[0] = p4 +% p5 +% x2 +% x3;
+        }
+
+        pub fn main() {
+            SEED[0] = 10u8;
+            SEED[1] = 20u8;
+            SEED[2] = 30u8;
+            SEED[3] = 40u8;
+            dispatch_four(SEED[0], SEED[1], SEED[2], SEED[3], 5u8, 6u8);
+        }
+    "#;
+    let ext_asm = r#"
+take_bcde:
+    ld a, b
+    ld (0xC100), a
+    ld a, c
+    ld (0xC101), a
+    ld a, d
+    ld (0xC102), a
+    ld a, e
+    add a, 1
+    ld (0xC103), a
+    ret
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #623");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
+        .expect("z80 #623");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("dispatch_four:").expect("dispatch_four");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    assert!(
+        body.contains("ld b, (hl)") || body.contains("ld c, (hl)") || body.contains("ld d, (hl)"),
+        "issue #623: expected HL walk (ld r, (hl)) for 4 nearby __aun_ram arg loads:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(&cpu.ram[0xC100..0xC104], &[88, 6, 11, 23]);
+}
