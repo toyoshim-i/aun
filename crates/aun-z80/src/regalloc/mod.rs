@@ -1066,13 +1066,28 @@ pub fn allocate_fn_regs_full(
                     func: cid, args, ..
                 } => {
                     if args.len() >= 2 {
-                        // Call lowering loads arg 1 into E/DE before args 0, 2, and IX-arg.
+                        let callee = &program.functions[*cid as usize];
+                        let p0_sz = callee
+                            .locals
+                            .first()
+                            .map(|p| program.type_size(&p.ty))
+                            .unwrap_or(0);
+                        let p1_sz = callee
+                            .locals
+                            .get(1)
+                            .map(|p| program.type_size(&p.ty))
+                            .unwrap_or(0);
+                        // Call lowering loads arg 1 into `E` (1B) or `DE` (2B) before args 0, 2,
+                        // and `IX`-arg; only 2-byte arg 1 (or 4-byte arg 0 in `HLDE`) clobbers `D` (#627).
+                        let arg1_clobbers_d = p1_sz >= 2 || p0_sz == 4;
                         for (i, &arg) in args.iter().enumerate() {
                             if i != 1
                                 && let Some(&s) = val_slot.get(&arg)
                                 && s < n_slots
                             {
-                                blocked_d[s] = true;
+                                if arg1_clobbers_d {
+                                    blocked_d[s] = true;
+                                }
                                 blocked_e[s] = true;
                             }
                         }
@@ -1782,6 +1797,23 @@ pub fn allocate_fn_regs_full(
         live_de: usize,
         score: isize,
     }
+    let incoming_param_reg = |s: usize| -> Option<RegLoc> {
+        if s >= func.param_count || s >= func.locals.len() {
+            return None;
+        }
+        if program.type_size(&func.locals[s].ty) != 1 {
+            return None;
+        }
+        if s == 1 && reg_p1 {
+            Some(RegLoc::E)
+        } else if s == 2 && reg_p2 {
+            Some(RegLoc::C)
+        } else {
+            extra_reg_params
+                .iter()
+                .find_map(|&(p, reg)| (p == s).then_some(reg))
+        }
+    };
     let speed_goal = program.fn_opt_goal(func.id) == OptGoal::Speed;
     let is_profitable = |s: usize, u: usize, lc: usize, wlc: usize| {
         if lc == 0 {
@@ -1805,6 +1837,15 @@ pub fn allocate_fn_regs_full(
         } else {
             false
         }
+    };
+    // #627: A 1-byte param arriving in `E`/`C`/`B`/`D` already occupies that register in
+    // `fn_clobbers`; keeping it in its exact incoming register when `lc == 0` saves the 4B
+    // prologue spill (`ld a, r; ld (slot), a`) plus the 3-4B reload even for a single use!
+    let is_profitable_for_reg = |s: usize, target_reg: RegLoc, u: usize, lc: usize, wlc: usize| {
+        if lc == 0 && u >= 1 && incoming_param_reg(s) == Some(target_reg) {
+            return true;
+        }
+        is_profitable(s, u, lc, wlc)
     };
     let mut cands: Vec<Cand> = Vec::new();
     for (s, local) in func.locals.iter().enumerate() {
@@ -1840,19 +1881,27 @@ pub fn allocate_fn_regs_full(
                     }
                 };
                 consider(
-                    can_use_c && !blocked_c[s] && is_profitable(s, u, lc, w_live_c[s]),
+                    can_use_c
+                        && !blocked_c[s]
+                        && is_profitable_for_reg(s, RegLoc::C, u, lc, w_live_c[s]),
                     w_live_c[s],
                 );
                 consider(
-                    can_use_b && !blocked_b[s] && is_profitable(s, u, lb, w_live_b[s]),
+                    can_use_b
+                        && !blocked_b[s]
+                        && is_profitable_for_reg(s, RegLoc::B, u, lb, w_live_b[s]),
                     w_live_b[s],
                 );
                 consider(
-                    can_use_e && !blocked_e[s] && is_profitable(s, u, le, w_live_e[s]),
+                    can_use_e
+                        && !blocked_e[s]
+                        && is_profitable_for_reg(s, RegLoc::E, u, le, w_live_e[s]),
                     w_live_e[s],
                 );
                 consider(
-                    can_use_d && !blocked_d[s] && is_profitable(s, u, ld, w_live_d[s]),
+                    can_use_d
+                        && !blocked_d[s]
+                        && is_profitable_for_reg(s, RegLoc::D, u, ld, w_live_d[s]),
                     w_live_d[s],
                 );
                 best
@@ -1886,6 +1935,19 @@ pub fn allocate_fn_regs_full(
         };
         if let Some(w_min_calls) = w_min_calls_opt {
             let mut score = (w_uses[s] as isize) * 2 - (w_min_calls as isize) * 2;
+            if let Some(in_reg) = incoming_param_reg(s) {
+                let in_free = match in_reg {
+                    RegLoc::B => can_use_b && !blocked_b[s] && lb == 0,
+                    RegLoc::C => can_use_c && !blocked_c[s] && lc == 0,
+                    RegLoc::D => can_use_d && !blocked_d[s] && ld == 0,
+                    RegLoc::E => can_use_e && !blocked_e[s] && le == 0,
+                    _ => false,
+                };
+                if in_free {
+                    // Reflects avoiding the 4-byte entry spill + 3-byte reload (#627).
+                    score += 6;
+                }
+            }
             if countdown_slots.contains(&sid) {
                 // Countdown latch counters (`djnz` / `dec r; jp nz` / `dec bc`) save instructions
                 // and cycles on every loop back-edge and should beat generic RAM-slot spills.
@@ -1927,44 +1989,48 @@ pub fn allocate_fn_regs_full(
     let pick_u8_reg = |c: &Cand, used: RegMask| -> Option<RegLoc> {
         let s = c.slot as usize;
         let is_countdown = countdown_slots.contains(&c.slot);
-        let is_p1 = reg_p1 && s == 1;
+        let in_reg = incoming_param_reg(s);
         // Evaluate candidates in tie-break priority order; strictly lower `live_*` wins.
         let order: [(RegLoc, bool, usize, u8); 4] = [
             (
                 RegLoc::B,
                 can_use_b
                     && !blocked_b[s]
-                    && is_profitable(s, c.uses, c.live_b, w_live_b[s])
+                    && is_profitable_for_reg(s, RegLoc::B, c.uses, c.live_b, w_live_b[s])
                     && !used.intersects(RegMask::B),
                 w_live_b[s],
-                if is_countdown { 0 } else { 2 },
+                if is_countdown || in_reg == Some(RegLoc::B) {
+                    0
+                } else {
+                    2
+                },
             ),
             (
                 RegLoc::C,
                 can_use_c
                     && !blocked_c[s]
-                    && is_profitable(s, c.uses, c.live_c, w_live_c[s])
+                    && is_profitable_for_reg(s, RegLoc::C, c.uses, c.live_c, w_live_c[s])
                     && !used.intersects(RegMask::C),
                 w_live_c[s],
-                1,
+                if in_reg == Some(RegLoc::C) { 0 } else { 1 },
             ),
             (
                 RegLoc::E,
                 can_use_e
                     && !blocked_e[s]
-                    && is_profitable(s, c.uses, c.live_e, w_live_e[s])
+                    && is_profitable_for_reg(s, RegLoc::E, c.uses, c.live_e, w_live_e[s])
                     && !used.intersects(RegMask::E),
                 w_live_e[s],
-                if is_p1 { 0 } else { 3 },
+                if in_reg == Some(RegLoc::E) { 0 } else { 3 },
             ),
             (
                 RegLoc::D,
                 can_use_d
                     && !blocked_d[s]
-                    && is_profitable(s, c.uses, c.live_d, w_live_d[s])
+                    && is_profitable_for_reg(s, RegLoc::D, c.uses, c.live_d, w_live_d[s])
                     && !used.intersects(RegMask::D),
                 w_live_d[s],
-                4,
+                if in_reg == Some(RegLoc::D) { 0 } else { 4 },
             ),
         ];
         order
@@ -2000,22 +2066,46 @@ pub fn allocate_fn_regs_full(
                                 RegLoc::B => {
                                     can_use_b
                                         && !blocked_b[ns]
-                                        && is_profitable(ns, nc.uses, nc.live_b, w_live_b[ns])
+                                        && is_profitable_for_reg(
+                                            ns,
+                                            RegLoc::B,
+                                            nc.uses,
+                                            nc.live_b,
+                                            w_live_b[ns],
+                                        )
                                 }
                                 RegLoc::C => {
                                     can_use_c
                                         && !blocked_c[ns]
-                                        && is_profitable(ns, nc.uses, nc.live_c, w_live_c[ns])
+                                        && is_profitable_for_reg(
+                                            ns,
+                                            RegLoc::C,
+                                            nc.uses,
+                                            nc.live_c,
+                                            w_live_c[ns],
+                                        )
                                 }
                                 RegLoc::D => {
                                     can_use_d
                                         && !blocked_d[ns]
-                                        && is_profitable(ns, nc.uses, nc.live_d, w_live_d[ns])
+                                        && is_profitable_for_reg(
+                                            ns,
+                                            RegLoc::D,
+                                            nc.uses,
+                                            nc.live_d,
+                                            w_live_d[ns],
+                                        )
                                 }
                                 RegLoc::E => {
                                     can_use_e
                                         && !blocked_e[ns]
-                                        && is_profitable(ns, nc.uses, nc.live_e, w_live_e[ns])
+                                        && is_profitable_for_reg(
+                                            ns,
+                                            RegLoc::E,
+                                            nc.uses,
+                                            nc.live_e,
+                                            w_live_e[ns],
+                                        )
                                 }
                                 _ => false,
                             };

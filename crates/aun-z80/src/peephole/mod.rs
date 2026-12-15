@@ -244,8 +244,8 @@ fn optimize_lines(
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
         let (next3b, changed3b2) = opt_wave::sink_a_past_push_pop_af(&next3b);
-        let (next3b, changed3b3) =
-            opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&next3b, no_bc_fns);
+        let (next3b, changed3b4) =
+            opt_wave_ext::sink_entry_param_spills_past_early_return(&next3b, fn_private_ranges);
         let (next3c, changed3c) = if fn_private_ranges.is_empty() {
             (next3b, false)
         } else {
@@ -283,7 +283,7 @@ fn optimize_lines(
             && !changed3
             && !changed3b
             && !changed3b2
-            && !changed3b3
+            && !changed3b4
             && !changed3c
             && !changed3d
             && !changed4
@@ -318,6 +318,7 @@ fn optimize_lines(
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
+    let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
     let mut out = lines.into_vec();

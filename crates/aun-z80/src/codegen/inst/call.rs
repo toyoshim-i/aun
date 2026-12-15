@@ -302,13 +302,15 @@ impl<'a> EmitCtx<'a> {
                                         )
                                         .unwrap();
                                     } else if let Some(&reg) = self.val_in_reg.get(&a1) {
-                                        emit_inst!(
-                                            self.asm,
-                                            Ld,
-                                            b::r8(Reg8::E),
-                                            b::arg(&reg.reg8_name())
-                                        )
-                                        .unwrap();
+                                        if reg != RegLoc::E {
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::E),
+                                                b::arg(&reg.reg8_name())
+                                            )
+                                            .unwrap();
+                                        }
                                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a1) {
                                         emit_inst!(
                                             self.asm,

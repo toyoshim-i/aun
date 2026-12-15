@@ -701,3 +701,146 @@ fn z80_e2e_issue627_internal_abi_uses_free_b_d_with_ix_and_runtime_args() {
     assert_eq!(cpu.ram[0xC123], 3 + 5 + 7);
     assert_eq!(cpu.ram[0xC124], 11 + 13 + 17);
 }
+
+#[test]
+fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
+    let src = r#"
+        target test_t : z80 {
+            space Rom : code @ 0x0000..0x7FFF;
+            space Ram : ram  @ 0xC000..0xDFFF;
+            stack Stack      @ 0xDF00..0xDFFF;
+        }
+
+        const SPR: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        static mut SEC: [u8; 2] @ 0xC100;
+        static mut ARGS: [u8; 8] @ 0xC110;
+        static mut OUT: [u8; 8] @ 0xC120;
+
+        #[inline(never)]
+        fn push_xor_mask(color: u8, col: u8, row: u8, ptr: &const [u8; 4]) {
+            OUT[0] = color;
+            OUT[1] = col;
+            OUT[2] = row;
+            OUT[3] = ptr[1];
+        }
+
+        // Mirrors `s5b_draw_spr16`: `color` arrives in `D` and is untouched until the tail call!
+        #[inline(never)]
+        fn draw_spr16(sx: u8, sy: u8, ptr: &const [u8; 4], color: u8) {
+            if sx >= 200u8 || sy >= 200u8 {
+                return;
+            }
+            let col: u8 = sx >> 3u8;
+            let row: u8 = sy +% 4u8;
+            push_xor_mask(color, col, row, ptr);
+        }
+
+        #[inline(never)]
+        fn tele_step(slot: u8, x0: u8, y0: u8, x1: u8, y1: u8, color: u8) {
+            OUT[4] = slot;
+            OUT[5] = x0 +% y0;
+            OUT[6] = x1 +% y1;
+            OUT[7] = color;
+        }
+
+        // Mirrors `s5b_tele_push_sec`: early-return guard `if *sec >= 10 { return; }` + tail call
+        // with incoming `(E, C, B, D)` already matching `tele_step`!
+        #[inline(never)]
+        fn tele_push_sec(sec: &mut u8, x0: u8, y0: u8, x1: u8, color: u8) {
+            let s: u8 = *sec;
+            if s >= 10u8 {
+                return;
+            }
+            *sec = s +% 1u8;
+            tele_step(s, x0, y0, x1, 0xA6u8, color);
+        }
+
+        #[inline(never)]
+        fn driver() {
+            draw_spr16(ARGS[0], ARGS[1], &SPR, ARGS[2]);
+            tele_push_sec(&mut SEC[0], ARGS[0], ARGS[1], ARGS[2], ARGS[3]);
+            // Early-return path: SEC[1] == 10 must not overwrite OUT[4..8].
+            tele_push_sec(&mut SEC[1], 99u8, 99u8, 99u8, 99u8);
+        }
+
+        pub fn main() {
+            SEC[0] = 3u8;
+            SEC[1] = 10u8;
+            ARGS[0] = 24u8;
+            ARGS[1] = 10u8;
+            ARGS[2] = 7u8;
+            ARGS[3] = 5u8;
+            driver();
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #627 callee");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 #627 callee");
+    let asm = &out.asm_listing;
+    let slice_fn = |name: &str, next: &str| -> String {
+        let needle = format!("{name}:\n");
+        let start = asm
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start..];
+        let end = rest
+            .find(&format!("\n{next}:\n"))
+            .or_else(|| rest[1..].find("\n\n").map(|i| i + 1))
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+
+    // 1. `draw_spr16`: `color` in `D` must NOT be spilled to `__aun_ram` at entry!
+    let spr_body = slice_fn("draw_spr16", "tele_push_sec");
+    let spr_u8_spills = spr_body
+        .lines()
+        .filter(|l| l.contains("ld (__aun_ram") && l.trim_end().ends_with(", a"))
+        .count();
+    assert_eq!(
+        spr_u8_spills, 0,
+        "issue #627: draw_spr16 must not spill D (u8) to __aun_ram:\n{spr_body}"
+    );
+    assert!(
+        spr_body.contains("ld a, d\n    jp push_xor_mask"),
+        "issue #627: draw_spr16 should keep color in D until tail call:\n{spr_body}"
+    );
+
+    // 2. `tele_push_sec`: ZERO spills before `ret nc`, NO stack gymnastics `ex (sp), hl`,
+    // and only the single 6th-arg store for `tele_step`!
+    let push_body = slice_fn("tele_push_sec", "tele_step");
+    let ret_pos = push_body
+        .find("ret nc")
+        .unwrap_or_else(|| panic!("expected early-return `ret nc` in tele_push_sec:\n{push_body}"));
+    let before_ret = &push_body[..ret_pos];
+    assert!(
+        !before_ret.contains("__aun_ram"),
+        "issue #627: tele_push_sec must not spill reg args before early-return guard:\n{push_body}"
+    );
+    assert!(
+        !push_body.contains("ex (sp), hl"),
+        "issue #627: tele_push_sec must not use stack gymnastics for tail-call reg args:\n{push_body}"
+    );
+    let push_ram_stores = push_body.matches("ld (__aun_ram").count();
+    assert!(
+        push_ram_stores <= 1,
+        "issue #627: tele_push_sec should only store tele_step's 6th arg to __aun_ram, got {push_ram_stores}:\n{push_body}"
+    );
+
+    // Runtime verification on Z80 emulator!
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 4); // SEC[0] incremented 3 -> 4
+    assert_eq!(cpu.ram[0xC101], 10); // SEC[1] unchanged (early return)
+    assert_eq!(cpu.ram[0xC120], 7); // color
+    assert_eq!(cpu.ram[0xC121], 3); // 24 >> 3
+    assert_eq!(cpu.ram[0xC122], 14); // 10 + 4
+    assert_eq!(cpu.ram[0xC123], 20); // SPR[1]
+    assert_eq!(cpu.ram[0xC124], 3); // old_s = 3
+    assert_eq!(cpu.ram[0xC125], 24 + 10); // x0 + y0
+    assert_eq!(cpu.ram[0xC126], 7u8.wrapping_add(0xA6)); // x1 + 0xA6
+    assert_eq!(cpu.ram[0xC127], 5); // color
+}
