@@ -98,3 +98,75 @@ fn z80_e2e_issue624_clamp16_in_scan_loop_cold_region() {
     assert_eq!(cpu.ram[0xC210], 7, "expected 7 matching projections");
     assert_eq!(&cpu.ram[0xC200..0xC207], &[24, 24, 24, 164, 248, 248, 248]);
 }
+
+#[test]
+fn z80_e2e_issue626_zero_init_unsigned_loop_guard() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        static mut PIL_CNT: u8 @ 0xC100;
+        static mut PIL_X: [u8; 4] @ 0xC104;
+        static mut OUT_SUM: u8 @ 0xC110;
+        static mut OUT_RES: [u8; 5] @ 0xC120;
+
+        #[inline(never)]
+        fn accum_pil(sx: u8) {
+            OUT_SUM = OUT_SUM +% sx;
+            if sx == 255u8 {
+                PIL_CNT = 0u8;
+            }
+        }
+
+        #[inline(never)]
+        fn render_pils() {
+            let pcnt: u8 = PIL_CNT;
+            for c in 0u8..pcnt {
+                let sx: u8 = PIL_X[c as! u8 in 0..=3] +% 16u8;
+                accum_pil(sx);
+            }
+            OUT_SUM = OUT_SUM +% 1u8;
+        }
+
+        pub fn main() {
+            PIL_X[0] = 10u8;
+            PIL_X[1] = 20u8;
+            PIL_X[2] = 30u8;
+            PIL_X[3] = 40u8;
+            for k in 0u8..5u8 {
+                PIL_CNT = k;
+                OUT_SUM = 0u8;
+                render_pils();
+                OUT_RES[k] = OUT_SUM;
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #626");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #626");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("render_pils:").expect("render_pils");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    assert!(
+        body.contains("or a")
+            && !body.contains("ld c, 0x00\n    ld a, c\n    cp b")
+            && !body.contains("ld b, 0x00\n    ld a, b\n    cp c"),
+        "issue #626: expected zero-init loop guard simplified to `or a; jr z`:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(
+        &cpu.ram[0xC120..0xC125],
+        &[1, 27, 27 + 36, 27 + 36 + 46, 27 + 36 + 46 + 56]
+    );
+}
