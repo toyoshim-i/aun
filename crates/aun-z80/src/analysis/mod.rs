@@ -501,7 +501,71 @@ impl ProgramAnalysis {
 
         let fn_loop_hot = compute_fn_loop_hot(program);
 
+        #[derive(Clone, PartialEq, Eq)]
+        enum OverlayKey {
+            Resident,
+            State(u32, u8),
+            Legacy(String, String),
+        }
+        let fn_overlay_key = |f: &IrFunction| -> OverlayKey {
+            if let Some((mid, sid)) = f.owner_state {
+                return match program.machines.get(mid as usize) {
+                    Some(mdef) => match mdef.enclosing_boundary(sid) {
+                        Some(bsid) => OverlayKey::State(mid, bsid),
+                        None => OverlayKey::Resident,
+                    },
+                    None => OverlayKey::State(mid, sid),
+                };
+            }
+            if let Some((ref slot_name, ref state_name)) = f.overlay_state {
+                for (mid, mdef) in program.machines.iter().enumerate() {
+                    if let Some(st) = mdef.states.iter().find(|s| {
+                        s.name == *state_name && s.overlay_slot.as_deref() == Some(slot_name)
+                    }) {
+                        let bsid = mdef.enclosing_boundary(st.id).unwrap_or(st.id);
+                        return OverlayKey::State(mid as u32, bsid);
+                    }
+                }
+                return OverlayKey::Legacy(slot_name.clone(), state_name.clone());
+            }
+            OverlayKey::Resident
+        };
+
         let n = program.functions.len();
+        let fn_overlay_keys: Vec<OverlayKey> =
+            program.functions.iter().map(fn_overlay_key).collect();
+        let mut has_direct_caller = vec![false; n];
+        let mut all_callers_same_overlay = vec![true; n];
+        for (caller_idx, caller_callees) in callees.iter().enumerate() {
+            for &cidx in caller_callees {
+                has_direct_caller[cidx] = true;
+                if fn_overlay_keys[caller_idx] != fn_overlay_keys[cidx] {
+                    all_callers_same_overlay[cidx] = false;
+                }
+            }
+        }
+        // Private same-overlay functions share a single overlay boundary with every direct caller
+        // and need no cross-overlay trampoline, so they can safely use the WPO private register
+        // ABI (`uses_reg_param2`, `extra_reg_params`, `ix_in_reg`, #594).
+        let same_overlay_abi_ok: Vec<bool> = (0..n)
+            .map(|i| {
+                fn_overlay_keys[i] == OverlayKey::Resident
+                    || (has_direct_caller[i] && all_callers_same_overlay[i])
+            })
+            .collect();
+        let can_direct_fast_ix_call = |caller_idx: usize, callee_idx: usize| -> bool {
+            let caller = &program.functions[caller_idx];
+            let callee = &program.functions[callee_idx];
+            if caller.blocks.is_empty()
+                || callee.blocks.is_empty()
+                || callee.interrupt_source.is_some()
+            {
+                return false;
+            }
+            fn_overlay_keys[callee_idx] == OverlayKey::Resident
+                || fn_overlay_keys[caller_idx] == fn_overlay_keys[callee_idx]
+        };
+
         let mut strict_and_cands: Vec<(Option<IxStaticElem>, Vec<IxStaticElem>)> =
             Vec::with_capacity(n);
         let mut param_idx_vals_all: Vec<HashMap<ValueId, (SlotId, bool)>> = Vec::with_capacity(n);
@@ -522,20 +586,14 @@ impl ProgramAnalysis {
                 HashMap::new()
             };
             let (strict_ise, cands) = detect_ix_static_elem(program, func);
-            if !has_param {
-                let callee_is_resident = !func.blocks.is_empty()
-                    && func.interrupt_source.is_none()
-                    && func.overlay_state.is_none()
-                    && func.owner_state.is_none();
-                if callee_is_resident {
-                    if let Some(ref ise) = strict_ise
-                        && ise.hoist_param.is_some()
-                    {
-                        wanted_ix_keys.insert((ise.global, ise.base_offset, ise.elem_size));
-                    }
-                    for c in &cands {
-                        wanted_ix_keys.insert((c.global, c.base_offset, c.elem_size));
-                    }
+            if !has_param && !func.blocks.is_empty() && func.interrupt_source.is_none() {
+                if let Some(ref ise) = strict_ise
+                    && ise.hoist_param.is_some()
+                {
+                    wanted_ix_keys.insert((ise.global, ise.base_offset, ise.elem_size));
+                }
+                for c in &cands {
+                    wanted_ix_keys.insert((c.global, c.base_offset, c.elem_size));
                 }
             }
             param_idx_vals_all.push(pvals);
@@ -544,11 +602,7 @@ impl ProgramAnalysis {
 
         let mut wanted_fn_keys: Vec<HashSet<(SlotId, u32, u16, u16)>> = vec![HashSet::new(); n];
         for (fi, func) in program.functions.iter().enumerate() {
-            let callee_is_resident = !func.blocks.is_empty()
-                && func.interrupt_source.is_none()
-                && func.overlay_state.is_none()
-                && func.owner_state.is_none();
-            if !callee_is_resident {
+            if func.blocks.is_empty() || func.interrupt_source.is_some() {
                 continue;
             }
             let (ref strict_ise, ref cands) = strict_and_cands[fi];
@@ -561,11 +615,10 @@ impl ProgramAnalysis {
         for _ in 0..3 {
             let mut wk_changed = false;
             for (caller_idx, caller) in program.functions.iter().enumerate() {
-                let caller_is_resident = !caller.blocks.is_empty()
-                    && caller.interrupt_source.is_none()
-                    && caller.overlay_state.is_none()
-                    && caller.owner_state.is_none();
-                if !caller_is_resident || param_idx_vals_all[caller_idx].is_empty() {
+                if caller.blocks.is_empty()
+                    || caller.interrupt_source.is_some()
+                    || param_idx_vals_all[caller_idx].is_empty()
+                {
                     continue;
                 }
                 for bb in &caller.blocks {
@@ -577,7 +630,11 @@ impl ProgramAnalysis {
                             continue;
                         };
                         let cidx = *cid as usize;
-                        if cidx >= n || cidx == caller_idx || wanted_fn_keys[cidx].is_empty() {
+                        if cidx >= n
+                            || cidx == caller_idx
+                            || wanted_fn_keys[cidx].is_empty()
+                            || !can_direct_fast_ix_call(caller_idx, cidx)
+                        {
                             continue;
                         }
                         let callee_keys: Vec<(SlotId, u32, u16, u16)> =
@@ -611,8 +668,14 @@ impl ProgramAnalysis {
             let is_loop_hot = fn_loop_hot[i];
             let has_inline_asm = fn_has_inline_asm(func);
             let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
-            let uses_p2 =
-                uses_reg_param2(program, func, uses_p1, &addr_taken_fns, &machine_method_fns);
+            let uses_p2 = uses_reg_param2(
+                program,
+                func,
+                uses_p1,
+                same_overlay_abi_ok[i],
+                &addr_taken_fns,
+                &machine_method_fns,
+            );
             let byte_copy_loops = detect_byte_copy_loops(program, func);
             let (mut ix_param_slot, mut ix_param_alias_slots) = ix_param_slots[i].clone();
             let cand_ix_local = detect_ix_local(
@@ -624,10 +687,10 @@ impl ProgramAnalysis {
             );
             let strict_ise = strict_and_cands[i].0.clone();
             let param_can_ix_in_reg = !func.is_pub
+                && func.export_name.is_none()
                 && !func.is_test
                 && func.interrupt_source.is_none()
-                && func.overlay_state.is_none()
-                && func.owner_state.is_none()
+                && same_overlay_abi_ok[i]
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i)
                 && !program.fixed_abi_fns.contains(&func.id);
@@ -802,10 +865,10 @@ impl ProgramAnalysis {
             // the caller already holds it in `IX`.
             let ix_in_reg = ix_param_slot.is_some()
                 && !func.is_pub
+                && func.export_name.is_none()
                 && !func.is_test
                 && func.interrupt_source.is_none()
-                && func.overlay_state.is_none()
-                && func.owner_state.is_none()
+                && same_overlay_abi_ok[i]
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i)
                 && !program.fixed_abi_fns.contains(&func.id);
@@ -896,18 +959,6 @@ impl ProgramAnalysis {
         // Interprocedural fixpoint: synthesize forwarding-only callers (`step_substep`) and promote
         // low-access / inner-region callees when callers in the same overlay (or calling into
         // resident code) share matching `IX`.
-        let can_direct_fast_ix_call = |caller: &IrFunction, callee: &IrFunction| -> bool {
-            if caller.blocks.is_empty()
-                || callee.blocks.is_empty()
-                || callee.interrupt_source.is_some()
-            {
-                return false;
-            }
-            let callee_is_resident = callee.overlay_state.is_none() && callee.owner_state.is_none();
-            callee_is_resident
-                || (caller.overlay_state == callee.overlay_state
-                    && caller.owner_state == callee.owner_state)
-        };
         for _round in 0..4 {
             let mut changed = false;
 
@@ -947,8 +998,7 @@ impl ProgramAnalysis {
                         if cidx >= n || cidx == caller_idx {
                             continue;
                         }
-                        let callee = &program.functions[cidx];
-                        if !can_direct_fast_ix_call(caller, callee) {
+                        if !can_direct_fast_ix_call(caller_idx, cidx) {
                             continue;
                         }
                         let mut cands_iter: Vec<&IxStaticElem> = Vec::new();
@@ -1058,7 +1108,7 @@ impl ProgramAnalysis {
                             return false;
                         }
                         let caller = &program.functions[caller_idx];
-                        if !can_direct_fast_ix_call(caller, callee) {
+                        if !can_direct_fast_ix_call(caller_idx, cidx) {
                             return false;
                         }
                         let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
@@ -1293,9 +1343,8 @@ impl ProgramAnalysis {
                     if cidx >= n {
                         continue;
                     }
-                    let callee = &program.functions[cidx];
                     let qualified = cidx != caller_idx
-                        && can_direct_fast_ix_call(caller, callee)
+                        && can_direct_fast_ix_call(caller_idx, cidx)
                         && fns[cidx].ix_static_elem.as_ref().is_some_and(|k_ise| {
                             k_ise.hoist_param.is_some_and(|k_hp| {
                                 call_site_matches_callee_ix(

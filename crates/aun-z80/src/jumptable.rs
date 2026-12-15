@@ -438,12 +438,12 @@ pub fn compress_jump_tables_with_annots(
         let sym = z80_sym(&f.name);
         let ra = f.param_count >= 1 && program.type_size(&f.locals[0].ty) == 1;
         let rhl = f.param_count >= 1 && program.type_size(&f.locals[0].ty) == 2;
-        let p1_size = if f.param_count >= 2 && f.overlay_state.is_none() {
+        let p1_size = if f.param_count >= 2 {
             program.type_size(&f.locals[1].ty)
         } else {
             0
         };
-        let rd = p1_size >= 2;
+        let rd = p1_size >= 2 || (f.param_count >= 4 && !f.is_pub);
         let re = p1_size >= 1;
         fn_specs.insert(sym.clone(), FnCallSpec::Internal { ra, rd, re, rhl });
         let ret_reg = if f.ret_ty == IrType::Unit {

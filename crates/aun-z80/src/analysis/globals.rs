@@ -1517,16 +1517,19 @@ pub(super) fn uses_reg_param1(
     true
 }
 
-/// Returns `true` if private resident `func` can pass its 3rd scalar argument (index 2)
-/// in Z80 register `C` (1-byte) or `BC` (2-byte) instead of Uchiguri RAM.
+/// Returns `true` if private `func` (resident or with all direct callers in the same overlay
+/// state) can pass its 3rd scalar argument (index 2) in Z80 register `C` (1-byte) or `BC`
+/// (2-byte) instead of Uchiguri RAM (#594).
 pub(super) fn uses_reg_param2(
     program: &IrProgram,
     func: &IrFunction,
     reg_p1: bool,
+    same_overlay_abi_ok: bool,
     addr_taken_fns: &HashSet<usize>,
     machine_method_fns: &HashSet<usize>,
 ) -> bool {
     if !reg_p1
+        || !same_overlay_abi_ok
         || func.param_count < 3
         || func.locals.len() < 3
         || func.is_pub
@@ -1534,8 +1537,6 @@ pub(super) fn uses_reg_param2(
         || func.name == "main"
         || func.is_test
         || func.interrupt_source.is_some()
-        || func.overlay_state.is_some()
-        || func.owner_state.is_some()
         || addr_taken_fns.contains(&(func.id as usize))
         || machine_method_fns.contains(&(func.id as usize))
         || program.fixed_abi_fns.contains(&func.id)

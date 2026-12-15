@@ -1891,3 +1891,151 @@ fn z80_e2e_issue596_global_struct_lit_with_array_in_place_no_temp_ram() {
     cpu.call(&mut hal, out.symbols["test_all"], 0, 200_000);
     assert_eq!(cpu.hl(), 17 + 21 * 100 + 79 * 10);
 }
+
+#[test]
+fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
+    let src = r#"
+        target ovl594 : z80 {
+            space MainRam : flat @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => noop_swap(ops);
+        }
+
+        struct Obj {
+            x: u8,
+            y: u8,
+            vx: u8,
+            vy: u8,
+            flags: u8,
+        }
+        static mut OBJ: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
+        static mut ACC: u8 = 0u8;
+
+        fn noop_swap(ops: &const [LoadOp]) {
+            let _ = ops.len();
+        }
+
+        #[overlay(Game::StageA)]
+        #[inline(never)]
+        fn ovl_five_args(a: u8, b: u8, c: u8, d: u8, e: u8) -> u8 {
+            ACC = ACC +% a +% b +% c +% d +% e;
+            ACC
+        }
+
+        #[overlay(Game::StageA)]
+        #[inline(never)]
+        fn ovl_mut_obj(p: &mut Obj, k: u8) -> u8 {
+            p.x = p.x +% k;
+            p.y = p.y +% p.vx;
+            p.vx = p.vx +% 1u8;
+            p.vy = p.vy +% k;
+            p.flags = p.flags ^ k;
+            p.x +% p.y +% p.vx +% p.vy +% p.flags
+        }
+
+        #[overlay(Game::StageA)]
+        #[inline(never)]
+        pub fn ovl_pub_three(a: u8, b: u8, c: u8) -> u8 {
+            a +% b +% c
+        }
+
+        machine Game {
+            state Idle;
+            #[swap_boundary]
+            state StageA;
+            transitions {
+                Idle -> StageA;
+                StageA -> Idle;
+            }
+            on Idle {}
+            on StageA {
+                fn tick(&mut self, seed: u8) -> u8 {
+                    let r1: u8 = ovl_five_args(seed, 10u8, 20u8, 30u8, 40u8);
+                    let r2: u8 = ovl_five_args(r1, 1u8, 2u8, 3u8, 4u8);
+                    let r3: u8 = ovl_five_args(r2, 5u8, 6u8, 7u8, 8u8);
+                    let r4: u8 = ovl_mut_obj(&mut OBJ, 2u8);
+                    let r5: u8 = ovl_pub_three(1u8, 2u8, 3u8);
+                    r3 +% r4 +% r5
+                }
+            }
+        }
+        static mut GAME: Game = Game::Idle;
+
+        pub fn run(seed: u8) -> u8 {
+            GAME.goto(StageA);
+            GAME.tick(seed)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let opt = aun_ir::pipeline::prepare(
+        &prog,
+        aun_ir::TargetArch::Z80,
+        &aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        ),
+    )
+    .into_program();
+    let analysis = aun_z80::analysis::ProgramAnalysis::analyze(&opt);
+
+    let find_fa = |name: &str| {
+        let idx = opt
+            .functions
+            .iter()
+            .position(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fn {name}"));
+        &analysis.fns[idx]
+    };
+
+    let fa_five = find_fa("ovl_five_args");
+    assert!(
+        fa_five.uses_reg_param2,
+        "issue #594: private same-overlay ovl_five_args must enable uses_reg_param2"
+    );
+    assert!(
+        !fa_five.extra_reg_params.is_empty(),
+        "issue #594: private same-overlay ovl_five_args must enable extra_reg_params"
+    );
+
+    let fa_obj = find_fa("ovl_mut_obj");
+    assert!(
+        fa_obj.ix_in_reg,
+        "issue #594: private same-overlay ovl_mut_obj must pass &mut Obj in IX"
+    );
+
+    let fa_pub = find_fa("ovl_pub_three");
+    assert!(
+        !fa_pub.uses_reg_param2,
+        "public overlay fn ovl_pub_three must keep standard ABI (uses_reg_param2 == false)"
+    );
+
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release");
+    let ovl = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name.contains("StageA"))
+        .expect("StageA overlay");
+
+    // Verify runtime execution on Z80 with StageA overlay loaded into RAM.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ram[ovl.origin as usize..ovl.origin as usize + ovl.bin.len()].copy_from_slice(&ovl.bin);
+    if let Some(&init_addr) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init_addr, 0, 50_000);
+    }
+    cpu.a = 5;
+    cpu.call(&mut hal, out.symbols["run"], 0, 200_000);
+    // ACC after r1: 5+10+20+30+40 = 105
+    // ACC after r2: 105 + 105 + 1+2+3+4 = 220
+    // ACC after r3: 220 + 220 + 5+6+7+8 = 466 & 0xFF = 210
+    // OBJ after ovl_mut_obj(2): x=3, y=5, vx=4, vy=6, flags=2 -> r4 = 20
+    // r5 = 1+2+3 = 6
+    // total = (210 + 20 + 6) & 0xFF = 236
+    assert_eq!(
+        cpu.a, 236,
+        "issue #594 runtime mismatch!\nOVL:\n{}",
+        ovl.asm_listing
+    );
+}
