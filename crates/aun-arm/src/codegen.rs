@@ -1046,6 +1046,7 @@ impl<'a> Codegen<'a> {
                 while act_cursor < bb_act.len() && bb_act[act_cursor].0 <= ii {
                     let mask = bb_act[act_cursor].1;
                     act_cursor += 1;
+                    debug_assert_eq!(self.reg.cluster_pin_mask & mask, 0);
                     self.reg.cb_pool_mask |= mask;
                     prev_act_mask |= mask;
                     for p in 0..10u8 {

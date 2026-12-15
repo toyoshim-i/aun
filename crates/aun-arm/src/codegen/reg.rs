@@ -1168,7 +1168,10 @@ impl<'a> Codegen<'a> {
     /// Allocates and pins a pool register for a shared-pointer cluster (#305).
     /// Evicts a non-pinned dirty register if all pool registers are currently busy.
     pub(super) fn alloc_cluster_ptr_reg(&mut self, fid: u32) -> Option<u8> {
-        let avoid = self.reg.inst_read_mask | self.reg.pending_free_mask;
+        // Never place a cluster pointer in any register reserved by cross-block regalloc
+        // anywhere in this BB (`bb_cb_any_mask`), since a later load/def in the cluster can
+        // write directly into its `fn_val_regs` home register and clobber the base (#616).
+        let avoid = self.reg.inst_read_mask | self.reg.pending_free_mask | self.reg.bb_cb_any_mask;
         if let Some(reg_idx) = self.reg.alloc_reg_avoiding(avoid) {
             self.reg.fn_used_mask |= 1 << reg_idx;
             self.reg.cluster_pin_mask |= 1 << reg_idx;
@@ -1236,7 +1239,10 @@ impl<'a> Codegen<'a> {
                 | IrInst::ExternCall { .. }
                 | IrInst::InlineAsm { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::StateDispatch { .. } => true,
+                | IrInst::StateDispatch { .. }
+                | IrInst::BinOp {
+                    op: IrBinOp::Rem, ..
+                } => true,
                 IrInst::BinOp {
                     op: IrBinOp::Div,
                     ty: IrType::Fixed { base, frac_bits },

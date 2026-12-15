@@ -1425,3 +1425,242 @@ fn rp2350_e2e_issue615_cubic_interp_free_r0_addend() {
         assert_eq!(got, exp, "edge cubic sample {i} mismatch");
     }
 }
+
+#[test]
+fn rp2350_e2e_issue616_svf_shared_base_preserved_across_all_filter_modes() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q28 = fixed<i32, 28>;
+
+        // Contiguous 64-byte-strided voice arrays matching TSC SVF layout so the
+        // SharedPtrCluster optimizer groups A1/A2/A3 at offsets +0/+64/+128.
+        static mut V_IC1:    [i32; 16] @ 0x20040100;
+        static mut V_IC2:    [i32; 16] @ 0x20040140;
+        static mut V_SVF_K:  [i32; 16] @ 0x20040180;
+        static mut V_SVF_A1: [i32; 16] @ 0x200401C0;
+        static mut V_SVF_A2: [i32; 16] @ 0x20040200;
+        static mut V_SVF_A3: [i32; 16] @ 0x20040240;
+        static mut VOICE_OSC: [i16; 8] @ 0x20040300;
+        static mut OUT_MODES: [i16; 48] @ 0x20040400;
+
+        #[inline(always)]
+        fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r12, r0, r0, r1\nsmlal r12, r0, r2, r3\nlsr r12, r12, #28\nlsl r0, r0, #4\norr r0, r0, r12",
+                    in("r0") a1,
+                    in("r1") b1,
+                    in("r2") a2,
+                    in("r3") b2,
+                    out("r0") res,
+                    clobbers(r0, r1, r2, r3, r12)
+                );
+            }
+            res
+        }
+
+        #[inline(always)]
+        fn mul_shr28_i32(a: i32, b: i32) -> i32 {
+            (Q28::from_raw(a) * Q28::from_raw(b)).raw()
+        }
+
+        #[inline(never)]
+        fn render_voice_svf(v: u8, fmode: u8, len: u32) {
+            let mut ic1: i32 = V_IC1[v as u32];
+            let mut ic2: i32 = V_IC2[v as u32];
+            let svf_a1: i32 = V_SVF_A1[v as u32];
+            let svf_a2: i32 = V_SVF_A2[v as u32];
+            let svf_a3: i32 = V_SVF_A3[v as u32];
+            if fmode == 1u8 {
+                for n in 0u32..len {
+                    let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                    let v3: i32 = x -% ic2;
+                    let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                    let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                    ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                    ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                    VOICE_OSC[n] = (v2 >> 8i32) as| i16;
+                }
+            } else if fmode == 2u8 {
+                for n in 0u32..len {
+                    let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                    let v3: i32 = x -% ic2;
+                    let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                    let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                    ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                    ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                    VOICE_OSC[n] = (v1 >> 8i32) as| i16;
+                }
+            } else {
+                let svf_k: i32 = V_SVF_K[v as u32];
+                if fmode == 3u8 {
+                    for n in 0u32..len {
+                        let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                        let v3: i32 = x -% ic2;
+                        let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                        let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                        ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                        ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                        let kv: i32 = mul_shr28_i32(svf_k, v1);
+                        VOICE_OSC[n] = ((x -% kv -% v2) >> 8i32) as| i16;
+                    }
+                } else if fmode == 4u8 {
+                    for n in 0u32..len {
+                        let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                        let v3: i32 = x -% ic2;
+                        let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                        let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                        ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                        ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                        let kv: i32 = mul_shr28_i32(svf_k, v1);
+                        VOICE_OSC[n] = ((x -% kv) >> 8i32) as| i16;
+                    }
+                } else {
+                    for n in 0u32..len {
+                        let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                        let v3: i32 = x -% ic2;
+                        let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                        let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                        ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                        ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                        VOICE_OSC[n] = (x >> 8i32) as| i16;
+                    }
+                }
+            }
+            V_IC1[v as u32] = ic1;
+            V_IC2[v as u32] = ic2;
+        }
+
+        fn fill_input() {
+            VOICE_OSC[0] = 16000i16;
+            VOICE_OSC[1] = -12000i16;
+            VOICE_OSC[2] = 24000i16;
+            VOICE_OSC[3] = -28000i16;
+            VOICE_OSC[4] = 8000i16;
+            VOICE_OSC[5] = 4000i16;
+            VOICE_OSC[6] = -16000i16;
+            VOICE_OSC[7] = 12000i16;
+        }
+
+        pub fn main() {
+            // Voice 0: zero-initialized coefficients (would fault at 0x80 if base clobbered!).
+            V_IC1[0] = 0i32;
+            V_IC2[0] = 0i32;
+            V_SVF_K[0] = 0i32;
+            V_SVF_A1[0] = 0i32;
+            V_SVF_A2[0] = 0i32;
+            V_SVF_A3[0] = 0i32;
+            fill_input();
+            render_voice_svf(0u8, 1u8, 8u32);
+            for i in 0u32..8u32 {
+                OUT_MODES[i] = VOICE_OSC[i];
+            }
+
+            // Voices 1..=5: distinct non-address coefficients across all 5 filter modes.
+            for m in 1u32..6u32 {
+                V_IC1[m] = 10000i32 *% (m as i32);
+                V_IC2[m] = -20000i32 *% (m as i32);
+                V_SVF_K[m] = 100000000i32 +% (m as i32) *% 11111111i32;
+                V_SVF_A1[m] = 190000000i32 +% (m as i32) *% 3333333i32;
+                V_SVF_A2[m] = 35000000i32 +% (m as i32) *% 2222222i32;
+                V_SVF_A3[m] = 7000000i32 +% (m as i32) *% 1111111i32;
+                fill_input();
+                render_voice_svf(m as u8, m as u8, 8u32);
+                let base: u32 = m *% 8u32;
+                for i in 0u32..8u32 {
+                    OUT_MODES[base +% i] = VOICE_OSC[i];
+                }
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #616");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #616");
+    let asm = &out.asm_listing;
+    let start = asm
+        .find("// fn render_voice_svf")
+        .expect("render_voice_svf");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    // Verify no `ldr rX, [rX, #64]` clobbers the shared base before `[rX, #128]`.
+    for pair in body.lines().collect::<Vec<_>>().windows(2) {
+        let a = pair[0].trim();
+        let b = pair[1].trim();
+        if let Some(ra) = a.strip_prefix("ldr ").and_then(|s| s.split(',').next())
+            && a.contains(&format!("[{ra}, #64]"))
+            && b.contains(&format!("[{ra}, #128]"))
+        {
+            panic!("issue #616: shared base {ra} clobbered before #128 load:\n{body}");
+        }
+    }
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let input: [i16; 8] = [16000, -12000, 24000, -28000, 8000, 4000, -16000, 12000];
+    // Voice 0 (all-zero coefficients, mode 1 LP): all outputs and states must be 0.
+    for i in 0..8u32 {
+        assert_eq!(vm.read16(0x2004_0400 + i * 2) as i16, 0, "v0 sample {i}");
+    }
+    assert_eq!(vm.read32(0x2004_0100) as i32, 0, "v0 ic1");
+    assert_eq!(vm.read32(0x2004_0140) as i32, 0, "v0 ic2");
+
+    // Voices 1..=5: verify bit-exact outputs and final filter states for every mode.
+    for m in 1..=5u32 {
+        let mut ic1 = 10_000i32 * (m as i32);
+        let mut ic2 = -20_000i32 * (m as i32);
+        let k = i64::from(100_000_000i32 + (m as i32) * 11_111_111);
+        let a1 = i64::from(190_000_000i32 + (m as i32) * 3_333_333);
+        let a2 = i64::from(35_000_000i32 + (m as i32) * 2_222_222);
+        let a3 = i64::from(7_000_000i32 + (m as i32) * 1_111_111);
+        for (i, &s) in input.iter().enumerate() {
+            let x = i32::from(s) << 8;
+            let v3 = x.wrapping_sub(ic2);
+            let v1 = ((a1 * i64::from(ic1) + a2 * i64::from(v3)) >> 28) as i32;
+            let v2 = ic2.wrapping_add(((a2 * i64::from(ic1) + a3 * i64::from(v3)) >> 28) as i32);
+            ic1 = v1
+                .wrapping_mul(2)
+                .wrapping_sub(ic1)
+                .clamp(-1_073_741_824, 1_073_741_823);
+            ic2 = v2
+                .wrapping_mul(2)
+                .wrapping_sub(ic2)
+                .clamp(-1_073_741_824, 1_073_741_823);
+            let raw = match m {
+                1 => v2 >> 8,
+                2 => v1 >> 8,
+                3 => {
+                    let kv = ((k * i64::from(v1)) >> 28) as i32;
+                    x.wrapping_sub(kv).wrapping_sub(v2) >> 8
+                }
+                4 => {
+                    let kv = ((k * i64::from(v1)) >> 28) as i32;
+                    x.wrapping_sub(kv) >> 8
+                }
+                _ => x >> 8,
+            };
+            let exp = raw.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let got = vm.read16(0x2004_0400 + (m * 8 + i as u32) * 2) as i16;
+            assert_eq!(got, exp, "mode {m} sample {i} mismatch");
+        }
+        assert_eq!(
+            vm.read32(0x2004_0100 + m * 4) as i32,
+            ic1,
+            "mode {m} final ic1 mismatch"
+        );
+        assert_eq!(
+            vm.read32(0x2004_0140 + m * 4) as i32,
+            ic2,
+            "mode {m} final ic2 mismatch"
+        );
+    }
+}
