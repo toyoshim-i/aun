@@ -7,76 +7,20 @@
 
 use crate::asm::assemble_arm;
 use crate::layout::{CodeSpace, GlobalLoc, LayoutArm, compute_layout, type_size};
-use aun_ir::{
-    ArmVariant, BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, Terminator, ValueId,
-};
-use std::collections::{BTreeMap, HashMap};
+use aun_ir::{BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, Terminator, ValueId};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 mod binop;
 mod frame;
 pub(crate) mod inline_asm;
 mod le16;
+mod options;
 mod reg;
+mod sat;
 use frame::MemLoc;
+pub use options::{ArmOutput, CompileOptions};
 use reg::*;
-
-#[derive(Debug, Clone)]
-pub struct CompileOptions {
-    pub release: bool,
-    pub check_overflow: bool,
-    pub check_bounds: bool,
-    pub check_transitions: bool,
-    pub check_bank: bool,
-    pub check_asserts: bool,
-    pub check_range: bool,
-    pub emit_uf2: bool,
-    pub uf2_config: Option<aun_link::Uf2Config>,
-}
-
-impl CompileOptions {
-    pub fn debug() -> Self {
-        Self {
-            release: false,
-            check_overflow: true,
-            check_bounds: true,
-            check_transitions: true,
-            check_bank: true,
-            check_asserts: true,
-            check_range: true,
-            emit_uf2: true,
-            uf2_config: Some(aun_link::Uf2Config::RP2350_ARM_S),
-        }
-    }
-
-    pub fn release() -> Self {
-        Self {
-            release: true,
-            check_overflow: false,
-            check_bounds: false,
-            check_transitions: false,
-            check_bank: false,
-            check_asserts: false,
-            check_range: false,
-            emit_uf2: true,
-            uf2_config: Some(aun_link::Uf2Config::RP2350_ARM_S),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ArmOutput {
-    pub variant: ArmVariant,
-    pub resident_bin: Vec<u8>,
-    pub uf2_bytes: Option<Vec<u8>>,
-    pub elf_bytes: Vec<u8>,
-    pub asm_listing: String,
-    pub symbols: BTreeMap<String, u32>,
-    pub xip_used_bytes: u32,
-    pub sram_code_bytes: u32,
-    pub sram_data_bytes: u32,
-    pub max_stack_bytes: u32,
-}
 
 fn fn_label(program: &IrProgram, fid: u32) -> String {
     let name = &program.functions[fid as usize].name;
@@ -966,6 +910,7 @@ impl<'a> Codegen<'a> {
             for (&k, &v) in &fn_deferred_off_addrs {
                 deferred_off_addrs.entry(k).or_insert(v);
             }
+            let (sat_skip, sat_emit) = self.detect_sat_clamps(&blk.insts[..emit_end], &total_uses);
             let (le16_skip, le16_emit) = le16::detect_le16_loads(
                 self.program,
                 self.layout,
@@ -1058,7 +1003,15 @@ impl<'a> Codegen<'a> {
                         }
                     }
                 }
-                if le16_skip.contains(&ii) || shared_ptr_plan.skip_insts.contains(&ii) {
+                if le16_skip.contains(&ii)
+                    || sat_skip.contains(&ii)
+                    || shared_ptr_plan.skip_insts.contains(&ii)
+                {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&sc) = sat_emit.get(&ii) {
+                    self.emit_sat_clamp(fid, sc);
                     ii += 1;
                     continue;
                 }
@@ -2450,6 +2403,7 @@ impl<'a> Codegen<'a> {
 
 pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutput, String> {
     let mut prog = reg::prepare_arm_mir(program, &opts);
+    sat::collapse_arm_sat_clamps(prog.as_program_mut());
     let mut layout = compute_layout(&prog)?;
     if opts.release
         && aun_ir::cluster_osr::osr_adjacent_static_clusters(

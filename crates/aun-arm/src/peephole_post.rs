@@ -1372,7 +1372,9 @@ pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps(asm: &str) -> String {
             i += 1;
             continue;
         };
-        if v1 != b1 {
+        let bound_eq =
+            |v: i32, b: i32| v == b || (b == -32768 && v == 0x8000) || (b == -128 && v == 0x80);
+        if !bound_eq(v1, b1) {
             i += 1;
             continue;
         }
@@ -1437,7 +1439,7 @@ pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps(asm: &str) -> String {
             i += 1;
             continue;
         };
-        if rd2 != rd1 || v2 != b2 {
+        if rd2 != rd1 || !bound_eq(v2, b2) {
             i += 1;
             continue;
         }

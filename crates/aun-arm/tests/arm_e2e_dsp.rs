@@ -1063,9 +1063,14 @@ fn rp2350_e2e_issue613_svf_retains_operands_across_smull_smlal() {
         .map(|o| first_smull + 6 + o)
         .expect("second smull");
     let between = &body[first_smull..second_smull];
-    // At most 1 fresh coefficient load (`a3`); shared `a2`, `ic1`, and `v3` must stay in regs.
+    // At most 1 fresh coefficient load (`a3`); shared `a2`, `ic1`, and `v3` must stay in regs
+    // (a separate store of the first MAC result `v1` is allowed).
+    let between_frame_loads = between
+        .lines()
+        .filter(|l| l.trim_start().starts_with("ldr ") && l.contains("[r9,"))
+        .count();
     assert!(
-        between.matches("[r9,").count() <= 1,
+        between_frame_loads <= 1,
         "issue #613: unexpected frame reloads between adjacent smull/smlal pairs:\n{body}"
     );
 
@@ -1663,4 +1668,148 @@ fn rp2350_e2e_issue616_svf_shared_base_preserved_across_all_filter_modes() {
             "mode {m} final ic2 mismatch"
         );
     }
+}
+
+#[test]
+fn rp2350_e2e_issue617_saturating_i32_to_i16_lowers_to_ssat() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut INPUTS: [i32; 11] @ 0x20040100;
+        static mut OUT_SAT_FN: [i16; 11] @ 0x20040200;
+        static mut OUT_SAT_LOOP: [i16; 11] @ 0x20040240;
+        static mut OUT_WRAP: [i16; 11] @ 0x20040280;
+        static mut OUT_U32_SAT: [u16; 4] @ 0x200402C0;
+
+        #[inline(never)]
+        fn sat16_direct(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[inline(never)]
+        fn wrap16_direct(x: i32) -> i16 {
+            x as i16
+        }
+
+        #[inline(never)]
+        fn sat16_loop(n: u32) {
+            for i in 0u32..n {
+                OUT_SAT_LOOP[i] = INPUTS[i] as| i16;
+            }
+        }
+
+        #[inline(never)]
+        fn sat_u32_to_u16(x: u32) -> u16 {
+            x as| u16
+        }
+
+        pub fn main() {
+            INPUTS[0] = (-2147483647i32 -% 1i32); // i32::MIN
+            INPUTS[1] = -32769i32;
+            INPUTS[2] = -32768i32;
+            INPUTS[3] = -32767i32;
+            INPUTS[4] = -1i32;
+            INPUTS[5] = 0i32;
+            INPUTS[6] = 1i32;
+            INPUTS[7] = 32766i32;
+            INPUTS[8] = 32767i32;
+            INPUTS[9] = 32768i32;
+            INPUTS[10] = 2147483647i32; // i32::MAX
+
+            for i in 0u32..11u32 {
+                let x: i32 = INPUTS[i];
+                OUT_SAT_FN[i] = sat16_direct(x);
+                OUT_WRAP[i] = wrap16_direct(x);
+            }
+            sat16_loop(11u32);
+
+            // Soundness: unsigned u32 -> u16 must NOT use signed USAT (which would clamp MSB-set to 0).
+            OUT_U32_SAT[0] = sat_u32_to_u16(0u32);
+            OUT_U32_SAT[1] = sat_u32_to_u16(65535u32);
+            OUT_U32_SAT[2] = sat_u32_to_u16(65536u32);
+            OUT_U32_SAT[3] = sat_u32_to_u16(0x8000_0000u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #617");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #617");
+    let asm = &out.asm_listing;
+    let fn_body = |name: &str| {
+        let needle = format!("// fn {name}");
+        let start = asm
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start + 1..];
+        let end = rest.find("// fn ").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    let sat_fn = fn_body("sat16_direct");
+    assert!(
+        sat_fn.contains("ssat ")
+            && sat_fn.contains("#16")
+            && !sat_fn.contains("cmp ")
+            && !sat_fn.contains("0x8000")
+            && !sat_fn.contains("0x7FFF"),
+        "issue #617: expected direct branchless ssat #16 in sat16_direct:\n{sat_fn}"
+    );
+    let sat_lp = fn_body("sat16_loop");
+    assert!(
+        sat_lp.contains("ssat ")
+            && sat_lp.contains("#16")
+            && !sat_lp.contains("0x8000")
+            && !sat_lp.contains("0x7FFF"),
+        "issue #617: expected direct ssat #16 in sat16_loop:\n{sat_lp}"
+    );
+    let wrap_fn = fn_body("wrap16_direct");
+    assert!(
+        !wrap_fn.contains("ssat "),
+        "issue #617: ordinary wrapping cast must not emit ssat:\n{wrap_fn}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let inputs: [i32; 11] = [
+        i32::MIN,
+        -32769,
+        -32768,
+        -32767,
+        -1,
+        0,
+        1,
+        32766,
+        32767,
+        32768,
+        i32::MAX,
+    ];
+    for (i, &x) in inputs.iter().enumerate() {
+        let exp_sat = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let exp_wrap = x as i16;
+        assert_eq!(
+            vm.read16(0x2004_0200 + (i as u32) * 2) as i16,
+            exp_sat,
+            "sat16_direct({x}) mismatch"
+        );
+        assert_eq!(
+            vm.read16(0x2004_0240 + (i as u32) * 2) as i16,
+            exp_sat,
+            "sat16_loop({x}) mismatch"
+        );
+        assert_eq!(
+            vm.read16(0x2004_0280 + (i as u32) * 2) as i16,
+            exp_wrap,
+            "wrap16_direct({x}) mismatch"
+        );
+    }
+    assert_eq!(vm.read16(0x2004_02C0), 0);
+    assert_eq!(vm.read16(0x2004_02C2), 65535);
+    assert_eq!(vm.read16(0x2004_02C4), 65535);
+    assert_eq!(vm.read16(0x2004_02C6), 65535);
 }
