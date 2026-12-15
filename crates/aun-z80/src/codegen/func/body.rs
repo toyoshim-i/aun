@@ -16,6 +16,7 @@ pub(super) struct FuncBodyEnv<'b> {
     pub(super) nonneg_ix_blocks: &'b HashMap<BlockId, i8>,
     pub(super) countdown_branches: &'b [Option<CountdownBranch>],
     pub(super) fn_consts: &'b HashMap<ValueId, i64>,
+    pub(super) entry_hl_ptr: Option<(HlBase, i32)>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -350,8 +351,11 @@ impl<'a> EmitCtx<'a> {
             };
 
             self.reset_bb(nonneg_ix_blocks.get(&bb.id).copied(), bb.id);
-            if bb_idx != 0
-                && let Some(preds) = bb_preds.get(&bb.id)
+            if bb_idx == 0 {
+                if bb_preds.get(&bb.id).is_none_or(|p| p.is_empty()) {
+                    self.hl_ptr = env.entry_hl_ptr;
+                }
+            } else if let Some(preds) = bb_preds.get(&bb.id)
                 && !preds.is_empty()
                 && preds.iter().all(|p| bb_exit_hl_ptr.contains_key(p))
             {

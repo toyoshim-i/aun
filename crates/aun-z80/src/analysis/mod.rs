@@ -668,7 +668,16 @@ impl ProgramAnalysis {
                     && pstats.access_count <= 2
                     && pstats.max_disp <= 1
                     && ix_param_alias_slots.is_empty();
-                if drop_for_hotter_loop || drop_cold_prefix || drop_tiny_readonly_ptr {
+                // #591: Single-block leaf functions walking param 0 (`HL`) sequentially at
+                // 1-byte offsets (step <= 2, no `HL` clobbers) are smaller and ~2x faster
+                // using `(hl)` + `inc hl` than `push ix; push hl; pop ix` + 19 T `(ix+d)`.
+                let drop_seq_hl_leaf_ptr = ix_param_alias_slots.is_empty()
+                    && ix::is_sequential_hl_leaf_ptr(program, func, pslot);
+                if drop_for_hotter_loop
+                    || drop_cold_prefix
+                    || drop_tiny_readonly_ptr
+                    || drop_seq_hl_leaf_ptr
+                {
                     ix_param_slot = None;
                     ix_param_alias_slots.clear();
                 }

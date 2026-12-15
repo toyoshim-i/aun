@@ -731,6 +731,7 @@ pub(super) fn emit_function(
             }
         }
     }
+    let mut entry_hl_ptr: Option<(super::HlBase, i32)> = None;
     if func.param_count > 0
         && fast_skip_slot != Some(0)
         && iy_param_slot != Some(0)
@@ -765,6 +766,7 @@ pub(super) fn emit_function(
                 crate::regalloc::RegLoc::BC => {
                     emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
                     emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                    entry_hl_ptr = Some((super::HlBase::BcReg, 0));
                 }
                 crate::regalloc::RegLoc::DE => {
                     emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
@@ -779,6 +781,7 @@ pub(super) fn emit_function(
                 }
                 2 => {
                     emit_inst!(asm, Ld, b::arg(&m0), b::r16(Reg16::HL)).unwrap();
+                    entry_hl_ptr = Some((super::HlBase::RamPtr(p0_addr), 0));
                 }
                 4 => {
                     let m2 = fmt_uchiguri_mem(layout.ram_base, p0_addr.wrapping_add(2));
@@ -859,6 +862,7 @@ pub(super) fn emit_function(
         && let Some(ise) = fa.ix_static_elem.as_ref()
         && let Some(idx_slot) = ise.hoist_param
     {
+        entry_hl_ptr = None;
         let preserve_de = (0..func.param_count as SlotId).any(|p| {
             slot_is_read(func, p)
                 && fa
@@ -2045,5 +2049,6 @@ pub(super) fn emit_function(
         nonneg_ix_blocks: &nonneg_ix_blocks,
         countdown_branches: &countdown_branches,
         fn_consts: &fn_consts,
+        entry_hl_ptr: if use_fast_entry { None } else { entry_hl_ptr },
     })
 }

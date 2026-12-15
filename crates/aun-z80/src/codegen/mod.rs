@@ -714,6 +714,26 @@ impl<'a> EmitCtx<'a> {
         if self.hl_val == Some(v) {
             return;
         }
+        // #591: If `HL` already tracks this base pointer at offset 0 (e.g. a 2-byte `param 0`
+        // still live in `HL` from function entry), reuse `HL` without reloading from `BC`/RAM.
+        if let Some((cur_bk, 0)) = self.hl_ptr {
+            let matches_hl = match cur_bk {
+                HlBase::BcReg => self.val_in_reg.get(&v) == Some(&RegLoc::BC),
+                HlBase::RamPtr(addr) => {
+                    !self.const_vals.contains_key(&v)
+                        && !self.val_in_reg.contains_key(&v)
+                        && !self.ix_val_loads.contains_key(&v)
+                        && !self.ix_addrs.contains_key(&v)
+                        && !self.iy_addrs.contains_key(&v)
+                        && (self.val_aliases.get(&v) == Some(&addr)
+                            || self.try_val_addr(v) == Some(addr))
+                }
+            };
+            if matches_hl {
+                self.hl_val = Some(v);
+                return;
+            }
+        }
         self.hl_ptr = None;
         self.hl_val = None;
         if let Some(&c) = self.const_vals.get(&v) {

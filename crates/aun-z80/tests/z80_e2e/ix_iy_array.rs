@@ -2339,3 +2339,63 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
     assert_eq!(cpu.a, 0, "issue #583 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue591_sequential_hl_leaf_ptr_no_ix() {
+    let src = r#"
+static mut G_ARR: [u8; 3] = [10u8, 0u8, 5u8];
+
+#[inline(never)]
+pub fn s5a_dec3(a: &mut [u8; 3]) {
+    a[0u8] = a[0u8] -| 1u8;
+    a[1u8] = a[1u8] -| 1u8;
+    a[2u8] = a[2u8] -| 1u8;
+}
+
+pub fn main() -> u8 {
+    G_ARR[0u8] = 10u8;
+    G_ARR[1u8] = 0u8;
+    G_ARR[2u8] = 5u8;
+    s5a_dec3(&mut G_ARR);
+    if G_ARR[0u8] != 9u8 || G_ARR[1u8] != 0u8 || G_ARR[2u8] != 4u8 {
+        return 1u8;
+    }
+    0u8
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #591");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #591");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "s5a_dec3:")
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("s5a_dec3_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("ix") && body.contains("inc hl") && body.contains("ld a, (hl)"),
+            "issue #591 ({goal:?}): s5a_dec3 must walk HL directly without IX:\n{body}"
+        );
+        assert!(
+            !body.contains("__aun_ram"),
+            "issue #591 ({goal:?}): s5a_dec3 must not spill HL to __aun_ram:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #591 ({goal:?}) Z80 runtime failed at check {}:\n{body}",
+            cpu.a
+        );
+    }
+}

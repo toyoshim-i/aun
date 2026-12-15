@@ -1406,3 +1406,113 @@ pub(super) fn collect_param_idx_vals(
     }
     param_idx_vals
 }
+
+/// Returns `true` when `func` is a single-block, call-free leaf function whose parameter 0
+/// (`pslot == 0`, passed in `HL`) is only accessed via small sequential 1-byte pointer offsets
+/// (step `<= 2`, no `HL`-clobbering instructions between accesses). Walking `HL` directly with
+/// `(hl)` + `inc hl`/`dec hl` avoids `push ix; push hl; pop ix; ...; pop ix` and 19 T `(ix+d)`
+/// traffic (#591).
+pub(in crate::analysis) fn is_sequential_hl_leaf_ptr(
+    program: &IrProgram,
+    func: &IrFunction,
+    pslot: SlotId,
+) -> bool {
+    if pslot != 0 || func.blocks.len() != 1 || func.param_count == 0 {
+        return false;
+    }
+    if func.param_count > 2 || (func.param_count == 2 && program.type_size(&func.locals[1].ty) != 1)
+    {
+        return false;
+    }
+    let bb = &func.blocks[0];
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut ptr_off: HashMap<ValueId, i32> = HashMap::new();
+    let mut last_off = 0i32;
+    let mut access_count = 0usize;
+    for inst in &bb.insts {
+        match inst {
+            IrInst::ConstInt { dst, val, .. } => {
+                consts.insert(*dst, *val);
+            }
+            IrInst::ConstBool { .. } => {}
+            IrInst::LoadLocal { dst, slot, ty } => {
+                if *slot == 0 {
+                    ptr_off.insert(*dst, 0);
+                } else if program.type_size(ty) != 1 {
+                    return false;
+                }
+            }
+            IrInst::StoreLocal { slot, ty, .. } => {
+                if *slot == 0 || program.type_size(ty) != 1 {
+                    return false;
+                }
+            }
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } => {
+                let Some(&base_off) = ptr_off.get(base) else {
+                    return false;
+                };
+                ptr_off.insert(*dst, base_off + i32::from(*byte_offset));
+            }
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } => {
+                let (Some(&base_off), Some(&idx)) = (ptr_off.get(base), consts.get(index)) else {
+                    return false;
+                };
+                let Some(off) = idx
+                    .checked_mul(i64::from(*elem_size))
+                    .and_then(|o| i32::try_from(o).ok())
+                    .and_then(|o| base_off.checked_add(o))
+                else {
+                    return false;
+                };
+                ptr_off.insert(*dst, off);
+            }
+            IrInst::LoadPtr {
+                addr, ty, volatile, ..
+            }
+            | IrInst::StorePtr {
+                addr, ty, volatile, ..
+            } => {
+                if *volatile || program.type_size(ty) != 1 {
+                    return false;
+                }
+                let Some(&off) = ptr_off.get(addr) else {
+                    return false;
+                };
+                if (off - last_off).abs() > 2 {
+                    return false;
+                }
+                last_off = off;
+                access_count += 1;
+            }
+            IrInst::Cast { from_ty, to_ty, .. } => {
+                if program.type_size(from_ty) != 1 || program.type_size(to_ty) != 1 {
+                    return false;
+                }
+            }
+            IrInst::UnOp { ty, .. } => {
+                if program.type_size(ty) != 1 {
+                    return false;
+                }
+            }
+            IrInst::BinOp { op, ty, .. } => {
+                if program.type_size(ty) != 1
+                    || matches!(op, IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    access_count >= 1
+}
