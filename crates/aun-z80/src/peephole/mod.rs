@@ -132,15 +132,6 @@ fn optimize_lines(
         } else {
             rematerialize_indexed_spills(&next1c, fn_sb_ranges)
         };
-        let (next1c, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
-            (next1c, false)
-        } else {
-            global_reload::rematerialize_u8_indexed_and_static_spills(
-                &next1c,
-                fn_private_ranges,
-                fn_sb_ranges,
-            )
-        };
         let (next1d, changed1d) = if fn_private_ranges.is_empty() {
             (next1c, false)
         } else {
@@ -171,6 +162,15 @@ fn optimize_lines(
             (next2c, false)
         } else {
             promote_single_block_spills_to_bc(&next2c, fn_private_ranges, fn_sb_ranges, no_bc_fns)
+        };
+        let (next3, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+            (next3, false)
+        } else {
+            global_reload::rematerialize_u8_indexed_and_static_spills(
+                &next3,
+                fn_private_ranges,
+                fn_sb_ranges,
+            )
         };
         let (next3b, changed3b) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
             (next3, false)
