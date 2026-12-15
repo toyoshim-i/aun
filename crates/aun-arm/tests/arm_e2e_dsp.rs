@@ -2057,3 +2057,127 @@ fn arm_e2e_issue628_fold_asr_into_ssat_in_filter_loop() {
         );
     }
 }
+
+#[test]
+fn arm_e2e_issue629_and_630_sdm_5way_no_redundant_store_or_counter_mov() {
+    let src = r#"
+        target test : arm(cortex_m33) {
+            space Flash : code        @ 0x10000000..0x1003FFFF;
+            space Ram   : ram         @ 0x20000000..0x2007FFFF;
+            space Frame : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                 @ 0x20080800..0x20080FFF;
+        }
+
+        static mut PCM: [i16; 4] @ 0x20040000;
+        static mut PWM: [u16; 100] @ 0x20040040;
+        static mut ERR: [i32; 2] @ 0x20040200;
+
+        #[inline(never)]
+        fn sdm_5way(pcm: &[i16; 4], dst: &mut [u16; 100], err: &mut [i32; 2]) {
+            let mut e1: i32 = err[0u32];
+            let mut e2: i32 = err[1u32];
+            let mut out_pos: u32 = 0u32;
+            for s in 0u32..4u32 {
+                let x: i32 = (62i32 << 16i32) +% ((pcm[s] as i32) *% 122i32);
+                let mut k: u32 = 0u32;
+                while k < 25u32 {
+                    let u0: i32 = x +% (e1 << 1i32) -% e2;
+                    let q0: i32 = ((u0 +% 32768i32) >> 16i32) as| i32 in 0..=127;
+                    dst[out_pos] = q0 as u16;
+                    let e0: i32 = u0 -% (q0 << 16i32);
+
+                    let u1: i32 = x +% (e0 << 1i32) -% e1;
+                    let q1: i32 = ((u1 +% 32768i32) >> 16i32) as| i32 in 0..=127;
+                    dst[out_pos +% 1u32] = q1 as u16;
+                    let e1n: i32 = u1 -% (q1 << 16i32);
+
+                    let u2: i32 = x +% (e1n << 1i32) -% e0;
+                    let q2: i32 = ((u2 +% 32768i32) >> 16i32) as| i32 in 0..=127;
+                    dst[out_pos +% 2u32] = q2 as u16;
+                    let e2n: i32 = u2 -% (q2 << 16i32);
+
+                    let u3: i32 = x +% (e2n << 1i32) -% e1n;
+                    let q3: i32 = ((u3 +% 32768i32) >> 16i32) as| i32 in 0..=127;
+                    dst[out_pos +% 3u32] = q3 as u16;
+                    let e3n: i32 = u3 -% (q3 << 16i32);
+
+                    let u4: i32 = x +% (e3n << 1i32) -% e2n;
+                    let q4: i32 = ((u4 +% 32768i32) >> 16i32) as| i32 in 0..=127;
+                    dst[out_pos +% 4u32] = q4 as u16;
+                    e2 = e3n;
+                    e1 = u4 -% (q4 << 16i32);
+
+                    out_pos = out_pos +% 5u32;
+                    k = k +% 5u32;
+                }
+            }
+            err[0u32] = e1;
+            err[1u32] = e2;
+        }
+
+        pub fn main() {
+            PCM[0] = 0i16;
+            PCM[1] = 16000i16;
+            PCM[2] = -16000i16;
+            PCM[3] = 32767i16;
+            ERR[0] = 0i32;
+            ERR[1] = 0i32;
+            sdm_5way(&PCM, &mut PWM, &mut ERR);
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #629/#630");
+    let out = aun_arm::compile_arm(&prog, CompileOptions::release()).expect("arm #629/#630");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("sdm_5way").expect("sdm_5way");
+    let body = &asm[fn_start..];
+    let fn_end = body[1..].find("// fn ").map_or(body.len(), |i| i + 1);
+    let fn_asm = &body[..fn_end];
+    // Verify no `mov rX, rY` immediately before `strh rX, [...]` (#629) and loop counter `add rK, rK, #5` (#630).
+    let lines: Vec<&str> = fn_asm.lines().collect();
+    for w in lines.windows(2) {
+        let a = w[0].trim();
+        let b = w[1].trim();
+        if let Some(rest) = a.strip_prefix("mov ")
+            && let Some((rd, _)) = rest.split_once(',')
+            && b.starts_with(&format!("strh {},", rd.trim()))
+        {
+            panic!("issue #629: redundant mov before strh survived:\n{a}\n{b}\nfull:\n{fn_asm}");
+        }
+    }
+    assert!(
+        fn_asm.lines().any(|l| {
+            let t = l.trim();
+            if let Some(rest) = t.strip_prefix("add ") {
+                let p: Vec<&str> = rest.split(',').map(str::trim).collect();
+                p.len() == 3 && p[0] == p[1] && p[2] == "#5"
+            } else {
+                false
+            }
+        }),
+        "issue #630: expected in-place `add rK, rK, #5` in sdm_5way:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let pcm = [0i16, 16000, -16000, 32767];
+    let mut e1 = 0i32;
+    let mut e2 = 0i32;
+    let mut idx = 0u32;
+    for &sample in &pcm {
+        let x = (62i32 << 16).wrapping_add(i32::from(sample).wrapping_mul(122));
+        for _ in 0..25 {
+            let u = x.wrapping_add(e1 << 1).wrapping_sub(e2);
+            let q = (u.wrapping_add(32768) >> 16).clamp(0, 127);
+            assert_eq!(vm.read16(0x2004_0040 + idx * 2), q as u16, "pwm[{idx}]");
+            e2 = e1;
+            e1 = u.wrapping_sub(q << 16);
+            idx += 1;
+        }
+    }
+    assert_eq!(vm.read32(0x2004_0200) as i32, e1);
+    assert_eq!(vm.read32(0x2004_0204) as i32, e2);
+}

@@ -1,6 +1,8 @@
 //! Extended CFG-liveness-backed ARM Thumb-2 post-DSP optimizations (#628, #630).
 
-use crate::peephole_cfg::{all_mentioned_mask, compute_fn_liveness, reg_mask, split_insn};
+use crate::peephole_cfg::{
+    all_mentioned_mask, compute_fn_liveness, insn_use_def, reg_mask, split_insn,
+};
 
 fn is_arm_reg(r: &str) -> bool {
     reg_mask(r) != 0
@@ -234,9 +236,155 @@ fn forward_mov_into_store_cfg(lines: &mut [String], fn_start: usize, fn_end: usi
     }
 }
 
+fn is_nonflags_single_dst_alu(mn: &str) -> bool {
+    matches!(
+        mn,
+        "add"
+            | "sub"
+            | "rsb"
+            | "and"
+            | "orr"
+            | "eor"
+            | "bic"
+            | "lsl"
+            | "lsr"
+            | "asr"
+            | "mul"
+            | "smulwb"
+            | "ssat"
+            | "usat"
+            | "ubfx"
+            | "sbfx"
+    )
+}
+
+fn is_bb_barrier_insn(mn: &str) -> bool {
+    mn.starts_with('b')
+        || mn.starts_with("it")
+        || mn == "cbz"
+        || mn == "cbnz"
+        || mn == "push"
+        || mn == "pop"
+        || mn == "svc"
+        || mn == "bkpt"
+}
+
+/// #630: Retarget a non-flag-setting ALU instruction `mn rT, <rhs>` directly to `rD` when a
+/// later `mov rD, rT` in the same basic block copies it back across independent instructions
+/// (neither reading nor writing `rT` or `rD`) and `rT` is dead on all outgoing CFG edges after
+/// the `mov`. Preserves all CPU flags.
+fn coalesce_alu_mov_across_independent_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    for _ in 0..4 {
+        let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+        let mut changed = false;
+        let mut it_rem = 0usize;
+        let mut in_asm = false;
+        let mut off = 0usize;
+        while off < len {
+            let t = lines[fn_start + off].trim();
+            if t.contains("@aun_asm_begin") {
+                in_asm = true;
+                off += 1;
+                continue;
+            }
+            if t.contains("@aun_asm_end") {
+                in_asm = false;
+                off += 1;
+                continue;
+            }
+            if in_asm {
+                off += 1;
+                continue;
+            }
+            if let Some((mn, ops)) = split_insn(t) {
+                if mn.starts_with("it")
+                    && mn.len() <= 5
+                    && mn[2..].bytes().all(|b| b == b't' || b == b'e')
+                {
+                    it_rem = mn.len() - 1;
+                    off += 1;
+                    continue;
+                }
+                if it_rem > 0 {
+                    it_rem -= 1;
+                    off += 1;
+                    continue;
+                }
+                if is_nonflags_single_dst_alu(mn)
+                    && let Some((rt, rhs)) = ops.split_once(',')
+                    && let rt = rt.trim()
+                    && is_arm_reg(rt)
+                {
+                    let mn = mn.to_string();
+                    let rt = rt.to_string();
+                    let rhs = rhs.trim().to_string();
+                    let mask_rt = reg_mask(&rt);
+                    let mut touched = 0u16;
+                    let mut steps = 0usize;
+                    let mut j = off + 1;
+                    let mut matched: Option<(usize, String)> = None;
+                    while j < len && steps < 16 {
+                        let jt = lines[fn_start + j].trim();
+                        if jt.is_empty() || jt.starts_with("//") {
+                            if jt.contains("@aun_asm_begin") {
+                                break;
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        if jt.ends_with(':') || jt.starts_with('.') {
+                            break;
+                        }
+                        let Some((jmn, _)) = split_insn(jt) else {
+                            break;
+                        };
+                        if is_bb_barrier_insn(jmn) {
+                            break;
+                        }
+                        if let Some((rd, rs)) = parse_mov_rr(jt)
+                            && rs == rt
+                            && rd != rt
+                        {
+                            let mask_rd = reg_mask(rd);
+                            if (touched & mask_rd) == 0 && (live_after[j] & mask_rt) == 0 {
+                                matched = Some((j, rd.to_string()));
+                            }
+                            break;
+                        }
+                        let (u, d) = insn_use_def(&lines[fn_start + j], false);
+                        if ((u | d) & mask_rt) != 0 {
+                            break;
+                        }
+                        touched |= u | d;
+                        steps += 1;
+                        j += 1;
+                    }
+                    if let Some((mov_off, rd)) = matched {
+                        lines[fn_start + off] = format!("    {mn} {rd}, {rhs}");
+                        lines[fn_start + mov_off].clear();
+                        changed = true;
+                        // Recompute liveness before another rewrite in the same pass so
+                        // `live_after` reflects the widened live range of `rd`.
+                        break;
+                    }
+                }
+            }
+            off += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
     forward_mov_into_store_cfg(lines, fn_start, fn_end);
+    coalesce_alu_mov_across_independent_cfg(lines, fn_start, fn_end);
 }
 
 #[cfg(test)]
@@ -307,11 +455,11 @@ distinct:
 
         // Aliasing (`rD == rT == rN`): `asr r8, r8, #8; ssat r8, #16, r8` -> `ssat r8, #16, r8, asr #8`.
         let alias = "\
-// fn alias [r9_vals: 0..0] [ret_live: 0x1]
+// fn alias [r9_vals: 0..0] [ret_live: 0x0]
 alias:
     asr r8, r8, #8
     ssat r8, #16, r8
-    mov r0, r8
+    strh r8, [r7, #0]
     bx lr
 ";
         let got_alias = run_ext(alias);
@@ -388,6 +536,53 @@ live:
         assert!(
             got_live.contains("    mov r11, r12\n    strh r11, [r4, #4]"),
             "issue #629 soundness: live r11 must keep mov:\n{got_live}"
+        );
+    }
+
+    #[test]
+    fn issue630_coalesces_loop_counter_add_and_mov_across_independent_insns() {
+        // Exact 5-way SDM loop tail from #630:
+        let sdm = "\
+// fn sdm_loop [r9_vals: 0..0] [ret_live: 0x0]
+__bb5:
+    add r12, r2, #32768
+    usat r12, #7, r12, asr #16
+    strh r12, [r4, #16]
+    add r6, r6, #10
+    add r12, r7, #5
+    mov r8, r3
+    mov r10, r11
+    add r4, r4, #20
+    mov r7, r12
+    cmp r7, #25
+    blo __bb5
+__bb7:
+    bx lr
+";
+        let got = run_ext(sdm);
+        assert!(
+            got.contains("    add r7, r7, #5\n")
+                && !got.contains("add r12, r7, #5")
+                && !got.contains("mov r7, r12"),
+            "issue #630: expected add r12, r7, #5 + mov r7, r12 coalesced to add r7, r7, #5:\n{got}"
+        );
+        crate::asm::assemble_arm(&got, 0x1000_0000, 0x2008_1000, None, None)
+            .expect("coalesced add r7, r7, #5 must assemble cleanly");
+
+        // Soundness: if loop exit `__bb7` reads `r12`, MUST NOT retarget `add r12, r7, #5`.
+        let live_exit = sdm.replace("__bb7:\n    bx lr", "__bb7:\n    mov r0, r12\n    bx lr");
+        let got_live = run_ext(&live_exit);
+        assert!(
+            got_live.contains("    add r12, r7, #5\n") && got_live.contains("    mov r7, r12\n"),
+            "issue #630 soundness: live r12 at loop exit must preserve add r12 + mov r7, r12:\n{got_live}"
+        );
+
+        // Soundness: if an intervening instruction reads old `r7`, MUST NOT retarget `add` to `r7`.
+        let reads_old_r7 = sdm.replace("    mov r8, r3\n", "    mov r8, r7\n");
+        let got_r7 = run_ext(&reads_old_r7);
+        assert!(
+            got_r7.contains("    add r12, r7, #5\n") && got_r7.contains("    mov r7, r12\n"),
+            "issue #630 soundness: intervening read of old r7 must block retarget:\n{got_r7}"
         );
     }
 }
