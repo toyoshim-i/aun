@@ -1995,8 +1995,79 @@ impl<'a> EmitCtx<'a> {
 
                 // 2. Expand `@aun_sym(...)` placeholders and mangle local labels (`1$`, `.Lfoo`).
                 let expanded = self.expand_inline_asm_template(template);
+                let push_asm_reg8s = |name: &str, out: &mut Vec<Reg8>| -> bool {
+                    let add = |r: Reg8, out: &mut Vec<Reg8>| {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    };
+                    match name.to_ascii_lowercase().as_str() {
+                        "a" | "af" => add(Reg8::A, out),
+                        "b" => add(Reg8::B, out),
+                        "c" => add(Reg8::C, out),
+                        "d" => add(Reg8::D, out),
+                        "e" => add(Reg8::E, out),
+                        "h" => add(Reg8::H, out),
+                        "l" => add(Reg8::L, out),
+                        "bc" => {
+                            add(Reg8::B, out);
+                            add(Reg8::C, out);
+                        }
+                        "de" => {
+                            add(Reg8::D, out);
+                            add(Reg8::E, out);
+                        }
+                        "hl" => {
+                            add(Reg8::H, out);
+                            add(Reg8::L, out);
+                        }
+                        "hlde" | "dehl" => {
+                            add(Reg8::H, out);
+                            add(Reg8::L, out);
+                            add(Reg8::D, out);
+                            add(Reg8::E, out);
+                        }
+                        "ix" | "iy" | "ixh" | "ixl" | "iyh" | "iyl" | "f" => {}
+                        "all" => {
+                            for r in [
+                                Reg8::A,
+                                Reg8::B,
+                                Reg8::C,
+                                Reg8::D,
+                                Reg8::E,
+                                Reg8::H,
+                                Reg8::L,
+                            ] {
+                                add(r, out);
+                            }
+                        }
+                        _ => return false,
+                    }
+                    true
+                };
+                let mut asm_uses_vec = Vec::new();
+                let mut asm_uses_ok = true;
+                for (reg, _, _) in inputs {
+                    if !push_asm_reg8s(reg, &mut asm_uses_vec) {
+                        asm_uses_ok = false;
+                        break;
+                    }
+                }
+                let asm_uses = asm_uses_ok.then_some(asm_uses_vec);
+                let mut asm_clob_vec = Vec::new();
+                for (reg, _, _) in outputs {
+                    push_asm_reg8s(reg, &mut asm_clob_vec);
+                }
+                if let Some((reg, _, _)) = dst {
+                    push_asm_reg8s(reg, &mut asm_clob_vec);
+                }
+                if let Some(cs) = clobbers {
+                    for reg in cs {
+                        push_asm_reg8s(reg, &mut asm_clob_vec);
+                    }
+                }
                 self.asm
-                    .emit_region(crate::lir::LirRegion::AsmBegin)
+                    .emit_asm_begin(asm_uses, Some(asm_clob_vec))
                     .unwrap();
                 if expanded.contains('\n') {
                     for line in expanded.lines() {

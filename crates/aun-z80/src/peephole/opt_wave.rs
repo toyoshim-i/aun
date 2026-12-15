@@ -1451,54 +1451,114 @@ pub(super) fn walk_ram_arg_loads_via_hl(lines: &[LirLine]) -> (LineBuffer, bool)
             }
 
             // Collect a run starting at `i` of `ld a, (base + off); ld r, a` pairs (for `r` in
-            // B/C/D/E) with an optional trailing `ld a, (base + off)`.
+            // B/C/D/E) with optional interleaved independent non-HL/non-A moves (`ld r, r2` /
+            // `ld r, imm` for `r, r2` in B/C/D/E) and an optional trailing `ld a, (base + off)`.
             if let Some(LirInst::LdMem8 {
                 dst: Reg8::A,
                 addr: first_addr,
             }) = inst_of(&lines[i])
                 && let Some((base, _)) = split_walk_addr(first_addr)
             {
-                // Each entry: `(off, dst_reg, end_idx_exclusive, orig_bytes_for_entry, is_pair)`.
-                let mut entries: Vec<(i32, Reg8, usize, usize, bool)> = Vec::new();
-                let mut used_regs = RegSet::NONE;
+                // Each entry: `(off, dst_reg, end_idx_excl, orig_bytes, is_pair, n_pre, n_post)`.
+                let mut entries: Vec<(i32, Reg8, usize, usize, bool, usize, usize)> = Vec::new();
+                let mut pre_moves: Vec<LirLine> = Vec::new();
+                let mut post_moves: Vec<LirLine> = Vec::new();
+                let mut loaded_regs = RegSet::NONE;
+                let mut side_written_regs = RegSet::NONE;
+                let mut post_written_regs = RegSet::NONE;
+                let mut post_read_regs = RegSet::NONE;
+                let mut side_run = 0usize;
                 let mut cursor = i;
                 while let Some(a_idx) = next_inst_idx(lines, &kinds, cursor, fn_e) {
                     if a_idx != cursor && cursor == i {
                         break;
                     }
-                    let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[a_idx])
-                    else {
-                        break;
-                    };
-                    let Some((b2, off)) = split_walk_addr(addr) else {
-                        break;
-                    };
-                    if b2 != base {
-                        break;
-                    }
-                    if let Some(r_idx) = next_inst_idx(lines, &kinds, a_idx + 1, fn_e)
-                        && let Some(&LirInst::Ld8 {
-                            dst: r,
-                            src: Op8::Reg(Reg8::A),
-                        }) = inst_of(&lines[r_idx])
-                        && matches!(r, Reg8::B | Reg8::C | Reg8::D | Reg8::E)
+                    if let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[a_idx])
+                        && let Some((b2, off)) = split_walk_addr(addr)
+                        && b2 == base
                     {
-                        if used_regs.intersects(RegSet::r8(r)) {
-                            break;
+                        side_run = 0;
+                        if let Some(r_idx) = next_inst_idx(lines, &kinds, a_idx + 1, fn_e)
+                            && let Some(&LirInst::Ld8 {
+                                dst: r,
+                                src: Op8::Reg(Reg8::A),
+                            }) = inst_of(&lines[r_idx])
+                            && matches!(r, Reg8::B | Reg8::C | Reg8::D | Reg8::E)
+                        {
+                            let rset = RegSet::r8(r);
+                            if (loaded_regs | side_written_regs | post_read_regs).intersects(rset) {
+                                break;
+                            }
+                            loaded_regs |= rset;
+                            entries.push((
+                                off,
+                                r,
+                                r_idx + 1,
+                                4,
+                                true,
+                                pre_moves.len(),
+                                post_moves.len(),
+                            ));
+                            cursor = r_idx + 1;
+                            continue;
                         }
-                        used_regs |= RegSet::r8(r);
-                        entries.push((off, r, r_idx + 1, 4, true));
-                        cursor = r_idx + 1;
-                    } else {
                         // Optional trailing `ld a, (base + off)` as final load into A.
-                        entries.push((off, Reg8::A, a_idx + 1, 3, false));
+                        entries.push((
+                            off,
+                            Reg8::A,
+                            a_idx + 1,
+                            3,
+                            false,
+                            pre_moves.len(),
+                            post_moves.len(),
+                        ));
                         break;
                     }
+                    // #623: Allow independent non-HL/non-A moves (`ld r, r2` or `ld r, imm` within
+                    // `{B, C, D, E}`) between RAM loads by hoisting before or sinking after the walk.
+                    if !entries.is_empty()
+                        && side_run < 4
+                        && let Some(&LirInst::Ld8 { dst, ref src }) = inst_of(&lines[a_idx])
+                        && matches!(dst, Reg8::B | Reg8::C | Reg8::D | Reg8::E)
+                    {
+                        let opt_src = match *src {
+                            Op8::Reg(s) if matches!(s, Reg8::B | Reg8::C | Reg8::D | Reg8::E) => {
+                                Some(Some(s))
+                            }
+                            Op8::Imm(_) => Some(None),
+                            _ => None,
+                        };
+                        let dset = RegSet::r8(dst);
+                        if let Some(src_reg) = opt_src
+                            && !(loaded_regs | side_written_regs).intersects(dset)
+                        {
+                            if let Some(s) = src_reg
+                                && (loaded_regs | post_written_regs).intersects(RegSet::r8(s))
+                            {
+                                post_moves.push(lines[a_idx].clone());
+                                post_written_regs |= dset;
+                                post_read_regs |= RegSet::r8(s);
+                            } else {
+                                pre_moves.push(lines[a_idx].clone());
+                            }
+                            side_written_regs |= dset;
+                            side_run += 1;
+                            cursor = a_idx + 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
 
                 // Try prefixes of `entries` (longest first) to find the best strictly profitable
                 // HL walk when `HL` is dead at the prefix end.
-                let mut best_prefix: Option<(usize, Vec<(i32, Reg8)>)> = None;
+                struct BestWalk {
+                    run_end: usize,
+                    n_pre: usize,
+                    n_post: usize,
+                    loads: Vec<(i32, Reg8)>,
+                }
+                let mut best_prefix: Option<BestWalk> = None;
                 for plen in (2..=entries.len()).rev() {
                     let slice = &entries[..plen];
                     let has_pair = slice.iter().any(|e| e.4);
@@ -1528,8 +1588,10 @@ pub(super) fn walk_ram_arg_loads_via_hl(lines: &[LirLine]) -> (LineBuffer, bool)
                             RegSet::r8(Reg8::A),
                             FlagSet::NONE,
                         );
-                    let mut loads: Vec<(i32, Reg8)> =
-                        slice.iter().map(|&(off, r, _, _, _)| (off, r)).collect();
+                    let mut loads: Vec<(i32, Reg8)> = slice
+                        .iter()
+                        .map(|&(off, r, _, _, _, _, _)| (off, r))
+                        .collect();
                     if need_preserve_a {
                         loads.push((slice[plen - 1].0, Reg8::A));
                     }
@@ -1545,12 +1607,26 @@ pub(super) fn walk_ram_arg_loads_via_hl(lines: &[LirLine]) -> (LineBuffer, bool)
                     let orig_bytes: usize = slice.iter().map(|e| e.3).sum();
                     let new_bytes = 3 + loads.len() + span;
                     if new_bytes < orig_bytes && make_walk_sym(&base, min_off).is_some() {
-                        best_prefix = Some((run_end, loads));
+                        best_prefix = Some(BestWalk {
+                            run_end,
+                            n_pre: slice[plen - 1].5,
+                            n_post: slice[plen - 1].6,
+                            loads,
+                        });
                         break;
                     }
                 }
 
-                if let Some((run_end, loads)) = best_prefix {
+                if let Some(BestWalk {
+                    run_end,
+                    n_pre,
+                    n_post,
+                    loads,
+                }) = best_prefix
+                {
+                    for mv in &pre_moves[..n_pre] {
+                        out.push(mv.clone());
+                    }
                     let min_off = loads[0].0;
                     let base_sym = make_walk_sym(&base, min_off).unwrap();
                     out.push(LirLine::from(LirInst::Ld16Imm {
@@ -1567,6 +1643,9 @@ pub(super) fn walk_ram_arg_loads_via_hl(lines: &[LirLine]) -> (LineBuffer, bool)
                             dst: reg,
                             src: Op8::HlInd,
                         }));
+                    }
+                    for mv in &post_moves[..n_post] {
+                        out.push(mv.clone());
                     }
                     changed = true;
                     i = run_end;
@@ -2015,5 +2094,77 @@ wide_span:
             LirLine::parse_legacy_lines(&wide.lines().map(str::to_string).collect::<Vec<_>>());
         let (_, changed_w) = walk_ram_arg_loads_via_hl(&lines_w);
         assert!(!changed_w);
+
+        // #623 follow-up: `s5b_tele_xor_dash_bb12` (`_caps_overlap_rect` inline asm! setup):
+        // interleaved `ld c, d` + inline asm barrier with HL not in uses and clobbered/dead.
+        let asm_site = "\
+s5b_tele_xor_dash_bb12:
+    push bc
+    push de
+    ld a, (__aun_ram + 731)
+    ld b, a
+    ld c, d
+    ld a, (__aun_ram + 733)
+    ld d, a
+    ld a, (__aun_ram + 735)
+    ld e, a
+; @aun:asm_begin @uses=b,c,d,e @clobbers=a,b,c,d,e,h,l
+    call _caps_overlap_rect
+    sbc a, a
+; @aun:asm_end
+    pop de
+    pop bc
+    ret ; @live=a
+";
+        let lines_asm =
+            LirLine::parse_legacy_lines(&asm_site.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_asm, changed_asm) = walk_ram_arg_loads_via_hl(&lines_asm);
+        assert!(changed_asm);
+        let got_asm = out_asm.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let expected_asm = "\
+    ld c, d
+    ld hl, __aun_ram + 731
+    ld b, (hl)
+    inc hl
+    inc hl
+    ld d, (hl)
+    inc hl
+    inc hl
+    ld e, (hl)";
+        assert!(
+            got_asm.contains(expected_asm),
+            "issue #623 follow-up: expected `ld c, d` hoisted before HL walk across inline asm:\n{got_asm}"
+        );
+
+        // Soundness: if inline asm uses `hl` (`@uses=b,c,d,e,h,l`), MUST NOT clobber HL.
+        let asm_hl_live = asm_site.replace("@uses=b,c,d,e", "@uses=b,c,d,e,h,l");
+        let lines_asm_hl = LirLine::parse_legacy_lines(
+            &asm_hl_live.lines().map(str::to_string).collect::<Vec<_>>(),
+        );
+        let (_, changed_asm_hl) = walk_ram_arg_loads_via_hl(&lines_asm_hl);
+        assert!(!changed_asm_hl);
+
+        // Soundness: `ld c, b` after `ld b, a` reads newly loaded `B`, so it must sink AFTER the walk.
+        let post_dep = "\
+post_move_dep:
+    ld a, (__aun_ram + 731)
+    ld b, a
+    ld c, b
+    ld a, (__aun_ram + 733)
+    ld d, a
+    ld a, (__aun_ram + 735)
+    ld e, a
+    call foo ; @uses=b,c,d,e
+    ret ; @live=-
+";
+        let lines_pd =
+            LirLine::parse_legacy_lines(&post_dep.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_pd, changed_pd) = walk_ram_arg_loads_via_hl(&lines_pd);
+        assert!(changed_pd);
+        let got_pd = out_pd.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_pd.contains("ld e, (hl)\n    ld c, b"),
+            "issue #623 soundness: `ld c, b` must sink after HL walk:\n{got_pd}"
+        );
     }
 }

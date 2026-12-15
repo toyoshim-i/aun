@@ -24,12 +24,17 @@ impl LirRegion {
         }
     }
     pub(crate) fn from_comment(comment: &str) -> Option<Self> {
-        match comment.trim() {
-            "; @aun:asm_begin" => Some(Self::AsmBegin),
-            "; @aun:asm_end" => Some(Self::AsmEnd),
-            "; @aun:volatile_begin" => Some(Self::VolatileBegin),
-            "; @aun:volatile_end" => Some(Self::VolatileEnd),
-            _ => None,
+        let t = comment.trim();
+        if t == "; @aun:asm_begin" || t.starts_with("; @aun:asm_begin ") {
+            Some(Self::AsmBegin)
+        } else if t == "; @aun:asm_end" {
+            Some(Self::AsmEnd)
+        } else if t == "; @aun:volatile_begin" {
+            Some(Self::VolatileBegin)
+        } else if t == "; @aun:volatile_end" {
+            Some(Self::VolatileEnd)
+        } else {
+            None
         }
     }
 }
@@ -39,6 +44,8 @@ pub struct LirAnnotations {
     /// `None` means unknown; `Some([])` explicitly means no registers.
     pub uses: Option<Vec<Reg8>>,
     pub live: Option<Vec<Reg8>>,
+    /// Explicitly clobbered / written 8-bit registers on `AsmBegin` (#623).
+    pub clobbers: Option<Vec<Reg8>>,
     pub region: Option<LirRegion>,
     pub barrier: bool,
 }
@@ -63,17 +70,24 @@ impl LirAnnotations {
             }
             Some(regs)
         };
+        let trimmed = comment.trim();
+        let region = if trimmed == "@aun:asm_begin" || trimmed.starts_with("@aun:asm_begin ") {
+            Some(LirRegion::AsmBegin)
+        } else if trimmed == "@aun:asm_end" {
+            Some(LirRegion::AsmEnd)
+        } else if trimmed == "@aun:volatile_begin" {
+            Some(LirRegion::VolatileBegin)
+        } else if trimmed == "@aun:volatile_end" {
+            Some(LirRegion::VolatileEnd)
+        } else {
+            None
+        };
         Self {
             barrier: line.trim_start().starts_with("; @aun:"),
             uses: regs("@uses="),
             live: regs("@live="),
-            region: match comment.trim() {
-                "@aun:asm_begin" => Some(LirRegion::AsmBegin),
-                "@aun:asm_end" => Some(LirRegion::AsmEnd),
-                "@aun:volatile_begin" => Some(LirRegion::VolatileBegin),
-                "@aun:volatile_end" => Some(LirRegion::VolatileEnd),
-                _ => None,
-            },
+            clobbers: regs("@clobbers="),
+            region,
         }
     }
 }
@@ -186,6 +200,16 @@ impl LirLine {
     /// in a block; they must not silently change CFG decisions during migration.
     pub(crate) fn is_barrier(&self) -> bool {
         self.annotations.barrier || self.annotations.region.is_some()
+    }
+
+    pub(crate) fn strip_asm_begin_annotations(&mut self) {
+        if self.annotations.region == Some(LirRegion::AsmBegin)
+            && (self.annotations.uses.is_some() || self.annotations.clobbers.is_some())
+        {
+            self.annotations.uses = None;
+            self.annotations.clobbers = None;
+            self.spelling = LirRegion::AsmBegin.as_comment().to_string();
+        }
     }
 
     pub(crate) fn is_legacy_directive(&self) -> bool {
@@ -304,6 +328,40 @@ impl LirEmission {
         let line = self.lines.last_mut().unwrap();
         line.annotations.region = Some(region);
         line.annotations.barrier = true;
+        Ok(())
+    }
+
+    pub(crate) fn emit_asm_begin(
+        &mut self,
+        uses: Option<Vec<Reg8>>,
+        clobbers: Option<Vec<Reg8>>,
+    ) -> fmt::Result {
+        self.emit_region(LirRegion::AsmBegin)?;
+        let line = self.lines.last_mut().unwrap();
+        line.annotations.uses = uses;
+        line.annotations.clobbers = clobbers;
+        let mut suffix = String::new();
+        for (key, regs) in [
+            (" @uses=", &line.annotations.uses),
+            (" @clobbers=", &line.annotations.clobbers),
+        ] {
+            if let Some(regs) = regs {
+                suffix.push_str(key);
+                if regs.is_empty() {
+                    suffix.push('-');
+                } else {
+                    for (idx, r) in regs.iter().enumerate() {
+                        if idx > 0 {
+                            suffix.push(',');
+                        }
+                        suffix.push_str(r.as_str());
+                    }
+                }
+            }
+        }
+        if !suffix.is_empty() {
+            line.spelling = line.spelling.trim_end_matches('\n').to_string() + &suffix + "\n";
+        }
         Ok(())
     }
 

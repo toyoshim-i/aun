@@ -251,7 +251,11 @@ fn optimize_lines(
     let (lines, _) = size_peep::share_hl_static_base(&lines);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
-    lines.into_vec()
+    let mut out = lines.into_vec();
+    for line in &mut out {
+        line.strip_asm_begin_annotations();
+    }
+    out
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {
