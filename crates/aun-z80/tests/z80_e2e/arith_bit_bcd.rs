@@ -2343,3 +2343,92 @@ fn z80_e2e_issue565_clamp_spring_d_branchless_lo0_cmp() {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue584_narrow_range_u16_mul_avoids_mul16_helper() {
+    let src = r#"
+#[inline(never)]
+pub fn s5a_lerp_pair(p0: u8, p1: u8, k: u8 in 0..=7) -> u16 {
+    let diff: u16 = (if p1 < p0 { p0 -% p1 } else { p1 -% p0 }) as u16;
+    return diff *% (k as u16);
+}
+
+#[inline(never)]
+pub fn mul_4bit(v: u16, k: u8 in 0..=15) -> u16 {
+    return v *% (k as u16);
+}
+
+#[inline(never)]
+pub fn mul_2bit(v: u16, k: u8 in 0..=3) -> u16 {
+    return v *% (k as u16);
+}
+
+#[inline(never)]
+pub fn mul_1bit(v: u16, k: u8 in 0..=1) -> u16 {
+    return v *% (k as u16);
+}
+
+pub fn main() -> u8 {
+    // Exhaustive over k=0..=7 for s5a_lerp_pair (|100 - 37| = 63)
+    for k in 0u8..8u8 {
+        let mut expected: u16 = 0u16;
+        for _ in 0u8..k {
+            expected = expected +% 63u16;
+        }
+        if s5a_lerp_pair(100u8, 37u8, k as! u8 in 0..=7) != expected {
+            return 1u8;
+        }
+        if s5a_lerp_pair(37u8, 100u8, k as! u8 in 0..=7) != expected {
+            return 2u8;
+        }
+    }
+    // Exhaustive over k=0..=15 for mul_4bit (v = 1234)
+    for k in 0u8..16u8 {
+        let mut expected: u16 = 0u16;
+        for _ in 0u8..k {
+            expected = expected +% 1234u16;
+        }
+        if mul_4bit(1234u16, k as! u8 in 0..=15) != expected {
+            return 3u8;
+        }
+    }
+    // Exhaustive over k=0..=3 for mul_2bit (v = 777)
+    for k in 0u8..4u8 {
+        let mut expected: u16 = 0u16;
+        for _ in 0u8..k {
+            expected = expected +% 777u16;
+        }
+        if mul_2bit(777u16, k as! u8 in 0..=3) != expected {
+            return 4u8;
+        }
+    }
+    if mul_1bit(4321u16, 0u8 as! u8 in 0..=1) != 0u16 { return 5u8; }
+    if mul_1bit(4321u16, 1u8 as! u8 in 0..=1) != 4321u16 { return 6u8; }
+    0u8
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #584");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #584");
+        assert!(
+            !out.asm_listing.contains("call __aun_mul16"),
+            "issue #584 ({goal:?}): narrow-range u16 multiplies must not call __aun_mul16:\n{}",
+            out.asm_listing
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #584 ({goal:?}) Z80 runtime failed at check {}:\n{}",
+            cpu.a, out.asm_listing
+        );
+    }
+}
