@@ -692,12 +692,14 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
             }
         }
 
-        // Helper: step `(ix_fact, iy_fact, hl_mem)` across one instruction.
+        // Helper: step `(ix_fact, iy_fact, hl_mem, hl_from_idx)` across one instruction.
         let step_inst = |idx: usize,
                          ix_f: &mut IdxMemFact,
                          iy_f: &mut IdxMemFact,
                          hl_mem: &mut Option<String>,
-                         pushed_hl_mem: &mut Option<String>| {
+                         pushed_hl_mem: &mut Option<String>,
+                         hl_from_idx: &mut Option<IndexReg>,
+                         pushed_idx: &mut Option<IndexReg>| {
             if matches!(kinds[idx], RuleKind::EmptyOrComment) {
                 if matches!(
                     lines[idx].annotations.region,
@@ -707,6 +709,8 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     *iy_f = IdxMemFact::Bottom;
                     *hl_mem = None;
                     *pushed_hl_mem = None;
+                    *hl_from_idx = None;
+                    *pushed_idx = None;
                 }
                 return;
             }
@@ -714,8 +718,22 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                 return;
             };
             let prev_pushed = pushed_hl_mem.take();
+            let prev_pushed_idx = pushed_idx.take();
             if mnemonic == "push" && ops.len() == 1 && ops[0].as_str() == "hl" {
                 *pushed_hl_mem = hl_mem.clone();
+                return;
+            }
+            if mnemonic == "push" && ops.len() == 1 && ops[0].as_str() == "ix" {
+                *pushed_idx = Some(IndexReg::IX);
+                return;
+            }
+            if mnemonic == "push" && ops.len() == 1 && ops[0].as_str() == "iy" {
+                *pushed_idx = Some(IndexReg::IY);
+                return;
+            }
+            if mnemonic == "pop" && ops.len() == 1 && ops[0].as_str() == "hl" {
+                *hl_mem = None;
+                *hl_from_idx = prev_pushed_idx;
                 return;
             }
             if mnemonic == "pop" && ops.len() == 1 && ops[0].as_str() == "ix" {
@@ -723,6 +741,9 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     Some(m) => IdxMemFact::Known(m),
                     None => IdxMemFact::Bottom,
                 };
+                if *hl_from_idx == Some(IndexReg::IX) {
+                    *hl_from_idx = None;
+                }
                 return;
             }
             if mnemonic == "pop" && ops.len() == 1 && ops[0].as_str() == "iy" {
@@ -730,20 +751,30 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     Some(m) => IdxMemFact::Known(m),
                     None => IdxMemFact::Bottom,
                 };
+                if *hl_from_idx == Some(IndexReg::IY) {
+                    *hl_from_idx = None;
+                }
                 return;
             }
             if mnemonic == "ld" && ops.len() == 2 {
                 let (dst, src) = (ops[0].as_str(), ops[1].as_str());
                 if dst == "hl" && parse_direct_mem_key(src).is_some() {
                     *hl_mem = Some(src.to_string());
+                    *hl_from_idx = None;
                     return;
                 }
                 if dst == "ix" && parse_direct_mem_key(src).is_some() {
                     *ix_f = IdxMemFact::Known(src.to_string());
+                    if *hl_from_idx == Some(IndexReg::IX) {
+                        *hl_from_idx = None;
+                    }
                     return;
                 }
                 if dst == "iy" && parse_direct_mem_key(src).is_some() {
                     *iy_f = IdxMemFact::Known(src.to_string());
+                    if *hl_from_idx == Some(IndexReg::IY) {
+                        *hl_from_idx = None;
+                    }
                     return;
                 }
                 if parse_direct_mem_key(dst).is_some() {
@@ -764,6 +795,11 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     }
                     if src == "hl" {
                         *hl_mem = Some(dst.to_string());
+                        match *hl_from_idx {
+                            Some(IndexReg::IX) => *ix_f = IdxMemFact::Known(dst.to_string()),
+                            Some(IndexReg::IY) => *iy_f = IdxMemFact::Known(dst.to_string()),
+                            None => {}
+                        }
                     } else if src == "ix" {
                         *ix_f = IdxMemFact::Known(dst.to_string());
                     } else if src == "iy" {
@@ -785,16 +821,24 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                 *ix_f = IdxMemFact::Bottom;
                 *iy_f = IdxMemFact::Bottom;
                 *hl_mem = None;
+                *hl_from_idx = None;
                 return;
             }
             if eff.writes.intersects(RegSet::r16(Reg16::IX)) {
                 *ix_f = IdxMemFact::Bottom;
+                if *hl_from_idx == Some(IndexReg::IX) {
+                    *hl_from_idx = None;
+                }
             }
             if eff.writes.intersects(RegSet::r16(Reg16::IY)) {
                 *iy_f = IdxMemFact::Bottom;
+                if *hl_from_idx == Some(IndexReg::IY) {
+                    *hl_from_idx = None;
+                }
             }
             if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
                 *hl_mem = None;
+                *hl_from_idx = None;
             }
             // Indirect memory writes via (hl)/(de)/(bc) may alias a direct RAM slot.
             let indirect_mem_write = ops
@@ -841,8 +885,18 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                 }
                 let mut hl_mem: Option<String> = None;
                 let mut pushed_hl: Option<String> = None;
+                let mut hl_from_idx: Option<IndexReg> = None;
+                let mut pushed_idx: Option<IndexReg> = None;
                 for idx in block_starts[bi]..bb_end(bi) {
-                    step_inst(idx, &mut cur_ix, &mut cur_iy, &mut hl_mem, &mut pushed_hl);
+                    step_inst(
+                        idx,
+                        &mut cur_ix,
+                        &mut cur_iy,
+                        &mut hl_mem,
+                        &mut pushed_hl,
+                        &mut hl_from_idx,
+                        &mut pushed_idx,
+                    );
                 }
                 if cur_ix != ix_out[bi] || cur_iy != iy_out[bi] {
                     ix_out[bi] = cur_ix;
@@ -862,6 +916,8 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
             let mut cur_iy = iy_in[bi].clone();
             let mut hl_mem: Option<String> = None;
             let mut pushed_hl: Option<String> = None;
+            let mut hl_from_idx: Option<IndexReg> = None;
+            let mut pushed_idx: Option<IndexReg> = None;
             let b_end = bb_end(bi);
             let mut idx = block_starts[bi];
             while idx < b_end {
@@ -1053,6 +1109,8 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                                     &mut cur_iy,
                                     &mut hl_mem,
                                     &mut pushed_hl,
+                                    &mut hl_from_idx,
+                                    &mut pushed_idx,
                                 );
                             }
                             idx = after_idx;
@@ -1061,7 +1119,15 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     }
                 }
 
-                step_inst(idx, &mut cur_ix, &mut cur_iy, &mut hl_mem, &mut pushed_hl);
+                step_inst(
+                    idx,
+                    &mut cur_ix,
+                    &mut cur_iy,
+                    &mut hl_mem,
+                    &mut pushed_hl,
+                    &mut hl_from_idx,
+                    &mut pushed_idx,
+                );
                 idx += 1;
             }
         }

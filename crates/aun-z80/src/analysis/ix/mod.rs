@@ -1516,3 +1516,365 @@ pub(in crate::analysis) fn is_sequential_hl_leaf_ptr(
     }
     access_count >= 1
 }
+
+/// Detects non-escaping 2-byte local slots that solely alias an active `ix_local_slot` (or
+/// `ix_extra_local_slots`) at a fixed signed displacement `IX + disp` — for example, the
+/// parameter slot of an inlined `&T` helper called inside a counted struct-array loop (#593).
+///
+/// Every store to an alias slot must copy a valid `IX + disp` value (at the same constant
+/// displacement), every load from the alias slot must be preceded on all incoming CFG paths by a
+/// store to that alias slot with no intervening store to any `IX` local slot, and every use of a
+/// value derived from the alias slot must remain valid under the same `IX` epoch and only appear
+/// in `IX`-compatible instructions.
+pub(in crate::analysis) fn detect_ix_local_alias_slots(
+    program: &IrProgram,
+    func: &IrFunction,
+    primary_slot: SlotId,
+    extra_slots: &[SlotId],
+    byte_copy_loops: &[ByteCopyLoop],
+    entry_addrs: &mut HashMap<BlockId, Vec<(ValueId, i8)>>,
+) -> HashMap<SlotId, i8> {
+    let mut all_ix_slots: HashSet<SlotId> = HashSet::new();
+    all_ix_slots.insert(primary_slot);
+    all_ix_slots.extend(extra_slots.iter().copied());
+
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut addr_escaped = vec![false; func.locals.len()];
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst
+                && (*slot as usize) < addr_escaped.len()
+            {
+                addr_escaped[*slot as usize] = true;
+            }
+        }
+    }
+
+    // Track epochs of writes to ANY promoted `IX` local slot.
+    let mut last_epoch = vec![0u32; func.blocks.len()];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut ep = 0u32;
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::StoreLocal { slot, .. } if all_ix_slots.contains(slot)) {
+                ep += 1;
+            }
+        }
+        last_epoch[bi] = ep;
+    }
+
+    let ix_val_valid_at = |def_bi: usize, def_ep: u32, use_bi: usize, use_ep: u32| -> bool {
+        if use_bi == def_bi {
+            return use_ep == def_ep;
+        }
+        let def_id = func.blocks[def_bi].id;
+        let use_id = func.blocks[use_bi].id;
+        if def_ep != last_epoch[def_bi] || use_ep != 0 || !cfg.dominates(def_id, use_id) {
+            return false;
+        }
+        let mut visited = vec![false; func.blocks.len()];
+        let mut work = VecDeque::new();
+        for &pid in cfg.preds(use_id) {
+            if let Some(&p) = id_to_idx.get(&pid)
+                && p != def_bi
+                && !visited[p]
+            {
+                visited[p] = true;
+                work.push_back(p);
+            }
+        }
+        while let Some(cur) = work.pop_front() {
+            if last_epoch[cur] > 0 {
+                return false;
+            }
+            for &pid in cfg.preds(func.blocks[cur].id) {
+                if let Some(&p) = id_to_idx.get(&pid)
+                    && p != def_bi
+                    && !visited[p]
+                {
+                    visited[p] = true;
+                    work.push_back(p);
+                }
+            }
+        }
+        true
+    };
+
+    // Fixed-point: start with `all_ix_slots` (disp 0) and iteratively discover alias slots.
+    let mut alias_slots: HashMap<SlotId, i8> = HashMap::new();
+    let mut rejected: HashSet<SlotId> = HashSet::new();
+
+    loop {
+        // Compute all values currently known to hold `IX + disp` at `(def_bi, def_ep)`.
+        let mut ix_vals: HashMap<ValueId, (i32, usize, u32)> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let mut ep = 0u32;
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        if all_ix_slots.contains(slot) {
+                            ix_vals.insert(*dst, (0, bi, ep));
+                        } else if let Some(&d8) = alias_slots.get(slot) {
+                            ix_vals.insert(*dst, (i32::from(d8), bi, ep));
+                        }
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        if let Some(&(d, dbi, dep)) = ix_vals.get(base) {
+                            let nd = d + i32::from(*byte_offset);
+                            if (-128..=127).contains(&nd) && ix_val_valid_at(dbi, dep, bi, ep) {
+                                ix_vals.insert(*dst, (nd, dbi, dep));
+                            }
+                        }
+                    }
+                    IrInst::StoreLocal { slot, .. } if all_ix_slots.contains(slot) => {
+                        ep += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Gather all candidate slots written solely from valid `ix_vals` at a single constant disp.
+        let mut cand_disp: HashMap<SlotId, Option<i8>> = HashMap::new();
+        let mut store_sites: HashMap<SlotId, Vec<(usize, usize, u32)>> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let mut ep = 0u32;
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::StoreLocal { slot, val, .. } = inst {
+                    let s = *slot;
+                    if all_ix_slots.contains(&s) {
+                        ep += 1;
+                        continue;
+                    }
+                    if (s as usize) < func.param_count
+                        || alias_slots.contains_key(&s)
+                        || rejected.contains(&s)
+                    {
+                        continue;
+                    }
+                    if addr_escaped[s as usize]
+                        || program.type_size(&func.locals[s as usize].ty) != 2
+                        || !matches!(
+                            func.locals[s as usize].ty,
+                            IrType::Ref { .. } | IrType::Int(IntType::U16)
+                        )
+                        || byte_copy_loops
+                            .iter()
+                            .any(|b| b.src_slot == s || b.dst_slot == s || b.cnt_slot == s)
+                    {
+                        rejected.insert(s);
+                        continue;
+                    }
+                    if let Some(&(disp, dbi, dep)) = ix_vals.get(val)
+                        && (-128..=127).contains(&disp)
+                        && ix_val_valid_at(dbi, dep, bi, ep)
+                    {
+                        let d8 = disp as i8;
+                        match cand_disp.get(&s) {
+                            None => {
+                                cand_disp.insert(s, Some(d8));
+                            }
+                            Some(Some(prev)) if *prev == d8 => {}
+                            _ => {
+                                cand_disp.insert(s, None);
+                            }
+                        }
+                        store_sites.entry(s).or_default().push((bi, ii, ep));
+                    } else {
+                        cand_disp.insert(s, None);
+                    }
+                }
+            }
+        }
+
+        let mut newly_added = false;
+        let mut cands_sorted: Vec<(SlotId, i8)> = cand_disp
+            .into_iter()
+            .filter_map(|(s, d)| d.map(|d8| (s, d8)))
+            .collect();
+        cands_sorted.sort_unstable_by_key(|&(s, _)| s);
+
+        for (aslot, d8) in cands_sorted {
+            let sites = &store_sites[&aslot];
+            if sites.is_empty() {
+                rejected.insert(aslot);
+                continue;
+            }
+            // Verify every `LoadLocal(aslot)` is guaranteed to see a store in `sites` with no
+            // intervening `IX` write on ANY CFG path from function entry.
+            let mut loads_ok = true;
+            let mut derived_vals: HashMap<ValueId, (i32, usize, u32)> = HashMap::new();
+            for (bi, bb) in func.blocks.iter().enumerate() {
+                if !cfg.is_reachable(bb.id) {
+                    continue;
+                }
+                let mut ep = 0u32;
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    match inst {
+                        IrInst::LoadLocal { dst, slot, .. } if *slot == aslot => {
+                            // Check if a store to `aslot` occurs earlier in `bb` in the SAME epoch.
+                            let same_bb_store = sites
+                                .iter()
+                                .any(|&(sbi, sii, sep)| sbi == bi && sep == ep && sii < ii);
+                            if !same_bb_store {
+                                // Must be in epoch 0 of `bb`, and every backward path from `bb`'s
+                                // predecessors must hit a block whose last store to `aslot` is in
+                                // its `last_epoch` before hitting an `IX` store or `bb0` entry.
+                                if ep != 0 || bi == 0 {
+                                    loads_ok = false;
+                                    break;
+                                }
+                                let mut visited = vec![false; func.blocks.len()];
+                                let mut work = VecDeque::new();
+                                for &pid in cfg.preds(bb.id) {
+                                    if let Some(&p) = id_to_idx.get(&pid)
+                                        && !visited[p]
+                                    {
+                                        visited[p] = true;
+                                        work.push_back(p);
+                                    }
+                                }
+                                if work.is_empty() {
+                                    loads_ok = false;
+                                    break;
+                                }
+                                while let Some(cur) = work.pop_front() {
+                                    let cur_has_tail_store = sites
+                                        .iter()
+                                        .any(|&(sbi, _, sep)| sbi == cur && sep == last_epoch[cur]);
+                                    if cur_has_tail_store {
+                                        continue;
+                                    }
+                                    if last_epoch[cur] > 0 || cur == 0 {
+                                        loads_ok = false;
+                                        break;
+                                    }
+                                    for &pid in cfg.preds(func.blocks[cur].id) {
+                                        if let Some(&p) = id_to_idx.get(&pid)
+                                            && !visited[p]
+                                        {
+                                            visited[p] = true;
+                                            work.push_back(p);
+                                        }
+                                    }
+                                }
+                                if !loads_ok {
+                                    break;
+                                }
+                            }
+                            derived_vals.insert(*dst, (i32::from(d8), bi, ep));
+                        }
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } => {
+                            if let Some(&(d, dbi, dep)) = derived_vals.get(base) {
+                                let nd = d + i32::from(*byte_offset);
+                                if (-128..=127).contains(&nd) && ix_val_valid_at(dbi, dep, bi, ep) {
+                                    derived_vals.insert(*dst, (nd, dbi, dep));
+                                } else {
+                                    loads_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        IrInst::StoreLocal { slot, .. } if all_ix_slots.contains(slot) => {
+                            ep += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if !loads_ok {
+                    break;
+                }
+            }
+            if !loads_ok || derived_vals.is_empty() {
+                rejected.insert(aslot);
+                continue;
+            }
+
+            // Verify every use of `derived_vals` is IX-valid and record cross-block entry addrs.
+            let mut uses_ok = true;
+            let mut new_entries: Vec<(BlockId, ValueId, i8)> = Vec::new();
+            for (bi, bb) in func.blocks.iter().enumerate() {
+                if !cfg.is_reachable(bb.id) {
+                    continue;
+                }
+                let mut ep = 0u32;
+                for inst in &bb.insts {
+                    for (&v, &(disp, dbi, dep)) in &derived_vals {
+                        if inst.uses_val(v) {
+                            if !ix_val_valid_at(dbi, dep, bi, ep) {
+                                uses_ok = false;
+                                break;
+                            }
+                            let ok = match inst {
+                                IrInst::FieldAddr { base, .. } => *base == v,
+                                IrInst::IndexAddr { base, index, .. } => *base == v && *index != v,
+                                IrInst::LoadPtr { addr, .. } => *addr == v,
+                                IrInst::StorePtr { addr, val, .. } => *addr == v && *val != v,
+                                IrInst::MemSet { dst_addr, val, .. } => *dst_addr == v && *val != v,
+                                IrInst::MemCopy {
+                                    dst_addr, src_addr, ..
+                                } => *dst_addr == v || *src_addr == v,
+                                IrInst::Call { .. } => disp == 0,
+                                IrInst::StoreLocal { val, .. } => *val == v,
+                                _ => false,
+                            };
+                            if !ok {
+                                uses_ok = false;
+                                break;
+                            }
+                            if bi != dbi {
+                                new_entries.push((bb.id, v, disp as i8));
+                            }
+                        }
+                    }
+                    if !uses_ok {
+                        break;
+                    }
+                    if matches!(inst, IrInst::StoreLocal { slot, .. } if all_ix_slots.contains(slot))
+                    {
+                        ep += 1;
+                    }
+                }
+                if !uses_ok {
+                    break;
+                }
+                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                    && derived_vals.contains_key(&v)
+                {
+                    uses_ok = false;
+                    break;
+                }
+            }
+            if !uses_ok {
+                rejected.insert(aslot);
+                continue;
+            }
+            for (bid, v, disp) in new_entries {
+                let list = entry_addrs.entry(bid).or_default();
+                if !list.iter().any(|&(ev, _)| ev == v) {
+                    list.push((v, disp));
+                }
+            }
+            alias_slots.insert(aslot, d8);
+            newly_added = true;
+        }
+        if !newly_added {
+            break;
+        }
+    }
+
+    alias_slots
+}

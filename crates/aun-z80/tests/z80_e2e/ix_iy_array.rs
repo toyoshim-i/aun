@@ -2399,3 +2399,87 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue593_inlined_ref_helper_preserves_ix_local_no_spill() {
+    // #593: inlined `&S5bProj` helper inside IX loop must use `(ix + 6)/(ix + 7)` with no IX spill.
+    let src = r#"
+extern "asm" { fn _draw_stub(x: u8 in A, y: u8 in B, st: u8 in C, f: u8 in D); }
+struct S5bProj { kind: u8, st: u8, a: u8, b: u8, x: u8, y: u8, vx: i8, vy: i8 }
+static mut G_PROJ: [S5bProj; 6] = [S5bProj { .. }; 6];
+static mut G_SUM: u8 = 0;
+#[inline(always)]
+fn s5b_sword_frame(p: &S5bProj) -> u8 in 0..=5 {
+    let mut f: u8 = if p.vx >= -1i8 && p.vx <= 1i8 { 1u8 }
+        else if p.vx < 0i8 { 2u8 } else { 0u8 };
+    if p.vy < 0i8 { f = f +% 3u8; }
+    f as! u8 in 0..=5
+}
+#[inline(never)]
+pub fn render_vfx() {
+    for i in 0u8..6u8 {
+        let p: &S5bProj = &G_PROJ[i];
+        let k: u8 = p.kind;
+        if k == 0u8 { continue; }
+        let px: u8 = p.x;
+        let py: u8 = p.y;
+        let st: u8 = p.st;
+        if k == 2u8 {
+            let f: u8 = s5b_sword_frame(p);
+            _draw_stub(px, py, st, f);
+        } else {
+            _draw_stub(px, py, st, k);
+        }
+    }
+}
+pub fn main() -> u8 {
+    G_SUM = 0u8;
+    for i in 0u8..6u8 { G_PROJ[i] = S5bProj { .. }; }
+    G_PROJ[0u8] = S5bProj { kind: 2u8, st: 2u8, a: 0u8, b: 0u8, x: 10u8, y: 20u8, vx: 0i8, vy: 1i8 };
+    G_PROJ[2u8] = S5bProj { kind: 2u8, st: 3u8, a: 0u8, b: 0u8, x: 4u8, y: 5u8, vx: -5i8, vy: -2i8 };
+    G_PROJ[5u8] = S5bProj { kind: 1u8, st: 1u8, a: 0u8, b: 0u8, x: 7u8, y: 8u8, vx: 4i8, vy: -1i8 };
+    render_vfx();
+    if G_SUM != 67u8 { return 1u8; }
+    0u8
+}
+"#;
+    let ext_asm = "_draw_stub:\n    add a, b\n    add a, c\n    add a, d\n    ld hl, G_SUM\n    add a, (hl)\n    ld (hl), a\n    ret\n";
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #593");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
+            .expect("z80 #593");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "render_vfx:")
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with("render_vfx_") || t.contains("render_vfx")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("(ix + 6)") && body.contains("(ix + 7)"),
+            "issue #593 ({goal:?}): inlined helper fields must use (ix + 6)/(ix + 7):\n{body}"
+        );
+        assert!(
+            !body.contains("pop hl"),
+            "issue #593 ({goal:?}): must not spill IX via push ix; pop hl:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #593 ({goal:?}) Z80 runtime failed at check {}:\n{body}",
+            cpu.a
+        );
+    }
+}
