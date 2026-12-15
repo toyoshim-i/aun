@@ -2035,3 +2035,87 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue598_stride_loop_keeps_ptr_in_hl_with_hoisted_de() {
+    let src = r#"
+struct Cap { active: u8, x: u8, y: u8, kind: u8, pad: u8 }
+static mut CAPS: [Cap; 6] = [
+    Cap { active: 0u8, x: 0u8, y: 0u8, kind: 0u8, pad: 0u8 }; 6
+];
+static mut BUSY: [u8; 6] = [0u8; 6];
+
+#[inline(never)]
+pub fn pre_cap_guard() -> u8 {
+    let mut i: u8 = 0u8;
+    while i < 6u8 {
+        if CAPS[i].active != 0u8 && BUSY[i] == 0u8 {
+            return 1u8;
+        }
+        i = i +% 1u8;
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    CAPS[0u8].active = 1u8;
+    BUSY[0u8] = 1u8;
+    CAPS[3u8].active = 1u8;
+    BUSY[3u8] = 0u8;
+    if pre_cap_guard() != 1u8 {
+        return 1u8;
+    }
+    BUSY[3u8] = 1u8;
+    if pre_cap_guard() != 0u8 {
+        return 2u8;
+    }
+    0u8
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #598");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #598");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "pre_cap_guard:")
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("pre_cap_guard_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let djnz_pos = body
+            .find("djnz ")
+            .unwrap_or_else(|| panic!("expected djnz loop ({goal:?}):\n{body}"));
+        let loop_lbl = body[djnz_pos + 5..]
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let hdr_pos = body
+            .find(&format!("{loop_lbl}:"))
+            .unwrap_or_else(|| panic!("missing loop header {loop_lbl}:\n{body}"));
+        let loop_slice = &body[hdr_pos..djnz_pos];
+        assert!(
+            !loop_slice.contains("ex de, hl")
+                && !loop_slice.contains("ld h, d")
+                && !loop_slice.contains("ld de, 0x0005"),
+            "issue #598 ({goal:?}): loop must keep base pointer in HL with hoisted DE stride:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #598 ({goal:?}) Z80 runtime failed at check {}:\n{body}",
+            cpu.a
+        );
+    }
+}

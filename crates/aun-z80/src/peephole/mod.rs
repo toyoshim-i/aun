@@ -18,6 +18,7 @@ pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
 mod index_copy;
 mod local;
+mod loop_hl;
 mod pair_copy;
 mod reg_cache;
 mod size_peep;
@@ -212,6 +213,7 @@ fn optimize_lines(
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
+    lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
     lines.into_vec()

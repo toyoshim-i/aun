@@ -772,3 +772,87 @@ f_neg_ex_de_hl:
         "issue #601 soundness: ex de, hl changes E so second ld a, e must stay:\n{f3}"
     );
 }
+
+#[test]
+fn issue598_promotes_de_stride_loop_to_hl_with_hoisted_de() {
+    let asm = "\
+f_pre_cap:
+    ld hl, 0xF000
+    ex de, hl
+    ld ix, 0xF0AA
+    ld b, 0x06
+f_pre_cap_bb5:
+    ld h, d
+    ld l, e
+    ld a, (hl)
+    or a
+    jr z, f_pre_cap_bb6
+    ld a, (ix + 0)
+    or a
+    jr z, f_pre_cap_bb8
+f_pre_cap_bb6:
+    ex de, hl
+    ld de, 0x0005
+    add hl, de
+    ex de, hl
+    inc ix
+    djnz f_pre_cap_bb5
+    xor a
+    ret ; @live=a
+f_pre_cap_bb8:
+    ld a, 0x01
+    ret ; @live=a
+
+f_neg_de_live_exit:
+    ld hl, 0xF000
+    ex de, hl
+    ld b, 0x04
+f_neg_de_live_exit_bb1:
+    ld h, d
+    ld l, e
+    ld a, (hl)
+    or a
+    jr z, f_neg_de_live_exit_found
+    ex de, hl
+    ld de, 0x0008
+    add hl, de
+    ex de, hl
+    djnz f_neg_de_live_exit_bb1
+    ld hl, 0x0000
+    ret ; @live=h,l
+f_neg_de_live_exit_found:
+    ex de, hl
+    ret ; @live=h,l
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("f_pre_cap");
+    let f2 = slice("f_neg_de_live_exit");
+    assert!(
+        !f1.contains("ex de, hl")
+            && !f1.contains("ld h, d")
+            && !f1.contains("ld l, e")
+            && f1.contains("ld hl, 0xF000")
+            && f1.contains("ld de, 0x0005")
+            && f1.contains("add hl, de"),
+        "issue #598: stride loop must keep base pointer in HL and hoist ld de, 0x0005:\n{f1}"
+    );
+    let ld_de_pos = f1.find("ld de, 0x0005").unwrap();
+    let bb5_pos = f1.find("f_pre_cap_bb5:").unwrap();
+    assert!(
+        ld_de_pos < bb5_pos,
+        "issue #598: ld de, 0x0005 must be hoisted before loop header:\n{f1}"
+    );
+    assert!(
+        f2.contains("ex de, hl"),
+        "issue #598 soundness: DE live on exit must prevent hoisting:\n{f2}"
+    );
+}
