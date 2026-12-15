@@ -1779,3 +1779,239 @@ pub(crate) fn internalize_whole_program_pub_fns(prog: &mut IrProgram, excluded: 
     }
     changed
 }
+
+/// Whole-program transitive memory-write and index-register-clobber summary for a callee (#619).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FnWriteSummary {
+    /// True if this callee (or any transitive callee) may write arbitrary memory.
+    pub may_write_any: bool,
+    /// Fixed/Uchiguri byte ranges `[start, end)` (inclusive start, exclusive end) this callee may write.
+    pub fixed_ranges: Vec<(u32, u32)>,
+    /// Global symbol names this callee may write.
+    pub written_syms: HashSet<String>,
+    /// True if calling this symbol may clobber `IX`.
+    pub clobbers_ix: bool,
+    /// True if calling this symbol may clobber `IY`.
+    pub clobbers_iy: bool,
+}
+
+impl FnWriteSummary {
+    pub(crate) fn may_write_addr(&self, addr: u16) -> bool {
+        if self.may_write_any {
+            return true;
+        }
+        let a = u32::from(addr);
+        self.fixed_ranges.iter().any(|&(s, e)| a >= s && a < e)
+    }
+
+    pub(crate) fn may_write_sym_name(&self, sym: &str) -> bool {
+        self.may_write_any || self.written_syms.contains(sym)
+    }
+}
+
+/// Whole-program metadata passed to Z80 LIR peephole rematerialization (#619).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RematProgramInfo {
+    /// Immutable ROM `const` symbol names (never writable by any store or call).
+    pub rom_const_syms: HashSet<String>,
+    /// Functions whose `ix_static_elem` targets an immutable ROM `const` global.
+    pub rom_ix_fns: HashSet<String>,
+    /// Volatile or IRQ-owned fixed byte ranges `[start, end)` (never rematerialize).
+    pub volatile_or_irq_ranges: Vec<(u32, u32)>,
+    /// Volatile or IRQ-owned symbol names (never rematerialize).
+    pub volatile_or_irq_syms: HashSet<String>,
+    /// Per-callee transitive write and index-clobber summaries keyed by Z80 label name.
+    pub fn_writes: HashMap<String, FnWriteSummary>,
+}
+
+impl RematProgramInfo {
+    pub(crate) fn is_volatile_or_irq_addr(&self, addr: u16) -> bool {
+        let a = u32::from(addr);
+        self.volatile_or_irq_ranges
+            .iter()
+            .any(|&(s, e)| a >= s && a < e)
+    }
+
+    pub(crate) fn is_volatile_or_irq_sym(&self, sym: &str) -> bool {
+        self.volatile_or_irq_syms.contains(sym)
+    }
+}
+
+impl ProgramAnalysis {
+    /// Builds whole-program transitive write/ROM/volatile metadata for `#619` rematerialization.
+    pub(crate) fn remat_info(
+        &self,
+        program: &IrProgram,
+        layout: &crate::uchiguri::RamLayout,
+    ) -> RematProgramInfo {
+        let mut info = RematProgramInfo::default();
+        for (gid, g) in program.globals.iter().enumerate() {
+            let gid_u32 = gid as u32;
+            let zsym = z80_sym(&g.name);
+            let base = g
+                .fixed_addr
+                .or_else(|| layout.global_addrs.get(&gid_u32).map(|&a| u32::from(a)));
+            let sz = u32::from(program.type_size(&g.ty)).max(1);
+            if g.volatile || g.owned_by_irq.is_some() {
+                info.volatile_or_irq_syms.insert(g.name.clone());
+                info.volatile_or_irq_syms.insert(zsym.clone());
+                if let Some(b) = base {
+                    info.volatile_or_irq_ranges.push((b, b.saturating_add(sz)));
+                }
+            }
+            if g.in_rom && !g.mutable && !g.volatile && !g.is_extern {
+                info.rom_const_syms.insert(g.name.clone());
+                info.rom_const_syms.insert(zsym);
+            }
+        }
+
+        let n = program.functions.len();
+        let mut direct_writes: Vec<FnWriteSummary> = Vec::with_capacity(n);
+        let mut direct_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        for (i, f) in program.functions.iter().enumerate() {
+            if let Some(ise) = &self.fns[i].ix_static_elem
+                && let Some(g) = program.globals.get(ise.global as usize)
+                && g.in_rom
+                && !g.mutable
+                && !g.volatile
+                && !g.is_extern
+            {
+                info.rom_ix_fns.insert(z80_sym(&f.name));
+            }
+            let ptr_bases = collect_ptr_bases(program, f, &[]);
+            let mut sum = FnWriteSummary {
+                clobbers_ix: self.fn_clobbers[i].intersects(RegMask::IX)
+                    || self.fns[i].ix_in_reg
+                    || (self.fns[i].uses_ix() && !self.fns[i].save_ix),
+                ..FnWriteSummary::default()
+            };
+            if f.blocks.is_empty() {
+                sum.may_write_any = true;
+                sum.clobbers_iy = true;
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let Some((addr, write_sz)) = inst_write_target(program, inst) {
+                        match ptr_bases.get(&addr) {
+                            Some(PtrBase::Local) => {}
+                            Some(PtrBase::Global { gid, off }) => {
+                                let g = &program.globals[*gid as usize];
+                                sum.written_syms.insert(g.name.clone());
+                                sum.written_syms.insert(z80_sym(&g.name));
+                                let base = g.fixed_addr.or_else(|| {
+                                    layout.global_addrs.get(gid).map(|&a| u32::from(a))
+                                });
+                                if let Some(b) = base {
+                                    let (s, e) = match (off, write_sz) {
+                                        (Some(o), Some(sz)) => {
+                                            let s = b.saturating_add(u32::from(*o));
+                                            (s, s.saturating_add(u32::from(sz)))
+                                        }
+                                        _ => (
+                                            b,
+                                            b.saturating_add(u32::from(program.type_size(&g.ty))),
+                                        ),
+                                    };
+                                    if !sum.fixed_ranges.contains(&(s, e)) {
+                                        sum.fixed_ranges.push((s, e));
+                                    }
+                                } else if g.is_extern {
+                                    sum.may_write_any = true;
+                                }
+                            }
+                            None => {
+                                sum.may_write_any = true;
+                            }
+                        }
+                        continue;
+                    }
+                    match inst {
+                        IrInst::Call { func: cid, .. } => {
+                            let cidx = *cid as usize;
+                            if cidx < n && !direct_callees[i].contains(&cidx) {
+                                direct_callees[i].push(cidx);
+                            }
+                        }
+                        IrInst::ExternCall { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::InlineAsm { .. } => {
+                            sum.may_write_any = true;
+                            sum.clobbers_iy = true;
+                        }
+                        IrInst::StateDispatch { .. }
+                        | IrInst::StateTransition { .. }
+                        | IrInst::BankEnter { .. }
+                        | IrInst::BankExit { .. } => {
+                            sum.may_write_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            direct_writes.push(sum);
+        }
+
+        // Fixed-point transitive closure over internal calls.
+        loop {
+            let mut ch = false;
+            for i in 0..n {
+                for &cidx in &direct_callees[i] {
+                    if cidx == i {
+                        continue;
+                    }
+                    let c_any = direct_writes[cidx].may_write_any;
+                    let c_iy = direct_writes[cidx].clobbers_iy;
+                    if c_any && !direct_writes[i].may_write_any {
+                        direct_writes[i].may_write_any = true;
+                        ch = true;
+                    }
+                    if c_iy && !direct_writes[i].clobbers_iy {
+                        direct_writes[i].clobbers_iy = true;
+                        ch = true;
+                    }
+                    if !direct_writes[i].may_write_any {
+                        let c_ranges = direct_writes[cidx].fixed_ranges.clone();
+                        for r in c_ranges {
+                            if !direct_writes[i].fixed_ranges.contains(&r) {
+                                direct_writes[i].fixed_ranges.push(r);
+                                ch = true;
+                            }
+                        }
+                        let c_syms: Vec<String> =
+                            direct_writes[cidx].written_syms.iter().cloned().collect();
+                        for s in c_syms {
+                            if direct_writes[i].written_syms.insert(s) {
+                                ch = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ch {
+                break;
+            }
+        }
+
+        for (i, f) in program.functions.iter().enumerate() {
+            let sym = z80_sym(&f.name);
+            let sum = direct_writes[i].clone();
+            let mut fast_sum = sum.clone();
+            fast_sum.clobbers_ix = true;
+            info.fn_writes.insert(format!("{sym}__ix"), fast_sum);
+            info.fn_writes.insert(sym, sum);
+        }
+        for ef in &program.externs {
+            let sum = FnWriteSummary {
+                may_write_any: true,
+                fixed_ranges: Vec::new(),
+                written_syms: HashSet::new(),
+                clobbers_ix: regalloc::extern_clobber_mask(ef).intersects(RegMask::IX),
+                clobbers_iy: true,
+            };
+            info.fn_writes.insert(ef.name.clone(), sum.clone());
+            info.fn_writes.insert(z80_sym(&ef.name), sum);
+        }
+        info
+    }
+}

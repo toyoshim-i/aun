@@ -366,8 +366,13 @@ pub fn compile_z80_sdasz80(
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
-    let opt_asm =
-        peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
+    let opt_asm = peephole::optimize_lir_full(
+        raw_asm,
+        &fn_private_ranges,
+        &fn_sb_ranges,
+        &no_bc_fns,
+        Some(&analysis.remat_info(program, &layout)),
+    );
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let mut stack_items = items.clone();
@@ -404,66 +409,7 @@ pub fn compile_z80_sdasz80(
     Ok((sdas, ram_bytes, stack_analysis))
 }
 
-fn build_fn_sb_ranges(
-    analysis: &analysis::ProgramAnalysis,
-    layout: &uchiguri::RamLayout,
-) -> HashMap<String, (u16, u16)> {
-    let mut out = HashMap::new();
-    for frame in &layout.fn_frames {
-        if let Some(&r) = layout.fn_sb_scratch_ranges.get(&frame.func_id) {
-            let sym = analysis::z80_sym(&frame.name);
-            if analysis
-                .fns
-                .get(frame.func_id as usize)
-                .is_some_and(|fa| fa.has_ix_static_fast_entry)
-            {
-                out.insert(format!("{sym}__ix"), r);
-            }
-            out.insert(sym, r);
-        }
-    }
-    out
-}
-
-fn build_fn_private_ranges(
-    program: &IrProgram,
-    analysis: &analysis::ProgramAnalysis,
-    layout: &uchiguri::RamLayout,
-) -> HashMap<String, Vec<(u16, u16)>> {
-    let mut fn_private_ranges: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
-    for frame in &layout.fn_frames {
-        let mut ranges: Vec<(u16, u16)> = Vec::new();
-        let fa = analysis.fns.get(frame.func_id as usize);
-        if frame.scratch_size > 0 {
-            ranges.push((
-                frame.scratch_base,
-                frame.scratch_base.wrapping_add(frame.scratch_size),
-            ));
-        }
-        if let Some(func) = program.functions.get(frame.func_id as usize)
-            && let Some(fa) = fa
-        {
-            for (slot_idx, local) in func.locals.iter().enumerate() {
-                if !fa.escaped_locals[slot_idx]
-                    && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
-                {
-                    let sz = program.type_size(&local.ty);
-                    if sz > 0 {
-                        ranges.push((addr, addr.wrapping_add(sz)));
-                    }
-                }
-            }
-        }
-        // Always register every top-level function symbol so `partition_fn_spans` sees
-        // every function boundary even when a callee has zero private RAM ranges.
-        let sym = analysis::z80_sym(&frame.name);
-        if fa.is_some_and(|a| a.has_ix_static_fast_entry) {
-            fn_private_ranges.insert(format!("{sym}__ix"), ranges.clone());
-        }
-        fn_private_ranges.insert(sym, ranges);
-    }
-    fn_private_ranges
-}
+use peephole::{build_fn_private_ranges, build_fn_sb_ranges};
 
 pub fn compile_z80_with_options(
     program: &IrProgram,
@@ -652,8 +598,13 @@ impl<'a> PipelineEnv<'a> {
             resolved_spans,
             pass1,
         )?;
-        let opt_asm =
-            peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &self.no_bc_fns);
+        let opt_asm = peephole::optimize_lir_full(
+            raw_asm,
+            private_ranges,
+            sb_ranges,
+            &self.no_bc_fns,
+            Some(&self.analysis.remat_info(self.program, cur_layout)),
+        );
         let opt_asm =
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &HashSet::new());
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
@@ -1404,8 +1355,13 @@ fn link_overlays(
                 origin,
                 &vis,
             )?;
-            let ovl_opt_asm =
-                peephole::optimize_lir_full(raw_ovl, fn_private_ranges, fn_sb_ranges, no_bc_fns);
+            let ovl_opt_asm = peephole::optimize_lir_full(
+                raw_ovl,
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                Some(&analysis.remat_info(program, layout)),
+            );
             let ovl_protected =
                 overlay_protected_smc_syms(program, blob.machine_id, blob.state_id, &ovl_opt_asm);
             let ovl_opt_asm =
@@ -1856,6 +1812,7 @@ fn link_overlays(
                     fn_private_ranges,
                     fn_sb_ranges,
                     no_bc_fns,
+                    Some(&analysis.remat_info(program, layout)),
                 );
                 let ovl_protected = overlay_protected_smc_syms(
                     program,

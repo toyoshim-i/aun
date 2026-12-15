@@ -1938,7 +1938,13 @@ fn shared_effects_include_implicit_port_inputs_and_zeroing() {
 fn typed_pipeline_preserves_tail_call_liveness_without_text_reparsing() {
     let mut stream = LirEmission::new();
     stream.emit_text("f:\n call g ; @uses=a\n ret ; @live=b,c\n");
-    let optimized = optimize_lir_full(stream, &HashMap::new(), &HashMap::new(), &HashSet::new());
+    let optimized = optimize_lir_full(
+        stream,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        None,
+    );
     let (items, annots) = crate::superopt::emission_parts(optimized);
     assert_eq!(items.len(), annots.len());
     let index = items.iter().position(|item| matches!(item, LirItem::Inst(crate::lir::LirInst::Jp { target, .. }) if target=="g")).unwrap();

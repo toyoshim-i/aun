@@ -77,7 +77,7 @@ pub fn optimize_asm_full(
     no_bc_fns: &HashSet<String>,
 ) -> String {
     let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
-    let lines = optimize_lines(lines, fn_private_ranges, fn_sb_ranges, no_bc_fns);
+    let lines = optimize_lines(lines, fn_private_ranges, fn_sb_ranges, no_bc_fns, None);
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
     if src.ends_with('\n') {
         out.push('\n');
@@ -85,17 +85,80 @@ pub fn optimize_asm_full(
     out
 }
 
+pub(crate) fn build_fn_sb_ranges(
+    analysis: &crate::analysis::ProgramAnalysis,
+    layout: &crate::uchiguri::RamLayout,
+) -> HashMap<String, (u16, u16)> {
+    let mut out = HashMap::new();
+    for frame in &layout.fn_frames {
+        if let Some(&r) = layout.fn_sb_scratch_ranges.get(&frame.func_id) {
+            let sym = crate::analysis::z80_sym(&frame.name);
+            if analysis
+                .fns
+                .get(frame.func_id as usize)
+                .is_some_and(|fa| fa.has_ix_static_fast_entry)
+            {
+                out.insert(format!("{sym}__ix"), r);
+            }
+            out.insert(sym, r);
+        }
+    }
+    out
+}
+
+pub(crate) fn build_fn_private_ranges(
+    program: &aun_ir::IrProgram,
+    analysis: &crate::analysis::ProgramAnalysis,
+    layout: &crate::uchiguri::RamLayout,
+) -> HashMap<String, Vec<(u16, u16)>> {
+    let mut fn_private_ranges: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+    for frame in &layout.fn_frames {
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        let fa = analysis.fns.get(frame.func_id as usize);
+        if frame.scratch_size > 0 {
+            ranges.push((
+                frame.scratch_base,
+                frame.scratch_base.wrapping_add(frame.scratch_size),
+            ));
+        }
+        if let Some(func) = program.functions.get(frame.func_id as usize)
+            && let Some(fa) = fa
+        {
+            for (slot_idx, local) in func.locals.iter().enumerate() {
+                if !fa.escaped_locals[slot_idx]
+                    && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
+                {
+                    let sz = program.type_size(&local.ty);
+                    if sz > 0 {
+                        ranges.push((addr, addr.wrapping_add(sz)));
+                    }
+                }
+            }
+        }
+        // Always register every top-level function symbol so `partition_fn_spans` sees
+        // every function boundary even when a callee has zero private RAM ranges.
+        let sym = crate::analysis::z80_sym(&frame.name);
+        if fa.is_some_and(|a| a.has_ix_static_fast_entry) {
+            fn_private_ranges.insert(format!("{sym}__ix"), ranges.clone());
+        }
+        fn_private_ranges.insert(sym, ranges);
+    }
+    fn_private_ranges
+}
+
 pub(crate) fn optimize_lir_full(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) -> LirEmission {
     LirEmission::from_lines(optimize_lines(
         stream.into_lines(),
         fn_private_ranges,
         fn_sb_ranges,
         no_bc_fns,
+        remat_info,
     ))
 }
 
@@ -104,6 +167,7 @@ fn optimize_lines(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) -> Vec<LirLine> {
     let mut lines: LineBuffer = lines.into();
     let mut converged = false;
@@ -171,6 +235,7 @@ fn optimize_lines(
                 &next3,
                 fn_private_ranges,
                 fn_sb_ranges,
+                remat_info,
             )
         };
         let (next3b, changed3b) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {

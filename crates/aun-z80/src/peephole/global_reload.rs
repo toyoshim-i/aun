@@ -11,8 +11,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
-use super::index_copy::{collect_fn_spans, is_dead_at};
+use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, detect_uchiguri_base, rule_view};
+use crate::analysis::RematProgramInfo;
 use crate::lir::{
     AluOp8, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, MemoryAddress,
     MemoryKind, MemorySize, Op8, Reg8, Reg16, RegSet, SymExpr,
@@ -1048,15 +1049,244 @@ fn remat_fixed_disjoint(a: &SymExpr, a_sz: u16, b: &SymExpr, b_sz: u16) -> bool 
     }
 }
 
-/// #619: Rematerialize single-def 1-byte `__aun_ram` private/sb spill slots initialized from
-/// an unmodified `(ix + d)` / `(iy + d)` field or static `u8` address (`ld a, (0xXXXX)`).
-/// Verifies exact CFG domination and immutability along every path from def to every use,
-/// rewrites `ld a, (slot); ld r, a` directly into `ld r, (ix + d)` when `A` is dead after,
-/// and eliminates the dead spill store (and feeding load when `A` is dead after the store).
+#[derive(Clone, Copy, Debug)]
+struct SlotWrite {
+    load_hl_idx: Option<usize>,
+    st_idx: usize,
+}
+
+impl SlotWrite {
+    fn first_idx(self) -> usize {
+        self.load_hl_idx.unwrap_or(self.st_idx)
+    }
+}
+
+fn sym_expr_is_rom_const(expr: &SymExpr, rom_syms: &HashSet<String>) -> bool {
+    match expr {
+        SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => rom_syms.contains(s),
+        SymExpr::Addr(_) => false,
+    }
+}
+
+/// Checks whether a `pop ix` / `pop iy` at `pop_idx` inside `[bb_s..=pop_idx]` is immediately
+/// fed by a `push hl`/`push de`/`push bc` whose value was derived from a ROM `const` symbol
+/// in `rom_syms` within the same basic block (e.g. `ld de, S5B_STAR_TBL; add hl, de; push hl; pop ix`).
+fn pop_idx_is_rom_derived(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    bb_s: usize,
+    pop_idx: usize,
+    rom_syms: &HashSet<String>,
+) -> bool {
+    let Some(push_idx) = (bb_s..pop_idx)
+        .rev()
+        .find(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
+    else {
+        return false;
+    };
+    let LirItem::Inst(LirInst::Push(pushed_pair)) = &lines[push_idx].item else {
+        return false;
+    };
+    if !matches!(pushed_pair, Reg16::HL | Reg16::DE | Reg16::BC) {
+        return false;
+    }
+    let mut tracked = RegSet::r16(*pushed_pair);
+    let mut steps = 0usize;
+    let mut k = push_idx;
+    while k > bb_s && steps < 12 {
+        k -= 1;
+        if !matches!(kinds[k], RuleKind::Inst { .. }) {
+            continue;
+        }
+        steps += 1;
+        let LirItem::Inst(ref inst) = lines[k].item else {
+            return false;
+        };
+        match inst {
+            LirInst::Ld16Imm { dst, val } if tracked.intersects(RegSet::r16(*dst)) => {
+                if sym_expr_is_rom_const(val, rom_syms) {
+                    return true;
+                }
+                tracked = tracked.without(RegSet::r16(*dst));
+                if tracked == RegSet::NONE {
+                    return false;
+                }
+            }
+            LirInst::Add16 { dst, src } if tracked.intersects(RegSet::r16(*dst)) => {
+                tracked |= RegSet::r16(*src);
+            }
+            LirInst::ExDeHl
+                if tracked.intersects(RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE)) =>
+            {
+                let had_hl = tracked.intersects(RegSet::r16(Reg16::HL));
+                let had_de = tracked.intersects(RegSet::r16(Reg16::DE));
+                tracked = tracked.without(RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE));
+                if had_hl {
+                    tracked |= RegSet::r16(Reg16::DE);
+                }
+                if had_de {
+                    tracked |= RegSet::r16(Reg16::HL);
+                }
+            }
+            _ => {
+                let eff = inst.effects();
+                if eff.flow != ControlFlow::Next || eff.unknown {
+                    return false;
+                }
+                if eff.writes.intersects(tracked) {
+                    // Preserve other tracked regs (e.g. `ld l, a; ld h, 0` computes index in HL while DE holds ROM base).
+                    tracked = tracked.without(eff.writes);
+                    if tracked == RegSet::NONE {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Proves via backward CFG trace from `at_idx` whether `idx_reg` (`IX` or `IY`) holds a pointer
+/// into immutable ROM `const` data (derived from `remat_info.rom_const_syms` or `rom_ix_fns`).
+#[allow(clippy::too_many_arguments)]
+fn index_reg_is_rom_at(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    start: usize,
+    fn_name: Option<&str>,
+    block_starts: &[usize],
+    bb_end: &dyn Fn(usize) -> usize,
+    idx_to_bb: &[usize],
+    preds: &[Vec<usize>],
+    at_idx: usize,
+    idx_reg: IndexReg,
+    ix_loads_ram: bool,
+    remat_info: Option<&RematProgramInfo>,
+) -> bool {
+    let Some(ri) = remat_info else {
+        return false;
+    };
+    let idx_r16 = match idx_reg {
+        IndexReg::IX => Reg16::IX,
+        IndexReg::IY => Reg16::IY,
+    };
+    if idx_reg == IndexReg::IX
+        && !ix_loads_ram
+        && fn_name.is_some_and(|f| ri.rom_ix_fns.contains(f))
+    {
+        // Confirm no non-ROM `ld ix, ...` exists in the function before trusting `rom_ix_fns`.
+        let end = bb_end(block_starts.len() - 1);
+        let has_other_ix_def = (start..end).any(|k| match &lines[k].item {
+            LirItem::Inst(LirInst::Ld16Imm { dst, val }) if *dst == Reg16::IX => {
+                !sym_expr_is_rom_const(val, &ri.rom_const_syms)
+            }
+            LirItem::Inst(LirInst::Ld16Mem { dst, .. }) if *dst == Reg16::IX => true,
+            _ => false,
+        });
+        if !has_other_ix_def {
+            return true;
+        }
+    }
+    if ri.rom_const_syms.is_empty() {
+        return false;
+    }
+
+    enum StepOutcome {
+        ProvenRom,
+        NotRom,
+        Continue,
+    }
+    let scan_slice = |from_excl: usize, to_incl: usize, bb_s: usize| -> StepOutcome {
+        let mut k = from_excl;
+        while k > to_incl {
+            k -= 1;
+            if !matches!(kinds[k], RuleKind::Inst { .. }) {
+                continue;
+            }
+            let LirItem::Inst(ref inst) = lines[k].item else {
+                continue;
+            };
+            let eff = inst.effects();
+            if !eff.writes.intersects(RegSet::r16(idx_r16)) {
+                continue;
+            }
+            match inst {
+                LirInst::Ld16Imm { dst, val } if *dst == idx_r16 => {
+                    return if sym_expr_is_rom_const(val, &ri.rom_const_syms) {
+                        StepOutcome::ProvenRom
+                    } else {
+                        StepOutcome::NotRom
+                    };
+                }
+                LirInst::Pop(r) if *r == idx_r16 => {
+                    return if pop_idx_is_rom_derived(lines, kinds, bb_s, k, &ri.rom_const_syms) {
+                        StepOutcome::ProvenRom
+                    } else {
+                        StepOutcome::NotRom
+                    };
+                }
+                // Stepping an already-ROM index pointer stays in ROM.
+                LirInst::Add16 { dst, .. } | LirInst::Inc16(dst) | LirInst::Dec16(dst)
+                    if *dst == idx_r16 =>
+                {
+                    continue;
+                }
+                _ => return StepOutcome::NotRom,
+            }
+        }
+        StepOutcome::Continue
+    };
+
+    let at_bb = idx_to_bb[at_idx - start];
+    match scan_slice(at_idx, block_starts[at_bb], block_starts[at_bb]) {
+        StepOutcome::ProvenRom => return true,
+        StepOutcome::NotRom => return false,
+        StepOutcome::Continue => {}
+    }
+    if at_bb == 0 || preds[at_bb].is_empty() {
+        return false;
+    }
+    let mut visited = vec![false; block_starts.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &p in &preds[at_bb] {
+        if !visited[p] {
+            visited[p] = true;
+            queue.push_back(p);
+        }
+    }
+    while let Some(bi) = queue.pop_front() {
+        match scan_slice(bb_end(bi), block_starts[bi], block_starts[bi]) {
+            StepOutcome::ProvenRom => continue,
+            StepOutcome::NotRom => return false,
+            StepOutcome::Continue => {
+                if bi == 0 || preds[bi].is_empty() {
+                    return false;
+                }
+                for &p in &preds[bi] {
+                    if !visited[p] {
+                        visited[p] = true;
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// #619: Rematerialize 1-byte `__aun_ram` private/sb spill slots initialized from an unmodified
+/// `(ix + d)` / `(iy + d)` field or static `u8` address (`ld a, (0xXXXX)`).
+///
+/// Uses per-slot reaching definitions so multi-def reused spill slots (e.g. `p.sx` in
+/// `render_vfx`) rematerialize in each independent live range, handles `ld hl, slot; ld (hl), a`
+/// stores, preserves ROM `const` `(ix + d)` across IX-preserving calls, and uses whole-program
+/// transitive callee write sets (`RematProgramInfo`) to rematerialize `pub static mut` `u8`
+/// fields across calls that never write them.
 pub(super) fn rematerialize_u8_indexed_and_static_spills(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    remat_info: Option<&RematProgramInfo>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -1172,8 +1402,9 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             }
         }
 
-        // Collect all 1-byte private/sb slot accesses and disqualified slots.
-        let mut slot_writes: HashMap<u16, Vec<usize>> = HashMap::new();
+        // Collect all 1-byte private/sb slot accesses (including `ld hl, slot; ld (hl), a` when
+        // HL is dead after the store) and disqualified slots.
+        let mut slot_writes: HashMap<u16, Vec<SlotWrite>> = HashMap::new();
         let mut slot_reads: HashMap<u16, Vec<usize>> = HashMap::new();
         let mut disqualified: HashSet<u16> = HashSet::new();
 
@@ -1189,7 +1420,10 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         if protected[idx - start] || *src != Reg8::A {
                             disqualified.insert(abs);
                         } else {
-                            slot_writes.entry(abs).or_default().push(idx);
+                            slot_writes.entry(abs).or_default().push(SlotWrite {
+                                load_hl_idx: None,
+                                st_idx: idx,
+                            });
                         }
                     }
                 }
@@ -1210,8 +1444,38 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         disqualified.insert(abs.wrapping_add(1));
                     }
                 }
-                LirInst::Ld16Imm { val, .. } => {
+                LirInst::Ld16Imm { dst, val } => {
                     if let Some(abs) = remat_sym_abs_ram(val, uchiguri_base) {
+                        // Recognize `ld hl, __aun_ram + N; ld (hl), a` (with dead HL after store)
+                        // as a direct 1-byte store to `abs` instead of disqualifying `abs` (#619).
+                        let b_end = bb_end(idx_to_bb[idx - start]);
+                        if *dst == Reg16::HL
+                            && !protected[idx - start]
+                            && remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
+                            && let Some(st_idx) = next_code_in_block(&kinds, idx + 1, b_end)
+                            && !protected[st_idx - start]
+                            && matches!(
+                                &lines[st_idx].item,
+                                LirItem::Inst(LirInst::StHlInd8 {
+                                    src: Op8::Reg(Reg8::A)
+                                })
+                            )
+                            && is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                st_idx + 1,
+                                RegSet::r16(Reg16::HL),
+                                FlagSet::NONE,
+                            )
+                        {
+                            slot_writes.entry(abs).or_default().push(SlotWrite {
+                                load_hl_idx: Some(idx),
+                                st_idx,
+                            });
+                            continue;
+                        }
                         if let Some((s, e)) = sb_range
                             && abs >= s
                             && abs < e
@@ -1246,273 +1510,444 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             if disqualified.contains(&abs) {
                 continue;
             }
-            let writes = &slot_writes[&abs];
-            if writes.len() != 1 {
+            let mut writes = slot_writes[&abs].clone();
+            if writes.is_empty() || writes.len() > 62 {
                 continue;
             }
+            writes.sort_by_key(|w| w.st_idx);
             let Some(reads) = slot_reads.get(&abs) else {
                 continue;
             };
             if reads.is_empty() {
                 continue;
             }
-            let def_st_idx = writes[0];
-            if touched.contains(&def_st_idx) {
-                continue;
-            }
-            let def_bb = idx_to_bb[def_st_idx - start];
-            let def_bb_start = block_starts[def_bb];
-            let Some(def_ld_idx) = (def_bb_start..def_st_idx)
-                .rev()
-                .find(|&k| !matches!(kinds[k], RuleKind::EmptyOrComment))
-            else {
-                continue;
-            };
-            if !matches!(kinds[def_ld_idx], RuleKind::Inst { .. })
-                || protected[def_ld_idx - start]
-                || touched.contains(&def_ld_idx)
-            {
-                continue;
-            }
-            let src = match &lines[def_ld_idx].item {
-                LirItem::Inst(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Indexed(idx_reg, disp),
-                }) => RematU8Src::Indexed(*idx_reg, *disp),
-                LirItem::Inst(LirInst::LdMem8 {
-                    dst: Reg8::A,
-                    addr: src_sym,
-                }) if !remat_is_aun_ram_sym(src_sym) => RematU8Src::Static(src_sym.clone()),
-                _ => continue,
-            };
 
-            let inst_invalidates = |k: usize| -> bool {
-                if protected[k - start] {
-                    return true;
-                }
-                let LirItem::Inst(ref inst) = lines[k].item else {
-                    return !matches!(
-                        lines[k].item,
-                        LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_)
-                    );
-                };
-                let eff = inst.effects();
-                if matches!(
-                    eff.flow,
-                    ControlFlow::Call { .. } | ControlFlow::Indirect { .. } | ControlFlow::Unknown
-                ) || eff.unknown
-                    || eff.io
-                    || eff.changes_interrupts
-                {
-                    return true;
-                }
-                match &src {
-                    RematU8Src::Indexed(idx_reg, disp) => {
-                        let (idx_r16, allow_priv) = match idx_reg {
-                            IndexReg::IX => (Reg16::IX, !ix_loads_ram),
-                            IndexReg::IY => (Reg16::IY, !iy_loads_ram),
-                        };
-                        if eff.writes.intersects(RegSet::r16(idx_r16)) {
-                            return true;
-                        }
-                        for mem in eff.memory.iter().flatten() {
-                            if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
-                                let safe = match mem.address {
-                                    MemoryAddress::Indirect {
-                                        base: Reg16::SP, ..
-                                    } => true,
-                                    MemoryAddress::Indirect { base, displacement }
-                                        if base == idx_r16
-                                            && displacement != i16::from(*disp)
-                                            && mem.size == MemorySize::Bytes(1) =>
-                                    {
-                                        true
-                                    }
-                                    MemoryAddress::Fixed(sym) => {
-                                        remat_sym_abs_ram(sym, uchiguri_base).is_some_and(|a| {
-                                            remat_in_sb_or_priv(
-                                                a,
-                                                sb_range,
-                                                priv_ranges,
-                                                allow_priv,
-                                            )
-                                        })
-                                    }
-                                    _ => false,
-                                };
-                                if !safe {
-                                    return true;
-                                }
-                            }
-                        }
-                        false
+            // Compute exact per-slot reaching definitions across CFG `0..nb` (#619).
+            // Bit `wi` represents `writes[wi]`; bit 63 (`UNDEF_BIT`) represents entry/undef.
+            const UNDEF_BIT: u64 = 1u64 << 63;
+            let mut gen_bb: Vec<Option<usize>> = vec![None; nb];
+            for (wi, w) in writes.iter().enumerate() {
+                let wbb = idx_to_bb[w.st_idx - start];
+                gen_bb[wbb] = Some(wi);
+            }
+            let mut in_mask = vec![0u64; nb];
+            let mut out_mask = vec![0u64; nb];
+            in_mask[0] = UNDEF_BIT;
+            for bi in 0..nb {
+                out_mask[bi] = gen_bb[bi].map_or(in_mask[bi], |wi| 1u64 << wi);
+            }
+            loop {
+                let mut df_changed = false;
+                for bi in 0..nb {
+                    let mut new_in = if bi == 0 { UNDEF_BIT } else { 0u64 };
+                    for &p in &preds[bi] {
+                        new_in |= out_mask[p];
                     }
-                    RematU8Src::Static(src_sym) => {
-                        for mem in eff.memory.iter().flatten() {
-                            if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
-                                let safe = match mem.address {
-                                    MemoryAddress::Indirect {
-                                        base: Reg16::SP, ..
-                                    } => true,
-                                    MemoryAddress::Fixed(sym2) => {
-                                        let sz2 = match mem.size {
-                                            MemorySize::Bytes(b) => b,
-                                            _ => u16::MAX,
-                                        };
-                                        sz2 != u16::MAX
-                                            && (remat_fixed_disjoint(src_sym, 1, sym2, sz2)
-                                                || remat_sym_abs_ram(sym2, uchiguri_base)
-                                                    .is_some_and(|a| {
-                                                        remat_in_sb_or_priv(
-                                                            a,
-                                                            sb_range,
-                                                            priv_ranges,
-                                                            true,
-                                                        )
-                                                    }))
-                                    }
-                                    _ => false,
-                                };
-                                if !safe {
-                                    return true;
-                                }
-                            }
-                        }
-                        false
+                    if new_in != in_mask[bi] {
+                        in_mask[bi] = new_in;
+                        out_mask[bi] = gen_bb[bi].map_or(new_in, |wi| 1u64 << wi);
+                        df_changed = true;
                     }
                 }
-            };
-
-            // Verify domination + immutability along ALL backward paths from every read to `def_st_idx`.
-            let mut path_ok = true;
-            let mut visited_pred = vec![false; nb];
-            let mut queue: VecDeque<usize> = VecDeque::new();
-            for &r_idx in reads {
-                if touched.contains(&r_idx) {
-                    path_ok = false;
+                if !df_changed {
                     break;
                 }
-                let r_bb = idx_to_bb[r_idx - start];
-                if r_bb == def_bb && r_idx > def_st_idx {
-                    if ((def_st_idx + 1)..r_idx).any(&inst_invalidates) {
-                        path_ok = false;
-                        break;
-                    }
-                } else {
-                    if r_bb == 0 && (r_bb != def_bb || r_idx <= def_st_idx) {
-                        path_ok = false;
-                        break;
-                    }
-                    if (block_starts[r_bb]..r_idx).any(&inst_invalidates) {
-                        path_ok = false;
-                        break;
-                    }
-                    if preds[r_bb].is_empty() {
-                        path_ok = false;
-                        break;
-                    }
-                    for &pbi in &preds[r_bb] {
-                        if !visited_pred[pbi] {
-                            visited_pred[pbi] = true;
-                            queue.push_back(pbi);
-                        }
+            }
+
+            // Precompute reaching-definition mask for each read of `abs`.
+            let read_masks: Vec<(usize, u64)> = reads
+                .iter()
+                .map(|&r_idx| {
+                    let r_bb = idx_to_bb[r_idx - start];
+                    let local_def = writes
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, w)| idx_to_bb[w.st_idx - start] == r_bb && w.st_idx < r_idx)
+                        .map(|(wi, _)| 1u64 << wi);
+                    (r_idx, local_def.unwrap_or(in_mask[r_bb]))
+                })
+                .collect();
+
+            for (wi, &w) in writes.iter().enumerate() {
+                let w_bit = 1u64 << wi;
+                let mut sole_reads: Vec<usize> = Vec::new();
+                let mut has_shared_read = false;
+                for &(r_idx, rmask) in &read_masks {
+                    if rmask == w_bit {
+                        sole_reads.push(r_idx);
+                    } else if (rmask & w_bit) != 0 {
+                        has_shared_read = true;
                     }
                 }
-            }
-            while path_ok && let Some(pbi) = queue.pop_front() {
-                if pbi == def_bb {
-                    if ((def_st_idx + 1)..bb_end(def_bb)).any(&inst_invalidates) {
-                        path_ok = false;
-                        break;
-                    }
+                if sole_reads.is_empty() {
                     continue;
                 }
-                if pbi == 0 || (block_starts[pbi]..bb_end(pbi)).any(&inst_invalidates) {
-                    path_ok = false;
-                    break;
+                let def_st_idx = w.st_idx;
+                let def_first_idx = w.first_idx();
+                if touched.contains(&def_st_idx) || touched.contains(&def_first_idx) {
+                    continue;
                 }
-                if preds[pbi].is_empty() {
-                    path_ok = false;
-                    break;
+                let def_bb = idx_to_bb[def_first_idx - start];
+                let def_bb_start = block_starts[def_bb];
+                let Some(def_ld_idx) = (def_bb_start..def_first_idx)
+                    .rev()
+                    .find(|&k| !matches!(kinds[k], RuleKind::EmptyOrComment))
+                else {
+                    continue;
+                };
+                if !matches!(kinds[def_ld_idx], RuleKind::Inst { .. })
+                    || protected[def_ld_idx - start]
+                    || touched.contains(&def_ld_idx)
+                {
+                    continue;
                 }
-                for &ppbi in &preds[pbi] {
-                    if !visited_pred[ppbi] {
-                        visited_pred[ppbi] = true;
-                        queue.push_back(ppbi);
+                let src = match &lines[def_ld_idx].item {
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Indexed(idx_reg, disp),
+                    }) => RematU8Src::Indexed(*idx_reg, *disp),
+                    LirItem::Inst(LirInst::LdMem8 {
+                        dst: Reg8::A,
+                        addr: src_sym,
+                    }) if !remat_is_aun_ram_sym(src_sym) => {
+                        let is_vol_or_irq = remat_info.is_some_and(|ri| match src_sym {
+                            SymExpr::Addr(a) => ri.is_volatile_or_irq_addr(*a),
+                            SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => {
+                                ri.is_volatile_or_irq_sym(s)
+                            }
+                        });
+                        if is_vol_or_irq {
+                            continue;
+                        }
+                        RematU8Src::Static(src_sym.clone())
+                    }
+                    _ => continue,
+                };
+
+                let is_rom_indexed = match &src {
+                    RematU8Src::Indexed(idx_reg, _) => index_reg_is_rom_at(
+                        lines,
+                        &kinds,
+                        start,
+                        fn_name,
+                        &block_starts,
+                        &bb_end,
+                        &idx_to_bb,
+                        &preds,
+                        def_ld_idx,
+                        *idx_reg,
+                        ix_loads_ram,
+                        remat_info,
+                    ),
+                    RematU8Src::Static(_) => false,
+                };
+
+                let inst_invalidates = |k: usize| -> bool {
+                    if protected[k - start] {
+                        return true;
+                    }
+                    let LirItem::Inst(ref inst) = lines[k].item else {
+                        return !matches!(
+                            lines[k].item,
+                            LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_)
+                        );
+                    };
+                    let eff = inst.effects();
+                    if matches!(
+                        eff.flow,
+                        ControlFlow::Indirect { .. } | ControlFlow::Unknown
+                    ) || eff.unknown
+                        || eff.io
+                        || eff.changes_interrupts
+                    {
+                        return true;
+                    }
+                    if let LirInst::Call { target, .. } = inst {
+                        if known_runtime_call_abi(target.as_str()).is_some() {
+                            return false;
+                        }
+                        let Some(sum) = remat_info.and_then(|ri| ri.fn_writes.get(target.as_str()))
+                        else {
+                            return true;
+                        };
+                        return match &src {
+                            RematU8Src::Indexed(idx_reg, _) => {
+                                let clob_idx = match idx_reg {
+                                    IndexReg::IX => sum.clobbers_ix,
+                                    IndexReg::IY => sum.clobbers_iy,
+                                };
+                                if clob_idx {
+                                    return true;
+                                }
+                                if is_rom_indexed {
+                                    return false;
+                                }
+                                sum.may_write_any
+                                    || !sum.fixed_ranges.is_empty()
+                                    || !sum.written_syms.is_empty()
+                            }
+                            RematU8Src::Static(src_sym) => match src_sym {
+                                SymExpr::Addr(a) => sum.may_write_addr(*a),
+                                SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => {
+                                    sum.may_write_sym_name(s)
+                                }
+                            },
+                        };
+                    }
+                    if matches!(eff.flow, ControlFlow::Call { .. }) {
+                        return true;
+                    }
+                    match &src {
+                        RematU8Src::Indexed(idx_reg, disp) => {
+                            let (idx_r16, allow_priv) = match idx_reg {
+                                IndexReg::IX => (Reg16::IX, !ix_loads_ram),
+                                IndexReg::IY => (Reg16::IY, !iy_loads_ram),
+                            };
+                            if eff.writes.intersects(RegSet::r16(idx_r16)) {
+                                return true;
+                            }
+                            if is_rom_indexed {
+                                // Immutable ROM data cannot be mutated by any RAM store.
+                                return false;
+                            }
+                            for mem in eff.memory.iter().flatten() {
+                                if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
+                                    let safe = match mem.address {
+                                        MemoryAddress::Indirect {
+                                            base: Reg16::SP, ..
+                                        } => true,
+                                        MemoryAddress::Indirect { base, displacement }
+                                            if base == idx_r16
+                                                && displacement != i16::from(*disp)
+                                                && mem.size == MemorySize::Bytes(1) =>
+                                        {
+                                            true
+                                        }
+                                        MemoryAddress::Fixed(sym) => {
+                                            remat_sym_abs_ram(sym, uchiguri_base).is_some_and(|a| {
+                                                remat_in_sb_or_priv(
+                                                    a,
+                                                    sb_range,
+                                                    priv_ranges,
+                                                    allow_priv,
+                                                )
+                                            })
+                                        }
+                                        _ => false,
+                                    };
+                                    if !safe {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        }
+                        RematU8Src::Static(src_sym) => {
+                            for mem in eff.memory.iter().flatten() {
+                                if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
+                                    let safe = match mem.address {
+                                        MemoryAddress::Indirect {
+                                            base: Reg16::SP, ..
+                                        } => true,
+                                        MemoryAddress::Fixed(sym2) => {
+                                            let sz2 = match mem.size {
+                                                MemorySize::Bytes(b) => b,
+                                                _ => u16::MAX,
+                                            };
+                                            sz2 != u16::MAX
+                                                && (remat_fixed_disjoint(src_sym, 1, sym2, sz2)
+                                                    || remat_sym_abs_ram(sym2, uchiguri_base)
+                                                        .is_some_and(|a| {
+                                                            remat_in_sb_or_priv(
+                                                                a,
+                                                                sb_range,
+                                                                priv_ranges,
+                                                                true,
+                                                            )
+                                                        }))
+                                        }
+                                        _ => false,
+                                    };
+                                    if !safe {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    }
+                };
+
+                // Verify immutability along ALL backward paths from every sole read to `def_st_idx`.
+                let mut path_ok = true;
+                let mut visited_pred = vec![false; nb];
+                let mut queue: VecDeque<usize> = VecDeque::new();
+                for &r_idx in &sole_reads {
+                    if touched.contains(&r_idx) {
+                        path_ok = false;
+                        break;
+                    }
+                    let r_bb = idx_to_bb[r_idx - start];
+                    if r_bb == def_bb && r_idx > def_st_idx {
+                        if ((def_st_idx + 1)..r_idx).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                    } else {
+                        if r_bb == 0 && (r_bb != def_bb || r_idx <= def_st_idx) {
+                            path_ok = false;
+                            break;
+                        }
+                        if (block_starts[r_bb]..r_idx).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                        if preds[r_bb].is_empty() {
+                            path_ok = false;
+                            break;
+                        }
+                        for &pbi in &preds[r_bb] {
+                            if !visited_pred[pbi] {
+                                visited_pred[pbi] = true;
+                                queue.push_back(pbi);
+                            }
+                        }
                     }
                 }
-            }
-            if !path_ok {
-                continue;
-            }
+                while path_ok && let Some(pbi) = queue.pop_front() {
+                    if pbi == def_bb {
+                        if ((def_st_idx + 1)..bb_end(def_bb)).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if pbi == 0 || (block_starts[pbi]..bb_end(pbi)).any(&inst_invalidates) {
+                        path_ok = false;
+                        break;
+                    }
+                    if preds[pbi].is_empty() {
+                        path_ok = false;
+                        break;
+                    }
+                    for &ppbi in &preds[pbi] {
+                        if !visited_pred[ppbi] {
+                            visited_pred[ppbi] = true;
+                            queue.push_back(ppbi);
+                        }
+                    }
+                }
+                if !path_ok {
+                    continue;
+                }
 
-            // Rewrite every read and eliminate the dead spill store (and dead feeding load).
-            changed = true;
-            delete.insert(def_st_idx);
-            touched.insert(def_st_idx);
-            if is_dead_at(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                def_st_idx + 1,
-                RegSet::r8(Reg8::A),
-                FlagSet::NONE,
-            ) {
-                delete.insert(def_ld_idx);
-                touched.insert(def_ld_idx);
-            }
+                // If `has_shared_read`, `def_st_idx` cannot be deleted; only proceed if at least
+                // one `sole_read` strictly shrinks via `ld r, (ix + d)` fusion.
+                if has_shared_read {
+                    let any_shrinks = matches!(src, RematU8Src::Indexed(..))
+                        && sole_reads.iter().any(|&r_idx| {
+                            let r_bb_end = bb_end(idx_to_bb[r_idx - start]);
+                            next_code_in_block(&kinds, r_idx + 1, r_bb_end).is_some_and(|next_i| {
+                                !protected[next_i - start]
+                                    && !touched.contains(&next_i)
+                                    && matches!(
+                                        &lines[next_i].item,
+                                        LirItem::Inst(LirInst::Ld8 {
+                                            dst,
+                                            src: Op8::Reg(Reg8::A)
+                                        }) if *dst != Reg8::A
+                                    )
+                                    && is_dead_at(
+                                        lines,
+                                        &kinds,
+                                        end,
+                                        &label_pos,
+                                        next_i + 1,
+                                        RegSet::r8(Reg8::A),
+                                        FlagSet::NONE,
+                                    )
+                            })
+                        });
+                    if !any_shrinks {
+                        continue;
+                    }
+                }
 
-            for &r_idx in reads {
-                touched.insert(r_idx);
-                match &src {
-                    RematU8Src::Indexed(idx_reg, disp) => {
-                        let r_bb_end = bb_end(idx_to_bb[r_idx - start]);
-                        if let Some(next_i) = next_code_in_block(&kinds, r_idx + 1, r_bb_end)
-                            && !protected[next_i - start]
-                            && !touched.contains(&next_i)
-                            && let LirItem::Inst(LirInst::Ld8 {
-                                dst: r_dst,
-                                src: Op8::Reg(Reg8::A),
-                            }) = &lines[next_i].item
-                            && *r_dst != Reg8::A
-                            && is_dead_at(
-                                lines,
-                                &kinds,
-                                end,
-                                &label_pos,
-                                next_i + 1,
-                                RegSet::r8(Reg8::A),
-                                FlagSet::NONE,
-                            )
-                        {
+                // Rewrite every sole read, and eliminate the dead spill store when `!has_shared_read`.
+                changed = true;
+                if !has_shared_read {
+                    delete.insert(def_st_idx);
+                    touched.insert(def_st_idx);
+                    if let Some(hl_idx) = w.load_hl_idx {
+                        delete.insert(hl_idx);
+                        touched.insert(hl_idx);
+                    }
+                    if is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        def_st_idx + 1,
+                        RegSet::r8(Reg8::A),
+                        FlagSet::NONE,
+                    ) {
+                        delete.insert(def_ld_idx);
+                        touched.insert(def_ld_idx);
+                    }
+                }
+
+                for &r_idx in &sole_reads {
+                    touched.insert(r_idx);
+                    match &src {
+                        RematU8Src::Indexed(idx_reg, disp) => {
+                            let r_bb_end = bb_end(idx_to_bb[r_idx - start]);
+                            if let Some(next_i) = next_code_in_block(&kinds, r_idx + 1, r_bb_end)
+                                && !protected[next_i - start]
+                                && !touched.contains(&next_i)
+                                && let LirItem::Inst(LirInst::Ld8 {
+                                    dst: r_dst,
+                                    src: Op8::Reg(Reg8::A),
+                                }) = &lines[next_i].item
+                                && *r_dst != Reg8::A
+                                && is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    end,
+                                    &label_pos,
+                                    next_i + 1,
+                                    RegSet::r8(Reg8::A),
+                                    FlagSet::NONE,
+                                )
+                            {
+                                replace.insert(
+                                    r_idx,
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: *r_dst,
+                                        src: Op8::Indexed(*idx_reg, *disp),
+                                    }),
+                                );
+                                delete.insert(next_i);
+                                touched.insert(next_i);
+                            } else {
+                                replace.insert(
+                                    r_idx,
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::Indexed(*idx_reg, *disp),
+                                    }),
+                                );
+                            }
+                        }
+                        RematU8Src::Static(src_sym) => {
                             replace.insert(
                                 r_idx,
-                                LirLine::from(LirInst::Ld8 {
-                                    dst: *r_dst,
-                                    src: Op8::Indexed(*idx_reg, *disp),
-                                }),
-                            );
-                            delete.insert(next_i);
-                            touched.insert(next_i);
-                        } else {
-                            replace.insert(
-                                r_idx,
-                                LirLine::from(LirInst::Ld8 {
+                                LirLine::from(LirInst::LdMem8 {
                                     dst: Reg8::A,
-                                    src: Op8::Indexed(*idx_reg, *disp),
+                                    addr: src_sym.clone(),
                                 }),
                             );
                         }
-                    }
-                    RematU8Src::Static(src_sym) => {
-                        replace.insert(
-                            r_idx,
-                            LirLine::from(LirInst::LdMem8 {
-                                dst: Reg8::A,
-                                addr: src_sym.clone(),
-                            }),
-                        );
                     }
                 }
             }
@@ -1570,7 +2005,7 @@ render_vfx_bb2:
         let lines =
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) =
-            rematerialize_u8_indexed_and_static_spills(&lines, &priv_r, &HashMap::new());
+            rematerialize_u8_indexed_and_static_spills(&lines, &priv_r, &HashMap::new(), None);
         assert!(changed);
         let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
         assert!(
@@ -1585,7 +2020,7 @@ render_vfx_bb2:
         let lines_ix =
             LirLine::parse_legacy_lines(&ix_mod.lines().map(str::to_string).collect::<Vec<_>>());
         let (_, changed_ix) =
-            rematerialize_u8_indexed_and_static_spills(&lines_ix, &priv_r, &HashMap::new());
+            rematerialize_u8_indexed_and_static_spills(&lines_ix, &priv_r, &HashMap::new(), None);
         assert!(!changed_ix);
 
         // Example 2: static `u8` `(0xEF62)` rematerialized across branches, and blocked when `(0xEF62)` is mutated.
@@ -1611,7 +2046,7 @@ render_boss_bb2:
         let lines2 =
             LirLine::parse_legacy_lines(&ex2.lines().map(str::to_string).collect::<Vec<_>>());
         let (out2, changed2) =
-            rematerialize_u8_indexed_and_static_spills(&lines2, &priv2, &HashMap::new());
+            rematerialize_u8_indexed_and_static_spills(&lines2, &priv2, &HashMap::new(), None);
         assert!(changed2);
         let got2 = out2.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
         assert!(
@@ -1624,7 +2059,185 @@ render_boss_bb2:
         let lines_m =
             LirLine::parse_legacy_lines(&mutated.lines().map(str::to_string).collect::<Vec<_>>());
         let (_, changed_m) =
-            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv2, &HashMap::new());
+            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv2, &HashMap::new(), None);
         assert!(!changed_m);
+    }
+
+    #[test]
+    fn issue619_followup_multidef_rom_const_and_pub_static_across_calls() {
+        use crate::analysis::{FnWriteSummary, RematProgramInfo};
+
+        // 1. Multi-def reused spill slot `__aun_ram + 566` (`p.sx` in `render_vfx_bb57`):
+        // slot is reused in two disjoint live ranges; range 2 (`ld a, (ix + 4)`) rematerializes cleanly!
+        let multi = "\
+__aun_ram = 0xC000
+render_vfx:
+    ld a, b
+    ld (__aun_ram + 566), a
+    ld a, (__aun_ram + 566)
+    ld (0xC010), a
+render_vfx_bb57:
+    ld a, (ix + 4)
+    ld (__aun_ram + 566), a
+    ld a, (ix + 0)
+    or a
+    jr z, render_vfx_bb58
+    ld a, (__aun_ram + 566)
+    ld (0xC011), a
+render_vfx_bb58:
+    ret ; @live=-
+";
+        let mut priv_m = HashMap::new();
+        priv_m.insert(
+            "render_vfx".to_string(),
+            vec![(0xC000 + 566u16, 0xC000 + 567u16)],
+        );
+        let lines_m =
+            LirLine::parse_legacy_lines(&multi.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_m, changed_m) =
+            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv_m, &HashMap::new(), None);
+        assert!(changed_m);
+        let got_m = out_m.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_m.contains("render_vfx_bb57:\n    ld a, (ix + 0)")
+                && got_m.contains("ld a, (ix + 4)\n    ld (0xC011), a"),
+            "issue #619 follow-up 1: multi-def slot should rematerialize bb57 live range:\n{got_m}"
+        );
+
+        // 2. Immutable ROM `const (ix + 2)` across `call s5b_xor_mask` with `ld hl, slot; ld (hl), a`:
+        let rom_call = "\
+__aun_ram = 0xC000
+s5b_draw_star_idx:
+    ld de, S5B_STAR_TBL
+    add hl, de
+    push hl
+    pop ix
+    ld a, (ix + 2)
+    ld hl, __aun_ram + 753
+    ld (hl), a
+    ld a, (ix + 0)
+    call s5b_xor_mask ; @uses=a
+    ld a, (__aun_ram + 753)
+    ld (0xC020), a
+    ret ; @live=-
+";
+        let mut priv_r = HashMap::new();
+        priv_r.insert(
+            "s5b_draw_star_idx".to_string(),
+            vec![(0xC000 + 753u16, 0xC000 + 754u16)],
+        );
+        let mut info = RematProgramInfo::default();
+        info.rom_const_syms.insert("S5B_STAR_TBL".to_string());
+        info.fn_writes.insert(
+            "s5b_xor_mask".to_string(),
+            FnWriteSummary {
+                may_write_any: true,
+                clobbers_ix: false,
+                clobbers_iy: true,
+                ..FnWriteSummary::default()
+            },
+        );
+        let lines_r =
+            LirLine::parse_legacy_lines(&rom_call.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_r, changed_r) = rematerialize_u8_indexed_and_static_spills(
+            &lines_r,
+            &priv_r,
+            &HashMap::new(),
+            Some(&info),
+        );
+        assert!(changed_r);
+        let got_r = out_r.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            !got_r.contains("__aun_ram + 753")
+                && got_r.contains(
+                    "call s5b_xor_mask ; @uses=a\n    ld a, (ix + 2)\n    ld (0xC020), a"
+                ),
+            "issue #619 follow-up 2: ROM const (ix + 2) should rematerialize across IX-preserving call:\n{got_r}"
+        );
+
+        // Soundness: if callee clobbers IX, MUST NOT rematerialize ROM `(ix + 2)`!
+        let mut info_clob_ix = info.clone();
+        info_clob_ix
+            .fn_writes
+            .get_mut("s5b_xor_mask")
+            .unwrap()
+            .clobbers_ix = true;
+        let (_, changed_clob_ix) = rematerialize_u8_indexed_and_static_spills(
+            &lines_r,
+            &priv_r,
+            &HashMap::new(),
+            Some(&info_clob_ix),
+        );
+        assert!(!changed_clob_ix);
+
+        // 3. `pub static mut` `u8` (`S5B_STATE.atk_mode` at `0xEF62`) across internal Aun call
+        // whose transitive write-set writes `0xEF65` (disjoint from `0xEF62`):
+        let static_call = "\
+__aun_ram = 0xC000
+render_boss_anim:
+    ld a, (0xEF62)
+    ld (__aun_ram + 785), a
+    call s5b_pre_cap_guard ; @uses=-
+    ld a, (__aun_ram + 785)
+    ld (0xC030), a
+    ret ; @live=-
+";
+        let mut priv_s = HashMap::new();
+        priv_s.insert(
+            "render_boss_anim".to_string(),
+            vec![(0xC000 + 785u16, 0xC000 + 786u16)],
+        );
+        info.fn_writes.insert(
+            "s5b_pre_cap_guard".to_string(),
+            FnWriteSummary {
+                may_write_any: false,
+                fixed_ranges: vec![(0xEF65, 0xEF66)],
+                ..FnWriteSummary::default()
+            },
+        );
+        let lines_s = LirLine::parse_legacy_lines(
+            &static_call.lines().map(str::to_string).collect::<Vec<_>>(),
+        );
+        let (out_s, changed_s) = rematerialize_u8_indexed_and_static_spills(
+            &lines_s,
+            &priv_s,
+            &HashMap::new(),
+            Some(&info),
+        );
+        assert!(changed_s);
+        let got_s = out_s.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            !got_s.contains("__aun_ram + 785")
+                && got_s.contains(
+                    "call s5b_pre_cap_guard ; @uses=-\n    ld a, (0xEF62)\n    ld (0xC030), a"
+                ),
+            "issue #619 follow-up 3: static 0xEF62 should rematerialize across disjoint-write call:\n{got_s}"
+        );
+
+        // Soundness: if callee writes `0xEF62` (or `0xEF62` is volatile/IRQ-owned), MUST NOT rematerialize!
+        let mut info_writes_62 = info.clone();
+        info_writes_62
+            .fn_writes
+            .get_mut("s5b_pre_cap_guard")
+            .unwrap()
+            .fixed_ranges
+            .push((0xEF62, 0xEF63));
+        let (_, changed_w62) = rematerialize_u8_indexed_and_static_spills(
+            &lines_s,
+            &priv_s,
+            &HashMap::new(),
+            Some(&info_writes_62),
+        );
+        assert!(!changed_w62);
+
+        let mut info_vol = info.clone();
+        info_vol.volatile_or_irq_ranges.push((0xEF62, 0xEF63));
+        let (_, changed_vol) = rematerialize_u8_indexed_and_static_spills(
+            &lines_s,
+            &priv_s,
+            &HashMap::new(),
+            Some(&info_vol),
+        );
+        assert!(!changed_vol);
     }
 }
