@@ -21,6 +21,7 @@ mod index_copy;
 mod local;
 mod loop_hl;
 mod opt_wave;
+mod opt_wave_ext;
 mod pair_copy;
 mod reg_cache;
 mod size_peep;
@@ -178,6 +179,8 @@ fn optimize_lines(
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
         let (next3b, changed3b2) = opt_wave::sink_a_past_push_pop_af(&next3b);
+        let (next3b, changed3b3) =
+            opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&next3b, no_bc_fns);
         let (next3c, changed3c) = if fn_private_ranges.is_empty() {
             (next3b, false)
         } else {
@@ -215,6 +218,7 @@ fn optimize_lines(
             && !changed3
             && !changed3b
             && !changed3b2
+            && !changed3b3
             && !changed3c
             && !changed3d
             && !changed4

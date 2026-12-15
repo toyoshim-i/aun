@@ -13,7 +13,7 @@ fn reg8_to_regset(r: Reg8) -> RegSet {
     RegSet::r8(r)
 }
 
-fn is_barrier_comment(line: &LirLine) -> bool {
+pub(super) fn is_barrier_comment(line: &LirLine) -> bool {
     matches!(
         line.annotations.region,
         Some(
@@ -25,7 +25,7 @@ fn is_barrier_comment(line: &LirLine) -> bool {
     )
 }
 
-fn next_inst_idx(
+pub(super) fn next_inst_idx(
     lines: &[LirLine],
     kinds: &[RuleKind],
     mut idx: usize,
@@ -46,7 +46,7 @@ fn next_inst_idx(
     None
 }
 
-fn partition_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
+pub(super) fn partition_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
     let mut fn_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;
@@ -88,7 +88,7 @@ fn partition_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usiz
     fn_spans
 }
 
-fn inst_of(line: &LirLine) -> Option<&LirInst> {
+pub(super) fn inst_of(line: &LirLine) -> Option<&LirInst> {
     match &line.item {
         LirItem::Inst(inst) => Some(inst),
         _ => None,
@@ -1285,15 +1285,15 @@ fn regset_intersect(a: RegSet, b: RegSet) -> RegSet {
 }
 
 #[derive(Default)]
-struct SliceSummary {
-    upward_reads: RegSet,
-    writes: RegSet,
-    upward_reads_flags: bool,
-    reads_mem: bool,
-    writes_mem: bool,
+pub(super) struct SliceSummary {
+    pub(super) upward_reads: RegSet,
+    pub(super) writes: RegSet,
+    pub(super) upward_reads_flags: bool,
+    pub(super) reads_mem: bool,
+    pub(super) writes_mem: bool,
 }
 
-fn summarize_straight_line_slice(
+pub(super) fn summarize_straight_line_slice(
     lines: &[LirLine],
     kinds: &[RuleKind],
     start: usize,
@@ -1419,7 +1419,7 @@ pub(super) fn sink_a_past_push_pop_af(lines: &[LirLine]) -> (LineBuffer, bool) {
                     break;
                 }
                 mid_insts += 1;
-                if mid_insts > 12 {
+                if mid_insts > 16 {
                     break;
                 }
             }
@@ -1455,7 +1455,7 @@ pub(super) fn sink_a_past_push_pop_af(lines: &[LirLine]) -> (LineBuffer, bool) {
             let mut found_p: Option<usize> = None;
             let mut back_insts = 0usize;
             let mut k = push_idx;
-            while k > min_p_bound && back_insts < 6 {
+            while k > min_p_bound && back_insts < 10 {
                 k -= 1;
                 if is_barrier_comment(&lines[k]) {
                     break;
@@ -1532,12 +1532,12 @@ pub(super) fn sink_a_past_push_pop_af(lines: &[LirLine]) -> (LineBuffer, bool) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum WalkBase {
+pub(super) enum WalkBase {
     Addr,
     Sym(String),
 }
 
-fn split_walk_addr(expr: &SymExpr) -> Option<(WalkBase, i32)> {
+pub(super) fn split_walk_addr(expr: &SymExpr) -> Option<(WalkBase, i32)> {
     match expr {
         SymExpr::Addr(a) => Some((WalkBase::Addr, i32::from(*a))),
         SymExpr::Sym(s) => Some((WalkBase::Sym(s.clone()), 0)),
