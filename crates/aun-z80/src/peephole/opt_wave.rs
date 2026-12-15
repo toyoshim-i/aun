@@ -994,8 +994,18 @@ pub(super) fn eliminate_ram_pair_bounces(
             }
         }
 
-        // Per-line replacement (None = keep original line, Some(vec) = replace with vec).
+        // Per-line replacement (None = keep original line, Some(vec) = replace with vec),
+        // optional lines inserted immediately after line `i`, and claimed indices to avoid
+        // overlapping rewrites in one pass.
         let mut replacements: Vec<Option<Vec<LirLine>>> = vec![None; fn_e - fn_s];
+        let mut inserts_after: Vec<Vec<LirLine>> = vec![Vec::new(); fn_e - fn_s];
+        let mut claimed: Vec<bool> = vec![false; fn_e - fn_s];
+        let fn_takes_ram_addr = (fn_s..fn_e).any(|idx| {
+            matches!(
+                inst_of(&lines[idx]),
+                Some(LirInst::Ld16Imm { val, .. }) if parse_aun_ram_off(val).is_some()
+            )
+        });
         let mut in_asm = false;
         let mut in_volatile = false;
 
@@ -1007,7 +1017,7 @@ pub(super) fn eliminate_ram_pair_bounces(
                 Some(LirRegion::VolatileEnd) => in_volatile = false,
                 _ => {}
             }
-            if in_asm || in_volatile || replacements[i - fn_s].is_some() {
+            if in_asm || in_volatile || claimed[i - fn_s] || replacements[i - fn_s].is_some() {
                 continue;
             }
             let Some(LirInst::St16Mem { addr, src }) = inst_of(&lines[i]) else {
@@ -1027,6 +1037,74 @@ pub(super) fn eliminate_ram_pair_bounces(
                 })
             });
 
+            // Scan backwards within the same basic block to discover known constant high/low
+            // bytes of `src` (e.g. `ld h, 0x00` right before `ld (__aun_ram + 3), hl` in #620).
+            let mut src_hi_const: Option<u8> = None;
+            let mut src_lo_const: Option<u8> = None;
+            let mut hi_done = false;
+            let mut lo_done = false;
+            let mut back_steps = 0usize;
+            let mut bk = i;
+            while bk > fn_s && back_steps < 8 && !(hi_done && lo_done) {
+                bk -= 1;
+                if is_barrier_comment(&lines[bk]) {
+                    break;
+                }
+                match &kinds[bk] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { .. } => {}
+                }
+                let Some(binst) = inst_of(&lines[bk]) else {
+                    break;
+                };
+                back_steps += 1;
+                match binst {
+                    LirInst::Ld8 {
+                        dst,
+                        src: Op8::Imm(imm),
+                    } => {
+                        if *dst == src_hi && !hi_done {
+                            src_hi_const = Some(*imm);
+                            hi_done = true;
+                        } else if *dst == src_lo && !lo_done {
+                            src_lo_const = Some(*imm);
+                            lo_done = true;
+                        }
+                    }
+                    LirInst::Ld16Imm {
+                        dst,
+                        val: SymExpr::Addr(a),
+                    } if *dst == *src => {
+                        if !hi_done {
+                            src_hi_const = Some((*a >> 8) as u8);
+                            hi_done = true;
+                        }
+                        if !lo_done {
+                            src_lo_const = Some((*a & 0xFF) as u8);
+                            lo_done = true;
+                        }
+                    }
+                    _ => {
+                        let beff = binst.effects();
+                        if beff.flow != ControlFlow::Next || beff.unknown {
+                            break;
+                        }
+                        if beff.writes.intersects(RegSet::r8(src_hi)) {
+                            hi_done = true;
+                        }
+                        if beff.writes.intersects(RegSet::r8(src_lo)) {
+                            lo_done = true;
+                        }
+                    }
+                }
+            }
+
+            let mut src_clobbered = false;
+            let mut touched_regs = RegSet::NONE;
+            let mut noop_writes: Vec<usize> = Vec::new();
+            let mut scan_insts = 0usize;
+
             for j in (i + 1)..fn_e {
                 if is_barrier_comment(&lines[j]) {
                     break;
@@ -1036,62 +1114,126 @@ pub(super) fn eliminate_ram_pair_bounces(
                     RuleKind::Label(_) | RuleKind::Directive => break,
                     RuleKind::Inst { .. } => {}
                 }
-                if replacements[j - fn_s].is_some() {
+                if claimed[j - fn_s] || replacements[j - fn_s].is_some() {
                     break;
                 }
                 let Some(jinst) = inst_of(&lines[j]) else {
                     break;
                 };
+                scan_insts += 1;
+                if scan_insts > 24 {
+                    break;
+                }
                 if let LirInst::Ld16Mem { dst, addr: addr2 } = jinst
                     && addr2 == addr
                     && let Some((dst_hi, dst_lo)) = pair_hi_lo(*dst)
                 {
-                    if *dst == *src {
-                        replacements[j - fn_s] = Some(Vec::new());
+                    if !src_clobbered {
+                        // Drop any redundant no-op `ld h/l, same_imm` seen before this reload.
+                        for &nw in &noop_writes {
+                            replacements[nw - fn_s] = Some(Vec::new());
+                            claimed[nw - fn_s] = true;
+                        }
+                        noop_writes.clear();
+                        if *dst == *src {
+                            replacements[j - fn_s] = Some(Vec::new());
+                            claimed[j - fn_s] = true;
+                            changed = true;
+                            continue;
+                        }
+                        let can_ex = matches!(
+                            (*src, *dst),
+                            (Reg16::HL, Reg16::DE) | (Reg16::DE, Reg16::HL)
+                        ) && is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            j + 1,
+                            RegSet::r16(*src),
+                            FlagSet::NONE,
+                        );
+                        if can_ex {
+                            replacements[j - fn_s] = Some(vec![LirLine::from(LirInst::ExDeHl)]);
+                            claimed[j - fn_s] = true;
+                            changed = true;
+                            // `ex de, hl` clobbers `src`, so stop tracking `src` after `j`.
+                            break;
+                        }
+                        replacements[j - fn_s] = Some(vec![
+                            LirLine::from(LirInst::Ld8 {
+                                dst: dst_hi,
+                                src: Op8::Reg(src_hi),
+                            }),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: dst_lo,
+                                src: Op8::Reg(src_lo),
+                            }),
+                        ]);
+                        claimed[j - fn_s] = true;
                         changed = true;
                         continue;
-                    }
-                    let can_ex = matches!(
-                        (*src, *dst),
-                        (Reg16::HL, Reg16::DE) | (Reg16::DE, Reg16::HL)
-                    ) && is_dead_at(
-                        lines,
-                        &kinds,
-                        fn_e,
-                        &label_pos,
-                        j + 1,
-                        RegSet::r16(*src),
-                        FlagSet::NONE,
-                    );
-                    if can_ex {
-                        replacements[j - fn_s] = Some(vec![LirLine::from(LirInst::ExDeHl)]);
+                    } else if *dst != *src && !touched_regs.intersects(RegSet::r16(*dst)) {
+                        // #620: `src` was clobbered in `M = [i+1..j]`, but `dst` was completely
+                        // untouched in straight-line `M`! Hoist the pair copy right after `i`
+                        // and delete the 4-byte `ld dst, (addr)` reload at `j`.
+                        let can_ex = matches!(
+                            (*src, *dst),
+                            (Reg16::HL, Reg16::DE) | (Reg16::DE, Reg16::HL)
+                        ) && is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            i + 1,
+                            RegSet::r16(*src),
+                            FlagSet::NONE,
+                        );
+                        if can_ex {
+                            inserts_after[i - fn_s].push(LirLine::from(LirInst::ExDeHl));
+                        } else {
+                            inserts_after[i - fn_s].push(LirLine::from(LirInst::Ld8 {
+                                dst: dst_hi,
+                                src: Op8::Reg(src_hi),
+                            }));
+                            inserts_after[i - fn_s].push(LirLine::from(LirInst::Ld8 {
+                                dst: dst_lo,
+                                src: Op8::Reg(src_lo),
+                            }));
+                        }
+                        replacements[j - fn_s] = Some(Vec::new());
+                        for c in &mut claimed[(i - fn_s)..=(j - fn_s)] {
+                            *c = true;
+                        }
                         changed = true;
-                        // `ex de, hl` clobbers `src`, so stop tracking `src` after `j`.
                         break;
                     }
-                    replacements[j - fn_s] = Some(vec![
-                        LirLine::from(LirInst::Ld8 {
-                            dst: dst_hi,
-                            src: Op8::Reg(src_hi),
-                        }),
-                        LirLine::from(LirInst::Ld8 {
-                            dst: dst_lo,
-                            src: Op8::Reg(src_lo),
-                        }),
-                    ]);
-                    changed = true;
+                }
+
+                // Check for redundant no-op byte write to `src_hi`/`src_lo` (e.g. dead `ld h, 0`
+                // emitted by `k as u16` right after `ld h, 0; ld (__aun_ram + N), hl`).
+                if !src_clobbered
+                    && let LirInst::Ld8 {
+                        dst,
+                        src: Op8::Imm(imm),
+                    } = jinst
+                    && ((*dst == src_hi && src_hi_const == Some(*imm))
+                        || (*dst == src_lo && src_lo_const == Some(*imm)))
+                {
+                    noop_writes.push(j);
                     continue;
                 }
 
                 let eff = jinst.effects();
-                if eff.flow != ControlFlow::Next
-                    || eff.unknown
-                    || eff.io
-                    || eff.changes_interrupts
-                    || eff.writes.intersects(RegSet::r16(*src))
+                if eff.flow != ControlFlow::Next || eff.unknown || eff.io || eff.changes_interrupts
                 {
                     break;
                 }
+                if eff.writes.intersects(RegSet::r16(*src)) {
+                    src_clobbered = true;
+                }
+                touched_regs |= eff.reads | eff.writes;
+
                 let mut may_overwrite = false;
                 for mem in eff.memory.iter().flatten() {
                     if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
@@ -1108,7 +1250,7 @@ pub(super) fn eliminate_ram_pair_bounces(
                                     && (sym_expr_fixed_disjoint(addr, 2, sym2, sz2)
                                         || ((is_sb || is_priv) && matches!(sym2, SymExpr::Addr(_))))
                             }
-                            _ => is_sb,
+                            _ => is_sb || (is_priv && !fn_takes_ram_addr),
                         };
                         if !safe {
                             may_overwrite = true;
@@ -1129,6 +1271,9 @@ pub(super) fn eliminate_ram_pair_bounces(
                 }
             } else {
                 out.push(lines[idx].clone());
+            }
+            for ins in &inserts_after[idx - fn_s] {
+                out.push(ins.clone());
             }
         }
     }
@@ -1957,12 +2102,88 @@ render_vfx:
             "issue #620 Example 2: expected ld b, h; ld c, l and dead store elimination:\n{full}"
         );
 
-        // Soundness: intervening write to HL blocks the rewrite.
-        let hl_clob = ex1.replace("    ld a, b\n", "    inc hl\n");
-        let lines_c =
-            LirLine::parse_legacy_lines(&hl_clob.lines().map(str::to_string).collect::<Vec<_>>());
-        let (_, changed_c) = eliminate_ram_pair_bounces(&lines_c, &priv_r, &HashMap::new());
-        assert!(!changed_c);
+        // #620 follow-up 1: `s5b_tele_lerp_pair` with redundant `ld h, 0x00` between store & reload.
+        let with_dead_ldh = "\
+s5b_tele_lerp_pair:
+    ld l, c
+    ld h, 0x00
+    ld (__aun_ram + 557), hl
+    ld a, b
+    ld h, 0x00
+    ld de, (__aun_ram + 557)
+    ld hl, 0x0000
+    add hl, de
+    ret ; @live=h,l
+";
+        let mut priv_lerp = HashMap::new();
+        priv_lerp.insert("s5b_tele_lerp_pair".to_string(), vec![(557u16, 559u16)]);
+        let lines_dl = LirLine::parse_legacy_lines(
+            &with_dead_ldh
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        let (out_dl, changed_dl) =
+            eliminate_ram_pair_bounces(&lines_dl, &priv_lerp, &HashMap::new());
+        assert!(changed_dl);
+        let got_dl = out_dl.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_dl.contains("ex de, hl")
+                && !got_dl.contains("ld de, (__aun_ram + 557)")
+                && got_dl.matches("ld h, 0x00").count() == 1,
+            "issue #620 follow-up: redundant ld h, 0x00 must not block ex de, hl:\n{got_dl}"
+        );
+
+        // #620 follow-up 2: HL clobbered computing second operand while DE is untouched ->
+        // hoist `ex de, hl` immediately after store and drop `ld de, (__aun_ram + 557)`.
+        let clob_hl_free_de = "\
+compute_pair:
+    add hl, bc
+    ld (__aun_ram + 557), hl
+    ld a, (0xEF00)
+    ld l, a
+    ld h, 0x00
+    add hl, hl
+    ld de, (__aun_ram + 557)
+    add hl, de
+    ret ; @live=h,l
+";
+        let mut priv_cp = HashMap::new();
+        priv_cp.insert("compute_pair".to_string(), vec![(557u16, 559u16)]);
+        let lines_cp = LirLine::parse_legacy_lines(
+            &clob_hl_free_de
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        let (out_cp, changed_cp) = eliminate_ram_pair_bounces(&lines_cp, &priv_cp, &HashMap::new());
+        assert!(changed_cp);
+        let got_cp = out_cp.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_cp.contains("ld (__aun_ram + 557), hl\n    ex de, hl\n    ld a, (0xEF00)")
+                && !got_cp.contains("ld de, (__aun_ram + 557)"),
+            "issue #620 follow-up: expected hoisted ex de, hl when HL clobbered and DE untouched:\n{got_cp}"
+        );
+
+        // Soundness 1: intervening `inc hl` reads HL, so hoist must use `ld d, h; ld e, l` (NOT `ex de, hl`).
+        let hl_read = ex1.replace("    ld a, b\n", "    inc hl\n");
+        let lines_hr =
+            LirLine::parse_legacy_lines(&hl_read.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_hr, changed_hr) = eliminate_ram_pair_bounces(&lines_hr, &priv_r, &HashMap::new());
+        assert!(changed_hr);
+        let got_hr = out_hr.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_hr.contains("ld (__aun_ram + 557), hl\n    ld d, h\n    ld e, l\n    inc hl")
+                && !got_hr.contains("ex de, hl"),
+            "issue #620 soundness: live HL before inc hl must hoist ld d, h; ld e, l:\n{got_hr}"
+        );
+
+        // Soundness 2: intervening write to HL AND read/write of DE MUST block hoisting.
+        let de_used = ex1.replace("    ld a, b\n", "    add hl, de\n");
+        let lines_du =
+            LirLine::parse_legacy_lines(&de_used.lines().map(str::to_string).collect::<Vec<_>>());
+        let (_, changed_du) = eliminate_ram_pair_bounces(&lines_du, &priv_r, &HashMap::new());
+        assert!(!changed_du);
     }
 
     #[test]
