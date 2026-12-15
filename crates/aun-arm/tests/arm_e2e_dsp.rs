@@ -878,3 +878,95 @@ fn rp2350_e2e_issue611_ldrsh_sub_offset_tap0() {
     assert_eq!(vm.read32(0x2004_0108) as i32, -1000 * 10);
     assert_eq!(vm.read32(0x2004_010C) as i32, 500 * 10);
 }
+
+#[test]
+fn rp2350_e2e_issue612_fm_phase_carry_adds_adc_shifted() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut MOD_BUF: [i16; 8] @ 0x20040200;
+        static mut OUT_LO: [u32; 8] @ 0x20040100;
+        static mut OUT_HI: [i32; 8] @ 0x20040140;
+
+        #[inline(never)]
+        fn fm_phase_step(ph_hi: i32, ph_lo: u32, base: i32, idx: u32) -> i32 {
+            let m: i32 = MOD_BUF[idx] as i32;
+            let m_lo: u32 = (m as u32) << 29u32;
+            let eff_lo: u32 = ph_lo +% m_lo;
+            OUT_LO[idx] = eff_lo;
+            let carry: i32 = if eff_lo < m_lo { 1i32 } else { 0i32 };
+            let eff_hi: i32 = ((ph_hi -% base) +% (m >> 3i32)) +% carry;
+            let clamped: i32 = if eff_hi < 0i32 { eff_hi +% 64i32 } else { eff_hi };
+            OUT_HI[idx] = clamped;
+            clamped
+        }
+
+        pub fn main() {
+            // Test positive/negative modulation, wrap and no-wrap across low 32 bits.
+            MOD_BUF[0] = 0i16;
+            MOD_BUF[1] = 1i16;      // m_lo = 0x2000_0000, m >> 3 = 0
+            MOD_BUF[2] = -1i16;     // m_lo = 0xE000_0000, m >> 3 = -1
+            MOD_BUF[3] = 7i16;      // m_lo = 0xE000_0000, m >> 3 = 0
+            MOD_BUF[4] = -8i16;     // m_lo = 0x0000_0000, m >> 3 = -1
+            MOD_BUF[5] = 32767i16;  // max positive i16
+            MOD_BUF[6] = -32767i16; // near-min negative i16
+
+            let _ = fm_phase_step(10i32, 0x1000_0000u32, 2i32, 0u32);
+            let _ = fm_phase_step(10i32, 0xF000_0000u32, 2i32, 1u32); // wraps! carry=1
+            let _ = fm_phase_step(10i32, 0x1000_0000u32, 2i32, 2u32); // no wrap, m>>3=-1
+            let _ = fm_phase_step(10i32, 0x3000_0000u32, 2i32, 2u32); // wraps! carry=1, m>>3=-1
+            let _ = fm_phase_step(10i32, 0x4000_0000u32, 2i32, 3u32); // wraps! carry=1
+            let _ = fm_phase_step(10i32, 0xFFFF_FFFFu32, 2i32, 4u32); // m_lo=0, no wrap
+            let _ = fm_phase_step(10i32, 0xFFFF_FFFFu32, 2i32, 5u32); // wraps!
+            let _ = fm_phase_step(1000i32, 0x1000_0000u32, 2i32, 6u32); // negative eff_hi
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #612");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #612");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn fm_phase_step").expect("fm_phase_step");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("adds ") && body.contains("adc ") && !body.contains("ite "),
+        "issue #612: expected adds + adc without ite in fm_phase_step:\n{body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let cases: [(i32, u32, i32, i16, usize); 7] = [
+        (10, 0x1000_0000, 2, 0, 0),
+        (10, 0xF000_0000, 2, 1, 1),
+        (10, 0x3000_0000, 2, -1, 2), // overwritten by second call with idx=2
+        (10, 0x4000_0000, 2, 7, 3),
+        (10, 0xFFFF_FFFF, 2, -8, 4),
+        (10, 0xFFFF_FFFF, 2, 32767, 5),
+        (1000, 0x1000_0000, 2, -32767, 6),
+    ];
+    for (ph_hi, ph_lo, base, m, idx) in cases {
+        let m32 = i32::from(m);
+        let m_lo = (m32 as u32) << 29;
+        let (eff_lo, carry) = ph_lo.overflowing_add(m_lo);
+        let eff_hi = (ph_hi - base) + (m32 >> 3) + i32::from(carry);
+        let exp_hi = if eff_hi < 0 { eff_hi + 64 } else { eff_hi };
+        assert_eq!(
+            vm.read32(0x2004_0100 + (idx as u32) * 4),
+            eff_lo,
+            "idx {idx} eff_lo mismatch"
+        );
+        assert_eq!(
+            vm.read32(0x2004_0140 + (idx as u32) * 4) as i32,
+            exp_hi,
+            "idx {idx} eff_hi mismatch"
+        );
+    }
+}

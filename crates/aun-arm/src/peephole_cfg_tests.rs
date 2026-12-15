@@ -1,0 +1,506 @@
+use super::*;
+
+#[test]
+fn issue502_remats_spill_interleaved_with_another_spill_pair() {
+    let asm = "\
+// fn osc_fast [ret: none] [r9_vals: 344..408]
+osc_fast:
+    mov r6, r2
+osc_fast__bb1:
+    lsr r3, r6, #17
+    sub r12, r11, r8
+    str r12, [r9, #392]
+    lsl r12, r8, #1
+    str r3, [r9, #348]
+    add r3, r10, r10, lsl #2
+    sub r3, r12, r3
+    ldr r12, [r9, #348]
+    smlawb r3, r2, r12, r3
+    ldr r1, [r9, #392]
+    smlawb r0, r3, r12, r1
+    strh r0, [r5, #0]
+    add r5, r5, #2
+    cmp r5, r4
+    blo osc_fast__bb1
+    bx lr
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        !out.contains("#348"),
+        "issue #502: expected [r9, #348] spill removed:\n{out}"
+    );
+    assert!(
+        !out.contains("#392"),
+        "issue #502: expected [r9, #392] spill removed:\n{out}"
+    );
+    assert!(out.contains("    lsr r12, r6, #17\n"), "{out}");
+}
+
+#[test]
+fn issue502_collapses_it_block_add_with_carry_to_adds_adc() {
+    let asm = "\
+// fn osc_fast [ret: none] [r9_vals: 344..408]
+osc_fast:
+    mov r6, r2
+osc_fast__bb1:
+    lsr r3, r6, #17
+    smlawb r0, r3, r12, r10
+    ssat r0, #16, r0
+    strh r0, [r5, #0]
+    ldr r1, [r9, #360]
+    add r8, r6, r1
+    cmp r8, r6
+    ite lo
+    movlo r3, #1
+    movhs r3, #0
+    ldr r1, [r9, #356]
+    add r2, r7, r1
+    add r7, r2, r3
+    mov r6, r8
+    add r5, r5, #2
+    ldr r1, [r9, #368]
+    cmp r5, r1
+    blo osc_fast__bb1
+    bx lr
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    ldr r1, [r9, #360]\n    adds r6, r6, r1\n    ldr r1, [r9, #356]\n    adc r7, r7, r1\n    add r5, r5, #2\n"),
+        "issue #502: expected adds + ldr + adc:\n{out}"
+    );
+    assert!(!out.contains("ite lo"), "{out}");
+}
+
+#[test]
+fn issue386_folds_adds_mov_post_inc_strh_and_shifted_add() {
+    let asm = "\
+// fn osc_fast [r9_vals: 0..0]
+osc_fast:
+    sub r2, r7, #1
+    lsl r8, r2, #1
+    add r2, r4, r8
+    ldrsh r3, [r2, #0]
+    strh r3, [r5, #0]
+    adds r8, r6, r10
+    adc r7, r7, r11
+    mov r6, r8
+    add r5, r5, #2
+    bx lr
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    add r2, r4, r2, lsl #1\n") && !out.contains("lsl r8, r2, #1"),
+        "issue #386 item 3: expected shifted add:\n{out}"
+    );
+    assert!(
+        out.contains("    strh r3, [r5], #2\n") && !out.contains("add r5, r5, #2"),
+        "issue #386 item 2: expected post-inc strh:\n{out}"
+    );
+    assert!(
+        out.contains("    adds r6, r6, r10\n    adc r7, r7, r11\n") && !out.contains("mov r6, r8"),
+        "issue #386 item 1: expected adds r6 + adc without mov r6, r8:\n{out}"
+    );
+}
+
+#[test]
+fn issue387_hoists_svf_a1_to_r10_and_forwards_mov_into_smull() {
+    let asm = "\
+// fn render_voice_svf [r9_vals: 300..380]
+render_voice_svf:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    movs r7, #0
+__bb4:
+    ldr r1, [r9, #336]
+    cmp r7, r1
+    bhs __bb3
+__bb5:
+    ldrsh r3, [r7, #0]
+    rsb r11, r5, r3, lsl #8
+    ldr r0, [r9, #348]
+    smull r12, r0, r0, r4
+    smlal r12, r0, r6, r11
+    lsr r12, r12, #28
+    orr r8, r12, r0, lsl #4
+    mov r0, r6
+    ldr r2, [r9, #356]
+    smull r12, r0, r0, r4
+    add r7, r7, #2
+    b __bb4
+__bb3:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    ldr r10, [r9, #336]\n") || out.contains("    ldr r10, [r9, #348]\n"),
+        "issue #387: expected loop-invariant [r9] hoisted into unused r10:\n{out}"
+    );
+    assert!(
+        out.contains("    smull r12, r0, r6, r4\n") && !out.contains("mov r0, r6"),
+        "issue #387: expected mov r0, r6 forwarded into smull:\n{out}"
+    );
+}
+
+#[test]
+fn issue388_dce_dead_add_r8_when_r8_used_earlier_and_promotes_filt_to_r1() {
+    let asm = "\
+// fn render_voice_mix [r9_vals: 300..360]
+render_voice_mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__bb15:
+    ldrsh r3, [r6, r5, lsl #1]
+    smulwb r2, r7, r3
+    str r3, [r9, #328]
+    ssat r3, #16, r2
+    ldr r8, [r4, #0]
+    ldr r0, [r9, #340]
+    ldr r2, [r9, #328]
+    add r3, r3, r8
+    add r3, r3, r2
+    add r8, r4, #256
+    ldr r11, [r4, #256]
+    add r3, r11, r3
+    str r3, [r4, #256]
+    b __bb15
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        !out.contains("add r8, r4, #256"),
+        "issue #388: dead add r8 should be DCE'd via CFG liveness:\n{out}"
+    );
+    assert!(
+        !out.contains("[r9, #328]"),
+        "issue #388: filt [r9, #328] should promote into free scratch r1:\n{out}"
+    );
+}
+
+#[test]
+fn issue389_caches_repeated_r9_loads_in_bb() {
+    let asm = "\
+// fn reverb_bb11 [r9_vals: 240..340]
+reverb_bb11:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    ldr r3, [r9, #256]
+    ldr r4, [r3, #0]
+    ldr r12, [r9, #256]
+    ldr r5, [r12, #4]
+    ldr r1, [r9, #256]
+    ldr r6, [r1, #8]
+    add r0, r4, r5
+    add r0, r0, r6
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert_eq!(
+        out.matches("[r9, #256]").count(),
+        1,
+        "issue #389: triple [r9, #256] reload should cache to 1 load:\n{out}"
+    );
+}
+
+#[test]
+fn issue391_and_392_demotes_short_r10_hoists_svf_a1_and_rotates_r9_bound_loop() {
+    let asm = "\
+// fn render_voice_svf [r9_vals: 300..380]
+render_voice_svf:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    movs r7, #0
+__bb4:
+    ldr r1, [r9, #340]
+    cmp r7, r1
+    bhs __bb3
+__bb5:
+    ldrsh r3, [r7, #0]
+    rsb r11, r5, r3, lsl #8
+    ldr r0, [r9, #352]
+    smull r12, r0, r0, r4
+    smlal r12, r0, r6, r11
+    lsr r12, r12, #28
+    orr r8, r12, r0, lsl #4
+__bb12:
+    add r10, r5, r11
+    rsb r8, r5, r10, lsl #1
+    ssat r5, #31, r8
+__bb17:
+    ssat r3, #16, r10, asr #8
+    strh r3, [r7], #2
+    b __bb4
+__bb3:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    ldr r10, [r9, #352]\n") && out.contains("    smull r12, r0, r10, r4\n"),
+        "issue #391: expected v2 demoted and svf_a1 hoisted into freed r10:\n{out}"
+    );
+    assert!(
+        out.contains("    blo __bb4\n") && !out.contains("    b __bb4\n"),
+        "issue #392: expected bottom-tested loop rotation (cmp + blo __bb4):\n{out}"
+    );
+}
+
+#[test]
+fn issue398_render_voice_mix_mov_forwarding_and_copy_chain() {
+    let asm = "\
+// fn render_voice_mix [ret: none] [r9_vals: 300..360]
+render_voice_mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__bb15:
+    ldr r1, [r9, #352]
+    ldrsh r3, [r1, r5, lsl #1]
+    mov r0, r11
+    smulwb r2, r0, r3
+    mov r1, r3
+    ssat r3, #16, r2
+    ldr r6, [r4, #0]
+    mov r0, r8
+    mov r2, r1
+    smlawb r12, r0, r2, r6
+    str r12, [r4, #0]
+    ldr r1, [r4, #128]
+    mov r0, r10
+    smlawb r2, r0, r2, r1
+    str r2, [r4, #128]
+    ldr r1, [r4, #256]
+    add r3, r1, r3
+    str r3, [r4, #256]
+    add r5, r5, #1
+    add r4, r4, #4
+    mov r1, r7
+    cmp r5, r1
+    blo __bb15
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    smulwb r2, r11, r3\n")
+            && out.contains("    smlawb r12, r8, r0, r12\n")
+            && out.contains("    smlawb r2, r10, r0, r1\n")
+            && out.contains("    cmp r5, r7\n")
+            && !out.contains("mov r0, r11")
+            && !out.contains("mov r0, r8")
+            && !out.contains("mov r0, r10")
+            && !out.contains("mov r1, r7")
+            && !out.contains("mov r2, r1"),
+        "issue #398: expected mov forwarding into smulwb/smlawb/cmp and copy-chain elimination:\n{out}"
+    );
+}
+
+#[test]
+fn issue399_rematerialize_lsr_across_r9_spill_and_adds_ldr_adc() {
+    let asm = "\
+// fn render_osc_16bit_fast [ret: none] [r9_vals: 340..368]
+render_osc_16bit_fast:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__bb2:
+    lsr r3, r6, #17
+    sub r2, r7, #1
+    add r2, r4, r2, lsl #1
+    ldrsh r12, [r2, #0]
+    ldrsh r10, [r2, #2]
+    ldrsh r11, [r2, #4]
+    ldrsh r8, [r2, #6]
+    sub r1, r11, r12
+    lsl r2, r12, #1
+    str r3, [r9, #344]
+    add r3, r10, r10, lsl #2
+    sub r3, r2, r3
+    add r3, r3, r11, lsl #2
+    sub r3, r3, r8
+    sub r8, r8, r12
+    sub r11, r10, r11
+    add r2, r11, r11, lsl #1
+    add r8, r8, r2
+    lsl r2, r8, #1
+    ldr r12, [r9, #344]
+    smlawb r3, r2, r12, r3
+    lsl r3, r3, #1
+    smlawb r3, r3, r12, r1
+    smlawb r0, r3, r12, r10
+    ssat r3, #16, r0
+    strh r3, [r5, #0]
+    ldr r1, [r9, #356]
+    adds r8, r6, r1
+    ldr r1, [r9, #352]
+    adc r7, r7, r1
+    mov r6, r8
+    add r5, r5, #2
+    ldr r1, [r9, #364]
+    cmp r5, r1
+    blo __bb2
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    lsr r12, r6, #17\n")
+            && !out.contains("str r3, [r9, #344]")
+            && !out.contains("ldr r12, [r9, #344]")
+            && !out.contains("lsr r3, r6, #17"),
+        "issue #399: expected lsr r3, r6, #17 rematerialized as lsr r12, r6, #17 without [r9, #344] spill:\n{out}"
+    );
+    assert!(
+        out.contains("    adds r6, r6, r1\n") && !out.contains("mov r6, r8"),
+        "issue #399 bonus: expected adds+ldr+adc+mov folded to adds r6, r6, r1:\n{out}"
+    );
+}
+
+#[test]
+fn issue503_rotates_register_bound_loop_and_forwards_address_movs() {
+    let asm = "\
+// fn mix [r9_vals: 300..380]
+mix:
+    push {r4, r5, r6, r7, lr}
+    movs r5, #0
+    ldr r6, [r9, #340]
+    ldr r7, [r9, #344]
+__bb14:
+    cmp r5, r7
+    bhs __bb3
+__bb15:
+    mov r1, r6
+    ldrsh r3, [r1, r5, lsl #1]
+    mov r2, r4
+    str r3, [r2, #0]
+    add r5, r5, #1
+    b __bb14
+__bb3:
+    movs r1, #0
+    movs r2, #0
+    pop {r4, r5, r6, r7, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    ldrsh r3, [r6, r5, lsl #1]\n")
+            && out.contains("    str r3, [r4, #0]\n")
+            && !out.contains("mov r1, r6")
+            && !out.contains("mov r2, r4"),
+        "#503: expected address movs forwarded into ldrsh/str:\n{out}"
+    );
+    assert!(
+        out.contains("    blo __bb14\n") && !out.contains("    b __bb14\n"),
+        "#503: expected the cmp/bhs-headed loop to be bottom-tested:\n{out}"
+    );
+}
+
+#[test]
+fn issue503_forwards_mov_into_register_alu_operands() {
+    let asm = "\
+// fn mix [r9_vals: 300..380]
+mix:
+    push {r4, r5, lr}
+__bb2:
+    ldr r12, [r4, #256]
+    mov r3, r2
+    add r3, r12, r3
+    str r3, [r4, #256]
+    mov r1, r5
+    sub r0, r12, r1, lsl #2
+    str r0, [r4, #0]
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    pop {r4, r5, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    add r3, r12, r2\n") && !out.contains("mov r3, r2"),
+        "#503: expected `mov r3, r2` forwarded into the add:\n{out}"
+    );
+    assert!(
+        out.contains("    sub r0, r12, r5, lsl #2\n") && !out.contains("mov r1, r5"),
+        "#503: expected `mov r1, r5` forwarded into the shifted operand:\n{out}"
+    );
+}
+#[test]
+fn issue519_hoist_wet_mix_after_rotation() {
+    let asm = "// fn mix [r9_vals: 400..440]
+mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    cmp r6, r10
+    bhs done
+loop19:
+    ldr r1, [r9, #416]
+    ldrsh r3, [r1, r6, lsl #1]
+    smulwb r0, r5, r3
+    ssat r2, #16, r0
+    ldr r7, [r4, #0]
+    smlawb r12, r11, r3, r7
+    str r12, [r4, #0]
+    ldr r8, [r4, #128]
+    ldr r0, [r9, #420]
+    smlawb r12, r0, r3, r8
+    str r12, [r4, #128]
+    ldr r8, [r4, #256]
+    add r2, r8, r2
+    str r2, [r4, #256]
+    ldr r8, [r4, #384]
+    ldr r0, [r9, #428]
+    smlawb r3, r0, r3, r8
+    str r3, [r4, #384]
+    add r6, r6, #1
+    add r4, r4, #4
+    cmp r6, r10
+    blo loop19
+done:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    let (pre, body) = out.split_once("loop19:").unwrap();
+    assert_eq!(pre.matches("[r9,").count(), 3, "{out}");
+    assert!(!body.contains("[r9,"), "{out}");
+    let leaf = asm.replace(", lr}", "}").replace(", pc}", "}\n    bx lr");
+    assert!(!run_cfg_post_opts(&leaf).contains("r14"));
+    let call = asm.replace("loop19:\n", "loop19:\n    bl callback\n");
+    assert!(!run_cfg_post_opts(&call).contains("r14"));
+}
+
+#[test]
+fn issue612_folds_fm_phase_carry_across_str_mov_into_adds_adc_shifted() {
+    let asm = "// fn osc_fm_r16 [ret: none] [r9_vals: 500..540]
+osc_fm_r16:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+osc_fm_r16__bb59:
+    mov r8, r4
+    str r8, [r9, #520]
+    mov r10, r5
+    str r10, [r9, #524]
+    ldr r1, [r9, #500]
+    ldrsh r3, [r1, r7, lsl #1]
+    lsl r11, r3, #29
+    add r2, r10, r11
+    str r2, [r9, #528]
+    mov r12, r8
+    cmp r2, r11
+    ite lo
+    movlo r11, #1
+    movhs r11, #0
+    sub r12, r12, r6
+    asr r3, r3, #3
+    add r3, r12, r3
+    add r5, r3, r11
+    cmp r5, #0
+    bge osc_fm_r16__bb68
+osc_fm_r16__bb68:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("    adds r2, r10, r11\n")
+            && out.contains("    adc r5, r12, r3, asr #3\n")
+            && !out.contains("ite lo"),
+        "issue #612: expected adds + adc shifted without ite lo:\n{out}"
+    );
+    // Soundness 1: intervening flag-clobbering instruction (`movs`) must block folding.
+    let clobber = asm.replace("    mov r12, r8\n", "    movs r0, #0\n    mov r12, r8\n");
+    let out_clob = run_cfg_post_opts(&clobber);
+    assert!(
+        out_clob.contains("ite lo") && !out_clob.contains("adds r2, r10, r11"),
+        "issue #612 soundness: intervening movs must block adds/adc fold:\n{out_clob}"
+    );
+    // Soundness 2: live-out carry temp `r11` must block folding.
+    let live_rc = asm.replace("    cmp r5, #0\n", "    add r4, r5, r11\n    cmp r5, #0\n");
+    let out_live = run_cfg_post_opts(&live_rc);
+    assert!(
+        out_live.contains("ite lo") && !out_live.contains("adds r2, r10, r11"),
+        "issue #612 soundness: live carry temp r11 must block adds/adc fold:\n{out_live}"
+    );
+}
