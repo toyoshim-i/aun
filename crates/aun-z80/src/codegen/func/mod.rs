@@ -1,4 +1,5 @@
 mod body;
+mod clamp;
 mod prepass;
 
 pub(crate) use prepass::detect_countdown_latch;

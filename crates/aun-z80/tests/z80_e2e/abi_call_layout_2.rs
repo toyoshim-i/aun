@@ -2207,3 +2207,134 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue609_clamp16_to_u8_uses_h_zero_fast_path() {
+    let src = r#"
+#[inline(never)]
+pub fn clamp_i16_mid(v: i16) -> u8 {
+    v as| u8 in 20..=224
+}
+
+#[inline(never)]
+pub fn clamp_i16_full(v: i16) -> u8 {
+    v as| u8 in 0..=255
+}
+
+#[inline(never)]
+pub fn clamp_i16_lo_only(v: i16) -> u8 {
+    v as| u8 in 10..=255
+}
+
+#[inline(never)]
+pub fn clamp_i16_hi_only(v: i16) -> u8 {
+    v as| u8 in 0..=200
+}
+
+#[inline(never)]
+pub fn clamp_u16_mid(v: u16) -> u8 {
+    v as| u8 in 10..=200
+}
+
+#[inline(never)]
+pub fn clamp_u16_hi_only(v: u16) -> u8 {
+    v as| u8 in 0..=200
+}
+
+static mut G_OUT: u8 = 0u8;
+
+#[inline(never)]
+pub fn clamp_i16_store_mid(v: i16) -> u8 {
+    let x: u8 = (v >> 6i16) as| u8 in 24..=248;
+    G_OUT = x;
+    x +% 1u8
+}
+
+pub fn main() -> u8 {
+    if clamp_i16_mid(-32767i16 -% 1i16) != 20u8 { return 1u8; }
+    if clamp_i16_mid(-1i16) != 20u8 { return 2u8; }
+    if clamp_i16_mid(0i16) != 20u8 { return 3u8; }
+    if clamp_i16_mid(19i16) != 20u8 { return 4u8; }
+    if clamp_i16_mid(20i16) != 20u8 { return 5u8; }
+    if clamp_i16_mid(100i16) != 100u8 { return 6u8; }
+    if clamp_i16_mid(224i16) != 224u8 { return 7u8; }
+    if clamp_i16_mid(225i16) != 224u8 { return 8u8; }
+    if clamp_i16_mid(255i16) != 224u8 { return 9u8; }
+    if clamp_i16_mid(256i16) != 224u8 { return 10u8; }
+    if clamp_i16_mid(32767i16) != 224u8 { return 11u8; }
+
+    if clamp_i16_full(-100i16) != 0u8 { return 12u8; }
+    if clamp_i16_full(0i16) != 0u8 { return 13u8; }
+    if clamp_i16_full(123i16) != 123u8 { return 14u8; }
+    if clamp_i16_full(255i16) != 255u8 { return 15u8; }
+    if clamp_i16_full(256i16) != 255u8 { return 16u8; }
+
+    if clamp_i16_lo_only(-1i16) != 10u8 { return 17u8; }
+    if clamp_i16_lo_only(9i16) != 10u8 { return 18u8; }
+    if clamp_i16_lo_only(10i16) != 10u8 { return 19u8; }
+    if clamp_i16_lo_only(255i16) != 255u8 { return 20u8; }
+    if clamp_i16_lo_only(500i16) != 255u8 { return 21u8; }
+
+    if clamp_i16_hi_only(-1i16) != 0u8 { return 22u8; }
+    if clamp_i16_hi_only(0i16) != 0u8 { return 23u8; }
+    if clamp_i16_hi_only(200i16) != 200u8 { return 24u8; }
+    if clamp_i16_hi_only(201i16) != 200u8 { return 25u8; }
+    if clamp_i16_hi_only(300i16) != 200u8 { return 26u8; }
+
+    if clamp_u16_mid(0u16) != 10u8 { return 27u8; }
+    if clamp_u16_mid(9u16) != 10u8 { return 28u8; }
+    if clamp_u16_mid(10u16) != 10u8 { return 29u8; }
+    if clamp_u16_mid(200u16) != 200u8 { return 30u8; }
+    if clamp_u16_mid(201u16) != 200u8 { return 31u8; }
+    if clamp_u16_mid(256u16) != 200u8 { return 32u8; }
+    if clamp_u16_mid(65535u16) != 200u8 { return 33u8; }
+
+    if clamp_u16_hi_only(0u16) != 0u8 { return 34u8; }
+    if clamp_u16_hi_only(200u16) != 200u8 { return 35u8; }
+    if clamp_u16_hi_only(201u16) != 200u8 { return 36u8; }
+    if clamp_u16_hi_only(65535u16) != 200u8 { return 37u8; }
+
+    if clamp_i16_store_mid(-640i16) != 25u8 || G_OUT != 24u8 { return 38u8; }
+    if clamp_i16_store_mid(6400i16) != 101u8 || G_OUT != 100u8 { return 39u8; }
+    if clamp_i16_store_mid(20000i16) != 249u8 || G_OUT != 248u8 { return 40u8; }
+    0u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #609");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #609");
+    let fn_body = |name: &str| {
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != format!("{name}:"))
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for name in [
+        "clamp_i16_mid",
+        "clamp_i16_full",
+        "clamp_i16_lo_only",
+        "clamp_i16_hi_only",
+        "clamp_u16_mid",
+        "clamp_u16_hi_only",
+        "clamp_i16_store_mid",
+    ] {
+        let body = fn_body(name);
+        assert!(
+            !body.contains("__aun_cmp_s16"),
+            "issue #609: {name} must not call __aun_cmp_s16:\n{body}"
+        );
+        assert!(
+            !body.contains("sbc hl, de"),
+            "issue #609: {name} must not emit 16-bit sbc hl, de compare:\n{body}"
+        );
+    }
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.a, 0, "issue #609 runtime failed at check {}", cpu.a);
+}

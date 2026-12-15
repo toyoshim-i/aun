@@ -1,5 +1,6 @@
 use super::super::runtime::emit_port_write_op;
 use super::super::{EmitCtx, HlBase, fmt_uchiguri_mem};
+use super::clamp::detect_clamp16_to_u8;
 use super::prepass::*;
 use crate::lir::builder as b;
 use crate::lir::{Reg8, Reg16};
@@ -131,6 +132,29 @@ impl<'a> EmitCtx<'a> {
                 }
                 Terminator::Return(_) | Terminator::Unreachable => {}
             }
+        }
+        let mut clamp_forbidden: HashSet<BlockId> = HashSet::new();
+        clamp_forbidden.extend(bcl_by_hdr.keys().copied());
+        clamp_forbidden.extend(bcl_skip_steps.iter().copied());
+        for sl in &scan_loops {
+            clamp_forbidden.insert(func.blocks[sl.preheader_bi].id);
+            clamp_forbidden.insert(sl.header_id);
+            clamp_forbidden.insert(sl.latch_id);
+            clamp_forbidden.extend(sl.cold_region.iter().copied());
+        }
+        for (bi, cb) in countdown_branches.iter().enumerate() {
+            if cb.is_some() {
+                clamp_forbidden.insert(func.blocks[bi].id);
+            }
+        }
+        let clamp16_plans =
+            detect_clamp16_to_u8(program, func, fa, fn_consts, &bb_preds, &clamp_forbidden);
+        if !clamp16_plans.is_empty() {
+            let clamp_skip_bbs: HashSet<BlockId> = clamp16_plans
+                .values()
+                .flat_map(|p| p.skip_blocks.iter().copied())
+                .collect();
+            bb_order.retain(|&idx| !clamp_skip_bbs.contains(&func.blocks[idx].id));
         }
         let mut bb_exit_hl_ptr: HashMap<BlockId, Option<(HlBase, i32)>> = HashMap::new();
 
@@ -317,7 +341,8 @@ impl<'a> EmitCtx<'a> {
             let countdown_branch = countdown_branches[bb_idx];
 
             // Detect fused Compare + Branch at the end of the basic block!
-            let fused_cmp_branch = if countdown_branch.is_some() {
+            let clamp16_plan = clamp16_plans.get(&bb.id);
+            let fused_cmp_branch = if clamp16_plan.is_some() || countdown_branch.is_some() {
                 None
             } else if let Terminator::Branch {
                 cond,
@@ -378,10 +403,24 @@ impl<'a> EmitCtx<'a> {
             for (inst_idx, inst) in bb.insts[..inst_count].iter().enumerate() {
                 if self.fused_skip_insts.contains(&(bb_idx, inst_idx))
                     || scan_skip_ii == Some(inst_idx)
+                    || clamp16_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
                 {
                     continue;
                 }
                 self.emit_inst(bb_idx, inst_idx, inst)?;
+            }
+
+            if let Some(plan) = clamp16_plan {
+                self.emit_clamp16_to_u8(
+                    plan,
+                    fname,
+                    next_bb_id,
+                    fn_clobber_mask,
+                    save_iy,
+                    in_inner_ix_region,
+                );
+                bb_exit_hl_ptr.insert(bb.id, None);
+                continue;
             }
 
             if let Some(&si) = scan_by_preheader.get(&bb_idx) {
