@@ -5,7 +5,7 @@ use super::index_copy::is_dead_at;
 use super::{RuleKind, is_intra_fn_label, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion,
-    MemoryAddress, MemoryKind, Op8, Reg8, Reg16, RegSet, SymExpr,
+    MemoryAddress, MemoryKind, Op8, Reg8, Reg16, RegSet, StackEffect, SymExpr,
 };
 use std::collections::HashMap;
 
@@ -943,6 +943,257 @@ pub(super) fn eliminate_ram_pair_bounces(
     (out, changed)
 }
 
+fn regset_intersect(a: RegSet, b: RegSet) -> RegSet {
+    a.without(RegSet::ALL.without(b))
+}
+
+#[derive(Default)]
+struct SliceSummary {
+    upward_reads: RegSet,
+    writes: RegSet,
+    upward_reads_flags: bool,
+    reads_mem: bool,
+    writes_mem: bool,
+}
+
+fn summarize_straight_line_slice(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    start: usize,
+    end: usize,
+) -> Option<SliceSummary> {
+    let mut sum = SliceSummary::default();
+    let mut written_flags = FlagSet::NONE;
+    for idx in start..end {
+        if is_barrier_comment(&lines[idx]) {
+            return None;
+        }
+        match &kinds[idx] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) | RuleKind::Directive => return None,
+            RuleKind::Inst { .. } => {}
+        }
+        let inst = inst_of(&lines[idx])?;
+        let eff = inst.effects();
+        if eff.flow != ControlFlow::Next
+            || eff.unknown
+            || eff.io
+            || eff.changes_interrupts
+            || eff.stack != StackEffect::Adjust(0)
+        {
+            return None;
+        }
+        // `xor a` / `sub a` produce A=0 without depending on incoming A.
+        let eff_reads = match inst {
+            LirInst::Alu8 {
+                op: AluOp8::Xor | AluOp8::Sub,
+                src: Op8::Reg(Reg8::A),
+            } => eff.reads.without(RegSet::r8(Reg8::A)),
+            _ => eff.reads,
+        };
+        sum.upward_reads |= eff_reads.without(sum.writes);
+        if eff.flags_read.without(written_flags) != FlagSet::NONE {
+            sum.upward_reads_flags = true;
+        }
+        sum.writes |= eff.writes;
+        written_flags |= eff.flags_written;
+        for mem in eff.memory.iter().flatten() {
+            match mem.kind {
+                MemoryKind::Read => sum.reads_mem = true,
+                MemoryKind::Write => sum.writes_mem = true,
+                MemoryKind::ReadWrite => {
+                    sum.reads_mem = true;
+                    sum.writes_mem = true;
+                }
+            }
+        }
+    }
+    Some(sum)
+}
+
+/// #622: Eliminate `push af; <non-A arg loads M>; pop af` by sinking a pure self-contained
+/// `A`-producing prefix `P` (1..=6 instructions immediately before `push af`) past `M` when
+/// `P` and `M` are data- and memory-independent and flags are dead after `pop af`.
+pub(super) fn sink_a_past_push_pop_af(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = partition_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        // Collect all non-overlapping `(p_start, push_idx, pop_idx)` rewrites in this function.
+        let mut rewrites: Vec<(usize, usize, usize)> = Vec::new();
+        let mut in_asm = false;
+        let mut in_volatile = false;
+        let mut min_p_bound = fn_s;
+
+        let mut i = fn_s;
+        while i < fn_e {
+            match lines[i].annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => {
+                    in_asm = false;
+                    min_p_bound = i + 1;
+                }
+                Some(LirRegion::VolatileBegin) => in_volatile = true,
+                Some(LirRegion::VolatileEnd) => {
+                    in_volatile = false;
+                    min_p_bound = i + 1;
+                }
+                _ => {}
+            }
+            if in_asm || in_volatile {
+                i += 1;
+                continue;
+            }
+            if matches!(&kinds[i], RuleKind::Label(_) | RuleKind::Directive) {
+                min_p_bound = i + 1;
+                i += 1;
+                continue;
+            }
+            if !matches!(inst_of(&lines[i]), Some(LirInst::Push(Reg16::AF))) {
+                i += 1;
+                continue;
+            }
+            let push_idx = i;
+            // Find matching straight-line `pop af` within at most 12 instructions.
+            let mut pop_idx: Option<usize> = None;
+            let mut mid_insts = 0usize;
+            for j in (push_idx + 1)..fn_e {
+                if is_barrier_comment(&lines[j]) {
+                    break;
+                }
+                match &kinds[j] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { .. } => {}
+                }
+                if matches!(inst_of(&lines[j]), Some(LirInst::Pop(Reg16::AF))) {
+                    if mid_insts > 0 {
+                        pop_idx = Some(j);
+                    }
+                    break;
+                }
+                mid_insts += 1;
+                if mid_insts > 12 {
+                    break;
+                }
+            }
+            let Some(pop_idx) = pop_idx else {
+                i += 1;
+                continue;
+            };
+            if !is_dead_at(
+                lines,
+                &kinds,
+                fn_e,
+                &label_pos,
+                pop_idx + 1,
+                RegSet::NONE,
+                FlagSet::ALL,
+            ) {
+                i = pop_idx + 1;
+                continue;
+            }
+            let Some(m_sum) = summarize_straight_line_slice(lines, &kinds, push_idx + 1, pop_idx)
+            else {
+                i = pop_idx + 1;
+                continue;
+            };
+            if m_sum.upward_reads_flags {
+                i = pop_idx + 1;
+                continue;
+            }
+
+            // Search backwards up to 6 instructions before `push_idx` for the shortest
+            // self-contained `A`-producing prefix `P = [p_start .. push_idx]` that is
+            // completely independent of `M`.
+            let mut found_p: Option<usize> = None;
+            let mut back_insts = 0usize;
+            let mut k = push_idx;
+            while k > min_p_bound && back_insts < 6 {
+                k -= 1;
+                if is_barrier_comment(&lines[k]) {
+                    break;
+                }
+                match &kinds[k] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { .. } => {}
+                }
+                back_insts += 1;
+                let Some(p_sum) = summarize_straight_line_slice(lines, &kinds, k, push_idx) else {
+                    break;
+                };
+                if p_sum.writes_mem {
+                    break;
+                }
+                if !p_sum.writes.intersects(RegSet::r8(Reg8::A))
+                    || p_sum.upward_reads.intersects(RegSet::r8(Reg8::A))
+                    || p_sum.upward_reads_flags
+                {
+                    continue;
+                }
+                if p_sum.reads_mem && m_sum.writes_mem {
+                    continue;
+                }
+                if p_sum.upward_reads.intersects(m_sum.writes)
+                    || m_sum.upward_reads.intersects(p_sum.writes)
+                {
+                    continue;
+                }
+                let clobbered =
+                    regset_intersect(p_sum.writes.without(RegSet::r8(Reg8::A)), m_sum.writes);
+                if clobbered != RegSet::NONE
+                    && !is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        pop_idx + 1,
+                        clobbered,
+                        FlagSet::NONE,
+                    )
+                {
+                    continue;
+                }
+                found_p = Some(k);
+                break;
+            }
+
+            if let Some(p_start) = found_p {
+                rewrites.push((p_start, push_idx, pop_idx));
+                min_p_bound = pop_idx + 1;
+                i = pop_idx + 1;
+            } else {
+                i = pop_idx + 1;
+            }
+        }
+
+        if rewrites.is_empty() {
+            out.extend_from_slice(&lines[fn_s..fn_e]);
+        } else {
+            changed = true;
+            let mut cur = fn_s;
+            for (p_start, push_idx, pop_idx) in rewrites {
+                out.extend_from_slice(&lines[cur..p_start]);
+                out.extend_from_slice(&lines[(push_idx + 1)..pop_idx]);
+                out.extend_from_slice(&lines[p_start..push_idx]);
+                cur = pop_idx + 1;
+            }
+            out.extend_from_slice(&lines[cur..fn_e]);
+        }
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,5 +1445,64 @@ render_vfx:
             LirLine::parse_legacy_lines(&hl_clob.lines().map(str::to_string).collect::<Vec<_>>());
         let (_, changed_c) = eliminate_ram_pair_bounces(&lines_c, &priv_r, &HashMap::new());
         assert!(!changed_c);
+    }
+
+    #[test]
+    fn issue622_sinks_a_producer_past_push_pop_af_and_respects_deps() {
+        // Example 1 from #622: `s5b_tele_xor_dash`
+        let ex1 = "\
+s5b_tele_xor_dash:
+    ld a, (ix + 4)
+    and 0x07
+    push af
+    ld a, (__aun_ram + 732)
+    ld d, a
+    ld a, (__aun_ram + 730)
+    ld b, a
+    pop af
+    call _gfx_xor_line_reg ; @uses=a,b,d
+    ret ; @live=-
+";
+        let lines =
+            LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out, changed) = sink_a_past_push_pop_af(&lines);
+        assert!(changed);
+        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got.contains(
+                "ld a, (__aun_ram + 732)\n    ld d, a\n    ld a, (__aun_ram + 730)\n    ld b, a\n    ld a, (ix + 4)\n    and 0x07\n    call _gfx_xor_line_reg"
+            ) && !got.contains("push af")
+                && !got.contains("pop af"),
+            "issue #622 Example 1: expected push af/pop af eliminated by sinking A computation:\n{got}"
+        );
+
+        // Soundness: if P reads `d` (which M overwrites), MUST NOT sink P past M.
+        let p_reads_d = ex1.replace("ld a, (ix + 4)", "ld a, d");
+        let lines_d =
+            LirLine::parse_legacy_lines(&p_reads_d.lines().map(str::to_string).collect::<Vec<_>>());
+        let (_, changed_d) = sink_a_past_push_pop_af(&lines_d);
+        assert!(!changed_d);
+
+        // Soundness: if P uses `ld de, 0x2000; add hl, de; ld a, (hl)` AND M clobbers `HL` while
+        // producing live `E`, neither `[ld a, (hl)]` nor the full prefix can sink past M.
+        let p_clobbers_e = "\
+portal_call:
+    ld l, c
+    ld h, 0x00
+    ld de, 0x2000
+    add hl, de
+    ld a, (hl)
+    push af
+    ld hl, 0x2100
+    ld e, (hl)
+    pop af
+    call draw_portal ; @uses=a,e
+    ret ; @live=-
+";
+        let lines_e = LirLine::parse_legacy_lines(
+            &p_clobbers_e.lines().map(str::to_string).collect::<Vec<_>>(),
+        );
+        let (_, changed_e) = sink_a_past_push_pop_af(&lines_e);
+        assert!(!changed_e);
     }
 }

@@ -168,6 +168,7 @@ fn optimize_lines(
         } else {
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
+        let (next3b, changed3b2) = opt_wave::sink_a_past_push_pop_af(&next3b);
         let (next3c, changed3c) = if fn_private_ranges.is_empty() {
             (next3b, false)
         } else {
@@ -203,6 +204,7 @@ fn optimize_lines(
             && !changed2c
             && !changed3
             && !changed3b
+            && !changed3b2
             && !changed3c
             && !changed3d
             && !changed4

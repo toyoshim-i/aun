@@ -362,3 +362,63 @@ fn z80_e2e_issue620_no_hl_ram_pair_bounce_on_16bit_arg_and_lerp() {
     assert_eq!(cpu.ram[0xC100], 0x34u8.wrapping_add(3));
     assert_eq!(cpu.ram[0xC101], 0x13u8.wrapping_add(5).wrapping_add(7));
 }
+
+#[test]
+fn z80_e2e_issue622_defer_a_call_arg_avoids_push_pop_af() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        struct Slot {
+            x0: u8,
+            y0: u8,
+            x1: u8,
+            y1: u8,
+            meta: u8,
+        }
+
+        static mut SLOT: Slot @ 0xC100;
+        static mut OUT: [u8; 3] @ 0xC110;
+
+        #[inline(never)]
+        fn draw_line(col: u8, x0: u8, y0: u8, x1: u8, y1: u8) {
+            OUT[0] = col;
+            OUT[1] = x0 +% x1;
+            OUT[2] = y0 +% y1;
+        }
+
+        #[inline(never)]
+        fn tele_xor_dash(sl: &mut Slot, ax: u8, ay: u8, bx: u8, by: u8) {
+            let col: u8 = sl.meta & 7u8;
+            draw_line(col, ax, ay, bx, by);
+        }
+
+        pub fn main() {
+            SLOT.meta = 0x55u8;
+            tele_xor_dash(&mut SLOT, 10u8, 20u8, 30u8, 40u8);
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #622");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #622");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("tele_xor_dash:").expect("tele_xor_dash");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    assert!(
+        !body.contains("push af\n    ld a, (__aun_ram"),
+        "issue #622: expected no push af around __aun_ram arg loads in tele_xor_dash:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(&cpu.ram[0xC110..0xC113], &[5, 40, 60]);
+}
