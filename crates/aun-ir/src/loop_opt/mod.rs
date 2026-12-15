@@ -201,6 +201,7 @@ pub fn optimize_mir_loops_with_policy(
                 policy.osr_multi_array_unrolled,
             );
             hoist_dead_counted_loop_phi_ivs(func, is_release);
+            hoist_dead_counted_loop_slot_ivs(func, is_release);
             collapse_osr_ref_aliases(func);
         }
         if policy.reduce_bitmask_shifts {

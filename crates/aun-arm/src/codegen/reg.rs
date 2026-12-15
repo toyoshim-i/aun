@@ -12,8 +12,10 @@ pub(super) const ARM_CALLEE_SAVED_COUNT: usize = 7;
 pub(super) const ARM_R3_IDX: usize = 7;
 pub(super) const ARM_R2_IDX: usize = 8;
 pub(super) const ARM_R12_IDX: usize = 9;
-pub(super) const ARM_REG_POOL: [&str; 10] = [
-    "r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2", "r12",
+pub(super) const ARM_R1_IDX: usize = 10;
+pub(super) const ARM_R0_IDX: usize = 11;
+pub(super) const ARM_REG_POOL: [&str; 12] = [
+    "r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2", "r12", "r1", "r0",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,8 +96,12 @@ pub(super) struct BlockRegState {
     /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
     /// callee-saved register holding its `LocalSlot` (#270).
     pub(super) alias_to_fn_reg: HashMap<ValueId, &'static str>,
-    /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 caller-saved r3/r2, 9 r12).
-    pub(super) reg_owner: [Option<ValueId>; 10],
+    /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 r3/r2, 9 r12, 10..12 r1/r0).
+    pub(super) reg_owner: [Option<ValueId>; 12],
+    /// Direct-to-slot-register coalesced block-local values (`v -> fn_slot_regs[s]`, #631).
+    pub(super) direct_slot_regs: HashMap<ValueId, &'static str>,
+    /// True when `r1` and `r0` are available as extra intra-block temporaries in the current BB (#631).
+    pub(super) r0_r1_intra_avail: bool,
     /// Active callee-saved pool size (4 for ISR using already-saved r4-r7; 7 for normal functions).
     pub(super) pool_len: usize,
     /// Bitmask of callee-saved pool indices (0..7) currently reserved for cross-block regalloc (#270, #349).
@@ -130,8 +136,10 @@ impl BlockRegState {
         self.bb_uses.clear();
         self.val_to_reg.clear();
         self.alias_to_fn_reg.clear();
-        self.reg_owner = [None; 10];
+        self.direct_slot_regs.clear();
+        self.reg_owner = [None; 12];
         self.r12_intra_avail = false;
+        self.r0_r1_intra_avail = false;
         self.cur_inst_idx = 0;
         self.val_use_pos.clear();
         self.inst_read_mask = 0;
@@ -206,6 +214,10 @@ impl BlockRegState {
             if (self.cb_pool_mask & (1 << idx)) == 0 {
                 consider(idx);
             }
+        }
+        if self.r0_r1_intra_avail {
+            consider(ARM_R1_IDX);
+            consider(ARM_R0_IDX);
         }
         best.map(|(idx, _)| idx)
     }
@@ -321,6 +333,13 @@ impl BlockRegState {
                 return Some(i as u8);
             }
         }
+        if self.r0_r1_intra_avail {
+            for i in [ARM_R1_IDX, ARM_R0_IDX] {
+                if (avoid_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
+                    return Some(i as u8);
+                }
+            }
+        }
         // Evict a read-through cached value that already lives in RAM (0-cost eviction).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
             if (avoid_mask & (1 << i)) == 0
@@ -347,6 +366,17 @@ impl BlockRegState {
             {
                 self.free_reg(i as u8);
                 return Some(i as u8);
+            }
+        }
+        if self.r0_r1_intra_avail {
+            for i in [ARM_R1_IDX, ARM_R0_IDX] {
+                if (avoid_mask & (1 << i)) == 0
+                    && let Some(vid) = self.reg_owner[i]
+                    && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
+                {
+                    self.free_reg(i as u8);
+                    return Some(i as u8);
+                }
             }
         }
         None
@@ -417,6 +447,38 @@ impl<'a> Codegen<'a> {
     /// Return a register holding `v` extended to `(sz, signed)`.
     /// Uses `v`'s allocated pool register directly when already properly extended,
     /// avoiding `mov` ping-pong and redundant `uxtb`/`uxth` (#267, #316).
+    pub(super) fn prepare_scratch_reg(
+        &mut self,
+        fid: u32,
+        preferred: &'static str,
+    ) -> &'static str {
+        if !self.reg.r0_r1_intra_avail {
+            return preferred;
+        }
+        let pidx = match preferred {
+            "r1" => ARM_R1_IDX,
+            "r0" => ARM_R0_IDX,
+            _ => return preferred,
+        };
+        let chosen = if (self.reg.inst_read_mask & (1 << pidx)) == 0 {
+            pidx
+        } else {
+            let alt = if pidx == ARM_R0_IDX {
+                ARM_R1_IDX
+            } else {
+                ARM_R0_IDX
+            };
+            if (self.reg.inst_read_mask & (1 << alt)) == 0 {
+                alt
+            } else {
+                pidx
+            }
+        };
+        self.evict_reg_if_live(fid, chosen, None);
+        self.reg.inst_read_mask |= 1 << chosen;
+        ARM_REG_POOL[chosen]
+    }
+
     pub(super) fn read_val_reg(
         &mut self,
         fallback: &'static str,
@@ -426,8 +488,9 @@ impl<'a> Codegen<'a> {
         signed: bool,
     ) -> &'static str {
         if let Some(c) = self.const_val_ext(v, sz, signed) {
-            self.emit_mov32(fallback, c);
-            return fallback;
+            let fb = self.prepare_scratch_reg(fid, fallback);
+            self.emit_mov32(fb, c);
+            return fb;
         }
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let src = ARM_REG_POOL[c.reg_idx as usize];
@@ -435,8 +498,9 @@ impl<'a> Codegen<'a> {
                 self.reg.inst_read_mask |= 1 << c.reg_idx;
                 src
             } else {
-                self.emit_ext_into(fallback, src, sz, signed);
-                fallback
+                let fb = self.prepare_scratch_reg(fid, fallback);
+                self.emit_ext_into(fb, src, sz, signed);
+                fb
             };
             if let Some(rem) = self.reg.local_rem.get_mut(&v) {
                 *rem = rem.saturating_sub(1);
@@ -460,8 +524,9 @@ impl<'a> Codegen<'a> {
             let out_reg = if ext_ok {
                 src
             } else {
-                self.emit_ext_into(fallback, src, sz, signed);
-                fallback
+                let fb = self.prepare_scratch_reg(fid, fallback);
+                self.emit_ext_into(fb, src, sz, signed);
+                fb
             };
             if let Some(rem) = self.reg.local_rem.get_mut(&v) {
                 *rem = rem.saturating_sub(1);
@@ -472,7 +537,7 @@ impl<'a> Codegen<'a> {
         let target = self
             .reg
             .try_cache_ram_load(v, sz, signed)
-            .unwrap_or(fallback);
+            .unwrap_or_else(|| self.prepare_scratch_reg(fid, fallback));
         self.emit_load_reg(target, addr, sz, signed);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
@@ -490,8 +555,9 @@ impl<'a> Codegen<'a> {
         sz: u16,
     ) -> &'static str {
         if let Some(&(c, _)) = self.fn_consts.get(&v) {
-            self.emit_mov32(fallback, c);
-            return fallback;
+            let fb = self.prepare_scratch_reg(fid, fallback);
+            self.emit_mov32(fb, c);
+            return fb;
         }
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let src = ARM_REG_POOL[c.reg_idx as usize];
@@ -516,11 +582,12 @@ impl<'a> Codegen<'a> {
             return src;
         }
         let addr = self.val_loc(fid, v);
-        self.emit_load_reg(fallback, addr, sz, false);
+        let fb = self.prepare_scratch_reg(fid, fallback);
+        self.emit_load_reg(fb, addr, sz, false);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
         }
-        fallback
+        fb
     }
 
     pub(super) fn try_alias_identity_cast(&mut self, dst: ValueId, val: ValueId, sz: u16) -> bool {
@@ -572,6 +639,10 @@ impl<'a> Codegen<'a> {
         self.evict_reg_if_live(fid, ARM_R2_IDX, None);
         if self.reg.r12_intra_avail {
             self.evict_reg_if_live(fid, ARM_R12_IDX, None);
+        }
+        if self.reg.r0_r1_intra_avail {
+            self.evict_reg_if_live(fid, ARM_R1_IDX, None);
+            self.evict_reg_if_live(fid, ARM_R0_IDX, None);
         }
     }
 

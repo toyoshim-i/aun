@@ -17,6 +17,7 @@ pub(crate) mod inline_asm;
 mod le16;
 mod options;
 mod reg;
+mod reg_loop;
 mod sat;
 use frame::MemLoc;
 pub use options::{ArmOutput, CompileOptions};
@@ -173,6 +174,13 @@ impl<'a> Codegen<'a> {
                 needs_ram: false,
             };
         }
+        if let Some(&r) = self.reg.direct_slot_regs.get(&dst) {
+            return DstTarget {
+                reg: r,
+                reg_idx: None,
+                needs_ram: false,
+            };
+        }
         if matches!(sz, 1 | 2 | 4) {
             if self.reg.local_rem.contains_key(&dst) {
                 if let Some(reg_idx) = self.reg.alloc_reg_for_dst(dst) {
@@ -204,6 +212,14 @@ impl<'a> Codegen<'a> {
                 };
             }
         }
+        if self.reg.r0_r1_intra_avail {
+            let cur_fid = self.reg.cur_fid;
+            if fallback == "r0" {
+                self.evict_reg_if_live(cur_fid, ARM_R0_IDX, None);
+            } else if fallback == "r1" {
+                self.evict_reg_if_live(cur_fid, ARM_R1_IDX, None);
+            }
+        }
         DstTarget {
             reg: fallback,
             reg_idx: None,
@@ -212,6 +228,9 @@ impl<'a> Codegen<'a> {
     }
 
     fn commit_dst_reg(&mut self, target: DstTarget, fid: u32, dst: ValueId, sz: u16, ext: ValExt) {
+        if let Some(&r) = self.reg.direct_slot_regs.get(&dst) {
+            self.reg.alias_to_fn_reg.insert(dst, r);
+        }
         if target.needs_ram {
             let loc = self.val_loc(fid, dst);
             self.emit_store_reg(target.reg, loc, sz);
@@ -975,6 +994,25 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            self.init_bb_loop_reg_opts(
+                func,
+                blk,
+                emit_end,
+                fid,
+                bb_cb_live_masks[bi],
+                all_frame_in_r9,
+                &phi_copies,
+                &le16_skip,
+                &sat_skip,
+                &shared_ptr_plan,
+                &deferred_off_addrs,
+                &deferred_rsb_shifts,
+                &deferred_rhs_shifts,
+                &deferred_index_addrs,
+                &sat_emit,
+                &le16_emit,
+            );
+
             let mut ii = 0usize;
             let mut act_cursor = 0usize;
             let mut prev_act_mask = 0u16;
@@ -1307,6 +1345,7 @@ impl<'a> Codegen<'a> {
             for &(_, mask) in &bb_act[act_cursor..] {
                 self.reg.cb_pool_mask |= mask;
             }
+            self.flush_r0_r1_before_term(fid);
             self.emit_term(
                 fid,
                 blk.id,

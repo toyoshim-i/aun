@@ -588,6 +588,501 @@ fn is_statically_even_u32(
     }
 }
 
+/// Hoists dead constant-stride `LocalSlot` induction variables out of single-exit counted loops
+/// after SSA destruction (#631).
+///
+/// Mirrors [`hoist_dead_counted_loop_phi_ivs`] for post-`destruct_ssa` loops where pointer OSR
+/// replaced `dst[pos]` / `dst[pos + 1]` with a stepped pointer, leaving `pos` (`LoadLocal` in
+/// header + `pos += stride` + `StoreLocal` in latch) dead inside the loop body yet still live
+/// after the loop exits. Computes `pos_exit = pos_init ± (stride * trip_count)` in the preheader,
+/// stores it back to `pos`'s slot, and reloads it at the loop exit block (avoiding extending a
+/// cross-loop SSA live range) so the inner loop frees a callee-saved register.
+pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let Some(entry_id) = cfg.entry_block() else {
+        return false;
+    };
+    let bb_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut escaped: HashSet<SlotId> = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::AddrLocal { slot, .. } => {
+                    escaped.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let natural_loops = cfg.natural_loops();
+    let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+    for lp in natural_loops {
+        let entry = by_header
+            .entry(lp.header)
+            .or_insert_with(|| (Vec::new(), BTreeSet::new()));
+        entry.0.push(lp.latch);
+        entry.1.extend(&lp.body);
+    }
+
+    let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+        .into_iter()
+        .filter_map(|(h, (latches, body))| {
+            (h != entry_id && latches.len() == 1 && latches[0] != h)
+                .then_some((h, latches[0], body))
+        })
+        .collect();
+    loops.sort_by_key(|(h, _, body)| (body.len(), *h));
+
+    let fits_int = |val: i64, it: IntType| -> bool {
+        let bits = it.byte_size() * 8;
+        if it.is_signed() {
+            let min = -(1i128 << (bits - 1));
+            let max = (1i128 << (bits - 1)) - 1;
+            (min..=max).contains(&(val as i128))
+        } else {
+            let max = (1i128 << bits) - 1;
+            (0..=max).contains(&(val as i128))
+        }
+    };
+
+    let mut changed = false;
+    for (header, latch, body) in loops {
+        let preds = cfg.preds(header);
+        let outside_preds: Vec<BlockId> = preds
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let Some(&h_bi) = bb_idx.get(&header) else {
+            continue;
+        };
+        let Some(&p_bi) = bb_idx.get(&preheader) else {
+            continue;
+        };
+
+        // Single exit must be from `header`.
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[h_bi].term
+        else {
+            continue;
+        };
+        let then_in = body.contains(&then_bb);
+        let else_in = body.contains(&else_bb);
+        if then_in == else_in {
+            continue;
+        }
+        let exit_bb = if then_in { else_bb } else { then_bb };
+        let Some(&exit_bi) = bb_idx.get(&exit_bb) else {
+            continue;
+        };
+        if body
+            .iter()
+            .filter(|&&b| b != header)
+            .any(|&b| cfg.succs(b).iter().any(|s| !body.contains(s)))
+        {
+            continue;
+        }
+
+        // Collect blocks belonging to any strictly nested inner loop inside `body`.
+        let mut nested_blocks: HashSet<BlockId> = HashSet::new();
+        for lp in natural_loops {
+            if lp.header != header && lp.body.iter().all(|b| body.contains(b)) {
+                nested_blocks.extend(&lp.body);
+            }
+        }
+
+        // Identify exact constant trip count from `header`'s branch condition.
+        let Some((cnt_load, excl_bound)) = func.blocks[h_bi].insts.iter().find_map(|inst| {
+            let IrInst::BinOp {
+                dst, op, lhs, rhs, ..
+            } = inst
+            else {
+                return None;
+            };
+            if *dst != cond {
+                return None;
+            }
+            let bound_c = *const_ints.get(rhs)?;
+            match (op, then_in) {
+                (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => Some((*lhs, bound_c)),
+                (IrBinOp::Le, true) | (IrBinOp::Gt, false) => Some((*lhs, bound_c.checked_add(1)?)),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+
+        let Some((cnt_slot, cnt_it)) = func.blocks[h_bi].insts.iter().find_map(|inst| {
+            let IrInst::LoadLocal {
+                dst,
+                slot,
+                ty: IrType::Int(it),
+            } = inst
+            else {
+                return None;
+            };
+            (*dst == cnt_load && !escaped.contains(slot)).then_some((*slot, *it))
+        }) else {
+            continue;
+        };
+
+        // `cnt_slot` must be initialized to a constant in `preheader`.
+        let Some(init_c) = func.blocks[p_bi].insts.iter().rev().find_map(|inst| {
+            let IrInst::StoreLocal { slot, val, .. } = inst else {
+                return None;
+            };
+            if *slot != cnt_slot {
+                return None;
+            }
+            const_ints.get(val).copied()
+        }) else {
+            continue;
+        };
+        if !fits_int(init_c, cnt_it) || !fits_int(excl_bound, cnt_it) || excl_bound <= init_c {
+            continue;
+        }
+
+        // Verify `cnt_slot` has a unique LoadLocal (`cnt_load` in `header`) and a unique
+        // unconditional StoreLocal in `body` dominating `latch` (not inside a nested loop).
+        let mut cnt_loads = 0usize;
+        let mut cnt_stores: Vec<(BlockId, ValueId)> = Vec::new();
+        for &b_id in &body {
+            let Some(&bi) = bb_idx.get(&b_id) else {
+                continue;
+            };
+            for inst in &func.blocks[bi].insts {
+                match inst {
+                    IrInst::LoadLocal { slot, .. } if *slot == cnt_slot => cnt_loads += 1,
+                    IrInst::StoreLocal { slot, val, .. } if *slot == cnt_slot => {
+                        cnt_stores.push((b_id, *val));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if cnt_loads != 1 || cnt_stores.len() != 1 {
+            continue;
+        }
+        let (cnt_store_bb, cnt_next_v) = cnt_stores[0];
+        if cnt_store_bb == header
+            || nested_blocks.contains(&cnt_store_bb)
+            || !cfg.dominates(cnt_store_bb, latch)
+        {
+            continue;
+        }
+
+        type ChainResult = (i64, ArithMode, Vec<(usize, ValueId)>);
+        let trace_chain = |blocks: &[BasicBlock],
+                           start_v: ValueId,
+                           end_v: ValueId,
+                           require_wrapping: bool|
+         -> Option<ChainResult> {
+            let mut cur = end_v;
+            let mut total: i64 = 0;
+            let mut mode_out = ArithMode::Wrapping;
+            let mut chain: Vec<(usize, ValueId)> = Vec::new();
+            for _ in 0..16 {
+                if cur == start_v {
+                    return (!chain.is_empty()).then_some((total, mode_out, chain));
+                }
+                let step = body.iter().find_map(|&b_id| {
+                    let bi = *bb_idx.get(&b_id)?;
+                    if nested_blocks.contains(&b_id) || !cfg.dominates(b_id, latch) {
+                        return None;
+                    }
+                    blocks[bi].insts.iter().find_map(|inst| {
+                        let IrInst::BinOp {
+                            dst,
+                            op,
+                            mode,
+                            lhs,
+                            rhs,
+                            ..
+                        } = inst
+                        else {
+                            return None;
+                        };
+                        if *dst != cur || !matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+                            return None;
+                        }
+                        if require_wrapping && *mode != ArithMode::Wrapping && !is_release {
+                            return None;
+                        }
+                        let (prev, delta) = if let Some(&c) = const_ints.get(rhs) {
+                            (
+                                *lhs,
+                                if *op == IrBinOp::Add {
+                                    c
+                                } else {
+                                    c.checked_neg()?
+                                },
+                            )
+                        } else if *op == IrBinOp::Add
+                            && let Some(&c) = const_ints.get(lhs)
+                        {
+                            (*rhs, c)
+                        } else {
+                            return None;
+                        };
+                        Some((bi, prev, delta, *mode))
+                    })
+                })?;
+                let (bi, prev, delta, m) = step;
+                total = total.checked_add(delta)?;
+                mode_out = m;
+                chain.push((bi, cur));
+                cur = prev;
+            }
+            None
+        };
+
+        let Some((step_c, _, _)) = trace_chain(&func.blocks, cnt_load, cnt_next_v, false) else {
+            continue;
+        };
+        if step_c <= 0 {
+            continue;
+        }
+        let span = excl_bound - init_c;
+        if span % step_c != 0 {
+            continue;
+        }
+        let trip_count = span / step_c;
+        if trip_count < 1 {
+            continue;
+        }
+
+        // Scan other header `LoadLocal`s for dead constant-stride `LocalSlot` IVs.
+        let candidates: Vec<(ValueId, SlotId, IntType)> = func.blocks[h_bi]
+            .insts
+            .iter()
+            .filter_map(|inst| {
+                let IrInst::LoadLocal {
+                    dst,
+                    slot,
+                    ty: IrType::Int(it),
+                } = inst
+                else {
+                    return None;
+                };
+                (*slot != cnt_slot && !escaped.contains(slot)).then_some((*dst, *slot, *it))
+            })
+            .collect();
+
+        for (dead_load, dead_slot, it) in candidates {
+            let mut slot_loads = 0usize;
+            let mut slot_stores: Vec<(BlockId, usize, ValueId)> = Vec::new();
+            for &b_id in &body {
+                let Some(&bi) = bb_idx.get(&b_id) else {
+                    continue;
+                };
+                for inst in &func.blocks[bi].insts {
+                    match inst {
+                        IrInst::LoadLocal { slot, .. } if *slot == dead_slot => slot_loads += 1,
+                        IrInst::StoreLocal { slot, val, .. } if *slot == dead_slot => {
+                            slot_stores.push((b_id, bi, *val));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if slot_loads != 1 || slot_stores.len() != 1 {
+                continue;
+            }
+            let (store_bb, store_bi, next_v) = slot_stores[0];
+            if store_bb == header
+                || nested_blocks.contains(&store_bb)
+                || !cfg.dominates(store_bb, latch)
+            {
+                continue;
+            }
+
+            let Some((signed_stride, upd_mode, chain)) =
+                trace_chain(&func.blocks, dead_load, next_v, true)
+            else {
+                continue;
+            };
+            let (upd_op, stride_c) = if signed_stride >= 0 {
+                (IrBinOp::Add, signed_stride)
+            } else {
+                let Some(abs_s) = signed_stride.checked_neg() else {
+                    continue;
+                };
+                (IrBinOp::Sub, abs_s)
+            };
+            let Some(total_delta) = stride_c.checked_mul(trip_count) else {
+                continue;
+            };
+            if !fits_int(total_delta, it) {
+                continue;
+            }
+
+            let chain_vals: HashSet<ValueId> = chain.iter().map(|&(_, v)| v).collect();
+            let mut valid = true;
+            let mut has_outside_use = false;
+            for b in &func.blocks {
+                let in_body = body.contains(&b.id);
+                for inst in &b.insts {
+                    let is_chain_inst = inst.dst().is_some_and(|d| chain_vals.contains(&d));
+                    let is_the_store = matches!(
+                        inst,
+                        IrInst::StoreLocal { slot, val, .. }
+                            if b.id == store_bb && *slot == dead_slot && *val == next_v
+                    );
+                    inst.for_each_use(|v| {
+                        if chain_vals.contains(&v) && !is_chain_inst && !is_the_store {
+                            valid = false;
+                        }
+                        if v == dead_load {
+                            if in_body {
+                                if !is_chain_inst {
+                                    valid = false;
+                                }
+                            } else {
+                                has_outside_use = true;
+                            }
+                        }
+                    });
+                }
+                match b.term {
+                    Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                        if chain_vals.contains(&v) {
+                            valid = false;
+                        }
+                        if v == dead_load {
+                            if in_body {
+                                valid = false;
+                            } else {
+                                has_outside_use = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !valid {
+                continue;
+            }
+
+            // Compute `pos_exit = pos_init ± (stride * trip_count)` at the end of `preheader`
+            // (after any existing preheader reads such as pointer OSR setup) and store it into
+            // `dead_slot`.
+            let init_v = func.next_val;
+            let delta_v = func.next_val + 1;
+            let exit_v = func.next_val + 2;
+            func.next_val += 3;
+            let ty = IrType::Int(it);
+            func.blocks[p_bi].insts.push(IrInst::LoadLocal {
+                dst: init_v,
+                slot: dead_slot,
+                ty: ty.clone(),
+            });
+            func.blocks[p_bi].insts.push(IrInst::ConstInt {
+                dst: delta_v,
+                val: total_delta,
+                ty: ty.clone(),
+            });
+            func.blocks[p_bi].insts.push(IrInst::BinOp {
+                dst: exit_v,
+                op: upd_op,
+                mode: upd_mode,
+                ty: ty.clone(),
+                lhs: init_v,
+                rhs: delta_v,
+                site_id: 0,
+            });
+            func.blocks[p_bi].insts.push(IrInst::StoreLocal {
+                slot: dead_slot,
+                val: exit_v,
+                ty: ty.clone(),
+            });
+
+            if has_outside_use {
+                let exit_single_pred = cfg.preds(exit_bb) == [header];
+                let exit_phi_uses_dead = func.blocks[exit_bi].insts.iter().any(|inst| {
+                    matches!(inst, IrInst::Phi { incoming, .. } if incoming.iter().any(|&(_, v)| v == dead_load))
+                });
+                if exit_single_pred && !exit_phi_uses_dead {
+                    // Reload `dead_load` from `dead_slot` at `exit_bb` entry so `exit_v` does not
+                    // stay live across the inner loop.
+                    let insert_pos = func.blocks[exit_bi]
+                        .insts
+                        .iter()
+                        .take_while(|inst| matches!(inst, IrInst::Phi { .. }))
+                        .count();
+                    func.blocks[exit_bi].insts.insert(
+                        insert_pos,
+                        IrInst::LoadLocal {
+                            dst: dead_load,
+                            slot: dead_slot,
+                            ty,
+                        },
+                    );
+                } else {
+                    for b in &mut func.blocks {
+                        if body.contains(&b.id) {
+                            continue;
+                        }
+                        for inst in &mut b.insts {
+                            inst.for_each_use_mut(|v| {
+                                if *v == dead_load {
+                                    *v = exit_v;
+                                }
+                            });
+                        }
+                        match &mut b.term {
+                            Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                                if *v == dead_load {
+                                    *v = exit_v;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            func.blocks[h_bi]
+                .insts
+                .retain(|inst| !matches!(inst, IrInst::LoadLocal { dst, .. } if *dst == dead_load));
+            func.blocks[store_bi].insts.retain(|inst| {
+                !matches!(
+                    inst,
+                    IrInst::StoreLocal { slot, val, .. } if *slot == dead_slot && *val == next_v
+                )
+            });
+            for (bi, v) in chain {
+                func.blocks[bi].insts.retain(|inst| inst.dst() != Some(v));
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +1331,193 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn issue631_hoists_dead_counted_loop_slot_iv_to_preheader() {
+        let u32t = IrType::Int(IntType::U32);
+        let mut prog = IrProgram {
+            functions: vec![IrFunction {
+                id: 0,
+                name: "hoist_slot_iv".into(),
+                is_pub: true,
+                inline_hint: crate::InlineHint::default(),
+                is_hot: true,
+                is_test: false,
+                expected_panic: None,
+                is_reentrant: false,
+                interrupt_source: None,
+                isr_using: None,
+                requires_banks: vec![],
+                requires_di: false,
+                overlay_state: None,
+                owner_state: None,
+                mock_target: None,
+                export_name: None,
+                cycle_budget: None,
+                branch_hints: HashMap::new(),
+                param_count: 1,
+                ret_ty: u32t.clone(),
+                locals: vec![
+                    LocalSlot {
+                        id: 0,
+                        name: "pos".into(),
+                        ty: u32t.clone(),
+                        mutable: true,
+                    },
+                    LocalSlot {
+                        id: 1,
+                        name: "k".into(),
+                        ty: u32t.clone(),
+                        mutable: true,
+                    },
+                ],
+                blocks: vec![
+                    BasicBlock {
+                        id: 0,
+                        insts: vec![
+                            IrInst::ConstInt {
+                                dst: 0,
+                                ty: u32t.clone(),
+                                val: 0,
+                            },
+                            IrInst::ConstInt {
+                                dst: 1,
+                                ty: u32t.clone(),
+                                val: 12,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 1,
+                                val: 0,
+                                ty: u32t.clone(),
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 1,
+                        insts: vec![
+                            IrInst::LoadLocal {
+                                dst: 2,
+                                slot: 0,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::LoadLocal {
+                                dst: 3,
+                                slot: 1,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::BinOp {
+                                dst: 4,
+                                op: IrBinOp::Lt,
+                                mode: ArithMode::Checked,
+                                ty: u32t.clone(),
+                                lhs: 3,
+                                rhs: 1,
+                                site_id: 0,
+                            },
+                        ],
+                        term: Terminator::Branch {
+                            cond: 4,
+                            then_bb: 2,
+                            else_bb: 3,
+                        },
+                    },
+                    BasicBlock {
+                        id: 2,
+                        insts: vec![
+                            IrInst::ConstInt {
+                                dst: 5,
+                                ty: u32t.clone(),
+                                val: 2,
+                            },
+                            IrInst::BinOp {
+                                dst: 6,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 2,
+                                rhs: 5,
+                                site_id: 0,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 0,
+                                val: 6,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::ConstInt {
+                                dst: 7,
+                                ty: u32t.clone(),
+                                val: 1,
+                            },
+                            IrInst::BinOp {
+                                dst: 8,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 3,
+                                rhs: 7,
+                                site_id: 0,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 1,
+                                val: 8,
+                                ty: u32t.clone(),
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 3,
+                        insts: vec![],
+                        term: Terminator::Return(Some(2)),
+                    },
+                ],
+                next_val: 9,
+                loop_bounds: HashMap::new(),
+            }],
+            ..IrProgram::default()
+        };
+        assert!(hoist_dead_counted_loop_slot_ivs(
+            &mut prog.functions[0],
+            true
+        ));
+        verify_program(&prog).expect("MIR must verify after hoisting dead slot IV");
+        let f = &prog.functions[0];
+        // Preheader must compute `pos + 24` and store to slot 0.
+        assert!(
+            f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 24, .. }))
+        );
+        assert!(
+            f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 0, .. }))
+        );
+        // Inner loop header and body must no longer touch slot 0.
+        assert!(
+            !f.blocks[1]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadLocal { slot: 0, .. }))
+        );
+        assert!(
+            !f.blocks[2]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 0, .. }))
+        );
+        // Exit block reloads `dst: 2` from slot 0 so no SSA live range crosses the loop.
+        assert!(f.blocks[3].insts.iter().any(|i| matches!(
+            i,
+            IrInst::LoadLocal {
+                dst: 2,
+                slot: 0,
+                ..
+            }
+        )));
     }
 }
