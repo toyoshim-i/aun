@@ -548,9 +548,110 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
     any_sroa
 }
 
-/// Folds pure 2-arm `if cond { 1 } else { 0 }` (and `{ 0 } else { 1 }`) SSA diamonds into
-/// `Cast(cond: Bool -> Int)` (with `UnOp::Not` when inverted), eliminating branch + constant
-/// materialization on every ISA (#401).
+/// Resolves `cond` to an already-materialized `0..=1` scalar value `(val, val_ty, inverted)`
+/// when `cond` does not depend on an unfused comparison (so replacing a branch diamond with
+/// `add a, k` / `xor 1; add a, k` / `add a, a; add a, k` is strictly smaller and faster, #604).
+fn resolve_zero_one_cond(
+    const_ints: &HashMap<ValueId, i64>,
+    def_inst: &HashMap<ValueId, &IrInst>,
+    mut cur: ValueId,
+) -> Option<(ValueId, IrType, bool)> {
+    let is_u8_or_i8_zero_one = |v: ValueId| -> Option<IrType> {
+        let inst = def_inst.get(&v)?;
+        match inst {
+            IrInst::BinOp {
+                op: IrBinOp::BitAnd,
+                ty: ty @ IrType::Int(IntType::U8 | IntType::I8),
+                lhs,
+                rhs,
+                ..
+            } if const_ints.get(lhs) == Some(&1) || const_ints.get(rhs) == Some(&1) => {
+                Some(ty.clone())
+            }
+            IrInst::BinOp {
+                op: IrBinOp::Shr,
+                ty: ty @ IrType::Int(IntType::U8),
+                rhs,
+                ..
+            } if const_ints.get(rhs) == Some(&7) => Some(ty.clone()),
+            IrInst::Cast {
+                from_ty: IrType::Bool,
+                to_ty: ty @ IrType::Int(IntType::U8 | IntType::I8),
+                ..
+            } => Some(ty.clone()),
+            _ => None,
+        }
+    };
+    let mut inverted = false;
+    for _ in 0..4 {
+        let inst = def_inst.get(&cur)?;
+        match inst {
+            IrInst::UnOp {
+                op: IrUnOp::Not,
+                val,
+                ..
+            } => {
+                cur = *val;
+                inverted = !inverted;
+            }
+            IrInst::BinOp {
+                op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let pair = if let Some(&c) = const_ints.get(rhs)
+                    && (c == 0 || c == 1)
+                {
+                    Some((*lhs, c))
+                } else if let Some(&c) = const_ints.get(lhs)
+                    && (c == 0 || c == 1)
+                {
+                    Some((*rhs, c))
+                } else {
+                    None
+                };
+                if let Some((other, c)) = pair
+                    && let Some(oty) = is_u8_or_i8_zero_one(other)
+                {
+                    let flip = (*op == IrBinOp::Eq) == (c == 0);
+                    return Some((other, oty, inverted ^ flip));
+                }
+                return None;
+            }
+            IrInst::Cast {
+                val,
+                to_ty: IrType::Bool,
+                ..
+            } => {
+                if let Some(oty) = is_u8_or_i8_zero_one(*val) {
+                    return Some((*val, oty, inverted));
+                }
+                return None;
+            }
+            IrInst::LoadLocal {
+                ty: IrType::Bool, ..
+            }
+            | IrInst::LoadPtr {
+                ty: IrType::Bool, ..
+            }
+            | IrInst::Phi {
+                ty: IrType::Bool, ..
+            }
+            | IrInst::Call { .. }
+            | IrInst::ExternCall { .. } => {
+                return Some((cur, IrType::Bool, inverted));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Folds pure 1-arm / 2-arm constant-select SSA diamonds:
+/// - `if cond { 1 } else { 0 }` (and `{ 0 } else { 1 }`) into `Cast(cond: Bool -> Int)` (#401).
+/// - For already-materialized `0..=1` conditions on 8-bit ints, `if cond { k+d } else { k }`
+///   (and inverted) with `d in {1, 2}` into branchless `add`/`xor`/`shl` arithmetic (#604).
 fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
     let cfg = crate::cfg::Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
@@ -558,12 +659,31 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
         id_to_idx.insert(bb.id, i);
     }
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
+    let mut def_inst_loc: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_inst_loc.insert(d, (bi, ii));
+            }
             if let IrInst::ConstInt { dst, val, .. } = inst {
                 const_ints.insert(*dst, *val);
             }
         }
+    }
+
+    enum SelectRepl {
+        ZeroOne {
+            dst: ValueId,
+            ty: IrType,
+            inverted: bool,
+        },
+        AffineU8 {
+            dst: ValueId,
+            ty: IrType,
+            base: u8,
+            shift: u8,
+            inverted: bool,
+        },
     }
 
     let mut any_changed = false;
@@ -587,36 +707,184 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
         let (Some(&ti), Some(&ei)) = (id_to_idx.get(&then_bb), id_to_idx.get(&else_bb)) else {
             continue;
         };
-        if cfg.reachable_preds(then_bb) != [cond_id] || cfg.reachable_preds(else_bb) != [cond_id] {
-            continue;
-        }
-        let (&Terminator::Goto(t_tgt), &Terminator::Goto(e_tgt)) =
-            (&func.blocks[ti].term, &func.blocks[ei].term)
-        else {
-            continue;
-        };
-        if t_tgt != e_tgt {
-            continue;
-        }
-        let merge_id = t_tgt;
-        let Some(&mi) = id_to_idx.get(&merge_id) else {
-            continue;
-        };
-        let m_preds = cfg.reachable_preds(merge_id);
-        if m_preds.len() != 2 || !m_preds.contains(&then_bb) || !m_preds.contains(&else_bb) {
-            continue;
-        }
-        // Arms may only contain `ConstInt` definitions.
         let arm_only_consts = |bi: usize| {
             func.blocks[bi]
                 .insts
                 .iter()
                 .all(|i| matches!(i, IrInst::ConstInt { .. }))
         };
-        if !arm_only_consts(ti) || !arm_only_consts(ei) {
+
+        // Also handle 2-arm constant-return diamonds (`if cond { return k+d; } else { return k; }`)
+        // when `cond` is already a `0..=1` value (#604).
+        if cfg.reachable_preds(then_bb) == [cond_id]
+            && cfg.reachable_preds(else_bb) == [cond_id]
+            && arm_only_consts(ti)
+            && arm_only_consts(ei)
+            && let (Terminator::Return(Some(tv)), Terminator::Return(Some(ev))) =
+                (&func.blocks[ti].term, &func.blocks[ei].term)
+            && let (Some(&tc), Some(&ec)) = (const_ints.get(tv), const_ints.get(ev))
+            && matches!(func.ret_ty, IrType::Int(IntType::U8 | IntType::I8))
+        {
+            let def_inst: HashMap<ValueId, &IrInst> = def_inst_loc
+                .iter()
+                .filter_map(|(&v, &(bi, ii))| func.blocks.get(bi)?.insts.get(ii).map(|i| (v, i)))
+                .collect();
+            if let Some((b01_val, b01_ty, cond_inv)) =
+                resolve_zero_one_cond(&const_ints, &def_inst, cond)
+            {
+                let t8 = tc as u8;
+                let e8 = ec as u8;
+                let affine = if t8 == e8.wrapping_add(1) {
+                    Some((e8, 0u8, false))
+                } else if e8 == t8.wrapping_add(1) {
+                    Some((t8, 0u8, true))
+                } else if t8 == e8.wrapping_add(2) {
+                    Some((e8, 1u8, false))
+                } else if e8 == t8.wrapping_add(2) {
+                    Some((t8, 1u8, true))
+                } else {
+                    None
+                };
+                if let Some((base, shift, inverted)) = affine {
+                    let ty = func.ret_ty.clone();
+                    let eff_inv = inverted ^ cond_inv;
+                    let mut next_val = func.next_val;
+                    let mut new_insts = Vec::with_capacity(6);
+                    let mut cur = if b01_ty == ty {
+                        b01_val
+                    } else {
+                        let v = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::Cast {
+                            dst: v,
+                            val: b01_val,
+                            from_ty: b01_ty,
+                            to_ty: ty.clone(),
+                        });
+                        v
+                    };
+                    if eff_inv {
+                        let c1 = next_val;
+                        next_val += 1;
+                        let v = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: c1,
+                            ty: ty.clone(),
+                            val: 1,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: v,
+                            op: IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: cur,
+                            rhs: c1,
+                            site_id: 0,
+                        });
+                        cur = v;
+                    }
+                    if shift > 0 {
+                        let cs = next_val;
+                        next_val += 1;
+                        let v = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: cs,
+                            ty: ty.clone(),
+                            val: i64::from(shift),
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: v,
+                            op: IrBinOp::Shl,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: cur,
+                            rhs: cs,
+                            site_id: 0,
+                        });
+                        cur = v;
+                    }
+                    if base != 0 {
+                        let cb = next_val;
+                        next_val += 1;
+                        let v = next_val;
+                        next_val += 1;
+                        let base_val = if matches!(ty, IrType::Int(IntType::I8)) {
+                            i64::from(base as i8)
+                        } else {
+                            i64::from(base)
+                        };
+                        new_insts.push(IrInst::ConstInt {
+                            dst: cb,
+                            ty: ty.clone(),
+                            val: base_val,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: v,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty,
+                            lhs: cur,
+                            rhs: cb,
+                            site_id: 0,
+                        });
+                        cur = v;
+                    }
+                    func.next_val = next_val;
+                    func.blocks[ci].insts.extend(new_insts);
+                    func.blocks[ci].term = Terminator::Return(Some(cur));
+                    dead_arms.insert(then_bb);
+                    dead_arms.insert(else_bb);
+                    def_inst_loc.retain(|_, &mut (bi, _)| bi != ci);
+                    for (ii, inst) in func.blocks[ci].insts.iter().enumerate() {
+                        if let Some(d) = inst.dst() {
+                            def_inst_loc.insert(d, (ci, ii));
+                        }
+                        if let IrInst::ConstInt { dst, val, .. } = inst {
+                            const_ints.insert(*dst, *val);
+                        }
+                    }
+                    any_changed = true;
+                    continue;
+                }
+            }
+        }
+
+        // Recognize either a 2-arm diamond or a 1-arm triangle (`if cond { v = c1 }`).
+        let shape: Option<(BlockId, BlockId, BlockId, Vec<BlockId>)> =
+            if cfg.reachable_preds(then_bb) == [cond_id]
+                && cfg.reachable_preds(else_bb) == [cond_id]
+                && let (&Terminator::Goto(t_tgt), &Terminator::Goto(e_tgt)) =
+                    (&func.blocks[ti].term, &func.blocks[ei].term)
+                && t_tgt == e_tgt
+                && arm_only_consts(ti)
+                && arm_only_consts(ei)
+            {
+                Some((t_tgt, then_bb, else_bb, vec![then_bb, else_bb]))
+            } else if cfg.reachable_preds(then_bb) == [cond_id]
+                && matches!(func.blocks[ti].term, Terminator::Goto(t_tgt) if t_tgt == else_bb)
+                && arm_only_consts(ti)
+            {
+                Some((else_bb, then_bb, cond_id, vec![then_bb]))
+            } else if cfg.reachable_preds(else_bb) == [cond_id]
+                && matches!(func.blocks[ei].term, Terminator::Goto(e_tgt) if e_tgt == then_bb)
+                && arm_only_consts(ei)
+            {
+                Some((then_bb, cond_id, else_bb, vec![else_bb]))
+            } else {
+                None
+            };
+        let Some((merge_id, t_pred, e_pred, kill_arms)) = shape else {
+            continue;
+        };
+        let Some(&mi) = id_to_idx.get(&merge_id) else {
+            continue;
+        };
+        let m_preds = cfg.reachable_preds(merge_id);
+        if m_preds.len() != 2 || !m_preds.contains(&t_pred) || !m_preds.contains(&e_pred) {
             continue;
         }
-        // Every Phi in `merge_bb` must be an integer `0`/`1` (or `1`/`0`) select.
         let phi_count = func.blocks[mi]
             .insts
             .iter()
@@ -625,7 +893,14 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
         if phi_count == 0 {
             continue;
         }
-        let mut replacements: Vec<(ValueId, IrType, bool)> = Vec::with_capacity(phi_count);
+
+        let def_inst: HashMap<ValueId, &IrInst> = def_inst_loc
+            .iter()
+            .filter_map(|(&v, &(bi, ii))| func.blocks.get(bi)?.insts.get(ii).map(|i| (v, i)))
+            .collect();
+        let zero_one_cond = resolve_zero_one_cond(&const_ints, &def_inst, cond);
+
+        let mut replacements: Vec<SelectRepl> = Vec::with_capacity(phi_count);
         let mut all_ok = true;
         for inst in &func.blocks[mi].insts[..phi_count] {
             let IrInst::Phi {
@@ -641,18 +916,73 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
             }
             let tv = incoming
                 .iter()
-                .find(|&&(p, _)| p == then_bb)
+                .find(|&&(p, _)| p == t_pred)
                 .map(|&(_, v)| v);
             let ev = incoming
                 .iter()
-                .find(|&&(p, _)| p == else_bb)
+                .find(|&&(p, _)| p == e_pred)
                 .map(|&(_, v)| v);
             match (
                 tv.and_then(|v| const_ints.get(&v).copied()),
                 ev.and_then(|v| const_ints.get(&v).copied()),
             ) {
-                (Some(1), Some(0)) => replacements.push((*dst, ty.clone(), false)),
-                (Some(0), Some(1)) => replacements.push((*dst, ty.clone(), true)),
+                (Some(1), Some(0)) if kill_arms.len() == 2 || zero_one_cond.is_some() => {
+                    replacements.push(SelectRepl::ZeroOne {
+                        dst: *dst,
+                        ty: ty.clone(),
+                        inverted: false,
+                    })
+                }
+                (Some(0), Some(1)) if kill_arms.len() == 2 || zero_one_cond.is_some() => {
+                    replacements.push(SelectRepl::ZeroOne {
+                        dst: *dst,
+                        ty: ty.clone(),
+                        inverted: true,
+                    })
+                }
+                (Some(tc), Some(ec))
+                    if matches!(ty, IrType::Int(IntType::U8 | IntType::I8))
+                        && zero_one_cond.is_some() =>
+                {
+                    let t8 = tc as u8;
+                    let e8 = ec as u8;
+                    if t8 == e8.wrapping_add(1) {
+                        replacements.push(SelectRepl::AffineU8 {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            base: e8,
+                            shift: 0,
+                            inverted: false,
+                        });
+                    } else if e8 == t8.wrapping_add(1) {
+                        replacements.push(SelectRepl::AffineU8 {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            base: t8,
+                            shift: 0,
+                            inverted: true,
+                        });
+                    } else if t8 == e8.wrapping_add(2) {
+                        replacements.push(SelectRepl::AffineU8 {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            base: e8,
+                            shift: 1,
+                            inverted: false,
+                        });
+                    } else if e8 == t8.wrapping_add(2) {
+                        replacements.push(SelectRepl::AffineU8 {
+                            dst: *dst,
+                            ty: ty.clone(),
+                            base: t8,
+                            shift: 1,
+                            inverted: true,
+                        });
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
                 _ => {
                     all_ok = false;
                     break;
@@ -664,35 +994,157 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
         }
 
         let mut next_val = func.next_val;
-        let mut new_insts = Vec::with_capacity(replacements.len() * 2);
-        for (dst, ty, inverted) in replacements {
-            let src_bool = if inverted {
-                let nv = next_val;
-                next_val += 1;
-                new_insts.push(IrInst::UnOp {
-                    dst: nv,
-                    op: IrUnOp::Not,
-                    mode: ArithMode::Wrapping,
-                    ty: IrType::Bool,
-                    val: cond,
-                    site_id: 0,
-                });
-                nv
-            } else {
-                cond
-            };
-            new_insts.push(IrInst::Cast {
-                dst,
-                val: src_bool,
-                from_ty: IrType::Bool,
-                to_ty: ty,
-            });
+        let mut new_insts = Vec::with_capacity(replacements.len() * 4);
+        for repl in replacements {
+            match repl {
+                SelectRepl::ZeroOne { dst, ty, inverted } => {
+                    let src_bool = if inverted {
+                        let nv = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::UnOp {
+                            dst: nv,
+                            op: IrUnOp::Not,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Bool,
+                            val: cond,
+                            site_id: 0,
+                        });
+                        nv
+                    } else {
+                        cond
+                    };
+                    new_insts.push(IrInst::Cast {
+                        dst,
+                        val: src_bool,
+                        from_ty: IrType::Bool,
+                        to_ty: ty,
+                    });
+                }
+                SelectRepl::AffineU8 {
+                    dst,
+                    ty,
+                    base,
+                    shift,
+                    inverted,
+                } => {
+                    let (b01_val, b01_ty, cond_inv) = zero_one_cond.clone().unwrap();
+                    let eff_inv = inverted ^ cond_inv;
+                    let steps =
+                        usize::from(eff_inv) + usize::from(shift > 0) + usize::from(base != 0);
+                    let mut cur = if b01_ty == ty {
+                        b01_val
+                    } else {
+                        let d = if steps == 0 {
+                            dst
+                        } else {
+                            let v = next_val;
+                            next_val += 1;
+                            v
+                        };
+                        new_insts.push(IrInst::Cast {
+                            dst: d,
+                            val: b01_val,
+                            from_ty: b01_ty,
+                            to_ty: ty.clone(),
+                        });
+                        d
+                    };
+                    let mut rem = steps;
+                    if eff_inv {
+                        rem -= 1;
+                        let c1 = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: c1,
+                            ty: ty.clone(),
+                            val: 1,
+                        });
+                        let d = if rem == 0 {
+                            dst
+                        } else {
+                            let v = next_val;
+                            next_val += 1;
+                            v
+                        };
+                        new_insts.push(IrInst::BinOp {
+                            dst: d,
+                            op: IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: cur,
+                            rhs: c1,
+                            site_id: 0,
+                        });
+                        cur = d;
+                    }
+                    if shift > 0 {
+                        rem -= 1;
+                        let cs = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: cs,
+                            ty: ty.clone(),
+                            val: i64::from(shift),
+                        });
+                        let d = if rem == 0 {
+                            dst
+                        } else {
+                            let v = next_val;
+                            next_val += 1;
+                            v
+                        };
+                        new_insts.push(IrInst::BinOp {
+                            dst: d,
+                            op: IrBinOp::Shl,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: cur,
+                            rhs: cs,
+                            site_id: 0,
+                        });
+                        cur = d;
+                    }
+                    if base != 0 {
+                        let cb = next_val;
+                        next_val += 1;
+                        let base_val = if matches!(ty, IrType::Int(IntType::I8)) {
+                            i64::from(base as i8)
+                        } else {
+                            i64::from(base)
+                        };
+                        new_insts.push(IrInst::ConstInt {
+                            dst: cb,
+                            ty: ty.clone(),
+                            val: base_val,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty,
+                            lhs: cur,
+                            rhs: cb,
+                            site_id: 0,
+                        });
+                    }
+                }
+            }
         }
         func.next_val = next_val;
         func.blocks[mi].insts.splice(0..phi_count, new_insts);
         func.blocks[ci].term = Terminator::Goto(merge_id);
-        dead_arms.insert(then_bb);
-        dead_arms.insert(else_bb);
+        for arm in kill_arms {
+            dead_arms.insert(arm);
+        }
+        def_inst_loc.retain(|_, &mut (bi, _)| bi != mi);
+        for (ii, inst) in func.blocks[mi].insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_inst_loc.insert(d, (mi, ii));
+            }
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+        }
         any_changed = true;
     }
     if any_changed {

@@ -2138,3 +2138,91 @@ fn z80_e2e_issue599_fold_addr_of_fixed_global_plus_const() {
     cpu.call(&mut hal, out.symbols["compute_src"], 0, 50_000);
     assert_eq!(cpu.hl(), 0xE140 + 10);
 }
+
+#[test]
+fn z80_e2e_issue604_zero_one_select_to_add_imm() {
+    let src = r#"
+        #[inline(never)]
+        pub fn sel_k_plus_1(x: u8) -> u8 {
+            let is_s4: bool = ((x >> 2u8) & 1u8) != 0u8;
+            if is_s4 { 3u8 } else { 2u8 }
+        }
+
+        #[inline(never)]
+        pub fn sel_k_inv(flag: bool) -> u8 {
+            if flag { 2u8 } else { 3u8 }
+        }
+
+        #[inline(never)]
+        pub fn sel_k_plus_2(flag: bool) -> u8 {
+            if flag { 4u8 } else { 2u8 }
+        }
+
+        #[inline(never)]
+        pub fn sel_phi_k_plus_1(x: u8, y: u8) -> u8 {
+            let is_s4: bool = ((x >> 2u8) & 1u8) != 0u8;
+            let w: u8 = if is_s4 { 3u8 } else { 2u8 };
+            w +% y
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #604");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #604");
+    let fn_body = |name: &str| {
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != format!("{name}:"))
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let b1 = fn_body("sel_k_plus_1");
+    let b2 = fn_body("sel_k_inv");
+    let b3 = fn_body("sel_k_plus_2");
+    let b4 = fn_body("sel_phi_k_plus_1");
+    let has_add2 = |b: &str| b.contains("add a, 0x02") || b.matches("inc a").count() >= 2;
+    assert!(
+        has_add2(&b1) && !b1.contains("jr ") && !b1.contains("jp "),
+        "issue #604: sel_k_plus_1 must lower to branchless +2:\n{b1}"
+    );
+    assert!(
+        b2.contains("xor 0x01") && has_add2(&b2) && !b2.contains("jr ") && !b2.contains("jp "),
+        "issue #604: sel_k_inv must lower to branchless xor 0x01; +2:\n{b2}"
+    );
+    assert!(
+        b3.contains("add a, a") && has_add2(&b3) && !b3.contains("jr ") && !b3.contains("jp "),
+        "issue #604: sel_k_plus_2 must lower to branchless add a, a; +2:\n{b3}"
+    );
+    assert!(
+        has_add2(&b4) && !b4.contains("jr ") && !b4.contains("jp "),
+        "issue #604: sel_phi_k_plus_1 must lower to branchless +2:\n{b4}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    for x in 0..16u8 {
+        cpu.a = x;
+        cpu.call(&mut hal, out.symbols["sel_k_plus_1"], 0, 50_000);
+        assert_eq!(cpu.a, if ((x >> 2) & 1) != 0 { 3 } else { 2 });
+
+        cpu.a = x;
+        cpu.e = 10;
+        cpu.call(&mut hal, out.symbols["sel_phi_k_plus_1"], 0, 50_000);
+        assert_eq!(
+            cpu.a,
+            (if ((x >> 2) & 1) != 0 { 3u8 } else { 2u8 }).wrapping_add(10)
+        );
+    }
+    for flag in [0u8, 1u8] {
+        cpu.a = flag;
+        cpu.call(&mut hal, out.symbols["sel_k_inv"], 0, 50_000);
+        assert_eq!(cpu.a, if flag != 0 { 2 } else { 3 });
+
+        cpu.a = flag;
+        cpu.call(&mut hal, out.symbols["sel_k_plus_2"], 0, 50_000);
+        assert_eq!(cpu.a, if flag != 0 { 4 } else { 2 });
+    }
+}
