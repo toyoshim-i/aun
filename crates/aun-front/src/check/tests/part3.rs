@@ -229,3 +229,92 @@ fn issue559_nested_array_element_ranges_preserved_and_validated() {
         "expected assignment range error for ranged nested array, got: {errs:?}"
     );
 }
+
+#[test]
+fn issue586_space_attr_on_aggregate_const_items() {
+    let ok = r#"
+        target pc88_test : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            space HighMainRam @ 0xC000..0xEBFF;
+        }
+
+        struct MaskInfo {
+            w: u8,
+            h: u8,
+        }
+
+        #[space(MainRam)]
+        const HALO_MASK: [u8; 4] = [0xAA, 0x55, 0xF0, 0x0F];
+
+        #[space(MainRam)]
+        const MASK_INFO: MaskInfo = MaskInfo { w: 8, h: 8 };
+
+        #[space(HighMainRam)]
+        const HIGH_LUT: [u8; 4] = [1, 2, 3, 4];
+
+        pub fn main() -> u8 {
+            HALO_MASK[0u8] +% MASK_INFO.w +% HIGH_LUT[1u8]
+        }
+    "#;
+    let prog = crate::compile_str(0, ok).expect("#[space(...)] on aggregate consts must compile");
+    let halo = prog
+        .globals
+        .iter()
+        .find(|g| g.name == "HALO_MASK")
+        .expect("HALO_MASK global");
+    assert!(halo.in_rom);
+    assert_eq!(halo.space.as_deref(), Some("MainRam"));
+    assert!(
+        !aun_ir::overlay::is_rom_spillable_to_secondary_space(
+            &prog,
+            prog.globals
+                .iter()
+                .position(|g| g.name == "HALO_MASK")
+                .unwrap()
+        ),
+        "#[space(MainRam)] const must not be spillable to secondary space"
+    );
+    let info = prog
+        .globals
+        .iter()
+        .find(|g| g.name == "MASK_INFO")
+        .expect("MASK_INFO global");
+    assert!(info.in_rom);
+    assert_eq!(info.space.as_deref(), Some("MainRam"));
+    let high = prog
+        .globals
+        .iter()
+        .find(|g| g.name == "HIGH_LUT")
+        .expect("HIGH_LUT global");
+    assert!(high.in_rom);
+    assert_eq!(high.space.as_deref(), Some("HighMainRam"));
+
+    let bad_space = r#"
+        target pc88_test : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+        }
+        #[space(NoSuchSpace)]
+        const BAD: [u8; 2] = [1, 2];
+        pub fn main() -> u8 { BAD[0u8] }
+    "#;
+    let errs = crate::compile_str(0, bad_space).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("unknown target address space")),
+        "expected unknown space error, got: {errs:?}"
+    );
+
+    let bad_scalar = r#"
+        target pc88_test : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+        }
+        #[space(MainRam)]
+        const SCALAR: u8 = 42u8;
+        pub fn main() -> u8 { SCALAR }
+    "#;
+    let errs = crate::compile_str(0, bad_scalar).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("aggregate `const`")),
+        "expected scalar const #[space] error, got: {errs:?}"
+    );
+}

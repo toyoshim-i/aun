@@ -1100,10 +1100,21 @@ impl Checker {
             match item {
                 Item::Const(c) => {
                     let ty = const_tys.pop_front().unwrap();
+                    let space_attr: Option<String> = c
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "space")
+                        .and_then(|a| a.args.first().cloned());
                     if matches!(
                         ty,
                         IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }
                     ) {
+                        if let Some(ref sname) = space_attr
+                            && self.program.target.is_some()
+                            && self.resolve_addr_space(sname).is_none()
+                        {
+                            self.error(format!("unknown target address space `{sname}`"), c.span);
+                        }
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
                             let export_name = self.parse_export_name(&c.attrs, "const");
                             let owner_state = c
@@ -1130,7 +1141,7 @@ impl Checker {
                                 is_extern: false,
                                 align: 1,
                                 soa: false,
-                                space: None,
+                                space: space_attr,
                                 owner_state,
                                 owned_by_irq: None,
                                 export_name,
@@ -1144,6 +1155,11 @@ impl Checker {
                                 c.span,
                             );
                         }
+                    } else if space_attr.is_some() || c.attrs.iter().any(|a| a.name == "space") {
+                        self.error(
+                            "`#[space(...)]` is only supported on aggregate `const` items (arrays, structs, or `bcd`)",
+                            c.span,
+                        );
                     }
                 }
                 Item::Static(st) => {

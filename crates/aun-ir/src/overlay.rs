@@ -228,8 +228,12 @@ pub fn is_fn_spillable_to_secondary_space(program: &IrProgram, fid: usize) -> bo
 }
 
 /// Returns `true` if ROM `const` global `gid` is bank-safe to spill into a secondary space
-/// (not referenced by any function that executes under non-default bank mapping).
+/// (not pinned with an explicit `#[space(...)]` attribute and not referenced by any function
+/// that executes under non-default bank mapping).
 pub fn is_rom_spillable_to_secondary_space(program: &IrProgram, gid: usize) -> bool {
+    if program.globals.get(gid).is_some_and(|g| g.space.is_some()) {
+        return false;
+    }
     for f in &program.functions {
         if f.is_test || f.blocks.is_empty() {
             continue;
@@ -748,6 +752,16 @@ pub fn partition_program(
                 .entry((mid, st.id))
                 .or_default()
                 .push(blobs.len());
+            let primary_rom_global_ids: Vec<usize> = rom_global_ids
+                .iter()
+                .copied()
+                .filter(|&gid| {
+                    program.globals[gid]
+                        .space
+                        .as_ref()
+                        .is_none_or(|sp| !st.extra_code_spaces.contains(sp))
+                })
+                .collect();
             blobs.push(LoadOpSpec {
                 blob_id,
                 machine_id: mid,
@@ -759,7 +773,7 @@ pub fn partition_program(
                 slot_name: st.overlay_slot.clone(),
                 load_fn,
                 fn_ids,
-                rom_global_ids,
+                rom_global_ids: primary_rom_global_ids,
                 ext_asm_indices,
                 parent_state_id,
             });
@@ -771,6 +785,11 @@ pub fn partition_program(
                     .and_then(|t| t.space_id(extra_sp))
                     .unwrap_or(0);
                 let extra_blob_id = blobs.len() as u8;
+                let extra_rom_global_ids: Vec<usize> = rom_global_ids
+                    .iter()
+                    .copied()
+                    .filter(|&gid| program.globals[gid].space.as_deref() == Some(extra_sp.as_str()))
+                    .collect();
                 state_blob_indices
                     .entry((mid, st.id))
                     .or_default()
@@ -786,7 +805,7 @@ pub fn partition_program(
                     slot_name: None,
                     load_fn: None,
                     fn_ids: Vec::new(),
-                    rom_global_ids: Vec::new(),
+                    rom_global_ids: extra_rom_global_ids,
                     ext_asm_indices: Vec::new(),
                     parent_state_id,
                 });
@@ -917,6 +936,63 @@ mod tests {
         assert!(
             !is_fn_spillable_to_secondary_space(&prog, 0),
             "issue #294: empty-block / naked functions must not be spillable to secondary spaces"
+        );
+    }
+
+    #[test]
+    fn issue586_space_pinned_rom_global_not_spillable() {
+        let mut prog = IrProgram::default();
+        prog.globals.push(IrGlobal {
+            name: "PINNED_MASK".into(),
+            ty: IrType::Array {
+                elem: Box::new(IrType::Int(IntType::U8)),
+                len: 4,
+            },
+            is_pub: false,
+            mutable: false,
+            in_rom: true,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: Some("MainRam".into()),
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![1, 2, 3, 4],
+        });
+        prog.globals.push(IrGlobal {
+            name: "UNPINNED_LUT".into(),
+            ty: IrType::Array {
+                elem: Box::new(IrType::Int(IntType::U8)),
+                len: 4,
+            },
+            is_pub: false,
+            mutable: false,
+            in_rom: true,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![5, 6, 7, 8],
+        });
+        assert!(
+            !is_rom_spillable_to_secondary_space(&prog, 0),
+            "issue #586: #[space(...)] ROM global must not spill to secondary space"
+        );
+        assert!(
+            is_rom_spillable_to_secondary_space(&prog, 1),
+            "issue #586: unpinned ROM global remains spillable to secondary space"
         );
     }
 }
