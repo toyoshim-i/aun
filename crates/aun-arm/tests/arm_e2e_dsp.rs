@@ -1272,3 +1272,156 @@ fn rp2350_e2e_issue614_const_unsigned_fixed_div_udiv() {
     assert_eq!(vm.read32(0x2004_0318), 12_345u32.wrapping_shl(13));
     assert_eq!(vm.read32(0x2004_031C), u32::MAX.wrapping_shl(13));
 }
+
+#[test]
+fn rp2350_e2e_issue615_cubic_interp_free_r0_addend() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q16 = fixed<i32, 16>;
+
+        static mut PCM: [i16; 16] @ 0x20040100;
+        static mut OUT: [i16; 16] @ 0x20040200;
+
+        #[inline(always)]
+        fn mul_shr16_i32(a: i32, b: i32) -> i32 {
+            (Q16::from_raw(a) * Q16::from_raw(b)).raw()
+        }
+
+        #[inline(never)]
+        fn osc_cubic_run(cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32) {
+            let mut pos_hi: u32 = pos_hi_in;
+            let mut pos_lo: u32 = pos_lo_in;
+            for n in 0u32..cnt {
+                let t: i32 = (pos_lo >> 17u32) as i32;
+                let a: i32 = PCM[pos_hi -% 1u32] as i32;
+                let b: i32 = PCM[pos_hi] as i32;
+                let c: i32 = PCM[pos_hi +% 1u32] as i32;
+                let d: i32 = PCM[pos_hi +% 2u32] as i32;
+
+                let c1: i32 = c -% a;
+                let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+                let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+                let y: i32 = b +% mul_shr16_i32(u1 +% c1, t);
+                OUT[n] = y as| i16;
+
+                let lo1: u32 = pos_lo +% inc_lo;
+                let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+                pos_hi = pos_hi +% inc_hi +% carry;
+                pos_lo = lo1;
+            }
+        }
+
+        pub fn main() {
+            // Signed PCM extremes + ramps to stress Catmull-Rom overshoot, clamping, and signs.
+            PCM[0] = (-32768i32) as i16;
+            PCM[1] = 32767i16;
+            PCM[2] = -32767i16;
+            PCM[3] = 32767i16;
+            PCM[4] = 0i16;
+            PCM[5] = (-32768i32) as i16;
+            PCM[6] = (-32768i32) as i16;
+            PCM[7] = 32767i16;
+            PCM[8] = 32767i16;
+            PCM[9] = 16384i16;
+            PCM[10] = -16384i16;
+            PCM[11] = 12345i16;
+            PCM[12] = -23456i16;
+            PCM[13] = 0i16;
+            PCM[14] = 32767i16;
+            PCM[15] = (-32768i32) as i16;
+
+            // Step by 0.25 sample (inc_lo = 0x4000_0000) across 12 outputs, plus 32767/32768 edge.
+            osc_cubic_run(12u32, 1u32, 0u32, 0u32, 0x4000_0000u32);
+            // Also test fractional position 32767/32768 (pos_lo = 0xFFFE_0000) stepping by 1 sample.
+            let mut n: u32 = 12u32;
+            let mut ph: u32 = 5u32;
+            while n < 16u32 {
+                let t: i32 = (0xFFFE_0000u32 >> 17u32) as i32;
+                let a: i32 = PCM[ph -% 1u32] as i32;
+                let b: i32 = PCM[ph] as i32;
+                let c: i32 = PCM[ph +% 1u32] as i32;
+                let d: i32 = PCM[ph +% 2u32] as i32;
+                let c1: i32 = c -% a;
+                let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+                let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+                OUT[n] = (b +% mul_shr16_i32(u1 +% c1, t)) as| i16;
+                ph = ph +% 2u32;
+                n = n +% 1u32;
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #615");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #615");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn osc_cubic_run").expect("osc_cubic_run");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    // Verify the cubic interpolation block has zero [r9, ...] spills between first ldrsh and strh.
+    let first_ldrsh = body.find("ldrsh ").expect("ldrsh");
+    let strh = body[first_ldrsh..]
+        .find("strh ")
+        .map(|o| first_ldrsh + o)
+        .expect("strh");
+    let interp_body = &body[first_ldrsh..strh];
+    assert!(
+        !interp_body.contains("[r9,"),
+        "issue #615: unexpected [r9, ...] spill inside cubic interpolation body:\n{body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let pcm: [i16; 16] = [
+        -32768, 32767, -32767, 32767, 0, -32768, -32768, 32767, 32767, 16384, -16384, 12345,
+        -23456, 0, 32767, -32768,
+    ];
+    let cubic = |ph: usize, pos_lo: u32| -> i16 {
+        let t = (pos_lo >> 17) as i32;
+        let a = i32::from(pcm[ph - 1]);
+        let b = i32::from(pcm[ph]);
+        let c = i32::from(pcm[ph + 1]);
+        let d = i32::from(pcm[ph + 2]);
+        let c1 = c.wrapping_sub(a);
+        let c2 = a
+            .wrapping_mul(2)
+            .wrapping_sub(b.wrapping_mul(5))
+            .wrapping_add(c.wrapping_mul(4))
+            .wrapping_sub(d);
+        let c3 = d
+            .wrapping_sub(a)
+            .wrapping_add(b.wrapping_sub(c).wrapping_mul(3));
+        let u0 = ((i64::from(c3 << 1) * i64::from(t)) >> 16) as i32;
+        let u1 = ((i64::from(u0.wrapping_add(c2) << 1) * i64::from(t)) >> 16) as i32;
+        let y = b.wrapping_add(((i64::from(u1.wrapping_add(c1)) * i64::from(t)) >> 16) as i32);
+        y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+    };
+
+    let mut pos_hi = 1usize;
+    let mut pos_lo = 0u32;
+    for i in 0..12usize {
+        let exp = cubic(pos_hi, pos_lo);
+        let got = vm.read16(0x2004_0200 + (i as u32) * 2) as i16;
+        assert_eq!(got, exp, "cubic sample {i} mismatch");
+        let (lo1, carry) = pos_lo.overflowing_add(0x4000_0000);
+        pos_hi += usize::from(carry);
+        pos_lo = lo1;
+    }
+    for (k, i) in (12..16usize).enumerate() {
+        let exp = cubic(5 + k * 2, 0xFFFE_0000);
+        let got = vm.read16(0x2004_0200 + (i as u32) * 2) as i16;
+        assert_eq!(got, exp, "edge cubic sample {i} mismatch");
+    }
+}

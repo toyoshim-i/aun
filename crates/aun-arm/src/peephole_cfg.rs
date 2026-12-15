@@ -2073,8 +2073,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             i += 1;
         }
         // Ranges already promoted into a scratch register: `live_before`/`live_after` do not
-        // know about those new live ranges, so an overlapping pair must not promote too.
-        let mut promoted: Vec<(usize, usize)> = Vec::new();
+        // know about those new live ranges, so record `(start, end, reg_mask)` and forbid
+        // overlapping promotions from reusing the same scratch register (#615).
+        let mut promoted: Vec<(usize, usize, u16)> = Vec::new();
         for (si, li, rsrc, rdst, soff) in pairs {
             if matched_refs.get(&soff) != slot_refs.get(&soff) {
                 continue;
@@ -2162,22 +2163,66 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let (u, d) = insn_use_def(line, false);
                 mid_touched |= u | d;
             }
-            if promoted.iter().any(|&(ps, pl)| si <= pl && ps <= li) {
-                continue;
+            let mut overlap_used = 0u16;
+            for &(ps, pl, pm) in &promoted {
+                if si <= pl && ps <= li {
+                    overlap_used |= pm;
+                }
             }
-            let free_cand = ["r1", "r12", "r2", "r3"].into_iter().find(|&r| {
+            let free_cand = ["r1", "r12", "r2", "r3", "r0"].into_iter().find(|&r| {
                 let m = reg_mask(r);
-                (mid_touched & m) == 0
+                ((mid_touched | overlap_used) & m) == 0
                     && (live_before[s_off] & m) == 0
                     && (r == rdst || (live_after[l_off] & m) == 0)
             });
             if let Some(rfree) = free_cand {
-                promoted.push((si, li));
+                let rfree_m = reg_mask(rfree);
                 lines[si] = format!("    mov {rfree}, {rsrc}");
                 if rfree == rdst {
                     lines[li].clear();
+                    promoted.push((si, li, rfree_m));
                 } else {
-                    lines[li] = format!("    mov {rdst}, {rfree}");
+                    // #615: If the immediately following instruction is a register ALU/MAC op
+                    // consuming `rdst` and `rdst` is dead afterwards (or redefined by it),
+                    // forward `rfree` directly and elide `mov rdst, rfree`.
+                    let mut forwarded = false;
+                    if li + 1 < fn_end
+                        && !promoted
+                            .iter()
+                            .any(|&(ps, pl, pm)| (pm & rfree_m) != 0 && si <= pl && ps <= li + 1)
+                        && let Some((nmn, nops)) = split_insn(&lines[li + 1])
+                        && matches!(
+                            nmn,
+                            "smlawb"
+                                | "smlawt"
+                                | "smulwb"
+                                | "smulwt"
+                                | "mla"
+                                | "mls"
+                                | "add"
+                                | "sub"
+                                | "rsb"
+                                | "and"
+                                | "orr"
+                                | "eor"
+                                | "bic"
+                                | "mul"
+                        )
+                        && let Some((ndst, nrhs)) = nops.split_once(',')
+                        && nrhs.contains(',')
+                        && (all_mentioned_mask(nrhs) & reg_mask(&rdst)) != 0
+                        && (ndst.trim() == rdst || (live_after[l_off + 1] & reg_mask(&rdst)) == 0)
+                    {
+                        let new_rhs = replace_reg_token(nrhs, &rdst, rfree);
+                        lines[li + 1] = format!("    {nmn} {},{new_rhs}", ndst.trim());
+                        lines[li].clear();
+                        promoted.push((si, li + 1, rfree_m));
+                        forwarded = true;
+                    }
+                    if !forwarded {
+                        lines[li] = format!("    mov {rdst}, {rfree}");
+                        promoted.push((si, li, rfree_m));
+                    }
                 }
             }
         }

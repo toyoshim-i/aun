@@ -559,3 +559,64 @@ render_voice_svf__bb46:
         "issue #613 soundness: escaped r9 must preserve reload of [r9, #216]:\n{out_esc}"
     );
 }
+
+#[test]
+fn issue615_promotes_cubic_interp_addend_to_free_r0_and_forwards_smlawb() {
+    let asm = "// fn osc_run16 [ret: none] [r9_vals: 440..500]
+osc_run16:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+osc_run16__bb2:
+    sub r2, r6, #1
+    add r2, r5, r2, lsl #1
+    ldrsh r11, [r2, #0]
+    ldrsh r12, [r2, #2]
+    ldrsh r3, [r2, #4]
+    ldrsh r10, [r2, #6]
+    sub r2, r3, r11
+    str r2, [r9, #472]
+    lsl r2, r11, #1
+    str r11, [r9, #456]
+    add r11, r12, r12, lsl #2
+    sub r11, r2, r11
+    add r2, r11, r3, lsl #2
+    sub r11, r2, r10
+    ldr r1, [r9, #456]
+    sub r10, r10, r1
+    sub r3, r12, r3
+    add r3, r3, r3, lsl #1
+    add r10, r10, r3
+    lsl r3, r10, #1
+    lsr r2, r7, #17
+    smlawb r3, r3, r2, r11
+    lsl r3, r3, #1
+    ldr r1, [r9, #472]
+    smlawb r3, r3, r2, r1
+    smlawb r0, r3, r2, r12
+    ssat r3, #16, r0
+    strh r3, [r4], #2
+    adds r7, r7, r8
+    adc r6, r6, r5
+    cmp r4, r7
+    blo osc_run16__bb2
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = crate::peephole_post::post_dsp_cleanups(asm);
+    assert!(
+        out.contains("    sub r0, r3, r11\n")
+            && out.contains("    smlawb r3, r3, r2, r0\n")
+            && !out.contains("[r9,"),
+        "issue #615: expected sub r0, r3, r11 + smlawb r3, r3, r2, r0 with zero [r9,] spills:\n{out}"
+    );
+
+    // Soundness 1: if `r0` is live across the interval and returned (`[ret: r0]`),
+    // it must NOT be clobbered by promoting `[r9, #472]` into `r0`.
+    let live_r0 = asm.replace("[ret: none]", "[ret: r0]").replace(
+        "    smlawb r0, r3, r2, r12\n    ssat r3, #16, r0\n",
+        "    smlawb r1, r3, r2, r12\n    ssat r3, #16, r1\n",
+    );
+    let out_live = crate::peephole_post::post_dsp_cleanups(&live_r0);
+    assert!(
+        out_live.contains("[r9, #472]") && !out_live.contains("sub r0, r3, r11"),
+        "issue #615 soundness: live-out r0 must not be clobbered:\n{out_live}"
+    );
+}
