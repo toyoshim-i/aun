@@ -1055,6 +1055,60 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
         // not inside a deeper loop (#561, #579). This sinks prologue snapshots past early-return
         // guards even when the remaining post-call reads sit in blocks dominated by `bb3` below
         // the modifying call (e.g. `hud_update_time`).
+        // Check if `store_val` (the `LoadPtr` in `load_bb`) is still used by another instruction
+        // or terminator in `load_bb` besides `StoreLocal(slot, store_val)`. If so, sinking the
+        // `StoreLocal` into a block `sink_bi` that post-dominates `load_bb` (no early-return
+        // bypass) would duplicate the `LoadPtr` on 100% of paths (#603).
+        let val_used_elsewhere_in_load_bb = {
+            let bb = &func.blocks[load_bb];
+            let mut other_use = false;
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if ii == _store_ii {
+                    continue;
+                }
+                if inst.uses_val(store_val) {
+                    other_use = true;
+                    break;
+                }
+            }
+            if !other_use {
+                match bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                        if v == store_val =>
+                    {
+                        other_use = true;
+                    }
+                    _ => {}
+                }
+            }
+            other_use
+        };
+        let sink_postdominates_load_bb = |sink_bi: usize| -> bool {
+            let mut seen = vec![false; n_bbs];
+            let mut q = VecDeque::new();
+            seen[load_bb] = true;
+            q.push_back(load_bb);
+            while let Some(bi) = q.pop_front() {
+                if bi == sink_bi {
+                    continue;
+                }
+                let succs = cfg.succs(func.blocks[bi].id);
+                if succs.is_empty() {
+                    // Found a path to a function exit that bypasses `sink_bi`.
+                    return false;
+                }
+                for &sbid in succs {
+                    if let Some(&sbi) = id_to_idx.get(&sbid)
+                        && !seen[sbi]
+                    {
+                        seen[sbi] = true;
+                        q.push_back(sbi);
+                    }
+                }
+            }
+            true
+        };
+
         let load_bid = func.blocks[load_bb].id;
         let mut cand_bid = lca_bid;
         let mut can_sink_store = None;
@@ -1064,6 +1118,7 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
                 && cfg.dominates(load_bid, cand_bid)
                 && loop_depth[sink_bi] <= loop_depth[load_bb]
                 && is_unmodified_to(load_bb, load_ii, g, off, load_sz, &[(sink_bi, None)])
+                && !(val_used_elsewhere_in_load_bb && sink_postdominates_load_bb(sink_bi))
             {
                 can_sink_store = Some(sink_bi);
                 break;
@@ -2074,6 +2129,140 @@ mod tests {
         assert!(
             bb3_has_store_before_call,
             "issue #579: snapshot store of slot 1 must sink into bb3 before modifying call"
+        );
+    }
+
+    #[test]
+    fn issue603_does_not_sink_snapshot_to_postdominator_when_load_still_used_in_entry() {
+        // Reproduces #603 Example 1 (`render_vfx`):
+        // - bb0 loads global 0 -> val 1, stores val 1 to slot 0, and ALSO uses val 1 in bb0
+        //   (`val 1 & 1` branching to bb1 or bb2).
+        // - bb1 jumps to bb2; bb2 post-dominates bb0 (no early-return bypass!), calls clobber_g0,
+        //   then reads slot 0 in bb3.
+        // Sinking StoreLocal(slot 0) into bb2 would duplicate LoadPtr(global 0) on 100% of paths.
+        let mut prog = IrProgram::default();
+        prog.globals.push(make_u8_global("G_TICK"));
+
+        let mut clobber = make_fn(0, "clobber_g0", IrType::Unit);
+        clobber.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::ConstInt {
+                    dst: 1,
+                    val: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+            ],
+            term: Terminator::Return(None),
+        });
+        clobber.next_val = 2;
+        prog.functions.push(clobber);
+
+        let mut f = make_fn(1, "render_vfx", IrType::Int(IntType::U8));
+        f.locals.push(LocalSlot {
+            id: 0,
+            name: "tick".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        f.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::ConstInt {
+                    dst: 2,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::BinOp {
+                    dst: 3,
+                    op: IrBinOp::BitAnd,
+                    lhs: 1,
+                    rhs: 2,
+                    ty: IrType::Int(IntType::U8),
+                    mode: ArithMode::Wrapping,
+                    site_id: 0,
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    val: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::BinOp {
+                    dst: 5,
+                    op: IrBinOp::Ne,
+                    lhs: 3,
+                    rhs: 4,
+                    ty: IrType::Bool,
+                    mode: ArithMode::Wrapping,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 5,
+                then_bb: 1,
+                else_bb: 2,
+            },
+        });
+        f.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![],
+            term: Terminator::Goto(2),
+        });
+        f.blocks.push(BasicBlock {
+            id: 2,
+            insts: vec![IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![],
+            }],
+            term: Terminator::Goto(3),
+        });
+        f.blocks.push(BasicBlock {
+            id: 3,
+            insts: vec![IrInst::LoadLocal {
+                dst: 6,
+                slot: 0,
+                ty: IrType::Int(IntType::U8),
+            }],
+            term: Terminator::Return(Some(6)),
+        });
+        f.next_val = 7;
+        prog.functions.push(f);
+
+        assert!(!rematerialize_unmodified_global_locals(&mut prog));
+        let func = &prog.functions[1];
+        assert!(
+            func.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 0, .. })),
+            "issue #603: StoreLocal must remain in bb0 instead of duplicating LoadPtr in post-dominator bb2"
+        );
+        assert!(
+            !func.blocks[2]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadPtr { .. })),
+            "issue #603: bb2 must not get a duplicate LoadPtr"
         );
     }
 }
