@@ -2226,3 +2226,93 @@ fn z80_e2e_issue604_zero_one_select_to_add_imm() {
         assert_eq!(cpu.a, if flag != 0 { 4 } else { 2 });
     }
 }
+
+#[test]
+fn z80_e2e_issue608_bits_bool_write_emits_res_set_ix() {
+    let src = r#"
+#[bits]
+struct TeleMeta {
+    color: u8 in 0..=7,
+    seen: bool,
+    step: u8 in 0..=15,
+}
+struct TeleSlot {
+    x: u8,
+    y: u8,
+    vx: u8,
+    vy: u8,
+    meta: TeleMeta,
+    mask: u8,
+}
+static mut SLOTS: [TeleSlot; 6] = [TeleSlot {
+    x: 0u8,
+    y: 0u8,
+    vx: 0u8,
+    vy: 0u8,
+    meta: TeleMeta { color: 0u8, seen: false, step: 0u8 },
+    mask: 0u8,
+}; 6];
+
+#[inline(never)]
+pub fn sweep_clear(erase_all: bool) {
+    let mut i: u8 = 0u8;
+    while i < 6u8 {
+        if !erase_all && SLOTS[i].meta.seen {
+            SLOTS[i].meta.seen = false;
+        }
+        i = i +% 1u8;
+    }
+}
+
+#[inline(never)]
+pub fn mark_seen(idx: u8 in 0..=5) {
+    SLOTS[idx].meta.seen = true;
+}
+
+pub fn main() -> u8 {
+    SLOTS[1u8].meta = TeleMeta { color: 5u8, seen: true, step: 9u8 };
+    SLOTS[4u8].meta = TeleMeta { color: 2u8, seen: false, step: 3u8 };
+    sweep_clear(false);
+    if SLOTS[1u8].meta.seen || SLOTS[1u8].meta.color != 5u8 || SLOTS[1u8].meta.step != 9u8 {
+        return 1u8;
+    }
+    mark_seen(4u8);
+    if !SLOTS[4u8].meta.seen || SLOTS[4u8].meta.color != 2u8 || SLOTS[4u8].meta.step != 3u8 {
+        return 2u8;
+    }
+    0u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #608");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #608");
+    let fn_body = |name: &str| {
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != format!("{name}:"))
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let b_clear = fn_body("sweep_clear");
+    assert!(
+        b_clear.contains("res 3, (ix + 4)") || b_clear.contains("res 3, (hl)"),
+        "issue #608: sweep_clear must emit res 3, (ix + 4) / (hl):\n{b_clear}"
+    );
+    assert!(
+        b_clear.contains("bit 3, (ix + 4)") || b_clear.contains("bit 3, (hl)"),
+        "issue #608: sweep_clear must emit bit 3, (ix + 4) / (hl):\n{b_clear}"
+    );
+    let b_mark = fn_body("mark_seen");
+    assert!(
+        b_mark.contains("set 3, (hl)") || b_mark.contains("set 3, (ix + 4)"),
+        "issue #608: mark_seen must emit set 3, (hl) / (ix + 4):\n{b_mark}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #608 runtime failed at check {}", cpu.a);
+}

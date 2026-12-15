@@ -36,6 +36,15 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
+    let label_pos_ref: HashMap<&str, usize> =
+        label_pos.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    let fn_spans = super::index_copy::collect_fn_spans(lines, &kinds);
+    let fn_end_for = |idx: usize| -> usize {
+        fn_spans
+            .iter()
+            .find(|&&(s, e)| idx >= s && idx < e)
+            .map_or(lines.len(), |&(_, e)| e)
+    };
     let mut label_refs: HashMap<String, usize> = HashMap::new();
     for kind in &kinds {
         if let RuleKind::Inst { mnemonic, ops, .. } = kind
@@ -1054,6 +1063,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     };
                     if is_indirect_mem {
                         let mem_op = &ops[1];
+                        let fn_end = fn_end_for(i);
                         // 3f-a: `ld a, mem; or (1<<k); ld mem, a` -> `set k, mem`
                         //       `ld a, mem; and !(1<<k); ld mem, a` -> `res k, mem`
                         if m3 == "ld"
@@ -1061,9 +1071,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops3[1].eq_ignore_ascii_case("a")
                             && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
                             && let Some((opcode, bit)) = bit_rmw
-                            && (reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                            && (((reg_a_dead_after(&kinds, &label_pos, n2 + 1)
                                 || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
-                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
+                                && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
+                                || super::index_copy::is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    fn_end,
+                                    &label_pos_ref,
+                                    n2 + 1,
+                                    crate::lir::RegSet::r8(crate::lir::Reg8::A),
+                                    crate::lir::FlagSet::ALL,
+                                ))
                         {
                             out.push(LirLine::from(b::build(
                                 opcode,
@@ -1082,16 +1101,37 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops3.len() == 1
                             && (ops3[0].eq_ignore_ascii_case("z")
                                 || ops3[0].eq_ignore_ascii_case("nz"));
+                        let flags_dead_after_z = |pos: usize| {
+                            flags_dead_after_cfg(lines, &kinds, &label_pos, pos)
+                                || super::index_copy::is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    fn_end,
+                                    &label_pos_ref,
+                                    pos,
+                                    crate::lir::RegSet::NONE,
+                                    crate::lir::FlagSet::ALL,
+                                )
+                        };
                         if m2 == "and"
                             && imm.count_ones() == 1
                             && (is_z_branch || is_z_ret)
                             && (reg_a_dead_after(&kinds, &label_pos, n2)
-                                || reg8_dead_after(lines, 0, lines.len(), n2, 'a'))
-                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
+                                || reg8_dead_after(lines, 0, lines.len(), n2, 'a')
+                                || super::index_copy::is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    fn_end,
+                                    &label_pos_ref,
+                                    n2,
+                                    crate::lir::RegSet::r8(crate::lir::Reg8::A),
+                                    crate::lir::FlagSet::NONE,
+                                ))
+                            && flags_dead_after_z(n2 + 1)
                             && (is_z_ret
-                                || label_pos.get(ops3[1].trim()).is_some_and(|&tidx| {
-                                    flags_dead_after_cfg(lines, &kinds, &label_pos, tidx + 1)
-                                }))
+                                || label_pos
+                                    .get(ops3[1].trim())
+                                    .is_some_and(|&tidx| flags_dead_after_z(tidx + 1)))
                         {
                             let bit = imm.trailing_zeros() as u16;
                             out.push(LirLine::from(b::build(
@@ -1113,10 +1153,20 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             src: crate::lir::Reg8::A,
                         }) = &lines[n2].item
                         && addr == st_addr
-                        && (reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                        && (((reg_a_dead_after(&kinds, &label_pos, n2 + 1)
                             || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
-                        && reg_pair_dead_after(lines, 0, lines.len(), n2 + 1, 'h', 'l')
-                        && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
+                            && reg_pair_dead_after(lines, 0, lines.len(), n2 + 1, 'h', 'l')
+                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
+                            || super::index_copy::is_dead_at(
+                                lines,
+                                &kinds,
+                                fn_end_for(i),
+                                &label_pos_ref,
+                                n2 + 1,
+                                crate::lir::RegSet::r8(crate::lir::Reg8::A)
+                                    | crate::lir::RegSet::r16(crate::lir::Reg16::HL),
+                                crate::lir::FlagSet::ALL,
+                            ))
                     {
                         out.push(LirLine::from(LirInst::Ld16Imm {
                             dst: crate::lir::Reg16::HL,
@@ -1136,6 +1186,132 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         out.push(LirLine::from(bit_inst));
                         changed = true;
                         i = n2 + 1;
+                        continue;
+                    }
+                }
+
+                // Rule 3f-c (#608): cached-register bit-test-then-RMW:
+                // `ld r, mem; ld a, r; and (1<<b1); jr/jp z|nz, L; ld a, r; (and !(1<<b2)|or (1<<b2)); ld mem, a`
+                // -> `bit b1, mem; jr/jp z|nz, L; (res|set) b2, mem` (-4 B, faster on both paths)
+                // when `r`, `A`, and flags are all dead at `L` and after `ld mem, a`.
+                if !in_inline_asm
+                    && !in_volatile
+                    && mnemonic == "ld"
+                    && ops.len() == 2
+                    && let Some(cache_r8) = match ops[0].trim().to_ascii_lowercase().as_str() {
+                        "b" => Some(crate::lir::Reg8::B),
+                        "c" => Some(crate::lir::Reg8::C),
+                        "d" => Some(crate::lir::Reg8::D),
+                        "e" => Some(crate::lir::Reg8::E),
+                        "h" => Some(crate::lir::Reg8::H),
+                        "l" => Some(crate::lir::Reg8::L),
+                        _ => None,
+                    }
+                    && (ops[1].trim().eq_ignore_ascii_case("(hl)")
+                        || ix_displacement(&ops[1]).is_some()
+                        || iy_displacement(&ops[1]).is_some())
+                    && !(ops[1].trim().eq_ignore_ascii_case("(hl)")
+                        && matches!(cache_r8, crate::lir::Reg8::H | crate::lir::Reg8::L))
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
+                    && m1 == "ld"
+                    && ops1.len() == 2
+                    && ops1[0].eq_ignore_ascii_case("a")
+                    && ops1[1].eq_ignore_ascii_case(&ops[0])
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
+                    && m2 == "and"
+                    && ops2.len() == 1
+                    && let Some(test_imm) = ops2[0].immediate().and_then(|v| u8::try_from(v).ok())
+                    && test_imm.count_ones() == 1
+                    && let Some(n3) = next_non_comment(&kinds, n2 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m3,
+                        ops: ops3,
+                        ..
+                    } = &kinds[n3]
+                    && (m3 == "jr" || m3 == "jp")
+                    && ops3.len() == 2
+                    && (ops3[0].eq_ignore_ascii_case("z") || ops3[0].eq_ignore_ascii_case("nz"))
+                    && let Some(&tidx) = label_pos.get(ops3[1].trim())
+                    && let Some(n4) = next_non_comment(&kinds, n3 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m4,
+                        ops: ops4,
+                        ..
+                    } = &kinds[n4]
+                    && m4 == "ld"
+                    && ops4.len() == 2
+                    && ops4[0].eq_ignore_ascii_case("a")
+                    && ops4[1].eq_ignore_ascii_case(&ops[0])
+                    && let Some(n5) = next_non_comment(&kinds, n4 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m5,
+                        ops: ops5,
+                        ..
+                    } = &kinds[n5]
+                    && (m5 == "or" || m5 == "and")
+                    && ops5.len() == 1
+                    && let Some(rmw_imm) = ops5[0].immediate().and_then(|v| u8::try_from(v).ok())
+                    && let Some((rmw_op, rmw_bit)) = if m5 == "or" && rmw_imm.count_ones() == 1 {
+                        Some((b::Opcode::Set, rmw_imm.trailing_zeros() as u16))
+                    } else if m5 == "and" && (!rmw_imm).count_ones() == 1 {
+                        Some((b::Opcode::Res, (!rmw_imm).trailing_zeros() as u16))
+                    } else {
+                        None
+                    }
+                    && let Some(n6) = next_non_comment(&kinds, n5 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m6,
+                        ops: ops6,
+                        ..
+                    } = &kinds[n6]
+                    && m6 == "ld"
+                    && ops6.len() == 2
+                    && ops6[0].trim().eq_ignore_ascii_case(ops[1].trim())
+                    && ops6[1].eq_ignore_ascii_case("a")
+                    && !lines[i + 1..=n6].iter().any(|l| l.is_barrier())
+                {
+                    let fn_end = fn_end_for(i);
+                    let dead_regs = crate::lir::RegSet::r8(cache_r8)
+                        | crate::lir::RegSet::r8(crate::lir::Reg8::A);
+                    if super::index_copy::is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_end,
+                        &label_pos_ref,
+                        tidx + 1,
+                        dead_regs,
+                        crate::lir::FlagSet::ALL,
+                    ) && super::index_copy::is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_end,
+                        &label_pos_ref,
+                        n6 + 1,
+                        dead_regs,
+                        crate::lir::FlagSet::ALL,
+                    ) {
+                        let test_bit = test_imm.trailing_zeros() as u16;
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Bit,
+                            vec![b::imm(test_bit), b::arg(&ops[1])],
+                        )));
+                        out.push(lines[n3].clone());
+                        out.push(LirLine::from(b::build(
+                            rmw_op,
+                            vec![b::imm(rmw_bit), b::arg(&ops[1])],
+                        )));
+                        changed = true;
+                        i = n6 + 1;
                         continue;
                     }
                 }

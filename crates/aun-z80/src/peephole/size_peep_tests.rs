@@ -1199,3 +1199,99 @@ f_neg_flags_live_bb1:
         "issue #605 soundness: live flags after second sub b must block CSE:\n{f3}"
     );
 }
+
+#[test]
+fn issue608_emits_res_set_on_ix_iy_hl_across_add_ix_djnz_loop() {
+    let asm = "\
+s5b_tele_sweep:
+    push ix
+    ld ix, 0xEFC4
+    ld de, 0x0006
+    ld b, 0x0A
+s5b_tele_sweep_bb2:
+    bit 3, (ix + 4)
+    jr z, s5b_tele_sweep_bb6
+    ld a, (ix + 4)
+    and 0xF7
+    ld (ix + 4), a
+s5b_tele_sweep_bb6:
+    add ix, de
+    djnz s5b_tele_sweep_bb2
+    pop ix
+    ret ; @live=
+
+f_set_iy_and_hl:
+    ld a, (iy + 2)
+    or 0x10
+    ld (iy + 2), a
+    ld a, (hl)
+    and 0xFE
+    ld (hl), a
+    ret ; @live=
+
+f_neg_a_live:
+    ld a, (ix + 4)
+    and 0xF7
+    ld (ix + 4), a
+    ret ; @live=a
+
+f_cached_test_and_res:
+    ld c, (ix + 4)
+    ld a, c
+    and 0x08
+    jr z, f_cached_test_and_res_bb6
+    ld a, c
+    and 0xF7
+    ld (ix + 4), a
+f_cached_test_and_res_bb6:
+    add ix, de
+    ret ; @live=
+
+f_neg_cached_r_live_at_target:
+    ld c, (ix + 4)
+    ld a, c
+    and 0x08
+    jr z, f_neg_cached_r_live_at_target_bb6
+    ld a, c
+    and 0xF7
+    ld (ix + 4), a
+f_neg_cached_r_live_at_target_bb6:
+    ld a, c
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("s5b_tele_sweep");
+    let f2 = slice("f_set_iy_and_hl");
+    let f3 = slice("f_neg_a_live");
+    let f4 = slice("f_cached_test_and_res");
+    let f5 = slice("f_neg_cached_r_live_at_target");
+    assert!(
+        f1.contains("res 3, (ix + 4)") && !f1.contains("and 0xF7"),
+        "issue #608: res 3, (ix + 4) must fold across add ix, de + djnz:\n{f1}"
+    );
+    assert!(
+        f2.contains("set 4, (iy + 2)") && f2.contains("res 0, (hl)"),
+        "issue #608: set/res must fold on (iy + d) and (hl):\n{f2}"
+    );
+    assert!(
+        f3.contains("and 0xF7") && !f3.contains("res 3"),
+        "issue #608 soundness: live A at ret must block res 3, (ix + 4):\n{f3}"
+    );
+    assert!(
+        f4.contains("bit 3, (ix + 4)") && f4.contains("res 3, (ix + 4)") && !f4.contains("ld c,"),
+        "issue #608: cached-reg bit test + RMW must fold to bit + res:\n{f4}"
+    );
+    assert!(
+        f5.contains("ld c, (ix + 4)") && !f5.contains("res 3"),
+        "issue #608 soundness: live cached reg at branch target must block Rule 3f-c:\n{f5}"
+    );
+}
