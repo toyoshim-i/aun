@@ -266,8 +266,172 @@ fn optimize_lines(lines: &mut Vec<String>) -> bool {
     if fold_two_sided_u8_clamp_in_a(lines) {
         any_changed = true;
     }
+    if fold_de_imm_add_hl_ldir_wrappers(lines) {
+        any_changed = true;
+    }
 
     any_changed
+}
+
+fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(lines.len() + 8);
+    let mut i = 0usize;
+    let n = lines.len();
+    fn ld_pair(line: &str) -> Option<(&str, &str)> {
+        let rest = strip_comment(line).strip_prefix("ld ")?;
+        let (a, b) = rest.split_once(',')?;
+        Some((a.trim(), b.trim()))
+    }
+    let parse_u16_hex = |s: &str| -> Option<u16> {
+        let t = s.trim();
+        if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u16::from_str_radix(h, 16).ok()
+        } else {
+            t.parse::<u16>().ok()
+        }
+    };
+
+    while i < n {
+        // 1. Page-aligned `0xHH00 + r` via `#599` `ld de, 0xHH00; add hl, de; ex de, hl` (-4 B).
+        if let Some(("l", r)) = ld_pair(&lines[i])
+            && matches!(r, "a" | "b" | "c" | "d" | "e")
+            && let Some(i1) = next_code(lines, i + 1)
+            && ld_pair(&lines[i1]) == Some(("h", "0x00"))
+            && let Some(i2) = next_code(lines, i1 + 1)
+            && let Some(("de", imm_s)) = ld_pair(&lines[i2])
+            && let Some(base_u16) = parse_u16_hex(imm_s)
+            && (base_u16 & 0x00FF) == 0
+            && let Some(i3) = next_code(lines, i2 + 1)
+            && strip_comment(&lines[i3]) == "add hl, de"
+            && let Some(i4) = next_code(lines, i3 + 1)
+            && strip_comment(&lines[i4]) == "ex de, hl"
+        {
+            let hi = (base_u16 >> 8) as u8;
+            out.push(format!("    ld d, 0x{hi:02X}"));
+            out.push(format!("    ld e, {r}"));
+            changed = true;
+            i = i4 + 1;
+            continue;
+        }
+
+        // 2. Leaf `ldir` wrapper (`#422.3`) after `#599` puts `BASE` in `DE` directly.
+        if let Some((m_pos, "a")) = ld_pair(&lines[i])
+            && m_pos.starts_with("(__aun_ram")
+            && let Some(i1) = next_code(lines, i + 1)
+            && ld_pair(&lines[i1]) == Some(("a", "c"))
+            && let Some(i2) = next_code(lines, i1 + 1)
+            && strip_comment(&lines[i2]) == "or a"
+            && let Some(i3) = next_code(lines, i2 + 1)
+            && strip_comment(&lines[i3]) == "ret z"
+            && let Some(i4) = next_code(lines, i3 + 1)
+        {
+            // Match either:
+            //  (A) `ex de, hl; ld de, BASE; ld (m_src), hl; ld a, (m_pos); ld l, a; ld h, 0x00; add hl, de; ex de, hl`
+            //  (B) `(ld (m_src), de | ex de, hl; ld (m_src), hl); ld a, (m_pos); ld l, a; ld h, 0x00; ld de, BASE; add hl, de; ex de, hl`
+            let parsed: Option<(&str, &str, usize)> = if strip_comment(&lines[i4]) == "ex de, hl"
+                && let Some(i5) = next_code(lines, i4 + 1)
+                && let Some(("de", base_s)) = ld_pair(&lines[i5])
+                && !base_s.starts_with('(')
+                && let Some(i6) = next_code(lines, i5 + 1)
+                && let Some((m_src, "hl")) = ld_pair(&lines[i6])
+                && m_src.starts_with("(__aun_ram")
+                && let Some(i7) = next_code(lines, i6 + 1)
+                && ld_pair(&lines[i7]) == Some(("a", m_pos))
+                && let Some(i8) = next_code(lines, i7 + 1)
+                && ld_pair(&lines[i8]) == Some(("l", "a"))
+                && let Some(i9) = next_code(lines, i8 + 1)
+                && ld_pair(&lines[i9]) == Some(("h", "0x00"))
+                && let Some(i10) = next_code(lines, i9 + 1)
+                && strip_comment(&lines[i10]) == "add hl, de"
+                && let Some(i11) = next_code(lines, i10 + 1)
+                && strip_comment(&lines[i11]) == "ex de, hl"
+            {
+                Some((m_src, base_s, i11))
+            } else {
+                let src_spill = if let Some((m_src, "de")) = ld_pair(&lines[i4])
+                    && m_src.starts_with("(__aun_ram")
+                {
+                    Some((m_src, i4))
+                } else if strip_comment(&lines[i4]) == "ex de, hl"
+                    && let Some(i5) = next_code(lines, i4 + 1)
+                    && let Some((m_src, "hl")) = ld_pair(&lines[i5])
+                    && m_src.starts_with("(__aun_ram")
+                {
+                    Some((m_src, i5))
+                } else {
+                    None
+                };
+                if let Some((m_src, isrc)) = src_spill
+                    && let Some(i5) = next_code(lines, isrc + 1)
+                    && ld_pair(&lines[i5]) == Some(("a", m_pos))
+                    && let Some(i6) = next_code(lines, i5 + 1)
+                    && ld_pair(&lines[i6]) == Some(("l", "a"))
+                    && let Some(i7) = next_code(lines, i6 + 1)
+                    && ld_pair(&lines[i7]) == Some(("h", "0x00"))
+                    && let Some(i8) = next_code(lines, i7 + 1)
+                    && let Some(("de", base_s)) = ld_pair(&lines[i8])
+                    && !base_s.starts_with('(')
+                    && let Some(i9) = next_code(lines, i8 + 1)
+                    && strip_comment(&lines[i9]) == "add hl, de"
+                    && let Some(i10) = next_code(lines, i9 + 1)
+                    && strip_comment(&lines[i10]) == "ex de, hl"
+                {
+                    Some((m_src, base_s, i10))
+                } else {
+                    None
+                }
+            };
+            if let Some((m_src, base_s, i_end)) = parsed
+                && let Some(mut nxt) = next_code(lines, i_end + 1)
+            {
+                if ld_pair(&lines[nxt]) == Some(("a", "c"))
+                    && let Some(nn) = next_code(lines, nxt + 1)
+                {
+                    nxt = nn;
+                }
+                if ld_pair(&lines[nxt]) == Some(("hl", m_src))
+                    && let Some(i_b0) = next_code(lines, nxt + 1)
+                    && ld_pair(&lines[i_b0]) == Some(("b", "0x00"))
+                    && let Some(i_ldir) = next_code(lines, i_b0 + 1)
+                    && strip_comment(&lines[i_ldir]) == "ldir"
+                    && let Some(i_ret) = next_code(lines, i_ldir + 1)
+                    && strip_comment(&lines[i_ret]) == "ret"
+                {
+                    out.push("    ld b, 0x00".to_string());
+                    out.push("    ld l, a".to_string());
+                    out.push("    ld a, c".to_string());
+                    out.push("    or a".to_string());
+                    out.push("    ret z".to_string());
+                    if let Some(u) = parse_u16_hex(base_s)
+                        && (u & 0x00FF) == 0
+                    {
+                        out.push(format!("    ld h, 0x{:02X}", (u >> 8) as u8));
+                        out.push("    ex de, hl".to_string());
+                    } else {
+                        out.push("    ld h, 0x00".to_string());
+                        out.push("    push de".to_string());
+                        out.push(format!("    ld de, {base_s}"));
+                        out.push("    add hl, de".to_string());
+                        out.push("    ex de, hl".to_string());
+                        out.push("    pop hl".to_string());
+                    }
+                    out.push("    ldir".to_string());
+                    out.push(lines[i_ret].clone());
+                    changed = true;
+                    i = i_ret + 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    if changed {
+        *lines = out;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------

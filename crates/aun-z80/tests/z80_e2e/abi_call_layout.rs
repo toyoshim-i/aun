@@ -2095,3 +2095,46 @@ fn z80_e2e_issue597_no_dead_push_pop_and_clean_sequential_hl_walk() {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue599_fold_addr_of_fixed_global_plus_const() {
+    let src = r#"
+        target test599 : z80 {
+            space MainRam : flat @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+        }
+        static mut ANIM_PACK: [u8; 8192] @ 0xD100;
+        const SUBFLIP_OFF: u16 = 0x1040u16;
+
+        #[inline(never)]
+        pub fn compute_src(idx: u8) -> u16 {
+            addr_of(ANIM_PACK) +% SUBFLIP_OFF +% ((idx as u16) << 1u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #599");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #599");
+    let body: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "compute_src:")
+        .skip(1)
+        .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("compute_src_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains("0xE140"),
+        "issue #599: addr_of(0xD100) +% 0x1040 must constant-fold to 0xE140:\n{body}"
+    );
+    assert!(
+        !body.contains("0xD100") && !body.contains("0x1040") && !body.contains("__aun_ram"),
+        "issue #599: must not emit runtime 0xD100 + 0x1040 or __aun_ram spill:\n{body}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.a = 5;
+    cpu.call(&mut hal, out.symbols["compute_src"], 0, 50_000);
+    assert_eq!(cpu.hl(), 0xE140 + 10);
+}

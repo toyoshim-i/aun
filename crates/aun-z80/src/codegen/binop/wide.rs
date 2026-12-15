@@ -997,6 +997,113 @@ impl<'a> EmitCtx<'a> {
             self.iy_addrs.insert(dst, new_disp as i8);
             return;
         }
+        // #599: Constant-fold 16-bit `Add`/`Sub` of `const_addrs` / `rom_addrs` / `const_vals`
+        // with a compile-time constant (e.g. `addr_of(FIXED_GLOBAL) +% CONST`), avoiding runtime
+        // `ld hl, BASE; ld de, OFF; add hl, de` and redundant `__aun_ram` scratch spills.
+        if matches!(op, IrBinOp::Add | IrBinOp::Sub) && mode != ArithMode::Saturating {
+            let ca_pair = if let Some(&ca) = self.const_addrs.get(&lhs)
+                && let Some(&c) = self.const_vals.get(&rhs)
+            {
+                Some((ca, c))
+            } else if op == IrBinOp::Add
+                && let Some(&ca) = self.const_addrs.get(&rhs)
+                && let Some(&c) = self.const_vals.get(&lhs)
+            {
+                Some((ca, c))
+            } else {
+                None
+            };
+            if let Some(((baddr, is_u), c_raw)) = ca_pair {
+                let folded = if op == IrBinOp::Add {
+                    baddr.wrapping_add(c_raw as u16)
+                } else {
+                    baddr.wrapping_sub(c_raw as u16)
+                };
+                if !is_u || folded >= self.layout.ram_base {
+                    self.const_addrs.insert(dst, (folded, is_u));
+                    if !is_u {
+                        self.const_vals.insert(dst, i64::from(folded));
+                    }
+                    if !self.fa.direct_reg_dsts.contains_key(&dst)
+                        && crate::analysis::is_const_addr_always_folded(
+                            self.program,
+                            self.func,
+                            dst,
+                            self.fused_skip_insts,
+                        )
+                    {
+                        return;
+                    }
+                    let imm = self.fmt_addr_imm(folded, is_u);
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&imm)).unwrap();
+                    self.emit_store_dst_hl(dst);
+                    return;
+                }
+            }
+            if op == IrBinOp::Add {
+                let ra_pair = if let Some(ra) = self.rom_addrs.get(&lhs).cloned()
+                    && let Some(&c) = self.const_vals.get(&rhs)
+                {
+                    Some((ra, c))
+                } else if let Some(ra) = self.rom_addrs.get(&rhs).cloned()
+                    && let Some(&c) = self.const_vals.get(&lhs)
+                {
+                    Some((ra, c))
+                } else {
+                    None
+                };
+                if let Some(((sym, off), c_raw)) = ra_pair
+                    && let Ok(delta) = u16::try_from(c_raw)
+                    && let Some(new_off) = off.checked_add(delta)
+                {
+                    self.rom_addrs.insert(dst, (sym.clone(), new_off));
+                    if !self.fa.direct_reg_dsts.contains_key(&dst)
+                        && crate::analysis::is_const_addr_always_folded(
+                            self.program,
+                            self.func,
+                            dst,
+                            self.fused_skip_insts,
+                        )
+                    {
+                        return;
+                    }
+                    if new_off == 0 {
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sym)).unwrap();
+                    } else {
+                        emit_inst!(
+                            self.asm,
+                            Ld,
+                            b::r16(Reg16::HL),
+                            b::offset_arg(b::arg(&sym), b::arg(&new_off), false)
+                        )
+                        .unwrap();
+                    }
+                    self.emit_store_dst_hl(dst);
+                    return;
+                }
+            }
+            if let (Some(&cl), Some(&cr)) = (self.const_vals.get(&lhs), self.const_vals.get(&rhs)) {
+                let res = if op == IrBinOp::Add {
+                    (cl as u16).wrapping_add(cr as u16)
+                } else {
+                    (cl as u16).wrapping_sub(cr as u16)
+                };
+                self.const_vals.insert(dst, i64::from(res));
+                if !self.fa.direct_reg_dsts.contains_key(&dst)
+                    && crate::analysis::is_const_addr_always_folded(
+                        self.program,
+                        self.func,
+                        dst,
+                        self.fused_skip_insts,
+                    )
+                {
+                    return;
+                }
+                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&res)).unwrap();
+                self.emit_store_dst_hl(dst);
+                return;
+            }
+        }
         // Compact 16-bit add/sub by small constant 0..=3 using `inc hl` / `dec hl`
         if matches!(op, IrBinOp::Add | IrBinOp::Sub)
             && mode != ArithMode::Saturating
@@ -1381,8 +1488,26 @@ impl<'a> EmitCtx<'a> {
             self.emit_store_dst_hl(dst);
             return;
         }
-        self.emit_load_hl_from(lhs);
-        self.emit_load_de_from(rhs);
+        // For commutative 16-bit Add, keep a dynamic operand (or one already in HL) in HL and load
+        // a constant / address immediate directly into DE (`ld de, IMM; add hl, de`, #599).
+        let (eff_lhs, eff_rhs) = if op == IrBinOp::Add {
+            let is_imm = |v: ValueId| {
+                self.const_vals.contains_key(&v)
+                    || self.const_addrs.contains_key(&v)
+                    || self.rom_addrs.contains_key(&v)
+            };
+            if (is_imm(lhs) && !is_imm(rhs))
+                || (self.hl_val == Some(rhs) && self.hl_val != Some(lhs))
+            {
+                (rhs, lhs)
+            } else {
+                (lhs, rhs)
+            }
+        } else {
+            (lhs, rhs)
+        };
+        self.emit_load_hl_from(eff_lhs);
+        self.emit_load_de_from(eff_rhs);
         match (op, mode) {
             (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                 let lbl = self.fresh_label("sat16");
