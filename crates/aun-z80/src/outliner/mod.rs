@@ -867,10 +867,10 @@ pub(super) fn is_protected_fn_label(name: &str, hot_fns: &HashSet<String>) -> bo
 }
 
 /// Outlines repeated LIR sequences respecting `program.opt_goal`, per-function
-/// `[opt] speed` / `#[hot]` / `#[budget(...)]` protection, and BCD runtime helpers (#308, #564).
-/// Under `OptGoal::Size`, allows 4-5 byte call-setup/guard fragments (with `>= 3 B` net savings)
-/// and outlines unprotected functions even when called from an outer loop (still skipping
-/// instructions strictly inside loops).
+/// `[opt] speed` / `#[hot]` / `#[budget(...)]` protection, and BCD runtime helpers (#308, #564, #582).
+/// Under `OptGoal::Size`, allows 5-byte tail-jumped call setups (`ends_with_call`) and >= 6-byte
+/// non-call fragments (with `>= 3 B` net savings) and outlines unprotected functions even when
+/// called from an outer loop (still skipping instructions strictly inside loops).
 pub fn outline_lir_for_program(
     program: &aun_ir::IrProgram,
     items: &mut Vec<LirItem>,
@@ -1223,13 +1223,14 @@ pub fn outline_lir_with_goal_and_annots(
                 body
             };
             let seq_bytes: usize = slice.iter().map(LirInst::byte_len).sum();
-            // Suppress tiny <= 5 B fragments in default/speed mode; under `--opt=size` (#308),
-            // allow 4..=5 B repeated call-setup/guard fragments when net savings >= 3 B.
-            let min_seq_bytes = if size_mode { 4 } else { 6 };
+            let ends_with_call = matches!(slice.last(), Some(LirInst::Call { cond: None, .. }));
+            // Require >= 6 B for non-call helpers (saving >= 3 B/site to justify +27 T `call`/`ret`),
+            // while allowing 5 B tail-jumped call setups (`ld r, imm; call foo` -> `jp foo`, +10 T,
+            // saving 2 B/site) under `--opt=size` (#308, #582).
+            let min_seq_bytes = if size_mode && ends_with_call { 5 } else { 6 };
             if seq_bytes < min_seq_bytes {
                 continue;
             }
-            let ends_with_call = matches!(slice.last(), Some(LirInst::Call { cond: None, .. }));
             let helper_bytes = if ends_with_call {
                 seq_bytes
             } else {

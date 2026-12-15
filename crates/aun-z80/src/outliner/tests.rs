@@ -1538,3 +1538,35 @@ cold_size_fn:
         "issue #564: BCD runtime helper must not be outlined:\n{out}"
     );
 }
+
+#[test]
+fn issue582_skips_4byte_micro_outlining_under_size_mode() {
+    // 4-byte non-call fragments (`sub 0x01; adc a, 0x00` and `ld a, (0xEF9E); or a`) save only
+    // 1 byte per call site while adding +27 T (`call` + `ret`). Even repeated 8 times under
+    // `OptGoal::Size`, they must stay inline.
+    let mut asm = String::new();
+    for i in 0..8u16 {
+        let dst = 0xEF00u16 + i;
+        asm.push_str(&format!(
+            "s5a_dec_{i}:\n    ld a, (0xEF9E)\n    or a\n    jr z, s5a_dec_{i}_skip\n    sub 0x01\n    adc a, 0x00\n    ld (0x{dst:04X}), a\ns5a_dec_{i}_skip:\n    ret\n"
+        ));
+    }
+    let mut items = parse_zilog_to_lir(&asm);
+    let helpers = outline_lir_with_goal_and_annots(
+        &mut items,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let out = crate::lir::format_zilog_lir(&items);
+    assert_eq!(
+        helpers, 0,
+        "issue #582: 4-byte non-call fragments must not be outlined under size_mode:\n{out}"
+    );
+    assert!(
+        !out.contains("__aun_out_"),
+        "issue #582: expected no __aun_out_ helpers:\n{out}"
+    );
+}
