@@ -69,17 +69,6 @@ impl<'a> EmitCtx<'a> {
 
         let mut bb_order = compute_bb_order(func, &scan_loops, self.program.fn_opt_goal(func.id));
         bb_order.retain(|&idx| !bcl_skip_steps.contains(&func.blocks[idx].id));
-        // Find the last block in `bb_order` belonging to each scan loop's `cold_region` so `__scan_reenter`
-        // is emitted right after it (allowing fall-through when it ends in `Goto(latch_id)`).
-        for (si, sl) in scan_loops.iter().enumerate() {
-            if sl.reenters_latch
-                && let Some(last_pos) = bb_order
-                    .iter()
-                    .rposition(|&bi| sl.cold_region.contains(&func.blocks[bi].id))
-            {
-                scan_by_cold_end.insert(bb_order[last_pos], si);
-            }
-        }
         let loop_bbs: HashSet<BlockId> = aun_ir::cfg::Cfg::build(func)
             .natural_loops()
             .iter()
@@ -140,21 +129,50 @@ impl<'a> EmitCtx<'a> {
             clamp_forbidden.insert(func.blocks[sl.preheader_bi].id);
             clamp_forbidden.insert(sl.header_id);
             clamp_forbidden.insert(sl.latch_id);
-            clamp_forbidden.extend(sl.cold_region.iter().copied());
         }
         for (bi, cb) in countdown_branches.iter().enumerate() {
             if cb.is_some() {
                 clamp_forbidden.insert(func.blocks[bi].id);
             }
         }
-        let clamp16_plans =
+        let mut clamp16_plans =
             detect_clamp16_to_u8(program, func, fa, fn_consts, &bb_preds, &clamp_forbidden);
+        // #624: Allow 16-bit-to-u8 clamps strictly inside a `scan_loops` cold_region,
+        // rejecting only plans that would straddle a cold_region boundary (e.g. jumping
+        // directly to `sl.latch_id` and bypassing `__scan_reenter`).
+        clamp16_plans.retain(|&head_id, plan| {
+            let head_loop = scan_block_to_loop.get(&head_id).copied();
+            if plan
+                .skip_blocks
+                .iter()
+                .any(|sb| scan_block_to_loop.get(sb).copied() != head_loop)
+            {
+                return false;
+            }
+            if let super::clamp::Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
+                && scan_block_to_loop.get(&join_bb).copied() != head_loop
+            {
+                return false;
+            }
+            true
+        });
         if !clamp16_plans.is_empty() {
             let clamp_skip_bbs: HashSet<BlockId> = clamp16_plans
                 .values()
                 .flat_map(|p| p.skip_blocks.iter().copied())
                 .collect();
             bb_order.retain(|&idx| !clamp_skip_bbs.contains(&func.blocks[idx].id));
+        }
+        // Find the last block in `bb_order` (after clamp block absorption) belonging to each scan
+        // loop's `cold_region` so `__scan_reenter` is emitted right after it (#624).
+        for (si, sl) in scan_loops.iter().enumerate() {
+            if sl.reenters_latch
+                && let Some(last_pos) = bb_order
+                    .iter()
+                    .rposition(|&bi| sl.cold_region.contains(&func.blocks[bi].id))
+            {
+                scan_by_cold_end.insert(bb_order[last_pos], si);
+            }
         }
         let mut bb_exit_hl_ptr: HashMap<BlockId, Option<(HlBase, i32)>> = HashMap::new();
 
@@ -420,6 +438,24 @@ impl<'a> EmitCtx<'a> {
                     in_inner_ix_region,
                 );
                 bb_exit_hl_ptr.insert(bb.id, None);
+                if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
+                    let sl = &scan_loops[si];
+                    if scan_reenter_referenced.contains(&si) {
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!(
+                                "__scan_reenter_{}_{}",
+                                fname, sl.header_id
+                            )))
+                            .unwrap();
+                    }
+                    emit_scan_load_hl_and_de(self.asm, layout.ram_base, sl);
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, sl.latch_id))
+                    )
+                    .unwrap();
+                }
                 continue;
             }
 

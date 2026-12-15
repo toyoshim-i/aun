@@ -21,6 +21,7 @@ mod loop_osr;
 mod loop_osr_2;
 mod opt_misc;
 mod opt_misc_2;
+mod opt_misc_3;
 mod overlay_asm;
 mod overlay_asm_2;
 

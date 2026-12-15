@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn z80_e2e_issue624_clamp16_in_scan_loop_cold_region() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        struct Proj {
+            kind: u8,
+            sx: u8,
+            vx: i8,
+            pad: u8,
+        }
+
+        static mut PROJS: [Proj; 8] @ 0xC100;
+        static mut OUT_EX: [u8; 8] @ 0xC200;
+        static mut OUT_CNT: u8 @ 0xC210;
+
+        #[inline(never)]
+        fn push_res(ex: u8) {
+            let idx: u8 = OUT_CNT;
+            OUT_EX[idx] = ex;
+            OUT_CNT = idx +% 1u8;
+        }
+
+        #[inline(never)]
+        fn scan_projs() {
+            for pi in 0u8..8u8 {
+                let p: &Proj = &PROJS[pi];
+                if p.kind == 2u8 {
+                    let ex: u8 = ((p.sx as i16) +% ((p.vx as i16) << 5i16)) as| u8 in 24..=248;
+                    push_res(ex);
+                }
+            }
+        }
+
+        pub fn main() {
+            OUT_CNT = 0u8;
+            // 0: skipped (kind != 2)
+            PROJS[0].kind = 0u8;
+            PROJS[0].sx = 100u8;
+            PROJS[0].vx = 0i8;
+            // 1: negative -> clamp to 24 (10 + (-3 << 5) = -86)
+            PROJS[1].kind = 2u8;
+            PROJS[1].sx = 10u8;
+            PROJS[1].vx = -3i8;
+            // 2: below lo -> clamp to 24 (20 + 0 = 20)
+            PROJS[2].kind = 2u8;
+            PROJS[2].sx = 20u8;
+            PROJS[2].vx = 0i8;
+            // 3: exact lo -> 24
+            PROJS[3].kind = 2u8;
+            PROJS[3].sx = 24u8;
+            PROJS[3].vx = 0i8;
+            // 4: in range -> 100 + (2 << 5) = 164
+            PROJS[4].kind = 2u8;
+            PROJS[4].sx = 100u8;
+            PROJS[4].vx = 2i8;
+            // 5: exact hi -> 248
+            PROJS[5].kind = 2u8;
+            PROJS[5].sx = 248u8;
+            PROJS[5].vx = 0i8;
+            // 6: above hi (<=255) -> clamp to 248 (250)
+            PROJS[6].kind = 2u8;
+            PROJS[6].sx = 250u8;
+            PROJS[6].vx = 0i8;
+            // 7: > 255 -> clamp to 248 (200 + (4 << 5) = 328)
+            PROJS[7].kind = 2u8;
+            PROJS[7].sx = 200u8;
+            PROJS[7].vx = 4i8;
+
+            scan_projs();
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #624");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #624");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("scan_projs:").expect("scan_projs");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    assert!(
+        !body.contains("__aun_cmp_s16"),
+        "issue #624: expected H==0 + 8-bit cp fast-path without __aun_cmp_s16 in scan_projs:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC210], 7, "expected 7 matching projections");
+    assert_eq!(&cpu.ram[0xC200..0xC207], &[24, 24, 24, 164, 248, 248, 248]);
+}
