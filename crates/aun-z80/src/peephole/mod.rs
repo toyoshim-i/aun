@@ -37,7 +37,8 @@ use pair_copy::optimize_pair_copies;
 use reg_cache::eliminate_redundant_reg_reloads_with_bc;
 use spill::{
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
-    eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores, hoist_zero_reg_b,
+    eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
+    hoist_loop_invariant_ix_iy_stride_de, hoist_zero_reg_b, promote_leaf_u8_spills_to_hl,
     promote_single_block_spills_to_bc, promote_single_block_spills_to_regs,
     promote_single_block_spills_to_stack, rematerialize_indexed_spills,
 };
@@ -158,7 +159,12 @@ fn optimize_lines(
         } else {
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
-        let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3b);
+        let (next3c, changed3c) = if fn_private_ranges.is_empty() {
+            (next3b, false)
+        } else {
+            promote_leaf_u8_spills_to_hl(&next3b, fn_private_ranges)
+        };
+        let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3c);
         let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
         let (next4c, changed4c) = size_peep_ext::optimize_z80_size_peepholes_ext(&next4b);
         let (next4d, changed4d) = size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c);
@@ -179,6 +185,7 @@ fn optimize_lines(
             && !changed2c
             && !changed3
             && !changed3b
+            && !changed3c
             && !changed4
             && !changed4b
             && !changed4c
@@ -203,6 +210,7 @@ fn optimize_lines(
     }
     if !fn_private_ranges.is_empty() {
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
+        lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);

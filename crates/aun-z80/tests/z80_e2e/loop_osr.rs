@@ -1930,3 +1930,108 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
     assert_eq!(cpu.a, 0, "issue #588 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue592_hoist_ix_stride_and_leaf_hl_accumulator() {
+    // Reproduces #592 (`s5b_cap_busy_mask` in bbb88):
+    // 1. Loop-invariant `ld de, 0x0005` before `add ix, de` must be hoisted before the loop label.
+    // 2. Call-free leaf-loop `u8` accumulator `mask` must live in `L`/`H` instead of `__aun_ram`.
+    let src = r#"
+struct Capsule {
+    active: u8,
+    x: u8,
+    y: u8,
+    vx: u8,
+    vy: u8,
+}
+
+static mut G_CAPSULES: [Capsule; 6] = [Capsule { .. }; 6];
+static mut G_CAP_BUSY: [u8; 6] = [0u8; 6];
+
+#[inline(never)]
+pub fn s5b_cap_busy_mask() -> u8 {
+    let mut mask: u8 = 0u8;
+    let mut bit: u8 = 1u8;
+    for k in 0u8..6u8 {
+        if G_CAPSULES[k].active != 0u8 || G_CAP_BUSY[k] != 0u8 {
+            mask = mask | bit;
+        }
+        bit = bit << 1u8;
+    }
+    mask
+}
+
+pub fn main() -> u8 {
+    for i in 0u8..6u8 {
+        G_CAPSULES[i].active = 0u8;
+        G_CAP_BUSY[i] = 0u8;
+    }
+    G_CAPSULES[0u8].active = 1u8; // bit 0 = 1
+    G_CAP_BUSY[2u8] = 1u8;        // bit 2 = 4
+    G_CAPSULES[4u8].active = 1u8; // bit 4 = 16
+    G_CAP_BUSY[4u8] = 1u8;
+    G_CAP_BUSY[5u8] = 1u8;        // bit 5 = 32
+    // Expected mask = 1 | 4 | 16 | 32 = 53 (0x35)
+    if s5b_cap_busy_mask() != 0x35u8 {
+        return 1u8;
+    }
+    G_CAPSULES[0u8].active = 0u8;
+    G_CAP_BUSY[2u8] = 0u8;
+    G_CAPSULES[4u8].active = 0u8;
+    G_CAP_BUSY[4u8] = 0u8;
+    G_CAP_BUSY[5u8] = 0u8;
+    if s5b_cap_busy_mask() != 0u8 {
+        return 2u8;
+    }
+    0u8
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #592");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #592");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "s5b_cap_busy_mask:")
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("s5b_cap_busy_mask_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let djnz_pos = body
+            .find("djnz ")
+            .unwrap_or_else(|| panic!("expected djnz loop ({goal:?}):\n{body}"));
+        let loop_lbl = body[djnz_pos + 5..]
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let hdr_pos = body
+            .find(&format!("{loop_lbl}:"))
+            .unwrap_or_else(|| panic!("missing loop header {loop_lbl}:\n{body}"));
+        let loop_slice = &body[hdr_pos..djnz_pos];
+        assert!(
+            !loop_slice.contains("ld de, 0x0005"),
+            "issue #592 ({goal:?}): ld de, 0x0005 must be hoisted out of loop:\n{body}"
+        );
+        assert!(
+            !body.contains("ld (__aun_ram") && !body.contains("ld hl, __aun_ram"),
+            "issue #592 ({goal:?}): mask accumulator must live in a register, not __aun_ram:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #592 ({goal:?}) Z80 runtime failed at check {}:\n{body}",
+            cpu.a
+        );
+    }
+}
