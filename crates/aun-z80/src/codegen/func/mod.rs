@@ -1198,7 +1198,7 @@ pub(super) fn emit_function(
                     if let Some(&k) = fn_consts.get(rhs) {
                         if k == 8 {
                             blk_shr8.insert(*dst, (ii, *lhs));
-                        } else if matches!(k, 5..=7 | 9..=11 | 15) {
+                        } else if matches!(k, 4..=7 | 9..=11 | 15) {
                             blk_shr_k.insert(*dst, (ii, *lhs, k as u8, is_signed_ty(ty)));
                         }
                     }

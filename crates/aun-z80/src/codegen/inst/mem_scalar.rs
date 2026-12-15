@@ -1465,7 +1465,7 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
                         }
-                    } else if (5..=7).contains(&shift_k) {
+                    } else if (4..=7).contains(&shift_k) {
                         // Bits `(k+7)..=k` are all below bit 15, so sign extension never enters
                         // the low 8 bits: shift `HL` left by `8 - k` and read `H`.
                         self.emit_load_hl_from(src_v);

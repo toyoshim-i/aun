@@ -1030,6 +1030,20 @@ pub fn vrp_with_options(
                         *mode = ArithMode::Wrapping;
                         changed = true;
                     }
+                    // #589: Downgrade proven-safe `Shl`/`Shr` (`0 <= rhs < bit_width`) from
+                    // `Checked` to `Wrapping` so `is_pure()` / `dce()` can eliminate dead shifts
+                    // (such as the original `x << k1` after `(x << k1) >> k2` folds to `x >> (k2 - k1)`).
+                    if !dropped
+                        && matches!(op, IrBinOp::Shl | IrBinOp::Shr)
+                        && *mode == ArithMode::Checked
+                        && let IrType::Int(it) = ty
+                        && let Some(&r) = env.get(rhs)
+                        && r.lo >= 0
+                        && r.hi < it.bit_width() as i64
+                    {
+                        *mode = ArithMode::Wrapping;
+                        changed = true;
+                    }
                     // General 16->8-bit VRP narrowing (#96): when both operands of a `u16` op
                     // are proven in `[0, 255]`, lower comparisons and in-range arithmetic/div/rem
                     // to native `u8` instructions.

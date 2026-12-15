@@ -1171,6 +1171,14 @@ pub fn schedule_loads_near_use_with_context(
         let s = slot as usize;
         s < escaped.len() && escaped[s]
     };
+    let mut const_ones: Vec<ValueId> = Vec::new();
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            if let IrInst::ConstInt { dst, val: 1, .. } = inst {
+                const_ones.push(*dst);
+            }
+        }
+    }
     let mut any_changed = false;
 
     for bi in 0..func.blocks.len() {
@@ -1243,7 +1251,35 @@ pub fn schedule_loads_near_use_with_context(
 
             let mut target_pos = limit;
             match kind {
-                MoveKind::Pure => {}
+                MoveKind::Pure => {
+                    // Preserve `x >> 1` before `x & 1` on the same `u8` operand so Z80's
+                    // `srl a` carry-bit extraction (`fold_srl_bit0_extract`, #551) can reuse
+                    // the bit shifted into CF instead of spilling `x` across `and 1`.
+                    if let IrInst::BinOp {
+                        op: IrBinOp::Shr,
+                        lhs,
+                        rhs,
+                        ty: IrType::Int(IntType::U8),
+                        ..
+                    } = &insts[ii]
+                        && const_ones.contains(rhs)
+                    {
+                        for (j, mid) in insts.iter().enumerate().take(limit).skip(ii + 1) {
+                            if let IrInst::BinOp {
+                                op: IrBinOp::BitAnd,
+                                lhs: al,
+                                rhs: ar,
+                                ..
+                            } = mid
+                                && ((*al == *lhs && const_ones.contains(ar))
+                                    || (*ar == *lhs && const_ones.contains(al)))
+                            {
+                                target_pos = j;
+                                break;
+                            }
+                        }
+                    }
+                }
                 MoveKind::Local(slot) => {
                     for (j, mid) in insts.iter().enumerate().take(limit).skip(ii + 1) {
                         if matches!(mid, IrInst::StoreLocal { slot: s, .. } if *s == slot) {

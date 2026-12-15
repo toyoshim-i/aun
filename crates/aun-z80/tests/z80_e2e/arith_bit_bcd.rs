@@ -2432,3 +2432,60 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue589_vrp_dead_shift_dce_and_shr4_u8() {
+    let src = r#"
+#[inline(never)]
+pub fn cross_idx12(ang: u8) -> u8 in 0..=11 {
+    let a: u16 = ang as u16;
+    let k: u8 = ((((a << 1u16) +% a) << 3u16) >> 8u16) as u8;
+    (if k >= 12u8 { k -% 12u8 } else { k }) as! u8 in 0..=11
+}
+#[inline(never)]
+pub fn shr4_u8(x: u16) -> u8 {
+    (x >> 4u16) as u8
+}
+pub fn main() -> u8 {
+    if cross_idx12(0u8) != 0u8 || cross_idx12(100u8) != 9u8 || cross_idx12(255u8) != 11u8 {
+        return 1u8;
+    }
+    if shr4_u8(0xABCDu16) != 0xBCu8 || shr4_u8(0x0010u16) != 0x01u8 {
+        return 2u8;
+    }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #589");
+    let cfg = aun_ir::opt::OptConfig::z80();
+    aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #589");
+    let extract = |name: &str| -> String {
+        let lbl = format!("{name}:");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != lbl)
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let cross_asm = extract("cross_idx12");
+    assert!(
+        !cross_asm.contains("ex de, hl"),
+        "issue #589: dead (v1 << 3) must be eliminated by DCE:\n{cross_asm}"
+    );
+    let shr4_asm = extract("shr4_u8");
+    assert!(
+        !shr4_asm.contains("rla"),
+        "issue #589: (x >> 4) as u8 should fuse without rla:\n{shr4_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #589 Z80 runtime failed at check {}", cpu.a);
+}
