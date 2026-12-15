@@ -285,6 +285,81 @@ pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digi
     emit_inst!(asm, Ret).unwrap();
 }
 
+/// Emits all needed `__aun_bcd_from_<digits>_<ty>` runtime helpers for a blob.
+///
+/// Shares unsigned helper bodies across widths for the same `digits` (#587):
+/// - `u8` shares the identical `HL = zero-extended value, DE = out` ABI with `u16` (0-byte
+///   fallthrough label when `u16` is emitted in the same blob, or 3-byte `jp` when `u16` is
+///   already visible in Resident).
+/// - Under `share_with_u32` (`OptGoal::Size`), `u8`/`u16` share `__aun_bcd_from_<digits>_u32`
+///   via a single 10-byte zero-extension thunk instead of duplicating the full double-dabble loop.
+pub(super) fn emit_bcd_from_int_helpers<F>(
+    asm: &mut LirEmission,
+    needed: &std::collections::BTreeSet<(IntType, u8)>,
+    is_visible: F,
+    share_with_u32: bool,
+) where
+    F: Fn(&str) -> bool,
+{
+    let digits_set: std::collections::BTreeSet<u8> = needed.iter().map(|&(_, d)| d).collect();
+    for digits in digits_set {
+        let u8_name = bcd_from_int_helper_name(IntType::U8, digits);
+        let u16_name = bcd_from_int_helper_name(IntType::U16, digits);
+        let u32_name = bcd_from_int_helper_name(IntType::U32, digits);
+
+        let u8_vis = is_visible(&u8_name);
+        let u16_vis = is_visible(&u16_name);
+        let u32_vis = is_visible(&u32_name);
+
+        let need_u8 = needed.contains(&(IntType::U8, digits)) && !u8_vis;
+        let need_u16 = needed.contains(&(IntType::U16, digits)) && !u16_vis;
+        let need_u32 = needed.contains(&(IntType::U32, digits)) && !u32_vis;
+
+        let has_u32 = need_u32 || u32_vis;
+        let has_u16 = need_u16 || u16_vis;
+
+        if need_u8 && u16_vis {
+            asm.emit_item(crate::lir::LirItem::Label(u8_name)).unwrap();
+            emit_inst!(asm, Jp, b::symbol(u16_name)).unwrap();
+        } else if share_with_u32 && has_u32 && (need_u8 || need_u16) {
+            if need_u8 {
+                asm.emit_item(crate::lir::LirItem::Label(u8_name)).unwrap();
+            }
+            if need_u16 {
+                asm.emit_item(crate::lir::LirItem::Label(u16_name)).unwrap();
+            }
+            emit_inst!(asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+            emit_inst!(asm, Call, b::symbol(u32_name)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ret).unwrap();
+        } else {
+            if need_u8 {
+                if has_u16 {
+                    asm.emit_item(crate::lir::LirItem::Label(u8_name)).unwrap();
+                } else {
+                    emit_bcd_from_int_helper(asm, IntType::U8, digits);
+                }
+            }
+            if need_u16 {
+                emit_bcd_from_int_helper(asm, IntType::U16, digits);
+            }
+        }
+        if need_u32 {
+            emit_bcd_from_int_helper(asm, IntType::U32, digits);
+        }
+        for int in [IntType::I8, IntType::I16, IntType::I32] {
+            if needed.contains(&(int, digits)) {
+                let name = bcd_from_int_helper_name(int, digits);
+                if !is_visible(&name) {
+                    emit_bcd_from_int_helper(asm, int, digits);
+                }
+            }
+        }
+    }
+}
+
 impl EmitCtx<'_> {
     pub(super) fn emit_bcd_from_int(
         &mut self,

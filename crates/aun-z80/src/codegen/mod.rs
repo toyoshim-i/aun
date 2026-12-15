@@ -1354,9 +1354,12 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.mulfix16_trunc {
         runtime::emit_mulfix16_trunc_helper(&mut asm);
     }
-    for &(int, digits) in &runtime_needs.bcd_from_int {
-        bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
-    }
+    bcd::emit_bcd_from_int_helpers(
+        &mut asm,
+        &runtime_needs.bcd_from_int,
+        |_| false,
+        program.opt_goal == aun_ir::OptGoal::Size,
+    );
     if runtime_needs.umulsat {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -1868,12 +1871,12 @@ pub fn emit_overlay_blob_z80_lir(
     if runtime_needs.mulfix16_trunc && !visible_syms.contains_key("__aun_mulfix_s16_trunc") {
         runtime::emit_mulfix16_trunc_helper(&mut asm);
     }
-    for &(int, digits) in &runtime_needs.bcd_from_int {
-        let name = bcd::bcd_from_int_helper_name(int, digits);
-        if !visible_syms.contains_key(&name) {
-            bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
-        }
-    }
+    bcd::emit_bcd_from_int_helpers(
+        &mut asm,
+        &runtime_needs.bcd_from_int,
+        |name| visible_syms.contains_key(name),
+        program.opt_goal == aun_ir::OptGoal::Size,
+    );
     if runtime_needs.umulsat && !visible_syms.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -2107,12 +2110,12 @@ pub fn emit_overlay_z80_lir(
     if runtime_needs.mulfix16_trunc && !resident_symbols.contains_key("__aun_mulfix_s16_trunc") {
         runtime::emit_mulfix16_trunc_helper(&mut asm);
     }
-    for &(int, digits) in &runtime_needs.bcd_from_int {
-        let name = bcd::bcd_from_int_helper_name(int, digits);
-        if !resident_symbols.contains_key(&name) {
-            bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
-        }
-    }
+    bcd::emit_bcd_from_int_helpers(
+        &mut asm,
+        &runtime_needs.bcd_from_int,
+        |name| resident_symbols.contains_key(name),
+        program.opt_goal == aun_ir::OptGoal::Size,
+    );
     if runtime_needs.umulsat && !resident_symbols.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }

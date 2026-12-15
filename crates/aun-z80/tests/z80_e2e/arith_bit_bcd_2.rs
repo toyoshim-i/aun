@@ -2423,3 +2423,52 @@ fn z80_e2e_issue545_bcd_snapshot_and_const_elision() {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue587_shared_bcd_from_int_helpers() {
+    // #587: u8/u16 -> bcd<10> under OptGoal::Size share `__aun_bcd_from_10_u32` via a 10B thunk.
+    let src = r#"
+static mut G_SCORE: bcd<10> = 0;
+#[inline(never)] pub fn add_u32(v: u32) { G_SCORE = G_SCORE +| (v as bcd<10>); }
+#[inline(never)] pub fn add_u16(v: u16) { G_SCORE = G_SCORE +| (v as bcd<10>); }
+#[inline(never)] pub fn add_u8(v: u8) { G_SCORE = G_SCORE +| (v as bcd<10>); }
+pub fn main() -> u8 {
+    G_SCORE = 0;
+    add_u32(123456789u32);
+    add_u16(65432u16);
+    add_u8(255u8);
+    if (G_SCORE as u32) != 123522476u32 { return 1u8; }
+    G_SCORE = 0;
+    add_u16(0u16);
+    add_u8(0u8);
+    if (G_SCORE as u32) != 0u32 { return 2u8; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #587");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let cfg = aun_ir::opt::OptConfig::z80();
+    aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #587");
+    let thunk_start = out
+        .asm_listing
+        .find("__aun_bcd_from_10_u8:")
+        .expect("expected __aun_bcd_from_10_u8 label");
+    let u32_start = out
+        .asm_listing
+        .find("__aun_bcd_from_10_u32:")
+        .expect("expected __aun_bcd_from_10_u32 label");
+    let thunk = &out.asm_listing[thunk_start..u32_start];
+    assert!(
+        thunk.contains("call __aun_bcd_from_10_u32") && !thunk.contains("daa"),
+        "issue #587: u8/u16 thunk must delegate to __aun_bcd_from_10_u32 without daa:\n{thunk}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #587 Z80 runtime failed at check {}", cpu.a);
+}
