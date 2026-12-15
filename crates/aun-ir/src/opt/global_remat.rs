@@ -1050,12 +1050,32 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
                 lca_bid = parent;
             }
         }
-        let can_sink_store = id_to_idx.get(&lca_bid).copied().filter(|&sink_bi| {
-            sink_bi != load_bb
-                && cfg.dominates(func.blocks[load_bb].id, lca_bid)
+        // Walk up the dominator tree from `lca_bid` toward `load_bb` to find the deepest
+        // dominating block strictly below `load_bb` where the global is still unmodified and
+        // not inside a deeper loop (#561, #579). This sinks prologue snapshots past early-return
+        // guards even when the remaining post-call reads sit in blocks dominated by `bb3` below
+        // the modifying call (e.g. `hud_update_time`).
+        let load_bid = func.blocks[load_bb].id;
+        let mut cand_bid = lca_bid;
+        let mut can_sink_store = None;
+        while cand_bid != load_bid {
+            if let Some(&sink_bi) = id_to_idx.get(&cand_bid)
+                && sink_bi != load_bb
+                && cfg.dominates(load_bid, cand_bid)
                 && loop_depth[sink_bi] <= loop_depth[load_bb]
                 && is_unmodified_to(load_bb, load_ii, g, off, load_sz, &[(sink_bi, None)])
-        });
+            {
+                can_sink_store = Some(sink_bi);
+                break;
+            }
+            let Some(parent) = cfg.idom(cand_bid) else {
+                break;
+            };
+            if parent == cand_bid {
+                break;
+            }
+            cand_bid = parent;
+        }
 
         // Apply prefix rematerialization whenever it either allows sinking the prologue spill
         // out of `load_bb` or avoids reloading from a spill slot in an early-return guard.
@@ -1883,6 +1903,177 @@ mod tests {
         assert!(
             rematerialize_unmodified_global_locals(&mut prog),
             "issue #406: non-escaping fixed-addr global should rematerialize across pure callee ptr store"
+        );
+    }
+
+    #[test]
+    fn issue579_sinks_snapshot_store_to_dominator_above_post_call_read_lca() {
+        // Reproduces #579 (`hud_update_time`):
+        // - bb0 loads global 0 -> slot 1 (`tl`), branches on `force` (slot 0) to bb3 or bb1.
+        // - bb1 reads slot 1 (`tl`), branches to bb3 or bb2 (early return).
+        // - bb3 calls `clobber_g0` (which writes global 0) and branches to bb4 / bb5.
+        // - bb4 (dominated by bb3, below the modifying call) reads slot 1 (`tl`).
+        // The LCA of remaining reads is bb4 (modified on path from bb0 via bb3), so the pass
+        // must walk up the dominator tree to bb3 and sink `LoadPtr + StoreLocal(slot 1)` there!
+        let mut prog = IrProgram::default();
+        prog.globals.push(make_u8_global("G_TIME"));
+
+        let mut clobber = make_fn(0, "clobber_g0", IrType::Unit);
+        clobber.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::ConstInt {
+                    dst: 1,
+                    val: 99,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+            ],
+            term: Terminator::Return(None),
+        });
+        clobber.next_val = 2;
+        prog.functions.push(clobber);
+
+        let mut f = make_fn(1, "hud_update_time", IrType::Int(IntType::U8));
+        f.param_count = 1;
+        f.locals.push(LocalSlot {
+            id: 0,
+            name: "force".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        f.locals.push(LocalSlot {
+            id: 1,
+            name: "tl".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        // bb0: load G_TIME -> slot 1; if force != 0 -> bb3 else bb1
+        f.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::LoadLocal {
+                    dst: 2,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::ConstInt {
+                    dst: 3,
+                    val: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::BinOp {
+                    dst: 4,
+                    op: IrBinOp::Ne,
+                    ty: IrType::Bool,
+                    lhs: 2,
+                    rhs: 3,
+                    mode: ArithMode::Wrapping,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 4,
+                then_bb: 3,
+                else_bb: 1,
+            },
+        });
+        // bb1: guard reads slot 1; if != 0 -> bb3 else bb2 (early return)
+        f.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 5,
+                    slot: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::BinOp {
+                    dst: 6,
+                    op: IrBinOp::Ne,
+                    ty: IrType::Bool,
+                    lhs: 5,
+                    rhs: 3,
+                    mode: ArithMode::Wrapping,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 6,
+                then_bb: 3,
+                else_bb: 2,
+            },
+        });
+        // bb2: early return
+        f.blocks.push(BasicBlock {
+            id: 2,
+            insts: vec![],
+            term: Terminator::Return(Some(3)),
+        });
+        // bb3: calls clobber_g0, then branches to bb4
+        f.blocks.push(BasicBlock {
+            id: 3,
+            insts: vec![IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![],
+            }],
+            term: Terminator::Goto(4),
+        });
+        // bb4: post-call read of slot 1 (LCA = bb4, below clobber_g0 in bb3!)
+        f.blocks.push(BasicBlock {
+            id: 4,
+            insts: vec![IrInst::LoadLocal {
+                dst: 7,
+                slot: 1,
+                ty: IrType::Int(IntType::U8),
+            }],
+            term: Terminator::Return(Some(7)),
+        });
+        f.next_val = 8;
+        prog.functions.push(f);
+
+        assert!(rematerialize_unmodified_global_locals(&mut prog));
+        let func = &prog.functions[1];
+        let bb0_has_store = func.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: 1, .. }));
+        let bb3_has_store_before_call = {
+            let store_pos = func.blocks[3]
+                .insts
+                .iter()
+                .position(|i| matches!(i, IrInst::StoreLocal { slot: 1, .. }));
+            let call_pos = func.blocks[3]
+                .insts
+                .iter()
+                .position(|i| matches!(i, IrInst::Call { .. }));
+            matches!((store_pos, call_pos), (Some(s), Some(c)) if s < c)
+        };
+        assert!(
+            !bb0_has_store,
+            "issue #579: bb0 must not eagerly spill slot 1 before early-return guard"
+        );
+        assert!(
+            bb3_has_store_before_call,
+            "issue #579: snapshot store of slot 1 must sink into bb3 before modifying call"
         );
     }
 }

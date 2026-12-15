@@ -2434,3 +2434,61 @@ _caps_overlap_rect:
         cpu.a
     );
 }
+
+#[test]
+fn z80_e2e_issue579_sinks_post_call_global_snapshots_past_early_return() {
+    let src = r#"
+static mut G_TIME: u16 @ 0xEC8C = 0u16;
+static mut G_FEVER: u16 @ 0xECAD = 0u16;
+static mut G_PREV_TIME: u16 @ 0xF010 = 0u16;
+static mut G_PREV_FEVER: u16 @ 0xF012 = 0u16;
+static mut G_OUT: u16 @ 0xF014 = 0u16;
+#[inline(never)]
+pub fn hud_div60_range(v: u16) -> u16 {
+    G_TIME = 999u16;
+    G_FEVER = 888u16;
+    return v >> 2u16;
+}
+#[inline(never)]
+pub fn hud_update_time(force: u8) {
+    let tl: u16 = G_TIME;
+    let ft: u16 = G_FEVER;
+    if force == 0u8 && tl == G_PREV_TIME && ft == G_PREV_FEVER { return; }
+    let q: u16 = hud_div60_range(tl);
+    if q != 0u16 { G_OUT = q; }
+    G_PREV_TIME = tl;
+    G_PREV_FEVER = ft;
+}
+pub fn main() -> u8 {
+    G_TIME = 120u16; G_FEVER = 45u16;
+    G_PREV_TIME = 120u16; G_PREV_FEVER = 45u16; G_OUT = 0u16;
+    hud_update_time(0u8);
+    if G_OUT != 0u16 || G_TIME != 120u16 { return 1; }
+    hud_update_time(1u8);
+    if G_OUT != 30u16 || G_PREV_TIME != 120u16 || G_PREV_FEVER != 45u16 { return 2; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #579");
+    aun_ir::opt::optimize_program_with_config(&mut prog, &aun_ir::opt::OptConfig::z80());
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #579");
+    let prologue: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "hud_update_time:")
+        .skip(1)
+        .take_while(|l| !l.trim().ends_with(':'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !prologue.contains("__aun_ram"),
+        "issue #579: expected zero prologue __aun_ram spills before early-return guard:\n{prologue}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #579 Z80 runtime failed at check {}", cpu.a);
+}
