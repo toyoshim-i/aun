@@ -2269,3 +2269,73 @@ fn z80_e2e_issue84_interrupt_preserves_iy() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue583_two_element_array_select_no_multiply() {
+    let src = r#"
+const FRAMES: [[u8; 38]; 2] = [
+    [0x11u8; 38],
+    [0x22u8; 38],
+];
+
+#[inline(never)]
+pub fn get_frame_ranged(f_tick: u8 in 0..=1) -> u8 {
+    let f: &[u8; 38] = &FRAMES[f_tick];
+    return f[0] +% f[37];
+}
+
+#[inline(never)]
+pub fn get_frame_masked(tick: u8) -> u8 {
+    let idx: u8 = tick & 1u8;
+    let f: &[u8; 38] = &FRAMES[idx];
+    return f[0];
+}
+
+pub fn main() -> u8 {
+    if get_frame_ranged(0u8) != 0x22u8 { return 1; }
+    if get_frame_ranged(1u8) != 0x44u8 { return 2; }
+    if get_frame_masked(4u8) != 0x11u8 { return 3; }
+    if get_frame_masked(5u8) != 0x22u8 { return 4; }
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #583");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let cfg = aun_ir::opt::OptConfig::z80();
+    aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+    let opts = CompileOptions::release();
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #583");
+    let extract = |name: &str| -> String {
+        let hdr = format!("{name}:");
+        let pfx = format!("{name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != hdr)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&pfx)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for fname in ["get_frame_ranged", "get_frame_masked"] {
+        let body = extract(fname);
+        assert!(
+            !body.contains("add a, a") && !body.contains("__aun_mul_"),
+            "issue #583: {fname} must lower 2-element index to select, not multiply:\n{body}"
+        );
+        assert!(
+            body.contains("FRAMES + 38"),
+            "issue #583: {fname} should select between FRAMES and FRAMES + 38:\n{body}"
+        );
+    }
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+    assert_eq!(cpu.a, 0, "issue #583 Z80 runtime failed at check {}", cpu.a);
+}

@@ -1412,9 +1412,21 @@ impl<'a> EmitCtx<'a> {
                 }
                 let small_u8_mul = is_small_u8_array_mul(*len as u16, *elem_size);
                 let need_bounds_check = self.opts.check_bounds && *len > 0;
+                // #583: When the index is proven in `0..=1` (e.g. `u8 in 0..=1`, `tick & 1`, or
+                // unchecked 2-element array), select `&A[0]` vs `&A[1]` directly instead of
+                // emitting a multi-instruction shift-add multiply (`idx * N`).
+                let idx_is_01 =
+                    self.possible_bits(eff_index) <= 1 || (*len == 2 && !need_bounds_check);
+                let two_elem_select = *elem_size >= 3
+                    && idx_is_01
+                    && (!need_bounds_check || (*len >= 2 && self.possible_bits(eff_index) <= 1))
+                    && (self.const_addrs.contains_key(base)
+                        || self.rom_addrs.contains_key(base)
+                        || !elem_size.is_power_of_two());
                 let use_mul_a = idx_size == 1
                     && !need_bounds_check
                     && !small_u8_mul
+                    && !two_elem_select
                     && self.shared_muls.contains(elem_size);
                 // Compact 8-bit indexing into an IX struct array field (`ix + disp + u8`) when
                 // bounds checks are disabled and `disp + len - 1 <= 255` fits in 8 bits without carry.
@@ -1496,6 +1508,87 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                     }
                     emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                } else if two_elem_select {
+                    // Load the 0/1 index into `A`.
+                    if idx_size == 1 {
+                        if let Some(r) = reg_idx {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r.reg8_name()))
+                                .unwrap();
+                        } else {
+                            self.emit_load_a_from(eff_index);
+                        }
+                    } else if self.val_in_reg.get(&eff_index) == Some(&RegLoc::BC) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                    } else if self.val_in_reg.get(&eff_index) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                    } else {
+                        self.emit_load_a_from(eff_index);
+                    }
+                    let done_lbl = self.fresh_label("idx2");
+                    if let Some(&(baddr, is_u)) = self.const_addrs.get(base) {
+                        let b0 = self.fmt_addr_imm(baddr, is_u);
+                        let b1 = self.fmt_addr_imm(baddr.wrapping_add(*elem_size), is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&b0)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&b1)).unwrap();
+                    } else if let Some((sym, off)) = self.rom_addrs.get(base).cloned() {
+                        if off == 0 {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sym)).unwrap();
+                        } else {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::HL),
+                                b::offset_arg(b::arg(&sym), b::arg(&off), false)
+                            )
+                            .unwrap();
+                        }
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
+                            .unwrap();
+                        let off1 = off.wrapping_add(*elem_size);
+                        emit_inst!(
+                            self.asm,
+                            Ld,
+                            b::r16(Reg16::HL),
+                            b::offset_arg(b::arg(&sym), b::arg(&off1), false)
+                        )
+                        .unwrap();
+                    } else {
+                        // Dynamic base: load base into HL (preserving A), then add elem_size if A != 0.
+                        if let Some(&disp) = self.ix_addrs.get(base) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            if disp != 0 {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r16(Reg16::DE),
+                                    b::arg(&((disp as i16) as u16))
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                    .unwrap();
+                            }
+                        } else if self.val_in_reg.get(base) == Some(&RegLoc::BC) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                        } else {
+                            self.emit_load_hl_from(*base);
+                        }
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(elem_size)).unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    }
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(done_lbl))
+                        .unwrap();
+                    self.clear_hl_tracking();
+                    self.last_a_val = None;
                 } else if small_u8_mul && !need_bounds_check {
                     if idx_size == 1 {
                         if let Some(r) = reg_idx {
@@ -1585,8 +1678,8 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
-                // Add base address (already added for `compact_ix_byte` / `aligned256_fixed_byte`)
-                if compact_ix_byte || aligned256_fixed_byte {
+                // Add base address (already added for `compact_ix_byte` / `aligned256_fixed_byte` / `two_elem_select`)
+                if compact_ix_byte || aligned256_fixed_byte || two_elem_select {
                 } else if let Some(&disp) = self.ix_addrs.get(base) {
                     emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();

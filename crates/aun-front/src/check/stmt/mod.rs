@@ -936,8 +936,18 @@ impl<'a> FnLowerer<'a> {
                 }
                 if let Some(r) = declared_range {
                     self.local_ranges.insert(slot, r);
+                    let fid = self.func().id;
+                    self.checker
+                        .program
+                        .local_ranges
+                        .insert((fid, slot), (r.min, r.max));
                 } else if !*mutable && let Some(&r) = self.val_ranges.get(&val) {
                     self.local_ranges.insert(slot, r);
+                    let fid = self.func().id;
+                    self.checker
+                        .program
+                        .local_ranges
+                        .insert((fid, slot), (r.min, r.max));
                 }
                 if let Some(er) = declared_elem_range {
                     self.local_elem_ranges.insert(slot, er);

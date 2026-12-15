@@ -291,6 +291,7 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
     fids_to_drop.dedup();
     for fid in fids_to_drop {
         let func = &mut program.functions[fid as usize];
+        let fn_id = func.id;
         func.locals.remove(0);
         func.param_count -= 1;
         for l in &mut func.locals {
@@ -308,6 +309,13 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
                 }
             }
         }
+        let shifted: Vec<((u32, SlotId), (i64, i64))> = program
+            .local_ranges
+            .iter()
+            .filter_map(|(&(f, s), &r)| (f == fn_id && s > 0).then_some(((f, s - 1), r)))
+            .collect();
+        program.local_ranges.retain(|&(f, _), _| f != fn_id);
+        program.local_ranges.extend(shifted);
     }
 }
 

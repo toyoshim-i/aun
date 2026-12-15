@@ -388,6 +388,10 @@ impl<'a> FnLowerer<'a> {
                     && let Some(slot) = checker.program.functions[fn_idx].locals.get(i)
                 {
                     local_ranges.insert(slot.id, r);
+                    checker
+                        .program
+                        .local_ranges
+                        .insert((fid, slot.id), (r.min, r.max));
                 }
             }
         }

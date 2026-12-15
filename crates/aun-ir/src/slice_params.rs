@@ -275,7 +275,19 @@ pub fn split_slice_params(program: &mut IrProgram, cfg: &OptConfig) {
     // Then callee signatures and bodies.
     for (fi, f) in program.functions.iter_mut().enumerate() {
         if ptr_types.keys().any(|&(c, _)| c == fi) {
-            split_callee(f, fi, &ptr_types, &short);
+            let new_slot = split_callee(f, fi, &ptr_types, &short);
+            let fn_id = f.id;
+            let remapped: Vec<((u32, SlotId), (i64, i64))> = program
+                .local_ranges
+                .iter()
+                .filter_map(|(&(fid, s), &r)| {
+                    (fid == fn_id)
+                        .then(|| new_slot.get(s as usize).map(|&ns| ((fid, ns), r)))
+                        .flatten()
+                })
+                .collect();
+            program.local_ranges.retain(|&(fid, _), _| fid != fn_id);
+            program.local_ranges.extend(remapped);
             touched.insert(fi);
         }
     }
@@ -298,7 +310,7 @@ fn split_callee(
     fi: usize,
     ptr_types: &HashMap<(usize, usize), IrType>,
     short: &HashMap<(usize, usize), bool>,
-) {
+) -> Vec<SlotId> {
     // Old slot -> new slot. A split slot's `len` follows its `ptr` at `new + 1`.
     let mut new_slot = Vec::with_capacity(f.locals.len());
     let mut split: HashMap<SlotId, (IrType, IrType)> = HashMap::new();
@@ -414,4 +426,5 @@ fn split_callee(
         bb.insts = out;
     }
     f.next_val = next_val;
+    new_slot
 }

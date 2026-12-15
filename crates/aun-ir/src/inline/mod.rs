@@ -1108,6 +1108,7 @@ fn inline_one_call_site(
     callee: &IrFunction,
     bb_idx: usize,
     call_idx: usize,
+    local_ranges: &mut HashMap<(u32, SlotId), (i64, i64)>,
 ) -> Vec<BlockId> {
     let (dst_opt, args) = match &caller.blocks[bb_idx].insts[call_idx] {
         IrInst::Call { dst, args, .. } => (*dst, args.clone()),
@@ -1122,6 +1123,9 @@ fn inline_one_call_site(
         let new_id = next_slot_id;
         next_slot_id += 1;
         slot_map.insert(l.id, new_id);
+        if let Some(&r) = local_ranges.get(&(callee.id, l.id)) {
+            local_ranges.insert((caller.id, new_id), r);
+        }
         if idx < callee.param_count {
             param_slots.push(new_id);
         }
@@ -1503,8 +1507,13 @@ pub fn inline_functions_with_cost_model(
                 inlined_dup_insts[callee_idx] += callee_cost;
             }
             inlined_callees.insert(callee.id);
-            let added_bbs =
-                inline_one_call_site(&mut program.functions[caller_idx], callee, bi, ii);
+            let added_bbs = inline_one_call_site(
+                &mut program.functions[caller_idx],
+                callee,
+                bi,
+                ii,
+                &mut program.local_ranges,
+            );
             if was_hot_site {
                 hot_info.loop_bbs[caller_idx].extend(added_bbs.iter().copied());
             }

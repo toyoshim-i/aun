@@ -1240,7 +1240,13 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
     // First test direct inline_one_call_site before destruct_ssa to verify raw Phi remapping
     let mut direct_prog = prog.clone();
     let callee_snap = direct_prog.functions[0].clone();
-    inline_one_call_site(&mut direct_prog.functions[1], &callee_snap, 2, 0);
+    inline_one_call_site(
+        &mut direct_prog.functions[1],
+        &callee_snap,
+        2,
+        0,
+        &mut direct_prog.local_ranges,
+    );
     verify::verify_program(&direct_prog).expect(
         "MIR with both caller and callee Phis must verify immediately after inline_one_call_site",
     );

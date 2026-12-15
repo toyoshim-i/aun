@@ -314,7 +314,13 @@ pub fn compute_fn_possible_bits(
                             .unwrap_or_else(|| if defined_vals.contains(&v) { 0 } else { 0xFFFF })
                     },
                     |slot, ty| {
-                        let mask = type_possible_mask(program, ty)?;
+                        let mut mask = type_possible_mask(program, ty)?;
+                        if let Some(&(lo, hi)) = program.local_ranges.get(&(func.id, slot))
+                            && lo >= 0
+                            && hi <= 0xFFFF
+                        {
+                            mask &= mask_up_to(hi as u16);
+                        }
                         if !addr_taken_locals.contains(&slot)
                             && (slot as usize) >= func.param_count
                             && slot_has_store.contains(&slot)

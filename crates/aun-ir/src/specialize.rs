@@ -377,6 +377,16 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         program
             .fn_opt_goals
             .insert(new_id, program.fn_opt_goal(orig_fn_id));
+        let cloned_ranges: Vec<((u32, SlotId), (i64, i64))> = slot_remap
+            .iter()
+            .filter_map(|(&old_s, &new_s)| {
+                program
+                    .local_ranges
+                    .get(&(orig_fn_id, old_s))
+                    .map(|&r| ((new_id, new_s), r))
+            })
+            .collect();
+        program.local_ranges.extend(cloned_ranges);
         program.functions.push(clone);
 
         for (caller_fid, bi, ii) in call_sites {

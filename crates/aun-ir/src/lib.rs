@@ -1078,6 +1078,9 @@ pub struct IrProgram {
     pub specialize_params: HashMap<u32, Vec<usize>>,
     /// Explicit local memory-space annotations (`#[space(Name)] let x: T = ...`): `(fn_id, slot_id) -> space_name` (#241).
     pub local_spaces: HashMap<(u32, SlotId), String>,
+    /// Verified integer value-range annotations for parameters and locals (`u8 in lo..=hi`):
+    /// `(fn_id, slot_id) -> (min, max)`, preserved past release-mode assert stripping (#583, #584).
+    pub local_ranges: HashMap<(u32, SlotId), (i64, i64)>,
     /// Explicit function code-space annotations (`#[space(Name)] fn ...`): `fn_id -> space_name`.
     pub fn_spaces: HashMap<u32, String>,
     /// Functions whose `#[space(Name, recursive)]` annotation propagates transitively to callees (#263).
