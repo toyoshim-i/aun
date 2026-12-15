@@ -2323,3 +2323,108 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue581_loop_iv_in_reg_across_extern_call_reg_args() {
+    // Reproduces `render_reticles` (#581):
+    // 1. Disjoint loops passing `i` in BOTH `A` and `C` to an `extern "asm"` call taking all
+    //    five 8-bit registers `A, B, C, D, E`.
+    // 2. A loop passing `i` ONLY in `A` while `B, C, D, E` take constants.
+    // Neither loop should spill `i` to `__aun_ram`.
+    let src = r#"
+extern "asm" {
+    fn _update_reticle_slot(
+        slot: u8 in A,
+        show: u8 in B,
+        tidx: u8 in C,
+        clr0: u8 in D,
+        clr1: u8 in E,
+    );
+}
+
+static mut G_LOG_SUM: u16 = 0;
+
+#[inline(never)]
+pub fn render_reticles(mode: u8) {
+    if mode == 0u8 {
+        for i in 0u8..5u8 {
+            _update_reticle_slot(i, 0u8, i, 4u8, 4u8);
+        }
+    } else {
+        for j in 0u8..4u8 {
+            _update_reticle_slot(j, 1u8, 2u8, 4u8, 4u8);
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    G_LOG_SUM = 0u16;
+    render_reticles(0u8);
+    // sum_{i=0..5} (i + 0 + i*2 + 4 + 4) = sum (3*i + 8) = 3*10 + 40 = 70
+    if G_LOG_SUM != 70u16 {
+        return 1u8;
+    }
+    G_LOG_SUM = 0u16;
+    render_reticles(1u8);
+    // sum_{j=0..4} (j + 1 + 2*2 + 4 + 4) = sum (j + 13) = 6 + 52 = 58
+    if G_LOG_SUM != 58u16 {
+        return 2u8;
+    }
+    return 0u8;
+}
+"#;
+    let ext_asm = r#"
+_update_reticle_slot:
+    ; Accumulate A + B + 2*C + D + E into G_LOG_SUM, and clobber B, C, D, E to verify caller-save!
+    add a, b
+    add a, c
+    add a, c
+    add a, d
+    add a, e
+    ld hl, (G_LOG_SUM)
+    ld e, a
+    ld d, 0x00
+    add hl, de
+    ld (G_LOG_SUM), hl
+    ld bc, 0xA55A
+    ld de, 0x5AA5
+    ret
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #581");
+        prog.opt_goal = goal;
+        aun_ir::opt::optimize_program_with_config(&mut prog, &aun_ir::opt::OptConfig::z80());
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[ext_asm],
+            aun_z80::CompileOptions::default(),
+        )
+        .expect("z80 #581");
+        let body: String = out
+            .asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != "render_reticles:")
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with("render_reticles_")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ram_ops = body.lines().filter(|l| l.contains("__aun_ram")).count();
+        assert_eq!(
+            ram_ops, 0,
+            "issue #581 ({goal:?}): expected 0 __aun_ram spill ops in render_reticles, got {ram_ops}:\n{body}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #581 ({goal:?}) Z80 runtime failed at check {}:\n{body}",
+            cpu.a
+        );
+    }
+}

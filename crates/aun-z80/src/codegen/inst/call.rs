@@ -887,6 +887,9 @@ impl<'a> EmitCtx<'a> {
                                     )
                                     .unwrap();
                                 }
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "bc"
+                            {
+                                // already in BC
                             } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "hl"
                             {
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
@@ -1307,15 +1310,14 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let has_stack_args = !stack_args.is_empty();
-                // Always save caller-live DE/BC BEFORE loading stack or register arguments (#574):
-                // - For SDCC stack-arg calls, saves live DE/BC underneath the callee-cleaned stack args.
-                // - For register-only extern calls, allows live non-arg locals in B/C/D/E to survive
-                //   even when the extern takes parameters in those registers.
-                if need_save_de {
-                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
-                }
+                // Always save caller-live BC/DE BEFORE loading stack or register arguments (#574):
+                // - Put `BC` (typically longer-lived loop locals) outside `DE` so `pop bc; ...; push bc`
+                //   coalesces across consecutive calls even when `DE` is read between calls (#560, #581).
                 if need_save_bc {
                     emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                 }
                 for (arg_val, psz) in stack_args.into_iter().rev() {
                     match psz {
@@ -1406,6 +1408,55 @@ impl<'a> EmitCtx<'a> {
                         evict_reg_overlap(&mut loaded_reg8, &r);
                         loaded_reg8.push((*arg_val, None, r));
                         already_loaded[i] = true;
+                    }
+                }
+
+                // #581: If an `in A` 1-byte argument comes from a register-allocated local
+                // (`val_in_reg`) and none of the remaining non-A register arguments need `A` as
+                // scratch, load `A` from its register BEFORE non-A parameters overwrite it.
+                let non_a_preserves_a = args.iter().zip(0..param_count).all(|(av, j)| {
+                    if already_loaded[j] {
+                        return true;
+                    }
+                    let (psz, r) = {
+                        let (_, pty, reg) = &self.program.externs[ef_idx].params[j];
+                        (self.program.type_size(pty), reg.to_ascii_lowercase())
+                    };
+                    if r == "stack" || r == "a" {
+                        return true;
+                    }
+                    match psz {
+                        1 => {
+                            self.const_vals.contains_key(av)
+                                || self.val_in_reg.contains_key(av)
+                                || self.ix_val_loads.contains_key(av)
+                                || loaded_reg8.iter().any(|(v, _, _)| *v == *av)
+                        }
+                        2 => true,
+                        _ => false,
+                    }
+                });
+                if non_a_preserves_a {
+                    for (arg_val, i) in args.iter().zip(0..param_count) {
+                        if already_loaded[i] {
+                            continue;
+                        }
+                        let (psz, r) = {
+                            let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                            (self.program.type_size(pty), reg.to_ascii_lowercase())
+                        };
+                        if psz == 1
+                            && r == "a"
+                            && let Some(&reg) = self.val_in_reg.get(arg_val)
+                        {
+                            if live_a_on_entry != Some(*arg_val) {
+                                let src_r = reg.reg8_name();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&src_r)).unwrap();
+                            }
+                            loaded_a_val = Some((*arg_val, None));
+                            already_loaded[i] = true;
+                            break;
+                        }
                     }
                 }
 
@@ -1510,6 +1561,9 @@ impl<'a> EmitCtx<'a> {
                                     )
                                     .unwrap();
                                 }
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "bc"
+                            {
+                                // already in BC
                             } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "hl"
                             {
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
@@ -1742,19 +1796,19 @@ impl<'a> EmitCtx<'a> {
                         )
                         .unwrap();
                 }
-                if need_save_bc {
-                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
-                } else {
-                    let bc_clob = RegMask(ext_clob.0 & RegMask::BC.0);
-                    self.val_in_reg
-                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
-                }
                 if need_save_de {
                     emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                 } else {
                     let de_clob = RegMask(ext_clob.0 & RegMask::DE.0);
                     self.val_in_reg
                         .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    let bc_clob = RegMask(ext_clob.0 & RegMask::BC.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
                 }
                 if let (Some(d), Some((rty, rreg))) = (dst, &ef.ret) {
                     let r = rreg.to_ascii_lowercase();

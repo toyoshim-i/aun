@@ -1197,52 +1197,104 @@ pub fn allocate_fn_regs_full(
                     let has_4b_stack_arg = ef.params.iter().any(|(_, pty, r)| {
                         r.eq_ignore_ascii_case("stack") && program.type_size(pty) == 4
                     });
-                    let mut param_writes_b = false;
-                    let mut param_writes_c = false;
-                    let mut param_writes_d = has_4b_stack_arg;
-                    let mut param_writes_e = has_4b_stack_arg;
-                    for (_, _, r) in &ef.params {
-                        match r.to_ascii_lowercase().as_str() {
-                            "b" => param_writes_b = true,
-                            "c" => param_writes_c = true,
-                            "bc" => {
-                                param_writes_b = true;
-                                param_writes_c = true;
+                    // When every non-A, non-stack param preserves `A` (1-byte constants or 2-byte
+                    // args, no 4-byte reg args), `call.rs` can load an `in A` register-allocated
+                    // arg BEFORE overwriting `B`/`C`/`D`/`E` with other params (#581).
+                    let all_non_a_reg_preserve_a =
+                        ef.params.iter().enumerate().all(|(j, (_, pty, r))| {
+                            let r_lo = r.to_ascii_lowercase();
+                            if r_lo == "stack" || r_lo == "a" {
+                                return true;
                             }
-                            "d" => param_writes_d = true,
-                            "e" => param_writes_e = true,
-                            "de" | "hlde" | "dehl" => {
-                                param_writes_d = true;
-                                param_writes_e = true;
+                            match program.type_size(pty) {
+                                1 => args.get(j).is_some_and(|a| const_ints.contains_key(a)),
+                                2 => true,
+                                _ => false,
                             }
-                            _ => {}
+                        });
+                    let mut arg_slots: Vec<usize> = Vec::new();
+                    for arg in args {
+                        if let Some(&s) = val_slot.get(arg)
+                            && s < n_slots
+                            && !arg_slots.contains(&s)
+                        {
+                            arg_slots.push(s);
                         }
                     }
-                    if param_writes_b || param_writes_c || param_writes_d || param_writes_e {
-                        for (arg_idx, arg) in args.iter().enumerate() {
-                            if let Some(&s) = val_slot.get(arg)
-                                && s < n_slots
-                            {
-                                let dst_r = ef
-                                    .params
-                                    .get(arg_idx)
-                                    .map(|(_, _, r)| r.to_ascii_lowercase())
-                                    .unwrap_or_default();
-                                let only_this_arg =
-                                    args.iter().filter(|&&a| a == *arg).count() == 1;
-                                if param_writes_b && !(only_this_arg && dst_r == "b") {
-                                    blocked_b[s] = true;
-                                }
-                                if param_writes_c && !(only_this_arg && dst_r == "c") {
-                                    blocked_c[s] = true;
-                                }
-                                if param_writes_d && !(only_this_arg && dst_r == "d") {
-                                    blocked_d[s] = true;
-                                }
-                                if param_writes_e && !(only_this_arg && dst_r == "e") {
-                                    blocked_e[s] = true;
-                                }
+                    for s in arg_slots {
+                        let slot_sz = program.type_size(&func.locals[s].ty);
+                        let used_in_non_a_reg = args.iter().enumerate().any(|(j, a)| {
+                            val_slot.get(a) == Some(&s)
+                                && ef.params.get(j).is_some_and(|(_, _, r)| {
+                                    let r_lo = r.to_ascii_lowercase();
+                                    r_lo != "a" && r_lo != "stack"
+                                })
+                        });
+                        if !used_in_non_a_reg && all_non_a_reg_preserve_a {
+                            if has_4b_stack_arg {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
                             }
+                            continue;
+                        }
+                        let mut writes_b_other = false;
+                        let mut writes_c_other = false;
+                        let mut writes_d_other = has_4b_stack_arg;
+                        let mut writes_e_other = has_4b_stack_arg;
+                        for (j, (_, _, r)) in ef.params.iter().enumerate() {
+                            let same_slot =
+                                args.get(j).is_some_and(|a| val_slot.get(a) == Some(&s));
+                            match r.to_ascii_lowercase().as_str() {
+                                "b" => {
+                                    if !(same_slot && slot_sz == 1) {
+                                        writes_b_other = true;
+                                    }
+                                }
+                                "c" => {
+                                    if !(same_slot && slot_sz == 1) {
+                                        writes_c_other = true;
+                                    }
+                                }
+                                "bc" => {
+                                    if !(same_slot && slot_sz == 2) {
+                                        writes_b_other = true;
+                                        writes_c_other = true;
+                                    }
+                                }
+                                "d" => {
+                                    if !(same_slot && slot_sz == 1) {
+                                        writes_d_other = true;
+                                    }
+                                }
+                                "e" => {
+                                    if !(same_slot && slot_sz == 1) {
+                                        writes_e_other = true;
+                                    }
+                                }
+                                "de" => {
+                                    if !(same_slot && slot_sz == 2) {
+                                        writes_d_other = true;
+                                        writes_e_other = true;
+                                    }
+                                }
+                                "hlde" | "dehl" => {
+                                    writes_d_other = true;
+                                    writes_e_other = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if writes_b_other {
+                            blocked_b[s] = true;
+                        }
+                        if writes_c_other {
+                            blocked_c[s] = true;
+                        }
+                        if writes_d_other {
+                            blocked_d[s] = true;
+                        }
+                        if writes_e_other {
+                            blocked_e[s] = true;
                         }
                     }
                     let em = extern_clobber_mask(ef);
