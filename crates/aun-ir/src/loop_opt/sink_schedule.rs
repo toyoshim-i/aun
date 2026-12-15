@@ -269,6 +269,28 @@ pub fn ranges_overlap_opt(
     (a as u32) < b_end && (b as u32) < a_end
 }
 
+fn states_are_ancestor_descendant(machines: &[MachineDef], mid: u32, s1: u8, s2: u8) -> bool {
+    let Some(mdef) = machines.get(mid as usize) else {
+        return false;
+    };
+    let is_ancestor = |anc: u8, mut cur: u8| -> bool {
+        for _ in 0..mdef.states.len() {
+            let Some(st) = mdef.states.get(cur as usize) else {
+                return false;
+            };
+            let Some(p) = st.parent else {
+                return false;
+            };
+            if p == anc {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    };
+    is_ancestor(s1, s2) || is_ancestor(s2, s1)
+}
+
 pub fn ptr_may_alias(
     origins: &HashMap<ValueId, PtrOrigin>,
     a1: ValueId,
@@ -276,6 +298,7 @@ pub fn ptr_may_alias(
     a2: ValueId,
     s2: Option<u16>,
     globals: &[IrGlobal],
+    machines: &[MachineDef],
 ) -> bool {
     let o1 = origins.get(&a1).copied().unwrap_or(PtrOrigin::Unknown);
     let o2 = origins.get(&a2).copied().unwrap_or(PtrOrigin::Unknown);
@@ -284,11 +307,29 @@ pub fn ptr_may_alias(
             if g1 == g2 {
                 ranges_overlap_opt(off1, s1, off2, s2)
             } else {
-                let disjoint = globals.get(g1 as usize).is_some_and(|ga| {
-                    ga.fixed_addr.is_none() && !ga.is_extern && ga.owner_state.is_none()
-                }) && globals.get(g2 as usize).is_some_and(|gb| {
-                    gb.fixed_addr.is_none() && !gb.is_extern && gb.owner_state.is_none()
-                });
+                let disjoint = match (globals.get(g1 as usize), globals.get(g2 as usize)) {
+                    (Some(ga), Some(gb))
+                        if ga.fixed_addr.is_none()
+                            && !ga.is_extern
+                            && gb.fixed_addr.is_none()
+                            && !gb.is_extern =>
+                    {
+                        match (ga.owner_state, gb.owner_state) {
+                            // Resident globals never overlap any other resident or state-scoped
+                            // global in Uchiguri layout (#595).
+                            (None, _) | (_, None) => true,
+                            // Distinct globals in different machines, the same state, or an
+                            // ancestor/descendant pair are simultaneously live and never share
+                            // storage; only mutually exclusive sibling states can overlap.
+                            (Some((m1, st1)), Some((m2, st2))) => {
+                                m1 != m2
+                                    || st1 == st2
+                                    || states_are_ancestor_descendant(machines, m1, st1, st2)
+                            }
+                        }
+                    }
+                    _ => false,
+                };
                 !disjoint
             }
         }
@@ -558,7 +599,9 @@ pub fn sink_cold_guard_spills_with_context(
                             only_used_in_target_dom(*dst, &kept_uses)
                                 && !has_hard_barrier_after
                                 && kept_stores_after.iter().all(|&(sa, s_sz)| {
-                                    !ptr_may_alias(&b_origins, *addr, load_sz, sa, s_sz, globals)
+                                    !ptr_may_alias(
+                                        &b_origins, *addr, load_sz, sa, s_sz, globals, machines,
+                                    )
                                 })
                                 && kept_escaped_slot_stores
                                     .iter()
@@ -925,7 +968,7 @@ pub fn insts_invariant_for_load(
                 ..
             } => {
                 let store_sz = type_size_opt(sty, structs, machines);
-                if ptr_may_alias(origins, addr, load_sz, *sa, store_sz, globals) {
+                if ptr_may_alias(origins, addr, load_sz, *sa, store_sz, globals, machines) {
                     return false;
                 }
             }
@@ -1301,7 +1344,9 @@ pub fn schedule_loads_near_use_with_context(
                                     ..
                                 } => {
                                     let store_sz = type_size_opt(sty, structs, machines);
-                                    ptr_may_alias(&origins, addr, load_sz, *sa, store_sz, globals)
+                                    ptr_may_alias(
+                                        &origins, addr, load_sz, *sa, store_sz, globals, machines,
+                                    )
                                 }
                                 IrInst::StoreLocal { slot: s, .. } => {
                                     is_escaped(*s) && escaped_slot_may_alias(&origins, addr, *s)
@@ -1916,4 +1961,163 @@ pub fn sink_pure_exprs_into_branches(func: &mut IrFunction) -> bool {
         }
     }
     any_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_global(name: &str, owner_state: Option<(u32, u8)>) -> IrGlobal {
+        IrGlobal {
+            name: name.to_string(),
+            ty: IrType::Int(IntType::U8),
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            is_pub: false,
+            export_name: None,
+            is_extern: false,
+            fixed_addr: None,
+            space: None,
+            align: 1,
+            soa: false,
+            owner_state,
+            owned_by_irq: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: Vec::new(),
+        }
+    }
+
+    fn mk_state(id: u8, name: &str, parent: Option<u8>) -> StateDef {
+        StateDef {
+            id,
+            name: name.to_string(),
+            parent,
+            is_leaf: parent.is_some(),
+            initial_child: None,
+            leaf_range: (id, id),
+            fields: Vec::new(),
+            size: 0,
+            on_enter: None,
+            on_exit: None,
+            methods: HashMap::new(),
+            overlay_slot: None,
+            swap_boundary: false,
+            code_space: None,
+            extra_code_spaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn issue595_state_owned_global_aliasing_rules() {
+        let machines = vec![MachineDef {
+            id: 0,
+            name: "Game".to_string(),
+            strict_transitions: false,
+            smc: false,
+            shared_fields: Vec::new(),
+            states: vec![
+                mk_state(0, "Play", None),
+                mk_state(1, "Stage5A", Some(0)),
+                mk_state(2, "Stage5B", Some(0)),
+            ],
+            initial_state: 1,
+            transitions: vec![0; 3],
+            tag_offset: 0,
+            payload_offset: 2,
+            total_size: 2,
+        }];
+        let globals = vec![
+            mk_global("G_RESIDENT", None),
+            mk_global("PLAY_STATE", Some((0, 0))),
+            mk_global("S5A_STATE", Some((0, 1))),
+            mk_global("S5B_STATE", Some((0, 2))),
+            mk_global("S5B_TELE_BUF", Some((0, 2))),
+            mk_global("OTHER_MACHINE_STATE", Some((1, 0))),
+        ];
+        let mut origins = HashMap::new();
+        for g in 0..6u32 {
+            origins.insert(g, PtrOrigin::Global(g, Some(0)));
+        }
+
+        // Resident vs state-owned: disjoint.
+        assert!(!ptr_may_alias(
+            &origins,
+            0,
+            Some(1),
+            3,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        assert!(!ptr_may_alias(
+            &origins,
+            3,
+            Some(1),
+            0,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        // Distinct globals in the same state: disjoint.
+        assert!(!ptr_may_alias(
+            &origins,
+            3,
+            Some(1),
+            4,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        // Ancestor state vs child state: disjoint.
+        assert!(!ptr_may_alias(
+            &origins,
+            1,
+            Some(1),
+            3,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        assert!(!ptr_may_alias(
+            &origins,
+            3,
+            Some(1),
+            1,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        // Different machines: disjoint.
+        assert!(!ptr_may_alias(
+            &origins,
+            3,
+            Some(1),
+            5,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        // Mutually exclusive sibling states in the same machine: may alias!
+        assert!(ptr_may_alias(
+            &origins,
+            2,
+            Some(1),
+            3,
+            Some(1),
+            &globals,
+            &machines
+        ));
+        // Same global at overlapping offset: may alias.
+        assert!(ptr_may_alias(
+            &origins,
+            3,
+            Some(1),
+            3,
+            Some(1),
+            &globals,
+            &machines
+        ));
+    }
 }
