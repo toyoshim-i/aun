@@ -665,3 +665,135 @@ fn rp2350_issue533_recursion_diagnostics_and_stack_budget() {
         "expected stack overflow error for max_depth=60, got: {err_ovf}"
     );
 }
+
+#[test]
+fn rp2350_e2e_issue610_deferred_index_addr_load_store_preserves_base_and_index() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut GUARD_LO: [u8; 16] @ 0x2005E990;
+        static mut V_PEND_OFF: [bool; 16] @ 0x2005E9AC;
+        static mut V_ACTIVE: [bool; 16] @ 0x2005E9BC;
+        static mut V_KEY_HELD: [bool; 16] @ 0x2005E9CC;
+        static mut GUARD_HI: [u8; 16] @ 0x2005E9DC;
+        static mut V_VOL_EG_MASK: [u8; 16] @ 0x20060200;
+        static mut V_IS_NOISE: [bool; 16] @ 0x20060210;
+        static mut V_S_FLAGS: [u8; 16] @ 0x20060220;
+        static mut RESULT: u32 @ 0x20040100;
+
+        #[inline(never)]
+        fn trigger_key_off(v: u8 in 0..=15) {
+            let was_held: bool = V_KEY_HELD[v];
+            V_KEY_HELD[v] = false;
+            if V_ACTIVE[v] {
+                if V_VOL_EG_MASK[v] == 0u8 && (V_IS_NOISE[v] || (V_S_FLAGS[v] & 1u8) != 0u8) {
+                    V_ACTIVE[v] = false;
+                } else if was_held {
+                    V_PEND_OFF[v] = true;
+                }
+            }
+        }
+
+        pub fn main() {
+            for i in 0u8..16u8 {
+                GUARD_LO[i] = 0x5Au8;
+                GUARD_HI[i] = 0xA5u8;
+                V_VOL_EG_MASK[i] = 1u8;
+                V_IS_NOISE[i] = false;
+                V_S_FLAGS[i] = 0u8;
+            }
+            // Pass 1: initial V_KEY_HELD = true, V_ACTIVE = true -> clears V_KEY_HELD and sets V_PEND_OFF.
+            for v in 0u8..16u8 {
+                V_ACTIVE[v] = true;
+                V_KEY_HELD[v] = true;
+                V_PEND_OFF[v] = false;
+                trigger_key_off(v);
+                if V_KEY_HELD[v] || !V_PEND_OFF[v] || !V_ACTIVE[v] {
+                    RESULT = 100u32 +% (v as u32);
+                    return;
+                }
+            }
+            // Pass 2: initial V_KEY_HELD = false, V_ACTIVE = true -> keeps V_KEY_HELD false, V_PEND_OFF false.
+            for v in 0u8..16u8 {
+                V_ACTIVE[v] = true;
+                V_KEY_HELD[v] = false;
+                V_PEND_OFF[v] = false;
+                trigger_key_off(v);
+                if V_KEY_HELD[v] || V_PEND_OFF[v] || !V_ACTIVE[v] {
+                    RESULT = 200u32 +% (v as u32);
+                    return;
+                }
+            }
+            for i in 0u8..16u8 {
+                if GUARD_LO[i] != 0x5Au8 || GUARD_HI[i] != 0xA5u8 {
+                    RESULT = 300u32 +% (i as u32);
+                    return;
+                }
+            }
+            RESULT = 0x1234_5678u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #610");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #610");
+    let asm = &out.asm_listing;
+    // Audit every function in the listing for undefined `[r9, #off]` scratch loads.
+    for chunk in asm.split("// fn ").skip(1) {
+        let hdr = chunk.lines().next().unwrap_or("");
+        let Some(rest) = hdr.split("[r9_vals: ").nth(1) else {
+            continue;
+        };
+        let Some(inner) = rest.strip_suffix(']') else {
+            continue;
+        };
+        let Some((lo_s, hi_s)) = inner.split_once("..") else {
+            continue;
+        };
+        let (lo, hi): (u32, u32) = (lo_s.parse().unwrap(), hi_s.parse().unwrap());
+        let mut loads = std::collections::HashSet::new();
+        let mut stores = std::collections::HashSet::new();
+        for l in chunk.lines() {
+            let t = l.trim();
+            if let Some(after) = t.split("[r9, #").nth(1)
+                && let Some(off_s) = after.strip_suffix(']')
+                && let Ok(off) = off_s.parse::<u32>()
+                && off >= lo
+                && off < hi
+            {
+                if t.starts_with("ldr") {
+                    loads.insert(off);
+                } else if t.starts_with("str") {
+                    stores.insert(off);
+                }
+            }
+        }
+        let undef: Vec<u32> = loads.difference(&stores).copied().collect();
+        assert!(
+            undef.is_empty(),
+            "issue #610: undefined [r9, #off] load(s) {undef:?} in {hdr}:\n{chunk}"
+        );
+    }
+
+    for poison in [0x00u8, 0xA5u8] {
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        for off in 0..0x1000u32 {
+            vm.write8(0x2008_0000 + off, poison);
+        }
+        let stop = vm.run(200_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "issue #610 (poison=0x{poison:02X}): unexpected stop {stop:?}"
+        );
+        assert_eq!(
+            vm.read32(0x2004_0100),
+            0x1234_5678,
+            "issue #610 (poison=0x{poison:02X}): check failed with code {}",
+            vm.read32(0x2004_0100)
+        );
+    }
+}

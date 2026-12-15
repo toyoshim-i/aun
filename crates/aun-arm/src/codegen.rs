@@ -953,15 +953,14 @@ impl<'a> Codegen<'a> {
             for (&dst_v, &(base_v, _)) in &deferred_off_addrs {
                 if let Some(&tot_d) = total_uses.get(&dst_v)
                     && tot_d > 1
+                    && let Some(rem) = self.reg.local_rem.get_mut(&base_v)
                 {
-                    if let Some(rem) = self.reg.local_rem.get_mut(&base_v) {
-                        *rem += tot_d - 1;
-                    }
-                    if let Some(dst_uses) = self.reg.val_use_pos.get(&dst_v).cloned() {
-                        let base_uses = self.reg.val_use_pos.entry(base_v).or_default();
-                        base_uses.extend(dst_uses);
-                        base_uses.sort_unstable();
-                    }
+                    *rem += tot_d - 1;
+                }
+                if let Some(dst_uses) = self.reg.val_use_pos.get(&dst_v).cloned() {
+                    let base_uses = self.reg.val_use_pos.entry(base_v).or_default();
+                    base_uses.extend(dst_uses);
+                    base_uses.sort_unstable();
                 }
             }
             for (&k, &v) in &fn_deferred_off_addrs {
@@ -991,6 +990,28 @@ impl<'a> Codegen<'a> {
                 &total_uses,
                 &deferred_off_addrs,
             );
+            // #610: Account for every deferred `IndexAddr` consumer in both `local_rem`
+            // (so a base/index register is not freed after the first fused load/store and
+            // reloaded from an unwritten scratch slot on the second) and `val_use_pos`.
+            for (&dst_v, &(base_v, idx_v, _)) in &deferred_index_addrs {
+                if let Some(&tot_d) = total_uses.get(&dst_v)
+                    && tot_d > 1
+                {
+                    if let Some(rem) = self.reg.local_rem.get_mut(&base_v) {
+                        *rem += tot_d - 1;
+                    }
+                    if let Some(rem) = self.reg.local_rem.get_mut(&idx_v) {
+                        *rem += tot_d - 1;
+                    }
+                }
+                if let Some(dst_uses) = self.reg.val_use_pos.get(&dst_v).cloned() {
+                    for op_v in [base_v, idx_v] {
+                        let uses = self.reg.val_use_pos.entry(op_v).or_default();
+                        uses.extend(dst_uses.iter().copied());
+                        uses.sort_unstable();
+                    }
+                }
+            }
             let deferred_rsb_shifts =
                 self.compute_deferred_rsb_shifts(fid, &blk.insts[..emit_end], &total_uses);
             let deferred_rhs_shifts = self.compute_deferred_rhs_shifts(
@@ -999,6 +1020,15 @@ impl<'a> Codegen<'a> {
                 &total_uses,
                 &deferred_rsb_shifts,
             );
+            for (&dst_v, &(lhs_v, _, _)) in
+                deferred_rsb_shifts.iter().chain(deferred_rhs_shifts.iter())
+            {
+                if let Some(dst_uses) = self.reg.val_use_pos.get(&dst_v).cloned() {
+                    let uses = self.reg.val_use_pos.entry(lhs_v).or_default();
+                    uses.extend(dst_uses);
+                    uses.sort_unstable();
+                }
+            }
 
             let mut ii = 0usize;
             let mut act_cursor = 0usize;
