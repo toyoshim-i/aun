@@ -917,11 +917,20 @@ pub fn lower_memset_memcpy_loops_with_globals(
         }
 
         // Validate `body_bb` instructions: pure address arithmetic, optional single non-volatile
-        // LoadPtr(u8), one StorePtr(u8, non-volatile), and one `iv = iv + 1` update.
+        // LoadPtr(u8), StorePtr(s) / MemSet(s), and one `iv = iv + 1` update.
+        let scalar_byte_size = |ty: &IrType| -> Option<u16> {
+            match ty {
+                IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool => Some(1),
+                IrType::Int(IntType::U16 | IntType::I16) => Some(2),
+                IrType::Int(IntType::U32 | IntType::I32) => Some(4),
+                _ => None,
+            }
+        };
         let body_bb = &func.blocks[body_idx];
         let mut has_disallowed = false;
         let mut store_locals: Vec<(usize, SlotId, ValueId)> = Vec::new();
-        let mut store_ptrs: Vec<(usize, ValueId, ValueId)> = Vec::new();
+        let mut store_ptrs: Vec<(usize, ValueId, ValueId, u16)> = Vec::new();
+        let mut mem_sets: Vec<(usize, ValueId, ValueId, u16)> = Vec::new();
         let mut load_ptrs: Vec<usize> = Vec::new();
         let mut body_inst_by_dst: HashMap<ValueId, (usize, IrInst)> = HashMap::new();
 
@@ -942,7 +951,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 | IrInst::UnOp { .. }
                 | IrInst::BinOp { .. } => {}
                 IrInst::IndexAddr { elem_size, len, .. } => {
-                    if *elem_size != 1 || (!is_release && *len > 0 && trip_count > *len as i64) {
+                    if *elem_size == 0 || (!is_release && *len > 0 && trip_count > *len as i64) {
                         has_disallowed = true;
                         break;
                     }
@@ -976,13 +985,14 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     ty,
                     volatile,
                 } => {
-                    if *volatile
-                        || !matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool)
-                    {
+                    let Some(sz) = (!*volatile).then(|| scalar_byte_size(ty)).flatten() else {
                         has_disallowed = true;
                         break;
-                    }
-                    store_ptrs.push((ii, *addr, *val));
+                    };
+                    store_ptrs.push((ii, *addr, *val, sz));
+                }
+                IrInst::MemSet { dst_addr, val, len } => {
+                    mem_sets.push((ii, *dst_addr, *val, *len));
                 }
                 _ => {
                     has_disallowed = true;
@@ -992,10 +1002,11 @@ pub fn lower_memset_memcpy_loops_with_globals(
         }
         if has_disallowed
             || store_locals.len() != 1
-            || store_ptrs.is_empty()
+            || (store_ptrs.is_empty() && mem_sets.is_empty())
             || load_ptrs.len() > 1
-            || (!load_ptrs.is_empty() && store_ptrs.len() != 1)
-            || store_ptrs.len() > 4
+            || (!load_ptrs.is_empty()
+                && (!mem_sets.is_empty() || store_ptrs.len() != 1 || store_ptrs[0].3 != 1))
+            || store_ptrs.len() + mem_sets.len() > 32
         {
             continue;
         }
@@ -1035,6 +1046,36 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 cur = *val;
             }
             is_iv_load(cur)
+        };
+
+        let extract_strided_indexed_base = |mut addr_v: ValueId| -> Option<(ValueId, u16, u16)> {
+            let mut field_off = 0u16;
+            for _ in 0..8 {
+                match body_inst_by_dst.get(&addr_v) {
+                    Some((
+                        _,
+                        IrInst::FieldAddr {
+                            base, byte_offset, ..
+                        },
+                    )) => {
+                        field_off = field_off.checked_add(*byte_offset)?;
+                        addr_v = *base;
+                    }
+                    Some((
+                        _,
+                        IrInst::IndexAddr {
+                            base,
+                            index,
+                            elem_size,
+                            ..
+                        },
+                    )) if *elem_size >= 1 && is_iv_index(*index) => {
+                        return Some((*base, *elem_size, field_off));
+                    }
+                    _ => return None,
+                }
+            }
+            None
         };
 
         let extract_byte_indexed_base = |addr_v: ValueId| -> Option<(ValueId, Option<ValueId>)> {
@@ -1180,13 +1221,14 @@ pub fn lower_memset_memcpy_loops_with_globals(
             Set {
                 dst_base: ValueId,
                 dst_extra_off: Option<ValueId>,
-                val: ValueId,
+                val: Option<ValueId>,
+                len: u16,
             },
         }
         let mut bulk_items: Vec<BulkKind> = Vec::new();
         let mut all_ok = true;
         if store_ptrs.len() == 1 && !load_ptrs.is_empty() {
-            let (_, dst_elem, store_val) = store_ptrs[0];
+            let (_, dst_elem, store_val, _) = store_ptrs[0];
             if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
                 && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
                 && dst_extra_off
@@ -1216,22 +1258,147 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 all_ok = false;
             }
         } else if load_ptrs.is_empty() {
-            for &(_, dst_elem, store_val) in &store_ptrs {
-                if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
-                    && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
-                    && dst_extra_off.is_none_or(|k| {
-                        can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
-                    })
-                    && can_materialize_in_header(store_val, &mat_ctx, &mut needed_body_insts)
+            let is_plain_byte_set = mem_sets.is_empty()
+                && store_ptrs.len() <= 4
+                && store_ptrs.iter().all(|&(_, dst_elem, _, sz)| {
+                    sz == 1 && extract_byte_indexed_base(dst_elem).is_some()
+                });
+            if is_plain_byte_set {
+                for &(_, dst_elem, store_val, _) in &store_ptrs {
+                    if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
+                        && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
+                        && dst_extra_off.is_none_or(|k| {
+                            can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
+                        })
+                        && can_materialize_in_header(store_val, &mat_ctx, &mut needed_body_insts)
+                    {
+                        bulk_items.push(BulkKind::Set {
+                            dst_base,
+                            dst_extra_off,
+                            val: Some(store_val),
+                            len: trip_count as u16,
+                        });
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            } else if store_ptrs.is_empty() && mem_sets.len() <= 4 {
+                // #588: Whole-element fill loop (`for i in 0..N { arr[i] = T { .. }; }`),
+                // where each iteration emits `MemSet(IndexAddr(arr, i, elem_sz), fill_val, elem_sz)`.
+                for &(_, dst_elem, fill_val, fill_len) in &mem_sets {
+                    if let Some((arr_base, elem_size, 0)) = extract_strided_indexed_base(dst_elem)
+                        && fill_len == elem_size
+                        && let Some(total_len) = (trip_count as u32)
+                            .checked_mul(elem_size as u32)
+                            .and_then(|v| u16::try_from(v).ok())
+                        && total_len >= 2
+                        && can_materialize_in_header(arr_base, &mat_ctx, &mut needed_body_insts)
+                        && can_materialize_in_header(fill_val, &mat_ctx, &mut needed_body_insts)
+                    {
+                        bulk_items.push(BulkKind::Set {
+                            dst_base: arr_base,
+                            dst_extra_off: None,
+                            val: Some(fill_val),
+                            len: total_len,
+                        });
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                // #588: Full-element zeroing loop via per-field zero stores (and/or partial zero
+                // MemSets) covering all bytes `[0..elem_size]` of `IndexAddr(arr, i, elem_size)`.
+                let mut target: Option<(ValueId, u16)> = None;
+                let mut covered: Vec<bool> = Vec::new();
+                for &(_, dst_elem, store_val, sz) in &store_ptrs {
+                    if consts.get(&store_val) != Some(&0) {
+                        all_ok = false;
+                        break;
+                    }
+                    let Some((arr_base, elem_size, field_off)) =
+                        extract_strided_indexed_base(dst_elem)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    if !(2..=256).contains(&elem_size) {
+                        all_ok = false;
+                        break;
+                    }
+                    if let Some((tb, ts)) = target {
+                        if tb != arr_base || ts != elem_size {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        target = Some((arr_base, elem_size));
+                        covered = vec![false; elem_size as usize];
+                    }
+                    let start = field_off as usize;
+                    let end = start + sz as usize;
+                    if end > covered.len() {
+                        all_ok = false;
+                        break;
+                    }
+                    for b in &mut covered[start..end] {
+                        *b = true;
+                    }
+                }
+                if all_ok {
+                    for &(_, dst_elem, fill_val, fill_len) in &mem_sets {
+                        if consts.get(&fill_val) != Some(&0) {
+                            all_ok = false;
+                            break;
+                        }
+                        let Some((arr_base, elem_size, field_off)) =
+                            extract_strided_indexed_base(dst_elem)
+                        else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !(2..=256).contains(&elem_size) {
+                            all_ok = false;
+                            break;
+                        }
+                        if let Some((tb, ts)) = target {
+                            if tb != arr_base || ts != elem_size {
+                                all_ok = false;
+                                break;
+                            }
+                        } else {
+                            target = Some((arr_base, elem_size));
+                            covered = vec![false; elem_size as usize];
+                        }
+                        let start = field_off as usize;
+                        let end = start + fill_len as usize;
+                        if end > covered.len() {
+                            all_ok = false;
+                            break;
+                        }
+                        for b in &mut covered[start..end] {
+                            *b = true;
+                        }
+                    }
+                }
+                if all_ok
+                    && let Some((arr_base, elem_size)) = target
+                    && covered.iter().all(|&b| b)
+                    && let Some(total_len) = (trip_count as u32)
+                        .checked_mul(elem_size as u32)
+                        .and_then(|v| u16::try_from(v).ok())
+                    && total_len >= 2
+                    && can_materialize_in_header(arr_base, &mat_ctx, &mut needed_body_insts)
                 {
                     bulk_items.push(BulkKind::Set {
-                        dst_base,
-                        dst_extra_off,
-                        val: store_val,
+                        dst_base: arr_base,
+                        dst_extra_off: None,
+                        val: None,
+                        len: total_len,
                     });
                 } else {
                     all_ok = false;
-                    break;
                 }
             }
         } else {
@@ -1310,11 +1477,26 @@ pub fn lower_memset_memcpy_loops_with_globals(
                         len: trip_count as u16,
                     }
                 }
-                BulkKind::Set { val, .. } => IrInst::MemSet {
-                    dst_addr: eff_dst_base,
-                    val,
-                    len: trip_count as u16,
-                },
+                BulkKind::Set { val, len, .. } => {
+                    let fill_val = match val {
+                        Some(v) => v,
+                        None => {
+                            let z_v = func.next_val;
+                            func.next_val += 1;
+                            new_hdr_insts.push(IrInst::ConstInt {
+                                dst: z_v,
+                                ty: IrType::Int(IntType::U8),
+                                val: 0,
+                            });
+                            z_v
+                        }
+                    };
+                    IrInst::MemSet {
+                        dst_addr: eff_dst_base,
+                        val: fill_val,
+                        len,
+                    }
+                }
             };
             new_hdr_insts.push(bulk_inst);
         }

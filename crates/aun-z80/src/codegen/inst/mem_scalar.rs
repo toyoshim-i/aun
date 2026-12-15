@@ -1072,23 +1072,14 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A))
                             .unwrap();
                     }
-                } else if *len < 12 {
-                    load_dst_hl(self);
-                    self.emit_load_a_from(*val);
-                    let cnt = (*len & 0xFF) as u8;
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&cnt)).unwrap();
-                    let lp = self.fresh_label("memset");
-                    self.asm
-                        .emit_item(crate::lir::LirItem::Label(lp.to_string()))
-                        .unwrap();
-                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
-                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
-                    emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
-                    self.val_in_reg
-                        .retain(|_, &mut vr| !RegMask::B.intersects(vr.mask()));
-                } else if self.use_memzero_helper && self.const_vals.get(val) == Some(&0) {
-                    // OptGoal::Size with multiple zero-fill sites (#161): call shared resident
-                    // `__aun_memzero8` (8 B/site for len 12..=256) or `__aun_memzero` (9 B/site).
+                } else if self.use_memzero_helper
+                    && self.const_vals.get(val) == Some(&0)
+                    && (*len >= 12 || (*len >= 4 && !self.fa.reg_alloc.uses_c()))
+                {
+                    // OptGoal::Size with shared resident zero-fill helper (#161, #588):
+                    // `__aun_memzero8` (5 B after `HL` load for len 4..=256; for len < 12 only
+                    // when `C` is not live since `regalloc` treats short MemSet as clobbering `B`
+                    // + `DE` only) or `__aun_memzero` (6 B after `HL` load for len > 256).
                     if let Some(&(addr, is_u)) = self.const_addrs.get(dst_addr) {
                         let dst_imm = self.fmt_addr_imm(addr, is_u);
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&dst_imm)).unwrap();
@@ -1107,7 +1098,21 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Call, b::symbol("__aun_memzero".to_string())).unwrap();
                     }
                     self.val_in_reg
-                        .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
+                        .retain(|_, &mut vr| !RegMask::BC.union(RegMask::DE).intersects(vr.mask()));
+                } else if *len < 12 {
+                    load_dst_hl(self);
+                    self.emit_load_a_from(*val);
+                    let cnt = (*len & 0xFF) as u8;
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&cnt)).unwrap();
+                    let lp = self.fresh_label("memset");
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(lp.to_string()))
+                        .unwrap();
+                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !RegMask::B.intersects(vr.mask()));
                 } else {
                     if let Some(&(addr, is_u)) = self.const_addrs.get(dst_addr) {
                         let dst_imm = self.fmt_addr_imm(addr, is_u);

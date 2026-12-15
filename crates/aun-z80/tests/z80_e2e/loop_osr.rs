@@ -1778,3 +1778,155 @@ fn z80_e2e_issue48_countdown_early_exit_iv_rewrite() {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue588_zero_struct_array_loop_and_ptr_reset() {
+    // Reproduces #588:
+    // 1. `for i in 0..10 { S5B_TELE_BUF[i] = S5bTeleSlot { .. }; }` (6B struct) -> single `__aun_memzero8` (60B).
+    // 2. `for i in 0..8 { SMALL_BUF[i].a = 0; SMALL_BUF[i].b = 0; }` (3B struct) -> single `__aun_memzero8` (24B).
+    // 3. `*sl = S5bTeleSlot { .. }` and explicit all-zero literal -> compact `__aun_memzero8` (6B), no temp copy.
+    let src = r#"
+struct S5bTeleSlot {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+}
+
+struct SmallSlot {
+    a: u8,
+    b: u16,
+}
+
+static mut G_GUARD_BEFORE: u8 = 0xA5;
+static mut S5B_TELE_BUF: [S5bTeleSlot; 10] = [S5bTeleSlot { .. }; 10];
+static mut G_GUARD_MID: u8 = 0x5A;
+static mut SMALL_BUF: [SmallSlot; 8] = [SmallSlot { .. }; 8];
+static mut G_GUARD_AFTER: u8 = 0x3C;
+
+#[inline(never)]
+pub fn clear_tele_buf() {
+    for i in 0u8..10u8 {
+        S5B_TELE_BUF[i] = S5bTeleSlot { .. };
+    }
+}
+
+#[inline(never)]
+pub fn clear_small_buf() {
+    for i in 0u8..8u8 {
+        SMALL_BUF[i].a = 0u8;
+        SMALL_BUF[i].b = 0u16;
+    }
+}
+
+#[inline(never)]
+pub fn reset_slot_default(sl: &mut S5bTeleSlot) {
+    *sl = S5bTeleSlot { .. };
+}
+
+#[inline(never)]
+pub fn reset_slot_explicit(sl: &mut S5bTeleSlot) {
+    *sl = S5bTeleSlot { a: 0u8, b: 0u8, c: 0u8, d: 0u8, e: 0u8, f: 0u8 };
+}
+
+pub fn main() -> u8 {
+    G_GUARD_BEFORE = 0xA5u8;
+    G_GUARD_MID = 0x5Au8;
+    G_GUARD_AFTER = 0x3Cu8;
+
+    for i in 0u8..10u8 {
+        S5B_TELE_BUF[i].a = i +% 1u8;
+        S5B_TELE_BUF[i].f = 0xFFu8;
+    }
+    for i in 0u8..8u8 {
+        SMALL_BUF[i].a = 0x77u8;
+        SMALL_BUF[i].b = 0xBEEFu16;
+    }
+
+    clear_tele_buf();
+    clear_small_buf();
+
+    if G_GUARD_BEFORE != 0xA5u8 || G_GUARD_MID != 0x5Au8 || G_GUARD_AFTER != 0x3Cu8 {
+        return 1u8;
+    }
+    for i in 0u8..10u8 {
+        if S5B_TELE_BUF[i].a != 0u8 || S5B_TELE_BUF[i].f != 0u8 {
+            return 2u8;
+        }
+    }
+    for i in 0u8..8u8 {
+        if SMALL_BUF[i].a != 0u8 || SMALL_BUF[i].b != 0u16 {
+            return 3u8;
+        }
+    }
+
+    S5B_TELE_BUF[3u8] = S5bTeleSlot { a: 1u8, b: 2u8, c: 3u8, d: 4u8, e: 5u8, f: 6u8 };
+    reset_slot_default(&mut S5B_TELE_BUF[3u8]);
+    if S5B_TELE_BUF[3u8].a != 0u8 || S5B_TELE_BUF[3u8].d != 0u8 || S5B_TELE_BUF[3u8].f != 0u8 {
+        return 4u8;
+    }
+
+    S5B_TELE_BUF[7u8] = S5bTeleSlot { a: 9u8, b: 8u8, c: 7u8, d: 6u8, e: 5u8, f: 4u8 };
+    reset_slot_explicit(&mut S5B_TELE_BUF[7u8]);
+    if S5B_TELE_BUF[7u8].a != 0u8 || S5B_TELE_BUF[7u8].c != 0u8 || S5B_TELE_BUF[7u8].f != 0u8 {
+        return 5u8;
+    }
+
+    0u8
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #588");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let cfg = aun_ir::opt::OptConfig::z80();
+    aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+    aun_ir::verify::verify_program(&prog).expect("verify #588");
+
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #588");
+
+    let extract = |fn_name: &str| -> String {
+        let label = format!("{fn_name}:");
+        let prefix = format!("{fn_name}_");
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != label)
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.ends_with(':') || t.starts_with(&prefix)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (fn_name, expected_cnt) in [
+        ("clear_tele_buf", "0x3B"),
+        ("clear_small_buf", "0x17"),
+        ("reset_slot_default", "0x05"),
+        ("reset_slot_explicit", "0x05"),
+    ] {
+        let body = extract(fn_name);
+        assert!(
+            body.contains("call __aun_memzero8") || body.contains("jp __aun_memzero8"),
+            "issue #588: {fn_name} should use __aun_memzero8:\n{body}"
+        );
+        assert!(
+            body.contains(&format!("ld a, {expected_cnt}")),
+            "issue #588: {fn_name} should pass count {expected_cnt} to __aun_memzero8:\n{body}"
+        );
+        assert!(
+            !body.contains("djnz"),
+            "issue #588: {fn_name} should not keep a loop:\n{body}"
+        );
+    }
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #588 Z80 runtime failed at check {}", cpu.a);
+}

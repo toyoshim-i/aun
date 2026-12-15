@@ -1103,11 +1103,18 @@ impl<'a> FnLowerer<'a> {
                         .error("cannot assign to immutable place", *span);
                     return;
                 }
+                let is_all_zero_const_struct = matches!(target_ty, IrType::Struct(_))
+                    && matches!(value.kind, ExprKind::StructLit { .. })
+                    && self
+                        .checker
+                        .eval_const_bytes(value, &target_ty)
+                        .is_some_and(|b| b.iter().all(|&x| x == 0));
                 if !is_volatile
                     && *op == AssignOp::Assign
                     && (matches!(target_ty, IrType::Bcd { .. })
                         || (matches!(value.kind, ExprKind::ArrayRepeat { .. })
                             && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar()))
+                        || is_all_zero_const_struct
                         || (matches!(
                             &value.kind,
                             ExprKind::StructLit { fields, .. }

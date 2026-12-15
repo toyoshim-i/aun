@@ -463,7 +463,7 @@ fn rotate_and_convert_counted_loop_to_countdown() {
                     IrInst::ConstInt {
                         dst: 8,
                         ty: u16t.clone(),
-                        val: 0,
+                        val: 0x1234,
                     },
                     IrInst::StorePtr {
                         addr: 7,

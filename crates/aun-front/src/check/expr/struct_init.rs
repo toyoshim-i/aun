@@ -807,10 +807,14 @@ impl<'a> FnLowerer<'a> {
                         }
                         let run_len = pos - run_start;
                         let run_zeros = zero_mask[run_start..pos].iter().filter(|&&z| z).count();
+                        let all_zero_run = run_zeros == run_len;
                         let use_compact_zero = match rest {
-                            StructLitRest::Default => run_len >= 6 && run_zeros >= 4,
+                            StructLitRest::Default => {
+                                (all_zero_run && run_len >= 4) || (run_len >= 6 && run_zeros >= 4)
+                            }
                             StructLitRest::None => {
-                                run_len >= 8 && run_zeros >= 6 && run_zeros * 2 >= run_len
+                                (all_zero_run && run_len >= 4)
+                                    || (run_len >= 8 && run_zeros >= 6 && run_zeros * 2 >= run_len)
                             }
                             StructLitRest::Base(_) => false,
                         };
