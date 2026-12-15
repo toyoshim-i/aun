@@ -24,11 +24,11 @@ fn reg_bit(r: &str) -> Option<u8> {
     }
 }
 
-fn reg_mask(r: &str) -> u16 {
+pub(crate) fn reg_mask(r: &str) -> u16 {
     reg_bit(r).map_or(0, |b| 1u16 << b)
 }
 
-fn all_mentioned_mask(text: &str) -> u16 {
+pub(crate) fn all_mentioned_mask(text: &str) -> u16 {
     let mut m = 0u16;
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -55,7 +55,7 @@ fn all_mentioned_mask(text: &str) -> u16 {
     m
 }
 
-fn split_insn(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_insn(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     if t.is_empty() || t.starts_with("//") || t.starts_with('.') || t.ends_with(':') {
         return None;
@@ -140,7 +140,7 @@ fn is_cond_branch_mn(mn: &str) -> bool {
 }
 
 /// Computes `(uses_mask, defs_mask)` for a single instruction (conservative for IT/unknown).
-fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
+pub(crate) fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
     let Some((mn, ops)) = split_insn(line) else {
         return (0, 0);
     };
@@ -257,7 +257,11 @@ fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
 
 /// Computes `(live_before, live_after)` register bitmasks (`r0..r12`) for every line in
 /// `lines[fn_start..fn_end]` using exact CFG backward dataflow analysis.
-fn compute_fn_liveness(lines: &[String], fn_start: usize, fn_end: usize) -> (Vec<u16>, Vec<u16>) {
+pub(crate) fn compute_fn_liveness(
+    lines: &[String],
+    fn_start: usize,
+    fn_end: usize,
+) -> (Vec<u16>, Vec<u16>) {
     let len = fn_end - fn_start;
     if len == 0 {
         return (Vec::new(), Vec::new());
@@ -475,6 +479,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             demote_short_loop_cs_temps_cfg(&mut flat, start, end);
             hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
         }
+        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, start, end);
         start = end;
     }
     let mut out = String::with_capacity(asm.len());

@@ -1986,3 +1986,74 @@ fn rp2350_e2e_issue618_signed_fixed_const_mul_add_fuses_to_smmla() {
     assert_eq!(vm.read32(0x2004_0210) as i32, m_live);
     assert_eq!(vm.read32(0x2004_0214) as i32, m_live.wrapping_add(4321));
 }
+
+#[test]
+fn arm_e2e_issue628_fold_asr_into_ssat_in_filter_loop() {
+    let src = r#"
+        target test : arm(cortex_m33) {
+            space Flash : code        @ 0x10000000..0x1003FFFF;
+            space Ram   : ram         @ 0x20000000..0x2007FFFF;
+            space Frame : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                 @ 0x20080800..0x20080FFF;
+        }
+
+        static mut BUF: [i16; 8] @ 0x20040000;
+        static mut GAIN: i32 @ 0x20040020;
+
+        #[inline(never)]
+        fn filter_svf(buf: &mut [i16; 8], g: i32) {
+            let mut st: i32 = 0i32;
+            for i in 0u32..8u32 {
+                let x: i32 = (buf[i] as i32) << 8i32;
+                let y: i32 = st +% (((x -% st) *% g) >> 8i32);
+                st = y;
+                buf[i] = (y >> 8i32) as| i16;
+            }
+        }
+
+        pub fn main() {
+            BUF[0] = -32767i16 -% 1i16;
+            BUF[1] = -20000i16;
+            BUF[2] = -1i16;
+            BUF[3] = 0i16;
+            BUF[4] = 1i16;
+            BUF[5] = 20000i16;
+            BUF[6] = 32767i16;
+            BUF[7] = -12345i16;
+            GAIN = 512i32;
+            filter_svf(&mut BUF, GAIN);
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #628");
+    let out = aun_arm::compile_arm(&prog, CompileOptions::release()).expect("arm #628");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("filter_svf").expect("filter_svf");
+    let body = &asm[fn_start..];
+    let fn_end = body[1..].find("// fn ").map_or(body.len(), |i| i + 1);
+    let fn_asm = &body[..fn_end];
+    assert!(
+        fn_asm.contains("ssat ") && fn_asm.contains(", asr #8"),
+        "issue #628: expected `asr #8` folded into `ssat`:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let init: [i16; 8] = [-32768, -20000, -1, 0, 1, 20000, 32767, -12345];
+    let g = 512i32;
+    let mut st = 0i32;
+    for (i, &sample) in init.iter().enumerate() {
+        let x = i32::from(sample) << 8;
+        let y = st.wrapping_add(x.wrapping_sub(st).wrapping_mul(g) >> 8);
+        st = y;
+        let exp = (y >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        assert_eq!(
+            vm.read16(0x2004_0000 + (i as u32) * 2) as i16,
+            exp,
+            "sample {i} mismatch"
+        );
+    }
+}
