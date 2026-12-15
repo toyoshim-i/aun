@@ -244,3 +244,61 @@ fn z80_e2e_issue625_consecutive_bits_field_writes_no_dead_ix_store() {
     assert_eq!(cpu.ram[0xC110], 6);
     assert_eq!(cpu.ram[0xC111], 5 | 8 | (7 << 4));
 }
+
+#[test]
+fn z80_e2e_issue621_u8_table_lookup_reorders_ld_de_and_outlines() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        const T0: [u8; 7] = [3, 5, 7, 11, 13, 17, 19];
+        const T1: [u8; 7] = [2, 4, 6, 8, 10, 12, 14];
+        const T2: [u8; 7] = [1, 3, 5, 7, 9, 11, 13];
+        const T3: [u8; 7] = [10, 20, 30, 40, 50, 60, 70];
+        const T4: [u8; 7] = [9, 8, 7, 6, 5, 4, 3];
+
+        static mut IDX: [u8; 5] @ 0xC100;
+        static mut OUT: [u8; 5] @ 0xC110;
+
+        #[inline(never)]
+        fn lookup_all() {
+            OUT[0] = T0[IDX[0] as! u8 in 0..=6];
+            OUT[1] = T1[IDX[1] as! u8 in 0..=6];
+            OUT[2] = T2[IDX[2] as! u8 in 0..=6];
+            OUT[3] = T3[IDX[3] as! u8 in 0..=6];
+            OUT[4] = T4[IDX[4] as! u8 in 0..=6];
+        }
+
+        pub fn main() {
+            IDX[0] = 2u8;
+            IDX[1] = 3u8;
+            IDX[2] = 4u8;
+            IDX[3] = 5u8;
+            IDX[4] = 6u8;
+            lookup_all();
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #621");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #621");
+    let asm = &out.asm_listing;
+    assert!(
+        !asm.contains("ld l, a\n    ld h, 0x00\n    ld de,"),
+        "issue #621: ld de, SYM must precede ld l, a; ld h, 0x00:\n{asm}"
+    );
+    assert!(
+        asm.contains("__aun_out_"),
+        "issue #621: expected 5-byte u8 table lookup suffix to outline across 5 distinct tables in size mode:\n{asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(&cpu.ram[0xC110..0xC115], &[7, 8, 9, 60, 3]);
+}

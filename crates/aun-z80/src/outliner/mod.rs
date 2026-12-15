@@ -8,7 +8,7 @@
 mod inline_args;
 
 use crate::lir::{
-    ControlFlow, IndexReg, LirInst, LirItem, LirRegion, MemoryKind, Op8, Reg16, RegSet,
+    ControlFlow, IndexReg, LirInst, LirItem, LirRegion, MemoryKind, Op8, Reg8, Reg16, RegSet,
     StackEffect, SymExpr,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1224,10 +1224,57 @@ pub fn outline_lir_with_goal_and_annots(
             };
             let seq_bytes: usize = slice.iter().map(LirInst::byte_len).sum();
             let ends_with_call = matches!(slice.last(), Some(LirInst::Call { cond: None, .. }));
-            // Require >= 6 B for non-call helpers (saving >= 3 B/site to justify +27 T `call`/`ret`),
-            // while allowing 5 B tail-jumped call setups (`ld r, imm; call foo` -> `jp foo`, +10 T,
-            // saving 2 B/site) under `--opt=size` (#308, #582).
-            let min_seq_bytes = if size_mode && ends_with_call { 5 } else { 6 };
+            // #621: `u8`-indexed ROM/RAM table lookup suffixes exposed by moving `ld de, SYM`
+            // first: 5 B (`ld l, a; ld h, 0x00; add hl, de; ld r, (hl)`, saves 2 B/site) and
+            // 4 B address-only (`ld l, a; ld h, 0x00; add hl, de`, saves 1 B/site across >= 8 sites).
+            let is_u8_table_idx_5b = matches!(
+                slice.as_slice(),
+                [
+                    LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(Reg8::A),
+                    },
+                    LirInst::Ld8 {
+                        dst: Reg8::H,
+                        src: Op8::Imm(0),
+                    },
+                    LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    },
+                    LirInst::Ld8 {
+                        src: Op8::HlInd,
+                        ..
+                    },
+                ]
+            );
+            let is_u8_table_idx_4b = matches!(
+                slice.as_slice(),
+                [
+                    LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(Reg8::A),
+                    },
+                    LirInst::Ld8 {
+                        dst: Reg8::H,
+                        src: Op8::Imm(0),
+                    },
+                    LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    },
+                ]
+            );
+            // Require >= 6 B for generic non-call helpers (saving >= 3 B/site to justify +27 T
+            // `call`/`ret`), while allowing 5 B tail-jumped call setups (`#308`, `#582`) and
+            // `#621` `u8` table lookup suffixes under `--opt=size`.
+            let min_seq_bytes = if size_mode && is_u8_table_idx_4b {
+                4
+            } else if size_mode && (ends_with_call || is_u8_table_idx_5b) {
+                5
+            } else {
+                6
+            };
             if seq_bytes < min_seq_bytes {
                 continue;
             }
@@ -1238,7 +1285,13 @@ pub fn outline_lir_with_goal_and_annots(
             };
             let count = positions.len();
             let savings = (count * seq_bytes) as isize - (count * 3 + helper_bytes) as isize;
-            let min_savings = if seq_bytes < 10 { 3 } else { 2 };
+            let min_savings = if size_mode && is_u8_table_idx_5b {
+                2
+            } else if seq_bytes < 10 {
+                3
+            } else {
+                2
+            };
             if savings < min_savings {
                 continue;
             }

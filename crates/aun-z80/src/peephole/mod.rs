@@ -234,6 +234,7 @@ fn optimize_lines(
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
+    let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
     lines.into_vec()
 }
 

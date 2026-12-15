@@ -628,6 +628,93 @@ pub(super) fn eliminate_dead_indexed_stores(
     (out, changed)
 }
 
+/// #621: Canonicalize `u8`-indexed ROM/RAM table lookups so `ld de, SYM` precedes
+/// `ld l, r; ld h, 0x00; add hl, de` (when `r` is not `D`/`E`/`H`/`L`).
+/// Because `ld de, SYM` preserves `A`/`B`/`C`/`H`/`L` and flags, moving it first exposes an
+/// identical 5-byte `ld l, a; ld h, 0x00; add hl, de; ld a, (hl)` suffix across distinct tables
+/// for the Z80 outliner under `goal = "size"`.
+pub(super) fn reorder_u8_table_idx_de_first(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+    let mut in_asm = false;
+    let mut i = 0usize;
+    let n = lines.len();
+
+    while i < n {
+        match lines[i].annotations.region {
+            Some(LirRegion::AsmBegin) => in_asm = true,
+            Some(LirRegion::AsmEnd) => in_asm = false,
+            _ => {}
+        }
+        if !in_asm
+            && let Some(i1) = next_inst_idx(lines, &kinds, i + 1, n)
+            && let Some(i2) = next_inst_idx(lines, &kinds, i1 + 1, n)
+            && let Some(i3) = next_inst_idx(lines, &kinds, i2 + 1, n)
+        {
+            let idx_reg = match (inst_of(&lines[i]), inst_of(&lines[i1])) {
+                (
+                    Some(&LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(r),
+                    }),
+                    Some(&LirInst::Ld8 {
+                        dst: Reg8::H,
+                        src: Op8::Imm(0),
+                    }),
+                )
+                | (
+                    Some(&LirInst::Ld8 {
+                        dst: Reg8::H,
+                        src: Op8::Imm(0),
+                    }),
+                    Some(&LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(r),
+                    }),
+                ) if matches!(r, Reg8::A | Reg8::B | Reg8::C) => Some(r),
+                _ => None,
+            };
+            if let Some(r) = idx_reg
+                && matches!(
+                    inst_of(&lines[i2]),
+                    Some(LirInst::Ld16Imm { dst: Reg16::DE, .. })
+                )
+                && matches!(
+                    inst_of(&lines[i3]),
+                    Some(LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    })
+                )
+            {
+                // Preserve any non-barrier comments between i..=i3 before the reordered sequence.
+                for line in &lines[i..=i3] {
+                    if matches!(line.item, LirItem::Comment(_) | LirItem::Blank) {
+                        out.push(line.clone());
+                    }
+                }
+                out.push(lines[i2].clone());
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(r),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Imm(0),
+                }));
+                out.push(lines[i3].clone());
+                changed = true;
+                i = i3 + 1;
+                continue;
+            }
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +851,36 @@ s5b_tele_step:
         assert!(!changed_u);
         let got_u = out_u.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
         assert_eq!(got_u.matches("ld (ix + 4), a").count(), 2);
+    }
+
+    #[test]
+    fn issue621_reorders_ld_de_before_u8_table_idx_and_preserves_de_idx() {
+        let asm = "\
+lookup:
+    ld l, a
+    ld h, 0x00
+    ld de, TBL_A
+    add hl, de
+    ld a, (hl)
+    ret ; @live=a
+";
+        let lines =
+            LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out, changed) = reorder_u8_table_idx_de_first(&lines);
+        assert!(changed);
+        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got.contains(
+                "ld de, TBL_A\n    ld l, a\n    ld h, 0x00\n    add hl, de\n    ld a, (hl)"
+            ),
+            "issue #621: expected ld de, TBL_A reordered before ld l, a; ld h, 0x00:\n{got}"
+        );
+
+        // Soundness: if index is in `e`, `ld de, TBL_A` must NOT move before `ld l, e`.
+        let e_idx = asm.replace("ld l, a", "ld l, e");
+        let lines_e =
+            LirLine::parse_legacy_lines(&e_idx.lines().map(str::to_string).collect::<Vec<_>>());
+        let (_, changed_e) = reorder_u8_table_idx_de_first(&lines_e);
+        assert!(!changed_e);
     }
 }
