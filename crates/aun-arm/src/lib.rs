@@ -23,6 +23,7 @@ mod peephole_cfg;
 mod peephole_cfg_ext;
 mod peephole_dsp;
 mod peephole_post;
+mod schedule;
 
 pub use asm::{ArmAssembled, assemble_arm};
 pub use codegen::{ArmOutput, CompileOptions, compile_arm};

@@ -644,7 +644,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     } else {
         sat3
     };
-    crate::peephole_post::post_dsp_cleanups(&final_dsp)
+    let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
+    crate::schedule::schedule_cortex_m33_loops(&post)
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {

@@ -192,6 +192,31 @@ fn arm_e2e_issue631_dual_recurrence_sdm_zero_r9_spills_and_zero_movs() {
         insn_count <= 25,
         "issue #631: expected <= 25 instructions for 2-tick inner loop, got {insn_count}:\n{inner_loop}"
     );
+    // Issue #632: verify no back-to-back producer -> shift>=4/asr stall pairs remain.
+    let loop_insns: Vec<&str> = inner_loop
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.ends_with(':'))
+        .collect();
+    for pair in loop_insns.windows(2) {
+        let prev_dst = pair[0]
+            .split_once(' ')
+            .and_then(|(_, ops)| ops.split(',').next())
+            .map(str::trim)
+            .unwrap_or("");
+        let has_heavy_shift = pair[1].contains("lsl #16") || pair[1].contains("asr #16");
+        if has_heavy_shift && !prev_dst.is_empty() {
+            let rhs_uses = pair[1].split_once(',').map(|(_, r)| r).unwrap_or("");
+            assert!(
+                !rhs_uses
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w == prev_dst),
+                "issue #632: back-to-back RP2350 shift>=4 stall between `{}` and `{}`:\n{inner_loop}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 
     // Execute on ThumbVm and verify all 800 OUT words and 4 ST words bit-for-bit.
     let mut vm = ThumbVm::new();
@@ -219,4 +244,95 @@ fn arm_e2e_issue631_dual_recurrence_sdm_zero_r9_spills_and_zero_movs() {
         let got = vm.read32(0x2001_0E00 + (i as u32) * 4) as i32;
         assert_eq!(got, exp, "ST[{i}] mismatch (got {got}, exp {exp})");
     }
+}
+
+#[test]
+fn arm_e2e_issue632_single_channel_sdm_fills_usat_to_lsl16_shadow() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut OUT1: [u16; 48] @ 0x20010200;
+        static mut ST1: [i32; 2] @ 0x20010300;
+
+        #[space(SramCode)]
+        #[hot]
+        #[inline(never)]
+        fn sdm_1ch(x: i32, dst: &mut [u16; 48], st: &mut [i32; 2]) {
+            let mut e1: i32 = st[0u32];
+            let mut e2: i32 = st[1u32];
+            for i in 0u32..48u32 {
+                let u: i32 = x +% (e1 << 1i32) -% e2;
+                let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+                e2 = e1;
+                e1 = u -% (q << 16i32);
+                dst[i] = q as u16;
+            }
+            st[0u32] = e1;
+            st[1u32] = e2;
+        }
+
+        pub fn main() {
+            ST1[0u32] = 10000i32;
+            ST1[1u32] = -5000i32;
+            sdm_1ch((62i32 << 16i32) +% 900000i32, &mut OUT1, &mut ST1);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #632 1ch");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #632 1ch");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("// fn sdm_1ch").expect("sdm_1ch in listing");
+    let fn_body = &asm[fn_start..];
+    let fn_end = fn_body[1..]
+        .find("// fn ")
+        .map(|o| o + 1)
+        .unwrap_or(fn_body.len());
+    let sdm_asm = &fn_body[..fn_end];
+
+    let insns: Vec<&str> = sdm_asm
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty() && !l.ends_with(':') && !l.starts_with("//") && !l.starts_with('.')
+        })
+        .collect();
+    let usat_idx = insns
+        .iter()
+        .position(|l| l.starts_with("usat "))
+        .expect("expected usat in sdm_1ch");
+    let usat_dst = insns[usat_idx]
+        .split_once(' ')
+        .and_then(|(_, ops)| ops.split(',').next())
+        .map(str::trim)
+        .unwrap();
+    let next = insns[usat_idx + 1];
+    assert!(
+        !(next.contains("lsl #16") && next.contains(usat_dst)),
+        "issue #632: `usat {usat_dst}` must not be immediately followed by `{next}`:\n{sdm_asm}"
+    );
+
+    // Execute on ThumbVm and verify all 48 outputs and final states bit-for-bit.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let x = (62i32 << 16).wrapping_add(900000);
+    let mut e1 = 10000i32;
+    let mut e2 = -5000i32;
+    for i in 0..48u32 {
+        let u = x.wrapping_add(e1.wrapping_shl(1)).wrapping_sub(e2);
+        let q = (u >> 16).clamp(0, 127);
+        e2 = e1;
+        e1 = u.wrapping_sub(q.wrapping_shl(16));
+        let got = vm.read16(0x2001_0200 + i * 2);
+        assert_eq!(got, q as u16, "OUT1[{i}] mismatch");
+    }
+    assert_eq!(vm.read32(0x2001_0300) as i32, e1, "ST1[0] mismatch");
+    assert_eq!(vm.read32(0x2001_0304) as i32, e2, "ST1[1] mismatch");
 }
