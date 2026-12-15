@@ -1010,36 +1010,106 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
                 && !inst.dst().is_some_and(|d| drop_vals.contains(&d))
         });
 
-        // Rewrite guarded reads `k` inside conditional body blocks as `(excl_bound as u8) - rem`.
-        guarded_loads_in_body.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        // Rewrite guarded reads `k` inside conditional body blocks as `(excl_bound as u8) - rem`,
+        // CSE-ing duplicate reads within the same call-free span of a basic block (#605).
+        guarded_loads_in_body.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut unique_loads: Vec<(usize, usize, ValueId)> =
+            Vec::with_capacity(guarded_loads_in_body.len());
+        let mut dup_loads: Vec<(usize, usize)> = Vec::new();
+        let mut rev_iv_remap: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut cur_bb_rev: Option<(usize, usize, ValueId)> = None;
         for (bi, ii, old_dst) in guarded_loads_in_body {
-            let v_rem = alloc_val();
-            let v_excl = alloc_val();
-            func.blocks[bi].insts[ii] = IrInst::LoadLocal {
-                dst: v_rem,
-                slot: iv_slot,
-                ty: u8t.clone(),
+            let can_reuse = if let Some((pbi, pii, pdst)) = cur_bb_rev
+                && pbi == bi
+            {
+                let has_call_between = func.blocks[bi].insts[pii + 1..ii].iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::Call { .. }
+                            | IrInst::ExternCall { .. }
+                            | IrInst::CallIndirect { .. }
+                            | IrInst::InlineAsm { .. }
+                    )
+                });
+                if !has_call_between { Some(pdst) } else { None }
+            } else {
+                None
             };
-            func.blocks[bi].insts.insert(
-                ii + 1,
-                IrInst::ConstInt {
-                    dst: v_excl,
-                    ty: u8t.clone(),
-                    val: excl_bound,
-                },
-            );
-            func.blocks[bi].insts.insert(
-                ii + 2,
-                IrInst::BinOp {
-                    dst: old_dst,
-                    op: IrBinOp::Sub,
-                    mode: ArithMode::Wrapping,
-                    ty: u8t.clone(),
-                    lhs: v_excl,
-                    rhs: v_rem,
-                    site_id: 0,
-                },
-            );
+            if let Some(pdst) = can_reuse {
+                rev_iv_remap.insert(old_dst, pdst);
+                dup_loads.push((bi, ii));
+            } else {
+                unique_loads.push((bi, ii, old_dst));
+                cur_bb_rev = Some((bi, ii, old_dst));
+            }
+        }
+        enum RevIvAction {
+            Expand(ValueId),
+            Drop,
+        }
+        let mut actions: Vec<(usize, usize, RevIvAction)> =
+            Vec::with_capacity(unique_loads.len() + dup_loads.len());
+        for (bi, ii, old_dst) in unique_loads {
+            actions.push((bi, ii, RevIvAction::Expand(old_dst)));
+        }
+        for (bi, ii) in dup_loads {
+            actions.push((bi, ii, RevIvAction::Drop));
+        }
+        actions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (bi, ii, action) in actions {
+            match action {
+                RevIvAction::Drop => {
+                    func.blocks[bi].insts.remove(ii);
+                }
+                RevIvAction::Expand(old_dst) => {
+                    let v_rem = alloc_val();
+                    let v_excl = alloc_val();
+                    func.blocks[bi].insts[ii] = IrInst::LoadLocal {
+                        dst: v_rem,
+                        slot: iv_slot,
+                        ty: u8t.clone(),
+                    };
+                    func.blocks[bi].insts.insert(
+                        ii + 1,
+                        IrInst::ConstInt {
+                            dst: v_excl,
+                            ty: u8t.clone(),
+                            val: excl_bound,
+                        },
+                    );
+                    func.blocks[bi].insts.insert(
+                        ii + 2,
+                        IrInst::BinOp {
+                            dst: old_dst,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: v_excl,
+                            rhs: v_rem,
+                            site_id: 0,
+                        },
+                    );
+                }
+            }
+        }
+        if !rev_iv_remap.is_empty() {
+            for bb in &mut func.blocks {
+                for inst in &mut bb.insts {
+                    inst.for_each_use_mut(|v| {
+                        if let Some(&nv) = rev_iv_remap.get(v) {
+                            *v = nv;
+                        }
+                    });
+                }
+                match &mut bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        if let Some(&nv) = rev_iv_remap.get(v) {
+                            *v = nv;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         let c_load = alloc_val();

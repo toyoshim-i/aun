@@ -556,18 +556,19 @@ pub(super) fn is_dead_at(
                                 cur += 1;
                                 continue;
                             }
-                            if rem_flags == FlagSet::NONE {
-                                // If explicit `uses` excludes `rem_regs`, the callee does not read them;
-                                // continue past the call so even if the callee preserves them, we prove
-                                // they are still overwritten/dead after return.
-                                if let Some(ref uses) = lines[cur].annotations.uses {
-                                    let uses_set = uses
-                                        .iter()
-                                        .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                                    if !uses_set.intersects(rem_regs) {
-                                        cur += 1;
-                                        continue;
+                            // Aun ABI calls (annotated with `@uses=...`) never take CPU flags as
+                            // inputs and may clobber flags, so flags are dead at the call site.
+                            if let Some(ref uses) = lines[cur].annotations.uses {
+                                rem_flags = FlagSet::NONE;
+                                let uses_set = uses
+                                    .iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                if !uses_set.intersects(rem_regs) {
+                                    if rem_regs == RegSet::NONE {
+                                        break;
                                     }
+                                    cur += 1;
+                                    continue;
                                 }
                             }
                             return false;

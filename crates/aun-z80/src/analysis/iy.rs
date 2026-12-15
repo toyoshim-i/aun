@@ -588,14 +588,36 @@ pub(super) fn detect_iy_stepped_slot(
     ix_slots: &HashSet<SlotId>,
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
-) -> Option<(SlotId, Vec<SlotId>)> {
+) -> Option<(SlotId, Vec<SlotId>, bool)> {
     if func.blocks.len() < 2 {
         return None;
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
     let mut in_loop: HashSet<BlockId> = HashSet::new();
+    let mut in_call_loop: HashSet<BlockId> = HashSet::new();
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     for lp in cfg.natural_loops() {
         in_loop.extend(lp.body.iter().copied());
+        let has_call = lp.body.iter().any(|bid| {
+            id_to_idx.get(bid).is_some_and(|&bi| {
+                func.blocks[bi].insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::Call { .. }
+                            | IrInst::ExternCall { .. }
+                            | IrInst::CallIndirect { .. }
+                    )
+                })
+            })
+        });
+        if has_call {
+            in_call_loop.extend(lp.body.iter().copied());
+        }
     }
     if in_loop.is_empty() {
         return None;
@@ -606,9 +628,10 @@ pub(super) fn detect_iy_stepped_slot(
         .iter()
         .filter(|b| matches!(b.term, Terminator::Return(_)))
         .count();
-    let iy_save_overhead = 2 + 2 * num_returns;
+    // Z80 CFG tail-merging shares duplicate `pop iy; ret` epilogues (#605).
+    let iy_save_overhead = 2 + 2 * num_returns.min(2);
 
-    let mut cands: Vec<((bool, usize), SlotId)> = Vec::new();
+    let mut cands: Vec<((bool, usize), SlotId, usize)> = Vec::new();
     for s in func.param_count..func.locals.len() {
         let local = &func.locals[s];
         let cslot = s as SlotId;
@@ -724,7 +747,10 @@ pub(super) fn detect_iy_stepped_slot(
         let mut has_nonzero_field = false;
         let mut in_loop_deref = false;
         let mut in_loop_step = false;
-        let mut est_savings = 0usize;
+        let mut in_call_loop_step = false;
+        // Promoting a spilled pointer init `ld hl, BASE; ld (M), hl` (6 B) to `ld iy, BASE` (4 B)
+        // saves 2 bytes up front (#605).
+        let mut est_savings = 2usize;
         for (bi, bb) in func.blocks.iter().enumerate() {
             let is_loop_bb = in_loop.contains(&bb.id);
             let weight = if is_loop_bb { 8 } else { 1 };
@@ -744,7 +770,12 @@ pub(super) fn detect_iy_stepped_slot(
                         }
                         if is_loop_bb {
                             in_loop_step = true;
-                            est_savings += 3;
+                            if in_call_loop.contains(&bb.id) {
+                                in_call_loop_step = true;
+                                est_savings += 4;
+                            } else {
+                                est_savings += 3;
+                            }
                         }
                     }
                 }
@@ -847,40 +878,48 @@ pub(super) fn detect_iy_stepped_slot(
                 break;
             }
         }
-        let dual_loop_ptr_ok =
-            in_loop_deref && in_loop_step && deref_count >= 1 && !ix_slots.is_empty();
+        // `detect_iy_stepped_slot` is only invoked when `IX` is already used in this function
+        // (via `ix_param_slot`, `ix_local_slots`, `ix_static_elem`, `ix_fn_ptr`, etc.), so any
+        // stepped loop pointer is a secondary loop pointer competing for `IY` (#605).
+        let dual_loop_ptr_ok = in_loop_deref && in_loop_step && deref_count >= 1;
         if !bad
             && ((has_nonzero_field && deref_count >= 2) || dual_loop_ptr_ok)
-            && est_savings > iy_save_overhead
-            && !is_scan_loop_ptr_slot(program, func, &cfg, cslot)
+            && est_savings >= 3
+            && (in_call_loop_step || !is_scan_loop_ptr_slot(program, func, &cfg, cslot))
         {
             let rank = (has_nonzero_field, score);
-            cands.push((rank, cslot));
+            cands.push((rank, cslot, est_savings));
         }
     }
     if cands.is_empty() {
         return None;
     }
     cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let (_, best_slot) = cands.remove(0);
+    let ((mut any_nonzero, _), best_slot, best_savings) = cands.remove(0);
+    let mut total_savings = best_savings;
     let mut extra_slots: Vec<SlotId> = Vec::new();
     if !cands.is_empty() {
         // Greedily reuse `IY` for additional stepped pointer slots whose block occupancy
         // is strictly disjoint from all already-selected `IY` slots (#251, #252).
         let cand_slot_set: HashSet<SlotId> = std::iter::once(best_slot)
-            .chain(cands.iter().map(|&(_, s)| s))
+            .chain(cands.iter().map(|&(_, s, _)| s))
             .collect();
         let slot_live = aun_ir::cfg::LocalSlotLiveness::compute(&cfg, func, &cand_slot_set);
         let mut used_blocks = slot_live.active_blocks(best_slot);
-        for (_, cand_slot) in cands {
+        for ((cand_nonzero, _), cand_slot, cand_sav) in cands {
             let cand_bbs = slot_live.active_blocks(cand_slot);
             if cand_bbs.is_disjoint(&used_blocks) {
                 used_blocks.extend(cand_bbs);
                 extra_slots.push(cand_slot);
+                total_savings += cand_sav;
+                any_nonzero |= cand_nonzero;
             }
         }
     }
-    Some((best_slot, extra_slots))
+    if total_savings <= iy_save_overhead {
+        return None;
+    }
+    Some((best_slot, extra_slots, any_nonzero))
 }
 
 /// Promotes a single multi-block SSA `IndexAddr` (`elem_size > 1`, not already IX-promoted)

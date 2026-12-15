@@ -1083,3 +1083,119 @@ f_neg_volatile:
         "issue #603 soundness: volatile reads must never be deduplicated:\n{f_vol}"
     );
 }
+
+#[test]
+fn issue605_cse_djnz_reverse_iv() {
+    let asm = "\
+f_rev_iv:
+    ld b, 0x02
+f_rev_iv_bb1:
+    ld a, 0x02
+    sub b
+    add a, 0x97
+    ld l, a
+    ld h, 0xEC
+    ld a, (hl)
+    or a
+    jr z, f_rev_iv_bb2
+    ld a, 0x02
+    sub b
+    ld (0xD000), a
+f_rev_iv_bb2:
+    djnz f_rev_iv_bb1
+    ret ; @live=
+
+f_rev_iv_call:
+    push ix
+    or a
+    jr z, f_rev_iv_call_bb1
+    ld ix, __aun_ram
+    ld b, 0x04
+f_rev_iv_call_bb5:
+    ld a, (ix + 0)
+    or a
+    jr z, f_rev_iv_call_bb9
+    ld a, 0x04
+    sub b
+    add a, 0x18
+    ld l, a
+    ld h, 0xC0
+    ld a, (hl)
+    or a
+    jr z, f_rev_iv_call_bb9
+    ld a, 0x04
+    sub b
+    ld e, (ix + 2)
+    ld c, a
+    ld a, (ix + 1)
+    call draw_orb ; @uses=a,c,e
+f_rev_iv_call_bb9:
+    ld de, 0x0003
+    add ix, de
+    djnz f_rev_iv_call_bb5
+    ld a, (__aun_ram + 28)
+    pop ix
+    ret ; @live=a,b
+f_rev_iv_call_bb1:
+    xor a
+    pop ix
+    ret ; @live=a,b
+
+f_neg_b_changed:
+    ld a, 0x02
+    sub b
+    ld (0xD000), a
+    dec b
+    ld a, 0x02
+    sub b
+    ld (0xD001), a
+    ret ; @live=
+
+f_neg_flags_live:
+    ld a, 0x02
+    sub b
+    ld (0xD000), a
+    ld a, 0x02
+    sub b
+    jr z, f_neg_flags_live_bb1
+    ld a, 0x01
+    ret ; @live=a
+f_neg_flags_live_bb1:
+    xor a
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("f_rev_iv");
+    let f1c = slice("f_rev_iv_call");
+    let f2 = slice("f_neg_b_changed");
+    let f3 = slice("f_neg_flags_live");
+    assert_eq!(
+        f1.matches("sub b").count(),
+        1,
+        "issue #605: duplicate ld a, 0x02; sub b must be CSE'd to a single sub b:\n{f1}"
+    );
+    assert_eq!(
+        f1c.matches("sub b").count(),
+        1,
+        "issue #605: duplicate ld a, 0x04; sub b before call must be CSE'd:\n{f1c}"
+    );
+    assert_eq!(
+        f2.matches("sub b").count(),
+        2,
+        "issue #605 soundness: dec b invalidates cached N - b:\n{f2}"
+    );
+    assert_eq!(
+        f3.matches("sub b").count(),
+        2,
+        "issue #605 soundness: live flags after second sub b must block CSE:\n{f3}"
+    );
+}

@@ -1264,22 +1264,6 @@ impl ProgramAnalysis {
                 fns[i].iy_extra_stepped_slots.clear();
                 continue;
             }
-            if fns[i].uses_ix()
-                && let Some((stepped, extras)) = detect_iy_stepped_slot(
-                    program,
-                    func,
-                    &fns[i].byte_copy_loops,
-                    &ix_slots_set,
-                    &fns[i].ix_param_alias_slots,
-                    fns[i].ix_static_elem.as_ref(),
-                )
-            {
-                fns[i].iy_stepped_slot = Some(stepped);
-                fns[i].iy_extra_stepped_slots = extras;
-                fns[i].iy_bb_ptrs.clear();
-                fns[i].iy_local_slot = None;
-                continue;
-            }
             let bb_ptrs = detect_iy_bb_ptrs(
                 program,
                 func,
@@ -1288,6 +1272,23 @@ impl ProgramAnalysis {
                 fns[i].ix_static_elem.as_ref(),
                 fns[i].ix_inner_region.as_ref(),
             );
+            if fns[i].uses_ix()
+                && let Some((stepped, extras, any_nonzero)) = detect_iy_stepped_slot(
+                    program,
+                    func,
+                    &fns[i].byte_copy_loops,
+                    &ix_slots_set,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                )
+                && (bb_ptrs.is_empty() || any_nonzero)
+            {
+                fns[i].iy_stepped_slot = Some(stepped);
+                fns[i].iy_extra_stepped_slots = extras;
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                continue;
+            }
             if fns[i].uses_ix() && bb_ptrs.is_empty() {
                 if let Some(pair) = detect_iy_local_slot(
                     program,

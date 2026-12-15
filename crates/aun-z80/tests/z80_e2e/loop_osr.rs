@@ -2119,3 +2119,113 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue605_iy_second_loop_ptr_and_cse_reverse_iv() {
+    let src = r#"
+struct Orb { alive: u8, x: u8, y: u8 }
+struct Meta { active: u8, tag: u8, pad: u8 }
+static mut ORBS: [Orb; 4] = [Orb { alive: 0u8, x: 0u8, y: 0u8 }; 4];
+static mut METAS: [Meta; 4] = [Meta { active: 0u8, tag: 0u8, pad: 0u8 }; 4];
+static mut FLAGS: [u8; 4] = [0u8; 4];
+static mut ACC: u8 = 0u8;
+
+#[inline(never)]
+pub fn draw_orb(x: u8, y: u8, idx: u8) {
+    ACC = ACC +% x +% y +% idx;
+}
+
+#[inline(never)]
+pub fn render_orbs_dual_ptr(mode: u8) -> u8 {
+    if mode == 0u8 {
+        return 0u8;
+    }
+    if mode == 1u8 {
+        return 1u8;
+    }
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        let a = ORBS[i].alive;
+        let b = METAS[i].active;
+        if a != 0u8 && b != 0u8 {
+            draw_orb(ORBS[i].x +% METAS[i].tag, ORBS[i].y, i);
+        }
+        i = i +% 1u8;
+    }
+    ACC
+}
+
+#[inline(never)]
+pub fn render_orbs_rev_iv(mode: u8) -> u8 {
+    if mode == 0u8 {
+        return 0u8;
+    }
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        if ORBS[i].alive != 0u8 && FLAGS[i] != 0u8 {
+            draw_orb(ORBS[i].x, ORBS[i].y, i);
+        }
+        i = i +% 1u8;
+    }
+    ACC
+}
+
+pub fn main() -> u8 {
+    ORBS[0u8] = Orb { alive: 1u8, x: 10u8, y: 20u8 };
+    METAS[0u8] = Meta { active: 1u8, tag: 3u8, pad: 0u8 };
+    FLAGS[0u8] = 1u8;
+    ORBS[2u8] = Orb { alive: 1u8, x: 5u8, y: 7u8 };
+    METAS[2u8] = Meta { active: 1u8, tag: 1u8, pad: 0u8 };
+    FLAGS[2u8] = 1u8;
+    ORBS[3u8] = Orb { alive: 1u8, x: 99u8, y: 99u8 };
+    METAS[3u8] = Meta { active: 0u8, tag: 9u8, pad: 0u8 };
+    FLAGS[3u8] = 0u8;
+    let r1 = render_orbs_dual_ptr(2u8);
+    if r1 != (13u8 +% 20u8 +% 0u8 +% 6u8 +% 7u8 +% 2u8) {
+        return 1u8;
+    }
+    ACC = 0u8;
+    let r2 = render_orbs_rev_iv(2u8);
+    if r2 != (10u8 +% 20u8 +% 0u8 +% 5u8 +% 7u8 +% 2u8) {
+        return 2u8;
+    }
+    if render_orbs_dual_ptr(0u8) != 0u8 || render_orbs_dual_ptr(1u8) != 1u8 {
+        return 3u8;
+    }
+    0u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #605");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #605");
+    let fn_body = |name: &str| {
+        out.asm_listing
+            .lines()
+            .skip_while(|l| l.trim() != format!("{name}:"))
+            .skip(1)
+            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let b_dual = fn_body("render_orbs_dual_ptr");
+    let b_rev = fn_body("render_orbs_rev_iv");
+    assert!(
+        b_dual.contains("ix") && b_dual.contains("iy"),
+        "issue #605: dual parallel array pointers in call-containing loop must allocate both IX and IY:\n{b_dual}"
+    );
+    assert_eq!(
+        b_rev.matches("sub b").count(),
+        1,
+        "issue #605: reverse-IV (N - b) in djnz loop must be CSE'd to a single sub b:\n{b_rev}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(
+        cpu.a, 0,
+        "issue #605 Z80 runtime failed at check {}:\n{b_dual}\n---\n{b_rev}",
+        cpu.a
+    );
+}
