@@ -337,6 +337,77 @@ impl<'a> Codegen<'a> {
                         ValExt::Unknown
                     };
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else if op == IrBinOp::Div
+                    && frac_bits > 0
+                    && frac_bits < 32
+                    && sz == 4
+                    && !signed
+                    && let Some(d) = self.const_val_ext(rhs, sz, false)
+                    && d > 0
+                    && {
+                        let tz = d.trailing_zeros().min(u32::from(frac_bits));
+                        let k = u32::from(frac_bits) - tz;
+                        let m = d >> tz;
+                        k == 0 || (k < 32 && (u64::from(m - 1) << k) <= u64::from(u32::MAX))
+                    }
+                {
+                    // #614: Specialize unsigned 32-bit fixed-point division by a known nonzero
+                    // constant `d` using hardware UDIV/MLS instead of the 64-iteration software
+                    // helper: floor((n << frac_bits) / d) == floor((n << k) / m), where
+                    // `tz = min(ctz(d), frac_bits)`, `k = frac_bits - tz`, `m = d >> tz`.
+                    let tz = d.trailing_zeros().min(u32::from(frac_bits));
+                    let k = u32::from(frac_bits) - tz;
+                    let m = d >> tz;
+                    if let Some(n) = self.const_val_ext(lhs, sz, false) {
+                        let q = ((u64::from(n) << frac_bits) / u64::from(d)) as u32;
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        self.emit_mov32(dst_t.reg, q);
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                    } else if k == 0 {
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, false);
+                        if m == 1 {
+                            let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                            if dst_t.reg != lr {
+                                let _ = writeln!(self.asm, "    mov {}, {lr}", dst_t.reg);
+                            }
+                            self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                        } else if m.is_power_of_two() {
+                            let sh = m.trailing_zeros();
+                            let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                            let _ = writeln!(self.asm, "    lsr {}, {lr}, #{sh}", dst_t.reg);
+                            self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                        } else {
+                            self.emit_mov32("r1", m);
+                            let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                            let _ = writeln!(self.asm, "    udiv {}, {lr}, r1", dst_t.reg);
+                            self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                        }
+                    } else if m == 1 {
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, false);
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        let _ = writeln!(self.asm, "    lsl {}, {lr}, #{k}", dst_t.reg);
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                    } else {
+                        // q = n / m; r = n - q * m; res = (q << k) +% ((r << k) / m).
+                        // Since (m - 1) << k <= u32::MAX, (r << k) never overflows u32.
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, false);
+                        let nr = if lr == "r2" {
+                            let _ = writeln!(self.asm, "    mov r0, r2");
+                            "r0"
+                        } else {
+                            lr
+                        };
+                        self.reg.flush_pending_frees();
+                        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
+                        self.emit_mov32("r1", m);
+                        let _ = writeln!(self.asm, "    udiv r2, {nr}, r1");
+                        let _ = writeln!(self.asm, "    mls r0, r2, r1, {nr}");
+                        let _ = writeln!(self.asm, "    lsl r0, r0, #{k}");
+                        let _ = writeln!(self.asm, "    udiv r0, r0, r1");
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        let _ = writeln!(self.asm, "    add {}, r0, r2, lsl #{k}", dst_t.reg);
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                    }
                 } else {
                     self.emit_load_val("r0", fid, lhs, sz, signed);
                     self.emit_load_val("r1", fid, rhs, sz, signed);

@@ -1111,3 +1111,164 @@ fn rp2350_e2e_issue613_svf_retains_operands_across_smull_smlal() {
     assert_eq!(vm.read32(0x2004_0400) as i32, ic1, "final ic1 mismatch");
     assert_eq!(vm.read32(0x2004_0404) as i32, ic2, "final ic2 mismatch");
 }
+
+#[test]
+fn rp2350_e2e_issue614_const_unsigned_fixed_div_udiv() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type UQ20 = fixed<u32, 20>;
+        type UQ4 = fixed<u32, 4>;
+
+        static mut INPUTS: [u32; 14] @ 0x20040100;
+        static mut OUT_FAST: [u32; 14] @ 0x20040200;
+        static mut OUT_HELPER: [u32; 14] @ 0x20040280;
+        static mut OUT_MISC: [u32; 8] @ 0x20040300;
+
+        #[inline(never)]
+        fn div_q20_const48000(n: u32) -> u32 {
+            (UQ20::from_raw(n) / UQ20::from_raw(48000u32)).raw()
+        }
+
+        #[inline(never)]
+        fn div_q20_dynamic(n: u32, d: u32) -> u32 {
+            (UQ20::from_raw(n) / UQ20::from_raw(d)).raw()
+        }
+
+        #[inline(never)]
+        fn div_q20_large_odd_const(n: u32) -> u32 {
+            // (100001 - 1) << 20 > u32::MAX: must fall back to __aun_div_fixed_u32.
+            (UQ20::from_raw(n) / UQ20::from_raw(100001u32)).raw()
+        }
+
+        #[inline(never)]
+        fn div_q4_const48(n: u32) -> u32 {
+            // tz=4, k=0, m=3 -> single udiv
+            (UQ4::from_raw(n) / UQ4::from_raw(48u32)).raw()
+        }
+
+        #[inline(never)]
+        fn div_q20_const128(n: u32) -> u32 {
+            // tz=7, k=13, m=1 -> single lsl #13
+            (UQ20::from_raw(n) / UQ20::from_raw(128u32)).raw()
+        }
+
+        pub fn main() {
+            INPUTS[0] = 0u32;
+            INPUTS[1] = 1u32;
+            INPUTS[2] = 374u32;
+            INPUTS[3] = 375u32;
+            INPUTS[4] = 376u32;
+            INPUTS[5] = 749u32;
+            INPUTS[6] = 750u32;
+            INPUTS[7] = 751u32;
+            INPUTS[8] = 47999u32;
+            INPUTS[9] = 48000u32;
+            INPUTS[10] = 48001u32;
+            INPUTS[11] = 96000u32;
+            INPUTS[12] = 0xFFFF_FFFEu32;
+            INPUTS[13] = 0xFFFF_FFFFu32;
+
+            for i in 0u32..14u32 {
+                let x: u32 = INPUTS[i];
+                OUT_FAST[i] = div_q20_const48000(x);
+                OUT_HELPER[i] = div_q20_dynamic(x, 48000u32);
+            }
+            OUT_MISC[0] = div_q20_large_odd_const(0u32);
+            OUT_MISC[1] = div_q20_large_odd_const(100000u32);
+            OUT_MISC[2] = div_q20_large_odd_const(100001u32);
+            OUT_MISC[3] = div_q20_large_odd_const(0xFFFF_FFFFu32);
+            OUT_MISC[4] = div_q4_const48(0xFFFF_FFFFu32);
+            OUT_MISC[5] = div_q4_const48(1234567u32);
+            OUT_MISC[6] = div_q20_const128(12345u32);
+            OUT_MISC[7] = div_q20_const128(0xFFFF_FFFFu32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #614");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #614");
+    let asm = &out.asm_listing;
+
+    let fn_body = |name: &str| {
+        let needle = format!("// fn {name}");
+        let start = asm
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start + 1..];
+        let end = rest.find("// fn ").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    let fast = fn_body("div_q20_const48000");
+    assert!(
+        fast.matches("udiv ").count() == 2
+            && fast.contains("mls ")
+            && !fast.contains("__aun_div_fixed_u32"),
+        "issue #614: expected 2 udivs + mls and no helper call:\n{fast}"
+    );
+    let fallback = fn_body("div_q20_large_odd_const");
+    assert!(
+        fallback.contains("bl __aun_div_fixed_u32"),
+        "issue #614: expected fallback to __aun_div_fixed_u32 for large odd divisor:\n{fallback}"
+    );
+    let k0 = fn_body("div_q4_const48");
+    assert!(
+        k0.matches("udiv ").count() == 1 && !k0.contains("__aun_div_fixed_u32"),
+        "issue #614: expected single udiv for k==0:\n{k0}"
+    );
+    let m1 = fn_body("div_q20_const128");
+    assert!(
+        m1.contains("lsl ") && !m1.contains("udiv ") && !m1.contains("__aun_div_fixed_u32"),
+        "issue #614: expected single lsl for power-of-two divisor:\n{m1}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let inputs: [u32; 14] = [
+        0,
+        1,
+        374,
+        375,
+        376,
+        749,
+        750,
+        751,
+        47_999,
+        48_000,
+        48_001,
+        96_000,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+    ];
+    for (i, &n) in inputs.iter().enumerate() {
+        let expected = ((u64::from(n) << 20) / 48_000) as u32;
+        let fast_val = vm.read32(0x2004_0200 + (i as u32) * 4);
+        let helper_val = vm.read32(0x2004_0280 + (i as u32) * 4);
+        assert_eq!(fast_val, expected, "input {n}: fast != expected");
+        assert_eq!(fast_val, helper_val, "input {n}: fast != helper");
+    }
+    assert_eq!(vm.read32(0x2004_0300), 0);
+    assert_eq!(
+        vm.read32(0x2004_0304),
+        ((100_000u64 << 20) / 100_001) as u32
+    );
+    assert_eq!(
+        vm.read32(0x2004_0308),
+        ((100_001u64 << 20) / 100_001) as u32
+    );
+    assert_eq!(
+        vm.read32(0x2004_030C),
+        ((u64::from(u32::MAX) << 20) / 100_001) as u32
+    );
+    assert_eq!(vm.read32(0x2004_0310), u32::MAX / 3);
+    assert_eq!(vm.read32(0x2004_0314), 1_234_567u32 / 3);
+    assert_eq!(vm.read32(0x2004_0318), 12_345u32.wrapping_shl(13));
+    assert_eq!(vm.read32(0x2004_031C), u32::MAX.wrapping_shl(13));
+}
