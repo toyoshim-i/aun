@@ -1250,12 +1250,20 @@ pub fn allocate_fn_regs_full(
                             }
                         }
                     }
+                    let has_stack_args = ef
+                        .params
+                        .iter()
+                        .any(|(_, _, r)| r.eq_ignore_ascii_case("stack"));
                     let has_4b_stack_arg = ef.params.iter().any(|(_, pty, r)| {
                         r.eq_ignore_ascii_case("stack") && program.type_size(pty) == 4
                     });
                     // When every non-A, non-stack param preserves `A` (1-byte constants or 2-byte
                     // args, no 4-byte reg args), `call.rs` can load an `in A` register-allocated
                     // arg BEFORE overwriting `B`/`C`/`D`/`E` with other params (#581).
+                    // More generally, for a 1-byte slot passed only in `A` with no stack args
+                    // (#585), `call.rs` schedules non-conflicting RAM args first and falls back to
+                    // `ld a, src_r; push af; ...; pop af` only if a param targeting `src_r` itself
+                    // (or `in HLDE`) clobbers `A`, so `B`/`C`/`D`/`E` never need to be blocked.
                     let all_non_a_reg_preserve_a =
                         ef.params.iter().enumerate().all(|(j, (_, pty, r))| {
                             let r_lo = r.to_ascii_lowercase();
@@ -1286,7 +1294,9 @@ pub fn allocate_fn_regs_full(
                                     r_lo != "a" && r_lo != "stack"
                                 })
                         });
-                        if !used_in_non_a_reg && all_non_a_reg_preserve_a {
+                        if !used_in_non_a_reg
+                            && (all_non_a_reg_preserve_a || (!has_stack_args && slot_sz == 1))
+                        {
                             if has_4b_stack_arg {
                                 blocked_d[s] = true;
                                 blocked_e[s] = true;

@@ -1921,3 +1921,202 @@ fn z80_e2e_issue183_smc_singleton_methods_drop_self_and_use_reg_args() {
     }
     assert_eq!(cpu.a, 0, "issue #183 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue585_loop_iv_in_a_across_non_const_extern_call() {
+    // Reproduces #585 (`render_reticles` in bbb88):
+    // 1. Loop IV `s` passed ONLY in `A` while `B` is RAM-sourced and `C, D, E` are `(ix + d)`
+    //    struct fields. `s` must stay in a register (0 `__aun_ram` ops) AND eager scheduling of
+    //    non-conflicting RAM args avoids `push af / pop af`.
+    // 2. Loop IV `s` passed ONLY in `A` while ALL four non-A args (`B, C, D, E`) are RAM-sourced
+    //    globals. `s` still stays in a register via `ld a, src_r; push af; ...; pop af` with
+    //    exact Z80 runtime behavior when the extern clobbers `BC` and `DE`.
+    let src = r#"
+extern "asm" {
+    fn _update_reticle_slot(
+        slot: u8 in A,
+        show: u8 in B,
+        tidx: u8 in C,
+        clr0: u8 in D,
+        clr1: u8 in E,
+    );
+}
+
+struct RetDef {
+    tidx: u8,
+    c1: u8,
+    c2: u8,
+}
+
+const RET_DEFS: [RetDef; 6] = [
+    RetDef { tidx: 1, c1: 2, c2: 3 },
+    RetDef { tidx: 4, c1: 5, c2: 6 },
+    RetDef { tidx: 7, c1: 8, c2: 9 },
+    RetDef { tidx: 2, c1: 3, c2: 4 },
+    RetDef { tidx: 5, c1: 6, c2: 7 },
+    RetDef { tidx: 8, c1: 9, c2: 1 },
+];
+
+static mut G_LOG_SUM: u16 = 0;
+static mut G_SHOW: u8 = 0;
+static mut G_B: u8 = 0;
+static mut G_C: u8 = 0;
+static mut G_D: u8 = 0;
+static mut G_E: u8 = 0;
+
+#[inline(never)]
+pub fn render_reticles_ix() {
+    for s in 0u8..6u8 {
+        let rd: &RetDef = &RET_DEFS[s];
+        _update_reticle_slot(s, G_SHOW, rd.tidx, rd.c1, rd.c2);
+    }
+}
+
+#[inline(never)]
+pub fn render_reticles_all_ram() {
+    for s in 0u8..6u8 {
+        _update_reticle_slot(s, G_B, G_C, G_D, G_E);
+    }
+}
+
+pub fn main() -> u8 {
+    G_LOG_SUM = 0u16;
+    G_SHOW = 3u8;
+    render_reticles_ix();
+    // Weighted sum: A + 2*B + 3*C + 4*D + 5*E
+    // sum(s) = 15
+    // sum(show) = 6*3 = 18 -> *2 = 36
+    // sum(tidx) = 1+4+7+2+5+8 = 27 -> *3 = 81
+    // sum(c1) = 2+5+8+3+6+9 = 33 -> *4 = 132
+    // sum(c2) = 3+6+9+4+7+1 = 30 -> *5 = 150
+    // total = 15 + 36 + 81 + 132 + 150 = 414
+    if G_LOG_SUM != 414u16 {
+        return 1u8;
+    }
+
+    G_LOG_SUM = 0u16;
+    G_B = 2u8;
+    G_C = 5u8;
+    G_D = 7u8;
+    G_E = 11u8;
+    render_reticles_all_ram();
+    // sum(s) = 15
+    // per-iter non-A = 2*2 + 3*5 + 4*7 + 5*11 = 4 + 15 + 28 + 55 = 102
+    // total = 15 + 6 * 102 = 627
+    if G_LOG_SUM != 627u16 {
+        return 2u8;
+    }
+    0u8
+}
+"#;
+    let ext_asm = r#"
+_update_reticle_slot:
+    ; Accumulate A + 2*B + 3*C + 4*D + 5*E into G_LOG_SUM, and clobber BC/DE.
+    push de
+    ld h, 0x00
+    ld l, a
+    ld d, 0x00
+    ld e, b
+    add hl, de
+    add hl, de
+    ld e, c
+    add hl, de
+    add hl, de
+    add hl, de
+    pop bc          ; B = orig D, C = orig E
+    ld e, b
+    add hl, de
+    add hl, de
+    add hl, de
+    add hl, de
+    ld e, c
+    add hl, de
+    add hl, de
+    add hl, de
+    add hl, de
+    add hl, de
+    ex de, hl
+    ld hl, (G_LOG_SUM)
+    add hl, de
+    ld (G_LOG_SUM), hl
+    ld bc, 0xA55A
+    ld de, 0x5AA5
+    ret
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #585");
+        prog.opt_goal = goal;
+        let cfg = aun_ir::opt::OptConfig::z80();
+        aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
+        aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
+        let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
+            .expect("z80 #585");
+
+        let extract = |fn_name: &str| -> String {
+            let label = format!("{fn_name}:");
+            let prefix = format!("{fn_name}_");
+            out.asm_listing
+                .lines()
+                .skip_while(|l| l.trim() != label)
+                .skip(1)
+                .take_while(|l| {
+                    let t = l.trim();
+                    !t.ends_with(':') || t.starts_with(&prefix)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ix_body = extract("render_reticles_ix");
+        // Only the 1 global read (`G_SHOW`) should touch `__aun_ram`; zero spills/stores of `s`!
+        let ix_ram_stores = ix_body
+            .lines()
+            .filter(|l| l.trim().starts_with("ld (__aun_ram"))
+            .count();
+        let ix_ram_ops = ix_body.lines().filter(|l| l.contains("__aun_ram")).count();
+        let ix_push_af = ix_body.lines().filter(|l| l.trim() == "push af").count();
+        assert_eq!(
+            ix_ram_stores, 0,
+            "issue #585 ({goal:?}): expected 0 __aun_ram stores (spills) in render_reticles_ix:\n{ix_body}"
+        );
+        assert_eq!(
+            ix_ram_ops, 1,
+            "issue #585 ({goal:?}): expected only 1 __aun_ram access (G_SHOW) in render_reticles_ix:\n{ix_body}"
+        );
+        assert_eq!(
+            ix_push_af, 0,
+            "issue #585 ({goal:?}): expected 0 push af in render_reticles_ix:\n{ix_body}"
+        );
+
+        let all_ram_body = extract("render_reticles_all_ram");
+        // Only the 4 global reads (`G_B`, `G_C`, `G_D`, `G_E`) should touch `__aun_ram`;
+        // zero spills/stores of `s`!
+        let all_ram_stores = all_ram_body
+            .lines()
+            .filter(|l| l.trim().starts_with("ld (__aun_ram"))
+            .count();
+        let all_ram_ops = all_ram_body
+            .lines()
+            .filter(|l| l.contains("__aun_ram"))
+            .count();
+        assert_eq!(
+            all_ram_stores, 0,
+            "issue #585 ({goal:?}): expected 0 __aun_ram stores (spills) in render_reticles_all_ram:\n{all_ram_body}"
+        );
+        assert_eq!(
+            all_ram_ops, 4,
+            "issue #585 ({goal:?}): expected only 4 __aun_ram accesses (G_B..G_E) in render_reticles_all_ram:\n{all_ram_body}"
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(
+            cpu.a, 0,
+            "issue #585 ({goal:?}) Z80 runtime failed at check {}:\nix:\n{ix_body}\nall_ram:\n{all_ram_body}",
+            cpu.a
+        );
+    }
+}

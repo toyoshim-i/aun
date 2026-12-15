@@ -1411,51 +1411,243 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
-                // #581: If an `in A` 1-byte argument comes from a register-allocated local
-                // (`val_in_reg`) and none of the remaining non-A register arguments need `A` as
-                // scratch, load `A` from its register BEFORE non-A parameters overwrite it.
-                let non_a_preserves_a = args.iter().zip(0..param_count).all(|(av, j)| {
-                    if already_loaded[j] {
-                        return true;
+                // #581 / #585: Handle a pending 1-byte `in A` argument whose value lives in a
+                // register (`val_in_reg`) before non-A parameters can overwrite that register.
+                let mut pushed_a_for_reg_in_a = false;
+                let reg_in_a = args.iter().zip(0..param_count).find_map(|(arg_val, i)| {
+                    if already_loaded[i] {
+                        return None;
                     }
                     let (psz, r) = {
-                        let (_, pty, reg) = &self.program.externs[ef_idx].params[j];
+                        let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
                         (self.program.type_size(pty), reg.to_ascii_lowercase())
                     };
-                    if r == "stack" || r == "a" {
-                        return true;
-                    }
-                    match psz {
-                        1 => {
-                            self.const_vals.contains_key(av)
-                                || self.val_in_reg.contains_key(av)
-                                || self.ix_val_loads.contains_key(av)
-                                || loaded_reg8.iter().any(|(v, _, _)| *v == *av)
-                        }
-                        2 => true,
-                        _ => false,
+                    if psz == 1
+                        && r == "a"
+                        && let Some(&reg) = self.val_in_reg.get(arg_val)
+                    {
+                        Some((*arg_val, i, reg))
+                    } else {
+                        None
                     }
                 });
-                if non_a_preserves_a {
-                    for (arg_val, i) in args.iter().zip(0..param_count) {
-                        if already_loaded[i] {
-                            continue;
+                if let Some((a_arg_val, a_idx, src_reg)) = reg_in_a {
+                    let src_r = src_reg.reg8_name();
+                    let src_mask = src_reg.mask();
+                    let param_write_mask = |psz: u16, r: &str| -> RegMask {
+                        match r {
+                            "b" => RegMask::B,
+                            "c" => RegMask::C,
+                            "bc" => RegMask::BC,
+                            "d" => RegMask::D,
+                            "e" => RegMask::E,
+                            "de" => RegMask::DE,
+                            "hlde" if psz == 4 => RegMask::DE,
+                            _ => RegMask::NONE,
+                        }
+                    };
+                    let pending_non_a_preserves_a =
+                        |this: &Self,
+                         already: &[bool],
+                         loaded_r8: &[(ValueId, Option<u16>, String)]|
+                         -> bool {
+                            args.iter().zip(0..param_count).all(|(av, j)| {
+                                if already[j] {
+                                    return true;
+                                }
+                                let (psz, r) = {
+                                    let (_, pty, reg) = &this.program.externs[ef_idx].params[j];
+                                    (this.program.type_size(pty), reg.to_ascii_lowercase())
+                                };
+                                if r == "stack" || r == "a" {
+                                    return true;
+                                }
+                                match psz {
+                                    1 => {
+                                        this.const_vals.contains_key(av)
+                                            || this.val_in_reg.contains_key(av)
+                                            || this.ix_val_loads.contains_key(av)
+                                            || loaded_r8.iter().any(|(v, _, _)| *v == *av)
+                                    }
+                                    2 => true,
+                                    _ => false,
+                                }
+                            })
+                        };
+                    let src_overwritten = args.iter().zip(0..param_count).any(|(_, j)| {
+                        if already_loaded[j] {
+                            return false;
                         }
                         let (psz, r) = {
-                            let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                            let (_, pty, reg) = &self.program.externs[ef_idx].params[j];
                             (self.program.type_size(pty), reg.to_ascii_lowercase())
                         };
-                        if psz == 1
-                            && r == "a"
-                            && let Some(&reg) = self.val_in_reg.get(arg_val)
-                        {
-                            if live_a_on_entry != Some(*arg_val) {
-                                let src_r = reg.reg8_name();
+                        r != "a" && r != "stack" && param_write_mask(psz, &r).intersects(src_mask)
+                    });
+                    if pending_non_a_preserves_a(self, &already_loaded, &loaded_reg8) {
+                        if live_a_on_entry != Some(a_arg_val) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&src_r)).unwrap();
+                        }
+                        loaded_a_val = Some((a_arg_val, None));
+                        already_loaded[a_idx] = true;
+                    } else if src_overwritten {
+                        // If a live `entry_a_val` is still waiting to be moved out of `A`, move it
+                        // to its target register first so loading RAM args or `src_r` into `A`
+                        // never clobbers it.
+                        let mut swapped_entry_a = false;
+                        if let Some(ev) = self.entry_a_val {
+                            let mut conflict_idx: Option<(usize, String)> = None;
+                            for (arg_val, j) in args.iter().zip(0..param_count) {
+                                if already_loaded[j] || *arg_val != ev {
+                                    continue;
+                                }
+                                let (psz, r) = {
+                                    let (_, pty, reg) = &self.program.externs[ef_idx].params[j];
+                                    (self.program.type_size(pty), reg.to_ascii_lowercase())
+                                };
+                                if psz != 1
+                                    || !matches!(r.as_str(), "b" | "c" | "d" | "e" | "h" | "l")
+                                {
+                                    continue;
+                                }
+                                let r_mask = param_write_mask(psz, &r);
+                                let conflicts = r_mask != RegMask::NONE
+                                    && args.iter().zip(0..param_count).any(|(oa, k)| {
+                                        k != j
+                                            && !already_loaded[k]
+                                            && self
+                                                .val_in_reg
+                                                .get(oa)
+                                                .is_some_and(|vr| vr.mask().intersects(r_mask))
+                                    });
+                                if !conflicts {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((ev, None, r));
+                                    already_loaded[j] = true;
+                                } else if r == src_r {
+                                    conflict_idx = Some((j, r));
+                                }
+                            }
+                            if let Some((j, r)) = conflict_idx {
+                                let tmp = if !loaded_reg8.iter().any(|(_, _, lr)| lr == "h") {
+                                    Some("h")
+                                } else if !loaded_reg8.iter().any(|(_, _, lr)| lr == "l") {
+                                    Some("l")
+                                } else {
+                                    None
+                                };
+                                if let Some(tmp_r) = tmp {
+                                    emit_inst!(self.asm, Ld, b::arg(tmp_r), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&src_r))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(tmp_r)).unwrap();
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((ev, None, r));
+                                    already_loaded[j] = true;
+                                    self.entry_a_val = None;
+                                    loaded_a_val = Some((a_arg_val, None));
+                                    swapped_entry_a = true;
+                                }
+                            } else {
+                                self.entry_a_val = None;
+                            }
+                        }
+
+                        if swapped_entry_a {
+                            if !pending_non_a_preserves_a(self, &already_loaded, &loaded_reg8) {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                                pushed_a_for_reg_in_a = true;
+                            }
+                            already_loaded[a_idx] = true;
+                        } else {
+                            // Eagerly load pending 1-byte RAM-sourced non-A args whose target
+                            // register does not conflict with `src_r` (or any other pending
+                            // `val_in_reg` source). If all remaining non-A args then preserve `A`
+                            // (e.g. `(ix+d)`, immediates, or register moves), `ld a, src_r` needs
+                            // no `push af / pop af` at all!
+                            let has_pending_hl = args.iter().zip(0..param_count).any(|(_, j)| {
+                                !already_loaded[j] && {
+                                    let r = self.program.externs[ef_idx].params[j]
+                                        .2
+                                        .to_ascii_lowercase();
+                                    r == "hl" || r == "hlde"
+                                }
+                            });
+                            for (arg_val, j) in args.iter().zip(0..param_count) {
+                                if already_loaded[j] {
+                                    continue;
+                                }
+                                let (psz, r) = {
+                                    let (_, pty, reg) = &self.program.externs[ef_idx].params[j];
+                                    (self.program.type_size(pty), reg.to_ascii_lowercase())
+                                };
+                                if psz != 1
+                                    || !matches!(r.as_str(), "b" | "c" | "d" | "e" | "h" | "l")
+                                {
+                                    continue;
+                                }
+                                if has_pending_hl && matches!(r.as_str(), "h" | "l") {
+                                    continue;
+                                }
+                                if self.const_vals.contains_key(arg_val)
+                                    || self.val_in_reg.contains_key(arg_val)
+                                    || self.ix_val_loads.contains_key(arg_val)
+                                    || loaded_reg8.iter().any(|(v, _, _)| *v == *arg_val)
+                                {
+                                    continue;
+                                }
+                                let r_mask = param_write_mask(psz, &r);
+                                let conflicts_pending_src = r_mask != RegMask::NONE
+                                    && args.iter().zip(0..param_count).any(|(oa, k)| {
+                                        k != j
+                                            && !already_loaded[k]
+                                            && self
+                                                .val_in_reg
+                                                .get(oa)
+                                                .is_some_and(|vr| vr.mask().intersects(r_mask))
+                                    });
+                                if conflicts_pending_src {
+                                    continue;
+                                }
+                                let mem_key = self.try_val_addr(*arg_val);
+                                if let Some(mk) = mem_key
+                                    && let Some((_, _, prev_r)) =
+                                        loaded_reg8.iter().find(|(_, m, _)| *m == Some(mk))
+                                {
+                                    let prev_r = prev_r.clone();
+                                    if prev_r != r {
+                                        emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&prev_r))
+                                            .unwrap();
+                                    }
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                } else if loaded_a_val.is_some_and(|(av, am)| {
+                                    av == *arg_val || (mem_key.is_some() && am == mem_key)
+                                }) {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                } else {
+                                    self.emit_load_a_from(*arg_val);
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                                    loaded_a_val = Some((*arg_val, mem_key));
+                                    evict_reg_overlap(&mut loaded_reg8, &r);
+                                    loaded_reg8.push((*arg_val, mem_key, r));
+                                }
+                                already_loaded[j] = true;
+                            }
+
+                            if loaded_a_val.is_none_or(|(lav, _)| lav != a_arg_val) {
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&src_r)).unwrap();
                             }
-                            loaded_a_val = Some((*arg_val, None));
-                            already_loaded[i] = true;
-                            break;
+                            loaded_a_val = Some((a_arg_val, None));
+                            if !pending_non_a_preserves_a(self, &already_loaded, &loaded_reg8) {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                                pushed_a_for_reg_in_a = true;
+                            }
+                            already_loaded[a_idx] = true;
                         }
                     }
                 }
@@ -1748,6 +1940,9 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         self.emit_load_a_from(av);
                     }
+                }
+                if pushed_a_for_reg_in_a {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
                 }
                 let ef = &self.program.externs[ef_idx];
                 let uses_annot = {
