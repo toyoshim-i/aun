@@ -240,6 +240,32 @@ impl<'a> Codegen<'a> {
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    smulwb {dr}, {wr}, {hr}");
                     self.commit_dst_reg(dst_t, fid, dst, 4, ValExt::Full);
+                } else if op == IrBinOp::Mul
+                    && signed
+                    && sz == 4
+                    && (1..=31).contains(&frac_bits)
+                    && let Some((var_v, scaled_i32)) = [
+                        self.const_val_ext(rhs, 4, true).map(|c| (lhs, c as i32)),
+                        self.const_val_ext(lhs, 4, true).map(|c| (rhs, c as i32)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|(v, c)| {
+                        let sh = 32u32 - u32::from(frac_bits);
+                        let sc = i64::from(c) << sh;
+                        i32::try_from(sc).ok().map(|s| (v, s))
+                    })
+                {
+                    // #618: For signed 32-bit fixed-point multiply by a constant `c` where
+                    // `c << (32 - frac_bits)` fits in signed `i32`, `smmul Rd, Rn, Rm` computes
+                    // `(SInt(Rn) * SInt(c)) >> frac_bits` exactly (and fuses with a following
+                    // wrapping `add` into 1-cycle `smmla Rd, Rn, Rm, Ra`).
+                    let xr = self.read_val_reg("r0", fid, var_v, 4, true);
+                    self.emit_mov32("r1", scaled_i32 as u32);
+                    let dst_t = self.alloc_dst_reg(dst, 4, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    smmul {dr}, {xr}, r1");
+                    self.commit_dst_reg(dst_t, fid, dst, 4, ValExt::Full);
                 } else {
                     if sz <= 2 {
                         self.emit_load_val("r0", fid, lhs, sz, signed);

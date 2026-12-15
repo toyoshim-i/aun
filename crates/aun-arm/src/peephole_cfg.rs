@@ -234,6 +234,8 @@ fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
             | "smultt"
             | "smlawb"
             | "smlawt"
+            | "smmul"
+            | "smmla"
             | "mla"
             | "mls"
             | "pkhbt"
@@ -915,6 +917,8 @@ fn retarget_clobbering_spill_def_cfg(lines: &mut [String], fn_start: usize, fn_e
                     | "mls"
                     | "smulwb"
                     | "smlawb"
+                    | "smmul"
+                    | "smmla"
                     | "ssat"
                     | "usat"
             )
@@ -1789,7 +1793,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 }
                 if matches!(
                     lmn,
-                    "smlawb" | "smlabb" | "smlabt" | "smlatb" | "smlatt" | "mla" | "mls"
+                    "smlawb" | "smlabb" | "smlabt" | "smlatb" | "smlatt" | "smmla" | "mla" | "mls"
                 ) {
                     let p: Vec<&str> = lops.split(',').map(str::trim).collect();
                     if p.len() == 4
@@ -2197,6 +2201,8 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                                 | "smlawt"
                                 | "smulwb"
                                 | "smulwt"
+                                | "smmul"
+                                | "smmla"
                                 | "mla"
                                 | "mls"
                                 | "add"

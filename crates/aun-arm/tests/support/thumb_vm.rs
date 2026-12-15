@@ -811,6 +811,22 @@ impl ThumbVm {
                         (self.r[ra] as i32).wrapping_add(prod as i32) as u32
                     };
                 }
+                (0xFB50, 0x0000) | (0xFB50, 0x0010) => {
+                    // SMMUL{R} (Ra=15) / SMMLA{R} (Ra!=15)
+                    let prod = (self.r[rn] as i32 as i64) * (self.r[rm] as i32 as i64);
+                    let acc = if ra == 15 {
+                        0i64
+                    } else {
+                        (self.r[ra] as i32 as i64) << 32
+                    };
+                    let round = if (hw2 & 0x0010) != 0 {
+                        0x8000_0000i64
+                    } else {
+                        0
+                    };
+                    let sum = acc.wrapping_add(prod).wrapping_add(round);
+                    self.r[rd] = ((sum as u64) >> 32) as u32;
+                }
                 (0xFB80, 0x0000) => {
                     let p = (self.r[rn] as i32 as i64) * (self.r[rm] as i32 as i64);
                     self.r[ra] = p as u32;

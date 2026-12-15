@@ -485,6 +485,7 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
             if let Some((smul_mn, rt, rn, rm)) = parse_3reg(&lines[i], "smulwb")
                 .map(|(d, n, m)| ("smlawb", d, n, m))
                 .or_else(|| parse_3reg(&lines[i], "smulwt").map(|(d, n, m)| ("smlawt", d, n, m)))
+                .or_else(|| parse_3reg(&lines[i], "smmul").map(|(d, n, m)| ("smmla", d, n, m)))
             {
                 if i + 1 < lines.len()
                     && let Some((rd, a0, a1)) = parse_3reg(&lines[i + 1], "add")
@@ -728,6 +729,7 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
             if let Some((smul_mn, rt, rn, rm)) = parse_3reg(&lines[i], "smulwb")
                 .map(|(d, n, m)| ("smlawb", d, n, m))
                 .or_else(|| parse_3reg(&lines[i], "smulwt").map(|(d, n, m)| ("smlawt", d, n, m)))
+                .or_else(|| parse_3reg(&lines[i], "smmul").map(|(d, n, m)| ("smmla", d, n, m)))
                 && i + 1 < lines.len()
                 && let Some((rd, a0, a1)) = parse_3reg(&lines[i + 1], "add")
             {
@@ -1069,8 +1071,10 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                                 | "mls"
                                 | "smulwb"
                                 | "smulwt"
+                                | "smmul"
                                 | "smlawb"
                                 | "smlawt"
+                                | "smmla"
                         )
                         && let Some((dst_s, srcs)) = rest.split_once(',')
                     {
@@ -1130,8 +1134,10 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                         | "usat"
                         | "smulwb"
                         | "smulwt"
+                        | "smmul"
                         | "smlawb"
                         | "smlawt"
+                        | "smmla"
                         | "pkhbt"
                         | "pkhtb"
                 )
@@ -1687,9 +1693,9 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                 "mov" | "movs" | "movw" | "movt" | "mvn" | "add" | "adds" | "sub" | "subs"
                 | "rsb" | "rsbs" | "and" | "ands" | "orr" | "orrs" | "eor" | "eors" | "lsl"
                 | "lsr" | "asr" | "mul" | "mla" | "mls" | "sdiv" | "udiv" | "smulwb" | "smulwt"
-                | "smlawb" | "smlawt" | "pkhbt" | "pkhtb" | "ssat" | "usat" | "ubfx" | "sbfx"
-                | "uxtb" | "uxth" | "sxtb" | "sxth" | "rev" | "rev16" | "rbit" | "clz" | "ldr"
-                | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
+                | "smlawb" | "smlawt" | "smmul" | "smmla" | "pkhbt" | "pkhtb" | "ssat" | "usat"
+                | "ubfx" | "sbfx" | "uxtb" | "uxth" | "sxtb" | "sxth" | "rev" | "rev16"
+                | "rbit" | "clz" | "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
                     if let Some((rd, rhs)) = rest.split_once(',')
                         && let Some(rd_idx) = reg_idx(rd.trim())
                     {
@@ -2432,66 +2438,5 @@ fn opt_b_present(lines: &[String], idx: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn issue348_out_of_line_two_step_sdm_clamp_if_converts_to_straight_line_it() {
-        let asm = "\
-__bb6:
-    cmp r4, #1
-    bge __bb10
-__bb9:
-    movs r0, #1
-    mov r4, r0
-__bb13:
-    add r5, r5, r4
-    bx lr
-__bb10:
-    cmp r4, #123
-    ble __bb13
-__bb11:
-    movs r0, #123
-    mov r4, r0
-    b __bb13
-";
-        let out = if_convert_out_of_line_clamps(asm);
-        assert!(
-            out.contains("    cmp r4, #1\n    it lt\n    movlt r4, #1\n    cmp r4, #123\n    it gt\n    movgt r4, #123\n__bb13:"),
-            "issue #348: expected straight-line 6-insn IT clamp:\n{out}"
-        );
-        assert!(
-            !out.contains("__bb10:") && !out.contains("__bb11:") && !out.contains("bge __bb10"),
-            "issue #348: expected out-of-line clamp blocks removed:\n{out}"
-        );
-    }
-
-    #[test]
-    fn issue366_out_of_line_0_127_clamp_collapses_to_shifted_usat() {
-        let asm = "\
-// fn sdm_tick [r9_vals: 0..0]
-sdm_tick:
-    asr r6, r3, #16
-    cmp r6, #0
-    bge __bb10
-__bb9:
-    movs r0, #0
-    mov r6, r0
-__bb13:
-    add r5, r5, r6
-    bx lr
-__bb10:
-    cmp r6, #127
-    ble __bb13
-__bb11:
-    movs r0, #127
-    mov r6, r0
-    b __bb13
-";
-        let out = crate::peephole::peephole_arm(asm);
-        assert!(
-            out.contains("    usat r6, #7, r3, asr #16"),
-            "issue #366: expected shifted usat fusion after #348 IT clamp:\n{out}"
-        );
-    }
-}
+#[path = "peephole_dsp_tests.rs"]
+mod tests;

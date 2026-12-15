@@ -720,6 +720,21 @@ fn encode_inst(
             let top = if base == "SMLAWT" { 0x0010 } else { 0x0000 };
             emit_t32(&mut out, 0xFB30 | rn, (ra << 12) | (rd << 8) | top | rm);
         }
+        "SMMUL" | "SMMULR" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let rbit = if base == "SMMULR" { 0x0010 } else { 0x0000 };
+            emit_t32(&mut out, 0xFB50 | rn, 0xF000 | (rd << 8) | rbit | rm);
+        }
+        "SMMLA" | "SMMLAR" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let ra = parse_reg(o3).ok_or_else(|| format!("{base} expects Ra, got `{o3}`"))?;
+            let rbit = if base == "SMMLAR" { 0x0010 } else { 0x0000 };
+            emit_t32(&mut out, 0xFB50 | rn, (ra << 12) | (rd << 8) | rbit | rm);
+        }
         "PKHBT" | "PKHTB" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;

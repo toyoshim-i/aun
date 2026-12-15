@@ -1813,3 +1813,176 @@ fn rp2350_e2e_issue617_saturating_i32_to_i16_lowers_to_ssat() {
     assert_eq!(vm.read16(0x2004_02C4), 65535);
     assert_eq!(vm.read16(0x2004_02C6), 65535);
 }
+
+#[test]
+fn rp2350_e2e_issue618_signed_fixed_const_mul_add_fuses_to_smmla() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q15 = fixed<i32, 15>;
+
+        static mut H_IN: [i32; 12] @ 0x20040100;
+        static mut INJ_IN: [i32; 12] @ 0x20040140;
+        static mut OUT_MLA: [i32; 12] @ 0x20040180;
+        static mut OUT_SAT: [i16; 12] @ 0x200401C0;
+        static mut OUT_MISC: [i32; 6] @ 0x20040200;
+
+        #[inline(never)]
+        fn fdn_mul_add(h: i32, inj: i32) -> i32 {
+            (Q15::from_raw(h) * Q15::from_raw(11585i32)).raw() +% inj
+        }
+
+        #[inline(never)]
+        fn fdn_mul_add_sat(h: i32, inj: i32) -> i16 {
+            ((Q15::from_raw(h) * Q15::from_raw(11585i32)).raw() +% inj) as| i16
+        }
+
+        #[inline(never)]
+        fn unrepresentable_coeff(h: i32, inj: i32) -> i32 {
+            // 65536 << 17 overflows signed i32 -> must fall back to smull.
+            (Q15::from_raw(h) * Q15::from_raw(65536i32)).raw() +% inj
+        }
+
+        #[inline(never)]
+        fn wrapping_mul_add(h: i32, inj: i32) -> i32 {
+            (h *% 11585i32) +% inj
+        }
+
+        #[inline(never)]
+        fn live_intermediate(h: i32, inj: i32) -> i32 {
+            let m: i32 = (Q15::from_raw(h) * Q15::from_raw(11585i32)).raw();
+            OUT_MISC[4] = m;
+            m +% inj
+        }
+
+        pub fn main() {
+            H_IN[0] = 0i32;
+            INJ_IN[0] = 0i32;
+            H_IN[1] = 1i32;
+            INJ_IN[1] = 10i32;
+            H_IN[2] = -1i32; // negative product with nonzero discarded bits: -11585 >> 15 == -1
+            INJ_IN[2] = 0i32;
+            H_IN[3] = -3i32; // -34755 >> 15 == -2
+            INJ_IN[3] = 5i32;
+            H_IN[4] = -32767i32;
+            INJ_IN[4] = -21183i32; // saturation boundary around -32768
+            H_IN[5] = 32767i32;
+            INJ_IN[5] = 21183i32;  // saturation boundary around +32767
+            H_IN[6] = 32768i32;
+            INJ_IN[6] = 21183i32;  // just over +32767
+            H_IN[7] = -32769i32;
+            INJ_IN[7] = -21183i32; // just under -32768
+            H_IN[8] = (-2147483647i32 -% 1i32); // i32::MIN
+            INJ_IN[8] = (-2147483647i32 -% 1i32); // wraps!
+            H_IN[9] = 2147483647i32; // i32::MAX
+            INJ_IN[9] = 2147483647i32; // wraps!
+            H_IN[10] = (-2147483647i32 -% 1i32);
+            INJ_IN[10] = 123456i32;
+            H_IN[11] = 2147483647i32;
+            INJ_IN[11] = -123456i32;
+
+            for i in 0u32..12u32 {
+                let h: i32 = H_IN[i];
+                let inj: i32 = INJ_IN[i];
+                OUT_MLA[i] = fdn_mul_add(h, inj);
+                OUT_SAT[i] = fdn_mul_add_sat(h, inj);
+            }
+            OUT_MISC[0] = unrepresentable_coeff(-12345i32, 77i32);
+            OUT_MISC[1] = unrepresentable_coeff(100000i32, -55i32);
+            OUT_MISC[2] = wrapping_mul_add(-12345i32, 77i32);
+            OUT_MISC[3] = wrapping_mul_add(200000i32, 100000i32);
+            OUT_MISC[5] = live_intermediate(-98765i32, 4321i32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #618");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #618");
+    let asm = &out.asm_listing;
+    let fn_body = |name: &str| {
+        let needle = format!("// fn {name}");
+        let start = asm
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start + 1..];
+        let end = rest.find("// fn ").unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    let mla = fn_body("fdn_mul_add");
+    assert!(
+        mla.contains("smmla ") && !mla.contains("smull "),
+        "issue #618: expected smmla without smull in fdn_mul_add:\n{mla}"
+    );
+    let mla_sat = fn_body("fdn_mul_add_sat");
+    assert!(
+        mla_sat.contains("smmla ") && mla_sat.contains("ssat ") && !mla_sat.contains("smull "),
+        "issue #618: expected smmla + ssat in fdn_mul_add_sat:\n{mla_sat}"
+    );
+    let unrep = fn_body("unrepresentable_coeff");
+    assert!(
+        unrep.contains("smull ") && !unrep.contains("smmla "),
+        "issue #618: unrepresentable scaled coeff must fall back to smull:\n{unrep}"
+    );
+    let wrap = fn_body("wrapping_mul_add");
+    assert!(
+        !wrap.contains("smmla ") && !wrap.contains("smmul "),
+        "issue #618: ordinary wrapping multiply must stay distinct from smmla:\n{wrap}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let pairs: [(i32, i32); 12] = [
+        (0, 0),
+        (1, 10),
+        (-1, 0),
+        (-3, 5),
+        (-32767, -21183),
+        (32767, 21183),
+        (32768, 21183),
+        (-32769, -21183),
+        (i32::MIN, i32::MIN),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, 123456),
+        (i32::MAX, -123456),
+    ];
+    for (i, &(h, inj)) in pairs.iter().enumerate() {
+        let exp = (((i64::from(h) * 11585i64) >> 15) as i32).wrapping_add(inj);
+        let exp_sat = exp.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        assert_eq!(
+            vm.read32(0x2004_0180 + (i as u32) * 4) as i32,
+            exp,
+            "pair {i} ({h}, {inj}) fdn_mul_add mismatch"
+        );
+        assert_eq!(
+            vm.read16(0x2004_01C0 + (i as u32) * 2) as i16,
+            exp_sat,
+            "pair {i} ({h}, {inj}) fdn_mul_add_sat mismatch"
+        );
+    }
+    assert_eq!(
+        vm.read32(0x2004_0200) as i32,
+        (((i64::from(-12345i32) * 65536i64) >> 15) as i32).wrapping_add(77)
+    );
+    assert_eq!(
+        vm.read32(0x2004_0204) as i32,
+        (((i64::from(100000i32) * 65536i64) >> 15) as i32).wrapping_add(-55)
+    );
+    assert_eq!(
+        vm.read32(0x2004_0208) as i32,
+        (-12345i32).wrapping_mul(11585).wrapping_add(77)
+    );
+    assert_eq!(
+        vm.read32(0x2004_020C) as i32,
+        200000i32.wrapping_mul(11585).wrapping_add(100000)
+    );
+    let m_live = ((i64::from(-98765i32) * 11585i64) >> 15) as i32;
+    assert_eq!(vm.read32(0x2004_0210) as i32, m_live);
+    assert_eq!(vm.read32(0x2004_0214) as i32, m_live.wrapping_add(4321));
+}
