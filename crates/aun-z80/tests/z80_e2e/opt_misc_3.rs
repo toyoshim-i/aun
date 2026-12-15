@@ -302,3 +302,63 @@ fn z80_e2e_issue621_u8_table_lookup_reorders_ld_de_and_outlines() {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(&cpu.ram[0xC110..0xC115], &[7, 8, 9, 60, 3]);
 }
+
+#[test]
+fn z80_e2e_issue620_no_hl_ram_pair_bounce_on_16bit_arg_and_lerp() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        static mut OUT_LO: u8 @ 0xC100;
+        static mut OUT_HI: u8 @ 0xC101;
+        static mut ARG_A: u8 @ 0xC102;
+        static mut ARG_E: u8 @ 0xC103;
+        static mut ARG_X: u8 @ 0xC104;
+
+        #[inline(never)]
+        fn draw_spr16(a: u8, e: u8, addr: u16, x: u8) {
+            OUT_LO = (addr as u8) +% a;
+            OUT_HI = ((addr >> 8u16) as u8) +% e +% x;
+        }
+
+        #[inline(never)]
+        fn caller_helper(base: u16, off: u16) {
+            let ptr: u16 = base +% off;
+            let a: u8 = ARG_A;
+            let e: u8 = ARG_E;
+            let x: u8 = ARG_X;
+            draw_spr16(a, e, ptr, x);
+        }
+
+        pub fn main() {
+            ARG_A = 3u8;
+            ARG_E = 5u8;
+            ARG_X = 7u8;
+            caller_helper(0x1230u16, 0x0104u16);
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #620");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #620");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("caller_helper:").expect("caller_helper");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    assert!(
+        !body.contains("ld bc, (__aun_ram") && !body.contains("ld de, (__aun_ram"),
+        "issue #620: expected no 16-bit __aun_ram spill bounce in caller_helper:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 0x34u8.wrapping_add(3));
+    assert_eq!(cpu.ram[0xC101], 0x13u8.wrapping_add(5).wrapping_add(7));
+}

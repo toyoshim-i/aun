@@ -352,6 +352,19 @@ pub(super) fn simplify_zero_init_loop_guards(lines: &[LirLine]) -> (LineBuffer, 
     (out, changed)
 }
 
+fn sym_to_abs_ram_addr(expr: &SymExpr, uchiguri_base: Option<u16>) -> Option<u16> {
+    match (expr, uchiguri_base) {
+        (SymExpr::Sym(s), Some(base)) if s == "__aun_ram" => Some(base),
+        (SymExpr::SymOffset(s, off), Some(base)) if s == "__aun_ram" && *off >= 0 => {
+            Some(base.wrapping_add(*off as u16))
+        }
+        (SymExpr::Sym(s), None) if s == "__aun_ram" => Some(0),
+        (SymExpr::SymOffset(s, off), None) if s == "__aun_ram" && *off >= 0 => Some(*off as u16),
+        (SymExpr::Addr(a), None) => Some(*a),
+        _ => None,
+    }
+}
+
 fn parse_aun_ram_off(expr: &SymExpr) -> Option<u16> {
     match expr {
         SymExpr::Sym(s) if s == "__aun_ram" => Some(0),
@@ -397,6 +410,7 @@ pub(super) fn eliminate_dead_indexed_stores(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = partition_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -530,12 +544,13 @@ pub(super) fn eliminate_dead_indexed_stores(
                                     base: Reg16::HL,
                                     displacement: 0,
                                 } => scan_hl.is_some_and(|off| {
-                                    is_disjoint_private_ram(off, sb_range, priv_ranges, allow_priv)
+                                    let abs = uchiguri_base.unwrap_or(0).wrapping_add(off);
+                                    is_disjoint_private_ram(abs, sb_range, priv_ranges, allow_priv)
                                 }),
                                 MemoryAddress::Fixed(sym) => {
-                                    parse_aun_ram_off(sym).is_some_and(|off| {
+                                    sym_to_abs_ram_addr(sym, uchiguri_base).is_some_and(|abs| {
                                         is_disjoint_private_ram(
-                                            off,
+                                            abs,
                                             sb_range,
                                             priv_ranges,
                                             allow_priv,
@@ -715,6 +730,219 @@ pub(super) fn reorder_u8_table_idx_de_first(lines: &[LirLine]) -> (LineBuffer, b
     (out, changed)
 }
 
+fn sym_expr_fixed_disjoint(a: &SymExpr, a_sz: u16, b: &SymExpr, b_sz: u16) -> bool {
+    match (a, b) {
+        (SymExpr::Addr(a0), SymExpr::Addr(b0)) => {
+            let a_end = u32::from(*a0) + u32::from(a_sz);
+            let b_end = u32::from(*b0) + u32::from(b_sz);
+            a_end <= u32::from(*b0) || b_end <= u32::from(*a0)
+        }
+        (SymExpr::Sym(sa), SymExpr::Sym(sb)) => sa != sb,
+        (SymExpr::Sym(sa), SymExpr::SymOffset(sb, bo)) => {
+            sa != sb || i32::from(*bo) >= i32::from(a_sz) || (i32::from(*bo) + i32::from(b_sz)) <= 0
+        }
+        (SymExpr::SymOffset(sa, ao), SymExpr::Sym(sb)) => {
+            sa != sb || i32::from(*ao) >= i32::from(b_sz) || (i32::from(*ao) + i32::from(a_sz)) <= 0
+        }
+        (SymExpr::SymOffset(sa, ao), SymExpr::SymOffset(sb, bo)) => {
+            if sa != sb {
+                return true;
+            }
+            let a0 = i32::from(*ao);
+            let a1 = a0 + i32::from(a_sz);
+            let b0 = i32::from(*bo);
+            let b1 = b0 + i32::from(b_sz);
+            a1 <= b0 || b1 <= a0
+        }
+        _ => false,
+    }
+}
+
+fn pair_hi_lo(r: Reg16) -> Option<(Reg8, Reg8)> {
+    match r {
+        Reg16::BC => Some((Reg8::B, Reg8::C)),
+        Reg16::DE => Some((Reg8::D, Reg8::E)),
+        Reg16::HL => Some((Reg8::H, Reg8::L)),
+        _ => None,
+    }
+}
+
+/// #620: Eliminate 16-bit `HL/DE/BC -> __aun_ram -> BC/DE/HL` spill bounces within a basic block.
+/// When `ld (addr), src_pair` is followed (with no intervening write to `src_pair` or `addr`) by
+/// `ld dst_pair, (addr)`, replace the 4-byte `ED`-prefixed reload with:
+/// - `ex de, hl` (1 B / 4 T) when swapping `HL <-> DE` and `src_pair` is dead after the reload,
+/// - `ld hi_dst, hi_src; ld lo_dst, lo_src` (2 B / 8 T) otherwise,
+/// - nothing (0 B) when `dst_pair == src_pair`.
+///
+/// Subsequent dead-scratch-store passes then drop `ld (addr), src_pair` if `addr` has no other
+/// remaining readers.
+pub(super) fn eliminate_ram_pair_bounces(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = partition_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => Some(lbl.strip_suffix("__ix").unwrap_or(lbl.as_str())),
+            _ => None,
+        };
+        let sb_range = fn_name.and_then(|f| fn_sb_ranges.get(f).copied());
+        let priv_ranges = fn_name.and_then(|f| fn_private_ranges.get(f).map(Vec::as_slice));
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        // Per-line replacement (None = keep original line, Some(vec) = replace with vec).
+        let mut replacements: Vec<Option<Vec<LirLine>>> = vec![None; fn_e - fn_s];
+        let mut in_asm = false;
+        let mut in_volatile = false;
+
+        for i in fn_s..fn_e {
+            match lines[i].annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => in_asm = false,
+                Some(LirRegion::VolatileBegin) => in_volatile = true,
+                Some(LirRegion::VolatileEnd) => in_volatile = false,
+                _ => {}
+            }
+            if in_asm || in_volatile || replacements[i - fn_s].is_some() {
+                continue;
+            }
+            let Some(LirInst::St16Mem { addr, src }) = inst_of(&lines[i]) else {
+                continue;
+            };
+            let Some((src_hi, src_lo)) = pair_hi_lo(*src) else {
+                continue;
+            };
+            let abs_ram = sym_to_abs_ram_addr(addr, uchiguri_base);
+            let is_sb = abs_ram.is_some_and(|abs| {
+                sb_range.is_some_and(|(s, e)| abs >= s && abs.saturating_add(2) <= e)
+            });
+            let is_priv = abs_ram.is_some_and(|abs| {
+                priv_ranges.is_some_and(|rs| {
+                    rs.iter()
+                        .any(|&(s, e)| abs >= s && abs.saturating_add(2) <= e)
+                })
+            });
+
+            for j in (i + 1)..fn_e {
+                if is_barrier_comment(&lines[j]) {
+                    break;
+                }
+                match &kinds[j] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { .. } => {}
+                }
+                if replacements[j - fn_s].is_some() {
+                    break;
+                }
+                let Some(jinst) = inst_of(&lines[j]) else {
+                    break;
+                };
+                if let LirInst::Ld16Mem { dst, addr: addr2 } = jinst
+                    && addr2 == addr
+                    && let Some((dst_hi, dst_lo)) = pair_hi_lo(*dst)
+                {
+                    if *dst == *src {
+                        replacements[j - fn_s] = Some(Vec::new());
+                        changed = true;
+                        continue;
+                    }
+                    let can_ex = matches!(
+                        (*src, *dst),
+                        (Reg16::HL, Reg16::DE) | (Reg16::DE, Reg16::HL)
+                    ) && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        j + 1,
+                        RegSet::r16(*src),
+                        FlagSet::NONE,
+                    );
+                    if can_ex {
+                        replacements[j - fn_s] = Some(vec![LirLine::from(LirInst::ExDeHl)]);
+                        changed = true;
+                        // `ex de, hl` clobbers `src`, so stop tracking `src` after `j`.
+                        break;
+                    }
+                    replacements[j - fn_s] = Some(vec![
+                        LirLine::from(LirInst::Ld8 {
+                            dst: dst_hi,
+                            src: Op8::Reg(src_hi),
+                        }),
+                        LirLine::from(LirInst::Ld8 {
+                            dst: dst_lo,
+                            src: Op8::Reg(src_lo),
+                        }),
+                    ]);
+                    changed = true;
+                    continue;
+                }
+
+                let eff = jinst.effects();
+                if eff.flow != ControlFlow::Next
+                    || eff.unknown
+                    || eff.io
+                    || eff.changes_interrupts
+                    || eff.writes.intersects(RegSet::r16(*src))
+                {
+                    break;
+                }
+                let mut may_overwrite = false;
+                for mem in eff.memory.iter().flatten() {
+                    if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
+                        let safe = match mem.address {
+                            MemoryAddress::Indirect {
+                                base: Reg16::SP, ..
+                            } => true,
+                            MemoryAddress::Fixed(sym2) => {
+                                let sz2 = match mem.size {
+                                    crate::lir::MemorySize::Bytes(b) => b,
+                                    _ => u16::MAX,
+                                };
+                                sz2 != u16::MAX
+                                    && (sym_expr_fixed_disjoint(addr, 2, sym2, sz2)
+                                        || ((is_sb || is_priv) && matches!(sym2, SymExpr::Addr(_))))
+                            }
+                            _ => is_sb,
+                        };
+                        if !safe {
+                            may_overwrite = true;
+                            break;
+                        }
+                    }
+                }
+                if may_overwrite {
+                    break;
+                }
+            }
+        }
+
+        for idx in fn_s..fn_e {
+            if let Some(repl) = &replacements[idx - fn_s] {
+                for line in repl {
+                    out.push(line.clone());
+                }
+            } else {
+                out.push(lines[idx].clone());
+            }
+        }
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +1110,89 @@ lookup:
             LirLine::parse_legacy_lines(&e_idx.lines().map(str::to_string).collect::<Vec<_>>());
         let (_, changed_e) = reorder_u8_table_idx_de_first(&lines_e);
         assert!(!changed_e);
+    }
+
+    #[test]
+    fn issue620_eliminates_hl_ram_pair_bounces_and_respects_liveness() {
+        // Example 1: HL dead after `ld de, (__aun_ram + 557)` -> `ex de, hl` (1 B).
+        let ex1 = "\
+s5b_tele_lerp:
+    ld l, c
+    ld h, 0x00
+    ld (__aun_ram + 557), hl
+    ld a, b
+    ld de, (__aun_ram + 557)
+    ld hl, 0x0000
+    add hl, de
+    ret ; @live=h,l
+";
+        let mut priv_r = HashMap::new();
+        priv_r.insert("s5b_tele_lerp".to_string(), vec![(557u16, 559u16)]);
+        let lines =
+            LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out, changed) = eliminate_ram_pair_bounces(&lines, &priv_r, &HashMap::new());
+        assert!(changed);
+        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got.contains("ex de, hl") && !got.contains("ld de, (__aun_ram + 557)"),
+            "issue #620 Example 1: expected ex de, hl replacing ld de, (__aun_ram + 557):\n{got}"
+        );
+
+        // Soundness: when HL is still live after `ld de, (addr)`, must emit `ld d, h; ld e, l` (NOT `ex de, hl`).
+        let hl_live = ex1.replace("    ld hl, 0x0000\n", "");
+        let lines_live =
+            LirLine::parse_legacy_lines(&hl_live.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out_live, changed_live) =
+            eliminate_ram_pair_bounces(&lines_live, &priv_r, &HashMap::new());
+        assert!(changed_live);
+        let got_live = out_live.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        assert!(
+            got_live.contains("ld d, h\n    ld e, l") && !got_live.contains("ex de, hl"),
+            "issue #620 soundness: live HL after reload must use ld d, h; ld e, l:\n{got_live}"
+        );
+
+        // Example 2: `ld (__aun_ram + 578), hl` followed by disjoint stores + `push bc` + `ld bc, (__aun_ram + 578)`
+        // folds to `ld b, h; ld c, l` AND full peephole eliminates the dead `ld (__aun_ram + 578), hl` store!
+        let ex2 = "\
+__aun_ram = 0xC000
+render_vfx:
+    add hl, de
+    ld (__aun_ram + 578), hl
+    ld a, (__aun_ram + 569)
+    ld (__aun_ram + 554), a
+    ld a, (__aun_ram + 568)
+    ld e, a
+    ld a, (__aun_ram + 566)
+    push bc
+    ld bc, (__aun_ram + 578)
+    call draw_spr16 ; @uses=a,e,b,c
+    pop bc
+    ret ; @live=-
+";
+        let mut priv2 = HashMap::new();
+        priv2.insert(
+            "render_vfx".to_string(),
+            vec![
+                (0xC000 + 554u16, 0xC000 + 555u16),
+                (0xC000 + 566u16, 0xC000 + 570u16),
+                (0xC000 + 578u16, 0xC000 + 580u16),
+            ],
+        );
+        let mut sb2 = HashMap::new();
+        sb2.insert("render_vfx".to_string(), (0xC000 + 578u16, 0xC000 + 580u16));
+        let full = crate::peephole::optimize_asm_full(ex2, &priv2, &sb2, &Default::default());
+        assert!(
+            full.contains("ld b, h\n    ld c, l")
+                && !full.contains("ld bc, (__aun_ram + 578)")
+                && !full.contains("ld (__aun_ram + 578), hl"),
+            "issue #620 Example 2: expected ld b, h; ld c, l and dead store elimination:\n{full}"
+        );
+
+        // Soundness: intervening write to HL blocks the rewrite.
+        let hl_clob = ex1.replace("    ld a, b\n", "    inc hl\n");
+        let lines_c =
+            LirLine::parse_legacy_lines(&hl_clob.lines().map(str::to_string).collect::<Vec<_>>());
+        let (_, changed_c) = eliminate_ram_pair_bounces(&lines_c, &priv_r, &HashMap::new());
+        assert!(!changed_c);
     }
 }
