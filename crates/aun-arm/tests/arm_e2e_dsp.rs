@@ -797,3 +797,84 @@ fn rp2350_e2e_issue610_deferred_index_addr_load_store_preserves_base_and_index()
         );
     }
 }
+
+#[test]
+fn rp2350_e2e_issue611_ldrsh_sub_offset_tap0() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut PCM_BYTES: [u8; 32] @ 0x20040200;
+        static mut OUT: [i32; 8] @ 0x20040100;
+
+        #[inline(always)]
+        fn read_s16_le(off: u32) -> i32 {
+            let lo: u16 = PCM_BYTES[off] as u16;
+            let hi: u16 = PCM_BYTES[off +% 1u32] as u16;
+            (((lo | (hi << 8u16)) as i16) as i32)
+        }
+
+        #[inline(never)]
+        fn read_four_taps(idx: u32, len: u32) -> i32 {
+            let mut s0: i32 = 0i32;
+            let mut s1: i32 = 0i32;
+            let mut s2: i32 = 0i32;
+            let mut s3: i32 = 0i32;
+            if idx >= 1u32 && (idx +% 2u32) < len {
+                let b: u32 = idx << 1u32;
+                s0 = read_s16_le(b -% 2u32);
+                s1 = read_s16_le(b);
+                s2 = read_s16_le(b +% 2u32);
+                s3 = read_s16_le(b +% 4u32);
+            } else {
+                let b: u32 = idx << 1u32;
+                s0 = read_s16_le(b);
+                s1 = s0;
+                s2 = s0;
+                s3 = s0;
+            }
+            s0 +% s1 *% 2i32 +% s2 *% 3i32 +% s3 *% 4i32
+        }
+
+        pub fn main() {
+            // Write 8 signed 16-bit samples in little-endian: [-1000, -1, 0, 1234, -32767, 32767, 500, -250]
+            let vals: [i16; 8] = [-1000i16, -1i16, 0i16, 1234i16, -32767i16, 32767i16, 500i16, -250i16];
+            for i in 0u32..8u32 {
+                let u: u16 = vals[i] as u16;
+                PCM_BYTES[i << 1u32] = u as u8;
+                PCM_BYTES[(i << 1u32) +% 1u32] = (u >> 8u16) as u8;
+            }
+            OUT[0] = read_four_taps(2u32, 8u32); // [-1, 0, 1234, -32767]
+            OUT[1] = read_four_taps(3u32, 8u32); // [0, 1234, -32767, 32767]
+            OUT[2] = read_four_taps(0u32, 8u32); // boundary fallback: [-1000]*4
+            OUT[3] = read_four_taps(6u32, 8u32); // boundary fallback: [500]*4
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #611");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #611");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn read_four_taps").expect("read_four_taps");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    let ldrsh_cnt = body.matches("ldrsh ").count();
+    assert!(
+        ldrsh_cnt >= 4 && !body.contains("ldrb "),
+        "issue #611: expected >=4 ldrsh and 0 ldrb in read_four_taps (got {ldrsh_cnt} ldrsh):\n{body}"
+    );
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2004_0100) as i32, -1 + 1234 * 3 + (-32767) * 4);
+    assert_eq!(
+        vm.read32(0x2004_0104) as i32,
+        1234 * 2 + (-32767) * 3 + 32767 * 4
+    );
+    assert_eq!(vm.read32(0x2004_0108) as i32, -1000 * 10);
+    assert_eq!(vm.read32(0x2004_010C) as i32, 500 * 10);
+}

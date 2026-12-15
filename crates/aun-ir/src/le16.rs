@@ -196,12 +196,12 @@ pub fn detect_le16_loads(
                     },
                 ) = (&insts[addr_lo_i], &insts[addr_hi_i])
                 && base_lo == base_hi
-                && let Some(&idx_hi_i) = def_idx.get(idx_hi_v)
             {
-                let resolve_add = |v: ValueId| -> (ValueId, u32) {
+                let idx_hi_i_opt = def_idx.get(idx_hi_v).copied();
+                let resolve_add_sub = |v: ValueId| -> (ValueId, u32) {
                     if let Some(&di) = def_idx.get(&v)
                         && let IrInst::BinOp {
-                            op: IrBinOp::Add,
+                            op,
                             ty,
                             lhs: al,
                             rhs: ar,
@@ -210,17 +210,27 @@ pub fn detect_le16_loads(
                         // Narrow indices can wrap between the two bytes (#530).
                         && program.type_size(ty) == 4
                     {
-                        if let Some(&(c, _)) = fn_consts.get(ar) {
-                            return (*al, c);
-                        }
-                        if let Some(&(c, _)) = fn_consts.get(al) {
-                            return (*ar, c);
+                        match op {
+                            IrBinOp::Add => {
+                                if let Some(&(c, _)) = fn_consts.get(ar) {
+                                    return (*al, c);
+                                }
+                                if let Some(&(c, _)) = fn_consts.get(al) {
+                                    return (*ar, c);
+                                }
+                            }
+                            IrBinOp::Sub => {
+                                if let Some(&(c, _)) = fn_consts.get(ar) {
+                                    return (*al, c.wrapping_neg());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     (v, 0)
                 };
-                let (lo_root, lo_off) = resolve_add(*idx_lo);
-                let (hi_root, hi_off) = resolve_add(*idx_hi_v);
+                let (lo_root, lo_off) = resolve_add_sub(*idx_lo);
+                let (hi_root, hi_off) = resolve_add_sub(*idx_hi_v);
                 let is_plus_one = (hi_root == *idx_lo && hi_off == 1)
                     || (hi_root == lo_root && hi_off == lo_off.wrapping_add(1));
                 if is_plus_one {
@@ -230,7 +240,7 @@ pub fn detect_le16_loads(
                         None,
                         Some(addr_lo_i),
                         addr_hi_i,
-                        Some(idx_hi_i),
+                        idx_hi_i_opt,
                         b_lo_i,
                         b_hi_i,
                         lo16_i,
