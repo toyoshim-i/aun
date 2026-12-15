@@ -702,3 +702,73 @@ f_hl_live:
         "issue #600 soundness: must preserve ld hl when HL is live:\n{f4}"
     );
 }
+
+#[test]
+fn issue601_preserves_a_eq_reg_across_cp_and_cond_branch() {
+    let asm = "\
+f_clamp_e:
+    ld a, e
+    cp 0x04
+    jr c, f_clamp_e_bb6
+    ld a, e
+    cp 0xBD
+    jr nc, f_clamp_e_bb8
+    ld b, e
+    ret ; @live=b
+f_clamp_e_bb6:
+    ld b, 0x04
+    ret ; @live=b
+f_clamp_e_bb8:
+    ld b, 0xBD
+    ret ; @live=b
+
+f_chain_ix:
+    ld e, (ix + 1)
+    ld a, e
+    cp 0x01
+    jr z, f_chain_ix_bb1
+    ld a, e
+    cp 0x02
+    jr z, f_chain_ix_bb2
+    xor a
+    ret ; @live=a
+f_chain_ix_bb1:
+    ld a, 0x0A
+    ret ; @live=a
+f_chain_ix_bb2:
+    ld a, 0x14
+    ret ; @live=a
+
+f_neg_ex_de_hl:
+    ld a, e
+    ex de, hl
+    ld a, e
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("f_clamp_e");
+    let f2 = slice("f_chain_ix");
+    let f3 = slice("f_neg_ex_de_hl");
+    assert_eq!(
+        f1.matches("ld a, e").count(),
+        1,
+        "issue #601: redundant second ld a, e after cp+jr c must be dropped:\n{f1}"
+    );
+    assert!(
+        !f2.contains("ld e, (ix + 1)") && f2.contains("ld a, (ix + 1)"),
+        "issue #601: dropping redundant ld a, e must allow ld e, (ix+1); ld a, e -> ld a, (ix+1):\n{f2}"
+    );
+    assert!(
+        f3.contains("ex de, hl") && f3.matches("ld a, e").count() == 2,
+        "issue #601 soundness: ex de, hl changes E so second ld a, e must stay:\n{f3}"
+    );
+}

@@ -169,6 +169,21 @@ impl RegCache {
             }
             _ => {}
         }
+        let clears_a_eq = match reg {
+            "b" => self.a_eq_reg == Some('b'),
+            "c" => self.a_eq_reg == Some('c'),
+            "bc" => matches!(self.a_eq_reg, Some('b' | 'c')),
+            "d" => self.a_eq_reg == Some('d'),
+            "e" => self.a_eq_reg == Some('e'),
+            "de" => matches!(self.a_eq_reg, Some('d' | 'e')),
+            "h" => self.a_eq_reg == Some('h'),
+            "l" => self.a_eq_reg == Some('l'),
+            "hl" => matches!(self.a_eq_reg, Some('h' | 'l')),
+            _ => false,
+        };
+        if clears_a_eq {
+            self.a_eq_reg = None;
+        }
     }
 
     fn find_r8_for_ix_byte(&self, d: i8) -> Option<crate::lir::Reg8> {
@@ -996,6 +1011,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 b::Arg::R8(crate::lir::Reg8::C),
                             ],
                         )));
+                        cache.invalidate_r8("hl");
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
@@ -1018,6 +1034,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 b::Arg::R8(crate::lir::Reg8::C),
                             ],
                         )));
+                        cache.invalidate_r8("de");
                         cache.de_addrs.clear();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -1032,6 +1049,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 b::Opcode::Ld,
                                 vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(mem_str))],
                             )));
+                            cache.invalidate_r8("hl");
                             cache.hl_addrs.clear();
                             cache.hl_addrs.insert(mem_addr);
                             cache.hl_ix_disp = Some(d0);
@@ -1041,6 +1059,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 b::Opcode::Ld,
                                 vec![b::Arg::R16(crate::lir::Reg16::DE), b::arg(&(mem_str))],
                             )));
+                            cache.invalidate_r8("de");
                             cache.de_addrs.clear();
                             cache.de_addrs.insert(mem_addr);
                             cache.de_ix_disp = Some(d0);
@@ -1051,10 +1070,12 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         continue;
                     }
                     if to_hl {
+                        cache.invalidate_r8("hl");
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
                     } else {
+                        cache.invalidate_r8("de");
                         cache.de_addrs.clear();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -1090,6 +1111,10 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             cache.a_eq_reg = match reg {
                                 crate::lir::Reg8::B => Some('b'),
                                 crate::lir::Reg8::C => Some('c'),
+                                crate::lir::Reg8::D => Some('d'),
+                                crate::lir::Reg8::E => Some('e'),
+                                crate::lir::Reg8::H => Some('h'),
+                                crate::lir::Reg8::L => Some('l'),
                                 _ => None,
                             };
                             cache.a_imm = None;
@@ -1125,6 +1150,10 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             cache.a_eq_reg = match reg {
                                 crate::lir::Reg8::B => Some('b'),
                                 crate::lir::Reg8::C => Some('c'),
+                                crate::lir::Reg8::D => Some('d'),
+                                crate::lir::Reg8::E => Some('e'),
+                                crate::lir::Reg8::H => Some('h'),
+                                crate::lir::Reg8::L => Some('l'),
                                 _ => None,
                             };
                             cache.a_imm = None;
@@ -1177,8 +1206,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         cache.r8_ix_disp[ri] = Some(d);
                         if let Some(sr) = fwd_reg {
-                            if sr == crate::lir::Reg8::A && matches!(dst_l.as_str(), "b" | "c") {
-                                cache.a_eq_reg = Some(dst_l.chars().next().unwrap());
+                            if sr == crate::lir::Reg8::A {
+                                cache.a_eq_reg = dst_l.chars().next();
                             }
                             out.push(LirLine::from(b::build(
                                 b::Opcode::Ld,
@@ -1227,8 +1256,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         cache.r8_iy_disp[ri] = Some(d);
                         if let Some(sr) = fwd_reg {
-                            if sr == crate::lir::Reg8::A && matches!(dst_l.as_str(), "b" | "c") {
-                                cache.a_eq_reg = Some(dst_l.chars().next().unwrap());
+                            if sr == crate::lir::Reg8::A {
+                                cache.a_eq_reg = dst_l.chars().next();
                             }
                             out.push(LirLine::from(b::build(
                                 b::Opcode::Ld,
@@ -1293,6 +1322,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                     for _ in 0..delta.abs() {
                                         out.push(LirLine::from(step_inst.clone()));
                                     }
+                                    cache.invalidate_r8("hl");
                                     cache.hl_addrs.clear();
                                     cache.hl_ix_disp = None;
                                     cache.hl_base_off = Some((cur_base, target_off));
@@ -1356,6 +1386,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 for _ in 0..delta.abs() {
                                     out.push(LirLine::from(step_inst.clone()));
                                 }
+                                cache.invalidate_r8("hl");
                                 cache.hl_addrs.clear();
                                 cache.hl_ix_disp = None;
                                 cache.hl_base_off = Some((cur_base, target_off));
@@ -1770,13 +1801,21 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         continue;
                     }
 
-                    // Eliminate redundant `ld a, b/c` or `ld b/c, a` when A already equals that reg!
+                    // Eliminate redundant `ld a, r` or `ld r, a` when A already equals `r` (#601).
                     let is_noop_a_reg = matches!(
                         (dst_l.as_str(), src_l.as_str(), cache.a_eq_reg),
-                        ("a", "c", Some('c'))
-                            | ("c", "a", Some('c'))
-                            | ("a", "b", Some('b'))
+                        ("a", "b", Some('b'))
                             | ("b", "a", Some('b'))
+                            | ("a", "c", Some('c'))
+                            | ("c", "a", Some('c'))
+                            | ("a", "d", Some('d'))
+                            | ("d", "a", Some('d'))
+                            | ("a", "e", Some('e'))
+                            | ("e", "a", Some('e'))
+                            | ("a", "h", Some('h'))
+                            | ("h", "a", Some('h'))
+                            | ("a", "l", Some('l'))
+                            | ("l", "a", Some('l'))
                     );
                     if is_noop_a_reg {
                         changed = true;
@@ -1829,6 +1868,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             b::Opcode::Ld,
                             vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(hi))],
                         )));
+                        cache.invalidate_r8("hl");
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = None;
                         cache.hl_base_off = None;
@@ -1976,10 +2016,18 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     // Register-to-register or immediate load invalidates only the modified register
                     cache.invalidate_r8(&dst_l);
                     match dst_l.as_str() {
-                        "hl" | "h" | "l" => {
+                        "hl" => {
                             cache.hl_addrs.clear();
                             cache.hl_ix_disp = None;
                             cache.hl_base_off = None;
+                        }
+                        "h" | "l" => {
+                            cache.hl_addrs.clear();
+                            cache.hl_ix_disp = None;
+                            cache.hl_base_off = None;
+                            if src_l == "a" {
+                                cache.a_eq_reg = dst_l.chars().next();
+                            }
                         }
                         "de" => {
                             cache.de_addrs.clear();
@@ -1990,6 +2038,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             cache.de_addrs.clear();
                             cache.de_ix_disp = None;
                             cache.de_imm = None;
+                            if src_l == "a" {
+                                cache.a_eq_reg = dst_l.chars().next();
+                            }
                         }
                         "a" => {
                             let imm8 = immediate_value(&ops[1]).and_then(|v| u8::try_from(v).ok());
@@ -2007,33 +2058,22 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             cache.a_eq_reg = match src_l.as_str() {
                                 "b" => Some('b'),
                                 "c" => Some('c'),
+                                "d" => Some('d'),
+                                "e" => Some('e'),
+                                "h" => Some('h'),
+                                "l" => Some('l'),
                                 _ => None,
                             };
                             cache.a_imm = imm8;
                         }
-                        "b" => {
+                        "b" | "c" => {
                             cache.bc_ix_disp = None;
-                            cache.a_eq_reg = if src_l == "a" {
-                                Some('b')
-                            } else if cache.a_eq_reg == Some('b') {
-                                None
-                            } else {
-                                cache.a_eq_reg
-                            };
-                        }
-                        "c" => {
-                            cache.bc_ix_disp = None;
-                            cache.a_eq_reg = if src_l == "a" {
-                                Some('c')
-                            } else if cache.a_eq_reg == Some('c') {
-                                None
-                            } else {
-                                cache.a_eq_reg
-                            };
+                            if src_l == "a" {
+                                cache.a_eq_reg = dst_l.chars().next();
+                            }
                         }
                         "bc" => {
                             cache.bc_ix_disp = None;
-                            cache.a_eq_reg = None;
                         }
                         "ix" => {
                             cache.clear_ix_caches();
@@ -2062,6 +2102,13 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     cache.r8_iy_disp.swap(3, 5);
                     cache.hl_base_off = None;
                     cache.de_imm = None;
+                    cache.a_eq_reg = match cache.a_eq_reg {
+                        Some('d') => Some('h'),
+                        Some('h') => Some('d'),
+                        Some('e') => Some('l'),
+                        Some('l') => Some('e'),
+                        other => other,
+                    };
                     out.push(lines[i].clone());
                     i += 1;
                     continue;
