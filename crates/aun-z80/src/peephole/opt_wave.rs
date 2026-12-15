@@ -123,6 +123,110 @@ fn make_cond_branch(is_jr: bool, cond: Cond, target: &str) -> LirLine {
     }
 }
 
+/// Scans backwards within the current basic block before `before_idx` (stopping at labels,
+/// directives, barriers, or writes to `A` / `r_lim`) and returns `(a_holds_rlim, rlim_nonzero)`:
+/// - `a_holds_rlim`: `true` if `A == r_lim` at `before_idx` (e.g. `ld a, b; ld (0xEF6A), a`).
+/// - `rlim_nonzero`: `true` if `r_lim != 0` is proven at `before_idx` via an earlier
+///   `or a | and a | cp 0` + `ret z | jp z | jr z` guard on `A` while `A == r_lim` (#626).
+fn scan_a_and_nonzero_before(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_s: usize,
+    before_idx: usize,
+    r_lim: Reg8,
+) -> (bool, bool) {
+    let mut a_holds_rlim = false;
+    let mut rlim_nonzero = false;
+    let mut saw_z_exit = false;
+    let mut saw_a_zero_test_with_exit = false;
+    let mut steps = 0usize;
+    let mut k = before_idx;
+    while k > fn_s && steps < 16 {
+        k -= 1;
+        if is_barrier_comment(&lines[k]) {
+            break;
+        }
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) | RuleKind::Directive => break,
+            RuleKind::Inst { .. } => {}
+        }
+        let Some(inst) = inst_of(&lines[k]) else {
+            break;
+        };
+        steps += 1;
+
+        if matches!(
+            inst,
+            LirInst::Ret(Some(Cond::Z))
+                | LirInst::Jp {
+                    cond: Some(Cond::Z),
+                    ..
+                }
+                | LirInst::Jr {
+                    cond: Some(Cond::Z),
+                    ..
+                }
+        ) {
+            saw_z_exit = true;
+            continue;
+        }
+        if saw_z_exit
+            && matches!(
+                inst,
+                LirInst::Alu8 {
+                    op: AluOp8::Or | AluOp8::And,
+                    src: Op8::Reg(Reg8::A),
+                } | LirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    src: Op8::Imm(0),
+                }
+            )
+        {
+            saw_z_exit = false;
+            saw_a_zero_test_with_exit = true;
+            if a_holds_rlim {
+                rlim_nonzero = true;
+                break;
+            }
+            continue;
+        }
+        saw_z_exit = false;
+
+        if matches!(
+            inst,
+            LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r),
+            } if *r == r_lim
+        ) || matches!(
+            inst,
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(Reg8::A),
+            } if *dst == r_lim
+        ) {
+            a_holds_rlim = true;
+            if saw_a_zero_test_with_exit {
+                rlim_nonzero = true;
+                break;
+            }
+            continue;
+        }
+
+        let eff = inst.effects();
+        if eff.flow != ControlFlow::Next || eff.unknown {
+            break;
+        }
+        if eff.writes.intersects(reg8_to_regset(r_lim))
+            || eff.writes.intersects(RegSet::r8(Reg8::A))
+        {
+            break;
+        }
+    }
+    (a_holds_rlim, rlim_nonzero)
+}
+
 /// #626: Simplify 0-initialized unsigned loop entry guard:
 /// `ld r_lim, a; ld r_zero, 0x00; ld a, r_zero; cp r_lim; jp|jr nc|c, tgt`
 /// -> `or a; jp|jr z, tgt; ld r_lim, a; ld r_zero, 0x00` (when `r_lim`/`r_zero` dead at `tgt`),
@@ -283,66 +387,154 @@ pub(super) fn simplify_zero_init_loop_guards(lines: &[LirLine]) -> (LineBuffer, 
                 }
             }
 
-            // Form 2: `ld r_zero, 0x00; ld a, r_zero; cp r_lim; jp|jr nc, tgt` (when `r_zero` dead at `tgt`)
-            if let Some(&LirInst::Ld8 {
-                dst: r_zero,
-                src: Op8::Imm(0),
-            }) = inst_of(&lines[i])
-                && r_zero != Reg8::A
-                && let Some(i1) = next_inst_idx(lines, &kinds, i + 1, fn_e)
+            // Form 2: `ld r_zero, 0x00; ld a, r_zero; cp r_lim; jp|jr nc|c, tgt`
+            // (and `xor a; ld r_zero, a; cp r_lim; jp|jr nc|c, tgt`).
+            if let Some(i1) = next_inst_idx(lines, &kinds, i + 1, fn_e)
                 && let Some(i2) = next_inst_idx(lines, &kinds, i1 + 1, fn_e)
                 && let Some(i3) = next_inst_idx(lines, &kinds, i2 + 1, fn_e)
-                && matches!(
-                    inst_of(&lines[i1]),
-                    Some(&LirInst::Ld8 {
-                        dst: Reg8::A,
-                        src: Op8::Reg(rz2),
-                    }) if rz2 == r_zero
-                )
+                && let Some(r_zero) = match (inst_of(&lines[i]), inst_of(&lines[i1])) {
+                    (
+                        Some(&LirInst::Ld8 {
+                            dst: rz,
+                            src: Op8::Imm(0),
+                        }),
+                        Some(&LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(rz2),
+                        }),
+                    ) if rz != Reg8::A && rz == rz2 => Some(rz),
+                    (
+                        Some(&LirInst::Alu8 {
+                            op: AluOp8::Xor,
+                            src: Op8::Reg(Reg8::A),
+                        }),
+                        Some(&LirInst::Ld8 {
+                            dst: rz,
+                            src: Op8::Reg(Reg8::A),
+                        }),
+                    ) if rz != Reg8::A => Some(rz),
+                    _ => None,
+                }
                 && let Some(&LirInst::Alu8 {
                     op: AluOp8::Cp,
                     src: Op8::Reg(r_lim),
                 }) = inst_of(&lines[i2])
                 && r_lim != Reg8::A
                 && r_lim != r_zero
-                && let Some((is_jr, Cond::NC, tgt)) =
-                    inst_of(&lines[i3]).and_then(parse_cond_branch)
+                && let Some((is_jr, cond, tgt)) = inst_of(&lines[i3]).and_then(parse_cond_branch)
+                && matches!(cond, Cond::NC | Cond::C)
                 && let Some(&tgt_pos) = label_pos.get(tgt)
-                && is_dead_at(
+            {
+                let (a_holds_rlim, rlim_nonzero) =
+                    scan_a_and_nonzero_before(lines, &kinds, fn_s, i, r_lim);
+                let is_nc = cond == Cond::NC;
+                let (z_pos, nz_pos) = if is_nc {
+                    (tgt_pos, i3 + 1)
+                } else {
+                    (i3 + 1, tgt_pos)
+                };
+                if rlim_nonzero
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        nz_pos,
+                        RegSet::r8(Reg8::A),
+                        FlagSet::ALL,
+                    )
+                {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: r_zero,
+                        src: Op8::Imm(0),
+                    }));
+                    if !is_nc {
+                        out.push(if is_jr {
+                            LirLine::from(LirInst::Jr {
+                                cond: None,
+                                target: tgt.to_string(),
+                            })
+                        } else {
+                            LirLine::from(LirInst::Jp {
+                                cond: None,
+                                target: tgt.to_string(),
+                            })
+                        });
+                    }
+                    changed = true;
+                    i = i3 + 1;
+                    continue;
+                }
+                let a_dead_nz = is_dead_at(
                     lines,
                     &kinds,
                     fn_e,
                     &label_pos,
-                    i3 + 1,
+                    nz_pos,
                     RegSet::r8(Reg8::A),
                     FlagSet::ALL,
-                )
-                && is_dead_at(
+                );
+                let flags_dead_z = is_dead_at(
                     lines,
                     &kinds,
                     fn_e,
                     &label_pos,
-                    tgt_pos,
-                    reg8_to_regset(r_zero),
+                    z_pos,
+                    RegSet::NONE,
                     FlagSet::ALL,
-                )
-            {
-                out.push(LirLine::from(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Reg(r_lim),
-                }));
-                out.push(LirLine::from(LirInst::Alu8 {
-                    op: AluOp8::Or,
-                    src: Op8::Reg(Reg8::A),
-                }));
-                out.push(make_cond_branch(is_jr, Cond::Z, tgt));
-                out.push(LirLine::from(LirInst::Ld8 {
-                    dst: r_zero,
-                    src: Op8::Imm(0),
-                }));
-                changed = true;
-                i = i3 + 1;
-                continue;
+                );
+                let r_zero_dead_at_exit = is_nc
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        tgt_pos,
+                        reg8_to_regset(r_zero),
+                        FlagSet::NONE,
+                    );
+                if a_holds_rlim && a_dead_nz && flags_dead_z {
+                    let new_cond = if is_nc { Cond::Z } else { Cond::NZ };
+                    let ld_zero = LirLine::from(LirInst::Ld8 {
+                        dst: r_zero,
+                        src: Op8::Imm(0),
+                    });
+                    let or_a = LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A),
+                    });
+                    let br = make_cond_branch(is_jr, new_cond, tgt);
+                    if r_zero_dead_at_exit {
+                        out.push(or_a);
+                        out.push(br);
+                        out.push(ld_zero);
+                    } else {
+                        out.push(ld_zero);
+                        out.push(or_a);
+                        out.push(br);
+                    }
+                    changed = true;
+                    i = i3 + 1;
+                    continue;
+                }
+                if is_nc && a_dead_nz && flags_dead_z && r_zero_dead_at_exit {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(r_lim),
+                    }));
+                    out.push(LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    out.push(make_cond_branch(is_jr, Cond::Z, tgt));
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: r_zero,
+                        src: Op8::Imm(0),
+                    }));
+                    changed = true;
+                    i = i3 + 1;
+                    continue;
+                }
             }
 
             out.push(lines[i].clone());
@@ -1449,6 +1641,58 @@ render_vfx_bb2:
         assert!(
             got_alive.contains("cp b\n    jr nc, render_vfx_bb2"),
             "issue #626 soundness: live A on fallthrough must keep ld a, c; cp b:\n{got_alive}"
+        );
+
+        // #626 follow-up Site 1 (`s5b_run_stasis`): `ld b, a; or a; ret z` proves `b != 0`,
+        // eliminating the dead `ld a, c; cp b; jr nc` loop-entry guard completely (-4 B).
+        let stasis = "\
+s5b_run_stasis:
+    ld a, (0xEF6A)
+    ld b, a
+    or a
+    ret z
+    ld c, 0x00
+    ld a, c
+    cp b
+    jr nc, s5b_run_stasis_bb7
+    ld a, c
+    add a, b
+    ret
+s5b_run_stasis_bb7:
+    ret
+";
+        let got_stasis = run_opt_wave(stasis);
+        assert!(
+            !got_stasis.contains("cp b") && !got_stasis.contains("jr nc"),
+            "issue #626 Site 1: dead guard after or a; ret z must be dropped:\n{got_stasis}"
+        );
+        assert!(
+            got_stasis.contains("ld c, 0x00"),
+            "issue #626 Site 1: ld c, 0x00 must remain:\n{got_stasis}"
+        );
+
+        // #626 follow-up Site 2 (`s5b_step_primary_attack_tail9006`): `A` already holds `b`
+        // across `ld (0xEF6A), a`, so `ld c, 0x00; ld a, c; cp b; jr nc` folds directly to
+        // `or a; jr z` (even when `c` is live at exit).
+        let step_atk = "\
+s5b_step_primary_attack:
+    ld a, b
+    ld (0xEF6A), a
+    ld c, 0x00
+    ld a, c
+    cp b
+    jr nc, s5b_step_primary_attack_bb43
+    ld a, c
+    add a, b
+    ret
+s5b_step_primary_attack_bb43:
+    ld a, c
+    ret
+";
+        let got_step = run_opt_wave(step_atk);
+        assert!(
+            got_step.contains("ld c, 0x00\n    or a\n    jr z, s5b_step_primary_attack_bb43"),
+            "issue #626 Site 2: expected ld c, 0x00; or a; jr z:\n{got_step}"
         );
     }
 
