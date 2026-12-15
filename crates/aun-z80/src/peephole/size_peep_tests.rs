@@ -1209,6 +1209,9 @@ s5b_tele_sweep:
     ld de, 0x0006
     ld b, 0x0A
 s5b_tele_sweep_bb2:
+    ld a, (ix + 0)
+    or a
+    jr z, s5b_tele_sweep_bb6
     bit 3, (ix + 4)
     jr z, s5b_tele_sweep_bb6
     ld a, (ix + 4)
