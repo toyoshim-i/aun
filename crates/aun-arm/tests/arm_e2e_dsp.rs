@@ -970,3 +970,144 @@ fn rp2350_e2e_issue612_fm_phase_carry_adds_adc_shifted() {
         );
     }
 }
+
+#[test]
+fn rp2350_e2e_issue613_svf_retains_operands_across_smull_smlal() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q28 = fixed<i32, 28>;
+
+        static mut IN_BUF: [i16; 16] @ 0x20040200;
+        static mut OUT_HP: [i32; 16] @ 0x20040300;
+        static mut OUT_STATE: [i32; 2] @ 0x20040400;
+
+        #[inline(always)]
+        fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r12, r0, r0, r1\nsmlal r12, r0, r2, r3\nlsr r12, r12, #28\nlsl r0, r0, #4\norr r0, r0, r12",
+                    in("r0") a1,
+                    in("r1") b1,
+                    in("r2") a2,
+                    in("r3") b2,
+                    out("r0") res,
+                    clobbers(r0, r1, r2, r3, r12)
+                );
+            }
+            res
+        }
+
+        #[inline(always)]
+        fn mul_shr28_i32(a: i32, b: i32) -> i32 {
+            (Q28::from_raw(a) * Q28::from_raw(b)).raw()
+        }
+
+        #[inline(never)]
+        fn run_svf_hp(a1: i32, a2: i32, a3: i32, k: i32, n: u32) {
+            let mut ic1: i32 = OUT_STATE[0];
+            let mut ic2: i32 = OUT_STATE[1];
+            for i in 0u32..n {
+                let x: i32 = (IN_BUF[i] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(a1, ic1, a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(a2, ic1, a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                let kv: i32 = mul_shr28_i32(k, v1);
+                OUT_HP[i] = (x -% kv -% v2) >> 8i32;
+            }
+            OUT_STATE[0] = ic1;
+            OUT_STATE[1] = ic2;
+        }
+
+        pub fn main() {
+            IN_BUF[0] = 16000i16;
+            IN_BUF[1] = 8000i16;
+            IN_BUF[2] = -12000i16;
+            IN_BUF[3] = 24000i16;
+            IN_BUF[4] = -32000i16;
+            IN_BUF[5] = 4000i16;
+            IN_BUF[6] = -6000i16;
+            IN_BUF[7] = 18000i16;
+            IN_BUF[8] = -2000i16;
+            IN_BUF[9] = 30000i16;
+            IN_BUF[10] = -15000i16;
+            IN_BUF[11] = 1000i16;
+            IN_BUF[12] = -28000i16;
+            IN_BUF[13] = 12000i16;
+            IN_BUF[14] = 500i16;
+            IN_BUF[15] = -9000i16;
+            OUT_STATE[0] = 12345i32;
+            OUT_STATE[1] = -54321i32;
+            run_svf_hp(214748364i32, 42949673i32, 10737418i32, 134217728i32, 8u32);
+            run_svf_hp(214748364i32, 42949673i32, 10737418i32, 134217728i32, 16u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #613");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #613");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn run_svf_hp").expect("run_svf_hp");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    let first_smull = body.find("smull ").expect("first smull");
+    let second_smull = body[first_smull + 6..]
+        .find("smull ")
+        .map(|o| first_smull + 6 + o)
+        .expect("second smull");
+    let between = &body[first_smull..second_smull];
+    // At most 1 fresh coefficient load (`a3`); shared `a2`, `ic1`, and `v3` must stay in regs.
+    assert!(
+        between.matches("[r9,").count() <= 1,
+        "issue #613: unexpected frame reloads between adjacent smull/smlal pairs:\n{body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let samples: [i16; 16] = [
+        16000, 8000, -12000, 24000, -32000, 4000, -6000, 18000, -2000, 30000, -15000, 1000, -28000,
+        12000, 500, -9000,
+    ];
+    let (a1, a2, a3, k): (i64, i64, i64, i64) = (214_748_364, 42_949_673, 10_737_418, 134_217_728);
+    let mut ic1: i32 = 12345;
+    let mut ic2: i32 = -54321;
+    let mut exp_hp = [0i32; 16];
+    for block_len in [8usize, 16usize] {
+        for (idx, &s) in samples.iter().enumerate().take(block_len) {
+            let x = i32::from(s) << 8;
+            let v3 = x.wrapping_sub(ic2);
+            let v1 = ((a1 * i64::from(ic1) + a2 * i64::from(v3)) >> 28) as i32;
+            let v2_inc = ((a2 * i64::from(ic1) + a3 * i64::from(v3)) >> 28) as i32;
+            let v2 = ic2.wrapping_add(v2_inc);
+            ic1 = v1
+                .wrapping_mul(2)
+                .wrapping_sub(ic1)
+                .clamp(-1_073_741_824, 1_073_741_823);
+            ic2 = v2
+                .wrapping_mul(2)
+                .wrapping_sub(ic2)
+                .clamp(-1_073_741_824, 1_073_741_823);
+            let kv = ((k * i64::from(v1)) >> 28) as i32;
+            exp_hp[idx] = x.wrapping_sub(kv).wrapping_sub(v2) >> 8;
+        }
+    }
+    for (idx, &exp) in exp_hp.iter().enumerate() {
+        assert_eq!(
+            vm.read32(0x2004_0300 + (idx as u32) * 4) as i32,
+            exp,
+            "sample {idx} hp mismatch"
+        );
+    }
+    assert_eq!(vm.read32(0x2004_0400) as i32, ic1, "final ic1 mismatch");
+    assert_eq!(vm.read32(0x2004_0404) as i32, ic2, "final ic2 mismatch");
+}

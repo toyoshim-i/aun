@@ -622,7 +622,9 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     let pass4 = promote_bb_local_frame_spills(&pass3);
     let pass5 = crate::peephole_cfg::run_cfg_post_opts(&pass4);
     if pass5 != pass4 {
-        fold_mov_before_store_and_alu(&pass5)
+        let pass6 = crate::peephole_dsp::cse_frame_loads(&pass5);
+        let pass7 = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&pass6);
+        fold_mov_before_store_and_alu(&pass7)
     } else {
         pass5
     }

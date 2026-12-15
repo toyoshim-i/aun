@@ -504,3 +504,58 @@ osc_fm_r16__bb68:
         "issue #612 soundness: live carry temp r11 must block adds/adc fold:\n{out_live}"
     );
 }
+
+#[test]
+fn issue613_retains_svf_operands_across_adjacent_smull_smlal_pairs() {
+    let asm = "// fn render_voice_svf [ret: none] [r9_vals: 200..292]
+render_voice_svf:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+render_voice_svf__bb39:
+    mov r3, r4
+    str r3, [r9, #240]
+    mov r11, r5
+    ldrsh r2, [r10, #0]
+    lsl r2, r2, #8
+    str r2, [r9, #272]
+    sub r12, r2, r11
+    str r12, [r9, #216]
+    mov r1, r3
+    mov r3, r12
+    smull r12, r0, r7, r1
+    smlal r12, r0, r6, r3
+    lsr r12, r12, #28
+    orr r3, r12, r0, lsl #4
+    str r3, [r9, #276]
+    ldr r1, [r9, #240]
+    ldr r3, [r9, #216]
+    smull r12, r0, r6, r1
+    smlal r12, r0, r8, r3
+    lsr r12, r12, #28
+    orr r5, r12, r0, lsl #4
+    ldr r0, [r9, #276]
+    ldr r1, [r9, #240]
+    rsb r4, r1, r0, lsl #1
+    ssat r4, #31, r4
+render_voice_svf__bb46:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = crate::peephole_post::post_dsp_cleanups(asm);
+    assert!(
+        !out.contains("[r9, #240]") && !out.contains("[r9, #216]"),
+        "issue #613: expected [r9, #240] and [r9, #216] spills/reloads eliminated:\n{out}"
+    );
+    assert_eq!(out.matches("smull ").count(), 2, "{out}");
+    assert_eq!(out.matches("smlal ").count(), 2, "{out}");
+
+    // Soundness: if `r9` address escapes dynamically (e.g. `add r2, r9, r10`), non-r9 stores must
+    // invalidate cached [r9, #off] entries rather than forwarding stale values.
+    let escaped = asm.replace(
+        "    mov r3, r12\n",
+        "    add r2, r9, r10\n    str r7, [r2, #0]\n    mov r3, r12\n",
+    );
+    let out_esc = crate::peephole_post::post_dsp_cleanups(&escaped);
+    assert!(
+        out_esc.contains("ldr r3, [r9, #216]"),
+        "issue #613 soundness: escaped r9 must preserve reload of [r9, #216]:\n{out_esc}"
+    );
+}

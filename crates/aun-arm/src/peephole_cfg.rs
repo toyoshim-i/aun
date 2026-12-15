@@ -413,6 +413,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             fn_end += 1;
         }
         collapse_it_add_with_carry_cfg(&mut lines, fn_start, fn_end);
+        retarget_clobbering_spill_def_cfg(&mut lines, fn_start, fn_end);
         demote_short_loop_cs_temps_cfg(&mut lines, fn_start, fn_end);
         hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end, false);
         fn_start = fn_end;
@@ -812,6 +813,190 @@ fn collapse_it_add_with_carry_cfg(lines: &mut [String], fn_start: usize, fn_end:
             lines[j + 1] = format!("    adc {rd}, {adc_a}, {adc_b}");
         }
         i = j + 2;
+    }
+}
+
+/// Retargets a BB-local `op rDst, ...; str rDst, [r9, #store_off]` pair to a free dead register
+/// when `rDst` currently holds a cached `[r9, #cached_off]` slot that is reloaded later in the
+/// same BB (e.g. preserving `ic1`/`v3` in `r1`/`r3` across adjacent `smull`/`smlal` pairs, #613).
+fn retarget_clobbering_spill_def_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    if fn_end <= fn_start + 2 {
+        return;
+    }
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut cand_regs: Vec<&'static str> = vec!["r2", "r0", "r1", "r3", "r12"];
+    for l in &lines[fn_start..fn_end] {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("push {")
+            && let Some(inner) = rest.strip_suffix('}')
+        {
+            for tok in inner.split(',').map(str::trim) {
+                if let Some(cs) = match tok {
+                    "r4" => Some("r4"),
+                    "r5" => Some("r5"),
+                    "r6" => Some("r6"),
+                    "r7" => Some("r7"),
+                    "r8" => Some("r8"),
+                    "r10" => Some("r10"),
+                    "r11" => Some("r11"),
+                    _ => None,
+                } && !cand_regs.contains(&cs)
+                {
+                    cand_regs.push(cs);
+                }
+            }
+            break;
+        }
+    }
+
+    let mut slot_in_reg: [Option<u32>; 13] = [None; 13];
+    let mut i = fn_start;
+    while i < fn_end {
+        let t = lines[i].trim().to_string();
+        if t.is_empty() || t.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            slot_in_reg = [None; 13];
+            i += 1;
+            continue;
+        }
+        let Some((mn, ops)) = split_insn(&t) else {
+            slot_in_reg = [None; 13];
+            i += 1;
+            continue;
+        };
+        if mn.starts_with('b') || mn.starts_with("it") || mn == "cbz" || mn == "cbnz" {
+            slot_in_reg = [None; 13];
+            i += 1;
+            continue;
+        }
+        if let Some((mmn, r, off)) = parse_r9_word_mem(&t) {
+            if let Some(rb) = reg_bit(r) {
+                if mmn == "str" {
+                    for e in &mut slot_in_reg {
+                        if *e == Some(off) {
+                            *e = None;
+                        }
+                    }
+                    slot_in_reg[rb as usize] = Some(off);
+                } else {
+                    slot_in_reg[rb as usize] = Some(off);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if mn == "mov"
+            && let Some((rd, rs)) = ops.split_once(',')
+            && let (Some(db), Some(sb)) = (reg_bit(rd.trim()), reg_bit(rs.trim()))
+        {
+            slot_in_reg[db as usize] = slot_in_reg[sb as usize];
+            i += 1;
+            continue;
+        }
+        // Check `op rDst, ...; str rDst, [r9, #store_off]` where `rDst` holds a cached slot
+        // that is reloaded later in the same BB.
+        if i + 1 < fn_end
+            && matches!(
+                mn,
+                "orr"
+                    | "add"
+                    | "sub"
+                    | "rsb"
+                    | "and"
+                    | "eor"
+                    | "lsl"
+                    | "lsr"
+                    | "asr"
+                    | "mul"
+                    | "mla"
+                    | "mls"
+                    | "smulwb"
+                    | "smlawb"
+                    | "ssat"
+                    | "usat"
+            )
+            && let Some((rd_raw, rest_ops)) = ops.split_once(',')
+            && rest_ops.contains(',')
+            && let Some(rd_bit) = reg_bit(rd_raw.trim())
+            && let Some(cached_off) = slot_in_reg[rd_bit as usize]
+            && let Some(("str", st_reg, store_off)) = parse_r9_word_mem(&lines[i + 1])
+            && st_reg == rd_raw.trim()
+            && store_off != cached_off
+        {
+            let rd_name = rd_raw.trim();
+            let (u_op, _) = insn_use_def(&t, false);
+            let rd_m = 1u16 << rd_bit;
+            let op_off = i - fn_start;
+            let st_off = i + 1 - fn_start;
+            if (u_op & rd_m) == 0 && (live_after[st_off] & rd_m) == 0 {
+                // Verify `cached_off` is actually reloaded later in this BB before being stored.
+                let mut reloaded_later = false;
+                for l in &lines[i + 2..fn_end] {
+                    let lt = l.trim();
+                    if lt.is_empty() || lt.starts_with("//") {
+                        continue;
+                    }
+                    if lt.ends_with(':') || lt.starts_with('.') {
+                        break;
+                    }
+                    let Some((lmn, _)) = split_insn(lt) else {
+                        break;
+                    };
+                    if lmn.starts_with('b')
+                        || lmn.starts_with("it")
+                        || lmn == "cbz"
+                        || lmn == "cbnz"
+                    {
+                        break;
+                    }
+                    if let Some((mmn, _, loff)) = parse_r9_word_mem(lt)
+                        && loff == cached_off
+                    {
+                        if mmn == "ldr" {
+                            reloaded_later = true;
+                        }
+                        break;
+                    }
+                }
+                if reloaded_later
+                    && let Some(&alt) = cand_regs.iter().find(|&&cand| {
+                        let Some(cb) = reg_bit(cand) else {
+                            return false;
+                        };
+                        let cm = 1u16 << cb;
+                        cand != rd_name
+                            && (u_op & cm) == 0
+                            && (live_before[op_off] & cm) == 0
+                            && (live_after[st_off] & cm) == 0
+                            && slot_in_reg[cb as usize].is_none()
+                    })
+                {
+                    lines[i] = format!("    {mn} {alt}, {}", rest_ops.trim());
+                    lines[i + 1] = format!("    str {alt}, [r9, #{store_off}]");
+                    if let Some(ab) = reg_bit(alt) {
+                        for e in &mut slot_in_reg {
+                            if *e == Some(store_off) {
+                                *e = None;
+                            }
+                        }
+                        slot_in_reg[ab as usize] = Some(store_off);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // Default: invalidate registers defined by this instruction.
+        let (_, defs) = insn_use_def(&t, false);
+        for b in 0..13u8 {
+            if (defs & (1u16 << b)) != 0 {
+                slot_in_reg[b as usize] = None;
+            }
+        }
+        i += 1;
     }
 }
 

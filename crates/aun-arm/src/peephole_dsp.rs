@@ -1561,7 +1561,9 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
     let flush_chunk = |chunk: &[&str], out: &mut String| {
         let has_r9_escape = chunk.iter().any(|&l| {
             let t = l.trim();
-            t.contains("r9")
+            !t.starts_with("//")
+                && !t.starts_with('@')
+                && t.contains("r9")
                 && parse_frame_r9_mem(l).is_none()
                 && !t.starts_with("movw r9,")
                 && !t.starts_with("movt r9,")
@@ -1673,7 +1675,7 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                         cache[bi] = None;
                     }
                 }
-                "smull" | "umull" => {
+                "smull" | "umull" | "smlal" | "umlal" => {
                     let mut parts = rest.split(',');
                     if let Some(r0) = parts.next().and_then(|s| reg_idx(s.trim())) {
                         cache[r0] = None;
@@ -1691,7 +1693,13 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                     if let Some((rd, rhs)) = rest.split_once(',')
                         && let Some(rd_idx) = reg_idx(rd.trim())
                     {
-                        cache[rd_idx] = None;
+                        if mn == "mov"
+                            && let Some(rs_idx) = reg_idx(rhs.trim())
+                        {
+                            cache[rd_idx] = cache[rs_idx];
+                        } else {
+                            cache[rd_idx] = None;
+                        }
                         if mn.starts_with("ldr")
                             && rhs.contains("],")
                             && let Some(br) = rhs

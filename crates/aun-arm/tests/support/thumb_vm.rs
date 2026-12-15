@@ -821,6 +821,21 @@ impl ThumbVm {
                     self.r[ra] = p as u32;
                     self.r[rd] = (p >> 32) as u32;
                 }
+                (0xFBC0, 0x0000) => {
+                    // SMLAL RdLo(=ra), RdHi(=rd), Rn, Rm
+                    let acc = ((self.r[rd] as u64) << 32) | (self.r[ra] as u64);
+                    let p = (acc as i64)
+                        .wrapping_add((self.r[rn] as i32 as i64) * (self.r[rm] as i32 as i64));
+                    self.r[ra] = p as u32;
+                    self.r[rd] = (p >> 32) as u32;
+                }
+                (0xFBE0, 0x0000) => {
+                    // UMLAL RdLo(=ra), RdHi(=rd), Rn, Rm
+                    let acc = ((self.r[rd] as u64) << 32) | (self.r[ra] as u64);
+                    let p = acc.wrapping_add((self.r[rn] as u64) * (self.r[rm] as u64));
+                    self.r[ra] = p as u32;
+                    self.r[rd] = (p >> 32) as u32;
+                }
                 _ => panic!("ThumbVm: unimplemented MUL/DIV 0x{hw1:04X} 0x{hw2:04X}"),
             }
             return None;
