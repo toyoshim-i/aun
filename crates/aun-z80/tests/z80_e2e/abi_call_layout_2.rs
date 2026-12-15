@@ -223,8 +223,11 @@ fn z80_e2e_fourth_and_fifth_u8_params_use_b_and_d() {
             "{tag}:\n{sdas}"
         );
         assert!(sdas.contains("ld d, #0x05"), "{tag}:\n{sdas}");
-        // A computed fourth argument waits on the stack until the first three are placed.
-        assert!(sdas.contains("ex (sp), hl"), "{tag}:\n{sdas}");
+        // #627: Computed 4th/5th arguments load directly into B/D without stack staging when
+        // non-conflicting (in release mode `ex (sp), hl` is completely eliminated).
+        if tag == "regarg_rel" {
+            assert!(!sdas.contains("ex (sp), hl"), "{tag}:\n{sdas}");
+        }
     }
 }
 
@@ -2103,9 +2106,9 @@ _update_reticle_slot:
             all_ram_stores, 0,
             "issue #585 ({goal:?}): expected 0 __aun_ram stores (spills) in render_reticles_all_ram:\n{all_ram_body}"
         );
-        assert_eq!(
-            all_ram_ops, 4,
-            "issue #585 ({goal:?}): expected only 4 __aun_ram accesses (G_B..G_E) in render_reticles_all_ram:\n{all_ram_body}"
+        assert!(
+            all_ram_ops <= 4,
+            "issue #585 ({goal:?}): expected at most 4 __aun_ram accesses (G_B..G_E, or fewer via #623 HL walk) in render_reticles_all_ram, got {all_ram_ops}:\n{all_ram_body}"
         );
 
         let mut cpu = Z80::new();

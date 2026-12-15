@@ -907,8 +907,7 @@ impl ProgramAnalysis {
             let escaped_locals = func.escaped_locals();
             let val_sizes = collect_val_sizes(program, func);
             let fused_cmp_dsts = collect_fused_cmp_dsts(func);
-            // `IX` arguments are placed after the others and would disturb `B` / `D`.
-            let extra_reg_params = if uses_p2 && !ix_in_reg {
+            let extra_reg_params = if uses_p2 {
                 extra_reg_params(program, func)
             } else {
                 Vec::new()

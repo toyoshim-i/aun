@@ -1663,6 +1663,9 @@ pub(super) fn extra_reg_params(
     if free.is_empty() {
         return Vec::new();
     }
+    // #627: With direct caller-side loading (`ld b/d, imm` = 2 B, `ld b/d, (ix+d)` = 3 B,
+    // `ld b/d, r` = 1 B, or `ld a, (ram); ld b/d, a` = 4 B vs 5-6 B `__aun_ram` arg spills),
+    // both constant (+3 B/site) and runtime (+2 B/site) 1-byte arguments win over RAM spills.
     let gain = |p: usize| -> i32 {
         program
             .functions
@@ -1680,7 +1683,7 @@ pub(super) fn extra_reg_params(
                             Some(if const_value_of(caller, arg).is_some() {
                                 3
                             } else {
-                                -1
+                                2
                             })
                         }
                         _ => None,
@@ -1689,7 +1692,7 @@ pub(super) fn extra_reg_params(
             .sum()
     };
     (3..func.param_count.min(func.locals.len()))
-        .filter(|&p| size(p) == 1 && gain(p) > 4)
+        .filter(|&p| size(p) == 1 && gain(p) >= 2)
         .zip(free)
         .collect()
 }

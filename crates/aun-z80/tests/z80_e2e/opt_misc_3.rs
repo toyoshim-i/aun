@@ -613,3 +613,91 @@ put_spr:
     assert_eq!(cpu.ram[0xC130], 3);
     assert_eq!(cpu.ram[0xC131], 3);
 }
+
+#[test]
+fn z80_e2e_issue627_internal_abi_uses_free_b_d_with_ix_and_runtime_args() {
+    let src = r#"
+        target test : z80 {
+            space Rom @ 0x0000..0x3FFF;
+            space Ram @ 0xC000..0xDFFF;
+            stack Sp  @ 0xDF00..0xDFFF;
+        }
+
+        const SPR: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        static mut SEC: [u8; 8] @ 0xC100;
+        static mut OUT: [u8; 8] @ 0xC120;
+        static mut ARGS: [u8; 6] @ 0xC130;
+
+        // Example 1: (u8, u8, ptr, u8) -> A, E, BC, D (runtime color, zero __aun_ram arg spill!)
+        #[inline(never)]
+        fn draw_spr16(sx: u8, sy: u8, ptr: &const [u8; 4], color: u8) {
+            OUT[0] = sx +% sy +% ptr[1] +% color;
+        }
+
+        // Example 2: (&mut u8, u8, u8, u8, u8) -> IX, E, C, B, D (zero __aun_ram arg spills!)
+        #[inline(never)]
+        fn tele_push_sec(sec: &mut u8, x0: u8, y0: u8, x1: u8, color: u8) {
+            let idx: u8 = *sec;
+            *sec = idx +% 1u8;
+            OUT[1] = idx +% x0 +% y0;
+            OUT[2] = x1 +% color;
+        }
+
+        // Example 3: (u8, u8, u8, u8, u8, u8) -> A, E, C, B, D + 1 spilled arg
+        #[inline(never)]
+        fn tele_step(slot: u8, x0: u8, y0: u8, x1: u8, y1: u8, color: u8) {
+            OUT[3] = slot +% x0 +% y0;
+            OUT[4] = x1 +% y1 +% color;
+        }
+
+        #[inline(never)]
+        fn driver() {
+            draw_spr16(ARGS[0], ARGS[1], &SPR, ARGS[2]);
+            tele_push_sec(&mut SEC[0], ARGS[0], ARGS[1], ARGS[2], ARGS[3]);
+            tele_step(ARGS[0], ARGS[1], ARGS[2], ARGS[3], ARGS[4], ARGS[5]);
+        }
+
+        pub fn main() {
+            SEC[0] = 2u8;
+            ARGS[0] = 3u8;
+            ARGS[1] = 5u8;
+            ARGS[2] = 7u8;
+            ARGS[3] = 11u8;
+            ARGS[4] = 13u8;
+            ARGS[5] = 17u8;
+            driver();
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #627");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #627");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("driver:").expect("driver");
+    let rest = &asm[fn_start..];
+    let fn_end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+    let body = &rest[..fn_end];
+    // Neither `draw_spr16` nor `tele_push_sec` should spill any argument to `__aun_ram`!
+    // Only `tele_step`'s 6th argument (`color`) should write a single `__aun_ram` slot.
+    let ram_arg_stores = body.matches("ld (__aun_ram").count();
+    assert!(
+        ram_arg_stores <= 1,
+        "issue #627: expected at most 1 __aun_ram arg store across all 3 calls (only 6th arg of tele_step), got {ram_arg_stores}:\n{body}"
+    );
+    assert!(
+        !body.contains("ex (sp), hl"),
+        "issue #627: expected direct loading into B/D without stack staging:\n{body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 3);
+    assert_eq!(cpu.ram[0xC120], 3 + 5 + 20 + 7);
+    assert_eq!(cpu.ram[0xC121], 2 + 3 + 5);
+    assert_eq!(cpu.ram[0xC122], 7 + 11);
+    assert_eq!(cpu.ram[0xC123], 3 + 5 + 7);
+    assert_eq!(cpu.ram[0xC124], 11 + 13 + 17);
+}

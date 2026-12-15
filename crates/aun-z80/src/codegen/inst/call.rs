@@ -142,30 +142,135 @@ impl<'a> EmitCtx<'a> {
                 if need_save_de {
                     emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                 }
-                // Computed extra arguments may live in registers that later arguments
-                // overwrite, and `B` / `D` may hold sources of those: evaluate them first and
-                // keep them on the stack until arguments 0..3 are in place.
+                // #627: Classify extra register parameters (`B` / `D`) into direct non-staging
+                // buckets (`const`, `(ix+d)`, non-conflicting `val_in_reg`, or direct RAM load via
+                // free `A`) and fall back to stack staging (`push af` / `pop hl`) only when a
+                // register conflict requires it.
                 let mut staged_regs = Vec::new();
                 let mut const_regs = Vec::new();
                 let mut direct_ix_regs = Vec::new();
+                let mut direct_reg_regs: Vec<(RegLoc, RegLoc)> = Vec::new();
+                let mut direct_ram_regs: Vec<(RegLoc, ValueId)> = Vec::new();
                 let ix_preserved_for_call = ix_reg_slot.is_none() && !use_ix_static_fast_call;
+                let p0_sz_call = self.program.functions[cidx]
+                    .locals
+                    .first()
+                    .map(|p| self.program.type_size(&p.ty));
+                let a0_uses_a = ix_reg_slot != Some(0)
+                    && skip_fast_idx_slot != Some(0)
+                    && !args.is_empty()
+                    && p0_sz_call == Some(1);
+                let a1_write_mask = if reg_p1
+                    && ix_reg_slot != Some(1)
+                    && skip_fast_idx_slot != Some(1)
+                    && args.len() > 1
+                {
+                    match self.program.functions[cidx]
+                        .locals
+                        .get(1)
+                        .map(|p| self.program.type_size(&p.ty))
+                    {
+                        Some(1) => RegMask::E,
+                        Some(_) => RegMask::DE,
+                        None => RegMask::NONE,
+                    }
+                } else {
+                    RegMask::NONE
+                };
+                let a2_write_mask = if reg_p2 && skip_fast_idx_slot != Some(2) && args.len() > 2 {
+                    match self.program.functions[cidx]
+                        .locals
+                        .get(2)
+                        .map(|p| self.program.type_size(&p.ty))
+                    {
+                        Some(1) => RegMask::C,
+                        Some(_) => RegMask::BC,
+                        None => RegMask::NONE,
+                    }
+                } else {
+                    RegMask::NONE
+                };
+                let a0_clob_mask = if ix_reg_slot != Some(0)
+                    && skip_fast_idx_slot != Some(0)
+                    && p0_sz_call == Some(4)
+                {
+                    RegMask::DE
+                } else {
+                    RegMask::NONE
+                };
+                let ix_clob_mask = if ix_reg_slot == Some(1) {
+                    RegMask::DE
+                } else {
+                    RegMask::NONE
+                };
+                let early_clob_mask = a1_write_mask
+                    .union(a2_write_mask)
+                    .union(a0_clob_mask)
+                    .union(ix_clob_mask);
+                let all_extra_mask = callee_fa
+                    .extra_reg_params
+                    .iter()
+                    .fold(RegMask::NONE, |acc, &(_, r)| acc.union(r.mask()));
+                let ix_arg_reg_mask = ix_reg_slot
+                    .and_then(|p| args.get(p as usize))
+                    .and_then(|v| self.val_in_reg.get(v))
+                    .map_or(RegMask::NONE, |r| r.mask());
+                let can_defer_a0_for_extra = a0_uses_a
+                    && args.first().is_some_and(|&a0| {
+                        self.entry_a_val != Some(a0)
+                            && !self.val_in_reg.get(&a0).is_some_and(|vr| {
+                                vr.mask().intersects(a2_write_mask.union(all_extra_mask))
+                            })
+                    });
                 for &(p, reg) in &callee_fa.extra_reg_params {
                     let Some(&arg) = args.get(p) else {
                         continue;
                     };
-                    if let Some(c) = crate::analysis::const_value_of(self.func, arg) {
+                    if let Some(c) = crate::analysis::const_value_of(self.func, arg)
+                        .or_else(|| self.const_vals.get(&arg).copied())
+                    {
                         const_regs.push((reg, c as u8));
                     } else if ix_preserved_for_call
                         && let Some(&(disp, _)) = self.ix_val_loads.get(&arg)
                     {
                         direct_ix_regs.push((reg, disp));
+                    } else if let Some(&vr) = self.val_in_reg.get(&arg) {
+                        let other_extra_mask = callee_fa
+                            .extra_reg_params
+                            .iter()
+                            .filter(|&&(op, _)| op != p)
+                            .fold(RegMask::NONE, |acc, &(_, r)| acc.union(r.mask()));
+                        if !vr.mask().intersects(early_clob_mask)
+                            && !vr.mask().intersects(other_extra_mask)
+                        {
+                            direct_reg_regs.push((reg, vr));
+                        } else {
+                            staged_regs.push((reg, arg));
+                        }
+                    } else if self.entry_a_val != Some(arg)
+                        && !self.ix_val_loads.contains_key(&arg)
+                        && (!a0_uses_a
+                            || (can_defer_a0_for_extra && !ix_arg_reg_mask.intersects(reg.mask())))
+                    {
+                        direct_ram_regs.push((reg, arg));
                     } else {
                         staged_regs.push((reg, arg));
                     }
                 }
+                let direct_ram_mask = direct_ram_regs
+                    .iter()
+                    .fold(RegMask::NONE, |acc, &(r, _)| acc.union(r.mask()));
+                let will_save_ix = ix_reg_slot.is_some_and(|p| {
+                    args.get(p as usize)
+                        .is_some_and(|ix_arg| self.ix_addrs.get(ix_arg) != Some(&0))
+                }) && self.fa.uses_ix();
                 let bc_saved_early = need_save_bc && !staged_regs.is_empty();
                 if bc_saved_early {
                     emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                let ix_saved_early = will_save_ix && !staged_regs.is_empty();
+                if ix_saved_early {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                 }
                 for &(_, arg) in &staged_regs {
                     self.emit_load_a_from(arg);
@@ -259,12 +364,11 @@ impl<'a> EmitCtx<'a> {
                             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                         } else {
                             match sz {
-                                1 if a2_is_1b_ram
+                                1 if (a2_is_1b_ram || !direct_ram_regs.is_empty())
                                     && self.entry_a_val != Some(a0)
-                                    && !matches!(
-                                        self.val_in_reg.get(&a0),
-                                        Some(RegLoc::C | RegLoc::BC)
-                                    ) =>
+                                    && !self.val_in_reg.get(&a0).is_some_and(|vr| {
+                                        vr.mask().intersects(a2_write_mask.union(direct_ram_mask))
+                                    }) =>
                                 {
                                     deferred_a0 = Some(a0);
                                 }
@@ -463,6 +567,12 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
+                if a0_uses_a && !direct_ram_regs.is_empty() {
+                    for &(reg, arg) in &direct_ram_regs {
+                        self.emit_load_a_from(arg);
+                        emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::r8(Reg8::A)).unwrap();
+                    }
+                }
                 if let Some(a0) = deferred_a0 {
                     self.emit_load_a_from(a0);
                 }
@@ -473,12 +583,12 @@ impl<'a> EmitCtx<'a> {
                     && self.ix_addrs.get(&ix_arg) != Some(&0)
                 {
                     caller_saved_ix = self.fa.uses_ix();
-                    if caller_saved_ix && !ix_arg_parked {
+                    if caller_saved_ix && !ix_arg_parked && !ix_saved_early {
                         emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                     }
                     if ix_arg_parked {
                         // Swapping leaves the caller's `IX` on the stack when it must survive.
-                        if caller_saved_ix {
+                        if caller_saved_ix && !ix_saved_early {
                             emit_inst!(self.asm, Ex, b::mem(b::r16(Reg16::SP)), b::r16(Reg16::IX))
                                 .unwrap();
                         } else {
@@ -625,17 +735,28 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&va_mem)).unwrap();
                     }
                 }
-                let spill_outer_call_ix = use_ix_static_fast_call && self.in_inner_ix_region;
-                if spill_outer_call_ix && let Some(sa) = self.outer_ix_spill_addr {
-                    let sa_mem = self.fmt_ram_mem(sa);
-                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sa_mem)).unwrap();
-                }
                 // Neither form disturbs the arguments already in place (`HL` is restored).
                 for &(reg, _) in staged_regs.iter().rev() {
                     emit_inst!(self.asm, Ex, b::mem(b::r16(Reg16::SP)), b::r16(Reg16::HL)).unwrap();
                     emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::r8(Reg8::H)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                }
+                for &(reg, vr) in &direct_reg_regs {
+                    if vr != reg {
+                        emit_inst!(
+                            self.asm,
+                            Ld,
+                            b::arg(&reg.reg8_name()),
+                            b::arg(&vr.reg8_name())
+                        )
+                        .unwrap();
+                    }
+                }
+                if !a0_uses_a && !direct_ram_regs.is_empty() {
+                    for &(reg, arg) in &direct_ram_regs {
+                        self.emit_load_a_from(arg);
+                        emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::r8(Reg8::A)).unwrap();
+                    }
                 }
                 for &(reg, c) in &const_regs {
                     emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::arg(&c)).unwrap();
@@ -652,6 +773,12 @@ impl<'a> EmitCtx<'a> {
                         )
                     )
                     .unwrap();
+                }
+                let spill_outer_call_ix = use_ix_static_fast_call && self.in_inner_ix_region;
+                if spill_outer_call_ix && let Some(sa) = self.outer_ix_spill_addr {
+                    let sa_mem = self.fmt_ram_mem(sa);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sa_mem)).unwrap();
                 }
                 let callee_sym = z80_sym(&self.program.functions[cidx].name);
                 let uses_annot = {
