@@ -1861,8 +1861,27 @@ impl<'a> EmitCtx<'a> {
                 inputs,
                 outputs,
                 dst,
-                ..
+                clobbers,
             } => {
+                // 0. Caller-save live `DE`/`BC` around stack-balanced `InlineAsm` (#578).
+                let am = crate::regalloc::inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
+                let (need_save_bc, need_save_de) =
+                    if crate::regalloc::inline_asm_can_caller_save(template) {
+                        let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                        (
+                            (live_regs.0 & am.0 & RegMask::BC.0) != 0,
+                            (live_regs.0 & am.0 & RegMask::DE.0) != 0,
+                        )
+                    } else {
+                        (false, false)
+                    };
+                if need_save_bc {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                }
+
                 // 1. Load register inputs (deferred: HL before A, A last so A can be scratch).
                 let mut deferred_a: Option<ValueId> = None;
                 let mut deferred_hl: Option<ValueId> = None;
@@ -1905,6 +1924,9 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&imm)).unwrap();
                             } else if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
                                 // already in BC
+                            } else if self.val_in_reg.get(val) == Some(&RegLoc::DE) {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
                             } else if let Some(&(disp, _)) = self.ix_val_loads.get(val) {
                                 let d1 = disp.wrapping_add(1);
                                 emit_inst!(
@@ -1998,6 +2020,23 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
 
+                // Restore caller-saved `BC`/`DE` before storing `dst` / `outputs` (#578), and
+                // retain `val_in_reg` entries for registers that survived (saved or unclobbered).
+                if need_save_de {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    let de_clob = RegMask(am.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    let bc_clob = RegMask(am.0 & RegMask::BC.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+
                 // 3a. Store direct SSA register output if present (#269 Phase 2, #274).
                 let mut post_hl_val: Option<ValueId> = None;
                 let mut post_a_val: Option<ValueId> = None;
@@ -2021,6 +2060,8 @@ impl<'a> EmitCtx<'a> {
                                 if dr != r {
                                     emit_inst!(self.asm, Ld, b::arg(&dr), b::arg(&r)).unwrap();
                                 }
+                                self.val_in_reg
+                                    .retain(|_, &mut vr| !vr.mask().intersects(rl.mask()));
                             } else {
                                 let da_mem = self.fmt_dst_mem(*d);
                                 if r != "a" {
@@ -2089,6 +2130,8 @@ impl<'a> EmitCtx<'a> {
                                     }
                                     _ => unreachable!(),
                                 }
+                                self.val_in_reg
+                                    .retain(|_, &mut vr| !vr.mask().intersects(RegMask::BC));
                             } else if let Some(&RegLoc::DE) = self.fa.direct_reg_dsts.get(d)
                                 && matches!(r.as_str(), "de" | "hl" | "bc")
                             {
@@ -2111,6 +2154,8 @@ impl<'a> EmitCtx<'a> {
                                     }
                                     _ => unreachable!(),
                                 }
+                                self.val_in_reg
+                                    .retain(|_, &mut vr| !vr.mask().intersects(RegMask::DE));
                             } else {
                                 let da_mem = self.fmt_dst_mem(*d);
                                 emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
@@ -2229,7 +2274,6 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 self.clear_hl_tracking();
-                self.val_in_reg.clear();
                 self.hl_val = post_hl_val;
                 if let Some(av) = post_a_val {
                     self.entry_a_val = Some(av);

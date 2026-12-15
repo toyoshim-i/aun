@@ -351,6 +351,62 @@ fn inst_de_clobber_mask(
     }
 }
 
+/// Returns `true` when an `IrInst::InlineAsm` template is stack-balanced and non-escaping, so
+/// the caller may safely wrap it in `push de`/`push bc` ... `pop bc`/`pop de` around the block
+/// (#578). Rejects templates that reference `sp`, return/trap, perform indirect `jp (rr)`, or
+/// have unbalanced/branched `push`/`pop`.
+pub(crate) fn inline_asm_can_caller_save(template: &str) -> bool {
+    let mut push_count: i32 = 0;
+    let mut pop_count: i32 = 0;
+    let mut has_branch = false;
+    let stmts: Vec<&str> = if template.contains('\n') {
+        template
+            .lines()
+            .map(|l| l.split(';').next().unwrap_or("").trim())
+            .collect()
+    } else {
+        template.split(';').map(str::trim).collect()
+    };
+    for raw_stmt in stmts {
+        let stmt = if let Some((_, rest)) = raw_stmt.split_once(':') {
+            rest.trim()
+        } else {
+            raw_stmt
+        };
+        if stmt.is_empty() {
+            continue;
+        }
+        let lower = stmt.to_ascii_lowercase();
+        let mut tokens = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty());
+        let Some(mn) = tokens.next() else {
+            continue;
+        };
+        if matches!(mn, "ret" | "reti" | "retn" | "rst") {
+            return false;
+        }
+        if mn == "jp" && lower.contains('(') {
+            return false;
+        }
+        if matches!(mn, "jr" | "jp" | "djnz") {
+            has_branch = true;
+        }
+        if mn == "push" {
+            push_count += 1;
+        } else if mn == "pop" {
+            pop_count += 1;
+            if pop_count > push_count {
+                return false;
+            }
+        }
+        if tokens.any(|tok| tok == "sp") {
+            return false;
+        }
+    }
+    push_count == pop_count && (!has_branch || push_count == 0)
+}
+
 /// Computes the exact Z80 `RegMask` clobbered by an `IrInst::InlineAsm`.
 /// - `clobbers == None` (omitted): conservative fallback (`BC | DE | IX`).
 /// - `clobbers == Some(cs)` (explicit, including `clobbers()`): exact union of
@@ -1351,11 +1407,11 @@ pub fn allocate_fn_regs_full(
                     }
                 }
                 IrInst::InlineAsm {
+                    template,
                     inputs,
                     outputs,
                     dst,
                     clobbers,
-                    ..
                 } => {
                     clear_all_clusters(
                         &mut cluster_c,
@@ -1366,28 +1422,106 @@ pub fn allocate_fn_regs_full(
                         &mut cluster_de,
                     );
                     let am = inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
-                    // Block clobbered registers for all slots live across the asm! block,
-                    // as well as output address slots (used after the asm! body executes).
-                    let mut affected_after: Vec<usize> = live.iter().copied().collect();
+                    // Output address slots are used after the asm! body executes (and may not be
+                    // in `live` if dead afterward), so keep blocking clobbered regs for them.
                     for (_, addr_v, _) in outputs {
                         if let Some(&s) = val_slot.get(addr_v)
                             && s < n_slots
                         {
-                            affected_after.push(s);
+                            if am.intersects(RegMask::B) {
+                                blocked_b[s] = true;
+                            }
+                            if am.intersects(RegMask::C) {
+                                blocked_c[s] = true;
+                            }
+                            if am.intersects(RegMask::D) {
+                                blocked_d[s] = true;
+                            }
+                            if am.intersects(RegMask::E) {
+                                blocked_e[s] = true;
+                            }
                         }
                     }
-                    for s in affected_after {
-                        if am.intersects(RegMask::B) {
-                            blocked_b[s] = true;
+                    // Stack-balanced, non-escaping `InlineAsm` blocks can caller-save live `BC`/`DE`
+                    // with `push`/`pop` (just like `Call`/`ExternCall`), allowing hot loop locals
+                    // to stay in registers across cold-branch `asm!` calls (#578).
+                    if inline_asm_can_caller_save(template) {
+                        let out_uses_pair = |r: &str| match r.to_ascii_lowercase().as_str() {
+                            "b" | "c" | "bc" => (true, false),
+                            "d" | "e" | "de" | "hlde" | "dehl" => (false, true),
+                            _ => (false, false),
+                        };
+                        let mut out_blocks_bc = false;
+                        let mut out_blocks_de = false;
+                        if let Some((r, _, _)) = dst {
+                            let (bc, de) = out_uses_pair(r);
+                            out_blocks_bc |= bc;
+                            out_blocks_de |= de;
                         }
-                        if am.intersects(RegMask::C) {
-                            blocked_c[s] = true;
+                        for (r, _, _) in outputs {
+                            let (bc, de) = out_uses_pair(r);
+                            out_blocks_bc |= bc;
+                            out_blocks_de |= de;
+                            if matches!(
+                                r.to_ascii_lowercase().as_str(),
+                                "hl" | "de" | "bc" | "ix" | "iy" | "hlde" | "dehl"
+                            ) {
+                                out_blocks_de = true;
+                            }
                         }
-                        if am.intersects(RegMask::D) {
-                            blocked_d[s] = true;
+                        for &s in &live {
+                            if out_blocks_bc && am.intersects(RegMask::BC) {
+                                blocked_b[s] = true;
+                                blocked_c[s] = true;
+                            } else {
+                                if am.intersects(RegMask::C) {
+                                    live_c[s] += 1;
+                                    w_live_c[s] += call_bw;
+                                }
+                                if am.intersects(RegMask::B) {
+                                    live_b[s] += 1;
+                                    w_live_b[s] += call_bw;
+                                }
+                                if am.intersects(RegMask::BC) {
+                                    live_bc[s] += 1;
+                                    w_live_bc[s] += call_bw;
+                                }
+                            }
+                            if out_blocks_de && am.intersects(RegMask::DE) {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
+                            } else {
+                                if am.intersects(RegMask::D) {
+                                    live_d[s] += 1;
+                                    w_live_d[s] += call_bw;
+                                }
+                                if am.intersects(RegMask::E) {
+                                    live_e[s] += 1;
+                                    w_live_e[s] += call_bw;
+                                }
+                                if am.intersects(RegMask::DE) {
+                                    live_de[s] += 1;
+                                    w_live_de[s] += call_bw;
+                                }
+                            }
                         }
-                        if am.intersects(RegMask::E) {
-                            blocked_e[s] = true;
+                        if !live.is_empty() {
+                            call_live_slots.push(((bi, ii), live.clone()));
+                        }
+                    } else {
+                        for &s in &live {
+                            if am.intersects(RegMask::B) {
+                                blocked_b[s] = true;
+                            }
+                            if am.intersects(RegMask::C) {
+                                blocked_c[s] = true;
+                            }
+                            if am.intersects(RegMask::D) {
+                                blocked_d[s] = true;
+                            }
+                            if am.intersects(RegMask::E) {
+                                blocked_e[s] = true;
+                            }
                         }
                     }
                     // When loading multiple inputs, prevent register-load collisions between

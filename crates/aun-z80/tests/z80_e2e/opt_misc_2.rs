@@ -2323,3 +2323,114 @@ fn z80_e2e_issue560_cold_branch_loop_calls_keep_hot_regs() {
     cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
     assert_eq!(cpu.a, 0, "issue #560 Z80 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue578_cold_branch_inline_asm_keeps_hot_loop_locals_in_regs() {
+    // Follow-up to #560 (#578): `s3_update_bits_sprites` has an `asm!` block (`call _caps_overlap_rect;
+    // sbc a, a`) inside a cold redraw branch. Hot loop locals (`i`, `tog`, `fl`, `drawn`) must stay
+    // in `B`/`C`/`D`/`E` with `push`/`pop` around the cold `InlineAsm` instead of spilling to RAM.
+    let src = r#"
+extern "asm" {
+    fn _caps_overlap_rect();
+}
+static mut G_TOG: u8 @ 0xE020 = 0u8;
+static mut G_OVERLAP_HITS: u8 @ 0xE021 = 0u8;
+static mut G_CUR_VAL: u8 @ 0xE022 = 0u8;
+static mut G_PREV_VAL: u8 @ 0xE023 = 0u8;
+
+#[inline(never)]
+pub fn s3_update_bits_sprites(fl: u8) -> u8 {
+    let tog: u8 = G_TOG;
+    let mut drawn: u8 = 0u8;
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        let cur: u8 = G_CUR_VAL +% i;
+        if fl == 0u8 && cur == G_PREV_VAL {
+            i = i +% 1u8;
+            continue;
+        }
+        G_PREV_VAL = cur;
+        let mut hit: u8 = 0u8;
+        asm!("call _caps_overlap_rect\nsbc a, a", in("a") (cur ^ tog) +% i, out("a") hit);
+        if hit != 0u8 {
+            G_OVERLAP_HITS = G_OVERLAP_HITS +% 1u8;
+        }
+        drawn = drawn +% 1u8;
+        i = i +% 1u8;
+    }
+    return drawn;
+}
+
+pub fn main() -> u8 {
+    G_CUR_VAL = 0x80u8;
+    G_PREV_VAL = 0x80u8; // i=0 matches (skip), i=1..3 differ (redraw)
+    G_TOG = 0x00u8;
+    G_OVERLAP_HITS = 0u8;
+
+    let d1: u8 = s3_update_bits_sprites(0u8);
+    if d1 != 3u8 { return 1; }
+    if G_OVERLAP_HITS != 3u8 { return 2; }
+    if G_PREV_VAL != 0x83u8 { return 3; }
+
+    G_CUR_VAL = 0x01u8;
+    G_PREV_VAL = 0x01u8;
+    let d2: u8 = s3_update_bits_sprites(1u8);
+    if d2 != 4u8 { return 4; }
+    // Bit 7 is 0 for all 4 iterations -> no new hits
+    if G_OVERLAP_HITS != 3u8 { return 5; }
+    0u8
+}
+"#;
+    let ext_asm = r#"
+_caps_overlap_rect:
+    ; Set carry iff bit 7 of A is set; aggressively clobber BC, DE, HL!
+    rlca
+    ld bc, 0xCAFE
+    ld de, 0xBEEF
+    ld hl, 0x1234
+    ret
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #578");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    aun_ir::opt::optimize_program_with_config(&mut prog, &aun_ir::opt::OptConfig::z80());
+    let opts = CompileOptions {
+        check_bounds: false,
+        ..CompileOptions::default()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], opts).expect("z80 #578");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "s3_update_bits_sprites:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("s3_update_bits_sprites_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ram_ops = fn_asm.lines().filter(|l| l.contains("__aun_ram")).count();
+    assert!(
+        ram_ops <= 4,
+        "issue #578: expected hot loop locals in regs across cold InlineAsm (<= 4 __aun_ram ops), got {ram_ops}:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("push bc")
+            && fn_asm.contains("pop bc")
+            && fn_asm.contains("push de")
+            && fn_asm.contains("pop de"),
+        "issue #578: expected caller-save push/pop bc & de around cold InlineAsm:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(
+        cpu.a, 0,
+        "issue #578 Z80 runtime failed at check {}:\n{fn_asm}",
+        cpu.a
+    );
+}
