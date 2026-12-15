@@ -225,6 +225,16 @@ fn extract_cmp16_bound_candidates(
             then_bb,
             else_bb,
         )),
+        IrBinOp::Lt => out.push((
+            val,
+            signed,
+            BoundKind::Hi {
+                bound: k,
+                inclusive: true,
+            },
+            else_bb,
+            then_bb,
+        )),
         IrBinOp::Le => out.push((
             val,
             signed,

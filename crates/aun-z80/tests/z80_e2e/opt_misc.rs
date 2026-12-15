@@ -1126,8 +1126,10 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
                 .next()
                 .unwrap();
             assert!(
-                arr_asm.contains("ld a, (ix + 0)") && !arr_asm.contains("ld e, (ix + 0)"),
-                "arr_sat should load (ix + 0) directly into A without hopping through E:\n{arr_asm}"
+                (arr_asm.contains("ld a, (hl)") || arr_asm.contains("ld a, (ix + 0)"))
+                    && !arr_asm.contains("ld e, (ix + 0)")
+                    && !arr_asm.contains("ld e, (hl)"),
+                "arr_sat should load element directly into A without hopping through E:\n{arr_asm}"
             );
         }
         let mut cpu = Z80::new();
