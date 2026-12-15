@@ -516,6 +516,16 @@ pub(super) fn is_dead_at(
                                 work.push((tp, rem_regs, rem_flags));
                                 break;
                             }
+                            if rem_flags == FlagSet::NONE
+                                && let Some(uses) = &lines[cur].annotations.uses
+                            {
+                                let use_set = uses
+                                    .iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                if !use_set.intersects(rem_regs) {
+                                    break;
+                                }
+                            }
                             return false;
                         }
                         "jp" | "jr" | "djnz" => {
@@ -1533,6 +1543,172 @@ pub(super) fn fuse_bool_materialization_branches(lines: &[LirLine]) -> (LineBuff
                 out.push(lines[idx].clone());
                 idx += 1;
             }
+        }
+    }
+
+    (out, changed)
+}
+
+/// Folds `ld hl, IMM/SYM/(nn); ld b, h; ld c, l` (or `ld d, h; ld e, l`, either byte order)
+/// directly into `ld bc, IMM/SYM/(nn)` / `ld de, IMM/SYM/(nn)` when `HL` is dead afterward,
+/// and folds `ld hl, IMM/SYM; ex de, hl` into `ld de, IMM/SYM` when `HL` is dead (#600).
+pub(super) fn fold_ld_hl_to_pair(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + idx);
+            }
+        }
+        let next_inst = |mut p: usize| -> Option<usize> {
+            while p < end {
+                if lines[p].inline_asm
+                    || lines[p].annotations.barrier
+                    || lines[p].annotations.region.is_some()
+                {
+                    return None;
+                }
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => p += 1,
+                    RuleKind::Inst { .. } => return Some(p),
+                    RuleKind::Label(_) | RuleKind::Directive => return None,
+                }
+            }
+            None
+        };
+
+        let mut idx = start;
+        let mut in_asm = false;
+        let mut in_vol = false;
+        while idx < end {
+            match lines[idx].annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => in_asm = false,
+                Some(LirRegion::VolatileBegin) => in_vol = true,
+                Some(LirRegion::VolatileEnd) => in_vol = false,
+                None => {}
+            }
+            if !in_asm
+                && !in_vol
+                && !lines[idx].inline_asm
+                && !lines[idx].annotations.barrier
+                && lines[idx].annotations.region.is_none()
+            {
+                let is_hl_imm_or_mem = matches!(
+                    &lines[idx].item,
+                    LirItem::Inst(
+                        LirInst::Ld16Imm { dst: Reg16::HL, .. }
+                            | LirInst::Ld16Mem { dst: Reg16::HL, .. }
+                    )
+                );
+                if is_hl_imm_or_mem && let Some(c1) = next_inst(idx + 1) {
+                    // Check `ld hl, IMM/SYM; ex de, hl` -> `ld de, IMM/SYM` (when HL is dead).
+                    if let LirItem::Inst(LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val,
+                    }) = &lines[idx].item
+                        && matches!(lines[c1].item, LirItem::Inst(LirInst::ExDeHl))
+                        && is_dead_at(
+                            lines,
+                            &kinds,
+                            end,
+                            &label_pos,
+                            c1 + 1,
+                            RegSet::r16(Reg16::HL),
+                            FlagSet::NONE,
+                        )
+                    {
+                        out.push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: val.clone(),
+                        }));
+                        changed = true;
+                        idx = c1 + 1;
+                        continue;
+                    }
+                    // Check `ld hl, X; ld b, h; ld c, l` (or `ld d, h; ld e, l`).
+                    if let Some(c2) = next_inst(c1 + 1) {
+                        use crate::lir::Op8;
+                        let dst_pair = match (&lines[c1].item, &lines[c2].item) {
+                            (
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::B,
+                                    src: Op8::Reg(Reg8::H),
+                                }),
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::C,
+                                    src: Op8::Reg(Reg8::L),
+                                }),
+                            )
+                            | (
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::C,
+                                    src: Op8::Reg(Reg8::L),
+                                }),
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::B,
+                                    src: Op8::Reg(Reg8::H),
+                                }),
+                            ) => Some(Reg16::BC),
+                            (
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::D,
+                                    src: Op8::Reg(Reg8::H),
+                                }),
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::E,
+                                    src: Op8::Reg(Reg8::L),
+                                }),
+                            )
+                            | (
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::E,
+                                    src: Op8::Reg(Reg8::L),
+                                }),
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: Reg8::D,
+                                    src: Op8::Reg(Reg8::H),
+                                }),
+                            ) => Some(Reg16::DE),
+                            _ => None,
+                        };
+                        if let Some(target_pair) = dst_pair
+                            && is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                c2 + 1,
+                                RegSet::r16(Reg16::HL),
+                                FlagSet::NONE,
+                            )
+                        {
+                            let new_inst = match &lines[idx].item {
+                                LirItem::Inst(LirInst::Ld16Imm { val, .. }) => LirInst::Ld16Imm {
+                                    dst: target_pair,
+                                    val: val.clone(),
+                                },
+                                LirItem::Inst(LirInst::Ld16Mem { addr, .. }) => LirInst::Ld16Mem {
+                                    dst: target_pair,
+                                    addr: addr.clone(),
+                                },
+                                _ => unreachable!(),
+                            };
+                            out.push(LirLine::from(new_inst));
+                            changed = true;
+                            idx = c2 + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(lines[idx].clone());
+            idx += 1;
         }
     }
 

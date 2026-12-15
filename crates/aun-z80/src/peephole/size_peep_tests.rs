@@ -639,3 +639,66 @@ f_live_ld_c_a_in_push_bc:
         "issue #580.3 soundness: must preserve ld c, a when C is live:\n{fn4}"
     );
 }
+
+#[test]
+fn issue600_folds_ld_hl_to_bc_de_when_hl_dead() {
+    let asm = "\
+f_imm_bc:
+    ld hl, S5B_SING_F1
+    ld b, h
+    ld c, l
+    call helper ; @uses=b,c
+    ret ; @live=a
+
+f_mem_bc:
+    ld hl, (0xEC8C)
+    ld b, h
+    ld c, l
+    call helper ; @uses=b,c
+    ret ; @live=a
+
+f_imm_de:
+    ld hl, 0x1234
+    ld d, h
+    ld e, l
+    call helper ; @uses=d,e
+    ret ; @live=a
+
+f_hl_live:
+    ld hl, 0x1234
+    ld b, h
+    ld c, l
+    add hl, bc
+    ret ; @live=h,l
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("f_imm_bc");
+    let f2 = slice("f_mem_bc");
+    let f3 = slice("f_imm_de");
+    let f4 = slice("f_hl_live");
+    assert!(
+        f1.contains("ld bc, S5B_SING_F1") && !f1.contains("ld b, h"),
+        "issue #600: expected ld bc, S5B_SING_F1:\n{f1}"
+    );
+    assert!(
+        f2.contains("ld bc, (0xEC8C)") && !f2.contains("ld b, h"),
+        "issue #600: expected ld bc, (0xEC8C):\n{f2}"
+    );
+    assert!(
+        f3.contains("ld de, 0x1234") && !f3.contains("ld d, h"),
+        "issue #600: expected ld de, 0x1234:\n{f3}"
+    );
+    assert!(
+        f4.contains("ld hl, 0x1234") && f4.contains("ld b, h"),
+        "issue #600 soundness: must preserve ld hl when HL is live:\n{f4}"
+    );
+}
