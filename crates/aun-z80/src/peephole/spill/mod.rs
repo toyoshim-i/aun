@@ -1,6 +1,8 @@
 mod dead_store;
+mod entry_hl;
 
 pub(super) use dead_store::*;
+pub(super) use entry_hl::*;
 
 use super::*;
 use crate::lir::builder as b;

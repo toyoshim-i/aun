@@ -141,7 +141,11 @@ pub(super) fn optimize_pair_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
     let (s7, c7) = fold_page_aligned_ldir_pos_spill(&s6);
     let (s8, c8) = forward_stored_static_reg8(&s7);
     let (s9, c9) = super::index_copy::fold_ld_hl_to_pair(&s8);
-    (s9, c1 || c2 || c3 || c4 || c5 || c6 || c7 || c8 || c9)
+    let (s10, c10) = super::index_copy::propagate_dead_8bit_copy_chain(&s9);
+    (
+        s10,
+        c1 || c2 || c3 || c4 || c5 || c6 || c7 || c8 || c9 || c10,
+    )
 }
 
 /// Pass 1: Within a single fall-through sequence (may cross conditional `jr`/`jp`/`ret cc`

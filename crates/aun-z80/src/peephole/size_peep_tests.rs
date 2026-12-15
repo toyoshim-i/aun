@@ -856,3 +856,131 @@ f_neg_de_live_exit_found:
         "issue #598 soundness: DE live on exit must prevent hoisting:\n{f2}"
     );
 }
+
+#[test]
+fn issue602_promotes_16bit_entry_spill_and_propagates_dead_copy_chain() {
+    // Part 1A: free HL across multi-block function (`s5b_draw_spr16` shape)
+    // Part 1B: single-exit multi-block push/pop when HL is clobbered
+    let asm1 = "\
+__aun_ram = 0xC000
+
+s5b_draw_spr16:
+    ld (__aun_ram + 556), bc
+    sub 0x08
+    cp 0x04
+    jr c, s5b_draw_spr16_bb1
+    ld b, a
+    ld a, e
+    cp 0xBD
+    jr nc, s5b_draw_spr16_bb1
+    ld c, a
+    ld hl, (__aun_ram + 556)
+    jp _push_xor_mask ; @uses=a,b,c,d,e,h,l
+s5b_draw_spr16_bb1:
+    ret ; @live=
+
+f_single_exit_stack:
+    ld (__aun_ram + 560), bc
+    or a
+    jr z, f_single_exit_stack_bb1
+    ld hl, 0x1234
+    ld a, (hl)
+    jr f_single_exit_stack_bb2
+f_single_exit_stack_bb1:
+    ld a, 0x01
+f_single_exit_stack_bb2:
+    ld hl, (__aun_ram + 560)
+    ret ; @live=a,h,l
+
+f_neg_hl_live_early_ret:
+    ld (__aun_ram + 564), bc
+    or a
+    jr z, f_neg_hl_live_early_ret_bb1
+    ld hl, (__aun_ram + 564)
+    ret ; @live=h,l
+f_neg_hl_live_early_ret_bb1:
+    ret ; @live=h,l
+";
+    let mut priv_ranges: std::collections::HashMap<String, Vec<(u16, u16)>> =
+        std::collections::HashMap::new();
+    priv_ranges.insert(
+        "s5b_draw_spr16".to_string(),
+        vec![(0xC000 + 556, 0xC000 + 558)],
+    );
+    priv_ranges.insert(
+        "f_single_exit_stack".to_string(),
+        vec![(0xC000 + 560, 0xC000 + 562)],
+    );
+    priv_ranges.insert(
+        "f_neg_hl_live_early_ret".to_string(),
+        vec![(0xC000 + 564, 0xC000 + 566)],
+    );
+    let opt1 = crate::peephole::optimize_asm_per_fn(asm1, &priv_ranges);
+    let slice = |text: &str, name: &str| {
+        text.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f_hl = slice(&opt1, "s5b_draw_spr16");
+    let f_stk = slice(&opt1, "f_single_exit_stack");
+    let f_neg = slice(&opt1, "f_neg_hl_live_early_ret");
+    assert!(
+        !f_hl.contains("__aun_ram + 556") && f_hl.contains("ld h, b") && f_hl.contains("ld l, c"),
+        "issue #602 Part 1A: free HL must replace __aun_ram BC spill with ld h, b; ld l, c:\n{f_hl}"
+    );
+    assert!(
+        !f_stk.contains("__aun_ram + 560") && f_stk.contains("push bc") && f_stk.contains("pop hl"),
+        "issue #602 Part 1B: single-exit multi-block spill must promote to push bc / pop hl:\n{f_stk}"
+    );
+    assert!(
+        f_neg.contains("__aun_ram + 564"),
+        "issue #602 soundness: early ret with live HL must block free-HL and stack promotion:\n{f_neg}"
+    );
+
+    // Part 2: 8-bit copy chain propagation (`ld d, a; ...; ld c, d` -> `ld c, a`)
+    let asm2 = "\
+s5b_xor_portal_mask:
+    ld d, a
+    ld a, e
+    ld (__aun_ram + 746), a
+    ld c, d
+    ld b, 0x08
+    ld a, c
+    add a, b
+    ret ; @live=a
+
+f_neg_r1_live:
+    ld d, a
+    ld a, e
+    ld (0xD000), a
+    ld c, d
+    jp _ext_fn ; @uses=a,c,d
+
+f_neg_r2_clobbered:
+    ld d, a
+    ld a, c
+    ld (0xD000), a
+    ld c, d
+    jp _ext_fn ; @uses=a,c
+";
+    let opt2 = optimize_asm(asm2);
+    let p_ok = slice(&opt2, "s5b_xor_portal_mask");
+    let p_neg1 = slice(&opt2, "f_neg_r1_live");
+    let p_neg2 = slice(&opt2, "f_neg_r2_clobbered");
+    assert!(
+        p_ok.contains("ld c, a") && !p_ok.contains("ld d, a") && !p_ok.contains("ld c, d"),
+        "issue #602 Part 2: dead copy chain ld d, a; ...; ld c, d must fold to ld c, a:\n{p_ok}"
+    );
+    assert!(
+        p_neg1.contains("ld d, a") && p_neg1.contains("ld c, d"),
+        "issue #602 Part 2 soundness: live D must prevent copy-chain rewrite:\n{p_neg1}"
+    );
+    assert!(
+        p_neg2.contains("ld d, a") && p_neg2.contains("ld c, d"),
+        "issue #602 Part 2 soundness: intermediate use of C must prevent copy-chain rewrite:\n{p_neg2}"
+    );
+}

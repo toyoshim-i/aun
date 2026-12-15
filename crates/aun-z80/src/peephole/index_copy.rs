@@ -1715,6 +1715,120 @@ pub(super) fn fold_ld_hl_to_pair(lines: &[LirLine]) -> (LineBuffer, bool) {
     (out, changed)
 }
 
+/// Copy-propagates 8-bit straight-line copy chains `ld r1, src; <insns not touching r1 or r2>;
+/// ld r2, r1` into `ld r2, src; <insns>` when `r1` is dead after `ld r2, r1` (#602).
+pub(super) fn propagate_dead_8bit_copy_chain(lines: &[LirLine]) -> (LineBuffer, bool) {
+    use crate::lir::Op8;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (i, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + i);
+            }
+        }
+
+        let mut replace: HashMap<usize, LirLine> = HashMap::new();
+        let mut delete: HashSet<usize> = HashSet::new();
+        let mut min_next_idx = start;
+
+        for idx in start..end {
+            if idx < min_next_idx
+                || delete.contains(&idx)
+                || replace.contains_key(&idx)
+                || lines[idx].is_barrier()
+            {
+                continue;
+            }
+            let LirItem::Inst(LirInst::Ld8 { dst: r1, src }) = &lines[idx].item else {
+                continue;
+            };
+            let src = *src;
+            let r1_mask = RegSet::r8(*r1);
+            let mut touched = RegSet::NONE;
+            let mut steps = 0usize;
+            for j in (idx + 1)..end {
+                if delete.contains(&j) || replace.contains_key(&j) || lines[j].is_barrier() {
+                    break;
+                }
+                match &kinds[j] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { mnemonic, inst, .. } => {
+                        if matches!(inst, LirInst::Raw(_))
+                            || matches!(
+                                mnemonic.as_str(),
+                                "call"
+                                    | "rst"
+                                    | "ret"
+                                    | "reti"
+                                    | "retn"
+                                    | "jp"
+                                    | "jr"
+                                    | "djnz"
+                                    | "exx"
+                            )
+                        {
+                            break;
+                        }
+                        if let LirInst::Ld8 {
+                            dst: r2,
+                            src: Op8::Reg(s),
+                        } = inst
+                            && *s == *r1
+                            && *r2 != *r1
+                            && src != Op8::Reg(*r2)
+                            && !touched.intersects(RegSet::r8(*r2))
+                            && is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                j + 1,
+                                r1_mask,
+                                FlagSet::NONE,
+                            )
+                        {
+                            replace.insert(idx, LirLine::from(LirInst::Ld8 { dst: *r2, src }));
+                            delete.insert(j);
+                            min_next_idx = j + 1;
+                            changed = true;
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.reads.intersects(r1_mask) || eff.writes.intersects(r1_mask) {
+                            break;
+                        }
+                        touched |= eff.reads | eff.writes;
+                        steps += 1;
+                        if steps > 12 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if delete.contains(&i) {
+                continue;
+            }
+            if let Some(rep) = replace.get(&i) {
+                out.push(rep.clone());
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
