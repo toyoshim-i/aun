@@ -1114,12 +1114,12 @@ impl<'a> FnLowerer<'a> {
                     && (matches!(target_ty, IrType::Bcd { .. })
                         || (matches!(value.kind, ExprKind::ArrayRepeat { .. })
                             && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar()))
+                        || (matches!(value.kind, ExprKind::ArrayLit(_))
+                            && matches!(&target_ty, IrType::Array { .. })
+                            && self.checker.eval_const_bytes(value, &target_ty).is_some())
                         || is_all_zero_const_struct
-                        || (matches!(
-                            &value.kind,
-                            ExprKind::StructLit { fields, .. }
-                                if fields.iter().all(|(_, e)| !matches!(e.kind, ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. }))
-                        ) && matches!(target_ty, IrType::Struct(_))
+                        || (matches!(&value.kind, ExprKind::StructLit { .. })
+                            && matches!(target_ty, IrType::Struct(_))
                             && self.can_lower_struct_lit_in_place(target, value, &target_ty)))
                 {
                     self.lower_expr_into_place(value, addr, &target_ty, Some(target));

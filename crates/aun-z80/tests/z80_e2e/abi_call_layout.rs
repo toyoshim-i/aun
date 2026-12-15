@@ -1809,3 +1809,85 @@ fn z80_e2e_issue109_invalid_enum_calls_user_panic_handler_in_release_too() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue596_global_struct_lit_with_array_in_place_no_temp_ram() {
+    let src = r#"
+        struct Big {
+            a: u8,
+            pad: [u8; 60],
+            b: [u8; 6],
+            c: u8,
+        }
+        static mut G: Big;
+
+        pub fn init_in_place() {
+            G = Big { a: 1u8, b: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8], c: 9u8, .. };
+        }
+
+        pub fn init_ptr_in_place(p: &mut Big) {
+            *p = Big { a: 2u8, b: [10u8, 20u8, 30u8, 40u8, 50u8, 60u8], c: 7u8, .. };
+        }
+
+        pub fn self_ref_uses_temp() {
+            // Non-scalar field `b` reads `G.a`, so must preserve old `G.a` before zeroing `G`.
+            G = Big { a: G.c, b: [G.a, 2u8, 3u8, 4u8, 5u8, 6u8], c: 11u8, .. };
+        }
+
+        pub fn test_all() -> u16 {
+            G.pad[30] = 0xAAu8;
+            init_in_place();
+            let s1: u16 = (G.a as u16)
+                + (G.pad[30] as u16)
+                + (G.b[0] as u16)
+                + (G.b[5] as u16)
+                + (G.c as u16);
+            // s1 = 1 + 0 + 1 + 6 + 9 = 17
+            self_ref_uses_temp();
+            // After self_ref_uses_temp: a = old c (9), b[0] = old a (1), c = 11
+            let s2: u16 = (G.a as u16) + (G.b[0] as u16) + (G.c as u16);
+            // s2 = 9 + 1 + 11 = 21
+            G.pad[10] = 0x55u8;
+            init_ptr_in_place(&mut G);
+            let s3: u16 = (G.a as u16)
+                + (G.pad[10] as u16)
+                + (G.b[0] as u16)
+                + (G.b[5] as u16)
+                + (G.c as u16);
+            // s3 = 2 + 0 + 10 + 60 + 7 = 79
+            s1 + s2 * 100u16 + s3 * 10u16
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("compile_str should succeed");
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release())
+        .expect("compile_z80_with_options should succeed");
+
+    let f_init = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "init_in_place")
+        .expect("init_in_place frame");
+    assert_eq!(
+        f_init.locals_size, 0,
+        "issue #596: init_in_place must not allocate a 68-byte struct temp in Uchiguri RAM; got {}B\nasm:\n{}",
+        f_init.locals_size, out.asm_listing
+    );
+    let f_ptr = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "init_ptr_in_place")
+        .expect("init_ptr_in_place frame");
+    assert!(
+        f_ptr.locals_size < 68,
+        "issue #596: init_ptr_in_place must not allocate a 68-byte struct temp in Uchiguri RAM; got {}B\nasm:\n{}",
+        f_ptr.locals_size,
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["test_all"], 0, 200_000);
+    assert_eq!(cpu.hl(), 17 + 21 * 100 + 79 * 10);
+}

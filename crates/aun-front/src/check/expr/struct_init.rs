@@ -134,6 +134,44 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn expr_has_call_or_deref(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit { .. }
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::ByteStrLit(_)
+            | ExprKind::Ident(_)
+            | ExprKind::Path(_) => false,
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Ref { expr: inner, .. }
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::IsState { expr: inner, .. }
+            | ExprKind::BcdFrom { bytes: inner, .. } => Self::expr_has_call_or_deref(inner),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => Self::expr_has_call_or_deref(lhs) || Self::expr_has_call_or_deref(rhs),
+            ExprKind::SliceIndex {
+                base, start, end, ..
+            } => {
+                Self::expr_has_call_or_deref(base)
+                    || start.as_deref().is_some_and(Self::expr_has_call_or_deref)
+                    || end.as_deref().is_some_and(Self::expr_has_call_or_deref)
+            }
+            ExprKind::ArrayLit(elems) => elems.iter().any(Self::expr_has_call_or_deref),
+            ExprKind::ArrayRepeat { val, .. } => Self::expr_has_call_or_deref(val),
+            ExprKind::StructLit { fields, rest, .. } => {
+                fields.iter().any(|(_, e)| Self::expr_has_call_or_deref(e))
+                    || matches!(rest, StructLitRest::Base(b) if Self::expr_has_call_or_deref(b))
+            }
+            // Calls, method calls, derefs, blocks, control flow, asm, etc. may read or mutate
+            // the assignment target indirectly.
+            _ => true,
+        }
+    }
+
     fn struct_dst_needs_pre_eval(
         &self,
         dst_addr: ValueId,
@@ -266,7 +304,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::check) fn can_lower_struct_lit_in_place(
-        &self,
+        &mut self,
         target: &Expr,
         value: &Expr,
         target_ty: &IrType,
@@ -275,7 +313,13 @@ impl<'a> FnLowerer<'a> {
         else {
             return false;
         };
-        let Some(sdef) = self.checker.program.structs.get(*sid as usize) else {
+        let Some(sdef_fields) = self
+            .checker
+            .program
+            .structs
+            .get(*sid as usize)
+            .map(|s| s.fields.clone())
+        else {
             return false;
         };
         let mut target_root = target;
@@ -307,8 +351,9 @@ impl<'a> FnLowerer<'a> {
                 None
             }
         };
+        let any_field_has_call = fields.iter().any(|(_, e)| Self::expr_has_call_or_deref(e));
         for (fname, fexpr) in fields {
-            let Some((_, fty, _)) = sdef.fields.iter().find(|(n, _, _)| n == fname) else {
+            let Some((_, fty, _)) = sdef_fields.iter().find(|(n, _, _)| n == fname) else {
                 continue;
             };
             if fty.is_scalar() {
@@ -317,7 +362,13 @@ impl<'a> FnLowerer<'a> {
             if Self::is_self_field_copy(fname, fexpr, target) {
                 continue;
             }
-            if target_has_deref {
+            // Pure compile-time constant non-scalar fields (e.g. `[1u8, 2u8, ...]`, nested const
+            // structs/repeats) read no memory and have no side effects, so they can always be
+            // written directly into the destination even through a dereference (#596).
+            if self.checker.eval_const_bytes(fexpr, fty).is_some() {
+                continue;
+            }
+            if target_has_deref || any_field_has_call {
                 return false;
             }
             if let Some(tname) = target_ident {
