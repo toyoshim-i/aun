@@ -5,9 +5,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
-use super::index_copy::collect_fn_spans;
+use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
-use crate::lir::{ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet, SymExpr};
+use crate::lir::{
+    AluOp8, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet,
+    SymExpr,
+};
 
 fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Option<usize> {
     let mut i = from;
@@ -691,6 +694,733 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
                     out.push(ins.clone());
                 }
             }
+            if delete_indices.contains(&i) {
+                continue;
+            }
+            if let Some(rep) = replace_line.get(&i) {
+                out.push(rep.clone());
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    out
+}
+
+fn bias_sym_expr(expr: &SymExpr, disp: i8) -> Option<SymExpr> {
+    if disp == 0 {
+        return Some(expr.clone());
+    }
+    match expr {
+        SymExpr::Addr(a) => Some(SymExpr::Addr(a.wrapping_add(disp as i16 as u16))),
+        SymExpr::Sym(s) => Some(SymExpr::SymOffset(s.clone(), i16::from(disp))),
+        SymExpr::SymOffset(s, off) => {
+            let next = off.checked_add(i16::from(disp))?;
+            Some(if next == 0 {
+                SymExpr::Sym(s.clone())
+            } else {
+                SymExpr::SymOffset(s.clone(), next)
+            })
+        }
+    }
+}
+
+/// If `inst` references `IX`, returns `Some((rewritten_hl_inst, opt_disp))` when it is either:
+/// - a single `(ix + d)` memory access rewritten to `(hl)` (returning `Some(d)`), or
+/// - an `IX` pointer step (`add ix, bc|de|sp|ix`, `inc ix`, `dec ix`) rewritten to `HL` (`None`).
+///
+/// Returns `None` if `inst` touches `IX` in any other unsupported way.
+fn rewrite_ix_loop_inst(inst: &LirInst) -> Option<(LirInst, Option<i8>)> {
+    match inst {
+        LirInst::Ld8 {
+            dst,
+            src: Op8::Indexed(IndexReg::IX, d),
+        } if !matches!(dst, Reg8::H | Reg8::L) => Some((
+            LirInst::Ld8 {
+                dst: *dst,
+                src: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::LdInd8 {
+            reg: IndexReg::IX,
+            disp,
+            src,
+        } if !matches!(
+            src,
+            Op8::Reg(Reg8::H | Reg8::L) | Op8::HlInd | Op8::Indexed(_, _)
+        ) =>
+        {
+            Some((LirInst::StHlInd8 { src: *src }, Some(*disp)))
+        }
+        LirInst::Alu8 {
+            op,
+            src: Op8::Indexed(IndexReg::IX, d),
+        } => Some((
+            LirInst::Alu8 {
+                op: *op,
+                src: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::Inc8(Op8::Indexed(IndexReg::IX, d)) => Some((LirInst::Inc8(Op8::HlInd), Some(*d))),
+        LirInst::Dec8(Op8::Indexed(IndexReg::IX, d)) => Some((LirInst::Dec8(Op8::HlInd), Some(*d))),
+        LirInst::Shift8 {
+            op,
+            target: Op8::Indexed(IndexReg::IX, d),
+        } => Some((
+            LirInst::Shift8 {
+                op: *op,
+                target: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::Bit {
+            bit,
+            target: Op8::Indexed(IndexReg::IX, d),
+        } => Some((
+            LirInst::Bit {
+                bit: *bit,
+                target: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::Set {
+            bit,
+            target: Op8::Indexed(IndexReg::IX, d),
+        } => Some((
+            LirInst::Set {
+                bit: *bit,
+                target: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::Res {
+            bit,
+            target: Op8::Indexed(IndexReg::IX, d),
+        } => Some((
+            LirInst::Res {
+                bit: *bit,
+                target: Op8::HlInd,
+            },
+            Some(*d),
+        )),
+        LirInst::Add16 {
+            dst: Reg16::IX,
+            src,
+        } => {
+            let new_src = match src {
+                Reg16::BC => Reg16::BC,
+                Reg16::DE => Reg16::DE,
+                Reg16::SP => Reg16::SP,
+                Reg16::IX => Reg16::HL,
+                _ => return None,
+            };
+            Some((
+                LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: new_src,
+                },
+                None,
+            ))
+        }
+        LirInst::Inc16(Reg16::IX) => Some((LirInst::Inc16(Reg16::HL), None)),
+        LirInst::Dec16(Reg16::IX) => Some((LirInst::Dec16(Reg16::HL), None)),
+        _ => None,
+    }
+}
+
+/// Demotes single-field `IX` struct-array scan loops (`ld ix, BASE; ... (ix + K) ...; add ix, de; djnz`)
+/// to biased `HL = BASE + K` with `(hl)` and `add hl, de` when `HL` is unused inside the loop and
+/// both `HL` and `IX` are dead on all loop exits, then strips any now-unused `push ix` / `pop ix`
+/// prologue/epilogue pair (#607).
+pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let hl_mask = RegSet::r16(Reg16::HL);
+    let ix_mask = RegSet::r16(Reg16::IX);
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        // Collect all backward branches `(hdr, backedge)` in this function span.
+        let mut backedges: Vec<(usize, usize)> = Vec::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Inst { inst, .. } = kind
+                && let Some(target) = match inst {
+                    LirInst::Djnz(t)
+                    | LirInst::Jr { target: t, .. }
+                    | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                    _ => None,
+                }
+                && let Some(&hdr) = label_pos.get(target)
+                && hdr < idx
+            {
+                backedges.push((hdr, idx));
+            }
+        }
+
+        let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
+        let mut claimed_ranges: Vec<(usize, usize)> = Vec::new();
+
+        for (hdr, be) in backedges {
+            if claimed_ranges.iter().any(|&(a, b)| !(be < a || hdr > b)) {
+                continue;
+            }
+            // Reject loops with any external entry into `(hdr..=be)` (other than fallthrough at `hdr`).
+            let mut has_ext_entry = false;
+            for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+                if idx >= hdr && idx <= be {
+                    continue;
+                }
+                if let RuleKind::Inst { inst, .. } = kind
+                    && let Some(target) = match inst {
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                        _ => None,
+                    }
+                    && let Some(&tp) = label_pos.get(target)
+                    && tp >= hdr
+                    && tp <= be
+                {
+                    has_ext_entry = true;
+                    break;
+                }
+            }
+            if has_ext_entry {
+                continue;
+            }
+
+            // Scan loop body `(hdr + 1)..=be`:
+            // - No calls, barriers, inline asm, or `HL` uses/defs.
+            // - All `IX` uses must be a single constant displacement `d` plus `IX` step ops.
+            let mut single_disp: Option<i8> = None;
+            let mut saw_step = false;
+            let mut loop_rewrites: Vec<(usize, LirLine)> = Vec::new();
+            let mut exit_starts: Vec<usize> = Vec::new();
+            let mut body_ok = true;
+
+            for idx in (hdr + 1)..=be {
+                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment | RuleKind::Label(_) => continue,
+                    RuleKind::Directive => {
+                        body_ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
+                            || eff.reads.intersects(hl_mask)
+                            || eff.writes.intersects(hl_mask)
+                        {
+                            body_ok = false;
+                            break;
+                        }
+                        // Collect exits outside `(hdr..=be)`.
+                        if let Some(target) = match inst {
+                            LirInst::Djnz(t)
+                            | LirInst::Jr { target: t, .. }
+                            | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                            _ => None,
+                        } {
+                            match label_pos.get(target) {
+                                Some(&tp) if tp >= hdr && tp <= be => {}
+                                Some(&tp) => exit_starts.push(tp + 1),
+                                None => {
+                                    body_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if eff.reads.intersects(ix_mask) || eff.writes.intersects(ix_mask) {
+                            let Some((new_inst, disp_opt)) = rewrite_ix_loop_inst(inst) else {
+                                body_ok = false;
+                                break;
+                            };
+                            if let Some(d) = disp_opt {
+                                if let Some(prev) = single_disp {
+                                    if prev != d {
+                                        body_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    single_disp = Some(d);
+                                }
+                            } else {
+                                saw_step = true;
+                            }
+                            loop_rewrites.push((idx, LirLine::from(new_inst)));
+                        }
+                    }
+                }
+            }
+            let Some(disp) = single_disp else {
+                continue;
+            };
+            if !body_ok || !saw_step {
+                continue;
+            }
+            if be + 1 < end {
+                exit_starts.push(be + 1);
+            }
+
+            // Both `HL` and `IX` must be dead on every loop exit.
+            if !exit_starts.iter().all(|&es| {
+                is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    es,
+                    hl_mask | ix_mask,
+                    FlagSet::NONE,
+                )
+            }) {
+                continue;
+            }
+
+            // Walk backward in the preheader (same basic block before `hdr`) to find
+            // `ld ix, BASE` with no intervening `IX` or `HL` touch.
+            let mut pre_init: Option<(usize, SymExpr)> = None;
+            let mut p = hdr;
+            while p > start {
+                p -= 1;
+                if lines[p].is_barrier()
+                    || lines[p].inline_asm
+                    || claimed_ranges.iter().any(|&(a, b)| p >= a && p <= b)
+                {
+                    break;
+                }
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.reads.intersects(hl_mask)
+                            || eff.writes.intersects(hl_mask)
+                        {
+                            break;
+                        }
+                        if let LirInst::Ld16Imm {
+                            dst: Reg16::IX,
+                            val,
+                        } = inst
+                        {
+                            if !replace_line.contains_key(&p) {
+                                pre_init = Some((p, val.clone()));
+                            }
+                            break;
+                        }
+                        if eff.reads.intersects(ix_mask) || eff.writes.intersects(ix_mask) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((init_idx, base_expr)) = pre_init else {
+                continue;
+            };
+            let Some(biased_expr) = bias_sym_expr(&base_expr, disp) else {
+                continue;
+            };
+
+            replace_line.insert(
+                init_idx,
+                LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val: biased_expr,
+                }),
+            );
+            for (idx, rep) in loop_rewrites {
+                replace_line.insert(idx, rep);
+            }
+            claimed_ranges.push((hdr, be));
+        }
+
+        // Build rewritten span lines, then strip unused `push ix` / `pop ix` if this pass
+        // eliminated every other reference to `IX` in the function.
+        let mut fn_lines: Vec<LirLine> = (start..end)
+            .map(|i| replace_line.remove(&i).unwrap_or_else(|| lines[i].clone()))
+            .collect();
+
+        if !claimed_ranges.is_empty() {
+            strip_unused_ix_save_restore(&mut fn_lines);
+        }
+
+        for line in fn_lines {
+            out.push(line);
+        }
+    }
+
+    out
+}
+
+/// Removes a balanced `push ix` (at function entry) / `pop ix` (before every `ret`) pair
+/// when no other instruction in the function touches `IX` or depends on stack layout.
+fn strip_unused_ix_save_restore(fn_lines: &mut Vec<LirLine>) {
+    let first_inst = fn_lines
+        .iter()
+        .position(|l| matches!(l.item, LirItem::Inst(_)));
+    let Some(push_idx) = first_inst else {
+        return;
+    };
+    if !matches!(
+        fn_lines[push_idx].item,
+        LirItem::Inst(LirInst::Push(Reg16::IX))
+    ) {
+        return;
+    }
+
+    let fn_labels: HashSet<&str> = fn_lines
+        .iter()
+        .filter_map(|l| match &l.item {
+            LirItem::Label(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut pop_indices: Vec<usize> = Vec::new();
+    let mut i = push_idx + 1;
+    while i < fn_lines.len() {
+        if fn_lines[i].is_barrier() || fn_lines[i].inline_asm {
+            return;
+        }
+        let LirItem::Inst(inst) = &fn_lines[i].item else {
+            i += 1;
+            continue;
+        };
+        if matches!(inst, LirInst::Pop(Reg16::IX)) {
+            // Must be immediately followed by an unconditional `ret`.
+            let mut j = i + 1;
+            while j < fn_lines.len()
+                && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
+            {
+                j += 1;
+            }
+            if j < fn_lines.len() && matches!(fn_lines[j].item, LirItem::Inst(LirInst::Ret(None))) {
+                pop_indices.push(i);
+                i = j + 1;
+                continue;
+            }
+            return;
+        }
+        // Any jump outside this function span aborts cleanup.
+        if let Some(target) = match inst {
+            LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target) => {
+                Some(target.as_str())
+            }
+            _ => None,
+        } && !fn_labels.contains(target)
+        {
+            return;
+        }
+        // Any other `IX` touch, SP-relative instruction, conditional/unmatched `ret`, or
+        // inter-function tail jump aborts cleanup.
+        let eff = inst.effects();
+        let ix_mask = RegSet::r16(Reg16::IX);
+        if eff.unknown
+            || eff.reads.intersects(ix_mask)
+            || eff.writes.intersects(ix_mask)
+            || matches!(
+                inst,
+                LirInst::Ret(_)
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::LdSp(_)
+                    | LirInst::ExSpHl
+                    | LirInst::ExSpIndex(_)
+                    | LirInst::Add16 { src: Reg16::SP, .. }
+                    | LirInst::Inc16(Reg16::SP)
+                    | LirInst::Dec16(Reg16::SP)
+                    | LirInst::Push(_)
+                    | LirInst::Pop(_)
+                    | LirInst::Call { .. }
+                    | LirInst::JpInd(_)
+            )
+        {
+            return;
+        }
+        i += 1;
+    }
+    if pop_indices.is_empty() {
+        return;
+    }
+    let mut drop: HashSet<usize> = HashSet::with_capacity(pop_indices.len() + 1);
+    drop.insert(push_idx);
+    drop.extend(pop_indices);
+    let mut idx = 0usize;
+    fn_lines.retain(|_| {
+        let keep = !drop.contains(&idx);
+        idx += 1;
+        keep
+    });
+}
+
+/// Keeps a `djnz` loop's 8-bit accumulator directly in `A` instead of reloading/storing a
+/// scratch register `r` (`C`/`D`/`E`) on every iteration (`ld r, imm; ... hdr: ld a, r;
+/// <A ops>; ld r, a; <non-A/r ops>; djnz hdr` -> `xor a / ld a, imm; ... hdr: <A ops>;
+/// <non-A/r ops>; djnz hdr`) when `r` is dead on loop exit (#607).
+pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let a_mask = RegSet::r8(Reg8::A);
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut delete_indices: HashSet<usize> = HashSet::new();
+        let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
+
+        for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let RuleKind::Inst { inst, .. } = kind else {
+                continue;
+            };
+            let Some(target) = (match inst {
+                LirInst::Djnz(t) => Some(t.as_str()),
+                LirInst::Jr {
+                    cond: Some(_),
+                    target: t,
+                }
+                | LirInst::Jp {
+                    cond: Some(_),
+                    target: t,
+                } => Some(t.as_str()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(&hdr) = label_pos.get(target) else {
+                continue;
+            };
+            if hdr >= be {
+                continue;
+            }
+            // Require single-entry straight-line loop body (no other jumps to `hdr`, no inner labels/branches/calls).
+            let mut single_entry = true;
+            for (idx, k) in kinds.iter().enumerate().take(end).skip(start) {
+                if idx == be {
+                    continue;
+                }
+                if let RuleKind::Inst { inst, .. } = k
+                    && let Some(t) = match inst {
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                        _ => None,
+                    }
+                    && label_pos.get(t) == Some(&hdr)
+                {
+                    single_entry = false;
+                    break;
+                }
+            }
+            if !single_entry {
+                continue;
+            }
+
+            let mut load_i: Option<(usize, Reg8)> = None;
+            let mut store_i: Option<usize> = None;
+            let mut body_ok = true;
+            for idx in (hdr + 1)..be {
+                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => {
+                        body_ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        let eff = inst.effects();
+                        if eff.unknown || eff.flow != ControlFlow::Next {
+                            body_ok = false;
+                            break;
+                        }
+                        if let Some((_, acc_r)) = load_i {
+                            let r_mask = RegSet::r8(acc_r);
+                            if store_i.is_none() {
+                                if let LirInst::Ld8 {
+                                    dst,
+                                    src: Op8::Reg(Reg8::A),
+                                } = inst
+                                    && *dst == acc_r
+                                {
+                                    store_i = Some(idx);
+                                    continue;
+                                }
+                                if eff.reads.intersects(r_mask) || eff.writes.intersects(r_mask) {
+                                    body_ok = false;
+                                    break;
+                                }
+                            } else if eff.reads.intersects(a_mask)
+                                || eff.writes.intersects(a_mask)
+                                || eff.reads.intersects(r_mask)
+                                || eff.writes.intersects(r_mask)
+                            {
+                                body_ok = false;
+                                break;
+                            }
+                        } else {
+                            if let LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Reg(r),
+                            } = inst
+                                && matches!(r, Reg8::C | Reg8::D | Reg8::E)
+                            {
+                                load_i = Some((idx, *r));
+                                continue;
+                            }
+                            if eff.reads.intersects(a_mask) || eff.writes.intersects(a_mask) {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let (Some((load_idx, acc_r)), Some(store_idx)) = (load_i, store_i) else {
+                continue;
+            };
+            if !body_ok {
+                continue;
+            }
+            // Confirm `acc_r` was also untouched in `(hdr + 1)..load_idx`.
+            let r_mask = RegSet::r8(acc_r);
+            if ((hdr + 1)..load_idx).any(|idx| {
+                matches!(&kinds[idx], RuleKind::Inst { inst, .. } if {
+                    let eff = inst.effects();
+                    eff.reads.intersects(r_mask) || eff.writes.intersects(r_mask)
+                })
+            }) {
+                continue;
+            }
+
+            // Check exit liveness of `acc_r` after `djnz` (optionally absorbing a trailing `ld a, r`).
+            let mut trailing_load_del: Option<usize> = None;
+            let exit_ok = if is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be + 1,
+                r_mask,
+                FlagSet::NONE,
+            ) {
+                true
+            } else if let Some(nxt) = next_code_in_block(&kinds, be + 1, end.saturating_sub(1))
+                && is_ld8_reg(&lines[nxt], Reg8::A, acc_r)
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    nxt + 1,
+                    r_mask,
+                    FlagSet::NONE,
+                )
+            {
+                trailing_load_del = Some(nxt);
+                true
+            } else {
+                false
+            };
+            if !exit_ok {
+                continue;
+            }
+
+            // Walk backward in the preheader (same block before `hdr`) to find `ld r, imm`.
+            let mut init_match: Option<(usize, u8)> = None;
+            let mut p = hdr;
+            while p > start {
+                p -= 1;
+                if lines[p].is_barrier() || lines[p].inline_asm {
+                    break;
+                }
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        let eff = inst.effects();
+                        if eff.unknown || eff.flow != ControlFlow::Next {
+                            break;
+                        }
+                        if let LirInst::Ld8 {
+                            dst,
+                            src: Op8::Imm(imm),
+                        } = inst
+                            && *dst == acc_r
+                        {
+                            init_match = Some((p, *imm));
+                            break;
+                        }
+                        if eff.reads.intersects(a_mask)
+                            || eff.writes.intersects(a_mask)
+                            || eff.reads.intersects(r_mask)
+                            || eff.writes.intersects(r_mask)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((init_idx, init_imm)) = init_match else {
+                continue;
+            };
+            if delete_indices.contains(&init_idx) || replace_line.contains_key(&init_idx) {
+                continue;
+            }
+
+            let new_init = if init_imm == 0
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    init_idx + 1,
+                    RegSet::NONE,
+                    FlagSet::ALL,
+                ) {
+                LirInst::Alu8 {
+                    op: AluOp8::Xor,
+                    src: Op8::Reg(Reg8::A),
+                }
+            } else {
+                LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(init_imm),
+                }
+            };
+            replace_line.insert(init_idx, LirLine::from(new_init));
+            delete_indices.insert(load_idx);
+            delete_indices.insert(store_idx);
+            if let Some(ti) = trailing_load_del {
+                delete_indices.insert(ti);
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
             if delete_indices.contains(&i) {
                 continue;
             }

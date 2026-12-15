@@ -2229,3 +2229,84 @@ pub fn main() -> u8 {
         cpu.a
     );
 }
+
+#[test]
+fn z80_e2e_issue607_single_field_struct_scan_uses_biased_hl_and_acc_in_a() {
+    let src = r#"
+struct TeleSlot {
+    x: u8,
+    y: u8,
+    vx: u8,
+    vy: u8,
+    meta: u8,
+    mask: u8,
+}
+
+static mut S5B_TELE_BUF: [TeleSlot; 10] = [TeleSlot {
+    x: 0u8,
+    y: 0u8,
+    vx: 0u8,
+    vy: 0u8,
+    meta: 0u8,
+    mask: 0u8,
+}; 10];
+
+#[inline(never)]
+pub fn s5b_tele_any_drawn() -> bool {
+    let mut acc: u8 = 0u8;
+    for i in 0u8..10u8 {
+        acc = acc | S5B_TELE_BUF[i].mask;
+    }
+    acc != 0u8
+}
+
+pub fn main() -> u8 {
+    if s5b_tele_any_drawn() {
+        return 1u8;
+    }
+    S5B_TELE_BUF[7u8].mask = 0x40u8;
+    if !s5b_tele_any_drawn() {
+        return 2u8;
+    }
+    S5B_TELE_BUF[7u8].mask = 0u8;
+    S5B_TELE_BUF[0u8].mask = 0x01u8;
+    if !s5b_tele_any_drawn() {
+        return 3u8;
+    }
+    S5B_TELE_BUF[0u8].mask = 0u8;
+    if s5b_tele_any_drawn() {
+        return 4u8;
+    }
+    0u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #607");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #607");
+    let body: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "s5b_tele_any_drawn:")
+        .skip(1)
+        .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("s5b_tele_any_drawn_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !body.contains("ix"),
+        "issue #607: s5b_tele_any_drawn must not use IX:\n{body}"
+    );
+    assert!(
+        body.contains("or (hl)") && body.contains("add hl, de"),
+        "issue #607: s5b_tele_any_drawn must use biased HL with or (hl) + add hl, de:\n{body}"
+    );
+    assert!(
+        !body.contains("ld a, c") && !body.contains("ld c, a"),
+        "issue #607: s5b_tele_any_drawn must keep accumulator in A without C spill:\n{body}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #607 runtime failed at check {}", cpu.a);
+}

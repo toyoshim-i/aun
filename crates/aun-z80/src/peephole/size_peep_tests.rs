@@ -1295,3 +1295,108 @@ f_neg_cached_r_live_at_target_bb6:
         "issue #608 soundness: live cached reg at branch target must block Rule 3f-c:\n{f5}"
     );
 }
+
+#[test]
+fn issue607_biases_hl_in_single_field_ix_loop_and_keeps_acc_in_a() {
+    let asm = "\
+s5b_tele_any_drawn:
+    push ix
+    ld c, 0x00
+    ld ix, 0xEFC4
+    ld b, 0x0A
+    ld de, 0x0006
+s5b_tele_any_drawn_bb2:
+    ld a, c
+    or (ix + 5)
+    ld c, a
+    add ix, de
+    djnz s5b_tele_any_drawn_bb2
+    add a, 0xFF
+    ld a, 0x00
+    rla
+    pop ix
+    ret ; @live=a
+
+f_neg_two_fields:
+    push ix
+    ld c, 0x00
+    ld ix, 0xEFC4
+    ld b, 0x0A
+    ld de, 0x0006
+f_neg_two_fields_bb2:
+    ld a, c
+    or (ix + 4)
+    or (ix + 5)
+    ld c, a
+    add ix, de
+    djnz f_neg_two_fields_bb2
+    pop ix
+    ret ; @live=a
+
+f_neg_hl_used:
+    push ix
+    ld ix, 0xEFC4
+    ld b, 0x0A
+    ld de, 0x0006
+f_neg_hl_used_bb2:
+    ld a, (ix + 5)
+    or (hl)
+    add ix, de
+    djnz f_neg_hl_used_bb2
+    pop ix
+    ret ; @live=a
+
+f_neg_c_live_exit:
+    push ix
+    ld c, 0x00
+    ld ix, 0xEFC4
+    ld b, 0x0A
+    ld de, 0x0006
+f_neg_c_live_exit_bb2:
+    ld a, c
+    or (ix + 5)
+    ld c, a
+    add ix, de
+    djnz f_neg_c_live_exit_bb2
+    ld a, c
+    add a, c
+    pop ix
+    ret ; @live=a
+";
+    let opt = optimize_asm(asm);
+    let slice = |name: &str| {
+        opt.split(&format!("{name}:"))
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let f1 = slice("s5b_tele_any_drawn");
+    let f2 = slice("f_neg_two_fields");
+    let f3 = slice("f_neg_hl_used");
+    let f4 = slice("f_neg_c_live_exit");
+    assert!(
+        !f1.contains("ix")
+            && f1.contains("ld hl, 0xEFC9")
+            && f1.contains("or (hl)")
+            && f1.contains("add hl, de")
+            && f1.contains("xor a")
+            && !f1.contains("ld a, c")
+            && !f1.contains("ld c, a"),
+        "issue #607: expected biased HL + A-register acc without IX:\n{f1}"
+    );
+    assert!(
+        f2.contains("or (ix + 4)") && f2.contains("or (ix + 5)"),
+        "issue #607 soundness: multi-field IX loop must keep IX:\n{f2}"
+    );
+    assert!(
+        f3.contains("ld a, (ix + 5)"),
+        "issue #607 soundness: loop using HL must keep IX:\n{f3}"
+    );
+    assert!(
+        !f4.contains("ix") && f4.contains("ld c, a"),
+        "issue #607 soundness: live C after loop must keep ld c, a (while still biasing HL):\n{f4}"
+    );
+}

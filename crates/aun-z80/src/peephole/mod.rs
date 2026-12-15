@@ -224,6 +224,8 @@ fn optimize_lines(
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
     lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+    lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
+    lines = loop_hl::keep_djnz_acc_in_a(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
     lines.into_vec()
