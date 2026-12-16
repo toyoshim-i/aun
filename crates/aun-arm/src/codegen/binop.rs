@@ -714,18 +714,7 @@ impl<'a> Codegen<'a> {
         proven
     }
 
-    fn val_already_in_reg(&self, v: ValueId) -> bool {
-        self.reg.val_to_reg.contains_key(&v)
-            || self.reg.alias_to_fn_reg.contains_key(&v)
-            || self.fn_val_regs.contains_key(&v)
-    }
-
-    pub(super) fn pick_unpinned_scratch(
-        &mut self,
-        fid: u32,
-        v: ValueId,
-        avoid: &[&str],
-    ) -> &'static str {
+    pub(super) fn pick_unpinned_scratch(&self, avoid: &[&str]) -> &'static str {
         let is_ok = |r: &str| -> bool {
             if avoid.contains(&r) {
                 return false;
@@ -753,22 +742,15 @@ impl<'a> Codegen<'a> {
         };
         // Prefer dedicated scratch regs (`r0`/`r1`) and free unpinned pool regs first so we
         // never clobber a shared-pointer cluster base (`cluster_pin_mask`, #645) or needlessly
-        // evict a live intra-block register.
+        // evict a live intra-block register. Actual eviction happens inside `prepare_scratch_reg`
+        // whenever `read_val_reg` writes to the chosen scratch (including `uxth`/`uxtb`
+        // extensions of register-resident values, #646).
         let candidates = ["r0", "r1", "r2", "r3", "r12"];
-        let scratch = candidates
+        candidates
             .into_iter()
             .find(|&r| is_ok(r) && is_free(r))
             .or_else(|| candidates.into_iter().find(|&r| is_ok(r)))
-            .unwrap_or("r0");
-        if !self.val_already_in_reg(v) {
-            match scratch {
-                "r2" => self.evict_reg_if_live(fid, ARM_R2_IDX, Some(v)),
-                "r3" => self.evict_reg_if_live(fid, ARM_R3_IDX, Some(v)),
-                "r12" => self.evict_reg_if_live(fid, ARM_R12_IDX, Some(v)),
-                _ => {}
-            }
-        }
-        scratch
+            .unwrap_or("r0")
     }
 
     pub(super) fn emit_select(
@@ -783,9 +765,9 @@ impl<'a> Codegen<'a> {
         let sz = type_size(self.program, ty);
         let signed = is_signed_ty(ty);
         let cr = self.read_val_reg("r0", fid, cond, 1, false);
-        let tr_scr = self.pick_unpinned_scratch(fid, true_val, &[cr]);
+        let tr_scr = self.pick_unpinned_scratch(&[cr]);
         let tr = self.read_val_reg(tr_scr, fid, true_val, sz, signed);
-        let fr_scr = self.pick_unpinned_scratch(fid, false_val, &[cr, tr]);
+        let fr_scr = self.pick_unpinned_scratch(&[cr, tr]);
         let fr = self.read_val_reg(fr_scr, fid, false_val, sz, signed);
         let dst_t = self.alloc_dst_reg(dst, sz, "r0");
         let dr = dst_t.reg;
@@ -895,7 +877,7 @@ impl<'a> Codegen<'a> {
         {
             SelOp::Imm(c)
         } else {
-            let scr = self.pick_unpinned_scratch(fid, true_val, &avoid);
+            let scr = self.pick_unpinned_scratch(&avoid);
             let tr = self.read_val_reg(scr, fid, true_val, sz, v_signed);
             avoid.push(tr);
             SelOp::Reg(tr)
@@ -906,7 +888,7 @@ impl<'a> Codegen<'a> {
         {
             SelOp::Imm(c)
         } else {
-            let scr = self.pick_unpinned_scratch(fid, false_val, &avoid);
+            let scr = self.pick_unpinned_scratch(&avoid);
             let fr = self.read_val_reg(scr, fid, false_val, sz, v_signed);
             SelOp::Reg(fr)
         };

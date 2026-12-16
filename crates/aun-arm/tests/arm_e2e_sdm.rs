@@ -682,3 +682,149 @@ pub fn main() {
         );
     }
 }
+
+/// Issue #646: `read_val_reg` emitting a zero/sign extension (`uxth`) into a pool scratch
+/// register (`r2`/`r3`) for `emit_select_cmp` must evict any live value in that register
+/// (e.g. a loaded delay-line tap `a = REV_L[off + idx0]`) and never clobber it with `w + 1`.
+#[test]
+fn arm_e2e_issue646_rv_line_read_mod_preserves_loaded_tap_across_wrap_select() {
+    let src = r#"
+target issue646 : arm(cortex_m33) {
+    space XipFlash : code @ 0x10000000..0x100FFFFF;
+    space Sram     : ram  @ 0x20000000..0x2007FFFF;
+}
+
+static mut REV_L: [i16; 256] @ 0x20010000;
+static mut SIN:   [i16; 256] @ 0x20010200;
+static mut RV_S:  [i32; 16]  @ 0x20010400;
+static mut RV_H:  [i32; 16]  @ 0x20010440;
+static mut RV_W:  [u16; 2]   @ 0x20010480;
+static mut RV_LP: [i32; 2]   @ 0x20010488;
+static mut RV_OUT:[i32; 16]  @ 0x20010490;
+
+#[inline(never)]
+fn rv_line_read_mod(j: u8, off: u32, cap: u16, base_d: i32, lfo_inc: u32, lp_c: i32, fb: i32) {
+    let mut w: u16 = RV_W[j as u32];
+    let mut lp: i32 = RV_LP[j as u32];
+    let mut ph: u32 = 0u32;
+    let cap_m1: u16 = cap -% 1u16;
+    for k in 0u32..16u32 {
+        ph = ph +% lfo_inc;
+        let s: i32 = SIN[(ph >> 24u32) as u32] as i32;
+        let d256: i32 = base_d +% ((s *% 8i32) >> 7i32);
+        let d_int: u16 = ((d256 >> 8i32) as u16) -% 1u16;
+        let frac: i32 = (d256 & 255i32) as i32;
+        let idx0: u16 = if w >= d_int {
+            w -% d_int
+        } else {
+            (w +% cap) -% d_int
+        };
+        let idx1: u16 = if idx0 == 0u16 { cap_m1 } else { idx0 -% 1u16 };
+        let a: i32 = REV_L[off +% (idx0 as u32)] as i32;
+        let b: i32 = REV_L[off +% (idx1 as u32)] as i32;
+        w = w +% 1u16;
+        if w >= cap {
+            w = 0u16;
+        }
+        let oj: i32 = ((a *% (256i32 -% frac)) +% (b *% frac)) >> 8i32;
+        RV_S[k] = RV_S[k] +% oj;
+        lp = lp +% (((oj -% lp) *% lp_c) >> 15i32);
+        RV_H[k] = (lp *% fb) >> 15i32;
+    }
+    RV_W[j as u32] = w;
+    RV_LP[j as u32] = lp;
+}
+
+pub fn main() {
+    for i in 0u32..256u32 {
+        SIN[i] = (((i as i32) -% 128i32) *% 16i32) as i16;
+        REV_L[i] = 0i16;
+    }
+    RV_W[0] = 0u16;
+    RV_LP[0] = 0i32;
+    for k in 0u32..16u32 {
+        RV_S[k] = 0i32;
+    }
+    // Zero delay buffer must keep RV_S[*] == 0 (never polluted with w + 1 = 1, 2, 3, ...).
+    rv_line_read_mod(0u8, 0u32, 64u16, 4096i32, 0x0500_0000u32, 20000i32, 24000i32);
+    for k in 0u32..16u32 {
+        RV_OUT[k] = RV_S[k];
+    }
+    // Non-zero delay buffer verifies exact linear interpolation of both taps.
+    for i in 0u32..64u32 {
+        REV_L[i] = ((i as i32) *% 37i32 -% 500i32) as i16;
+    }
+    RV_W[1] = 10u16;
+    RV_LP[1] = 0i32;
+    rv_line_read_mod(1u8, 0u32, 64u16, 4096i32, 0x0500_0000u32, 20000i32, 24000i32);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #646");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #646");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(1_000_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    // First call with zero REV_L must leave RV_OUT[0..16] all 0!
+    for k in 0..16u32 {
+        assert_eq!(
+            vm.read32(0x2001_0490 + k * 4) as i32,
+            0,
+            "zero-buffer RV_OUT[{k}] must be 0 (not w + 1)"
+        );
+    }
+
+    // Rust reference for second call with non-zero REV_L.
+    let mut sin = [0i16; 256];
+    let mut rev = [0i16; 256];
+    for (i, slot) in sin.iter_mut().enumerate() {
+        *slot = ((i as i32 - 128).wrapping_mul(16)) as i16;
+    }
+    for (i, slot) in rev.iter_mut().take(64).enumerate() {
+        *slot = ((i as i32).wrapping_mul(37).wrapping_sub(500)) as i16;
+    }
+    let mut w = 10u16;
+    let mut lp = 0i32;
+    let mut ph = 0u32;
+    let mut rv_s = [0i32; 16];
+    let mut rv_h = [0i32; 16];
+    for k in 0..16usize {
+        ph = ph.wrapping_add(0x0500_0000);
+        let s = sin[(ph >> 24) as usize] as i32;
+        let d256 = 4096i32.wrapping_add((s.wrapping_mul(8)) >> 7);
+        let d_int = ((d256 >> 8) as u16).wrapping_sub(1);
+        let frac = d256 & 255;
+        let idx0 = if w >= d_int {
+            w.wrapping_sub(d_int)
+        } else {
+            w.wrapping_add(64).wrapping_sub(d_int)
+        };
+        let idx1 = if idx0 == 0 { 63 } else { idx0.wrapping_sub(1) };
+        let a = rev[idx0 as usize] as i32;
+        let b = rev[idx1 as usize] as i32;
+        w = w.wrapping_add(1);
+        if w >= 64 {
+            w = 0;
+        }
+        let oj = (a
+            .wrapping_mul(256 - frac)
+            .wrapping_add(b.wrapping_mul(frac)))
+            >> 8;
+        rv_s[k] = rv_s[k].wrapping_add(oj);
+        lp = lp.wrapping_add((oj.wrapping_sub(lp).wrapping_mul(20000)) >> 15);
+        rv_h[k] = (lp.wrapping_mul(24000)) >> 15;
+    }
+    for (k, (&exp_s, &exp_h)) in rv_s.iter().zip(rv_h.iter()).enumerate() {
+        assert_eq!(
+            vm.read32(0x2001_0400 + (k as u32) * 4) as i32,
+            exp_s,
+            "RV_S[{k}]"
+        );
+        assert_eq!(
+            vm.read32(0x2001_0440 + (k as u32) * 4) as i32,
+            exp_h,
+            "RV_H[{k}]"
+        );
+    }
+}

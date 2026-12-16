@@ -452,6 +452,20 @@ impl<'a> Codegen<'a> {
         fid: u32,
         preferred: &'static str,
     ) -> &'static str {
+        // Pool registers (`r2`, `r3`, `r12`) may hold live intra-block values even when
+        // `r0_r1_intra_avail` is false; always evict and pin in `inst_read_mask` before writing
+        // into them (e.g. `uxth`/`ldrh` extensions in `read_val_reg`, #646).
+        if let Some(pidx) = match preferred {
+            "r2" => Some(ARM_R2_IDX),
+            "r3" => Some(ARM_R3_IDX),
+            "r12" => Some(ARM_R12_IDX),
+            _ => None,
+        } {
+            debug_assert_eq!(self.reg.cluster_pin_mask & (1 << pidx), 0);
+            self.evict_reg_if_live(fid, pidx, None);
+            self.reg.inst_read_mask |= 1 << pidx;
+            return ARM_REG_POOL[pidx];
+        }
         if !self.reg.r0_r1_intra_avail {
             return preferred;
         }

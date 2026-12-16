@@ -1092,7 +1092,7 @@ impl<'a> Codegen<'a> {
                     let b_sz = self.val_size(fid, le.base);
                     let idx_sz = self.val_size(fid, le.index);
                     let base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
-                    let idx_scr = self.pick_unpinned_scratch(fid, le.index, &[base_r]);
+                    let idx_scr = self.pick_unpinned_scratch(&[base_r]);
                     let idx_r = self.read_val_reg(idx_scr, fid, le.index, idx_sz, false);
                     let dst_t = self.alloc_dst_reg(le.dst, le.dst_sz, "r0");
                     let dr = dst_t.reg;
@@ -1314,7 +1314,7 @@ impl<'a> Codegen<'a> {
                         let idx_sz = self.val_size(fid, index);
                         let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
                         let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
-                        let idx_scratch = self.pick_unpinned_scratch(fid, index, &[val_r, base_r]);
+                        let idx_scratch = self.pick_unpinned_scratch(&[val_r, base_r]);
                         let idx_r = self.read_val_reg(idx_scratch, fid, index, idx_sz, false);
                         let mn = match sz {
                             1 => "strb",
