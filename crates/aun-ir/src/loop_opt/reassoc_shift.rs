@@ -579,9 +579,28 @@ pub fn reduce_loop_bitmask_shifts(func: &mut IrFunction) -> bool {
     any_changed
 }
 
-/// Computes a conservative `u32` upper bound for `v` by tracing pure zero-extending casts,
+/// Maximum value of an unsigned index type supported by affine index-offset hoisting.
+fn unsigned_idx_max(ty: &IrType, pointer_bytes: u16) -> Option<u64> {
+    match ty {
+        IrType::Int(IntType::U8) => Some(u8::MAX as u64),
+        IrType::Int(IntType::U16) => Some(u16::MAX as u64),
+        IrType::Int(IntType::U32) if pointer_bytes >= 4 => Some(u32::MAX as u64),
+        _ => None,
+    }
+}
+
+fn unsigned_int_bits(it: IntType) -> Option<u32> {
+    match it {
+        IntType::U8 => Some(8),
+        IntType::U16 => Some(16),
+        IntType::U32 => Some(32),
+        _ => None,
+    }
+}
+
+/// Computes a conservative unsigned upper bound for `v` by tracing pure zero-extending casts,
 /// masks, shifts, and wrapping adds (depth-bounded). Returns `None` if unbounded.
-fn u32_upper_bound(
+fn unsigned_upper_bound(
     v: ValueId,
     all_defs: &HashMap<ValueId, IrInst>,
     consts: &HashMap<ValueId, i64>,
@@ -606,31 +625,36 @@ fn u32_upper_bound(
         }
         IrInst::Cast {
             val,
-            from_ty,
-            to_ty: IrType::Int(IntType::U32),
+            from_ty: IrType::Int(from_it),
+            to_ty: IrType::Int(to_it),
             ..
-        } => match from_ty {
-            IrType::Int(IntType::U8) => Some(
-                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
-                    .map_or(0xFF, |b| b.min(0xFF)),
-            ),
-            IrType::Int(IntType::U16) => Some(
-                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
-                    .map_or(0xFFFF, |b| b.min(0xFFFF)),
-            ),
-            IrType::Int(IntType::U32) => {
-                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
+        } => {
+            let from_bits = unsigned_int_bits(*from_it)?;
+            let to_bits = unsigned_int_bits(*to_it)?;
+            if from_bits > to_bits {
+                return None;
             }
-            _ => None,
-        },
-        IrInst::LoadLocal { slot, ty, .. } => match ty {
-            IrType::Int(IntType::U8) => Some(0xFF),
-            IrType::Int(IntType::U16) => Some(0xFFFF),
-            IrType::Int(IntType::U32) => single_store_slot.get(slot).and_then(|&sv| {
-                u32_upper_bound(sv, all_defs, consts, single_store_slot, depth - 1)
-            }),
-            _ => None,
-        },
+            let from_max = ((1u64 << from_bits) - 1) as u32;
+            let inner = unsigned_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1);
+            if from_bits < 32 {
+                Some(inner.map_or(from_max, |b| b.min(from_max)))
+            } else {
+                inner
+            }
+        }
+        IrInst::LoadLocal { slot, ty, .. } => {
+            if let Some(&sv) = single_store_slot.get(slot)
+                && let Some(b) =
+                    unsigned_upper_bound(sv, all_defs, consts, single_store_slot, depth - 1)
+            {
+                return Some(b);
+            }
+            match ty {
+                IrType::Int(IntType::U8) => Some(0xFF),
+                IrType::Int(IntType::U16) => Some(0xFFFF),
+                _ => None,
+            }
+        }
         IrInst::LoadPtr { ty, .. } => match ty {
             IrType::Int(IntType::U8) => Some(0xFF),
             IrType::Int(IntType::U16) => Some(0xFFFF),
@@ -638,13 +662,13 @@ fn u32_upper_bound(
         },
         IrInst::BinOp {
             op: IrBinOp::BitAnd,
-            ty: IrType::Int(IntType::U32),
+            ty: IrType::Int(it),
             lhs,
             rhs,
             ..
-        } => {
-            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1);
-            let rb = u32_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1);
+        } if unsigned_int_bits(*it).is_some() => {
+            let lb = unsigned_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1);
+            let rb = unsigned_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1);
             match (lb, rb) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
@@ -654,61 +678,115 @@ fn u32_upper_bound(
         }
         IrInst::BinOp {
             op: IrBinOp::Shl,
-            ty: IrType::Int(IntType::U32),
+            ty: IrType::Int(it),
             lhs,
             rhs,
             ..
         } => {
+            let bits = unsigned_int_bits(*it)?;
             let k = consts.get(rhs).copied()?;
-            if !(0..=31).contains(&k) {
+            if !(0..i64::from(bits)).contains(&k) {
                 return None;
             }
-            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let lb = unsigned_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
             let shifted = (lb as u64).checked_shl(k as u32)?;
+            let ty_max = (1u64 << bits) - 1;
+            if shifted > ty_max {
+                return None;
+            }
             u32::try_from(shifted).ok()
         }
         IrInst::BinOp {
             op: IrBinOp::Shr,
-            ty: IrType::Int(IntType::U32),
+            ty: IrType::Int(it),
             lhs,
             rhs,
             ..
         } => {
+            let bits = unsigned_int_bits(*it)?;
             let k = consts.get(rhs).copied()?;
-            if !(0..=31).contains(&k) {
+            if !(0..i64::from(bits)).contains(&k) {
                 return None;
             }
-            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let ty_max = ((1u64 << bits) - 1) as u32;
+            let lb = unsigned_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)
+                .unwrap_or(ty_max);
             Some(lb >> (k as u32))
         }
         IrInst::BinOp {
             op: IrBinOp::Add,
-            ty: IrType::Int(IntType::U32),
+            ty: IrType::Int(it),
             lhs,
             rhs,
             ..
         } => {
-            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
-            let rb = u32_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1)?;
-            lb.checked_add(rb)
+            let bits = unsigned_int_bits(*it)?;
+            let ty_max = (1u64 << bits) - 1;
+            let lb = unsigned_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let rb = unsigned_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let sum = (lb as u64) + (rb as u64);
+            (sum <= ty_max).then_some(sum as u32)
         }
         _ => None,
     }
 }
 
-/// Hoists loop-invariant `u32` base offsets out of `IndexAddr(base, inv_off +% var_idx, elem_size)`
+/// Returns `true` if no `StoreLocal` to `slot` in `body` can execute before `(bid, ii)` within
+/// the same loop iteration (i.e., without crossing the back-edge into `header`).
+fn load_is_before_body_stores(
+    bid: BlockId,
+    ii: usize,
+    stores_in_body: &[(BlockId, usize)],
+    header: BlockId,
+    body: &BTreeSet<BlockId>,
+    cfg: &Cfg,
+) -> bool {
+    for &(s_bid, s_ii) in stores_in_body {
+        if s_bid == bid {
+            if s_ii < ii {
+                return false;
+            }
+            continue;
+        }
+        // Check if `bid` is reachable from `s_bid` within `body` without passing `header`.
+        let mut stack = vec![s_bid];
+        let mut visited: HashSet<BlockId> = HashSet::new();
+        visited.insert(s_bid);
+        while let Some(cur) = stack.pop() {
+            for &succ in cfg.succs(cur) {
+                if succ == header || !body.contains(&succ) {
+                    continue;
+                }
+                if succ == bid {
+                    return false;
+                }
+                if visited.insert(succ) {
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Hoists loop-invariant unsigned base offsets out of `IndexAddr(base, inv_off +% var_idx, elem_size)`
 /// into the loop preheader (`p0 = IndexAddr(base, inv_off, elem_size)`, rewriting the in-loop site
-/// to `IndexAddr(p0, var_idx, elem_size)`) whenever `inv_off + var_idx` is proven not to wrap `u32`
-/// (#634). This exposes `var_idx` directly to `reduce_loop_index_addrs_with_config`, collapsing
-/// `(base, inv_off, k)` into a single stepped pointer per array.
+/// to `IndexAddr(p0, var_idx, elem_size)`) whenever `inv_off + var_idx` is proven not to wrap the
+/// index type (#634, #643). This exposes `var_idx` directly to `reduce_loop_index_addrs_with_config`,
+/// collapsing `(base, inv_off, k)` into a single stepped pointer per array.
 pub fn hoist_loop_invariant_index_offsets(
     func: &mut IrFunction,
     is_release: bool,
     pointer_bytes: u16,
 ) -> bool {
-    if !is_release || pointer_bytes != 4 || func.blocks.is_empty() {
+    if !is_release || !matches!(pointer_bytes, 2 | 4) || func.blocks.is_empty() {
         return false;
     }
+    let ptr_max: u64 = if pointer_bytes == 2 {
+        u16::MAX as u64
+    } else {
+        u32::MAX as u64
+    };
 
     let cfg = Cfg::build(func);
     let Some(entry_id) = cfg.entry_block() else {
@@ -723,16 +801,18 @@ pub fn hoist_loop_invariant_index_offsets(
 
     let mut all_defs: HashMap<ValueId, IrInst> = HashMap::new();
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+    let mut def_pos: HashMap<ValueId, (BlockId, usize)> = HashMap::new();
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
-    let mut slot_stores: HashMap<SlotId, Vec<(BlockId, ValueId)>> = HashMap::new();
+    let mut slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
     let escaped = collect_escaped_slots(func);
     let is_escaped = |s: SlotId| (s as usize) < escaped.len() && escaped[s as usize];
 
     for bb in &func.blocks {
-        for inst in &bb.insts {
+        for (ii, inst) in bb.insts.iter().enumerate() {
             if let Some(d) = inst.dst() {
                 all_defs.insert(d, inst.clone());
                 def_block.insert(d, bb.id);
+                def_pos.insert(d, (bb.id, ii));
             }
             if let IrInst::ConstInt { dst, val, .. } = inst {
                 consts.insert(*dst, *val);
@@ -740,13 +820,18 @@ pub fn hoist_loop_invariant_index_offsets(
             if let IrInst::StoreLocal { slot, val, .. } = inst
                 && !is_escaped(*slot)
             {
-                slot_stores.entry(*slot).or_default().push((bb.id, *val));
+                slot_stores
+                    .entry(*slot)
+                    .or_default()
+                    .push((bb.id, ii, *val));
             }
         }
     }
     let single_store_slot: HashMap<SlotId, ValueId> = slot_stores
         .iter()
-        .filter_map(|(&s, vs)| (vs.len() == 1).then_some((s, vs[0].1)))
+        .filter_map(|(&s, vs)| {
+            ((s as usize) >= func.param_count && vs.len() == 1).then_some((s, vs[0].2))
+        })
         .collect();
 
     // Group natural loops by header.
@@ -786,10 +871,35 @@ pub fn hoist_loop_invariant_index_offsets(
         let Some(&pre_idx) = bb_idx_map.get(&pre_id) else {
             continue;
         };
+        if pointer_bytes <= 2
+            && !matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == header)
+        {
+            continue;
+        }
 
-        // Collect upper bounds for bounded `u32` loop IV loads and `iv +% c` inside `body`.
+        // Track per-slot stores inside `body` so we know which locals are loop-invariant and
+        // which IV loads occur before the IV update in each iteration.
+        let mut body_slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+        for (&slot, stores) in &slot_stores {
+            for &(s_bid, s_ii, s_val) in stores {
+                if body.contains(&s_bid) {
+                    body_slot_stores
+                        .entry(slot)
+                        .or_default()
+                        .push((s_bid, s_ii, s_val));
+                }
+            }
+        }
+        let slot_written_in_body = |slot: SlotId| -> bool { body_slot_stores.contains_key(&slot) };
+
+        // Collect upper bounds for bounded unsigned loop IV loads and `iv +% c` inside `body`,
+        // plus which header slots have an `< rhs` guard and the unconditional straight-line entry
+        // prefix of the loop body (for `IndexAddr.len`-based non-wrapping proofs).
         let mut iv_val_max: HashMap<ValueId, u32> = HashMap::new();
+        let mut iv_load_slot: HashMap<ValueId, SlotId> = HashMap::new();
         let mut bounded_slots: HashMap<SlotId, u32> = HashMap::new();
+        let mut lt_guarded_slots: HashSet<SlotId> = HashSet::new();
+        let mut uncond_prefix_limit: HashMap<BlockId, usize> = HashMap::new();
         if let Some(&hdr_idx) = bb_idx_map.get(&header) {
             let hdr = &func.blocks[hdr_idx];
             if let Terminator::Branch {
@@ -803,62 +913,164 @@ pub fn hoist_loop_invariant_index_offsets(
                 let mut hdr_loads: HashMap<ValueId, SlotId> = HashMap::new();
                 for inst in &hdr.insts {
                     match inst {
-                        IrInst::LoadLocal { dst, slot, .. } => {
+                        IrInst::LoadLocal { dst, slot, .. } if !is_escaped(*slot) => {
                             hdr_loads.insert(*dst, *slot);
                         }
                         IrInst::BinOp {
                             dst,
                             op: op @ (IrBinOp::Lt | IrBinOp::Le),
-                            ty: IrType::Int(IntType::U32),
+                            ty,
                             lhs,
                             rhs,
                             ..
-                        } if *dst == cond => {
-                            if let (Some(&slot), Some(&bound)) =
-                                (hdr_loads.get(lhs), consts.get(rhs))
-                                && bound >= 0
-                                && let Ok(b32) = u32::try_from(if *op == IrBinOp::Lt {
-                                    bound
-                                } else {
-                                    bound.saturating_add(1)
-                                })
-                            {
-                                bounded_slots.insert(slot, b32);
+                        } if *dst == cond && unsigned_idx_max(ty, pointer_bytes).is_some() => {
+                            if let Some(&slot) = hdr_loads.get(lhs) {
+                                if *op == IrBinOp::Lt {
+                                    lt_guarded_slots.insert(slot);
+                                }
+                                if let Some(&bound) = consts.get(rhs)
+                                    && bound >= 0
+                                {
+                                    let max_in_body = if *op == IrBinOp::Lt {
+                                        if bound == 0 {
+                                            continue;
+                                        }
+                                        bound - 1
+                                    } else {
+                                        bound
+                                    };
+                                    if let Ok(b32) = u32::try_from(max_in_body) {
+                                        bounded_slots.insert(slot, b32);
+                                    }
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
+
+                // Walk the unconditional straight-line chain starting at `then_bb` (no branches,
+                // calls, inline asm, or asserts before an instruction).
+                let mut cur = then_bb;
+                let mut seen: HashSet<BlockId> = HashSet::new();
+                while seen.insert(cur) && body.contains(&cur) {
+                    let Some(&ci) = bb_idx_map.get(&cur) else {
+                        break;
+                    };
+                    let bb = &func.blocks[ci];
+                    let first_barrier = bb
+                        .insts
+                        .iter()
+                        .position(|i| {
+                            matches!(
+                                i,
+                                IrInst::Call { .. }
+                                    | IrInst::ExternCall { .. }
+                                    | IrInst::CallIndirect { .. }
+                                    | IrInst::InlineAsm { .. }
+                                    | IrInst::Assert { .. }
+                            )
+                        })
+                        .unwrap_or(bb.insts.len());
+                    uncond_prefix_limit.insert(cur, first_barrier);
+                    if first_barrier < bb.insts.len() {
+                        break;
+                    }
+                    if let Terminator::Goto(next) = bb.term
+                        && next != header
+                    {
+                        cur = next;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
+
+        // Identify single-store `+1` IVs starting at 0 in `pre_id` for runtime-bounded loops.
+        let mut zero_init_slots: HashSet<SlotId> = HashSet::new();
+        let mut unit_step_slots: HashSet<SlotId> = HashSet::new();
+        for (&slot, stores) in &body_slot_stores {
+            let store_locs: Vec<(BlockId, usize)> =
+                stores.iter().map(|&(b, i, _)| (b, i)).collect();
+            if super::iv_reduce::find_loop_iv_init(func, &cfg, pre_id, slot, &consts) == Some(0) {
+                zero_init_slots.insert(slot);
+            }
+            if stores.len() == 1 {
+                let (s_bid, s_ii, s_val) = stores[0];
+                if let Some(IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                }) = all_defs.get(&s_val)
+                    && unsigned_idx_max(ty, pointer_bytes).is_some()
+                {
+                    let step_src = if consts.get(rhs) == Some(&1) {
+                        Some(*lhs)
+                    } else if consts.get(lhs) == Some(&1) {
+                        Some(*rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(src) = step_src
+                        && let Some(IrInst::LoadLocal { slot: lslot, .. }) = all_defs.get(&src)
+                        && *lslot == slot
+                        && let Some(&(l_bid, l_ii)) = def_pos.get(&src)
+                        && (l_bid != s_bid || l_ii < s_ii)
+                        && load_is_before_body_stores(l_bid, l_ii, &store_locs, header, body, &cfg)
+                    {
+                        unit_step_slots.insert(slot);
+                    }
+                }
+            }
+        }
+
         for &bid in body {
             let Some(&bi) = bb_idx_map.get(&bid) else {
                 continue;
             };
-            for inst in &func.blocks[bi].insts {
-                if let IrInst::LoadLocal { dst, slot, .. } = inst
-                    && let Some(&ub) = bounded_slots.get(slot)
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                if let IrInst::LoadLocal { dst, slot, ty, .. } = inst
+                    && unsigned_idx_max(ty, pointer_bytes).is_some()
+                    && !is_escaped(*slot)
                 {
-                    iv_val_max.insert(*dst, ub);
+                    let before_store = body_slot_stores.get(slot).is_none_or(|stores| {
+                        let locs: Vec<(BlockId, usize)> =
+                            stores.iter().map(|&(b, i, _)| (b, i)).collect();
+                        load_is_before_body_stores(bid, ii, &locs, header, body, &cfg)
+                    });
+                    if before_store {
+                        if bounded_slots.contains_key(slot) || lt_guarded_slots.contains(slot) {
+                            iv_load_slot.insert(*dst, *slot);
+                        }
+                        if let Some(&ub) = bounded_slots.get(slot) {
+                            iv_val_max.insert(*dst, ub);
+                        }
+                    }
                 } else if let IrInst::BinOp {
                     dst,
                     op: IrBinOp::Add,
-                    ty: IrType::Int(IntType::U32),
+                    ty,
                     lhs,
                     rhs,
                     ..
                 } = inst
+                    && let Some(ty_max) = unsigned_idx_max(ty, pointer_bytes)
                 {
                     if let (Some(&ub), Some(&c)) = (iv_val_max.get(lhs), consts.get(rhs))
                         && (0..=255).contains(&c)
-                        && let Some(sum) = ub.checked_add(c as u32)
+                        && let Some(sum) = (ub as u64).checked_add(c as u64)
+                        && sum <= ty_max
                     {
-                        iv_val_max.insert(*dst, sum);
+                        iv_val_max.insert(*dst, sum as u32);
                     } else if let (Some(&ub), Some(&c)) = (iv_val_max.get(rhs), consts.get(lhs))
                         && (0..=255).contains(&c)
-                        && let Some(sum) = ub.checked_add(c as u32)
+                        && let Some(sum) = (ub as u64).checked_add(c as u64)
+                        && sum <= ty_max
                     {
-                        iv_val_max.insert(*dst, sum);
+                        iv_val_max.insert(*dst, sum as u32);
                     }
                 }
             }
@@ -869,25 +1081,69 @@ pub fn hoist_loop_invariant_index_offsets(
                 .get(&v)
                 .is_some_and(|db| !body.contains(db) && cfg.dominates(*db, pre_id))
         };
-        let resolve_inv_val = |v: ValueId| -> Option<ValueId> {
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum InvKey {
+            Val(ValueId),
+            Slot(SlotId),
+            CastVal(ValueId, IntType, IntType),
+            CastSlot(SlotId, IntType, IntType),
+        }
+        let resolve_inv_off = |v: ValueId| -> Option<(InvKey, Option<IrType>, ValueId)> {
             if is_inv_val(v) {
-                return Some(v);
+                return Some((InvKey::Val(v), None, v));
             }
-            if let Some(IrInst::LoadLocal { slot, .. }) = all_defs.get(&v)
-                && let Some(&sv) = single_store_slot.get(slot)
-                && is_inv_val(sv)
+            if let Some(IrInst::LoadLocal { slot, ty, .. }) = all_defs.get(&v)
+                && !is_escaped(*slot)
             {
-                return Some(sv);
+                if let Some(&sv) = single_store_slot.get(slot)
+                    && is_inv_val(sv)
+                {
+                    return Some((InvKey::Val(sv), None, sv));
+                }
+                if !slot_written_in_body(*slot) {
+                    return Some((InvKey::Slot(*slot), Some(ty.clone()), v));
+                }
+            }
+            if let Some(IrInst::Cast {
+                val,
+                from_ty: IrType::Int(from_it),
+                to_ty: IrType::Int(to_it),
+                ..
+            }) = all_defs.get(&v)
+                && unsigned_int_bits(*from_it).is_some()
+                && unsigned_int_bits(*to_it).is_some()
+                && unsigned_int_bits(*from_it) <= unsigned_int_bits(*to_it)
+            {
+                if is_inv_val(*val) {
+                    return Some((InvKey::CastVal(*val, *from_it, *to_it), None, v));
+                }
+                if let Some(IrInst::LoadLocal { slot, .. }) = all_defs.get(val)
+                    && !is_escaped(*slot)
+                {
+                    if let Some(&sv) = single_store_slot.get(slot)
+                        && is_inv_val(sv)
+                    {
+                        return Some((InvKey::CastVal(sv, *from_it, *to_it), None, v));
+                    }
+                    if !slot_written_in_body(*slot) {
+                        return Some((InvKey::CastSlot(*slot, *from_it, *to_it), None, v));
+                    }
+                }
             }
             None
         };
 
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Clone, PartialEq, Eq, Hash)]
         enum BaseKey {
             Global(u32),
+            GlobalField(u32, u16),
+            AddrLocal(SlotId),
             Val(ValueId),
+            LocalSlot(SlotId),
+            SliceSlot(SlotId),
         }
-        let mut hoisted_ptrs: HashMap<(BaseKey, ValueId, u16), ValueId> = HashMap::new();
+        let mut hoisted_ptrs: HashMap<(BaseKey, InvKey, u16), ValueId> = HashMap::new();
         let mut pre_new_insts: Vec<IrInst> = Vec::new();
         let mut rewrites: Vec<(usize, usize, ValueId, ValueId)> = Vec::new();
 
@@ -900,6 +1156,7 @@ pub fn hoist_loop_invariant_index_offsets(
                     base,
                     index,
                     elem_size,
+                    len,
                     ..
                 } = inst
                 else {
@@ -908,52 +1165,137 @@ pub fn hoist_loop_invariant_index_offsets(
                 if *elem_size == 0 {
                     continue;
                 }
-                let base_key = match all_defs.get(base) {
-                    Some(IrInst::AddrGlobal { global, .. }) => BaseKey::Global(*global),
-                    _ if is_inv_val(*base) => BaseKey::Val(*base),
+                let (base_key, base_ty_opt) = match all_defs.get(base) {
+                    Some(IrInst::AddrGlobal { global, .. }) => (BaseKey::Global(*global), None),
+                    Some(IrInst::FieldAddr {
+                        base: inner,
+                        byte_offset,
+                        ..
+                    }) if matches!(all_defs.get(inner), Some(IrInst::AddrGlobal { .. })) => {
+                        let Some(IrInst::AddrGlobal { global, .. }) = all_defs.get(inner) else {
+                            continue;
+                        };
+                        (BaseKey::GlobalField(*global, *byte_offset), None)
+                    }
+                    Some(IrInst::AddrLocal { slot, .. }) => (BaseKey::AddrLocal(*slot), None),
+                    _ if is_inv_val(*base) => (BaseKey::Val(*base), None),
+                    Some(IrInst::LoadLocal { slot, ty, .. })
+                        if !is_escaped(*slot) && !slot_written_in_body(*slot) =>
+                    {
+                        (BaseKey::LocalSlot(*slot), Some((ty.clone(), None)))
+                    }
+                    Some(IrInst::SlicePtr { slice, ty, .. }) => {
+                        let Some(IrInst::LoadLocal {
+                            slot, ty: slice_ty, ..
+                        }) = all_defs.get(slice)
+                        else {
+                            continue;
+                        };
+                        if is_escaped(*slot) || slot_written_in_body(*slot) {
+                            continue;
+                        }
+                        (
+                            BaseKey::SliceSlot(*slot),
+                            Some((slice_ty.clone(), Some(ty.clone()))),
+                        )
+                    }
                     _ => continue,
+                };
+
+                // Peel an optional widening unsigned cast on `index` (e.g. `(base +% i) as u16`).
+                let add_val = match all_defs.get(index) {
+                    Some(IrInst::Cast {
+                        val,
+                        from_ty: IrType::Int(from_it),
+                        to_ty: IrType::Int(to_it),
+                        ..
+                    }) if unsigned_int_bits(*from_it).is_some()
+                        && unsigned_int_bits(*to_it).is_some()
+                        && unsigned_int_bits(*from_it) <= unsigned_int_bits(*to_it) =>
+                    {
+                        *val
+                    }
+                    _ => *index,
                 };
                 let Some(IrInst::BinOp {
                     op: IrBinOp::Add,
-                    mode: ArithMode::Wrapping,
-                    ty: IrType::Int(IntType::U32),
+                    mode: ArithMode::Wrapping | ArithMode::Checked,
+                    ty,
                     lhs,
                     rhs,
                     ..
-                }) = all_defs.get(index)
+                }) = all_defs.get(&add_val)
                 else {
                     continue;
                 };
-                if !def_block.get(index).is_some_and(|db| body.contains(db)) {
+                let Some(idx_ty_max) = unsigned_idx_max(ty, pointer_bytes) else {
+                    continue;
+                };
+                if !def_block.get(&add_val).is_some_and(|db| body.contains(db)) {
                     continue;
                 }
-                let (inv_off, var_idx) = if let Some(iv) = resolve_inv_val(*lhs)
-                    && resolve_inv_val(*rhs).is_none()
+                let (inv_key, inv_ty_opt, inv_bound_val, var_idx) = if let Some((ik, ito, bv)) =
+                    resolve_inv_off(*lhs)
+                    && resolve_inv_off(*rhs).is_none()
                 {
-                    (iv, *rhs)
-                } else if let Some(iv) = resolve_inv_val(*rhs)
-                    && resolve_inv_val(*lhs).is_none()
+                    (ik, ito, bv, *rhs)
+                } else if let Some((ik, ito, bv)) = resolve_inv_off(*rhs)
+                    && resolve_inv_off(*lhs).is_none()
                 {
-                    (iv, *lhs)
+                    (ik, ito, bv, *lhs)
                 } else {
                     continue;
                 };
-                let Some(max_inv) =
-                    u32_upper_bound(inv_off, &all_defs, &consts, &single_store_slot, 8)
-                else {
-                    continue;
-                };
-                let Some(max_var) = iv_val_max.get(&var_idx).copied().or_else(|| {
-                    u32_upper_bound(var_idx, &all_defs, &consts, &single_store_slot, 8)
-                }) else {
-                    continue;
-                };
-                let sum = (max_inv as u64) + (max_var as u64);
-                if sum > u32::MAX as u64 || sum * (*elem_size as u64) > u32::MAX as u64 {
+
+                // On 16-bit targets (Z80), only hoist when `var_idx` is a loop IV (or `iv + c`)
+                // so `reduce_loop_index_addrs_with_config` will eliminate the in-loop multiply.
+                if pointer_bytes <= 2
+                    && !iv_val_max.contains_key(&var_idx)
+                    && !iv_load_slot.contains_key(&var_idx)
+                {
                     continue;
                 }
+
+                // Prove `inv_off + var_idx` cannot wrap `ty` and `(inv_off + var_idx) * elem_size <= ptr_max`.
+                let mut non_wrapping = false;
+                if let Some(max_inv) =
+                    unsigned_upper_bound(inv_bound_val, &all_defs, &consts, &single_store_slot, 8)
+                    && let Some(max_var) = iv_val_max.get(&var_idx).copied().or_else(|| {
+                        unsigned_upper_bound(var_idx, &all_defs, &consts, &single_store_slot, 8)
+                    })
+                {
+                    let sum = (max_inv as u64) + (max_var as u64);
+                    if sum <= idx_ty_max && sum * (*elem_size as u64) <= ptr_max {
+                        non_wrapping = true;
+                    }
+                }
+                if !non_wrapping
+                    && *len > 0
+                    && uncond_prefix_limit.get(&bid).is_some_and(|&lim| ii < lim)
+                    && let Some(&iv_slot) = iv_load_slot.get(&var_idx)
+                    && zero_init_slots.contains(&iv_slot)
+                {
+                    let len_u64 = *len as u64;
+                    let max_inv_from_len = len_u64 - 1;
+                    if let Some(&max_var) = iv_val_max.get(&var_idx) {
+                        let sum = max_inv_from_len + (max_var as u64);
+                        if sum <= idx_ty_max && sum * (*elem_size as u64) <= ptr_max {
+                            non_wrapping = true;
+                        }
+                    } else if unit_step_slots.contains(&iv_slot)
+                        && lt_guarded_slots.contains(&iv_slot)
+                        && len_u64 <= idx_ty_max
+                        && max_inv_from_len * (*elem_size as u64) <= ptr_max
+                    {
+                        non_wrapping = true;
+                    }
+                }
+                if !non_wrapping {
+                    continue;
+                }
+
                 let p0 = *hoisted_ptrs
-                    .entry((base_key, inv_off, *elem_size))
+                    .entry((base_key.clone(), inv_key.clone(), *elem_size))
                     .or_insert_with(|| {
                         let pre_base = match base_key {
                             BaseKey::Global(gid) => {
@@ -965,14 +1307,106 @@ pub fn hoist_loop_invariant_index_offsets(
                                 });
                                 g_v
                             }
+                            BaseKey::GlobalField(gid, off) => {
+                                let g_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::AddrGlobal {
+                                    dst: g_v,
+                                    global: gid,
+                                });
+                                let f_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::FieldAddr {
+                                    dst: f_v,
+                                    base: g_v,
+                                    byte_offset: off,
+                                });
+                                f_v
+                            }
+                            BaseKey::AddrLocal(slot) => {
+                                let a_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::AddrLocal { dst: a_v, slot });
+                                a_v
+                            }
                             BaseKey::Val(bv) => bv,
+                            BaseKey::LocalSlot(slot) => {
+                                let l_v = func.next_val;
+                                func.next_val += 1;
+                                let ty = base_ty_opt
+                                    .as_ref()
+                                    .map(|(t, _)| t.clone())
+                                    .unwrap_or(IrType::Int(IntType::U16));
+                                pre_new_insts.push(IrInst::LoadLocal { dst: l_v, slot, ty });
+                                l_v
+                            }
+                            BaseKey::SliceSlot(slot) => {
+                                let l_v = func.next_val;
+                                func.next_val += 1;
+                                let (slice_ty, ptr_ty) = match base_ty_opt {
+                                    Some((st, Some(pt))) => (st, pt),
+                                    _ => (IrType::Int(IntType::U16), IrType::Int(IntType::U16)),
+                                };
+                                pre_new_insts.push(IrInst::LoadLocal {
+                                    dst: l_v,
+                                    slot,
+                                    ty: slice_ty,
+                                });
+                                let sp_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::SlicePtr {
+                                    dst: sp_v,
+                                    slice: l_v,
+                                    ty: ptr_ty,
+                                });
+                                sp_v
+                            }
+                        };
+                        let pre_inv = match inv_key {
+                            InvKey::Val(iv) => iv,
+                            InvKey::Slot(slot) => {
+                                let l_v = func.next_val;
+                                func.next_val += 1;
+                                let ty = inv_ty_opt.unwrap_or(IrType::Int(IntType::U8));
+                                pre_new_insts.push(IrInst::LoadLocal { dst: l_v, slot, ty });
+                                l_v
+                            }
+                            InvKey::CastVal(iv, from_it, to_it) => {
+                                let c_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::Cast {
+                                    dst: c_v,
+                                    val: iv,
+                                    from_ty: IrType::Int(from_it),
+                                    to_ty: IrType::Int(to_it),
+                                });
+                                c_v
+                            }
+                            InvKey::CastSlot(slot, from_it, to_it) => {
+                                let l_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::LoadLocal {
+                                    dst: l_v,
+                                    slot,
+                                    ty: IrType::Int(from_it),
+                                });
+                                let c_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::Cast {
+                                    dst: c_v,
+                                    val: l_v,
+                                    from_ty: IrType::Int(from_it),
+                                    to_ty: IrType::Int(to_it),
+                                });
+                                c_v
+                            }
                         };
                         let p_v = func.next_val;
                         func.next_val += 1;
                         pre_new_insts.push(IrInst::IndexAddr {
                             dst: p_v,
                             base: pre_base,
-                            index: inv_off,
+                            index: pre_inv,
                             elem_size: *elem_size,
                             len: 0,
                             site_id: 0,
@@ -1003,4 +1437,388 @@ pub fn hoist_loop_invariant_index_offsets(
         remove_dead_pure_insts(func);
     }
     any_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_u8_affine_loop_fn(len: u32, conditional_index: bool) -> IrFunction {
+        let u8t = IrType::Int(IntType::U8);
+        let i16t = IrType::Int(IntType::I16);
+        let mut func = IrFunction {
+            id: 0,
+            name: "affine_u8".to_string(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: HashMap::new(),
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "base".to_string(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "i".to_string(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "sum".to_string(),
+                    ty: i16t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: i16t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![],
+            next_val: 0,
+        };
+        // bb0: preheader -> i = 0; sum = 0; goto bb1
+        let bb0 = BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::ConstInt {
+                    dst: 0,
+                    ty: u8t.clone(),
+                    val: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: i16t.clone(),
+                    val: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 2,
+                    val: 1,
+                    ty: i16t.clone(),
+                },
+            ],
+            term: Terminator::Goto(1),
+        };
+        // bb1: header -> if i < 3 { goto bb2 } else { goto bb4 }
+        let bb1 = BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 2,
+                    slot: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 3,
+                    ty: u8t.clone(),
+                    val: 3,
+                },
+                IrInst::BinOp {
+                    dst: 4,
+                    op: IrBinOp::Lt,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 2,
+                    rhs: 3,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 4,
+                then_bb: 2,
+                else_bb: 4,
+            },
+        };
+        if conditional_index {
+            // bb2: if i != 0 { goto bb5 } else { goto bb3 }
+            let bb2 = BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 6,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 7,
+                        op: IrBinOp::Ne,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 5,
+                        rhs: 6,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 7,
+                    then_bb: 5,
+                    else_bb: 3,
+                },
+            };
+            // bb5: conditional EDGES[base +% i]
+            let bb5 = BasicBlock {
+                id: 5,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 8, global: 0 },
+                    IrInst::LoadLocal {
+                        dst: 9,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 10,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 9,
+                        rhs: 10,
+                        site_id: 0,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 12,
+                        base: 8,
+                        index: 11,
+                        elem_size: 12,
+                        len,
+                        site_id: 0,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 13,
+                        addr: 12,
+                        ty: i16t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 14,
+                        slot: 2,
+                        ty: i16t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 15,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: i16t.clone(),
+                        lhs: 14,
+                        rhs: 13,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 2,
+                        val: 15,
+                        ty: i16t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(3),
+            };
+            // bb3: latch -> i = i +% 1; goto bb1
+            let bb3 = BasicBlock {
+                id: 3,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 16,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 17,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 18,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 16,
+                        rhs: 17,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 18,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            };
+            let bb4 = BasicBlock {
+                id: 4,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 19,
+                    slot: 2,
+                    ty: i16t.clone(),
+                }],
+                term: Terminator::Return(Some(19)),
+            };
+            func.blocks = vec![bb0, bb1, bb2, bb5, bb3, bb4];
+            func.next_val = 20;
+        } else {
+            // bb2: unconditional EDGES[base +% i] + i = i +% 1; goto bb1
+            let bb2 = BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 5, global: 0 },
+                    IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 7,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 8,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 6,
+                        rhs: 7,
+                        site_id: 0,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 9,
+                        base: 5,
+                        index: 8,
+                        elem_size: 12,
+                        len,
+                        site_id: 0,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 10,
+                        addr: 9,
+                        ty: i16t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 11,
+                        slot: 2,
+                        ty: i16t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 12,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: i16t.clone(),
+                        lhs: 11,
+                        rhs: 10,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 2,
+                        val: 12,
+                        ty: i16t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 13,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 14,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 15,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 13,
+                        rhs: 14,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 15,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            };
+            let bb4 = BasicBlock {
+                id: 4,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 16,
+                    slot: 2,
+                    ty: i16t.clone(),
+                }],
+                term: Terminator::Return(Some(16)),
+            };
+            func.blocks = vec![bb0, bb1, bb2, bb4];
+            func.next_val = 17;
+        }
+        func
+    }
+
+    #[test]
+    fn hoist_affine_u8_param_offset_for_16bit_target() {
+        let mut func = mk_u8_affine_loop_fn(6, false);
+        assert!(hoist_loop_invariant_index_offsets(&mut func, true, 2));
+        // Preheader (bb0) must now contain the hoisted `IndexAddr(EDGES, base, 12)`.
+        let hoisted_p0 = func.blocks[0].insts.iter().find_map(|inst| match inst {
+            IrInst::IndexAddr { dst, elem_size, .. } if *elem_size == 12 => Some(*dst),
+            _ => None,
+        });
+        let p0 = hoisted_p0.expect("preheader must contain hoisted IndexAddr");
+        // Body (bb2) `IndexAddr` must now index off `p0` directly by IV load `v7`.
+        let body_idx = func.blocks[2].insts.iter().find_map(|inst| match inst {
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size,
+                ..
+            } if *elem_size == 12 => Some((*base, *index)),
+            _ => None,
+        });
+        assert_eq!(body_idx, Some((p0, 7)));
+    }
+
+    #[test]
+    fn hoist_affine_u8_conditional_index_preserves_wrapping() {
+        let mut func = mk_u8_affine_loop_fn(6, true);
+        assert!(
+            !hoist_loop_invariant_index_offsets(&mut func, true, 2),
+            "must not hoist when IndexAddr is skipped on i == 0 (base = 255 wraps 255 +% 1 == 0)"
+        );
+    }
+
+    #[test]
+    fn hoist_affine_u8_full_range_len_preserves_wrapping() {
+        let mut func = mk_u8_affine_loop_fn(256, false);
+        assert!(
+            !hoist_loop_invariant_index_offsets(&mut func, true, 2),
+            "must not hoist when (len - 1) + max_var > u8::MAX (base = 254, i = 2 wraps)"
+        );
+    }
 }

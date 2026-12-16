@@ -1622,3 +1622,134 @@ pub fn main() -> i16 {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(cpu.hl() as i16, 1001 + 43 + 250);
 }
+
+/// Issue #643: affine array indexing `EDGES[(base +% i) as! u8 in 0..=5]` in a counted loop
+/// must hoist `base * stride + EDGES` to the loop preheader and promote the stepped pointer to
+/// `IX` / `IY` (`add ix/iy, de` with `#0x000C`), without breaking conditional wrapping cases.
+#[test]
+fn z80_e2e_issue643_affine_index_arr_base_plus_i_pointer_osr() {
+    let src = r#"
+struct Edge {
+    ax: i16,
+    ay: i16,
+    abx: i16,
+    aby: i16,
+    kx: i16,
+    ky: i16,
+}
+
+struct State {
+    x: i16,
+    y: i16,
+    acc: i16,
+}
+
+const EDGES: [Edge; 6] = [
+    Edge { ax: 1, ay: 2, abx: 3, aby: 4, kx: 5, ky: 6 },
+    Edge { ax: 10, ay: 20, abx: 30, aby: 40, kx: 50, ky: 60 },
+    Edge { ax: 2, ay: 4, abx: 6, aby: 8, kx: 10, ky: 12 },
+    Edge { ax: 3, ay: 6, abx: 9, aby: 12, kx: 15, ky: 18 },
+    Edge { ax: 4, ay: 8, abx: 12, aby: 16, kx: 20, ky: 24 },
+    Edge { ax: 5, ay: 10, abx: 15, aby: 20, kx: 25, ky: 30 },
+];
+
+#[inline(never)]
+fn sum_affine(base: u8, x: i16) -> i16 {
+    let mut sum: i16 = 0i16;
+    for i in 0u8..3u8 {
+        let e: &Edge = &EDGES[(base +% i) as! u8 in 0..=5];
+        sum = sum +% (x -% e.ax) +% e.ay +% e.abx +% e.aby +% e.kx +% e.ky;
+    }
+    sum
+}
+
+#[inline(never)]
+fn sum_affine_with_state(st: &mut State, base: u8) -> i16 {
+    let mut sum: i16 = st.acc;
+    for i in 0u8..3u8 {
+        let e: &Edge = &EDGES[(base +% i) as! u8 in 0..=5];
+        sum = sum +% (st.x -% e.ax) +% (st.y -% e.ay) +% e.abx +% e.aby +% e.kx +% e.ky;
+    }
+    st.acc = sum;
+    sum
+}
+
+#[inline(never)]
+fn wrap_skip_zero(base: u8) -> i16 {
+    let mut sum: i16 = 0i16;
+    for i in 0u8..3u8 {
+        if i != 0u8 {
+            let e: &Edge = &EDGES[(base +% i) as! u8 in 0..=5];
+            sum = sum +% e.ax;
+        }
+    }
+    sum
+}
+
+pub fn main() -> i16 {
+    let a = sum_affine(0u8, 100i16);
+    let b = sum_affine(3u8, 50i16);
+    let mut st = State { x: 20i16, y: 10i16, acc: 0i16 };
+    let c = sum_affine_with_state(&mut st, 1u8);
+    let d = wrap_skip_zero(255u8);
+    a +% b +% c +% d
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #643");
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue643", &prog, CompileOptions::release())
+        .expect("sdasz80 #643");
+    let fn_asm = |name: &str| -> String {
+        let marker = format!("{name}:\n");
+        let start = asm
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing function `{name}` in asm:\n{asm}"));
+        let rest = &asm[start..];
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let sum_affine_asm = fn_asm("sum_affine");
+    assert!(
+        sum_affine_asm.contains("ld de, #0x000C")
+            && (sum_affine_asm.contains("add ix, de") || sum_affine_asm.contains("add iy, de"))
+            && sum_affine_asm.contains("djnz"),
+        "issue #643: sum_affine must step pointer by +12 in IX/IY with djnz:\n{sum_affine_asm}"
+    );
+    let sum_state_asm = fn_asm("sum_affine_with_state");
+    assert!(
+        sum_state_asm.contains("ld de, #0x000C")
+            && sum_state_asm.contains("add iy, de")
+            && sum_state_asm.contains("djnz"),
+        "issue #643: sum_affine_with_state must keep st in IX and step e in IY by +12:\n{sum_state_asm}"
+    );
+
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin #643");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    // Edge sums:
+    // e0: ax=1, ay=2, abx=3, aby=4, kx=5, ky=6
+    // e1: ax=10, ay=20, abx=30, aby=40, kx=50, ky=60
+    // e2: ax=2, ay=4, abx=6, aby=8, kx=10, ky=12
+    // e3: ax=3, ay=6, abx=9, aby=12, kx=15, ky=18
+    // e4: ax=4, ay=8, abx=12, aby=16, kx=20, ky=24
+    // e5: ax=5, ay=10, abx=15, aby=20, kx=25, ky=30
+    // a = sum_{0..3} (100 - ax + ay + abx + aby + kx + ky)
+    //   = (99+20) + (90+200) + (98+40) = 119 + 290 + 138 = 547
+    // b = sum_{3..6} (50 - ax + ay + abx + aby + kx + ky)
+    //   = (47+60) + (46+80) + (45+100) = 107 + 126 + 145 = 378
+    // c = sum_{1..4} (20 - ax + 10 - ay + abx + aby + kx + ky)
+    //   = (10-10+180) + (18+6+36) + (17+4+54) = 180 + 60 + 75 = 315
+    // d = wrap_skip_zero(255) = e0.ax + e1.ax = 1 + 10 = 11
+    assert_eq!(cpu.hl() as i16, 547 + 378 + 315 + 11);
+}
