@@ -47,3 +47,55 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     aun_ir::loop_opt::optimize_common_mir_loops(program, is_release);
     optimize_z80_specific_mir(program, is_release);
 }
+
+/// Select LDIR after scheduling, leaving the existing zero-trip guard intact.
+pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
+    for f in &mut program.functions {
+        if !f.blocks.iter().any(|b| {
+            matches!(b.term, Terminator::Branch{then_bb,..} if then_bb == b.id)
+                && b.insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::LoadPtr { volatile: true, .. }))
+        }) {
+            continue;
+        }
+        for copy in volatile_copies(f) {
+            let bb = f.blocks.iter_mut().find(|b| b.id == copy.body).unwrap();
+            bb.insts.clear();
+            let word = IrType::Int(IntType::U16);
+            let mut inputs = vec![];
+            for (reg, slot) in [("de", copy.dst), ("hl", copy.src), ("bc", copy.count)] {
+                let ty = f.locals[slot as usize].ty.clone();
+                let mut dst = f.next_val;
+                f.next_val += 1;
+                bb.insts.push(IrInst::LoadLocal {
+                    dst,
+                    slot,
+                    ty: ty.clone(),
+                });
+                if ty != word {
+                    let val = dst;
+                    dst = f.next_val;
+                    f.next_val += 1;
+                    bb.insts.push(IrInst::Cast {
+                        dst,
+                        val,
+                        from_ty: ty,
+                        to_ty: word.clone(),
+                    });
+                }
+                inputs.push((reg.to_string(), dst, word.clone()));
+            }
+            bb.insts.push(IrInst::InlineAsm {
+                template: "ldir".into(),
+                inputs,
+                outputs: vec![],
+                dst: None,
+                clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
+            });
+            bb.term = Terminator::Goto(copy.exit);
+            f.loop_bounds.remove(&copy.body);
+            f.branch_hints.remove(&copy.body);
+        }
+    }
+}

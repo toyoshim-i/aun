@@ -229,7 +229,7 @@ fn prepare_z80_mir<'a>(
         }
     }
     let excluded_for_hook = prep.excluded_private_fns.clone();
-    let prepared = aun_ir::pipeline::prepare_with_cost_model_and_hook(
+    let mut prepared = aun_ir::pipeline::prepare_with_cost_model_and_hook(
         program,
         aun_ir::TargetArch::Z80,
         &prep,
@@ -245,6 +245,9 @@ fn prepare_z80_mir<'a>(
             }
         },
     );
+    if is_release {
+        crate::loop_opt::lower_volatile_copies(prepared.as_program_mut());
+    }
     Ok((prepared, ext_idents))
 }
 

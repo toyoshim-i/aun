@@ -13,6 +13,8 @@ mod slot_passes;
 mod smc;
 mod unroll;
 mod unswitch;
+mod volatile_copy;
+pub use volatile_copy::*;
 
 use crate::*;
 pub use countdown::*;

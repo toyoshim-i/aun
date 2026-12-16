@@ -95,4 +95,39 @@ These patterns let the optimizer produce code close to hand-written assembly. Ta
   - **Runtime helpers (`__aun_*`)** live in `Resident` and are shared across every overlay blob.
   - **The MIR/LIR outliner (`__aun_out_N`)** operates **per blob** (`Resident` alone, or one overlay blob alone) so no overlay ever depends on another sibling overlay. An idiom repeated multiple times inside the same blob can be outlined, whereas an inline expansion that appears once per overlay is paid in each blob independently unless factored into a shared `Resident` or parent `#[swap_boundary]` helper.
 
+### 3.2 Z80 volatile byte copies
+
+For a forward transfer, use local 16-bit addresses and a runtime unsigned
+count. The Z80 release backend can select `ldir` for a guarded loop with
+one volatile read followed by a write of the same byte.
+
+```aun
+let mut sp: u16 = src;
+let mut dp: u16 = dst;
+for _i in 0u16..n {
+    unsafe {
+        let px: u8 = mem_read_u8_volatile(sp);
+        mem_write_u8_volatile(dp, px);
+    }
+    sp = sp +% 1u16;
+    dp = dp +% 1u16;
+}
+```
+
+Keep the two cursors private to the loop. Additional I/O, changes to the
+byte, or uses of the final cursor values prevent this optimization.
+Overlapping ranges retain forward byte-by-byte behavior.
+
+To require this instruction explicitly, use register operands and guard
+the count. A zero count in `BC` would transfer 65536 bytes.
+
+```aun
+if n != 0u16 {
+    unsafe {
+        asm!("ldir", in("de") dst, in("hl") src, in("bc") n,
+            clobbers(B, C, D, E, H, L, F));
+    }
+}
+```
+
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).

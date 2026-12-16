@@ -1886,6 +1886,26 @@ impl<'a> EmitCtx<'a> {
                 let mut deferred_a: Option<ValueId> = None;
                 let mut deferred_hl: Option<ValueId> = None;
                 let mut deferred_hlde: Option<(ValueId, bool)> = None;
+                // For block transfers the three word inputs are simultaneous.
+                // Read HL before overwriting either allocated source pair, and
+                // protect a count in DE until the destination has consumed BC.
+                let mut saved_count = false;
+                let mut early_hl = false;
+                if let [(de, _, dt), (hl, src, st), (bc, count, ct)] = inputs.as_slice()
+                    && de == "de"
+                    && hl == "hl"
+                    && bc == "bc"
+                    && [dt, st, ct].iter().all(|t| self.program.type_size(t) == 2)
+                {
+                    if self.val_in_reg.contains_key(src) {
+                        self.emit_load_hl_from(*src);
+                        early_hl = true;
+                    }
+                    if self.val_in_reg.get(count) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        saved_count = true;
+                    }
+                }
                 for (reg, val, ty) in inputs {
                     let r = reg.to_ascii_lowercase();
                     let sz = self.program.type_size(ty);
@@ -1913,8 +1933,12 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
                             }
                         }
+                        (2, "hl") if early_hl => {}
                         (2, "hl") => deferred_hl = Some(*val),
                         (2, "de") => self.emit_load_de_from(*val),
+                        (2, "bc") if saved_count => {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        }
                         (2, "bc") => {
                             if let Some(&c) = self.const_vals.get(val) {
                                 emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(c as u16)))
