@@ -1379,7 +1379,26 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
     }
 
     let mut hoisted_any = vec![false; len];
-    // More than one loop can compete for the saved link register.
+    // Disjoint single-BB call-free loops can each reuse the saved link register `r14` (#652)
+    // when the function saves `lr` on entry, returns via `pop {..., pc}`, and does not
+    // otherwise reference `lr`/`r14`.
+    let fn_r14_ok = {
+        let chunk = &lines[fn_start..fn_end];
+        chunk
+            .iter()
+            .find_map(|l| split_insn(l))
+            .is_some_and(|(mn, ops)| mn == "push" && ops.ends_with("lr}"))
+            && chunk
+                .iter()
+                .any(|l| l.trim().starts_with("pop {") && l.contains("pc}"))
+            && chunk.iter().all(|l| {
+                l.trim().starts_with("push {")
+                    || !l
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|s| matches!(s, "lr" | "r14"))
+            })
+    };
+    let mut r14_loops: Vec<(usize, usize)> = Vec::new();
     let mut headers: Vec<_> = label_off.iter().collect();
     headers.sort_unstable_by_key(|&(_, off)| *off);
     for (hdr_lbl, &h_off) in headers {
@@ -1487,22 +1506,9 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                     free_cs.push(r);
                 }
             }
-            // lr is available when saved on entry and restored via pop pc.
-            let chunk = &lines[fn_start..fn_end];
-            if chunk[..h_off]
-                .iter()
-                .find_map(|l| split_insn(l))
-                .is_some_and(|(mn, ops)| mn == "push" && ops.ends_with("lr}"))
-                && chunk
-                    .iter()
-                    .any(|l| l.trim().starts_with("pop {") && l.contains("pc}"))
-                && chunk.iter().all(|l| {
-                    l.trim().starts_with("push {")
-                        || !l
-                            .split(|c: char| !c.is_ascii_alphanumeric())
-                            .any(|s| matches!(s, "lr" | "r14"))
-                })
-            {
+            // lr is available for every disjoint single-BB call-free loop when saved on entry
+            // and restored via pop pc (#652).
+            if fn_r14_ok && r14_loops.iter().all(|&(a, b)| latch_off < a || h_off > b) {
                 free_cs.push("r14");
             }
         }
@@ -1545,38 +1551,66 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                 continue;
             }
             let Some(rfree) = free.next() else { continue };
+            if rfree == "r14" {
+                r14_loops.push((h_off, latch_off));
+            }
             prefix.push_str(&format!("    ldr {rfree}, [r9, #{r9off}]\n"));
             for o in h_off..=latch_off {
                 if let Some(("ldr", rdst, loff)) = parse_r9_word_mem(&lines[fn_start + o])
                     && loff == r9off
                 {
                     let rdst = rdst.to_string();
-                    // Feed the consumer instruction directly if the old load's
-                    // destination dies there. Keep the copy for other users.
-                    if allow_extra
-                        && o < latch_off
-                        && live_after[o + 1] & reg_mask(&rdst) == 0
-                        && let Some((nmn, ops)) = split_insn(&lines[fn_start + o + 1])
-                        && matches!(
-                            nmn,
-                            "smlawb"
-                                | "mul"
-                                | "add"
-                                | "sub"
-                                | "rsb"
-                                | "and"
-                                | "orr"
-                                | "eor"
-                                | "bic"
-                        )
-                        && let Some((dst, args)) = ops.split_once(',')
-                        && dst.trim() != rdst
-                        && all_mentioned_mask(args) & reg_mask(&rdst) != 0
-                    {
-                        lines[fn_start + o + 1] =
-                            replace_reg_token(&lines[fn_start + o + 1], &rdst, rfree);
-                        lines[fn_start + o].clear();
-                    } else {
+                    let rdst_m = reg_mask(&rdst);
+                    // Feed a single dead consumer directly (scanning past 0..=3 unrelated insns)
+                    // instead of inserting a `mov rdst, rfree` (#652).
+                    let mut folded = false;
+                    if allow_extra {
+                        for k in (o + 1)..=(o + 4).min(latch_off) {
+                            let cand = &lines[fn_start + k];
+                            let (cu, cd) = insn_use_def(cand, false);
+                            if (cu & rdst_m) == 0 {
+                                if (cd & rdst_m) != 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if live_after[k] & rdst_m == 0
+                                && let Some((nmn, ops)) = split_insn(cand)
+                            {
+                                let can_sub = if nmn == "cmp" {
+                                    all_mentioned_mask(ops) & rdst_m != 0
+                                } else if matches!(
+                                    nmn,
+                                    "smlawb"
+                                        | "mul"
+                                        | "add"
+                                        | "sub"
+                                        | "rsb"
+                                        | "and"
+                                        | "orr"
+                                        | "eor"
+                                        | "bic"
+                                        | "ldr"
+                                        | "ldrsh"
+                                        | "ldrh"
+                                        | "ldrb"
+                                        | "ldrsb"
+                                ) && let Some((dst, args)) = ops.split_once(',')
+                                {
+                                    dst.trim() != rdst && all_mentioned_mask(args) & rdst_m != 0
+                                } else {
+                                    false
+                                };
+                                if can_sub {
+                                    lines[fn_start + k] = replace_reg_token(cand, &rdst, rfree);
+                                    lines[fn_start + o].clear();
+                                    folded = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if !folded {
                         lines[fn_start + o] = format!("    mov {rdst}, {rfree}");
                     }
                 }

@@ -239,6 +239,11 @@ fn is_nonflags_single_dst_alu(mn: &str) -> bool {
             | "usat"
             | "ubfx"
             | "sbfx"
+            | "ldr"
+            | "ldrh"
+            | "ldrb"
+            | "ldrsh"
+            | "ldrsb"
     )
 }
 
@@ -292,6 +297,7 @@ fn coalesce_alu_mov_across_independent_cfg(lines: &mut [String], fn_start: usize
                     && let Some((rt, rhs)) = ops.split_once(',')
                     && let rt = rt.trim()
                     && is_arm_reg(rt)
+                    && (!mn.starts_with("ldr") || !store_has_writeback(rhs))
                 {
                     let mn = mn.to_string();
                     let rt = rt.to_string();
@@ -355,10 +361,115 @@ fn coalesce_alu_mov_across_independent_cfg(lines: &mut [String], fn_start: usize
     }
 }
 
+/// Folds `add rT, rBase, #imm; <0..=3 unrelated insns>; str|ldr rVal, [rT, #0]` into
+/// `str|ldr rVal, [rBase, #imm]` when `rT` dies at the memory op and `imm <= 4095` (#652).
+fn fold_add_imm_zero_mem_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    let (_live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut off = 0usize;
+    let mut it_rem = 0usize;
+    while off + 1 < len {
+        let abs = fn_start + off;
+        if in_asm[abs] {
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        let t = lines[abs].trim();
+        if let Some((mn, _)) = split_insn(t) {
+            if it_rem > 0 {
+                it_rem -= 1;
+                off += 1;
+                continue;
+            }
+            if mn.starts_with("it")
+                && mn.len() <= 4
+                && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+            {
+                it_rem = mn.len() - 1;
+                off += 1;
+                continue;
+            }
+            if mn == "add"
+                && let Some((_, ops)) = split_insn(t)
+            {
+                let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if parts.len() == 3
+                    && is_arm_reg(parts[0])
+                    && is_arm_reg(parts[1])
+                    && parts[0] != parts[1]
+                    && let Some(imm) = parse_imm_u32(parts[2])
+                    && imm <= 4095
+                {
+                    let rt = parts[0].to_string();
+                    let rbase = parts[1].to_string();
+                    let rt_m = reg_mask(&rt);
+                    let rb_m = reg_mask(&rbase);
+                    let mut cur = off + 1;
+                    let mut steps = 0usize;
+                    while steps < 4 {
+                        let Some(k) = next_insn_in_bb(lines, fn_start, cur, len) else {
+                            break;
+                        };
+                        if in_asm[fn_start + k] {
+                            break;
+                        }
+                        let kt = lines[fn_start + k].trim();
+                        let Some((kmn, kops)) = split_insn(kt) else {
+                            break;
+                        };
+                        if is_bb_barrier_insn(kmn)
+                            || (kmn.starts_with("it")
+                                && kmn.len() <= 4
+                                && kmn[1..].bytes().all(|b| b == b't' || b == b'e'))
+                        {
+                            break;
+                        }
+                        let (ku, kd) = insn_use_def(kt, false);
+                        if (ku & rt_m) != 0 {
+                            let is_store = matches!(kmn, "str" | "strh" | "strb");
+                            let is_load =
+                                matches!(kmn, "ldr" | "ldrh" | "ldrb" | "ldrsh" | "ldrsb");
+                            if (is_store || is_load)
+                                && (live_after[k] & rt_m) == 0
+                                && let Some((rval_raw, mem_raw)) = kops.split_once(',')
+                            {
+                                let rval = rval_raw.trim();
+                                let mem = mem_raw.trim();
+                                let expected_mem = format!("[{rt}, #0]");
+                                if mem == expected_mem
+                                    && is_arm_reg(rval)
+                                    && (!is_store || rval != rt)
+                                {
+                                    lines[fn_start + k] =
+                                        format!("    {kmn} {rval}, [{rbase}, #{imm}]");
+                                    lines[abs].clear();
+                                }
+                            }
+                            break;
+                        }
+                        if (kd & (rt_m | rb_m)) != 0 {
+                            break;
+                        }
+                        cur = k + 1;
+                        steps += 1;
+                    }
+                }
+            }
+        }
+        off += 1;
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
     forward_mov_into_store_cfg(lines, fn_start, fn_end);
     coalesce_alu_mov_across_independent_cfg(lines, fn_start, fn_end);
+    fold_add_imm_zero_mem_cfg(lines, fn_start, fn_end);
 }
 
 #[cfg(test)]
@@ -557,6 +668,30 @@ __bb7:
         assert!(
             got_r7.contains("    add r12, r7, #5\n") && got_r7.contains("    mov r7, r12\n"),
             "issue #630 soundness: intervening read of old r7 must block retarget:\n{got_r7}"
+        );
+    }
+
+    #[test]
+    fn issue652_folds_add_imm_into_zero_offset_mem_and_coalesces_ldr_mov() {
+        let asm = "\
+// fn mix [ret: none] [r9_vals: 0..0]
+mix:
+    ldr r0, [r4, #128]
+    str r2, [r4, #0]
+    mov r1, r0
+    add r0, r4, #128
+    str r3, [r0, #0]
+    add r2, r1, r3
+    str r2, [r4, #4]
+    bx lr";
+        let out = run_ext(asm);
+        assert!(
+            out.contains("    ldr r1, [r4, #128]\n") && !out.contains("mov r1, r0"),
+            "expected ldr+str+mov coalescing:\n{out}"
+        );
+        assert!(
+            out.contains("    str r3, [r4, #128]\n") && !out.contains("add r0, r4, #128"),
+            "expected add+str [r0, #0] folding:\n{out}"
         );
     }
 }

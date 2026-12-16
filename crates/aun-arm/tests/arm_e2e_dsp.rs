@@ -2181,3 +2181,178 @@ fn arm_e2e_issue629_and_630_sdm_5way_no_redundant_store_or_counter_mov() {
     assert_eq!(vm.read32(0x2004_0200) as i32, e1);
     assert_eq!(vm.read32(0x2004_0204) as i32, e2);
 }
+
+#[test]
+fn rp2350_e2e_issue652_render_voice_mix_gain_ramp_no_temp_spills_and_hoists_r14() {
+    let src = r#"
+        target test : arm(cortex_m33) {
+            space Flash : code        @ 0x10000000..0x1003FFFF;
+            space Ram   : ram         @ 0x20000000..0x2007FFFF;
+            space Frame : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                 @ 0x20080800..0x20080FFF;
+        }
+
+        static mut BUS_L: [i32; 32] @ 0x20040000;
+        static mut BUS_R: [i32; 32] @ 0x20040080;
+        static mut BUS_M: [i32; 32] @ 0x20040100;
+        static mut BUS_S: [i32; 32] @ 0x20040180;
+        static mut VOICE_OSC: [i16; 32] @ 0x20040200;
+        static mut PREV_Y: [i16; 32] @ 0x20040240;
+        static mut V_PREV_GL: [i32; 2] @ 0x20040280;
+        static mut V_PREV_GR: [i32; 2] @ 0x20040288;
+        static mut V_PREV_GM: [i32; 2] @ 0x20040290;
+        static mut V_PREV_GS: [i32; 2] @ 0x20040298;
+        static mut V_TGT_GL: [i32; 2] @ 0x200402A0;
+        static mut V_TGT_GR: [i32; 2] @ 0x200402A8;
+        static mut V_TGT_GM: [i32; 2] @ 0x200402B0;
+        static mut V_TGT_GS: [i32; 2] @ 0x200402B8;
+
+        #[inline(always)]
+        fn sat16(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[hot]
+        #[inline(never)]
+        fn render_voice_mix(v: u8 in 0..=1, len: u32, is_mod_voice: bool) {
+            let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
+            let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
+            let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
+            let p_gs: i32 in 0..=65536 = V_PREV_GS[v] as! _;
+            let d_gl: i32 = V_TGT_GL[v] -% p_gl;
+            let d_gr: i32 = V_TGT_GR[v] -% p_gr;
+            let d_gm: i32 = V_TGT_GM[v] -% p_gm;
+            let d_gs: i32 = V_TGT_GS[v] -% p_gs;
+
+            if (d_gm | d_gl | d_gr | d_gs) == 0i32 {
+                if is_mod_voice {
+                    for n in 0u32..len {
+                        PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% p_gm) >> 16i32);
+                    }
+                } else {
+                    for n in 0u32..len {
+                        let filt: i32 = VOICE_OSC[n] as i32;
+                        let y: i16 = sat16((filt *% p_gm) >> 16i32);
+                        BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+                        BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
+                        BUS_M[n] = BUS_M[n] +% (y as i32);
+                        BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
+                    }
+                }
+            } else {
+                for n in 0u32..len {
+                    let filt: i32 = VOICE_OSC[n] as i32;
+                    let n1: i32 = (n +% 1u32) as i32;
+                    let gm_n: i32 in 0..=65536 = (p_gm +% ((d_gm *% n1) >> 5i32)) as! _;
+                    let y: i16 = sat16((filt *% gm_n) >> 16i32);
+                    if is_mod_voice {
+                        PREV_Y[n] = y;
+                    } else {
+                        let gl_n: i32 in 0..=65536 = (p_gl +% ((d_gl *% n1) >> 5i32)) as! _;
+                        let gr_n: i32 in 0..=65536 = (p_gr +% ((d_gr *% n1) >> 5i32)) as! _;
+                        let gs_n: i32 in 0..=65536 = (p_gs +% ((d_gs *% n1) >> 5i32)) as! _;
+                        BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+                        BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+                        BUS_M[n] = BUS_M[n] +% (y as i32);
+                        BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
+                    }
+                }
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..8u32 {
+                VOICE_OSC[i] = ((i as i32) *% 3000i32 -% 9000i32) as i16;
+                BUS_L[i] = 100i32;
+                BUS_R[i] = 200i32;
+                BUS_M[i] = 300i32;
+                BUS_S[i] = 400i32;
+            }
+            V_PREV_GL[0] = 16384;
+            V_PREV_GR[0] = 32768;
+            V_PREV_GM[0] = 20000;
+            V_PREV_GS[0] = 8192;
+            V_TGT_GL[0] = 49152;
+            V_TGT_GR[0] = 16384;
+            V_TGT_GM[0] = 52000;
+            V_TGT_GS[0] = 40960;
+            render_voice_mix(0u8, 8u32, false);
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #652");
+    let out = aun_arm::compile_arm(&prog, CompileOptions::release()).expect("arm #652");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("render_voice_mix").expect("render_voice_mix");
+    let body = &asm[fn_start..];
+    let fn_end = body[1..].find("// fn ").map_or(body.len(), |i| i + 1);
+    let fn_asm = &body[..fn_end];
+    // Locate the non-modulator gain-ramp loop body (second loop with `asr #5` and `smlawb`).
+    let ramp_pos = fn_asm
+        .rfind("asr #5")
+        .expect("expected gain-ramp loop with asr #5");
+    let loop_start = fn_asm[..ramp_pos].rfind(":\n").unwrap_or(0);
+    let loop_end = fn_asm[ramp_pos..]
+        .find("blo ")
+        .map_or(fn_asm.len(), |i| ramp_pos + i + 40);
+    let loop_asm = &fn_asm[loop_start..loop_end.min(fn_asm.len())];
+    assert!(
+        !loop_asm.contains("str ")
+            || !loop_asm.lines().any(|l| {
+                let t = l.trim();
+                (t.starts_with("str ") || t.starts_with("strh ") || t.starts_with("strb "))
+                    && t.contains("[r9,")
+            }),
+        "issue #652: gain-ramp loop must not spill temporaries to [r9]:\n{loop_asm}"
+    );
+    assert_eq!(
+        loop_asm.matches("smlawb ").count(),
+        3,
+        "issue #652: all 3 ramped bus MACs (BUS_L/R/S) must fuse to smlawb:\n{loop_asm}"
+    );
+    assert!(
+        loop_asm.contains("r14"),
+        "issue #652: gain-ramp loop must hoist a loop invariant into saved lr (r14):\n{loop_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let bus_l_addr = 0x2004_0000u32;
+    let bus_r_addr = 0x2004_0080u32;
+    let bus_m_addr = 0x2004_0100u32;
+    let bus_s_addr = 0x2004_0180u32;
+    let (p_gl, p_gr, p_gm, p_gs) = (16384i32, 32768i32, 20000i32, 8192i32);
+    let (d_gl, d_gr, d_gm, d_gs) = (49152 - p_gl, 16384 - p_gr, 52000 - p_gm, 40960 - p_gs);
+    for n in 0u32..8u32 {
+        let filt = (n as i32) * 3000 - 9000;
+        let n1 = (n + 1) as i32;
+        let gm_n = p_gm + ((d_gm * n1) >> 5);
+        let gl_n = p_gl + ((d_gl * n1) >> 5);
+        let gr_n = p_gr + ((d_gr * n1) >> 5);
+        let gs_n = p_gs + ((d_gs * n1) >> 5);
+        let y = ((filt * gm_n) >> 16).clamp(-32768, 32767) as i16;
+        assert_eq!(
+            vm.read32(bus_l_addr + n * 4) as i32,
+            100 + ((filt * gl_n) >> 16),
+            "BUS_L[{n}]"
+        );
+        assert_eq!(
+            vm.read32(bus_r_addr + n * 4) as i32,
+            200 + ((filt * gr_n) >> 16),
+            "BUS_R[{n}]"
+        );
+        assert_eq!(
+            vm.read32(bus_m_addr + n * 4) as i32,
+            300 + i32::from(y),
+            "BUS_M[{n}]"
+        );
+        assert_eq!(
+            vm.read32(bus_s_addr + n * 4) as i32,
+            400 + ((filt * gs_n) >> 16),
+            "BUS_S[{n}]"
+        );
+    }
+}

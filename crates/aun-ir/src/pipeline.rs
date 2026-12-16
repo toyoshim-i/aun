@@ -162,7 +162,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 4,
-                schedule_scalar_temps: false,
+                schedule_scalar_temps: true,
             },
             TargetArch::Aarch64 => TargetOptProfile {
                 opt_config: OptConfig::aarch64(),
@@ -427,9 +427,13 @@ where
 
     if opts.release && profile.schedule_scalar_temps {
         for func in &mut prog.functions {
-            crate::loop_shadow::split(func);
-            crate::schedule::fold_sign_decrements(func);
-            crate::schedule::sink_scalar_temps(func);
+            if arch == TargetArch::Arm {
+                crate::schedule::sink_product_chains(func);
+            } else {
+                crate::loop_shadow::split(func);
+                crate::schedule::fold_sign_decrements(func);
+                crate::schedule::sink_scalar_temps(func);
+            }
         }
     }
 

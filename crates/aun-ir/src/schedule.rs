@@ -33,6 +33,31 @@ fn pressure(insts: &[IrInst], live_out: &HashSet<ValueId>) -> (usize, usize) {
     (peak, area)
 }
 
+pub(crate) fn sink_product_chains(func: &mut IrFunction) {
+    let mut use_blocks: HashMap<ValueId, HashSet<usize>> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                use_blocks.entry(v).or_default().insert(bi);
+            });
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            use_blocks.entry(v).or_default().insert(bi);
+        }
+    }
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let mut live_out: HashSet<_> = use_blocks
+            .iter()
+            .filter(|(_, blocks)| blocks.iter().any(|&b| b != bi))
+            .map(|(&v, _)| v)
+            .collect();
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            live_out.insert(v);
+        }
+        sink_products(&mut bb.insts, &live_out, true);
+    }
+}
+
 pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
     let mut use_blocks: HashMap<ValueId, HashSet<usize>> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
@@ -54,7 +79,7 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
         if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
             live_out.insert(v);
         }
-        sink_products(&mut bb.insts, &live_out);
+        sink_products(&mut bb.insts, &live_out, false);
         // Bound compile time and avoid repeatedly rescheduling entire large blocks.
         for _ in 0..2 {
             let mut changed = false;
@@ -234,24 +259,24 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
     }
 }
 
-// #521: sinking just the final add can extend the live range of the shift.
-// Move the whole single-use multiply/shift chain together instead.
-fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
-    if insts.len() > 256
-        || insts
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i,
-                    IrInst::BinOp {
-                        op: IrBinOp::Mul,
-                        ..
-                    }
-                )
-            })
-            .count()
-            < 2
-    {
+// #521 / #652: sinking just the final add can extend the live range of the shift.
+// Move the whole single-use multiply/shift+add chain together instead.
+fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>, extended: bool) {
+    if insts.len() > 256 {
+        return;
+    }
+    let mut mul_count = 0usize;
+    let mut shr_count = 0usize;
+    for i in &*insts {
+        if let IrInst::BinOp { op, .. } = i {
+            match op {
+                IrBinOp::Mul => mul_count += 1,
+                IrBinOp::Shr => shr_count += 1,
+                _ => {}
+            }
+        }
+    }
+    if mul_count < 2 && (!extended || shr_count < 2) {
         return;
     }
     let mut counts = HashMap::<ValueId, usize>::new();
@@ -267,45 +292,76 @@ fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
     }
     let mut score = pressure(insts, live_out);
     for end in (1..insts.len()).rev() {
+        let mut remaining = counts.clone();
         let mut needed = HashSet::new();
         insts[end].for_each_use(|v| {
             needed.insert(v);
+            if let Some(c) = remaining.get_mut(&v) {
+                *c = c.saturating_sub(1);
+            }
         });
         let mut group = vec![];
-        let mut mul = false;
-        for i in (end.saturating_sub(40)..end).rev() {
+        let mut has_mul_or_shr = false;
+        let mut written_slots: HashSet<u32> = HashSet::new();
+        for i in (end.saturating_sub(48)..end).rev() {
+            if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } = &insts[i] {
+                written_slots.insert(*slot);
+                continue;
+            }
+            let closed = |dst: &ValueId| {
+                needed.contains(dst)
+                    && !live_out.contains(dst)
+                    && if extended {
+                        remaining.get(dst) == Some(&0)
+                    } else {
+                        counts.get(dst) == Some(&1)
+                    }
+            };
             match &insts[i] {
+                IrInst::LoadLocal { dst, slot, .. } if extended => {
+                    if !closed(dst) || written_slots.contains(slot) {
+                        continue;
+                    }
+                }
                 IrInst::BinOp {
                     dst,
                     op,
                     mode,
                     rhs,
-                    ty: IrType::Int(crate::IntType::I32),
+                    ty,
                     ..
                 } => {
-                    if !needed.contains(dst)
-                        || counts.get(dst) != Some(&1)
-                        || live_out.contains(dst)
-                    {
+                    let ty_ok = matches!(ty, IrType::Int(crate::IntType::I32))
+                        || (extended && matches!(ty, IrType::Fixed { .. }));
+                    if !ty_ok || !closed(dst) {
                         continue;
                     }
                     match op {
-                        IrBinOp::Shr if shifts.contains(rhs) => {}
-                        IrBinOp::Mul if *mode == ArithMode::Wrapping => mul = true,
+                        IrBinOp::Shr if shifts.contains(rhs) => {
+                            if extended {
+                                has_mul_or_shr = true;
+                            }
+                        }
+                        IrBinOp::Mul if *mode == ArithMode::Wrapping => has_mul_or_shr = true,
                         IrBinOp::Add | IrBinOp::Sub if *mode == ArithMode::Wrapping => {}
+                        IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge
+                        | IrBinOp::Eq
+                        | IrBinOp::Ne
+                            if extended => {}
                         _ => continue,
                     }
                 }
-                IrInst::Cast {
+                IrInst::Select { dst, .. }
+                | IrInst::Cast {
                     dst,
-                    from_ty: IrType::Int(_),
-                    to_ty: IrType::Int(_),
+                    from_ty: IrType::Int(_) | IrType::Fixed { .. },
+                    to_ty: IrType::Int(_) | IrType::Fixed { .. },
                     ..
-                } => {
-                    if !needed.contains(dst)
-                        || counts.get(dst) != Some(&1)
-                        || live_out.contains(dst)
-                    {
+                } if extended => {
+                    if !closed(dst) {
                         continue;
                     }
                 }
@@ -314,9 +370,12 @@ fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
             group.push(i);
             insts[i].for_each_use(|v| {
                 needed.insert(v);
+                if let Some(c) = remaining.get_mut(&v) {
+                    *c = c.saturating_sub(1);
+                }
             });
         }
-        if !mul || group.len() < 2 || group.last() == Some(&(end - group.len())) {
+        if !has_mul_or_shr || group.len() < 2 || group.last() == Some(&(end - group.len())) {
             continue;
         }
         let mut candidate = insts.clone();
