@@ -382,6 +382,27 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
             break;
         };
 
+        let take_trailing_cmp = |insts: &mut Vec<IrInst>, cond: ValueId, hoisted: &[IrInst]| {
+            let is_trailing_cmp = matches!(
+                insts.last(),
+                Some(IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                }) if *dst == cond
+            );
+            if is_trailing_cmp && !hoisted.iter().any(|i| i.uses_val(cond)) {
+                insts.pop()
+            } else {
+                None
+            }
+        };
+
         let mut next_val = func.next_val;
         let merge_bb_id = match cand {
             Candidate::OneArm {
@@ -395,7 +416,11 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
                 let si = bb_idx[&side_bb];
                 let mi = bb_idx[&merge_bb];
                 let hoisted = std::mem::take(&mut func.blocks[si].insts);
+                let sunk_cond = take_trailing_cmp(&mut func.blocks[ci].insts, cond, &hoisted);
                 func.blocks[ci].insts.extend(hoisted);
+                if let Some(c_inst) = sunk_cond {
+                    func.blocks[ci].insts.push(c_inst);
+                }
 
                 let mut selects = Vec::new();
                 for inst in &mut func.blocks[mi].insts {
@@ -455,8 +480,16 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
                 let mi = bb_idx[&merge_bb];
                 let t_hoisted = std::mem::take(&mut func.blocks[ti].insts);
                 let e_hoisted = std::mem::take(&mut func.blocks[ei].insts);
+                let sunk_cond = if !t_hoisted.iter().any(|i| i.uses_val(cond)) {
+                    take_trailing_cmp(&mut func.blocks[ci].insts, cond, &e_hoisted)
+                } else {
+                    None
+                };
                 func.blocks[ci].insts.extend(t_hoisted);
                 func.blocks[ci].insts.extend(e_hoisted);
+                if let Some(c_inst) = sunk_cond {
+                    func.blocks[ci].insts.push(c_inst);
+                }
 
                 let mut selects = Vec::new();
                 for inst in &mut func.blocks[mi].insts {
@@ -508,8 +541,16 @@ fn form_selects_fn(func: &mut IrFunction, max_scalar_bytes: u16, allow_two_retur
                 let ei = bb_idx[&else_bb];
                 let hoisted_t = std::mem::take(&mut func.blocks[ti].insts);
                 let hoisted_e = std::mem::take(&mut func.blocks[ei].insts);
+                let sunk_cond = if !hoisted_t.iter().any(|i| i.uses_val(cond)) {
+                    take_trailing_cmp(&mut func.blocks[ci].insts, cond, &hoisted_e)
+                } else {
+                    None
+                };
                 func.blocks[ci].insts.extend(hoisted_t);
                 func.blocks[ci].insts.extend(hoisted_e);
+                if let Some(c_inst) = sunk_cond {
+                    func.blocks[ci].insts.push(c_inst);
+                }
                 let res_v = if then_val == else_val {
                     then_val
                 } else {
@@ -1622,6 +1663,157 @@ mod tests {
         assert_eq!(
             branch_count, 1,
             "two same-cond diamonds must fuse to 1 branch"
+        );
+    }
+
+    #[test]
+    fn issue667_form_selects_sinks_trailing_cmp_adjacent_to_select() {
+        let u32t = IrType::Int(crate::IntType::U32);
+        let func = IrFunction {
+            id: 0,
+            name: "f".into(),
+            param_count: 2,
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![
+                crate::LocalSlot {
+                    id: 0,
+                    name: "reg".into(),
+                    ty: u32t.clone(),
+                    mutable: false,
+                },
+                crate::LocalSlot {
+                    id: 1,
+                    name: "next".into(),
+                    ty: u32t.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 1,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: u32t.clone(),
+                            val: 0xE000,
+                        },
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u32t.clone(),
+                            val: 3,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Checked,
+                            ty: u32t.clone(),
+                            lhs: 0,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u32t.clone(),
+                            val: 16,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::BitAnd,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 1,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 7,
+                            op: IrBinOp::BitOr,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 6,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::Phi {
+                        dst: 8,
+                        ty: u32t.clone(),
+                        incoming: vec![(0, 2), (1, 7)],
+                    }],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            next_val: 9,
+        };
+        let mut prog = IrProgram {
+            functions: vec![func],
+            ..Default::default()
+        };
+        assert!(form_selects(&mut prog, 4));
+        crate::verify::verify_program(&prog).expect("sunk cmp select must verify");
+        let insts = &prog.functions[0].blocks[0].insts;
+        let sel_pos = insts
+            .iter()
+            .position(|i| matches!(i, IrInst::Select { cond: 4, .. }))
+            .expect("expected Select on cond 4");
+        let cmp_pos = insts
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Eq,
+                        ..
+                    }
+                )
+            })
+            .expect("expected Eq cmp 4");
+        assert_eq!(
+            cmp_pos + 1,
+            sel_pos,
+            "trailing cmp must be sunk immediately before Select: {insts:?}"
         );
     }
 }

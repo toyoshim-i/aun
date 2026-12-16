@@ -722,40 +722,11 @@ impl<'a> Codegen<'a> {
         self.reg.fn_used_mask = 0;
 
         // Cross-block regalloc into callee-saved `r4..r8, r10..r11` (#270, #278),
-        // plus caller-saved `r12` when the function is call-free, has no `r12`-clobbering asm,
-        // and all Uchiguri frame slots fit within 12-bit `[r9, #0..4095]` (#289).
+        // plus caller-saved `r12` for live ranges that never cross a call or `r12`-clobber
+        // when all Uchiguri frame slots fit within 12-bit `[r9, #0..4095]` (#289, #667).
         let mut avail_cb_indices: Vec<usize> = (0..self.reg.pool_len)
             .filter(|&i| (asm_clob_mask & (1 << i)) == 0)
             .collect();
-        let has_calls_or_r12_clobber = func.blocks.iter().any(|blk| {
-            blk.insts.iter().any(|inst| match inst {
-                IrInst::Call { .. }
-                | IrInst::CallIndirect { .. }
-                | IrInst::ExternCall { .. }
-                | IrInst::StateTransition { .. }
-                | IrInst::StateDispatch { .. } => true,
-                IrInst::BinOp {
-                    op: IrBinOp::Div,
-                    ty: IrType::Fixed { base, frac_bits },
-                    ..
-                } if *frac_bits > 0 && base.byte_size() == 4 => true,
-                IrInst::InlineAsm {
-                    inputs,
-                    outputs,
-                    dst,
-                    clobbers,
-                    ..
-                } => clobbers.as_ref().is_none_or(|cs| {
-                    cs.iter()
-                        .map(String::as_str)
-                        .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
-                        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
-                        .any(|r| r == "r12")
-                }),
-                _ => false,
-            })
-        });
         let all_frame_in_r9 = if let Some(sp_sz) = self.layout.fn_sp_frame_size[fid as usize] {
             sp_sz <= 4095
         } else {
@@ -768,22 +739,24 @@ impl<'a> Codegen<'a> {
                     .iter()
                     .all(|&a| self.frame_offset(a).is_some())
         };
-        if !is_isr && !has_calls_or_r12_clobber && all_frame_in_r9 {
+        let callee_saved_regs = avail_cb_indices.len() as u8;
+        let caller_saved_regs = if !is_isr && all_frame_in_r9 {
             avail_cb_indices.push(ARM_R12_IDX);
-        }
-        let max_cb_regs = avail_cb_indices.len() as u8;
+            1
+        } else {
+            0
+        };
         let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
         for (&(v_fid, vid), &sz) in &self.layout.val_sizes {
             if v_fid == fid && !must_be_in_ram.contains(&vid) {
                 fn_val_sizes.insert(vid, sz);
             }
         }
-        let cb_alloc = aun_ir::regalloc::allocate_cross_block_regs(
-            self.program,
+        let cb_alloc = self.alloc_cb_regs_with_nearby_ram_folding(
             func,
             &fn_val_sizes,
-            4,
-            max_cb_regs,
+            callee_saved_regs,
+            caller_saved_regs,
         );
         self.r12_reserved_for_cb = false;
         self.fn_slot_regs.clear();
@@ -1738,6 +1711,10 @@ impl<'a> Codegen<'a> {
                 if matches!(sz, 1 | 2 | 4)
                     && let Some(&fn_r) = self.fn_slot_regs.get(slot)
                 {
+                    if let Some(&(c, _)) = self.fn_consts.get(val) {
+                        self.emit_mov32(fn_r, c);
+                        return Ok(());
+                    }
                     let vr = self.read_val_reg_raw("r0", fid, *val, sz);
                     if vr != fn_r {
                         let _ = writeln!(self.asm, "    mov {fn_r}, {vr}");

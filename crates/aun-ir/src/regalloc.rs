@@ -10,7 +10,7 @@ use crate::{
     BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId,
     Terminator, ValueId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Result of function-wide cross-block register allocation.
 #[derive(Debug, Clone, Default)]
@@ -196,6 +196,38 @@ pub fn can_alias_load_local_to_fn_reg<R: Copy + Eq>(
 
 /// Allocates up to `num_regs` callee-saved register indices (`0..num_regs`) for
 /// non-escaped scalar `LocalSlot`s and cross-block scalar SSA `ValueId`s in `func`.
+fn is_caller_saved_clobber_inst(inst: &IrInst) -> bool {
+    match inst {
+        IrInst::Call { .. }
+        | IrInst::CallIndirect { .. }
+        | IrInst::ExternCall { .. }
+        | IrInst::StateTransition { .. }
+        | IrInst::StateDispatch { .. } => true,
+        IrInst::BinOp {
+            op: IrBinOp::Div,
+            ty: IrType::Fixed { base, frac_bits },
+            ..
+        } if *frac_bits > 0 && base.byte_size() == 4 => true,
+        IrInst::InlineAsm {
+            inputs,
+            outputs,
+            dst,
+            clobbers,
+            ..
+        } => clobbers.as_ref().is_none_or(|cs| {
+            cs.iter()
+                .map(String::as_str)
+                .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+                .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                .any(|r| r == "r12")
+        }),
+        _ => false,
+    }
+}
+
+/// Runs function-wide cross-block register allocation for up to `num_regs` callee-saved
+/// registers (`0..num_regs`).
 pub fn allocate_cross_block_regs(
     program: &IrProgram,
     func: &IrFunction,
@@ -203,6 +235,29 @@ pub fn allocate_cross_block_regs(
     max_scalar_bytes: u16,
     num_regs: u8,
 ) -> CrossBlockRegAlloc {
+    allocate_cross_block_regs_with_caller_saved(
+        program,
+        func,
+        val_sizes,
+        max_scalar_bytes,
+        num_regs,
+        0,
+    )
+}
+
+/// Runs function-wide cross-block register allocation with `callee_saved_regs` callee-saved
+/// colors (`0..callee_saved_regs`) plus `caller_saved_regs` caller-saved colors
+/// (`callee_saved_regs..callee_saved_regs + caller_saved_regs`, e.g. `r12` on ARM) that may
+/// hold values whose live range never crosses or participates in a call / clobber (#667).
+pub fn allocate_cross_block_regs_with_caller_saved(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    callee_saved_regs: u8,
+    caller_saved_regs: u8,
+) -> CrossBlockRegAlloc {
+    let num_regs = callee_saved_regs.saturating_add(caller_saved_regs);
     if num_regs == 0 || func.blocks.is_empty() {
         return CrossBlockRegAlloc::default();
     }
@@ -221,14 +276,33 @@ pub fn allocate_cross_block_regs(
     //    (1/2 per unhinted branch, 1/16 for `unlikely` / cold side of `likely`) so hot
     //    loop-header / shallow-path pointers beat cold once-per-frame branches inside the
     //    same outer loop (e.g. Core 1 ROM read path vs cold DMA path).
+    // Group back-edges sharing the same header (keeping 1-block self-loops distinct from
+    // enclosing multi-block loops sharing that header, e.g. `loop { while (poll) {} ... }`)
+    // so multi-`continue` loops contribute loop depth 1 instead of N (#667).
+    // Track all latches per merged loop so `innermost_latch` uses their `dom_lca` (a block
+    // is on the loop spine only if it dominates EVERY back-edge latch, not one arbitrary arm).
+    let mut merged_loops: Vec<(BlockId, Vec<BlockId>, BTreeSet<BlockId>)> = Vec::new();
+    let mut merged_loop_idx: HashMap<(BlockId, bool), usize> = HashMap::new();
+    for nl in cfg.natural_loops() {
+        let key = (nl.header, nl.body.len() == 1);
+        if let Some(&idx) = merged_loop_idx.get(&key) {
+            merged_loops[idx].1.push(nl.latch);
+            merged_loops[idx].2.extend(nl.body.iter().copied());
+        } else {
+            let idx = merged_loops.len();
+            merged_loop_idx.insert(key, idx);
+            merged_loops.push((nl.header, vec![nl.latch], nl.body.clone()));
+        }
+    }
     let mut loop_depth = vec![0u32; func.blocks.len()];
     let mut innermost_latch: Vec<Option<BlockId>> = vec![None; func.blocks.len()];
     let mut innermost_len: Vec<usize> = vec![usize::MAX; func.blocks.len()];
     let mut simple_loop_bb = vec![false; func.blocks.len()];
-    for nl in cfg.natural_loops() {
-        let len = nl.body.len();
+    for &(_header, ref latches, ref body) in &merged_loops {
+        let len = body.len();
+        let spine_lca = cfg.dom_lca(latches);
         let is_simple = len <= 2
-            && nl.body.iter().all(|bid| {
+            && body.iter().all(|bid| {
                 bb_idx_by_id.get(bid).is_some_and(|&bi| {
                     !func.blocks[bi].insts.iter().any(|i| {
                         matches!(
@@ -242,12 +316,12 @@ pub fn allocate_cross_block_regs(
                     })
                 })
             });
-        for &bb_id in &nl.body {
+        for &bb_id in body {
             if let Some(&bi) = bb_idx_by_id.get(&bb_id) {
                 loop_depth[bi] = loop_depth[bi].saturating_add(1);
                 if len < innermost_len[bi] {
                     innermost_len[bi] = len;
-                    innermost_latch[bi] = Some(nl.latch);
+                    innermost_latch[bi] = spine_lca;
                     simple_loop_bb[bi] = is_simple;
                 }
             }
@@ -276,8 +350,11 @@ pub fn allocate_cross_block_regs(
                 } = func.blocks[dom_idx].term
                     && then_bb != else_bb
                 {
-                    let on_spine =
-                        innermost_latch[dom_idx].is_some_and(|l| cfg.dominates(cur_id, l));
+                    // An inner loop's exit branch (`loop_depth[dom_idx] > d`) unconditionally
+                    // reaches its outer-loop continuation `cur_id`, so do not treat it as a
+                    // conditional arm (#667).
+                    let on_spine = loop_depth[dom_idx] > d
+                        || innermost_latch[dom_idx].is_some_and(|l| cfg.dominates(cur_id, l));
                     if !on_spine {
                         let hint = func.branch_hints.get(&dom_id).copied();
                         let is_then = cfg.dominates(then_bb, cur_id);
@@ -631,8 +708,9 @@ pub fn allocate_cross_block_regs(
         }
     }
 
-    // 6. Build interference graph.
+    // 6. Build interference graph (and track objects live at any call / caller-saved clobber).
     let mut adj: Vec<BitSet> = vec![BitSet::new(n_objs); n_objs];
+    let mut crosses_call: Vec<bool> = vec![false; n_objs];
     let mut add_edge = |a: usize, b: usize| {
         if a != b {
             adj[a].insert(b);
@@ -656,11 +734,59 @@ pub fn allocate_cross_block_regs(
             _ => {}
         }
 
+        // Track block-local `LoadLocal(slot)` alias spans: `can_alias_load_local_to_fn_reg` can
+        // keep a block-local `LoadLocal` value directly in `fn_slot_regs[slot]` across later
+        // instructions even if `slot` itself is overwritten later in the same BB, so if any
+        // call / caller-saved clobber lies between `LoadLocal(slot)` and its last use in `bb`,
+        // `slot` itself must not receive a caller-saved register (#667).
+        if caller_saved_regs > 0 {
+            let mut last_use_in_bb: HashMap<ValueId, usize> = HashMap::new();
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                inst.for_each_use(|v| {
+                    last_use_in_bb.insert(v, ii);
+                });
+            }
+            let term_pos = bb.insts.len();
+            match bb.term {
+                Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                    last_use_in_bb.insert(cond, term_pos);
+                }
+                _ => {}
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && let Some(Some(so)) = slot_to_obj.get(*slot as usize)
+                    && let Some(&last_u) = last_use_in_bb.get(dst)
+                    && bb.insts[ii + 1..last_u.min(bb.insts.len())]
+                        .iter()
+                        .any(is_caller_saved_clobber_inst)
+                {
+                    crosses_call[*so] = true;
+                }
+                // Also protect `LoadLocal(slot)` consumed BY the clobbering instruction itself.
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && let Some(Some(so)) = slot_to_obj.get(*slot as usize)
+                    && let Some(&last_u) = last_use_in_bb.get(dst)
+                    && last_u < bb.insts.len()
+                    && is_caller_saved_clobber_inst(&bb.insts[last_u])
+                {
+                    crosses_call[*so] = true;
+                }
+            }
+        }
+
         for inst in bb.insts.iter().rev() {
             if matches!(inst, IrInst::Phi { .. }) {
                 continue;
             }
             let d_opt = inst_def_obj(inst, &slot_to_obj, &val_to_obj);
+            let clobbers_caller = caller_saved_regs > 0 && is_caller_saved_clobber_inst(inst);
+            if clobbers_caller {
+                live.for_each_set(|o| crosses_call[o] = true);
+                if let Some(d) = d_opt {
+                    crosses_call[d] = true;
+                }
+            }
             if let Some(d) = d_opt {
                 // Move-like `LoadLocal` (`dst = slot`) and `StoreLocal` (`slot = val`) can
                 // coalesce into the same callee-saved register when the source is not overwritten
@@ -707,8 +833,17 @@ pub fn allocate_cross_block_regs(
             inst.for_each_use(|v| {
                 if let Some(&o) = val_to_obj.get(&v) {
                     live.insert(o);
+                    if clobbers_caller {
+                        crosses_call[o] = true;
+                    }
                 }
             });
+            if clobbers_caller
+                && let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+            {
+                crosses_call[*o] = true;
+            }
         }
 
         // Phi defs at block entry are defined simultaneously and interfere with each other and `live`.
@@ -798,10 +933,23 @@ pub fn allocate_cross_block_regs(
         }
         let bw = bb_weight[bi];
         let not_unlikely = !bb_has_unlikely[bi];
+        // Only hard-evict same-loop sibling-branch passthroughs (e.g. cold side of `likely`)
+        // when `bb` is both large enough to need intra-block temp regs (`val_insts >= 12`)
+        // and hot within its loop (`bw >= 500 * 10^(d-1)`). Lean or cold-branch blocks
+        // (such as `mmc3_loop`'s `bb9` or `bb51`) deprioritize passthroughs instead so idle
+        // callee-saved regs stay populated (#667).
+        let hot_loop_bw = 500u64.saturating_mul(10u64.pow((d - 1).min(4)));
+        let bb_high_pressure = val_insts >= 12 && bw >= hot_loop_bw;
         live_in[bi].for_each_set(|o| {
             if live_out[bi].contains(o) && !bb_use[bi].contains(o) && !bb_def[bi].contains(o) {
-                if max_use_bb_weight[o] < bw || (not_unlikely && max_use_loop_depth[o] < d) {
+                if not_unlikely && max_use_loop_depth[o] < d {
                     skip_cold_passthrough[o] = true;
+                } else if max_use_bb_weight[o] < bw {
+                    if bb_high_pressure {
+                        skip_cold_passthrough[o] = true;
+                    } else {
+                        deprioritize_passthrough[o] = true;
+                    }
                 } else if not_unlikely && val_insts >= 16 && max_use_bb_weight[o] <= bw {
                     // Deprioritize sibling-branch loop passthroughs (e.g. cold phase-wrap bounds)
                     // below values actively used in high-pressure loop bodies like `bb43` (#375).
@@ -825,10 +973,12 @@ pub fn allocate_cross_block_regs(
 
     // Whole-loop passthrough eviction (#379): when a non-unlikely natural loop has high
     // register pressure (its own touched objects + live-through objects exceed `num_regs`),
-    // avoid pinning objects that are NEVER read or written anywhere inside `nl.body` (e.g.
+    // avoid pinning objects that are NEVER read or written anywhere inside the loop (e.g.
     // values loaded in prologue for a subsequent sequential loop or epilogue).
-    for nl in cfg.natural_loops() {
-        let Some(&h_bi) = bb_idx_by_id.get(&nl.header) else {
+    // Uses `merged_loops` (all back-edges to a header unioned) so a cold `continue` arm of
+    // a multi-backedge loop never misclassifies hot-arm loop objects as passthroughs (#667).
+    for &(header, ref _latches, ref body) in &merged_loops {
+        let Some(&h_bi) = bb_idx_by_id.get(&header) else {
             continue;
         };
         if bb_has_unlikely[h_bi] {
@@ -837,7 +987,7 @@ pub fn allocate_cross_block_regs(
         let h_depth = loop_depth[h_bi];
         let mut loop_touched = BitSet::new(n_objs);
         let mut loop_val_insts = 0usize;
-        for &bb_id in &nl.body {
+        for &bb_id in body {
             let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
                 continue;
             };
@@ -881,7 +1031,7 @@ pub fn allocate_cross_block_regs(
         // (1 load = 2c, 0 stores) frees callee-saved regs for multi-use intra-block temps
         // (saving 4-8c per reg).
         let mut peak_intra_live = 0usize;
-        for &bb_id in &nl.body {
+        for &bb_id in body {
             let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
                 continue;
             };
@@ -931,7 +1081,7 @@ pub fn allocate_cross_block_regs(
             let reserve = (peak_intra_live.saturating_sub(2)).min(3);
             let mut inv_uses: HashMap<usize, usize> = HashMap::new();
             let mut inv_written: HashSet<usize> = HashSet::new();
-            for &bb_id in &nl.body {
+            for &bb_id in body {
                 let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
                     continue;
                 };
@@ -1009,11 +1159,17 @@ pub fn allocate_cross_block_regs(
     let mut color: Vec<Option<u8>> = vec![None; n_objs];
     let mut max_color_used: u8 = 0;
 
+    let has_call_crossing = crosses_call.iter().any(|&c| c);
+    let caller_mask: u32 = if caller_saved_regs > 0 {
+        ((1u32 << caller_saved_regs) - 1) << callee_saved_regs
+    } else {
+        0
+    };
     for &u in &order {
         if skip_cold_passthrough[u] {
             continue;
         }
-        let mut forbidden: u32 = 0;
+        let mut forbidden: u32 = if crosses_call[u] { caller_mask } else { 0 };
         adj[u].for_each_set(|nb| {
             if let Some(c) = color[nb] {
                 forbidden |= 1u32 << c;
@@ -1042,20 +1198,31 @@ pub fn allocate_cross_block_regs(
                     }
                 }
             });
-            for c in 0..num_regs {
-                if (forbidden & (1u32 << c)) == 0 && (avoid_hints & (1u32 << c)) == 0 {
-                    chosen = Some(c);
-                    break;
-                }
-            }
-            if chosen.is_none() {
-                for c in 0..num_regs {
-                    if (forbidden & (1u32 << c)) == 0 {
-                        chosen = Some(c);
-                        break;
+            // When the function has call-crossing objects, prefer caller-saved colors for
+            // call-free values so callee-saved registers remain available for call-crossing
+            // loop variables (#667). Otherwise keep low/callee-saved colors first.
+            let pick_from = |avoid: u32| -> Option<u8> {
+                if has_call_crossing && !crosses_call[u] && caller_saved_regs > 0 {
+                    for c in callee_saved_regs..num_regs {
+                        if (forbidden & (1u32 << c)) == 0 && (avoid & (1u32 << c)) == 0 {
+                            return Some(c);
+                        }
+                    }
+                    for c in 0..callee_saved_regs {
+                        if (forbidden & (1u32 << c)) == 0 && (avoid & (1u32 << c)) == 0 {
+                            return Some(c);
+                        }
+                    }
+                } else {
+                    for c in 0..num_regs {
+                        if (forbidden & (1u32 << c)) == 0 && (avoid & (1u32 << c)) == 0 {
+                            return Some(c);
+                        }
                     }
                 }
-            }
+                None
+            };
+            chosen = pick_from(avoid_hints).or_else(|| pick_from(0));
         }
         if let Some(c) = chosen {
             color[u] = Some(c);
@@ -1398,5 +1565,177 @@ mod tests {
         let alloc = allocate_cross_block_regs(&prog, &prog.functions[0], &val_sizes, 4, 1);
         assert_eq!(alloc.slot_regs.get(&0), Some(&0));
         assert!(!alloc.val_regs.contains_key(&0));
+    }
+
+    #[test]
+    fn issue667_caller_saved_color_assigned_only_to_call_free_live_ranges() {
+        let u32t = IrType::Int(IntType::U32);
+        let boolt = IrType::Bool;
+        // Function with a cold Call in bb2:
+        // - slot 0 is live across the Call in bb2 -> MUST get callee-saved color 0 (never color 1)
+        // - v1 is defined in bb0 and used in bb1 (call-free path) -> prefers caller-saved color 1
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "callee".into(),
+            param_count: 0,
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+            next_val: 0,
+        });
+        prog.functions.push(IrFunction {
+            id: 1,
+            name: "caller".into(),
+            param_count: 1,
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "p".into(),
+                    ty: u32t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "acc".into(),
+                    ty: u32t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Checked,
+                            ty: boolt,
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 3,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 4,
+                            slot: 1,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 4,
+                            rhs: 2,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(5)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::Call {
+                            dst: None,
+                            func: 0,
+                            args: vec![],
+                        },
+                        IrInst::LoadLocal {
+                            dst: 6,
+                            slot: 1,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Return(Some(6)),
+                },
+            ],
+            next_val: 7,
+        });
+        let val_sizes: HashMap<ValueId, u16> = (0..7).map(|v| (v, 4)).collect();
+        let alloc = allocate_cross_block_regs_with_caller_saved(
+            &prog,
+            &prog.functions[1],
+            &val_sizes,
+            4,
+            1,
+            1,
+        );
+        // slot 1 (`acc`) crosses the Call in bb2 -> must get callee-saved color 0.
+        assert_eq!(alloc.slot_regs.get(&1), Some(&0));
+        // v2 never crosses the Call -> takes caller-saved color 1 without spilling!
+        assert_eq!(alloc.val_regs.get(&2), Some(&1));
     }
 }

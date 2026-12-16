@@ -200,21 +200,53 @@ fn forward_mov_into_store_cfg(lines: &mut [String], fn_start: usize, fn_end: usi
             }
         }
 
-        if let Some((rt, rs)) = parse_mov_rr(&lines[fn_start + off])
-            && rt != rs
-            && let Some(n1) = next_insn_in_bb(lines, fn_start, off + 1, len)
-            && !in_asm[fn_start + n1]
-            && let Some((smn, sval, sbase, smem)) = parse_store_base(&lines[fn_start + n1])
-            && sval == rt
-            && (all_mentioned_mask(smem) & reg_mask(rt)) == 0
-            && !(store_has_writeback(smem) && sbase == rs)
-            && (live_after[n1] & reg_mask(rt)) == 0
+        if let Some((rt_s, rs_s)) = parse_mov_rr(&lines[fn_start + off])
+            && rt_s != rs_s
         {
-            let new_store = format!("    {smn} {rs}, {smem}");
-            lines[fn_start + off].clear();
-            lines[fn_start + n1] = new_store;
-            off = n1 + 1;
-            continue;
+            let rt = rt_s.to_string();
+            let rs = rs_s.to_string();
+            let rt_m = reg_mask(&rt);
+            let rs_m = reg_mask(&rs);
+            let mut cur = off + 1;
+            let mut steps = 0usize;
+            let mut folded_at: Option<usize> = None;
+            while steps <= 4 {
+                let Some(k) = next_insn_in_bb(lines, fn_start, cur, len) else {
+                    break;
+                };
+                if in_asm[fn_start + k] {
+                    break;
+                }
+                let kt = lines[fn_start + k].trim();
+                let Some((kmn, _)) = split_insn(kt) else {
+                    break;
+                };
+                if is_bb_barrier_insn(kmn) {
+                    break;
+                }
+                if let Some((smn, sval, sbase, smem)) = parse_store_base(kt)
+                    && sval == rt
+                    && (all_mentioned_mask(smem) & rt_m) == 0
+                    && !(store_has_writeback(smem) && sbase == rs)
+                    && (live_after[k] & rt_m) == 0
+                {
+                    let new_store = format!("    {smn} {rs}, {smem}");
+                    lines[fn_start + off].clear();
+                    lines[fn_start + k] = new_store;
+                    folded_at = Some(k);
+                    break;
+                }
+                let (ku, kd) = insn_use_def(kt, false);
+                if (ku & rt_m) != 0 || (kd & (rt_m | rs_m)) != 0 {
+                    break;
+                }
+                cur = k + 1;
+                steps += 1;
+            }
+            if let Some(k) = folded_at {
+                off = k + 1;
+                continue;
+            }
         }
         off += 1;
     }
@@ -1398,6 +1430,33 @@ __uvm__bb28:
             out_live.contains("    tbb [pc, r4]\n")
                 && out_live.contains("    cmp r4, #12\n    it ne\n"),
             "soundness: live r3 at join must preserve bb28 select:\n{out_live}"
+        );
+    }
+
+    #[test]
+    fn issue667_forwards_mov_into_indexed_strb_across_unrelated_insns() {
+        let asm = "\
+// fn mmc1_w [ret: none] [r9_vals: 0..0]
+mmc1_w:
+    mov r2, r3
+    ldr r1, [r9, #716]
+    and r5, r0, r4, lsr #13
+    strb r2, [r1, r5]
+    and r2, r3, #16
+    str r2, [r1, #0]
+    bx lr";
+        let out = run_ext(asm);
+        assert!(
+            out.contains("    strb r3, [r1, r5]\n") && !out.contains("mov r2, r3"),
+            "expected mov r2, r3 forwarded into indexed strb:\n{out}"
+        );
+
+        // Soundness: if `r3` is overwritten before `strb`, MUST NOT forward.
+        let clob = asm.replace("    ldr r1, [r9, #716]\n", "    mov r3, #0\n");
+        let out_clob = run_ext(&clob);
+        assert!(
+            out_clob.contains("    mov r2, r3\n") && out_clob.contains("    strb r2, [r1, r5]\n"),
+            "soundness: clobbered source r3 must block forwarding:\n{out_clob}"
         );
     }
 }

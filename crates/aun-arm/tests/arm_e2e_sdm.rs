@@ -1009,3 +1009,154 @@ pub fn main() {
     assert_eq!(vm.read8(0x2001_0000 + (15 << 4) + 12), 1);
     assert_eq!(vm.read8(0x2001_0000 + (15 << 4) + 13), 0xAA);
 }
+
+#[test]
+fn arm_e2e_issue667_mmc1_hot_loop_mmio_base_sharing_r12_and_select_cmp_fusion() {
+    let src = r#"
+target test : arm(cortex_m33) {
+    space Flash : code        @ 0x10000000..0x1003FFFF;
+    space Ram   : ram         @ 0x20000000..0x2007FFFF;
+    space Frame : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                 @ 0x20080800..0x20080FFF;
+}
+
+// Three nearby MMIO-style registers at +0, +16, +28 bytes (mirroring PIO0_FSTAT/TXF1/RXF0).
+volatile static mut IO_STAT: u32 @ 0x20020004;
+volatile static mut IO_TX: u32 @ 0x20020014;
+volatile static mut IO_RX: u32 @ 0x20020020;
+
+static mut REGS: [u8; 4] @ 0x20020100;
+static mut NEXT_MAP: [u32; 4] @ 0x20020110;
+static mut PCM: [u8; 16] @ 0x20020140;
+static mut BUS_SEQ: [u32; 16] @ 0x20020180;
+static mut SEQ_IDX: u32 @ 0x200201C0;
+static mut OUT_LOG: [u32; 4] @ 0x200201D0;
+
+#[inline(never)]
+fn cold_helper(x: u32) {
+    OUT_LOG[2u32] = OUT_LOG[2u32] +% x +% 1u32;
+}
+
+#[inline(never)]
+fn mmc1_hot_loop() {
+    REGS[0u32] = 12u8;
+    REGS[1u32] = 0u8;
+    REGS[2u32] = 0u8;
+    REGS[3u32] = 0u8;
+    let mut pages: u32 = NEXT_MAP[0u32];
+    let mut shift: u32 = 16u32;
+    let mut inhibit: bool = false;
+    let mut pending: u32 = 0u32;
+    let mut ram_page: u32 = 0xE000u32;
+    loop {
+        while (IO_STAT & 256u32) != 0u32 {}
+        let bus: u32 = IO_RX;
+        if SEQ_IDX >= 11u32 {
+            break;
+        }
+        IO_RX = BUS_SEQ[SEQ_IDX];
+        SEQ_IDX = SEQ_IDX +% 1u32;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & 0x0100_0000u32) != 0u32) {
+                let ofs: u32 = (bus & pages & 15u32) | (pages >> 16u32);
+                IO_TX = PCM[ofs & 15u32] as u32;
+            } else {
+                if (bus & 0x0080_0000u32) != 0u32 {
+                    shift = 16u32;
+                    REGS[0u32] = REGS[0u32] | 12u8;
+                    inhibit = true;
+                    continue;
+                }
+                if inhibit {
+                    continue;
+                }
+                inhibit = true;
+                let next: u32 = (shift >> 1u32) | ((bus >> 12u32) & 16u32);
+                if (shift & 1u32) == 0u32 {
+                    shift = next;
+                    if (next & 1u32) != 0u32 {
+                        pending = 5u32;
+                    }
+                    continue;
+                }
+                shift = 16u32;
+                let reg: u32 = (bus >> 13u32) & 3u32;
+                REGS[reg] = next as u8;
+                pages = NEXT_MAP[reg];
+                if likely(reg == 3u32) {
+                    ram_page = 0xE000u32 | (next & 16u32);
+                }
+                pending = 3u32;
+                continue;
+            }
+        }
+        inhibit = false;
+        if pending != 0u32 {
+            if pending == 3u32 {
+                cold_helper(shift);
+                pending = 0u32;
+            } else {
+                pending = pending -% 1u32;
+            }
+        }
+    }
+    OUT_LOG[0u32] = ram_page;
+    OUT_LOG[1u32] = pages;
+    OUT_LOG[3u32] = shift;
+}
+
+pub fn main() {
+    IO_STAT = 0u32;
+    NEXT_MAP[0] = 0x0000_000Fu32;
+    NEXT_MAP[1] = 0x0000_0007u32;
+    NEXT_MAP[2] = 0x0000_0003u32;
+    NEXT_MAP[3] = 0x0000_000Au32;
+    PCM[0] = 0x5Au8;
+    // Feed 5 serial writes targeting reg=3 (bits 14:13 = 3 => 0x6000) with data bit 16 set on bit 4
+    // (producing next = 0x10 -> ram_page = 0xE010), separated by reads to clear inhibit.
+    // bus: bit15=0, bit24=0 (write), bit23=0 (no reset), bit16=data bit, bits14:13=reg.
+    IO_RX = 0x0000_6000u32; // write bit 0 = 0
+    BUS_SEQ[0] = 0x0100_0000u32; // read -> clears inhibit
+    BUS_SEQ[1] = 0x0000_6000u32; // write bit 1 = 0
+    BUS_SEQ[2] = 0x0100_0000u32;
+    BUS_SEQ[3] = 0x0000_6000u32; // write bit 2 = 0
+    BUS_SEQ[4] = 0x0100_0000u32;
+    BUS_SEQ[5] = 0x0000_6000u32; // write bit 3 = 0
+    BUS_SEQ[6] = 0x0100_0000u32;
+    BUS_SEQ[7] = 0x0001_6000u32; // write bit 4 = 1 -> next = 0x10, reg = 3!
+    BUS_SEQ[8] = 0x0100_0000u32; // read -> triggers cold_helper(16)
+    BUS_SEQ[9] = 0x0100_0000u32;
+    SEQ_IDX = 0u32;
+    OUT_LOG[2] = 0u32;
+    mmc1_hot_loop();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #667");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #667");
+    let asm = &out.asm_listing;
+    let fn_start = asm.find("// fn mmc1_hot_loop").expect("mmc1_hot_loop");
+    let body = &asm[fn_start..];
+    let fn_end = body[1..].find("// fn ").map_or(body.len(), |i| i + 1);
+    let fn_asm = &body[..fn_end];
+    // 1. Nearby MMIO IO_RX (+28) and IO_TX (+16) must fold onto IO_STAT's base register.
+    assert!(
+        fn_asm.contains(", #28]") && fn_asm.contains(", #16]"),
+        "issue #667: expected nearby MMIO offsets #28 and #16 off shared base reg:\n{fn_asm}"
+    );
+    // 2. `if likely(reg == 3)` must fuse cmp+select directly without materializing 0/1 bool.
+    assert!(
+        !(fn_asm.contains("ite eq\n    moveq ") && fn_asm.contains(", #1\n    movne ")),
+        "issue #667: reg == 3 select must not materialize a 0/1 boolean:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // Verify serial writes, reg=3 ram_page update, pages update, and cold_helper call!
+    assert_eq!(vm.read8(0x2002_0103), 0x10, "REGS[3] == 0x10");
+    assert_eq!(vm.read32(0x2002_01D0), 0xE010, "ram_page == 0xE010");
+    assert_eq!(vm.read32(0x2002_01D4), 0x0000_000A, "pages == NEXT_MAP[3]");
+    assert_eq!(vm.read32(0x2002_01D8), 17, "cold_helper(16) ran once");
+    assert_eq!(vm.read32(0x2002_01DC), 16, "shift reset to 16");
+}

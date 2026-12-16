@@ -690,3 +690,143 @@ pub(super) fn bb_supports_r0_r1_intra(
     }
     true
 }
+
+impl<'a> Codegen<'a> {
+    /// Allocates cross-block registers while excluding nearby entry-block `AddrGlobal(Ram)`
+    /// followers (`0 <= off <= 4095` from a cluster anchor, used solely as scalar `LoadPtr`/
+    /// `StorePtr` addresses) so they fold onto `[rAnchor, #off]` via `compute_fn_deferred_off_addrs`
+    /// instead of stealing a callee-saved register from loop variables (#667).
+    pub(super) fn alloc_cb_regs_with_nearby_ram_folding(
+        &self,
+        func: &IrFunction,
+        fn_val_sizes: &HashMap<ValueId, u16>,
+        callee_saved_regs: u8,
+        caller_saved_regs: u8,
+    ) -> aun_ir::regalloc::CrossBlockRegAlloc {
+        let mut entry_ram_globals: Vec<(u32, ValueId)> = Vec::new();
+        if let Some(entry_blk) = func.blocks.first() {
+            for inst in &entry_blk.insts {
+                if let IrInst::AddrGlobal { dst, global } = inst
+                    && fn_val_sizes.contains_key(dst)
+                    && let Some(&crate::layout::GlobalLoc::Ram(addr)) =
+                        self.layout.global_locs.get(&(*global as usize))
+                {
+                    entry_ram_globals.push((addr, *dst));
+                }
+            }
+        }
+        entry_ram_globals.sort_unstable();
+
+        // Determine which entry-block RAM globals are used strictly as scalar LoadPtr/StorePtr
+        // address operands across the whole function.
+        let mut scalar_addr_only: HashSet<ValueId> =
+            entry_ram_globals.iter().map(|&(_, v)| v).collect();
+        if !scalar_addr_only.is_empty() {
+            for blk in &func.blocks {
+                for inst in &blk.insts {
+                    match inst {
+                        IrInst::LoadPtr { addr, ty, .. } => {
+                            if scalar_addr_only.contains(addr)
+                                && !matches!(type_size(self.program, ty), 1 | 2 | 4)
+                            {
+                                scalar_addr_only.remove(addr);
+                            }
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. } => {
+                            if scalar_addr_only.contains(val) {
+                                scalar_addr_only.remove(val);
+                            }
+                            if scalar_addr_only.contains(addr)
+                                && !matches!(type_size(self.program, ty), 1 | 2 | 4)
+                            {
+                                scalar_addr_only.remove(addr);
+                            }
+                        }
+                        _ => {
+                            inst.for_each_use(|v| {
+                                scalar_addr_only.remove(&v);
+                            });
+                        }
+                    }
+                }
+                if let aun_ir::Terminator::Return(Some(v))
+                | aun_ir::Terminator::Branch { cond: v, .. } = blk.term
+                {
+                    scalar_addr_only.remove(&v);
+                }
+            }
+        }
+
+        // Partition sorted entry-block RAM globals into 4 KiB proximity clusters.
+        let mut clusters: Vec<(ValueId, Vec<ValueId>)> = Vec::new();
+        let mut cur_anchor: Option<(u32, ValueId)> = None;
+        for (addr, vid) in entry_ram_globals {
+            if let Some((a_addr, _)) = cur_anchor
+                && addr.saturating_sub(a_addr) <= 4095
+                && scalar_addr_only.contains(&vid)
+            {
+                clusters.last_mut().unwrap().1.push(vid);
+            } else {
+                cur_anchor = Some((addr, vid));
+                clusters.push((vid, Vec::new()));
+            }
+        }
+
+        let mut pruned_sizes = fn_val_sizes.clone();
+        let mut has_excluded = false;
+        for (_, followers) in &clusters {
+            for &fv in followers {
+                pruned_sizes.remove(&fv);
+                has_excluded = true;
+            }
+        }
+        let alloc = aun_ir::regalloc::allocate_cross_block_regs_with_caller_saved(
+            self.program,
+            func,
+            &pruned_sizes,
+            4,
+            callee_saved_regs,
+            caller_saved_regs,
+        );
+        if !has_excluded {
+            return alloc;
+        }
+
+        // Verify every cluster whose followers were excluded got a unique-owner color for its
+        // anchor (matching `compute_fn_deferred_off_addrs`'s unique-owner requirement). If any
+        // anchor missed, restore its followers and re-allocate once.
+        let mut color_owners: HashMap<u8, usize> = HashMap::new();
+        for &c in alloc.slot_regs.values().chain(alloc.val_regs.values()) {
+            *color_owners.entry(c).or_default() += 1;
+        }
+        let mut restored_any = false;
+        for (anchor_v, followers) in &clusters {
+            if followers.is_empty() {
+                continue;
+            }
+            let anchor_unique = alloc
+                .val_regs
+                .get(anchor_v)
+                .is_some_and(|c| color_owners.get(c).copied() == Some(1));
+            if !anchor_unique {
+                for &fv in followers {
+                    if let Some(&sz) = fn_val_sizes.get(&fv) {
+                        pruned_sizes.insert(fv, sz);
+                        restored_any = true;
+                    }
+                }
+            }
+        }
+        if !restored_any {
+            return alloc;
+        }
+        aun_ir::regalloc::allocate_cross_block_regs_with_caller_saved(
+            self.program,
+            func,
+            &pruned_sizes,
+            4,
+            callee_saved_regs,
+            caller_saved_regs,
+        )
+    }
+}

@@ -659,6 +659,14 @@ pub fn destruct_ssa_with_options(
         .filter_map(|(idx, bb)| matches!(bb.insts.first(), Some(IrInst::Phi { .. })).then_some(idx))
         .collect();
 
+    let mut const_vals: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } = inst {
+                const_vals.insert(*dst);
+            }
+        }
+    }
     let phi_val_to_slot = coalesce_phi_slots(func, &bb_map, &phi_block_indices, &mut used_slots);
     let mut inserted_phi_loads: Vec<(usize, ValueId)> = Vec::new();
 
@@ -707,12 +715,24 @@ pub fn destruct_ssa_with_options(
                 .filter(|(dst_s, src_v, _)| phi_val_to_slot.get(src_v) != Some(dst_s))
                 .collect();
             while !pending.is_empty() {
-                if let Some(pos) = pending.iter().enumerate().find_map(|(i, (dst_s, _, _))| {
-                    let read_by_other = pending.iter().enumerate().any(|(j, (_, other_v, _))| {
-                        j != i && phi_val_to_slot.get(other_v) == Some(dst_s)
-                    });
-                    (!read_by_other).then_some(i)
-                }) {
+                // Emit ready non-constant stores before constant stores so live SSA values die
+                // before constant-initialized Phi slots become live (shortening interference, #667).
+                let find_ready = |prefer_non_const: bool| {
+                    pending
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, (dst_s, src_v, _))| {
+                            if prefer_non_const && const_vals.contains(src_v) {
+                                return None;
+                            }
+                            let read_by_other =
+                                pending.iter().enumerate().any(|(j, (_, other_v, _))| {
+                                    j != i && phi_val_to_slot.get(other_v) == Some(dst_s)
+                                });
+                            (!read_by_other).then_some(i)
+                        })
+                };
+                if let Some(pos) = find_ready(true).or_else(|| find_ready(false)) {
                     let (dst_s, src_v, ty) = pending.remove(pos);
                     func.blocks[p_idx].insts.push(IrInst::StoreLocal {
                         slot: dst_s,
