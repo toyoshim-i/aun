@@ -2356,3 +2356,67 @@ fn rp2350_e2e_issue652_render_voice_mix_gain_ramp_no_temp_spills_and_hoists_r14(
         );
     }
 }
+
+#[test]
+fn issue660_single_use_bus_masks_branch_with_tst() {
+    let src = r#"
+target r : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+}
+volatile static mut FSTAT: u32 @ 0x50200004;
+volatile static mut RX: u32 @ 0x50200020;
+volatile static mut OUT: u32 @ 0x50200014;
+pub fn main() {
+ loop {
+   while (FSTAT & (1u32 << 8u32)) != 0u32 {}
+   let bus = RX;
+   if (bus & 0x8000u32) != 0u32 {OUT = bus;}
+   if (bus & 0x01000000u32) == 0u32 {OUT = 9u32;}
+ }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+    for mask in [256, 32768, 16777216] {
+        assert!(
+            out.asm_listing
+                .lines()
+                .any(|l| l.trim().starts_with("tst ") && l.ends_with(&format!(", #{mask}"))),
+            "{}",
+            out.asm_listing
+        );
+    }
+}
+
+#[test]
+fn issue660_narrow_masks_ignore_high_bits_and_keep_live_results() {
+    let src = r#"
+        target pico : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp @ 0x20081000..0x20081FFF;
+        }
+        volatile static mut INPUT: u32 @ 0x20071000;
+        volatile static mut OUT: u32 @ 0x20072000;
+        pub fn main() {
+            let x = INPUT;
+            let masked = x & 0xFF00u32;
+            if masked != 0u32 { OUT = masked; }
+            if ((x as u8) & 128u8) != 0u8 { OUT = 7u32; }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+    for (x, expected) in [(0xFFFF5A01, 0x5A00), (0xFFFF5A80, 7)] {
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        vm.write32(0x20071000, x);
+        assert!(matches!(vm.run(10000), StopReason::HaltLoop(_)));
+        assert_eq!(vm.read32(0x20072000), expected);
+    }
+}

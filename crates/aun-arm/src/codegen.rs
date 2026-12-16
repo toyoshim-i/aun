@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 mod binop;
+mod branch;
 mod frame;
 pub(crate) mod inline_asm;
 mod le16;
@@ -902,12 +903,7 @@ impl<'a> Codegen<'a> {
             }
 
             // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
-            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(blk, &total_uses);
-            let emit_end = if fused_cmp.is_some() {
-                blk.insts.len() - 1
-            } else {
-                blk.insts.len()
-            };
+            let (fused_cmp, emit_end) = self.branch_plan(blk, &total_uses);
 
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
@@ -1555,7 +1551,6 @@ impl<'a> Codegen<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn emit_term(
         &mut self,
         fid: u32,
@@ -1565,7 +1560,7 @@ impl<'a> Codegen<'a> {
         fn_lbl: &str,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
-        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
+        fused_cmp: Option<branch::BranchPlan<'_>>,
     ) {
         self.reg.begin_inst(term_pos);
         match term {
@@ -1580,48 +1575,8 @@ impl<'a> Codegen<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let (br_true, br_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
-                    let signed = is_signed_ty(ty);
-                    let l_sz = self.val_size(fid, lhs);
-                    let eff_op = if let Some(rc) = self
-                        .const_val_ext(rhs, l_sz, signed)
-                        .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
-                    {
-                        let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
-                        let _ = writeln!(self.asm, "    cmp {lr}, #{rc}");
-                        op
-                    } else if let Some(lc) = self
-                        .const_val_ext(lhs, l_sz, signed)
-                        .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
-                    {
-                        let rr = self.read_val_reg("r0", fid, rhs, l_sz, signed);
-                        let _ = writeln!(self.asm, "    cmp {rr}, #{lc}");
-                        match op {
-                            IrBinOp::Lt => IrBinOp::Gt,
-                            IrBinOp::Le => IrBinOp::Ge,
-                            IrBinOp::Gt => IrBinOp::Lt,
-                            IrBinOp::Ge => IrBinOp::Le,
-                            other => other,
-                        }
-                    } else {
-                        let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
-                        let rr = self.read_val_reg("r1", fid, rhs, l_sz, signed);
-                        let _ = writeln!(self.asm, "    cmp {lr}, {rr}");
-                        op
-                    };
-                    match (eff_op, signed) {
-                        (IrBinOp::Eq, _) => ("beq", "bne"),
-                        (IrBinOp::Ne, _) => ("bne", "beq"),
-                        (IrBinOp::Lt, false) => ("blo", "bhs"),
-                        (IrBinOp::Le, false) => ("bls", "bhi"),
-                        (IrBinOp::Gt, false) => ("bhi", "bls"),
-                        (IrBinOp::Ge, false) => ("bhs", "blo"),
-                        (IrBinOp::Lt, true) => ("blt", "bge"),
-                        (IrBinOp::Le, true) => ("ble", "bgt"),
-                        (IrBinOp::Gt, true) => ("bgt", "ble"),
-                        (IrBinOp::Ge, true) => ("bge", "blt"),
-                        _ => unreachable!(),
-                    }
+                let (br_true, br_false) = if let Some(plan) = fused_cmp {
+                    self.emit_branch_cmp(fid, plan)
                 } else {
                     let cr = self.read_val_reg("r0", fid, *cond, 1, false);
                     let _ = writeln!(self.asm, "    cmp {cr}, #0");
