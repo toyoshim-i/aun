@@ -1412,3 +1412,114 @@ pub fn main() {
     assert_eq!(cpu.ram[0xC110], 7);
     assert_eq!(cpu.ram[0xC111], 7);
 }
+
+#[test]
+fn z80_e2e_issue639_mut_struct_param_promoted_to_ix_across_extern_in_ix_call() {
+    let src = r#"
+target repro : z80 {
+    space Rom : code @ 0x0000..0x7FFF;
+    space Ram : ram  @ 0xC000..0xFFFF;
+}
+
+struct Ball {
+    active: u8,
+    vx: i16,
+    vy: i16,
+    x: i16,
+    y: i16,
+    flag: u8,
+}
+
+static mut BALL: Ball @ 0xC100;
+static mut OUT_R0: u8 @ 0xC120;
+static mut OUT_R1: u8 @ 0xC121;
+
+#[naked]
+fn clamp_ball_speed(b: &mut Ball in IX) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "ld (ix + 0), 0x55",
+            "ret"
+        );
+    }
+}
+
+#[inline(never)]
+pub fn stasis_graze(b: &mut Ball, mode: u8) -> u8 {
+    if mode == 3u8 {
+        clamp_ball_speed(b);
+        return b.flag;
+    }
+    clamp_ball_speed(b);
+    let vx: i16 = b.vx +% 4i16;
+    let vy: i16 = b.vy -% 2i16;
+    b.vx = vx;
+    b.vy = vy;
+    (vx +% vy) as u8
+}
+
+pub fn main() {
+    BALL = Ball {
+        active: 1u8,
+        vx: 10i16,
+        vy: 20i16,
+        x: 0i16,
+        y: 0i16,
+        flag: 0x77u8,
+    };
+    OUT_R0 = stasis_graze(&mut BALL, 1u8);
+    OUT_R1 = stasis_graze(&mut BALL, 3u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #639");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #639");
+
+    let start = out
+        .asm_listing
+        .find("stasis_graze:")
+        .expect("stasis_graze label");
+    let rest = &out.asm_listing[start..];
+    let end = rest.find("\nmain:").unwrap_or(rest.len());
+    let body = &rest[..end];
+
+    // Issue #639: `b` promoted once to IX at entry (`push hl; pop ix`), zero `__aun_ram`
+    // spill/reload of `b`, and all field accesses use `(ix + offset)` directly!
+    assert_eq!(
+        body.matches("push hl\n    pop ix").count(),
+        1,
+        "issue #639: stasis_graze must promote `b` to IX once at entry:\n{body}"
+    );
+    assert!(
+        !body.contains("ld (__aun_ram") && !body.contains("ld hl, (__aun_ram"),
+        "issue #639: stasis_graze must not spill or reload `b` via __aun_ram:\n{body}"
+    );
+    assert!(
+        body.contains("(ix + 1)")
+            && body.contains("(ix + 2)")
+            && body.contains("(ix + 3)")
+            && body.contains("(ix + 4)")
+            && body.contains("(ix + 9)"),
+        "issue #639: stasis_graze must lower b.vx, b.vy, and b.flag to (ix + offset):\n{body}"
+    );
+
+    // Runtime verification on Z80 emulator.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 0x55, "clamp_ball_speed did not run");
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[0xC101], cpu.ram[0xC102]]),
+        14,
+        "BALL.vx should be 10 + 4 = 14"
+    );
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[0xC103], cpu.ram[0xC104]]),
+        18,
+        "BALL.vy should be 20 - 2 = 18"
+    );
+    assert_eq!(cpu.ram[0xC120], 32, "OUT_R0 should be (14 + 18) as u8");
+    assert_eq!(cpu.ram[0xC121], 0x77, "OUT_R1 should be BALL.flag");
+}

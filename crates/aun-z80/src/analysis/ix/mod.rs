@@ -5,6 +5,31 @@ use super::*;
 use aun_ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+/// Returns `true` when every `ExternCall` parameter bound to `v` is a 2-byte register/stack
+/// operand that Z80 `ExternCall` codegen can materialize directly from `IX` at `disp == 0` (#639).
+fn extern_call_ix_arg_supported(
+    program: &IrProgram,
+    extern_fn: u32,
+    args: &[ValueId],
+    v: ValueId,
+) -> bool {
+    let Some(ef) = program.externs.get(extern_fn as usize) else {
+        return false;
+    };
+    args.iter()
+        .zip(ef.params.iter())
+        .all(|(&arg_val, (_, pty, reg))| {
+            if arg_val != v {
+                return true;
+            }
+            program.type_size(pty) == 2
+                && matches!(
+                    reg.to_ascii_lowercase().as_str(),
+                    "ix" | "iy" | "hl" | "de" | "bc" | "stack"
+                )
+        })
+}
+
 pub(super) fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     if func.interrupt_source.is_some() {
         return false;
@@ -253,6 +278,12 @@ pub(super) fn detect_ix_param(
                             }
                             IrInst::StoreLocal { val, .. } => *val == v,
                             IrInst::Call { .. } => disp == 0,
+                            IrInst::ExternCall {
+                                extern_fn, args, ..
+                            } => {
+                                disp == 0
+                                    && extern_call_ix_arg_supported(program, *extern_fn, args, v)
+                            }
                             _ => false,
                         };
                         if !ok {
@@ -617,6 +648,12 @@ pub(super) fn detect_ix_local(
                                 }
                             }
                             IrInst::Call { .. } => disp == 0,
+                            IrInst::ExternCall {
+                                extern_fn, args, ..
+                            } => {
+                                disp == 0
+                                    && extern_call_ix_arg_supported(program, *extern_fn, args, v)
+                            }
                             IrInst::BinOp { dst, .. } if step_vals.contains_key(dst) => disp == 0,
                             // Another local may take a copy (e.g. the start of an inner loop
                             // over a field array); codegen materializes `IX + disp` for it.
@@ -866,7 +903,9 @@ pub(super) fn ix_param_stats(
                     stats.has_store = true;
                     stats.all_byte_reads = false;
                 }
-                IrInst::Call { args, .. } if args.iter().any(|a| ix_vals.contains_key(a)) => {
+                IrInst::Call { args, .. } | IrInst::ExternCall { args, .. }
+                    if args.iter().any(|a| ix_vals.contains_key(a)) =>
+                {
                     touches = true;
                     stats.in_call = true;
                 }
@@ -1828,6 +1867,14 @@ pub(in crate::analysis) fn detect_ix_local_alias_slots(
                                     dst_addr, src_addr, ..
                                 } => *dst_addr == v || *src_addr == v,
                                 IrInst::Call { .. } => disp == 0,
+                                IrInst::ExternCall {
+                                    extern_fn, args, ..
+                                } => {
+                                    disp == 0
+                                        && extern_call_ix_arg_supported(
+                                            program, *extern_fn, args, v,
+                                        )
+                                }
                                 IrInst::StoreLocal { val, .. } => *val == v,
                                 _ => false,
                             };
