@@ -1971,3 +1971,153 @@ pub fn main() -> u8 {
         assert_eq!(cpu.a, 7, "opt_goal={opt_goal:?}");
     }
 }
+
+#[test]
+fn z80_e2e_issue649_merge_same_bool_branches_and_sink_push_pop_ix() {
+    let src = r#"
+struct S5aPersAnt {
+    drawn: u8,
+    x0: u8,
+    y0: u8,
+    x1: u8,
+    y1: u8,
+    clr: u8,
+}
+
+struct S5aElas {
+    x: u8,
+    y: u8,
+    tx: u8,
+    ty: u8,
+    clr: u8,
+}
+
+struct S5aState {
+    antl_pers: S5aPersAnt,
+    ant_pers: S5aPersAnt,
+    elas: [S5aElas; 2],
+}
+
+static mut S5A_STATE: S5aState = S5aState {
+    antl_pers: S5aPersAnt { drawn: 0, x0: 0, y0: 0, x1: 0, y1: 0, clr: 0 },
+    ant_pers: S5aPersAnt { drawn: 0, x0: 0, y0: 0, x1: 0, y1: 0, clr: 0 },
+    elas: [
+        S5aElas { x: 10, y: 20, tx: 30, ty: 40, clr: 1 },
+        S5aElas { x: 11, y: 21, tx: 31, ty: 41, clr: 2 },
+    ],
+};
+
+#[inline(never)]
+fn s5a_erase_ant1(a: &mut S5aPersAnt) {
+    a.drawn = 0;
+    a.x0 = 0;
+    a.y0 = 0;
+    a.x1 = 0;
+    a.y1 = 0;
+    a.clr = 0;
+}
+
+#[inline(never)]
+fn s5a_draw_ant1(a: &mut S5aPersAnt, x0: u8, y0: u8, x1: u8, y1: u8, clr: u8) {
+    a.drawn = 1;
+    a.x0 = x0;
+    a.y0 = y0;
+    a.x1 = x1;
+    a.y1 = y1;
+    a.clr = clr;
+}
+
+pub fn s5a_sync_ant_side(is_left: bool) {
+    let a: &mut S5aPersAnt = if is_left { &mut S5A_STATE.antl_pers } else { &mut S5A_STATE.ant_pers };
+    let e: &S5aElas = if is_left { &S5A_STATE.elas[1] } else { &S5A_STATE.elas[0] };
+    let px: u8 = if is_left { 153u8 } else { 200u8 };
+    let py: u8 = if is_left { 42u8 } else { 51u8 };
+    let tx: u8 = e.tx;
+    let ny0: u8 = py;
+    let ny1: u8 = e.ty;
+    let clr: u8 = e.clr;
+    if a.drawn != 0u8 && a.x0 == px && a.y0 == ny0 && a.x1 == tx && a.y1 == ny1 && a.clr == clr {
+        return;
+    }
+    s5a_erase_ant1(a);
+    s5a_draw_ant1(a, px, ny0, tx, ny1, clr);
+}
+
+pub fn main() -> u8 {
+    S5A_STATE.elas[0].tx = 30;
+    S5A_STATE.elas[0].ty = 40;
+    S5A_STATE.elas[0].clr = 1;
+    S5A_STATE.elas[1].tx = 31;
+    S5A_STATE.elas[1].ty = 41;
+    S5A_STATE.elas[1].clr = 2;
+    s5a_sync_ant_side(true);
+    s5a_sync_ant_side(true);
+    s5a_sync_ant_side(false);
+    s5a_sync_ant_side(false);
+    S5A_STATE.antl_pers.x0 +% S5A_STATE.ant_pers.x0 +% S5A_STATE.antl_pers.clr +% S5A_STATE.ant_pers.clr
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #649");
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue649", &prog, CompileOptions::release())
+        .expect("sdasz80 #649");
+
+    // 1. All 4 consecutive `if is_left` selections (`a`, `e`, `px`, `py`) in `s5a_sync_ant_side`
+    //    must merge into a single `or a; jr nz` branch before the join block.
+    let fn_start = asm
+        .find("s5a_sync_ant_side:\n")
+        .expect("s5a_sync_ant_side label");
+    let fn_rest = &asm[fn_start..];
+    let fn_end = fn_rest.find("\n\n").unwrap_or(fn_rest.len());
+    let fn_asm = &fn_rest[..fn_end];
+    let join_pos = fn_asm
+        .find("s5a_sync_ant_side_bb12:")
+        .expect("s5a_sync_ant_side_bb12 join label");
+    let select_region = &fn_asm[..join_pos];
+    let or_a_count =
+        select_region.matches("\tor a\n").count() + select_region.matches("        or a\n").count();
+    assert_eq!(
+        or_a_count, 1,
+        "issue #649: expected all 4 `if is_left` selects to share 1 `or a` branch:\n{select_region}"
+    );
+
+    // 2. Specialized `s5a_sync_ant_side__spec_0` does not touch IX on its fast early-return path,
+    //    so `push ix` must be sunk into the cold block after the `ret z` early return.
+    let spec_start = asm
+        .find("s5a_sync_ant_side__spec_0:\n")
+        .expect("s5a_sync_ant_side__spec_0 label");
+    let spec_rest = &asm[spec_start..];
+    let spec_end = spec_rest.find("\n\n").unwrap_or(spec_rest.len());
+    let spec_asm = &spec_rest[..spec_end];
+    let fast_ret_pos = spec_asm
+        .find("ret z")
+        .expect("expected shrink-wrapped fast `ret z` in spec_0");
+    let push_ix_pos = spec_asm
+        .find("push ix")
+        .expect("expected sunk `push ix` in cold path of spec_0");
+    assert!(
+        push_ix_pos > fast_ret_pos,
+        "issue #649: `push ix` must be sunk past fast-path `ret z`:\n{spec_asm}"
+    );
+
+    // 3. Execute on the Z80 VM verifying both slow-path draws, fast-path early returns,
+    //    and IX preservation across the call.
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin #649");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ix = 0x5A3C;
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    // 153 +% 200 +% 2 +% 1 = 356 & 0xFF = 100
+    assert_eq!(cpu.a, 100u8);
+    assert_eq!(cpu.ix, 0x5A3C, "caller IX must be preserved");
+}

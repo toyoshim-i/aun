@@ -17,8 +17,29 @@ pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bo
             }
         }
     }
+    let mut addr_taken_slots: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                addr_taken_slots.insert(*slot);
+            }
+        }
+    }
     loop {
         let before = static_addrs.len();
+        let mut slot_has_static: HashSet<SlotId> = HashSet::new();
+        let mut slot_has_non_static: HashSet<SlotId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::StoreLocal { slot, val, .. } = inst {
+                    if static_addrs.contains(val) {
+                        slot_has_static.insert(*slot);
+                    } else {
+                        slot_has_non_static.insert(*slot);
+                    }
+                }
+            }
+        }
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
@@ -31,6 +52,28 @@ pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bo
                     IrInst::IndexAddr {
                         dst, base, index, ..
                     } if static_addrs.contains(base) && const_ints.contains_key(index) => {
+                        static_addrs.insert(*dst);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. }
+                        if (*slot as usize) >= func.param_count
+                            && !addr_taken_slots.contains(slot)
+                            && slot_has_static.contains(slot)
+                            && !slot_has_non_static.contains(slot) =>
+                    {
+                        static_addrs.insert(*dst);
+                    }
+                    IrInst::Select {
+                        dst,
+                        true_val,
+                        false_val,
+                        ..
+                    } if static_addrs.contains(true_val) && static_addrs.contains(false_val) => {
+                        static_addrs.insert(*dst);
+                    }
+                    IrInst::Phi { dst, incoming, .. }
+                        if !incoming.is_empty()
+                            && incoming.iter().all(|(_, v)| static_addrs.contains(v)) =>
+                    {
                         static_addrs.insert(*dst);
                     }
                     _ => {}
@@ -915,4 +958,231 @@ pub(super) fn narrow_index_addr_u8_casts(func: &mut IrFunction) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue649_propagates_static_addrs_through_if_temp_local_for_diamond_fusion() {
+        let u8t = IrType::Int(IntType::U8);
+        let ref_u8 = IrType::Ref {
+            mutable: false,
+            inner: Box::new(u8t.clone()),
+        };
+        // Models:
+        //   let a: &u8 = if flag { &G[0] } else { &G[1] };
+        //   let px: u8 = if flag { 153u8 } else { 200u8 };
+        //   *a +% px
+        // where `a` is accessed via `AddrLocal(slot 2) + LoadPtr` after copying from `if` temp `slot 1`.
+        let mut func = IrFunction {
+            id: 0,
+            name: "select_ref_and_u8".into(),
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "flag".into(),
+                    ty: IrType::Bool,
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "if_tmp".into(),
+                    ty: ref_u8.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "a".into(),
+                    ty: ref_u8.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 3,
+                    name: "px_tmp".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: IrType::Bool,
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 1, global: 0 },
+                        IrInst::FieldAddr {
+                            dst: 2,
+                            base: 1,
+                            byte_offset: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 2,
+                            ty: ref_u8.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 3, global: 0 },
+                        IrInst::FieldAddr {
+                            dst: 4,
+                            base: 3,
+                            byte_offset: 1,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 4,
+                            ty: ref_u8.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 5,
+                            slot: 1,
+                            ty: ref_u8.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 5,
+                            ty: ref_u8.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 6,
+                            slot: 0,
+                            ty: IrType::Bool,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 4,
+                        else_bb: 5,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 7,
+                            ty: u8t.clone(),
+                            val: 153,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 3,
+                            val: 7,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(6),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 8,
+                            ty: u8t.clone(),
+                            val: 200,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 3,
+                            val: 8,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(6),
+                },
+                BasicBlock {
+                    id: 6,
+                    insts: vec![
+                        IrInst::AddrLocal { dst: 9, slot: 2 },
+                        IrInst::LoadPtr {
+                            dst: 10,
+                            addr: 9,
+                            ty: ref_u8,
+                            volatile: false,
+                        },
+                        IrInst::LoadPtr {
+                            dst: 11,
+                            addr: 10,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 12,
+                            slot: 3,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 13,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t,
+                            lhs: 11,
+                            rhs: 12,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(13)),
+                },
+            ],
+            next_val: 14,
+        };
+        assert!(lower_non_escaping_scalar_addr_locals(&mut func));
+        assert!(
+            !func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, IrInst::AddrLocal { .. })),
+            "AddrLocal on static-ref local `a` must lower to LoadLocal"
+        );
+        optimize_function_ssa_with_config(&mut func, &OptConfig::z80());
+        let branch_count = func
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Terminator::Branch { .. }))
+            .count();
+        assert_eq!(
+            branch_count, 1,
+            "issue #649: ref select and u8 select on same bool must fuse to 1 branch"
+        );
+    }
 }
