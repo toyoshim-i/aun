@@ -620,3 +620,61 @@ osc_run16__bb2:
         "issue #615 soundness: live-out r0 must not be clobbered:\n{out_live}"
     );
 }
+
+#[test]
+fn issue635_remat_extends_src_liveness_blocking_scratch_promotion_clobber() {
+    // Exact back-edge pattern from `render_voice_mix` (#635):
+    // Pair 1 (`[r9, #220]`): `add r3, r12, #1` rematerialized at `ldr r0, [r9, #220]`,
+    // extending `r12` (loop counter `n`) live across Pair 2 (`[r9, #216]`).
+    // Pass 2 must recompute liveness after remat so Pair 2 cannot pick `r12` and clobber `n`.
+    let asm = "// fn render_voice_mix [ret: none] [r9_vals: 149..246]
+__mix:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__mix__bb40:
+    movs r12, #0
+    ldr r1, [r9, #176]
+    cmp r12, r1
+    bhs __mix__bb3
+__mix__bb34:
+    ldr r1, [r9, #212]
+    ldrsh r3, [r1, r12, lsl #1]
+    str r3, [r4, #0]
+    add r3, r12, #1
+    ldr r1, [r9, #204]
+    add r2, r11, r1
+    ldr r1, [r9, #196]
+    str r3, [r9, #220]
+    add r3, r5, r1
+    ldr r1, [r9, #200]
+    str r2, [r9, #216]
+    add r2, r8, r1
+    add r0, r10, r7
+    str r0, [r9, #168]
+    mov r5, r3
+    mov r8, r2
+    ldr r0, [r9, #168]
+    mov r10, r0
+    ldr r0, [r9, #216]
+    mov r11, r0
+    ldr r0, [r9, #220]
+    mov r12, r0
+    add r4, r4, #4
+    ldr r1, [r9, #176]
+    cmp r12, r1
+    blo __mix__bb34
+__mix__bb3:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        !out.contains("mov r12, r2")
+            && !out.contains("add r12, r11, r1")
+            && !out.contains("mov r0, r12"),
+        "issue #635: r12 (loop counter n) must NOT be clobbered before `add r0, r12, #1`:\n{out}"
+    );
+    // And verify r12 is still incremented cleanly from its original value.
+    assert!(
+        out.contains("add r0, r12, #1") || out.contains("add r12, r12, #1"),
+        "issue #635: expected loop counter r12 increment preserved:\n{out}"
+    );
+}

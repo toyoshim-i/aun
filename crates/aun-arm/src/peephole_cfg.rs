@@ -2029,7 +2029,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
 
     // Pass 2 (#388 item 2 & #399): rematerialize pure 1-insn ALU spills or promote BB-local
     // private `[r9, #off]` spill+reload pairs into a free scratch register.
-    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let (mut live_before, mut live_after) = compute_fn_liveness(lines, fn_start, fn_end);
     if let Some((v_lo, v_hi)) = parse_r9_vals_range(&lines[fn_start])
         && v_lo < v_hi
     {
@@ -2046,7 +2046,8 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
         let mut matched_refs: HashMap<u32, usize> = HashMap::new();
         let mut i = fn_start;
         while i < fn_end {
-            if let Some(("str", rsrc, soff)) = parse_r9_word_mem(&lines[i])
+            if !in_asm[i]
+                && let Some(("str", rsrc, soff)) = parse_r9_word_mem(&lines[i])
                 && soff >= v_lo
                 && soff < v_hi
             {
@@ -2054,6 +2055,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let mut load_hit: Option<(usize, String)> = None;
                 let mut j = i + 1;
                 while j < fn_end {
+                    if in_asm[j] {
+                        break;
+                    }
                     let tj = lines[j].trim();
                     if tj.is_empty() || tj.starts_with("//") {
                         j += 1;
@@ -2093,12 +2097,11 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
             }
             i += 1;
         }
-        // Ranges already promoted into a scratch register: `live_before`/`live_after` do not
-        // know about those new live ranges, so record `(start, end, reg_mask)` and forbid
-        // overlapping promotions from reusing the same scratch register (#615).
-        let mut promoted: Vec<(usize, usize, u16)> = Vec::new();
         for (si, li, rsrc, rdst, soff) in pairs {
-            if matched_refs.get(&soff) != slot_refs.get(&soff) {
+            if matched_refs.get(&soff) != slot_refs.get(&soff)
+                || lines[si].is_empty()
+                || lines[li].is_empty()
+            {
                 continue;
             }
             let s_off = si - fn_start;
@@ -2113,6 +2116,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let mut di = si;
                 while di > fn_start {
                     di -= 1;
+                    if in_asm[di] {
+                        break;
+                    }
                     let dt = lines[di].trim();
                     if dt.is_empty() || dt.starts_with("//") {
                         continue;
@@ -2176,6 +2182,9 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 }
             }
             if remat_done {
+                // Recompute CFG liveness so later interleaved pairs see the extended live
+                // range of the rematerialized source register `dp[1]` (#635).
+                (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
                 continue;
             }
 
@@ -2184,33 +2193,23 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 let (u, d) = insn_use_def(line, false);
                 mid_touched |= u | d;
             }
-            let mut overlap_used = 0u16;
-            for &(ps, pl, pm) in &promoted {
-                if si <= pl && ps <= li {
-                    overlap_used |= pm;
-                }
-            }
             let free_cand = ["r1", "r12", "r2", "r3", "r0"].into_iter().find(|&r| {
                 let m = reg_mask(r);
-                ((mid_touched | overlap_used) & m) == 0
+                (mid_touched & m) == 0
                     && (live_before[s_off] & m) == 0
                     && (r == rdst || (live_after[l_off] & m) == 0)
             });
             if let Some(rfree) = free_cand {
-                let rfree_m = reg_mask(rfree);
                 lines[si] = format!("    mov {rfree}, {rsrc}");
                 if rfree == rdst {
                     lines[li].clear();
-                    promoted.push((si, li, rfree_m));
                 } else {
                     // #615: If the immediately following instruction is a register ALU/MAC op
                     // consuming `rdst` and `rdst` is dead afterwards (or redefined by it),
                     // forward `rfree` directly and elide `mov rdst, rfree`.
                     let mut forwarded = false;
                     if li + 1 < fn_end
-                        && !promoted
-                            .iter()
-                            .any(|&(ps, pl, pm)| (pm & rfree_m) != 0 && si <= pl && ps <= li + 1)
+                        && !in_asm[li + 1]
                         && let Some((nmn, nops)) = split_insn(&lines[li + 1])
                         && matches!(
                             nmn,
@@ -2239,14 +2238,14 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                         let new_rhs = replace_reg_token(nrhs, &rdst, rfree);
                         lines[li + 1] = format!("    {nmn} {},{new_rhs}", ndst.trim());
                         lines[li].clear();
-                        promoted.push((si, li + 1, rfree_m));
                         forwarded = true;
                     }
                     if !forwarded {
                         lines[li] = format!("    mov {rdst}, {rfree}");
-                        promoted.push((si, li, rfree_m));
                     }
                 }
+                // Recompute CFG liveness so overlapping promotions/remats see `rfree` live (#615, #635).
+                (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
             }
         }
     }
