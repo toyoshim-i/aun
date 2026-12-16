@@ -913,20 +913,22 @@ impl<'a> EmitCtx<'a> {
                         }
                     };
                     let mut regs: Vec<&str> = Vec::new();
-                    match psz(0) {
-                        Some(1) => regs.push("a"),
-                        Some(2) => regs.extend(["h", "l"]),
-                        Some(4) => regs.extend(["h", "l", "d", "e"]),
-                        _ => {}
+                    if ix_reg_slot != Some(0) && skip_fast_idx_slot != Some(0) {
+                        match psz(0) {
+                            Some(1) => regs.push("a"),
+                            Some(2) => regs.extend(["h", "l"]),
+                            Some(4) => regs.extend(["h", "l", "d", "e"]),
+                            _ => {}
+                        }
                     }
-                    if reg_p1 {
+                    if reg_p1 && ix_reg_slot != Some(1) && skip_fast_idx_slot != Some(1) {
                         match psz(1) {
                             Some(1) => regs.push("e"),
                             Some(_) => regs.extend(["d", "e"]),
                             None => {}
                         }
                     }
-                    if reg_p2 {
+                    if reg_p2 && ix_reg_slot != Some(2) && skip_fast_idx_slot != Some(2) {
                         match psz(2) {
                             Some(1) => regs.push("c"),
                             Some(_) => regs.extend(["b", "c"]),

@@ -1621,9 +1621,11 @@ fn z80_e2e_issue150_leaf_helpers_entry_params_osr_and_bcd_unroll() {
         "put_2d should unroll bcd<2>.digits_msd_padded() without loop branches:\n{put_2d_body}"
     );
 
-    // 3. fill_box: all 5 register params stored straight into FillOp (exact 5 stores, no param spills)
+    // 3. fill_box: all 5 register params stored straight into FillOp (exact 5 stores, no param spills;
+    //    either direct `ld (__aun_ram + k), r` or HL-walked `ld (hl), r`).
     let fill_box_body = fn_body("fill_box");
-    let store_count = fill_box_body.matches("ld (__aun_ram").count();
+    let store_count =
+        fill_box_body.matches("ld (__aun_ram").count() + fill_box_body.matches("ld (hl), ").count();
     assert_eq!(
         store_count, 5,
         "fill_box should store 5 reg params straight into FillOp (got {store_count} stores):\n{fill_box_body}"

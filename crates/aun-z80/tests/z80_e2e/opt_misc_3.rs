@@ -1753,3 +1753,154 @@ pub fn main() -> i16 {
     // d = wrap_skip_zero(255) = e0.ax + e1.ax = 1 + 10 = 11
     assert_eq!(cpu.hl() as i16, 547 + 378 + 315 + 11);
 }
+
+/// Issue #644: contiguous `IY -> IX` struct field copies (`>= 6` bytes in speed mode) must
+/// coalesce into `push iy; pop hl; push ix; pop de; [inc/add]; [push bc]; ld bc, N; ldir; [pop bc]`,
+/// including right before a `ptr_in_ix` call like `_sync_ball_px(b)`.
+#[test]
+fn z80_e2e_issue644_coalesce_iy_to_ix_struct_field_copies_into_ldir() {
+    let src = r#"
+struct CarryBall {
+    x: i16,
+    y: i16,
+    vx: i16,
+    vy: i16,
+}
+
+struct Ball {
+    active: bool,
+    x: i16,
+    y: i16,
+    vx: i16,
+    vy: i16,
+    in_shooter: bool,
+}
+
+struct State {
+    balls: [Ball; 3],
+}
+
+struct BigSrc {
+    pad0: i16,
+    pad1: i16,
+    pad2: i16,
+    tag: u8,
+    a: i16,
+    b: i16,
+    tail: u8,
+}
+
+struct BigDst {
+    pad0: i16,
+    pad1: i16,
+    pad2: i16,
+    pad3: i16,
+    tag: u8,
+    a: i16,
+    b: i16,
+    tail: u8,
+}
+
+const CARRY_BALLS: [CarryBall; 3] = [
+    CarryBall { x: 100, y: 200, vx: 3, vy: -4 },
+    CarryBall { x: 110, y: 210, vx: -5, vy: 6 },
+    CarryBall { x: 120, y: 220, vx: 7, vy: -8 },
+];
+
+static mut G_STATE: State = State {
+    balls: [
+        Ball { active: false, x: 0, y: 0, vx: 0, vy: 0, in_shooter: true },
+        Ball { active: false, x: 0, y: 0, vx: 0, vy: 0, in_shooter: true },
+        Ball { active: false, x: 0, y: 0, vx: 0, vy: 0, in_shooter: true },
+    ],
+};
+
+#[inline(never)]
+fn sync_ball_px(b: &mut Ball) {
+    b.x = b.x +% 1i16;
+}
+
+#[inline(never)]
+pub fn restore_carry(nballs: u8) {
+    for bi in 0u8..nballs {
+        let c: &CarryBall = &CARRY_BALLS[bi as! u8 in 0..=2];
+        let b: &mut Ball = &mut G_STATE.balls[bi as! u8 in 0..=2];
+        b.active = true;
+        b.x = c.x;
+        b.y = c.y;
+        b.vx = c.vx;
+        b.vy = c.vy;
+        b.in_shooter = false;
+        sync_ball_px(b);
+    }
+}
+
+#[inline(never)]
+fn copy_offset_fields(dst: &mut BigDst, src: &BigSrc) {
+    dst.tag = src.tag;
+    dst.a = src.a;
+    dst.b = src.b;
+    dst.tail = src.tail;
+}
+
+pub fn main() -> i16 {
+    restore_carry(3u8);
+    let src = BigSrc { pad0: 0, pad1: 0, pad2: 0, tag: 7u8, a: 300, b: -50, tail: 9u8 };
+    let mut dst = BigDst { pad0: 1, pad1: 2, pad2: 3, pad3: 4, tag: 0u8, a: 0, b: 0, tail: 0u8 };
+    copy_offset_fields(&mut dst, &src);
+    let balls_sum = G_STATE.balls[0].x
+        +% G_STATE.balls[0].y
+        +% G_STATE.balls[0].vx
+        +% G_STATE.balls[0].vy
+        +% G_STATE.balls[1].x
+        +% G_STATE.balls[1].y
+        +% G_STATE.balls[1].vx
+        +% G_STATE.balls[1].vy
+        +% G_STATE.balls[2].x
+        +% G_STATE.balls[2].y
+        +% G_STATE.balls[2].vx
+        +% G_STATE.balls[2].vy;
+    let big_sum = (dst.tag as i16) +% dst.a +% dst.b +% (dst.tail as i16);
+    balls_sum +% big_sum
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #644");
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue644", &prog, CompileOptions::release())
+        .expect("sdasz80 #644");
+    let restore_start = asm.find("restore_carry:\n").expect("restore_carry label");
+    let restore_rest = &asm[restore_start..];
+    let restore_end = restore_rest.find("\n\n").unwrap_or(restore_rest.len());
+    let restore_asm = &restore_rest[..restore_end];
+    assert!(
+        restore_asm.contains("push iy")
+            && restore_asm.contains("pop hl")
+            && restore_asm.contains("push ix")
+            && restore_asm.contains("pop de")
+            && restore_asm.contains("inc de")
+            && restore_asm.contains("ld bc, #0x0008")
+            && restore_asm.contains("ldir")
+            && !restore_asm.contains("ld l, 0(iy)")
+            && !restore_asm.contains("ld 1(ix), l"),
+        "issue #644: restore_carry must coalesce 8-byte IY->IX field copies into ldir:\n{restore_asm}"
+    );
+
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin #644");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    // balls_sum = (101 + 200 + 3 - 4) + (111 + 210 - 5 + 6) + (121 + 220 + 7 - 8)
+    //           = 300 + 322 + 340 = 962
+    // big_sum   = 7 + 300 - 50 + 9 = 266
+    assert_eq!(cpu.hl() as i16, 962 + 266);
+}
