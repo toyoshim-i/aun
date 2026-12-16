@@ -654,6 +654,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     };
     let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
     let scheduled = crate::schedule::schedule_cortex_m33_loops(&post);
+    let scheduled = crate::peephole_dsp::dual_mul::fuse(&scheduled);
     crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&scheduled, &inline_asm_blocks)
 }
 

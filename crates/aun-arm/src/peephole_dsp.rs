@@ -9,6 +9,9 @@
 //! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass scoped to Cortex-M33 DSP instruction
 //! fusions; put target-independent optimizations in `aun-ir`.
 
+#[path = "dual_mul.rs"]
+pub(crate) mod dual_mul;
+
 fn is_arm_reg(s: &str) -> bool {
     matches!(
         s.trim(),

@@ -429,6 +429,7 @@ where
         for func in &mut prog.functions {
             if arch == TargetArch::Arm {
                 crate::schedule::sink_product_chains(func);
+                crate::cubic::share_differences(func);
             } else {
                 crate::loop_shadow::split(func);
                 crate::schedule::fold_sign_decrements(func);

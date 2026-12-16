@@ -522,6 +522,14 @@ fn encode_inst(
                 emit_mod_imm_dp(&mut out, hw1, rn, rd, imm12);
             }
         }
+        "SXTB16" => {
+            if ops.len() != 2 {
+                return Err("SXTB16 expects two registers".into());
+            }
+            let rd = parse_reg(o0).ok_or("SXTB16 expects Rd")?;
+            let rm = parse_reg(o1).ok_or("SXTB16 expects Rm")?;
+            emit_t32(&mut out, 0xFA2F, 0xF080 | (rd << 8) | rm);
+        }
         "SXTB" | "SXTH" | "UXTB" | "UXTH" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rm = parse_reg(o1).ok_or_else(|| format!("{base} expects Rm, got `{o1}`"))?;
@@ -739,11 +747,19 @@ fn encode_inst(
             } | rn;
             emit_t32(&mut out, hw1, (rdlo << 12) | (rdhi << 8) | rm);
         }
-        "SMLAD" => {
-            let rd = parse_reg(o0).ok_or_else(|| format!("SMLAD expects Rd, got `{o0}`"))?;
-            let rn = parse_reg(o1).ok_or_else(|| format!("SMLAD expects Rn, got `{o1}`"))?;
-            let rm = parse_reg(o2).ok_or_else(|| format!("SMLAD expects Rm, got `{o2}`"))?;
-            let ra = parse_reg(o3).ok_or_else(|| format!("SMLAD expects Ra, got `{o3}`"))?;
+        "SMUAD" | "SMLAD" => {
+            let arity = if base == "SMUAD" { 3 } else { 4 };
+            if ops.len() != arity {
+                return Err(format!("{base} expects {arity} registers"));
+            }
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let ra = if base == "SMUAD" {
+                15
+            } else {
+                parse_reg(o3).ok_or_else(|| format!("{base} expects Ra, got `{o3}`"))?
+            };
             emit_t32(&mut out, 0xFB20 | rn, (ra << 12) | (rd << 8) | rm);
         }
         "SMULWB" | "SMULWT" => {

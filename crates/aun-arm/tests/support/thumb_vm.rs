@@ -788,6 +788,14 @@ impl ThumbVm {
             let rm = (hw2 & 0xF) as usize;
             let ra = ((hw2 >> 12) & 0xF) as usize;
             match (hw1 & 0xFFF0, hw2 & 0x00F0) {
+                (0xFB20, 0) => {
+                    let x = self.r[rn] as i32;
+                    let y = self.r[rm] as i32;
+                    let low = (x as i16 as i32) * (y as i16 as i32);
+                    let high = (x >> 16) * (y >> 16);
+                    let acc = if ra == 15 { 0 } else { self.r[ra] };
+                    self.r[rd] = acc.wrapping_add(low.wrapping_add(high) as u32);
+                }
                 (0xFB00, 0x0000) => {
                     self.r[rd] = self.r[rn].wrapping_mul(self.r[rm]);
                 }
@@ -870,7 +878,7 @@ impl ThumbVm {
             return None;
         }
         // T32 SXTH (0xFA0F) / UXTH (0xFA1F) / SXTB (0xFA4F) / UXTB (0xFA5F)
-        if matches!(hw1, 0xFA0F | 0xFA1F | 0xFA4F | 0xFA5F) && (hw2 & 0xF0C0) == 0xF080 {
+        if matches!(hw1, 0xFA0F | 0xFA1F | 0xFA2F | 0xFA4F | 0xFA5F) && (hw2 & 0xF0C0) == 0xF080 {
             let rd = ((hw2 >> 8) & 0xF) as usize;
             let rm = (hw2 & 0xF) as usize;
             let rot = (((hw2 >> 4) & 3) * 8) as u32;
@@ -878,6 +886,7 @@ impl ThumbVm {
             self.r[rd] = match hw1 {
                 0xFA0F => (v as i16) as i32 as u32,
                 0xFA1F => v & 0xFFFF,
+                0xFA2F => ((v as i8 as i16 as u16) as u32) | (((v >> 16) as i8 as u32) << 16),
                 0xFA4F => (v as i8) as i32 as u32,
                 _ => v & 0xFF,
             };

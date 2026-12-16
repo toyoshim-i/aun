@@ -6,6 +6,7 @@ pub mod cfg;
 pub mod checks;
 pub mod cluster_osr;
 pub mod cost_model;
+mod cubic;
 pub mod finite;
 
 pub use cost_model::{DefaultCostModel, TargetCostModel};
