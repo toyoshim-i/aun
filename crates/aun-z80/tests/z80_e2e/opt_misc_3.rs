@@ -1523,3 +1523,102 @@ pub fn main() {
     assert_eq!(cpu.ram[0xC120], 32, "OUT_R0 should be (14 + 18) as u8");
     assert_eq!(cpu.ram[0xC121], 0x77, "OUT_R1 should be BALL.flag");
 }
+
+#[test]
+fn z80_e2e_issue642_direct_loads_and_stores_for_extern_asm_statics() {
+    let ext_s = "\
+    .area _DATA
+    .globl _ext_x
+    .globl _ext_b
+    .globl _ext_pair
+_ext_x::
+    .ds 2
+_ext_b::
+    .ds 1
+_ext_pair::
+    .ds 4
+";
+    let src = r#"
+struct Pair {
+    lo: i16,
+    hi: i16,
+}
+
+#[no_callback]
+extern "asm" {
+    static mut _ext_x: i16;
+    static mut _ext_b: u8;
+    static mut _ext_pair: Pair;
+}
+
+#[inline(never)]
+pub fn read_ext16() -> i16 {
+    _ext_x +% 1i16
+}
+
+#[inline(never)]
+pub fn write_ext16(v: i16) {
+    _ext_x = v;
+}
+
+#[inline(never)]
+pub fn read_ext8() -> u8 {
+    _ext_b +% 3u8
+}
+
+#[inline(never)]
+pub fn write_ext8(v: u8) {
+    _ext_b = v;
+}
+
+#[inline(never)]
+pub fn read_ext_pair_hi() -> i16 {
+    _ext_pair.hi
+}
+
+pub fn main() -> i16 {
+    write_ext16(1000i16);
+    write_ext8(40u8);
+    _ext_pair.lo = 10i16;
+    _ext_pair.hi = 250i16;
+    read_ext16() +% (read_ext8() as i16) +% read_ext_pair_hi()
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #642");
+    let (sdas, _, _) = aun_z80::compile_z80_sdasz80("issue642", &prog, CompileOptions::release())
+        .expect("sdasz80 #642");
+    assert!(
+        sdas.contains("ld hl, (_ext_x)") && !sdas.contains("ld hl, #_ext_x"),
+        "issue #642: sdasz80 must use direct `ld hl, (_ext_x)`:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("ld (_ext_x), hl"),
+        "issue #642: sdasz80 must use direct `ld (_ext_x), hl`:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("ld a, (_ext_b)") && sdas.contains("ld (_ext_b), a"),
+        "issue #642: sdasz80 must use direct 8-bit `ld a, (_ext_b)` / `ld (_ext_b), a`:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("ld hl, (_ext_pair + 2)"),
+        "issue #642: sdasz80 must use direct offset load `ld hl, (_ext_pair + 2)`:\n{sdas}"
+    );
+
+    // Binary link + Z80 VM execution verification.
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[ext_s],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin link #642");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.hl() as i16, 1001 + 43 + 250);
+}
