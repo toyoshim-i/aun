@@ -571,3 +571,114 @@ fn arm_e2e_issue634_delay_line_loop_zero_r9_spills_and_exact_vm_results() {
         );
     }
 }
+
+/// Issue #645: `emit_select` / `emit_select_cmp` inside an active `SharedPtrPlan` cluster
+/// must never select a `cluster_pin_mask` register (`r3`/`r2`) as a scratch register and
+/// clobber the shared base pointer before a later clustered store (`RAMP_R[i] = r`).
+#[test]
+fn arm_e2e_issue645_select_preserves_cluster_pinned_base_reg() {
+    let src = r#"
+target issue645 : arm(cortex_m33) {
+    space XipFlash : code @ 0x10000000..0x100FFFFF;
+    space Sram     : ram  @ 0x20000000..0x2007FFFF;
+}
+
+static mut RAMP_V:  [u32; 64] @ 0x20010000;
+static mut RAMP_R:  [u32; 64] @ 0x20010240;
+static mut RAMP_DR: [u32; 64] @ 0x20010340;
+static mut RAMP_DQ: [u16; 64] @ 0x20010440;
+static mut RAMP_NEG:[u8; 64]  @ 0x200104C0;
+static mut OUT_SUM: u32       @ 0x20010500;
+
+#[inline(always)]
+fn ramp_step(i: u8, total: u32) -> i32 {
+    let idx: u32 = i as u32;
+    let mut r: u32 = RAMP_R[idx] +% RAMP_DR[idx];
+    let mut dq: u32 = RAMP_DQ[idx] as u32;
+    if r >= total {
+        r = r -% total;
+        dq = dq +% 1u32;
+    }
+    RAMP_R[idx] = r;
+    let delta: i32 = if RAMP_NEG[idx] != 0u8 {
+        0i32 -% (dq as i32)
+    } else {
+        dq as i32
+    };
+    RAMP_V[idx] = RAMP_V[idx] +% (delta as u32);
+    delta
+}
+
+#[inline(never)]
+fn step_all(total: u32) -> u32 {
+    let mut acc: u32 = 0u32;
+    for i in 0u8..8u8 {
+        let d: i32 = ramp_step(i, total);
+        acc = acc +% (d as u32) +% RAMP_V[i as u32];
+    }
+    acc
+}
+
+pub fn main() {
+    for i in 0u8..8u8 {
+        let idx: u32 = i as u32;
+        RAMP_V[idx] = (idx +% 1u32) *% 10u32;
+        RAMP_R[idx] = idx *% 30u32;
+        RAMP_DR[idx] = 50u32 +% idx *% 7u32;
+        RAMP_DQ[idx] = (idx as u16) +% 2u16;
+        RAMP_NEG[idx] = i & 1u8;
+    }
+    let s1: u32 = step_all(100u32);
+    let s2: u32 = step_all(100u32);
+    OUT_SUM = s1 +% s2;
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #645");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #645");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let mut rv = [0u32; 8];
+    let mut rr = [0u32; 8];
+    let mut rdr = [0u32; 8];
+    let mut rdq = [0u16; 8];
+    let mut rneg = [0u8; 8];
+    for i in 0..8usize {
+        rv[i] = ((i + 1) * 10) as u32;
+        rr[i] = (i * 30) as u32;
+        rdr[i] = (50 + i * 7) as u32;
+        rdq[i] = (i + 2) as u16;
+        rneg[i] = (i & 1) as u8;
+    }
+    let mut total_acc = 0u32;
+    for _ in 0..2 {
+        let mut acc = 0u32;
+        for i in 0..8usize {
+            let mut r = rr[i].wrapping_add(rdr[i]);
+            let mut dq = rdq[i] as u32;
+            if r >= 100 {
+                r = r.wrapping_sub(100);
+                dq = dq.wrapping_add(1);
+            }
+            rr[i] = r;
+            let delta = if rneg[i] != 0 {
+                0i32.wrapping_sub(dq as i32)
+            } else {
+                dq as i32
+            };
+            rv[i] = rv[i].wrapping_add(delta as u32);
+            acc = acc.wrapping_add(delta as u32).wrapping_add(rv[i]);
+        }
+        total_acc = total_acc.wrapping_add(acc);
+    }
+    assert_eq!(vm.read32(0x2001_0500), total_acc);
+    for (i, &exp_r) in rr.iter().enumerate() {
+        assert_eq!(
+            vm.read32(0x2001_0240 + (i as u32) * 4),
+            exp_r,
+            "RAMP_R[{i}]"
+        );
+    }
+}

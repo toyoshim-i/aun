@@ -1091,13 +1091,9 @@ impl<'a> Codegen<'a> {
                     }
                     let b_sz = self.val_size(fid, le.base);
                     let idx_sz = self.val_size(fid, le.index);
-                    let mut base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
-                    if base_r == "r2" {
-                        let _ = writeln!(self.asm, "    mov r1, r2");
-                        base_r = "r1";
-                    }
-                    self.evict_reg_if_live(fid, ARM_R2_IDX, Some(le.index));
-                    let idx_r = self.read_val_reg("r2", fid, le.index, idx_sz, false);
+                    let base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
+                    let idx_scr = self.pick_unpinned_scratch(fid, le.index, &[base_r]);
+                    let idx_r = self.read_val_reg(idx_scr, fid, le.index, idx_sz, false);
                     let dst_t = self.alloc_dst_reg(le.dst, le.dst_sz, "r0");
                     let dr = dst_t.reg;
                     let mn = if le.signed { "ldrsh" } else { "ldrh" };
@@ -1318,14 +1314,7 @@ impl<'a> Codegen<'a> {
                         let idx_sz = self.val_size(fid, index);
                         let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
                         let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
-                        let idx_scratch = if val_r != "r0" {
-                            "r0"
-                        } else if base_r != "r1" {
-                            "r1"
-                        } else {
-                            self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
-                            "r2"
-                        };
+                        let idx_scratch = self.pick_unpinned_scratch(fid, index, &[val_r, base_r]);
                         let idx_r = self.read_val_reg(idx_scratch, fid, index, idx_sz, false);
                         let mn = match sz {
                             1 => "strb",
