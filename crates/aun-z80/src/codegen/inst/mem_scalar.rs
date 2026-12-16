@@ -11,6 +11,23 @@ use aun_ir::*;
 use super::*;
 
 impl<'a> EmitCtx<'a> {
+    fn load_port_c(&mut self, port: ValueId, bb: usize, idx: usize) {
+        // OUT preserves C. Reuse the selector only within this basic block.
+        if idx > 0
+            && matches!(self.func.blocks[bb].insts[idx-1], IrInst::PortOut { port: p, .. } if p == port)
+        {
+            return;
+        }
+        if let Some(reg) = self.val_in_reg.get(&port) {
+            if reg.reg8_name() != "c" {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::arg(&reg.reg8_name())).unwrap();
+            }
+        } else {
+            self.emit_load_a_from(port);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+        }
+    }
+
     pub(super) fn emit_inst_mem_scalar(
         &mut self,
         bb_idx: usize,
@@ -130,6 +147,7 @@ impl<'a> EmitCtx<'a> {
                     && matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
                     && slice_val_only_uses_ptr(self.func, *dst);
                 let eff_sz = if slice_ptr_only { 2 } else { sz };
+                let mut end_volatile = *volatile;
                 if *volatile {
                     self.asm
                         .emit_region(crate::lir::LirRegion::VolatileBegin)
@@ -285,6 +303,14 @@ impl<'a> EmitCtx<'a> {
                         2 => {
                             self.clear_hl_tracking();
                             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&f_mem)).unwrap();
+                            // The spill is ordinary compiler storage. End the
+                            // volatile access before saving the loaded word.
+                            if *volatile {
+                                self.asm
+                                    .emit_region(crate::lir::LirRegion::VolatileEnd)
+                                    .unwrap();
+                                end_volatile = false;
+                            }
                             self.emit_store_dst_hl(*dst);
                         }
                         4 if slice_ptr_only => {
@@ -315,6 +341,14 @@ impl<'a> EmitCtx<'a> {
                         2 => {
                             self.clear_hl_tracking();
                             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), sym_mem(0)).unwrap();
+                            // The spill is ordinary compiler storage. End the
+                            // volatile access before saving the loaded word.
+                            if *volatile {
+                                self.asm
+                                    .emit_region(crate::lir::LirRegion::VolatileEnd)
+                                    .unwrap();
+                                end_volatile = false;
+                            }
                             self.emit_store_dst_hl(*dst);
                         }
                         4 if slice_ptr_only => {
@@ -623,7 +657,7 @@ impl<'a> EmitCtx<'a> {
                         _ => {}
                     }
                 }
-                if *volatile {
+                if end_volatile {
                     self.asm
                         .emit_region(crate::lir::LirRegion::VolatileEnd)
                         .unwrap();
@@ -2164,11 +2198,33 @@ impl<'a> EmitCtx<'a> {
                     )
                     .unwrap();
                 } else {
-                    let pa_mem = self.fmt_val_mem(*port);
-                    let va_mem = self.fmt_val_mem(*val);
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&pa_mem)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&va_mem)).unwrap();
+                    // Dynamic I/O reserves BC. In the A/C cycle save C
+                    // in B before moving the incoming port from A to C.
+                    let value_in_c = self
+                        .val_in_reg
+                        .get(val)
+                        .is_some_and(|r| r.reg8_name() == "c");
+                    if self.entry_a_val == Some(*port) && value_in_c && port != val {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::C)).unwrap();
+                        self.emit_load_a_from(*port);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                    } else if port == val {
+                        self.emit_load_a_from(*port);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                    } else if value_in_c || self.entry_a_val == Some(*val) {
+                        self.emit_load_a_from(*val);
+                        if self.val_in_reg.contains_key(port) {
+                            self.load_port_c(*port, bb_idx, inst_idx);
+                        } else {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                            self.load_port_c(*port, bb_idx, inst_idx);
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                        }
+                    } else {
+                        self.load_port_c(*port, bb_idx, inst_idx);
+                        self.emit_load_a_from(*val);
+                    }
                     emit_inst!(self.asm, Out, b::mem(b::r8(Reg8::C)), b::r8(Reg8::A)).unwrap();
                 }
             }
@@ -2182,9 +2238,7 @@ impl<'a> EmitCtx<'a> {
                     )
                     .unwrap();
                 } else {
-                    let pa_mem = self.fmt_val_mem(*port);
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&pa_mem)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                    self.load_port_c(*port, bb_idx, inst_idx);
                     emit_inst!(self.asm, In, b::r8(Reg8::A), b::mem(b::r8(Reg8::C))).unwrap();
                 }
                 self.emit_store_dst_a(*dst);

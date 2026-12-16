@@ -707,9 +707,8 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
         for (b, &(bs, _)) in blk_ranges.iter().enumerate() {
             let mut live = live_out[b].clone();
             for idx in (bs..eff_ends[b]).rev() {
-                if guarded[idx - start] {
-                    continue;
-                }
+                // Guarded instructions still consume spill values. Only inhibit
+                // deletion, not the backward transfer of byte liveness (#665).
                 let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                     continue;
                 };
@@ -723,7 +722,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                     {
                         let w = reg_byte_width(&ops[1]);
                         let any_live = (0..w).any(|off| live.contains(&addr.add(off)));
-                        if !any_live {
+                        if !any_live && !guarded[idx - start] {
                             drop[idx - start] = true;
                             changed = true;
                             let reg = ops[1].to_ascii_lowercase();
@@ -761,6 +760,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                                 && let Some(prev_inst) = (bs..idx)
                                     .rev()
                                     .find(|&pi| !matches!(kinds[pi], RuleKind::EmptyOrComment))
+                                && !guarded[prev_inst - start]
                                 && !drop[prev_inst - start]
                                 && let RuleKind::Inst {
                                     mnemonic: pm,
@@ -896,6 +896,16 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
                 continue;
             }
             if in_guard {
+                // A guarded read may be the last use of a single-block slot.
+                if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                    && mnemonic == "ld"
+                    && ops.len() == 2
+                    && let Some(addr) = memory_address(&ops[1])
+                {
+                    for off in 0..reg_byte_width(&ops[0]) {
+                        live_bytes.insert(addr.add(off));
+                    }
+                }
                 continue;
             }
             match &kinds[idx] {

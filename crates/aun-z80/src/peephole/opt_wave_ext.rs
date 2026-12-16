@@ -204,6 +204,21 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                 Some(LirRegion::VolatileEnd) => in_volatile = false,
                 _ => {}
             }
+            // A standalone region marker emits no machine instruction. Keep
+            // the volatile load intact, removing only its redundant save.
+            if in_volatile
+                && !in_asm
+                && i + 2 < fn_e
+                && matches!(inst_of(&lines[i]), Some(LirInst::Push(Reg16::AF)))
+                && lines[i + 1].annotations.region == Some(LirRegion::VolatileEnd)
+                && matches!(inst_of(&lines[i + 2]), Some(LirInst::Pop(Reg16::AF)))
+            {
+                out.push(lines[i + 1].clone());
+                in_volatile = false;
+                changed = true;
+                i += 3;
+                continue;
+            }
             if in_asm || in_volatile {
                 out.push(lines[i].clone());
                 i += 1;

@@ -2447,3 +2447,49 @@ fn issue424_mixed_width_spill_copy_and_u32_global_add_direct_store() {
         "issue #424.2: expected direct stores right after add/adc:\n{opt_u32}"
     );
 }
+
+#[test]
+fn issue665_volatile_reads_keep_private_and_single_block_spills() {
+    let asm = "__aun_ram = 0xC000
+foo:
+    ld (__aun_ram + 8), a
+    ld (__aun_ram + 10), a
+; @aun:volatile_begin
+    ld hl, (__aun_ram + 4)
+    ld a, (__aun_ram + 10)
+    ld (hl), a
+; @aun:volatile_end
+    ret";
+    let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc020)])]);
+    let sb = HashMap::from([("foo".to_string(), (0xc000, 0xc020))]);
+    let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+    for (out, _) in [
+        eliminate_dead_scratch_stores(&lines, &ranges),
+        eliminate_dead_bb_scratch_stores(&lines, &sb),
+    ] {
+        let got = out.join("\n");
+        assert!(got.contains("ld (__aun_ram + 10), a"), "{got}");
+        assert!(!got.contains("ld (__aun_ram + 8), a"), "{got}");
+    }
+}
+
+#[test]
+fn issue664_remove_only_save_across_volatile_end() {
+    let got = optimize_asm(
+        "foo:
+; @aun:volatile_begin
+    ld hl, (_ticks)
+    ld a, l
+    push af
+; @aun:volatile_end
+    pop af
+    ret",
+    );
+    assert!(
+        got.contains("(_ticks)")
+            && got.contains("volatile_end")
+            && !got.contains("push af")
+            && !got.contains("pop af"),
+        "{got}"
+    );
+}
