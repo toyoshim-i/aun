@@ -2121,3 +2121,108 @@ pub fn main() -> u8 {
     assert_eq!(cpu.a, 100u8);
     assert_eq!(cpu.ix, 0x5A3C, "caller IX must be preserved");
 }
+
+#[test]
+fn z80_e2e_issue650_no_push_iy_pop_ix_after_inlining_struct_helper_in_loop() {
+    let src = r#"
+struct Ball {
+    active: bool,
+    pad1: [u8; 6],
+    vy: i16,
+    y_px: u16,
+    pad2: u8,
+    in_shooter: bool,
+    pad3: [u8; 19],
+    flags: u8,
+    pad4: [u8; 3],
+}
+
+struct GState {
+    balls: [Ball; 3],
+    beam_on: bool,
+}
+
+static mut G_STATE: GState = GState {
+    balls: [
+        Ball { active: false, pad1: [0; 6], vy: 0, y_px: 0, pad2: 0, in_shooter: false, pad3: [0; 19], flags: 0, pad4: [0; 3] },
+        Ball { active: false, pad1: [0; 6], vy: 0, y_px: 0, pad2: 0, in_shooter: false, pad3: [0; 19], flags: 0, pad4: [0; 3] },
+        Ball { active: false, pad1: [0; 6], vy: 0, y_px: 0, pad2: 0, in_shooter: false, pad3: [0; 19], flags: 0, pad4: [0; 3] },
+    ],
+    beam_on: false,
+};
+
+fn s5a_is_play_ball(b: &Ball) -> bool {
+    b.active && !b.in_shooter && (b.flags & 0x80u8) == 0u8
+}
+
+#[inline(never)]
+fn trigger_beam(v: bool) {
+    G_STATE.beam_on = v;
+}
+
+pub fn s5a_step_navel_beam() {
+    let mut has_rising: bool = false;
+    for bi in 0u8..3u8 {
+        let b: &Ball = &G_STATE.balls[bi];
+        if s5a_is_play_ball(b) && b.vy < -269i16 && b.y_px > 195u16 && b.y_px < 365u16 {
+            has_rising = true;
+        }
+    }
+    trigger_beam(has_rising);
+}
+
+pub fn main() -> u8 {
+    G_STATE.balls[0].active = true;
+    G_STATE.balls[0].in_shooter = true;
+    G_STATE.balls[0].vy = -300i16;
+    G_STATE.balls[0].y_px = 250u16;
+    G_STATE.balls[1].active = true;
+    G_STATE.balls[1].in_shooter = false;
+    G_STATE.balls[1].flags = 0u8;
+    G_STATE.balls[1].vy = -300i16;
+    G_STATE.balls[1].y_px = 250u16;
+    G_STATE.balls[2].active = false;
+    s5a_step_navel_beam();
+    let r1: u8 = if G_STATE.beam_on { 1u8 } else { 0u8 };
+    G_STATE.balls[1].flags = 0x80u8;
+    s5a_step_navel_beam();
+    let r2: u8 = if G_STATE.beam_on { 2u8 } else { 0u8 };
+    r1 +% r2
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #650");
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue650", &prog, CompileOptions::release())
+        .expect("sdasz80 #650");
+    let fn_start = asm
+        .find("s5a_step_navel_beam:\n")
+        .expect("s5a_step_navel_beam label");
+    let fn_rest = &asm[fn_start..];
+    let fn_end = fn_rest.find("\n\n").unwrap_or(fn_rest.len());
+    let fn_asm = &fn_rest[..fn_end];
+    assert!(
+        !fn_asm.contains("push iy") && !fn_asm.contains("pop iy"),
+        "issue #650: inlined struct helper must coalesce with loop pointer into one index register without push iy/pop ix:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("ld a, 0(ix)") && fn_asm.contains("ld l, 7(ix)"),
+        "issue #650: both helper and caller field loads must share (ix + d):\n{fn_asm}"
+    );
+
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin #650");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    // First call finds ball[1] rising -> 1; second call has flags=0x80 -> 0; total = 1.
+    assert_eq!(cpu.a, 1u8);
+}

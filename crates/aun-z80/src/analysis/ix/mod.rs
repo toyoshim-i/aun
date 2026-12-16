@@ -732,7 +732,127 @@ pub(super) fn detect_ix_local(
     if cands.is_empty() {
         return None;
     }
-    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // #650: If candidate `alias` is solely written by copying another candidate `root` (e.g.
+    // an inlined `&T` helper parameter inside a loop whose induction pointer is `root`),
+    // credit `alias`'s rank/score to `root` and prefer `root` over `alias`. That lets `root`
+    // win `IX` and `detect_ix_local_alias_slots` absorb `alias` at zero runtime cost instead
+    // of placing `alias` in `IX` and `root` in `IY` with a per-iteration `push iy; pop ix`.
+    let mut alias_of: HashMap<SlotId, SlotId> = HashMap::new();
+    if cands.len() >= 2 {
+        let cand_slots: HashSet<SlotId> = cands.iter().map(|c| c.1).collect();
+        let mut val_root: HashMap<ValueId, SlotId> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && cand_slots.contains(slot)
+                {
+                    val_root.insert(*dst, *slot);
+                }
+            }
+        }
+        loop {
+            let before = val_root.len();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } = inst
+                        && *byte_offset <= 127
+                        && !val_root.contains_key(dst)
+                        && let Some(&rs) = val_root.get(base)
+                    {
+                        val_root.insert(*dst, rs);
+                    }
+                }
+            }
+            if val_root.len() == before {
+                break;
+            }
+        }
+        for &cslot in &cand_slots {
+            let mut single_root: Option<SlotId> = None;
+            let mut ok = true;
+            let mut has_store = false;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::StoreLocal { slot, val, .. } = inst
+                        && *slot == cslot
+                    {
+                        has_store = true;
+                        let Some(&rs) = val_root.get(val) else {
+                            ok = false;
+                            break;
+                        };
+                        if rs == cslot {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(prev) = single_root {
+                            if prev != rs {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            single_root = Some(rs);
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok
+                && has_store
+                && let Some(root) = single_root
+            {
+                alias_of.insert(cslot, root);
+            }
+        }
+        // Resolve transitive alias chains while guarding against cycles.
+        let mut resolved: HashMap<SlotId, SlotId> = HashMap::new();
+        for (&a, &r0) in &alias_of {
+            let mut cur = r0;
+            let mut seen = HashSet::from([a]);
+            while let Some(&nxt) = alias_of.get(&cur) {
+                if !seen.insert(cur) {
+                    cur = a;
+                    break;
+                }
+                cur = nxt;
+            }
+            if cur != a {
+                resolved.insert(a, cur);
+            }
+        }
+        alias_of = resolved;
+        if !alias_of.is_empty() {
+            let mut bonus: HashMap<SlotId, (bool, bool, usize)> = HashMap::new();
+            for &(rank, cslot, _, _) in &cands {
+                if let Some(&root) = alias_of.get(&cslot) {
+                    let entry = bonus.entry(root).or_insert((false, false, 0));
+                    entry.0 |= rank.0;
+                    entry.1 |= rank.1;
+                    entry.2 = entry.2.saturating_add(rank.2);
+                }
+            }
+            for (rank, cslot, _, _) in &mut cands {
+                if let Some(&(f_ix, nz, sc)) = bonus.get(cslot) {
+                    rank.0 |= f_ix;
+                    rank.1 |= nz;
+                    rank.2 = rank.2.saturating_add(sc);
+                }
+            }
+        }
+    }
+    cands.sort_by(|a, b| {
+        let a_root = !alias_of.contains_key(&a.1);
+        let b_root = !alias_of.contains_key(&b.1);
+        (b.0.0, b_root, b.0.1, b.0.2)
+            .cmp(&(a.0.0, a_root, a.0.1, a.0.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let (best_rank, best_slot, best_in_loop, mut merged_entry_addrs) = cands.remove(0);
     let mut extra_slots: Vec<SlotId> = Vec::new();
     if !cands.is_empty() {
