@@ -6,6 +6,124 @@ use crate::regalloc::{RegLoc, RegMask, extern_clobber_mask};
 use aun_ir::*;
 
 impl<'a> EmitCtx<'a> {
+    /// Loads a 2-byte argument into `IX` for an `ExternCall` or `CallIndirect` (`in IX`) without
+    /// clobbering any already-loaded caller argument registers (`A`, `BC`, `DE`, `HL`) (#641).
+    fn emit_load_ix_arg_for_ext_call(&mut self, arg_val: ValueId, ix_arg_parked: bool) {
+        if ix_arg_parked {
+            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+        } else if let Some(&(addr, is_u)) = self.const_addrs.get(&arg_val) {
+            let imm = self.fmt_addr_imm(addr, is_u);
+            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&imm)).unwrap();
+        } else if let Some((sym, off)) = self.rom_addrs.get(&arg_val) {
+            if *off == 0 {
+                emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(sym)).unwrap();
+            } else {
+                emit_inst!(
+                    self.asm,
+                    Ld,
+                    b::r16(Reg16::IX),
+                    b::offset_arg(b::arg(sym), b::arg(off), false)
+                )
+                .unwrap();
+            }
+        } else if let Some(&c) = self.const_vals.get(&arg_val) {
+            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&(c as u16))).unwrap();
+        } else if self.val_in_reg.get(&arg_val) == Some(&RegLoc::BC) {
+            emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+        } else if self.val_in_reg.get(&arg_val) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&arg_val) {
+            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::L),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::H),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
+            )
+            .unwrap();
+            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+        } else if let Some(&disp) = self.ix_addrs.get(&arg_val) {
+            if disp != 0 {
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(
+                    self.asm,
+                    Ld,
+                    b::r16(Reg16::DE),
+                    b::arg(&(disp as i16 as u16))
+                )
+                .unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+            }
+        } else if self.in_inner_ix_region
+            && let Some(&disp) = self.outer_ix_addrs.get(&arg_val)
+            && let Some(sa) = self.outer_ix_spill_addr
+        {
+            let sa_mem = self.fmt_ram_mem(sa);
+            if disp == 0 {
+                emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sa_mem)).unwrap();
+            } else {
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                emit_inst!(
+                    self.asm,
+                    Ld,
+                    b::r16(Reg16::DE),
+                    b::arg(&(disp as i16 as u16))
+                )
+                .unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+            }
+        } else if let Some(&disp) = self.iy_addrs.get(&arg_val) {
+            if disp == 0 {
+                emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+            } else {
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(
+                    self.asm,
+                    Ld,
+                    b::r16(Reg16::DE),
+                    b::arg(&(disp as i16 as u16))
+                )
+                .unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+            }
+        } else {
+            let aa_mem = self.fmt_val_addr_mem(arg_val, 0);
+            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&aa_mem)).unwrap();
+        }
+    }
+
     pub(super) fn emit_inst_call(
         &mut self,
         bb_idx: usize,
@@ -927,6 +1045,26 @@ impl<'a> EmitCtx<'a> {
                 let ext_clob = crate::regalloc::fn_ptr_clobber_mask(&fsig);
                 let need_save_bc = (live_regs.0 & ext_clob.0 & RegMask::BC.0) != 0;
                 let need_save_de = (live_regs.0 & ext_clob.0 & RegMask::DE.0) != 0;
+                let ix_param: Option<(usize, ValueId)> =
+                    args.iter().zip(fsig.params.iter()).enumerate().find_map(
+                        |(i, ((arg_val, _), (pty, reg)))| {
+                            (self.program.type_size(pty) == 2 && reg.eq_ignore_ascii_case("ix"))
+                                .then_some((i, *arg_val))
+                        },
+                    );
+                let ix_param_needs_load =
+                    ix_param.is_some_and(|(_, v)| self.ix_addrs.get(&v) != Some(&0));
+                let sig_body_clobbers_ix = fsig.clobbers.as_ref().is_some_and(|cs| {
+                    cs.iter()
+                        .any(|r| crate::regalloc::parse_reg_mask(r).intersects(RegMask::IX))
+                }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                    crate::regalloc::parse_reg_mask(r).intersects(RegMask::IX)
+                });
+                let need_save_ix = (self.fa.uses_ix() || self.in_inner_ix_region)
+                    && (ix_param_needs_load || sig_body_clobbers_ix);
+                if need_save_ix {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                }
 
                 let mut stack_args: Vec<(ValueId, u16)> = Vec::new();
                 for ((arg_val, _), (pty, reg)) in args.iter().zip(fsig.params.iter()) {
@@ -967,12 +1105,30 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
+                let mut ix_arg_parked = false;
+                if let Some((ix_i, ix_v)) = ix_param
+                    && ix_param_needs_load
+                    && let Some(&vr) = self.val_in_reg.get(&ix_v)
+                    && matches!(vr, RegLoc::BC | RegLoc::DE)
+                    && fsig.params.iter().enumerate().any(|(j, (_, reg))| {
+                        j != ix_i && crate::regalloc::parse_reg_mask(reg).intersects(vr.mask())
+                    })
+                {
+                    let r16 = if vr == RegLoc::BC {
+                        Reg16::BC
+                    } else {
+                        Reg16::DE
+                    };
+                    emit_inst!(self.asm, Push, b::r16(r16)).unwrap();
+                    ix_arg_parked = true;
+                }
+
                 let mut deferred_a: Option<ValueId> = None;
                 let mut deferred_hlde: Option<ValueId> = None;
                 for ((arg_val, _), (pty, reg)) in args.iter().zip(fsig.params.iter()) {
                     let psz = self.program.type_size(pty);
                     let r = reg.to_ascii_lowercase();
-                    if r == "stack" {
+                    if r == "stack" || r == "ix" {
                         continue;
                     }
                     match psz {
@@ -1161,6 +1317,11 @@ impl<'a> EmitCtx<'a> {
                 if let Some(av) = deferred_a {
                     self.emit_load_a_from(av);
                 }
+                if let Some((_, ix_v)) = ix_param
+                    && ix_param_needs_load
+                {
+                    self.emit_load_ix_arg_for_ext_call(ix_v, ix_arg_parked);
+                }
                 if !has_stack_args {
                     if need_save_de {
                         emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
@@ -1254,10 +1415,24 @@ impl<'a> EmitCtx<'a> {
                     self.val_in_reg
                         .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
                 }
+                let ret_is_ix = fsig
+                    .ret
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.eq_ignore_ascii_case("ix"));
+                if ret_is_ix
+                    && let (Some(d), Some((rty, _))) = (dst, &fsig.ret)
+                    && self.program.type_size(rty) == 2
+                {
+                    let da_mem = self.fmt_dst_mem(*d);
+                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::IX)).unwrap();
+                }
+                if need_save_ix {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                }
                 if save_iy {
                     emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
                 }
-                if let (Some(d), Some((rty, rreg))) = (dst, &fsig.ret) {
+                if !ret_is_ix && let (Some(d), Some((rty, rreg))) = (dst, &fsig.ret) {
                     let r = rreg.to_ascii_lowercase();
                     match self.program.type_size(rty) {
                         1 => {
@@ -1424,6 +1599,34 @@ impl<'a> EmitCtx<'a> {
                 let ext_clob = extern_clobber_mask(&self.program.externs[ef_idx]);
                 let need_save_bc = (live_regs.0 & ext_clob.0 & RegMask::BC.0) != 0;
                 let need_save_de = (live_regs.0 & ext_clob.0 & RegMask::DE.0) != 0;
+                let ix_param: Option<(usize, ValueId)> = args
+                    .iter()
+                    .enumerate()
+                    .take(param_count)
+                    .find_map(|(i, &arg_val)| {
+                        let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                        (self.program.type_size(pty) == 2 && reg.eq_ignore_ascii_case("ix"))
+                            .then_some((i, arg_val))
+                    });
+                let ix_param_needs_load =
+                    ix_param.is_some_and(|(_, v)| self.ix_addrs.get(&v) != Some(&0));
+                let ef_body_clobbers_ix = self.program.externs[ef_idx]
+                    .clobbers
+                    .as_ref()
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|r| crate::regalloc::parse_reg_mask(r).intersects(RegMask::IX))
+                    })
+                    || self.program.externs[ef_idx]
+                        .ret
+                        .as_ref()
+                        .is_some_and(|(_, r)| {
+                            crate::regalloc::parse_reg_mask(r).intersects(RegMask::IX)
+                        });
+                // Preserve caller's live `IX` whenever an `extern "asm"` or `#[naked]` callee
+                // takes a different `in IX` argument or clobbers `IX` (#641).
+                let need_save_ix = (self.fa.uses_ix() || self.in_inner_ix_region)
+                    && (ix_param_needs_load || ef_body_clobbers_ix);
 
                 let mut stack_args: Vec<(ValueId, u16)> = Vec::new();
                 for (arg_val, i) in args.iter().zip(0..param_count) {
@@ -1439,9 +1642,12 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let has_stack_args = !stack_args.is_empty();
-                // Always save caller-live BC/DE BEFORE loading stack or register arguments (#574):
+                // Always save caller-live IX/BC/DE BEFORE loading stack or register arguments (#574, #641):
                 // - Put `BC` (typically longer-lived loop locals) outside `DE` so `pop bc; ...; push bc`
                 //   coalesces across consecutive calls even when `DE` is read between calls (#560, #581).
+                if need_save_ix {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                }
                 if need_save_bc {
                     emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                 }
@@ -1538,6 +1744,28 @@ impl<'a> EmitCtx<'a> {
                         loaded_reg8.push((*arg_val, None, r));
                         already_loaded[i] = true;
                     }
+                }
+
+                let mut ix_arg_parked = false;
+                if let Some((ix_i, ix_v)) = ix_param
+                    && ix_param_needs_load
+                    && let Some(&vr) = self.val_in_reg.get(&ix_v)
+                    && matches!(vr, RegLoc::BC | RegLoc::DE)
+                    && (0..param_count).any(|j| {
+                        j != ix_i
+                            && crate::regalloc::parse_reg_mask(
+                                &self.program.externs[ef_idx].params[j].2,
+                            )
+                            .intersects(vr.mask())
+                    })
+                {
+                    let r16 = if vr == RegLoc::BC {
+                        Reg16::BC
+                    } else {
+                        Reg16::DE
+                    };
+                    emit_inst!(self.asm, Push, b::r16(r16)).unwrap();
+                    ix_arg_parked = true;
                 }
 
                 // #581 / #585: Handle a pending 1-byte `in A` argument whose value lives in a
@@ -1792,7 +2020,7 @@ impl<'a> EmitCtx<'a> {
                         let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
                         (self.program.type_size(pty), reg.to_ascii_lowercase())
                     };
-                    if r == "stack" {
+                    if r == "stack" || r == "ix" {
                         continue;
                     }
                     match psz {
@@ -2073,6 +2301,11 @@ impl<'a> EmitCtx<'a> {
                 if pushed_a_for_reg_in_a {
                     emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
                 }
+                if let Some((_, ix_v)) = ix_param
+                    && ix_param_needs_load
+                {
+                    self.emit_load_ix_arg_for_ext_call(ix_v, ix_arg_parked);
+                }
                 let ef = &self.program.externs[ef_idx];
                 let uses_annot = {
                     // Registers bound to `in <reg>` parameters (consumed by peephole liveness).
@@ -2134,7 +2367,21 @@ impl<'a> EmitCtx<'a> {
                     self.val_in_reg
                         .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
                 }
-                if let (Some(d), Some((rty, rreg))) = (dst, &ef.ret) {
+                let ret_is_ix = ef
+                    .ret
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.eq_ignore_ascii_case("ix"));
+                if ret_is_ix
+                    && let (Some(d), Some((rty, _))) = (dst, &ef.ret)
+                    && self.program.type_size(rty) == 2
+                {
+                    let da_mem = self.fmt_dst_mem(*d);
+                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::IX)).unwrap();
+                }
+                if need_save_ix {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                }
+                if !ret_is_ix && let (Some(d), Some((rty, rreg))) = (dst, &ef.ret) {
                     let r = rreg.to_ascii_lowercase();
                     match self.program.type_size(rty) {
                         1 => {

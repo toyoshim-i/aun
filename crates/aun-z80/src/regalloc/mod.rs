@@ -122,7 +122,7 @@ impl FnRegAlloc {
     }
 }
 
-fn parse_reg_mask(reg: &str) -> RegMask {
+pub(crate) fn parse_reg_mask(reg: &str) -> RegMask {
     match reg.to_ascii_lowercase().as_str() {
         "b" => RegMask::B,
         "c" => RegMask::C,
@@ -157,6 +157,24 @@ pub fn extern_clobber_mask(ef: &IrExternFn) -> RegMask {
         mask = mask.union(parse_reg_mask(r));
     }
     mask
+}
+
+/// Returns `true` if `func` contains an `ExternCall` or `CallIndirect` that writes or clobbers
+/// `IX` (`in IX`, `-> ... in IX`, or `clobbers(..., IX)`) (#641).
+pub fn fn_modifies_ix_via_ext_or_indirect(program: &IrProgram, func: &IrFunction) -> bool {
+    func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| match inst {
+            IrInst::ExternCall { extern_fn, .. } => {
+                extern_clobber_mask(&program.externs[*extern_fn as usize]).intersects(RegMask::IX)
+            }
+            IrInst::CallIndirect {
+                sig: Some(sig_id), ..
+            } => {
+                fn_ptr_clobber_mask(&program.fn_ptr_sigs[*sig_id as usize]).intersects(RegMask::IX)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Returns the mask of tracked registers read as args, clobbered, or returned by a typed `FnPtr` signature.
@@ -2319,7 +2337,8 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
 
         let calls_ix_in_reg = callees[i]
             .iter()
-            .any(|&c| fns.get(c).is_some_and(|cf| cf.ix_in_reg));
+            .any(|&c| fns.get(c).is_some_and(|cf| cf.ix_in_reg))
+            || fn_modifies_ix_via_ext_or_indirect(program, func);
         let pinned_fast_only =
             fns[i].ix_static_only_fast && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
         let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)

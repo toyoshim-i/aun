@@ -1189,3 +1189,151 @@ pub fn main() {
     assert_eq!(read_i16(0xC090), exp_pair);
     assert_eq!(read_i16(0xC092), exp_idx);
 }
+
+#[test]
+fn z80_e2e_issue641_extern_and_naked_in_ix_preserves_caller_live_ix() {
+    let src = r#"
+target repro : z80 {
+    space Rom : code @ 0x0000..0x7FFF;
+    space Ram : ram  @ 0xC000..0xFFFF;
+}
+
+struct Ball {
+    active: u8,
+    x: i16,
+    vx: i16,
+}
+
+struct Stasis {
+    mode: u8,
+    tmr: u8,
+    extra: u8,
+}
+
+static mut BALLS: [Ball; 3] @ 0xC100;
+static mut ST: [Stasis; 3] @ 0xC120;
+static mut OUT_SUM: u8 @ 0xC140;
+
+#[naked]
+fn clamp_ix(b: &mut Ball in IX) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "ld (ix + 3), 0x2A",
+            "ret"
+        );
+    }
+}
+
+#[naked]
+fn add_ball_x_ix(b: &mut Ball in IX, delta: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
+    unsafe {
+        asm!(
+            "add a, (ix + 1)",
+            "ld (ix + 1), a",
+            "ret"
+        );
+    }
+}
+
+#[naked]
+fn clobber_ix_body(st: &mut Stasis in IX) clobbers(A, IX, F) {
+    unsafe {
+        asm!(
+            "ld a, (ix + 2)",
+            "inc a",
+            "ld (ix + 2), a",
+            "ld ix, 0xDEAD",
+            "ret"
+        );
+    }
+}
+
+#[inline(never)]
+fn mid_calls_clamp(idx: u8) {
+    let b: &mut Ball = &mut BALLS[(idx & 3u8) as! u8 in 0..=2];
+    clamp_ix(b);
+}
+
+#[inline(never)]
+pub fn run_stasis_step() {
+    for i in 0u8..3u8 {
+        let b: &mut Ball = &mut BALLS[i];
+        let st: &mut Stasis = &mut ST[i];
+        if st.mode == 2u8 {
+            clamp_ix(b);
+            // Must still write to ST[i], NOT BALLS[i]!
+            st.mode = 1u8;
+            st.tmr = 5u8;
+        } else if st.mode == 3u8 {
+            // Passes both a different `in IX` pointer AND a value read from `(ix + 1)`.
+            add_ball_x_ix(b, st.tmr);
+            st.mode = 4u8;
+            st.tmr = 9u8;
+        } else if st.mode == 5u8 {
+            // Non-IX helper calling an `in IX` naked fn must preserve caller's IX.
+            mid_calls_clamp(i);
+            st.mode = 6u8;
+            st.tmr = 7u8;
+        }
+        if st.extra == 1u8 {
+            // Even when `st` is already in IX, `clobbers(..., IX)` must save/restore IX.
+            clobber_ix_body(st);
+            st.extra = st.extra +% 10u8;
+        }
+    }
+}
+
+pub fn main() {
+    BALLS[0] = Ball { active: 0xAAu8, x: 10i16, vx: 0i16 };
+    BALLS[1] = Ball { active: 0xBBu8, x: 20i16, vx: 0i16 };
+    BALLS[2] = Ball { active: 0xCCu8, x: 30i16, vx: 0i16 };
+    ST[0] = Stasis { mode: 2u8, tmr: 11u8, extra: 1u8 };
+    ST[1] = Stasis { mode: 3u8, tmr: 7u8, extra: 0u8 };
+    ST[2] = Stasis { mode: 5u8, tmr: 0u8, extra: 1u8 };
+    run_stasis_step();
+    OUT_SUM = ST[0].mode +% ST[1].mode +% ST[2].mode;
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #641");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #641");
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+
+    // Ball layout: 5 bytes each (active@+0, x@+1..+2, vx@+3..+4) at 0xC100.
+    // Ball 0: active untouched (0xAA), vx low byte set to 0x2A by clamp_ix.
+    assert_eq!(
+        cpu.ram[0xC100], 0xAA,
+        "BALLS[0].active corrupted by IX clobber:\n{}",
+        out.asm_listing
+    );
+    assert_eq!(cpu.ram[0xC103], 0x2A, "BALLS[0].vx not clamped by clamp_ix");
+    // Ball 1: active untouched (0xBB), x low byte 20 + 7 = 27.
+    assert_eq!(cpu.ram[0xC105], 0xBB, "BALLS[1].active corrupted");
+    assert_eq!(
+        cpu.ram[0xC106], 27,
+        "BALLS[1].x should be 20 + ST[1].tmr(7) = 27"
+    );
+    // Ball 2: active untouched (0xCC), vx low byte set to 0x2A via mid_calls_clamp.
+    assert_eq!(cpu.ram[0xC10A], 0xCC, "BALLS[2].active corrupted");
+    assert_eq!(
+        cpu.ram[0xC10D], 0x2A,
+        "BALLS[2].vx not clamped via mid_calls_clamp"
+    );
+
+    // Stasis layout: 3 bytes each (mode@+0, tmr@+1, extra@+2) at 0xC120.
+    assert_eq!(cpu.ram[0xC120], 1, "ST[0].mode should be 1");
+    assert_eq!(cpu.ram[0xC121], 5, "ST[0].tmr should be 5");
+    assert_eq!(cpu.ram[0xC122], 12, "ST[0].extra should be (1+1)+10 = 12");
+    assert_eq!(cpu.ram[0xC123], 4, "ST[1].mode should be 4");
+    assert_eq!(cpu.ram[0xC124], 9, "ST[1].tmr should be 9");
+    assert_eq!(cpu.ram[0xC125], 0, "ST[1].extra should remain 0");
+    assert_eq!(cpu.ram[0xC126], 6, "ST[2].mode should be 6");
+    assert_eq!(cpu.ram[0xC127], 7, "ST[2].tmr should be 7");
+    assert_eq!(cpu.ram[0xC128], 12, "ST[2].extra should be (1+1)+10 = 12");
+    assert_eq!(cpu.ram[0xC140], 1 + 4 + 6, "OUT_SUM mismatch");
+}

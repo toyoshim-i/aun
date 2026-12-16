@@ -1463,7 +1463,8 @@ impl ProgramAnalysis {
             }
         }
         for (i, func) in program.functions.iter().enumerate() {
-            let calls_ix_in_reg = callees[i].iter().any(|&c| fns[c].ix_in_reg);
+            let calls_ix_in_reg = callees[i].iter().any(|&c| fns[c].ix_in_reg)
+                || regalloc::fn_modifies_ix_via_ext_or_indirect(program, func);
             let pinned_fast_only = fns[i].ix_static_only_fast
                 && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
             let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
