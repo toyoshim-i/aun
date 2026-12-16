@@ -48,6 +48,19 @@ fn issue661_dynamic_io_uses_allocated_values() {
     assert_eq!(hal.last_tb, 0x3c, "{}", out.asm_listing);
 }
 
+pub(super) fn check_pack_effort(
+    src: &str,
+    compile: impl Fn(&aun_ir::IrProgram, bool) -> Result<aun_z80::LinkOutput, String>,
+) {
+    // #662: one byte of secondary capacity cannot hold an aligned image.
+    let tight = aun_front::compile_str(0, &src.replace("0xD6FF", "0xD600")).unwrap();
+    for max in [false, true] {
+        let err = compile(&tight, max).expect_err("impossible overlay should fail");
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(err.contains("--pack-effort=max"), !max, "{err}");
+    }
+}
+
 #[test]
 fn issue664_volatile_word_truncation_preserves_width_without_spilling() {
     let p = aun_front::compile_str(

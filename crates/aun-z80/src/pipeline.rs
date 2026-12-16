@@ -1568,11 +1568,23 @@ fn link_overlays(
                     // Every tentative move is verified with `probe_blob` on the secondary blob
                     // (accounting for per-blob SMC tables, outliner helpers, and jump tables)
                     // and rolled back if the real aligned secondary size exceeds its budget.
-                    let try_spill_one = |plan: &mut overlay::OverlayPlan,
-                                         sec_budgets: &mut Vec<(usize, u16, usize, usize)>,
-                                         cand_used: &mut [bool],
-                                         overflow: usize|
+                    // Share the failed-probe budget across the initial and
+                    // refinement passes. Successful placements remain unlimited.
+                    let mut failures = 0;
+                    let mut try_spill_one = |plan: &mut overlay::OverlayPlan,
+                                             sec_budgets: &mut Vec<(usize, u16, usize, usize)>,
+                                             cand_used: &mut [bool],
+                                             overflow: usize|
                      -> Result<Option<usize>, String> {
+                        if !opts.max_pack_effort
+                            && overflow
+                                > sec_budgets
+                                    .iter()
+                                    .map(|&(_, _, used, lim)| lim.saturating_sub(used))
+                                    .sum::<usize>()
+                        {
+                            return Ok(None);
+                        }
                         // `cands` is sorted descending by size:
                         // 1) indices with `sz >= overflow` in ascending size order (reverse scan)
                         // 2) indices with `sz < overflow` in descending size order (forward scan)
@@ -1594,6 +1606,9 @@ fn link_overlays(
                                 if align_up_usize(used + sz, ovl_align) > lim {
                                     continue;
                                 }
+                                if !opts.max_pack_effort && failures >= 2 {
+                                    return Ok(None);
+                                }
                                 move_item(plan, primary_bi, sbi, item);
                                 let (actual_sec_size, _) = probe_blob(plan, sbi, so, cur_res_syms)?;
                                 if align_up_usize(actual_sec_size, ovl_align) <= lim {
@@ -1603,6 +1618,7 @@ fn link_overlays(
                                 }
                                 // Real assembled secondary blob (including SMC tables / outliner glue)
                                 // exceeded `lim`: roll back and try the next secondary space / candidate.
+                                failures += 1;
                                 move_item(plan, sbi, primary_bi, item);
                             }
                         }
@@ -1678,7 +1694,7 @@ fn link_overlays(
         }
 
         let max_iters = 4;
-        let max_spill_retries = 4;
+        let max_spill_retries = if opts.max_pack_effort { 4 } else { 1 };
         let mut spill_retries = 0usize;
         let mut iter = 0usize;
         let mut has_multi_space_state = plan.state_blob_indices.values().any(|v| v.len() > 1);
@@ -1951,13 +1967,16 @@ fn link_overlays(
                             break;
                         }
                     }
-                    let base_err = overlay_overflow_message(
+                    let mut base_err = overlay_overflow_message(
                         &blob.state_name,
                         blob.slot_name.as_deref().unwrap_or(&blob.space_name),
                         origin,
                         (size, aligned_size, ovl_align.into()),
                         (max_ovl_size, budget_end),
                     );
+                    if has_multi_space && !opts.max_pack_effort {
+                        base_err.push_str("\nnote: try rebuilding with --pack-effort=max for exhaustive multi-space packing");
+                    }
                     if !opts.allow_budget_overflow {
                         let res_top = mem_report::compute_region_top_symbols(
                             assembled.origin,

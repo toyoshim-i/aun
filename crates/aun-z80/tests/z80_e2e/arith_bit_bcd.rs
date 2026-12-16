@@ -1997,17 +1997,22 @@ copy_blob_stub::
         owner_state: None,
     };
     let prog = aun_front::compile_str(0, src).expect("issue #70 source should compile");
-    let out = aun_z80::compile_z80_with_external_asms(
-        &prog,
-        &[ext_asm],
-        CompileOptions {
-            code_origin: 0x0100,
-            ram_base: 0x6000,
-            overlay_load_align: 256,
-            ..CompileOptions::release()
-        },
-    )
-    .expect("issue #70 tight multi-space overlay should pack without E006");
+    let compile = |program: &aun_ir::IrProgram, max_pack_effort| {
+        aun_z80::compile_z80_with_external_asms(
+            program,
+            std::slice::from_ref(&ext_asm),
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x6000,
+                overlay_load_align: 256,
+                max_pack_effort,
+                ..CompileOptions::release()
+            },
+        )
+    };
+    super::issue659_665::check_pack_effort(src, compile);
+    let out = compile(&prog, false)
+        .expect("issue #70 tight multi-space overlay should pack without E006");
     let main_blob = out
         .overlays
         .iter()

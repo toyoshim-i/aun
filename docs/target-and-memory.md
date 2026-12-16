@@ -266,6 +266,11 @@ machine App {
    - State handlers, private helpers, private sub-machines, ROM constants, and external `.s` modules (`#[overlay(State)] extern "asm"`, `--asm StatePath=file.s`, or `[overlay_asm]` in `aun.toml`) are placed at the LCA enclosing `#[swap_boundary]` / `#[swap_boundary(SpaceA, SpaceB, ...)]` (or `#[overlay(Slot)]`) of all callers.
    - Code and constants are linked top-down in primary `space` immediately after resident code (`res_end`) or in their requested secondary space/bank (`Space`), so mutually exclusive siblings (such as `InGame::Stage1` and `InGame::Stage2`) share exact execution addresses below their parent `InGame` without manual slot addresses.
    - **Multi-space co-resident boundaries (`#[swap_boundary(PrimarySpace, SpillSpace, ...)]`)**: A single boundary state may declare multiple disjoint code spaces. All segments of that state are loaded together in one `on_swap(ops)` call and can call each other bidirectionally without triggering cross-overlay errors (`E005`). When `PrimarySpace` overflows, bank-safe pure functions and ROM `const` tables automatically bin-pack into `SpillSpace`, while bank-switching (`requires bank(...)` / `with bank(...)`), `requires(di)`, inline asm, I/O port, and `[overlay_asm]` items remain pinned in `PrimarySpace`.
+     Z80 builds use `--pack-effort=fast` by default. This skips moves when
+     the estimated overflow exceeds the remaining secondary capacity and
+     limits retries after failed placements. If a tight layout reports E006,
+     use `aun build --pack-effort=max` to retry with the full search budget.
+     Both modes verify the assembled sizes before accepting a placement.
    - Direct calls or external `.s` references across mutually exclusive boundary subtrees are **compile-time errors**.
    - State-scoped `static mut` buffers (`state S { static mut BUF: ... in Bank; }`) obey the same sibling-sharing tree layout inside their target RAM space/bank and are accessible only inside `S` and its descendants.
 3. **LCA Differential Transition Sequence (generated in resident memory)**:

@@ -112,6 +112,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut msg_format = MessageFormat::Human;
     let mut toml_opt_cfg = OptTomlConfig::default();
     let mut toml_stack_contract = aun_z80::stack_depth::StackContract::default();
+    let mut max_pack_effort = false;
     let mut release = false;
     let mut explicit_checks: Option<String> = None;
     let mut output_format = OutputFormat::Bin;
@@ -248,6 +249,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 cli_entry_fn = Some(a["--entry-fn=".len()..].to_string());
                 i += 1;
             }
+            "--pack-effort=max" | "--pack-effort=fast" => {
+                max_pack_effort = arg == "--pack-effort=max";
+                i += 1;
+            }
             "--release" => {
                 release = true;
                 i += 1;
@@ -349,6 +354,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     } else {
         aun_z80::CompileOptions::debug()
     };
+    opts.max_pack_effort = max_pack_effort;
     if let Some(addr) = code_origin_override {
         opts.code_origin = addr;
     }
