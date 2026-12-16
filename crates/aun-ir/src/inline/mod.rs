@@ -13,6 +13,8 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod overlays;
+pub use overlays::overlay_owners;
 mod repeated_readers;
 
 fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {

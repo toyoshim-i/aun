@@ -36,6 +36,7 @@ pub struct LayoutArm {
     pub stack_top: u32,
     pub stack_budget: u32,
     pub max_stack_bytes: u32,
+    pub(crate) overlays: crate::overlay::Plan,
     /// Per-function execution space (`Xip` vs `Sram`).
     pub fn_code_space: Vec<CodeSpace>,
     pub global_locs: HashMap<usize, GlobalLoc>,
@@ -336,16 +337,6 @@ fn space_is_ram(name: &str) -> bool {
 }
 
 pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutArm, String> {
-    if program
-        .machines
-        .iter()
-        .flat_map(|m| &m.states)
-        .any(|s| s.swap_boundary)
-    {
-        return Err(
-            "ARM does not support #[swap_boundary] overlays or their on_swap transfers".into(),
-        );
-    }
     let variant = resolve_variant(program);
 
     // Default RP2350 (Raspberry Pi Pico 2) memory map:
@@ -461,6 +452,12 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         }
     }
 
+    let overlays = crate::overlay::Plan::build(
+        program,
+        &callees,
+        sram_code_space_name.as_deref(),
+        &mut fn_code_space,
+    )?;
     // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM
     // or explicitly requested `state_frame` space).
     let mut ram_cur = align_up(ram_start, 4);
@@ -813,6 +810,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         stack_top,
         stack_budget,
         max_stack_bytes,
+        overlays,
         fn_code_space,
         global_locs,
         ram_inits,

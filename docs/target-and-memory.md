@@ -123,6 +123,28 @@ struct LoadOp {
 ```
 Custom disk/ROM loading, decompression (e.g. ZX0/RLE), and direct VRAM asset transfers remain inside user callbacks (`on_swap`, `on_enter`) while the compiler guarantees exact static addresses and conflict-free layout across spaces and banks.
 
+On ARM Cortex-M33, sibling `#[swap_boundary(SramCode)]` states in one
+machine share a word-aligned window after permanently resident SRAM code.
+Each machine has its own window sized for its largest image. The compiler
+keeps shared functions and callers that can trigger a swap resident. ROM
+constants stay in XIP. Nested boundaries, multiple spaces per boundary and
+reentrant swap callbacks are unsupported on ARM.
+
+The ARM runtime copies the selected image from Flash before calling
+`on_swap` and before the new state's `on_enter`. The callback receives one
+built-in `LoadOp`. On ARM, `dst` is a **byte offset from the start of
+SramCode**. Add the region base to recover the 32-bit address. Both the
+offset and the padded image size must fit in 16 bits. The first word of
+each image holds its Flash load address, which the runtime checks before
+dispatch to avoid copying an already loaded image. Serialize access to
+the same overlay window across cores and interrupts.
+
+The BIN, ELF and UF2 include the Flash payloads. The ARM build also writes
+`<stem>.overlay.m<machine-id>_s<state-id>.bin` files, including the header
+and alignment padding. The corresponding `__aun_overlay_m<M>_s<S>_lma`,
+`_vma` and `_size` symbols identify the Flash source, SRAM destination and
+byte count.
+
 For explicit fixed-window slots, legacy `overlay_slot` is also supported (with optional `in Space`):
 ```aun
 overlay_slot SceneCode @ 0x8000..0x9FFF in MainRam {

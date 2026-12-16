@@ -1,4 +1,8 @@
+#[path = "support/thumb_vm.rs"]
+#[allow(dead_code)]
+mod thumb_vm;
 use aun_arm::{CompileOptions, compile_arm};
+use thumb_vm::{StopReason, ThumbVm};
 
 #[test]
 fn recursive_sram_entry_survives_inlining() {
@@ -29,7 +33,7 @@ pub fn main() { N = 3u32; audio_loop(); }
 }
 
 #[test]
-fn reject_unsupported_swaps() {
+fn swap_sibling_images_and_call_hook() {
     let src = r#"
 target r : arm(cortex_m33) {
     space XipFlash : code        @ 0x10000000..0x103FFFFF;
@@ -42,13 +46,21 @@ target r : arm(cortex_m33) {
 
 static mut A: [u32; 64];
 static mut N: u32 = 0u32;
+static mut META: [u32;4] @ 0x20070000;
 
 fn do_swap(ops: &const [LoadOp]) {
     N = N +% (ops.len() as u32);
+    META[0] = (META[0] << 4u32) | ((ops[0].blob_id as u32) +% 1u32);
+    META[1] = ops[0].space as u32;
+    META[2] = ops[0].dst as u32;
+    META[3] = ops[0].size as u32;
 }
 
-fn synth_work(i: u32) { A[i & 63u32] = A[(i +% 1u32) & 63u32] +% N; }
-fn mapper_work(i: u32) { A[(i +% 7u32) & 63u32] = A[i & 63u32] ^ N; }
+#[inline(never)]
+fn shared() -> u32 { N }
+#[inline(never)]
+fn synth_work(i: u32) { A[i & 63u32] = A[(i +% 1u32) & 63u32] +% shared(); }
+fn mapper_work(i: u32) { A[(i +% 7u32) & 63u32] = A[i & 63u32] ^ shared(); }
 
 machine Fw {
     #[swap_boundary(SramCode)]
@@ -63,6 +75,8 @@ machine Fw {
         fn step(&mut self) { self.k = self.k +% 1u32; synth_work(self.k); }
     }
     on Game {
+        fn on_enter(&mut self) { A[50] = N; }
+        fn on_exit(&mut self) { A[51] = N; }
         fn step(&mut self) { self.k = self.k +% 3u32; mapper_work(self.k); }
     }
 }
@@ -73,11 +87,73 @@ pub fn main() {
     fw.step();
     fw.goto(Game { k: 0u32 });
     fw.step();
+    fw.goto(Synth { k: 3u32 });
+    fw.step();
 }
 "#;
     let prog = aun_front::compile_str(0, src).unwrap();
     for opts in [CompileOptions::debug(), CompileOptions::release()] {
-        let err = compile_arm(&prog, opts).expect_err("missing overlay diagnostic");
-        assert!(err.contains("swap_boundary"), "{err}");
+        let out = compile_arm(&prog, opts.clone()).unwrap();
+        let sym = |name: &str| out.symbols[name];
+        let a = sym("__aun_overlay_m0_s0_vma");
+        let b = sym("__aun_overlay_m0_s1_vma");
+        assert_eq!(a, b);
+        assert_eq!(out.overlay_images.len(), 2);
+        assert!(
+            out.symbols
+                .iter()
+                .any(|(k, &v)| k.starts_with("__shared_") && v < 0x20000000)
+        );
+        assert!(
+            out.symbols
+                .iter()
+                .any(|(k, &v)| k.starts_with("__synth_work_")
+                    && v >= a
+                    && v < a + sym("__aun_overlay_m0_s0_size"))
+        );
+        assert_ne!(
+            sym("__aun_overlay_m0_s0_lma"),
+            sym("__aun_overlay_m0_s1_lma")
+        );
+        for name in ["Synth", "Game"] {
+            assert!(out.symbols.iter().any(
+                |(k, &v)| k.starts_with(&format!("__Fw__{name}__step_"))
+                    && v >= a + 4
+                    && v < 0x20010000
+            ));
+        }
+        assert_eq!(
+            out.sram_code_bytes,
+            a - 0x20000000 + sym("__aun_overlay_m0_s0_size").max(sym("__aun_overlay_m0_s1_size"))
+        );
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        assert!(matches!(vm.run(100000), StopReason::HaltLoop(_)));
+        assert_eq!(vm.read32(0x200100c8), 2, "game enter after swap");
+        assert_eq!(vm.read32(0x200100cc), 2, "game exit before swap");
+        assert_eq!(vm.read32(0x20010100), 3, "hook count");
+        assert_eq!(vm.read32(0x20010004), 1, "synth result");
+        assert_eq!(vm.read32(0x20010028), 2, "game result");
+        assert_eq!(vm.read32(0x20010010), 3, "synth reloaded");
+        assert_eq!(vm.read32(a), sym("__aun_overlay_m0_s0_lma"));
+        assert_eq!(vm.read32(0x20070000) & 0xfff, 0x121);
+        assert_eq!(vm.read32(0x20070004), 1);
+        assert_eq!(vm.read32(0x20070008), a - 0x20000000);
+        assert_eq!(vm.read32(0x2007000c), sym("__aun_overlay_m0_s0_size"));
+        for (i, blob) in out.overlay_images.values().enumerate() {
+            let start = (sym(&format!("__aun_overlay_m0_s{i}_lma")) - 0x10000000) as usize;
+            assert_eq!(blob, &out.resident_bin[start..start + blob.len()]);
+        }
+        let limit = 0x20000000u32 + out.sram_code_bytes - 1;
+        for (end, ok) in [(limit, true), (limit - 1, false)] {
+            let code = src.replace("0x2000FFFF", &format!("0x{end:X}"));
+            let p = aun_front::compile_str(0, &code).unwrap();
+            let res = compile_arm(&p, opts.clone());
+            if ok {
+                res.unwrap();
+            } else {
+                assert!(res.unwrap_err().contains("SramCode overflow"));
+            }
+        }
     }
 }

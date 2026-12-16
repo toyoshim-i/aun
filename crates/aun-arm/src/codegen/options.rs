@@ -47,6 +47,7 @@ impl CompileOptions {
 #[derive(Debug, Clone)]
 pub struct ArmOutput {
     pub variant: ArmVariant,
+    pub overlay_images: BTreeMap<String, Vec<u8>>,
     pub resident_bin: Vec<u8>,
     pub uf2_bytes: Option<Vec<u8>>,
     pub elf_bytes: Vec<u8>,

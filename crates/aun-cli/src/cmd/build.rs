@@ -835,6 +835,14 @@ fn build_arm(
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    for (name, bytes) in &out.overlay_images {
+        if let Err(e) =
+            write_output_file(&out_dir.join(format!("{stem}.overlay.{name}.bin")), bytes)
+        {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(ref uf2) = out.uf2_bytes
         && let Err(e) = write_output_file(&uf2_path, uf2)
     {

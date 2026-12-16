@@ -17,6 +17,7 @@ mod frame;
 pub(crate) mod inline_asm;
 mod le16;
 mod options;
+mod overlay;
 mod reg;
 mod reg_loop;
 mod sat;
@@ -351,16 +352,17 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_program(&mut self) -> Result<(), String> {
-        let has_sram_code = self
-            .layout
-            .fn_code_space
-            .iter()
-            .enumerate()
-            .any(|(i, &sp)| {
-                sp == CodeSpace::Sram
-                    && !self.program.functions[i].is_test
-                    && !self.program.functions[i].blocks.is_empty()
-            });
+        let has_sram_code = !self.layout.overlays.images.is_empty()
+            || self
+                .layout
+                .fn_code_space
+                .iter()
+                .enumerate()
+                .any(|(i, &sp)| {
+                    sp == CodeSpace::Sram
+                        && !self.program.functions[i].is_test
+                        && !self.program.functions[i].blocks.is_empty()
+                });
 
         let _ = writeln!(
             self.asm,
@@ -399,6 +401,11 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "\n.align 4");
         let _ = writeln!(self.asm, "__aun_start:");
         if has_sram_code {
+            for image in &self.layout.overlays.images {
+                self.emit_mov_sym("r1", &format!("{}_vma", image.name));
+                self.emit_mov32("r0", 0);
+                writeln!(self.asm, "    str r0, [r1, #0]").unwrap();
+            }
             let copy_lp = self.fresh_lbl("sram_code_cp");
             let copy_dn = self.fresh_lbl("sram_code_dn");
             self.emit_mov_sym("r0", "__aun_sram_code_lma");
@@ -502,6 +509,7 @@ impl<'a> Codegen<'a> {
             for (idx, f) in self.program.functions.iter().enumerate() {
                 if f.is_test
                     || f.blocks.is_empty()
+                    || self.layout.overlays.functions[idx].is_some()
                     || self.layout.fn_code_space[idx] != CodeSpace::Sram
                 {
                     continue;
@@ -509,6 +517,7 @@ impl<'a> Codegen<'a> {
                 self.emit_function(idx as u32)?;
             }
             let _ = writeln!(self.asm, ".end_sram_code");
+            self.emit_overlays()?;
         }
 
         // Emit ROM const globals and RAM initializer tables in XIP Flash.
@@ -2218,6 +2227,7 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    ldrb r0, [r1, #{tag_off}]");
                         let _ = writeln!(self.asm, "    cmp r0, #{st_id}");
                         let _ = writeln!(self.asm, "    bne {next_lbl}");
+                        self.ensure_image(caller_space, *machine_id, st_id, false);
                         if self.reg_param_count(exit_fn) >= 1 {
                             self.emit_load_reg("r0", p, 4, false);
                         } else {
@@ -2230,6 +2240,7 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "{exit_done}:");
                 }
 
+                self.ensure_image(caller_space, *machine_id, *to_state, true);
                 // Write new state tag and payload fields.
                 self.emit_load_reg("r1", p, 4, false);
                 self.emit_mov32("r0", *to_state as u32);
@@ -2301,6 +2312,7 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    ldrb r0, [r1, #{tag_off}]");
                         let _ = writeln!(self.asm, "    cmp r0, #{}", st.id);
                         let _ = writeln!(self.asm, "    bne {next_lbl}");
+                        self.ensure_image(caller_space, *machine_id, st.id, false);
                         let callee = &self.program.functions[callee_id as usize];
                         let reg_n = self.reg_param_count(callee_id).min(1 + args.len());
                         let is_reentrant_callee =
@@ -2436,7 +2448,18 @@ pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutpu
         uf2_cfg,
     )?;
 
+    let mut overlay_images = std::collections::BTreeMap::new();
+    for image in &layout.overlays.images {
+        let start =
+            (assembled.symbols[&format!("{}_lma", image.name)] - layout.xip_origin) as usize;
+        let size = assembled.symbols[&format!("{}_size", image.name)] as usize;
+        overlay_images.insert(
+            format!("m{}_s{}", image.machine, image.state),
+            assembled.bin[start..start + size].to_vec(),
+        );
+    }
     Ok(ArmOutput {
+        overlay_images,
         variant: layout.variant,
         resident_bin: assembled.bin,
         uf2_bytes: assembled.uf2,
