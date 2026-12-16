@@ -867,14 +867,7 @@ fn sink_unused_header_local_loads(func: &mut IrFunction) -> bool {
 
     let mut moves: Vec<(usize, usize, usize)> = Vec::new(); // (from_bi, inst_idx, to_bi)
     for (bi, bb) in func.blocks.iter().enumerate() {
-        let succs = cfg.succs(bb.id);
-        let single_pred_succs: Vec<(BlockId, usize)> = succs
-            .iter()
-            .copied()
-            .filter(|&s| s != bb.id && cfg.preds(s) == [bb.id])
-            .filter_map(|s| bb_idx.get(&s).map(|&si| (s, si)))
-            .collect();
-        if single_pred_succs.is_empty() {
+        if !cfg.is_reachable(bb.id) {
             continue;
         }
         for (ii, inst) in bb.insts.iter().enumerate() {
@@ -893,21 +886,33 @@ fn sink_unused_header_local_loads(func: &mut IrFunction) -> bool {
             if ub.is_empty() || ub.contains(&bb.id) {
                 continue;
             }
-            // No intervening store to `slot` or inline asm in `bb`.
-            let clobbered = bb.insts[ii + 1..].iter().any(|later| {
-                matches!(
-                    later,
-                    IrInst::StoreLocal { slot: s2, .. } if *s2 == *slot
-                ) || matches!(later, IrInst::InlineAsm { .. })
-            });
-            if clobbered {
-                continue;
+            // Follow the complete single-entry chain. Stopping after one
+            // edge spills every match arm's accumulator before dispatch (#656).
+            let mut target = bi;
+            let mut start = ii + 1;
+            loop {
+                let block = &func.blocks[target];
+                if ub.contains(&block.id)
+                    || block.insts[start..].iter().any(|later| {
+                        matches!(later, IrInst::StoreLocal { slot: s, .. } if s == slot)
+                            || matches!(later, IrInst::InlineAsm { .. })
+                    })
+                {
+                    break;
+                }
+                let Some(&next) = cfg.succs(block.id).iter().find(|&&s| {
+                    s != block.id
+                        && cfg.preds(s) == [block.id]
+                        && cfg.dominates(block.id, s)
+                        && ub.iter().all(|&u| cfg.dominates(s, u))
+                }) else {
+                    break;
+                };
+                target = bb_idx[&next];
+                start = 0;
             }
-            if let Some(&(_, to_bi)) = single_pred_succs
-                .iter()
-                .find(|&&(s_id, _)| ub.iter().all(|&u| cfg.dominates(s_id, u)))
-            {
-                moves.push((bi, ii, to_bi));
+            if target != bi {
+                moves.push((bi, ii, target));
             }
         }
     }
@@ -2124,5 +2129,78 @@ mod tests {
             store_slots[0], store_slots[1],
             "coalesced Phis must share a single LocalSlot"
         );
+    }
+
+    #[test]
+    fn sink_phi_load_through_dispatch_until_use_or_store() {
+        let ty = IrType::Int(IntType::U8);
+        let f = base_fn(
+            vec![u8_local(0, "acc")],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstBool { dst: 0, val: true },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 5,
+                            ty: ty.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 1,
+                            ty: ty.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 2,
+                            slot: 0,
+                            ty: ty.clone(),
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Return(Some(2)),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(Some(1)),
+                },
+            ],
+            3,
+        );
+        for clobber in [false, true] {
+            let mut f = f.clone();
+            if clobber {
+                f.blocks[1].insts.push(IrInst::StoreLocal {
+                    slot: 0,
+                    val: 1,
+                    ty: ty.clone(),
+                });
+            }
+            assert!(sink_unused_header_local_loads(&mut f));
+            let target = if clobber { 1 } else { 2 };
+            assert!(matches!(
+                f.blocks[target].insts[0],
+                IrInst::LoadLocal { dst: 2, .. }
+            ));
+            verify_program(&make_program(f)).unwrap();
+        }
     }
 }
