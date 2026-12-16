@@ -1846,6 +1846,26 @@ impl<'a> Codegen<'a> {
             }
         }
         let mut slot_max_bits: HashMap<u32, u8> = HashMap::new();
+        let mut slot_signed_ext: HashMap<u32, ValExt> = HashMap::new();
+        // Promoted narrow scalar parameters are extended once in the prologue (`uxtb`/`sxtb`/
+        // `uxth`/`sxth` for register args, `ldrb`/`ldrsb`/`ldrh`/`ldrsh` for stack/Uchiguri args),
+        // so read-only parameter slots carry exact extension facts across the whole function (#653).
+        for slot in 0..(func.param_count as u32) {
+            if !self.fn_slot_regs.contains_key(&slot) || slot_stores.contains_key(&slot) {
+                continue;
+            }
+            let ty = &func.locals[slot as usize].ty;
+            if !matches!(ty, IrType::Int(_) | IrType::Bool) {
+                continue;
+            }
+            let sz = type_size(self.program, ty);
+            let signed = super::is_signed_ty(ty);
+            if !signed && matches!(sz, 1 | 2) {
+                slot_max_bits.insert(slot, (sz * 8) as u8);
+            } else if signed && matches!(sz, 1 | 2) {
+                slot_signed_ext.insert(slot, ValExt::from_load(sz, true));
+            }
+        }
         let mut max_bits: HashMap<ValueId, u8> = HashMap::new();
         let mut out: HashMap<ValueId, ValExt> = HashMap::new();
         for _ in 0..4 {
@@ -1925,6 +1945,8 @@ impl<'a> Codegen<'a> {
                                 next = Some((*dst, ValExt::from_load(sz, signed)));
                             } else if let Some(&sb) = slot_max_bits.get(slot) {
                                 mb = Some((*dst, sb));
+                            } else if let Some(&se) = slot_signed_ext.get(slot) {
+                                next = Some((*dst, se));
                             }
                         }
                         IrInst::BinOp {

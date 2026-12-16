@@ -465,11 +465,630 @@ fn fold_add_imm_zero_mem_cfg(lines: &mut [String], fn_start: usize, fn_end: usiz
     }
 }
 
+fn parse_cmp_imm(line: &str) -> Option<(&str, u32)> {
+    let (mn, ops) = split_insn(line)?;
+    if mn != "cmp" {
+        return None;
+    }
+    let (r, imm) = ops.split_once(',')?;
+    let r = r.trim();
+    if !is_arm_reg(r) {
+        return None;
+    }
+    Some((r, parse_imm_u32(imm)?))
+}
+
+fn parse_branch_target(line: &str) -> Option<(&str, &str)> {
+    let (mn, ops) = split_insn(line)?;
+    if matches!(
+        mn,
+        "b" | "beq" | "bne" | "bls" | "blo" | "bhi" | "bhs" | "blt" | "ble" | "bgt" | "bge"
+    ) {
+        let tgt = ops.trim();
+        if !tgt.is_empty() && !tgt.contains(',') {
+            return Some((mn, tgt));
+        }
+    }
+    None
+}
+
+fn is_uncond_term_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with("b ") || t.starts_with("bx ") || t.starts_with("tbb ") {
+        return true;
+    }
+    t.starts_with("pop ") && t.contains("pc")
+}
+
+fn is_tbb_index_reg(r: &str) -> bool {
+    matches!(
+        r,
+        "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9" | "r10" | "r11" | "r12"
+    )
+}
+
+struct TbbBlock {
+    label: Option<String>,
+    label_line: Option<usize>,
+    inst_lines: Vec<usize>,
+    has_directive: bool,
+}
+
+fn is_pure_reg_prefix_insn(line: &str) -> bool {
+    let Some((mn, _)) = split_insn(line) else {
+        return false;
+    };
+    !matches!(
+        mn,
+        "str"
+            | "strh"
+            | "strb"
+            | "strd"
+            | "stm"
+            | "stmia"
+            | "push"
+            | "pop"
+            | "bl"
+            | "blx"
+            | "bx"
+            | "b"
+            | "beq"
+            | "bne"
+            | "bls"
+            | "blo"
+            | "bhi"
+            | "bhs"
+            | "blt"
+            | "ble"
+            | "bgt"
+            | "bge"
+            | "cbz"
+            | "cbnz"
+            | "tbb"
+            | "svc"
+            | "bkpt"
+            | "cpsid"
+            | "cpsie"
+    )
+}
+
+struct TrailingSelectSplit {
+    last_val: u32,
+    join_lbl: String,
+    clear_lines: Vec<usize>,
+    replace_line: Option<(usize, String)>,
+}
+
+struct TbbCtx<'a> {
+    lines: &'a [String],
+    fn_start: usize,
+    live_in: &'a [u16],
+    blocks: &'a [TbbBlock],
+    label_to_bb: &'a std::collections::HashMap<String, usize>,
+}
+
+/// Checks whether `default_bb` ends with a `cmp rF, #last` conditional select whose false path
+/// leaves `rDst` unchanged and branches to `join_lbl`, with a side-effect-free prefix whose
+/// written registers are dead at `join_lbl` (#653).
+fn try_match_trailing_select(
+    ctx: &TbbCtx<'_>,
+    entry_bb: usize,
+    default_bb: usize,
+    rf: &str,
+    max_val: u32,
+    used_vals: &std::collections::HashSet<u32>,
+) -> Option<TrailingSelectSplit> {
+    let lines = ctx.lines;
+    let fn_start = ctx.fn_start;
+    let live_in = ctx.live_in;
+    let blocks = ctx.blocks;
+    let label_to_bb = ctx.label_to_bb;
+    let insts = &blocks[default_bb].inst_lines;
+    if insts.len() < 4 {
+        return None;
+    }
+    let last_idx = *insts.last()?;
+    let (b_mn, join_lbl) = parse_branch_target(&lines[last_idx])?;
+    if b_mn != "b" {
+        return None;
+    }
+    let &join_bb = label_to_bb.get(join_lbl)?;
+    if join_bb <= entry_bb {
+        return None;
+    }
+    let join_first_line = blocks[join_bb].inst_lines.first().copied()?;
+    let join_live_in = live_in[join_first_line - fn_start];
+    let n = insts.len();
+
+    // Match 3 Thumb-2 IT select shapes immediately preceding `b join_lbl`:
+    // (A) `cmp rF, #k; it ne; movne rTmp, rDst; mov rDst, rTmp; b join`
+    // (B) `cmp rF, #k; it eq; moveq rDst, rTrue; b join`
+    // (C) `cmp rF, #k; ite eq; moveq rTmp, rTrue; movne rTmp, rDst; [mov rDst, rTmp]; b join`
+    let parse_cond_mov = |idx: usize, want_mn: &str| -> Option<(&str, &str)> {
+        let (mn, ops) = split_insn(&lines[idx])?;
+        if mn != want_mn {
+            return None;
+        }
+        let (d, s) = ops.split_once(',')?;
+        let d = d.trim();
+        let s = s.trim();
+        (is_arm_reg(d) && !s.is_empty()).then_some((d, s))
+    };
+
+    let (cmp_pos, last_val, r_dst, clear_lines, replace_line) = if n >= 5
+        && let Some((cr, k)) = parse_cmp_imm(&lines[insts[n - 5]])
+        && cr == rf
+        && lines[insts[n - 4]].trim() == "it ne"
+        && let Some((rt, rd)) = parse_cond_mov(insts[n - 3], "movne")
+        && let Some((md, ms)) = parse_mov_rr(&lines[insts[n - 2]])
+        && md == rd
+        && ms == rt
+        && rt != rd
+    {
+        (
+            n - 5,
+            k,
+            rd,
+            vec![insts[n - 5], insts[n - 4], insts[n - 3]],
+            None,
+        )
+    } else if n >= 4
+        && let Some((cr, k)) = parse_cmp_imm(&lines[insts[n - 4]])
+        && cr == rf
+        && lines[insts[n - 3]].trim() == "it eq"
+        && let Some((rd, rtrue)) = parse_cond_mov(insts[n - 2], "moveq")
+    {
+        let rep = if rtrue == rd {
+            None
+        } else {
+            Some((insts[n - 2], format!("    mov {rd}, {rtrue}")))
+        };
+        let mut clr = vec![insts[n - 4], insts[n - 3]];
+        if rep.is_none() {
+            clr.push(insts[n - 2]);
+        }
+        (n - 4, k, rd, clr, rep)
+    } else if n >= 6
+        && let Some((cr, k)) = parse_cmp_imm(&lines[insts[n - 6]])
+        && cr == rf
+        && lines[insts[n - 5]].trim() == "ite eq"
+        && let Some((rt, rtrue)) = parse_cond_mov(insts[n - 4], "moveq")
+        && let Some((rt2, rd)) = parse_cond_mov(insts[n - 3], "movne")
+        && rt == rt2
+        && let Some((md, ms)) = parse_mov_rr(&lines[insts[n - 2]])
+        && md == rd
+        && ms == rt
+    {
+        let rep = if rtrue == rd {
+            None
+        } else {
+            Some((insts[n - 2], format!("    mov {rd}, {rtrue}")))
+        };
+        let mut clr = vec![insts[n - 6], insts[n - 5], insts[n - 4], insts[n - 3]];
+        if rep.is_none() {
+            clr.push(insts[n - 2]);
+        }
+        (n - 6, k, rd, clr, rep)
+    } else if n >= 5
+        && let Some((cr, k)) = parse_cmp_imm(&lines[insts[n - 5]])
+        && cr == rf
+        && lines[insts[n - 4]].trim() == "ite eq"
+        && let Some((rd, rtrue)) = parse_cond_mov(insts[n - 3], "moveq")
+        && let Some((rd2, rd_src)) = parse_cond_mov(insts[n - 2], "movne")
+        && rd == rd2
+        && rd_src == rd
+    {
+        let rep = if rtrue == rd {
+            None
+        } else {
+            Some((insts[n - 3], format!("    mov {rd}, {rtrue}")))
+        };
+        let mut clr = vec![insts[n - 5], insts[n - 4], insts[n - 2]];
+        if rep.is_none() {
+            clr.push(insts[n - 3]);
+        }
+        (n - 5, k, rd, clr, rep)
+    } else {
+        return None;
+    };
+
+    if last_val > max_val || used_vals.contains(&last_val) {
+        return None;
+    }
+    let rf_m = reg_mask(rf);
+    let rdst_m = reg_mask(r_dst);
+    let mut prefix_defs = 0u16;
+    let mut it_rem = 0u8;
+    for &idx in &insts[..cmp_pos] {
+        if !is_pure_reg_prefix_insn(&lines[idx]) {
+            return None;
+        }
+        let t = lines[idx].trim();
+        let in_it = it_rem > 0;
+        if let Some((mn, _)) = split_insn(t)
+            && matches!(mn, "it" | "itt" | "ite" | "ittt" | "itte" | "itet" | "itee")
+        {
+            it_rem = (mn.len() - 1) as u8;
+            continue;
+        }
+        it_rem = it_rem.saturating_sub(1);
+        let (_, defs) = insn_use_def(t, in_it);
+        if (defs & (rf_m | rdst_m)) != 0 {
+            return None;
+        }
+        prefix_defs |= defs;
+    }
+    if it_rem != 0 {
+        return None;
+    }
+    // Every register defined in the prefix (and any temporary written by the select) must be
+    // dead on entry to `join_lbl` so jumping straight to `join_lbl` for `rF != last_val` is exact.
+    if (prefix_defs & join_live_in) != 0 {
+        return None;
+    }
+    Some(TrailingSelectSplit {
+        last_val,
+        join_lbl: join_lbl.to_string(),
+        clear_lines,
+        replace_line,
+    })
+}
+
+/// Lowers bounded dense/semi-dense sequential `cmp rF, #k; bne next` match chains into a single
+/// Thumb-2 `tbb [pc, rF]` byte jump table, deduplicating identical arm bodies (#653).
+fn lower_match_to_tbb_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    use std::collections::{HashMap, HashSet};
+    let len = fn_end - fn_start;
+    if len < 12 {
+        return;
+    }
+    let (live_in, _) = compute_fn_liveness(lines, fn_start, fn_end);
+
+    // Split function into basic blocks.
+    let mut blocks: Vec<TbbBlock> = Vec::new();
+    let mut cur = TbbBlock {
+        label: None,
+        label_line: None,
+        inst_lines: Vec::new(),
+        has_directive: false,
+    };
+    let mut fn_prefix = String::from("__tbb");
+    for (idx, raw) in lines.iter().enumerate().take(fn_end).skip(fn_start) {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+            && !lbl.starts_with('.')
+        {
+            if blocks.is_empty() && cur.label.is_none() && cur.inst_lines.is_empty() {
+                fn_prefix = lbl.to_string();
+            }
+            if cur.label.is_some() || !cur.inst_lines.is_empty() || cur.has_directive {
+                blocks.push(cur);
+            }
+            cur = TbbBlock {
+                label: Some(lbl.to_string()),
+                label_line: Some(idx),
+                inst_lines: Vec::new(),
+                has_directive: false,
+            };
+        } else if t.starts_with('.') {
+            cur.has_directive = true;
+        } else {
+            cur.inst_lines.push(idx);
+        }
+    }
+    if cur.label.is_some() || !cur.inst_lines.is_empty() || cur.has_directive {
+        blocks.push(cur);
+    }
+    if blocks.len() < 6 {
+        return;
+    }
+
+    let mut label_to_bb: HashMap<String, usize> = HashMap::new();
+    for (bi, b) in blocks.iter().enumerate() {
+        if let Some(ref lbl) = b.label {
+            label_to_bb.insert(lbl.clone(), bi);
+        }
+    }
+    let mut branch_refs: HashMap<String, usize> = HashMap::new();
+    for raw in lines.iter().take(fn_end).skip(fn_start) {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") || t.ends_with(':') {
+            continue;
+        }
+        for tok in t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if label_to_bb.contains_key(tok) {
+                *branch_refs.entry(tok.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let has_fallthrough_into = |bi: usize| -> bool {
+        if bi == 0 {
+            return false;
+        }
+        blocks[bi - 1]
+            .inst_lines
+            .last()
+            .is_none_or(|&idx| !is_uncond_term_line(&lines[idx]))
+    };
+
+    for gb in 0..blocks.len() {
+        let g_insts = &blocks[gb].inst_lines;
+        if g_insts.len() < 2 {
+            continue;
+        }
+        let Some((rf_s, bound)) = parse_cmp_imm(&lines[g_insts[g_insts.len() - 2]]) else {
+            continue;
+        };
+        let rf = rf_s.to_string();
+        if !is_tbb_index_reg(&rf) || bound > 32 {
+            continue;
+        }
+        let Some((b_mn, b_tgt)) = parse_branch_target(&lines[g_insts[g_insts.len() - 1]]) else {
+            continue;
+        };
+        let (max_val, entry_bb) = match b_mn {
+            "bls" => {
+                let Some(&eb) = label_to_bb.get(b_tgt) else {
+                    continue;
+                };
+                if eb <= gb
+                    || branch_refs.get(b_tgt).copied().unwrap_or(0) != 1
+                    || has_fallthrough_into(eb)
+                {
+                    continue;
+                }
+                (bound, eb)
+            }
+            "blo" if bound >= 1 => {
+                let Some(&eb) = label_to_bb.get(b_tgt) else {
+                    continue;
+                };
+                if eb <= gb
+                    || branch_refs.get(b_tgt).copied().unwrap_or(0) != 1
+                    || has_fallthrough_into(eb)
+                {
+                    continue;
+                }
+                (bound - 1, eb)
+            }
+            "bhi" => {
+                let eb = gb + 1;
+                if eb >= blocks.len() {
+                    continue;
+                }
+                if blocks[eb]
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| branch_refs.get(l).copied().unwrap_or(0) != 0)
+                {
+                    continue;
+                }
+                (bound, eb)
+            }
+            "bhs" if bound >= 1 => {
+                let eb = gb + 1;
+                if eb >= blocks.len() {
+                    continue;
+                }
+                if blocks[eb]
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| branch_refs.get(l).copied().unwrap_or(0) != 0)
+                {
+                    continue;
+                }
+                (bound - 1, eb)
+            }
+            _ => continue,
+        };
+        if !(3..=32).contains(&max_val) {
+            continue;
+        }
+
+        // Walk sequential `cmp rF, #val; bne next_lbl` dispatch chain from `entry_bb`.
+        let mut arms: Vec<(u32, usize, usize)> = Vec::new();
+        let mut used_vals: HashSet<u32> = HashSet::new();
+        let mut cur_bb = entry_bb;
+        let mut chain_ok = true;
+        while cur_bb + 1 < blocks.len() {
+            let ci = &blocks[cur_bb].inst_lines;
+            if ci.len() != 2 || blocks[cur_bb].has_directive {
+                break;
+            }
+            let Some((cr, val)) = parse_cmp_imm(&lines[ci[0]]) else {
+                break;
+            };
+            if cr != rf || val > max_val || used_vals.contains(&val) {
+                break;
+            }
+            let Some((mn, next_lbl)) = parse_branch_target(&lines[ci[1]]) else {
+                break;
+            };
+            if mn != "bne" {
+                break;
+            }
+            let Some(&next_bb) = label_to_bb.get(next_lbl) else {
+                break;
+            };
+            let arm_bb = cur_bb + 1;
+            if next_bb <= arm_bb {
+                chain_ok = false;
+                break;
+            }
+            let Some(ref arm_lbl) = blocks[arm_bb].label else {
+                chain_ok = false;
+                break;
+            };
+            if branch_refs.get(arm_lbl).copied().unwrap_or(0) != 0 {
+                chain_ok = false;
+                break;
+            }
+            if branch_refs.get(next_lbl).copied().unwrap_or(0) != 1 || has_fallthrough_into(next_bb)
+            {
+                chain_ok = false;
+                break;
+            }
+            used_vals.insert(val);
+            arms.push((val, cur_bb, arm_bb));
+            cur_bb = next_bb;
+        }
+        if !chain_ok || arms.len() < 3 {
+            continue;
+        }
+        let default_bb = cur_bb;
+        if default_bb <= entry_bb || blocks[default_bb].label.is_none() {
+            continue;
+        }
+
+        // Build deleted dispatch blocks set (`arms[1..]`'s `disp_bb`s) and check arm fallthrough safety.
+        let mut deleted_bbs: HashSet<usize> = arms[1..].iter().map(|&(_, d, _)| d).collect();
+        let mut safe_fallthrough = true;
+        for &(_, _, arm_bb) in &arms {
+            let ends_uncond = blocks[arm_bb]
+                .inst_lines
+                .last()
+                .is_some_and(|&idx| is_uncond_term_line(&lines[idx]));
+            if !ends_uncond && deleted_bbs.contains(&(arm_bb + 1)) {
+                safe_fallthrough = false;
+                break;
+            }
+        }
+        if !safe_fallthrough {
+            continue;
+        }
+
+        // Deduplicate identical self-contained arm bodies (e.g. `4`/`7` and `5`/`6`).
+        let mut body_to_lbl: HashMap<Vec<String>, String> = HashMap::new();
+        let mut val_to_lbl: HashMap<u32, String> = HashMap::new();
+        for &(val, _, arm_bb) in &arms {
+            let arm_lbl = blocks[arm_bb].label.as_ref().unwrap().clone();
+            let ends_uncond = blocks[arm_bb]
+                .inst_lines
+                .last()
+                .is_some_and(|&idx| is_uncond_term_line(&lines[idx]));
+            if ends_uncond && !blocks[arm_bb].has_directive {
+                let sig: Vec<String> = blocks[arm_bb]
+                    .inst_lines
+                    .iter()
+                    .map(|&idx| lines[idx].trim().to_string())
+                    .collect();
+                if let Some(existing_lbl) = body_to_lbl.get(&sig) {
+                    val_to_lbl.insert(val, existing_lbl.clone());
+                    deleted_bbs.insert(arm_bb);
+                    continue;
+                }
+                body_to_lbl.insert(sig, arm_lbl.clone());
+            }
+            val_to_lbl.insert(val, arm_lbl);
+        }
+
+        // Optionally split a trailing `cmp rF, #last` conditional select inside `default_bb`.
+        let tbb_ctx = TbbCtx {
+            lines,
+            fn_start,
+            live_in: &live_in,
+            blocks: &blocks,
+            label_to_bb: &label_to_bb,
+        };
+        let split =
+            try_match_trailing_select(&tbb_ctx, entry_bb, default_bb, &rf, max_val, &used_vals);
+        let default_lbl = blocks[default_bb].label.as_ref().unwrap().clone();
+        let mut table_targets: Vec<String> = Vec::with_capacity((max_val + 1) as usize);
+        for v in 0..=max_val {
+            if let Some(lbl) = val_to_lbl.get(&v) {
+                table_targets.push(lbl.clone());
+            } else if let Some(ref sp) = split {
+                if v == sp.last_val {
+                    table_targets.push(default_lbl.clone());
+                } else {
+                    table_targets.push(sp.join_lbl.clone());
+                }
+            } else {
+                table_targets.push(default_lbl.clone());
+            }
+        }
+
+        // Verify all table targets are strictly forward of `entry_bb` and fit safely in 8-bit
+        // halfword `tbb` offsets (`offset <= 500` bytes conservatively).
+        let mut max_target_bb = entry_bb;
+        let mut forward_ok = true;
+        for lbl in &table_targets {
+            let Some(&tb) = label_to_bb.get(lbl) else {
+                forward_ok = false;
+                break;
+            };
+            if tb <= entry_bb || deleted_bbs.contains(&tb) {
+                forward_ok = false;
+                break;
+            }
+            max_target_bb = max_target_bb.max(tb);
+        }
+        if !forward_ok {
+            continue;
+        }
+        let mut est_bytes = ((max_val + 2) & !1) as usize;
+        let mut dir_ok = true;
+        for (bi, blk) in blocks
+            .iter()
+            .enumerate()
+            .take(max_target_bb)
+            .skip(entry_bb + 1)
+        {
+            if deleted_bbs.contains(&bi) {
+                continue;
+            }
+            if blk.has_directive {
+                dir_ok = false;
+                break;
+            }
+            est_bytes += blk.inst_lines.len() * 4;
+        }
+        if !dir_ok || est_bytes > 500 {
+            continue;
+        }
+
+        // Emit `tbb [pc, rF]` + byte offset table in place of `entry_bb`'s first compare.
+        let tbl_lbl = format!("{fn_prefix}__tbb_{entry_bb}");
+        let mut tbb_block = format!("    tbb [pc, {rf}]\n{tbl_lbl}:");
+        for tgt in &table_targets {
+            tbb_block.push_str(&format!("\n    .byte ({tgt} - {tbl_lbl}) / 2"));
+        }
+        tbb_block.push_str("\n    .align 2");
+        lines[blocks[entry_bb].inst_lines[0]] = tbb_block;
+        lines[blocks[entry_bb].inst_lines[1]].clear();
+
+        // Remove superseded dispatch blocks and deduplicated identical arm blocks.
+        for bi in deleted_bbs {
+            if let Some(ll) = blocks[bi].label_line {
+                lines[ll].clear();
+            }
+            for &idx in &blocks[bi].inst_lines {
+                lines[idx].clear();
+            }
+        }
+        if let Some(sp) = split {
+            for idx in sp.clear_lines {
+                lines[idx].clear();
+            }
+            if let Some((idx, rep)) = sp.replace_line {
+                lines[idx] = rep;
+            }
+        }
+        // One lowered table per pass avoids stale block/liveness indices.
+        break;
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
     forward_mov_into_store_cfg(lines, fn_start, fn_end);
     coalesce_alu_mov_across_independent_cfg(lines, fn_start, fn_end);
     fold_add_imm_zero_mem_cfg(lines, fn_start, fn_end);
+    lower_match_to_tbb_cfg(lines, fn_start, fn_end);
 }
 
 #[cfg(test)]
@@ -692,6 +1311,93 @@ mix:
         assert!(
             out.contains("    str r3, [r4, #128]\n") && !out.contains("add r0, r4, #128"),
             "expected add+str [r0, #0] folding:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue653_lowers_bounded_match_to_tbb_dedup_arms_and_guards_soundness() {
+        let asm = "\
+// fn update_voice_mirror [ret: none] [r9_vals: 0..0]
+__uvm:
+    push {r4, r5, r6, lr}
+__uvm__bb0:
+    cmp r4, #12
+    bls __uvm__bb3
+__uvm__bb1:
+    pop {r4, r5, r6, pc}
+__uvm__bb3:
+    cmp r4, #1
+    bne __uvm__bb6
+__uvm__bb5:
+    usat r6, #6, r6
+__uvm__bb4:
+    add r3, r4, r5, lsl #4
+    strb r6, [r2, r3]
+    pop {r4, r5, r6, pc}
+__uvm__bb6:
+    cmp r4, #4
+    bne __uvm__bb11
+__uvm__bb10:
+    usat r6, #7, r6
+    b __uvm__bb4
+__uvm__bb11:
+    cmp r4, #7
+    bne __uvm__bb16
+__uvm__bb15:
+    usat r6, #7, r6
+    b __uvm__bb4
+__uvm__bb16:
+    cmp r4, #5
+    bne __uvm__bb21
+__uvm__bb20:
+    sxtb r0, r6
+    ssat r6, #7, r0
+    b __uvm__bb4
+__uvm__bb21:
+    cmp r4, #6
+    bne __uvm__bb28
+__uvm__bb27:
+    sxtb r0, r6
+    ssat r6, #7, r0
+    b __uvm__bb4
+__uvm__bb28:
+    and r3, r6, #1
+    cmp r5, #0
+    it eq
+    moveq r3, #0
+    cmp r4, #12
+    it ne
+    movne r3, r6
+    mov r6, r3
+    b __uvm__bb4";
+        let out = run_ext(asm);
+        assert!(
+            out.contains("    tbb [pc, r4]\n"),
+            "expected tbb [pc, r4]:\n{out}"
+        );
+        assert!(
+            !out.contains("__uvm__bb15:") && !out.contains("__uvm__bb27:"),
+            "duplicate arms bb15 (7==4) and bb27 (6==5) must be deduplicated:\n{out}"
+        );
+        assert!(
+            !out.contains("cmp r4, #12\n    it ne"),
+            "trailing field==12 select must be split into table:\n{out}"
+        );
+        // Must assemble cleanly to valid Thumb-2 machine code.
+        crate::asm::assemble_arm(&out, 0x1000_0000, 0x1000_FFFF, None, None)
+            .expect("tbb lowered function must assemble cleanly");
+
+        // Soundness: if `r3` (written by bb28's prefix) is live-in at `__uvm__bb4`, MUST NOT split
+        // bb28's trailing select (entries 0/2/3/... must still execute bb28).
+        let live_r3 = asm.replace(
+            "    add r3, r4, r5, lsl #4\n",
+            "    add r3, r3, r5, lsl #4\n",
+        );
+        let out_live = run_ext(&live_r3);
+        assert!(
+            out_live.contains("    tbb [pc, r4]\n")
+                && out_live.contains("    cmp r4, #12\n    it ne\n"),
+            "soundness: live r3 at join must preserve bb28 select:\n{out_live}"
         );
     }
 }

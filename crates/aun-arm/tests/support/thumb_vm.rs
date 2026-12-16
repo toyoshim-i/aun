@@ -613,6 +613,19 @@ impl ThumbVm {
                 return None;
             }
         }
+        // TBB [Rn, Rm] (T1): 1110 1000 1101 Rn | 1111 0000 0000 Rm (#653)
+        if (hw1 & 0xFFF0) == 0xE8D0 && (hw2 & 0xFFF0) == 0xF000 {
+            let rn = (hw1 & 0xF) as usize;
+            let rm = (hw2 & 0xF) as usize;
+            let base = if rn == 15 {
+                pc.wrapping_add(4)
+            } else {
+                self.r[rn]
+            };
+            let off = u32::from(self.read8(base.wrapping_add(self.r[rm])));
+            self.r[15] = pc.wrapping_add(4).wrapping_add(off * 2);
+            return None;
+        }
         // Data processing (modified immediate): AND/ORR/EOR/ADD/SUB/SUBS/CMP/RSB (#291)
         if (hw1 & 0xFBE0) == 0xF000
             || (hw1 & 0xFBE0) == 0xF040

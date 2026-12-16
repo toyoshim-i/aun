@@ -132,9 +132,31 @@ fn eval_atom(tok: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
 }
 
 fn eval_expr_opt(expr: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
-    let e = expr.trim().trim_start_matches('#').trim();
+    let mut e = expr.trim().trim_start_matches('#').trim();
     if e.is_empty() {
         return None;
+    }
+    while e.starts_with('(') && e.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (idx, b) in e.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < e.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps && depth == 0 {
+            e = e[1..e.len() - 1].trim();
+        } else {
+            break;
+        }
     }
     if e.starts_with(":lower16:") || e.starts_with(":upper16:") {
         return eval_atom(e, pc, syms);
@@ -145,22 +167,41 @@ fn eval_expr_opt(expr: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64
         return Some(-v);
     }
     let bytes = e.as_bytes();
+    let mut depth = 0i32;
     for i in (1..bytes.len()).rev() {
         match bytes[i] {
-            b'|' => {
+            b')' => depth += 1,
+            b'(' => depth -= 1,
+            b'|' if depth == 0 => {
                 let l = eval_expr_opt(&e[..i], pc, syms)?;
                 let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
                 return Some(l | r);
             }
-            b'+' => {
+            b'+' if depth == 0 => {
                 let l = eval_expr_opt(&e[..i], pc, syms)?;
                 let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
                 return Some(l.wrapping_add(r));
             }
-            b'-' => {
+            b'-' if depth == 0 => {
                 let l = eval_expr_opt(&e[..i], pc, syms)?;
                 let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
                 return Some(l.wrapping_sub(r));
+            }
+            _ => {}
+        }
+    }
+    depth = 0;
+    for i in (1..bytes.len()).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => depth -= 1,
+            b'/' if depth == 0 => {
+                let l = eval_expr_opt(&e[..i], pc, syms)?;
+                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
+                if r == 0 {
+                    return None;
+                }
+                return Some(l / r);
             }
             _ => {}
         }
@@ -880,6 +921,25 @@ fn encode_inst(
             let hw2 = (if is_bl { 0xD000 } else { 0x9000 }) | (j1 << 13) | (j2 << 11) | imm11;
             emit_t32(&mut out, hw1, hw2);
         }
+        "TBB" => {
+            let inner = o0
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(|| format!("TBB expects [Rn, Rm], got `{o0}`"))?;
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if parts.len() != 2 {
+                return Err(format!("TBB expects [Rn, Rm], got `{o0}`"));
+            }
+            let rn =
+                parse_reg(parts[0]).ok_or_else(|| format!("invalid TBB base `{}`", parts[0]))?;
+            let rm =
+                parse_reg(parts[1]).ok_or_else(|| format!("invalid TBB index `{}`", parts[1]))?;
+            if rn == 13 || rm == 13 || rm == 15 {
+                return Err(format!("invalid TBB registers `{o0}`"));
+            }
+            emit_t32(&mut out, 0xE8D0 | rn, 0xF000 | rm);
+        }
         _ => {
             if let Some(cc_str) = base.strip_prefix('B')
                 && let Some(cond) = cond_code(cc_str)
@@ -1115,9 +1175,16 @@ pub fn assemble_arm(
                 ".byte" => {
                     for op in split_operands(tail) {
                         let v = if pass2 {
-                            eval_expr_opt(&op, pc, &syms).ok_or_else(|| {
+                            let val = eval_expr_opt(&op, pc, &syms).ok_or_else(|| {
                                 format!("line {}: unresolved .byte `{op}`", lineno + 1)
-                            })? as u8
+                            })?;
+                            if !(-128..=255).contains(&val) {
+                                return Err(format!(
+                                    "line {}: .byte `{op}` out of range ({val})",
+                                    lineno + 1
+                                ));
+                            }
+                            val as u8
                         } else {
                             0
                         };
@@ -1282,5 +1349,33 @@ mod tests {
             u16::from_le_bytes([out.elf_bytes[18], out.elf_bytes[19]]),
             40
         );
+    }
+
+    #[test]
+    fn issue653_assembles_tbb_and_halfword_byte_table_offsets() {
+        let src = r#"
+            .org 0x10000000
+            entry:
+                tbb [pc, r4]
+            tbl:
+                .byte (a0 - tbl) / 2
+                .byte (a1 - tbl) / 2
+                .byte (a0 - tbl) / 2
+                .align 2
+            a0:
+                mov r0, #1
+                bx lr
+            a1:
+                mov r0, #2
+                bx lr
+        "#;
+        let out = assemble_arm(src, 0x1000_0000, 0x1000_FFFF, None, None).expect("tbb asm");
+        // TBB [pc, r4]: hw1 = 0xE8DF, hw2 = 0xF004
+        assert_eq!(u16::from_le_bytes([out.bin[0], out.bin[1]]), 0xE8DF);
+        assert_eq!(u16::from_le_bytes([out.bin[2], out.bin[3]]), 0xF004);
+        // Table is 3 bytes + 1 pad byte = 4 bytes -> a0 is at tbl + 4 (halfword offset 2).
+        assert_eq!(out.bin[4], 2);
+        assert_eq!(out.bin[6], 2);
+        assert!(out.bin[5] > 2);
     }
 }

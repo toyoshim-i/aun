@@ -95,8 +95,16 @@ impl<'a> Codegen<'a> {
                     });
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 } else {
-                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
-                    let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                    let lr = if sz < 4 {
+                        self.read_val_reg_raw("r0", fid, lhs, sz)
+                    } else {
+                        self.read_val_reg("r0", fid, lhs, sz, signed)
+                    };
+                    let rr = if sz < 4 {
+                        self.read_val_reg_raw("r1", fid, rhs, sz)
+                    } else {
+                        self.read_val_reg("r1", fid, rhs, sz, signed)
+                    };
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, {rr}");
@@ -122,7 +130,11 @@ impl<'a> Codegen<'a> {
                 } else {
                     "lsr"
                 };
-                let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                let lr = if op == IrBinOp::Shl && sz < 4 && !self.fn_val_ext.contains_key(&dst) {
+                    self.read_val_reg_raw("r0", fid, lhs, sz)
+                } else {
+                    self.read_val_reg("r0", fid, lhs, sz, signed)
+                };
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
                     // Constant shift -> single-instruction Thumb-2 immediate shift (#276).
                     let sh = rc & mask;
@@ -896,6 +908,7 @@ impl<'a> Codegen<'a> {
         let dst_t = self.alloc_dst_reg(dst, sz, "r0");
         let dr = dst_t.reg;
 
+        let res_ext = ValExt::from_load(sz, v_signed);
         if t_op == f_op {
             match t_op {
                 SelOp::Reg(r) if r != dr => {
@@ -904,7 +917,7 @@ impl<'a> Codegen<'a> {
                 SelOp::Imm(c) => self.emit_mov32(dr, c),
                 SelOp::Reg(_) => {}
             }
-            self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
+            self.commit_dst_reg(dst_t, fid, dst, sz, res_ext);
             return;
         }
 
@@ -943,6 +956,6 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "    mov{cc_true} {dr}, {}", fmt_op(t_op));
             let _ = writeln!(self.asm, "    mov{cc_false} {dr}, {}", fmt_op(f_op));
         }
-        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
+        self.commit_dst_reg(dst_t, fid, dst, sz, res_ext);
     }
 }

@@ -1427,10 +1427,22 @@ impl<'a> Codegen<'a> {
             const ARG_REGS: [&str; 4] = ["r0", "r1", "r2", "r3"];
             for (i, &areg) in ARG_REGS.iter().enumerate().take(reg_params) {
                 let sid = i as SlotId;
+                let ty = &func.locals[i].ty;
+                let p_sz = type_size(self.program, ty);
                 if let Some(&r) = self.fn_slot_regs.get(&sid) {
-                    let _ = writeln!(self.asm, "    mov {r}, {areg}");
+                    let mn = if matches!(ty, IrType::Int(_) | IrType::Bool) {
+                        match (p_sz, is_signed_ty(ty)) {
+                            (1, false) => "uxtb",
+                            (1, true) => "sxtb",
+                            (2, false) => "uxth",
+                            (2, true) => "sxth",
+                            _ => "mov",
+                        }
+                    } else {
+                        "mov"
+                    };
+                    let _ = writeln!(self.asm, "    {mn} {r}, {areg}");
                 } else {
-                    let p_sz = type_size(self.program, &func.locals[i].ty);
                     let p_loc = self.slot_loc(fid, sid);
                     self.emit_store_reg(areg, p_loc, p_sz);
                 }

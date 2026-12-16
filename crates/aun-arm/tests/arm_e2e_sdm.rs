@@ -903,3 +903,109 @@ pub fn main() {
         assert_eq!(vm.read32(0x2001_0040 + 5 * 4), 0, "{label}: V_P_N[5]");
     }
 }
+
+#[test]
+fn arm_e2e_issue653_update_voice_mirror_param_ext_sat_and_tbb() {
+    let src = r#"
+target test : arm(cortex_m33) {
+    space Flash : code        @ 0x10000000..0x1003FFFF;
+    space Ram   : ram         @ 0x20000000..0x2007FFFF;
+    space Frame : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                 @ 0x20080800..0x20080FFF;
+}
+
+static mut V_MIRROR: [u8; 256] @ 0x20010000;
+static mut CASES: [u8; 8] = [0u8, 63u8, 64u8, 127u8, 128u8, 191u8, 192u8, 255u8];
+
+#[inline(never)]
+fn update_voice_mirror(v: u8 in 0..=15, field: u8, value: u8) {
+    if field > 12u8 {
+        return;
+    }
+    let m: u8 = match field {
+        1u8 => value as| u8 in 0..=63,
+        4u8 => value as| u8 in 0..=127,
+        7u8 => value as| u8 in 0..=127,
+        5u8 => ((value as i8) as| i8 in -64..=63) as u8,
+        6u8 => ((value as i8) as| i8 in -64..=63) as u8,
+        12u8 => if v == 0u8 { 0u8 } else { value & 1u8 },
+        _ => value,
+    };
+    let idx: u16 = ((v as u16) << 4u16) +% (field as u16);
+    V_MIRROR[idx] = m;
+}
+
+pub fn main() {
+    for i in 0u32..256u32 {
+        V_MIRROR[i] = 0xAAu8;
+    }
+    // Exercise every field 0..=15 across v=0..=7 with distinct test values.
+    for v in 0u8..8u8 {
+        let val: u8 = CASES[v as u32];
+        for f in 0u8..16u8 {
+            update_voice_mirror(v as! _, f, val);
+        }
+    }
+    // Also check v=15 with field=12 and odd value.
+    update_voice_mirror(15u8, 12u8, 0xFFu8);
+    update_voice_mirror(15u8, 13u8, 0x11u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #653");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #653");
+    let asm = &out.asm_listing;
+    let fn_start = asm
+        .find("// fn update_voice_mirror")
+        .expect("update_voice_mirror");
+    let body = &asm[fn_start..];
+    let fn_end = body[1..].find("// fn ").map_or(body.len(), |i| i + 1);
+    let fn_asm = &body[..fn_end];
+    let uxtb_count = fn_asm
+        .lines()
+        .filter(|l| l.trim().starts_with("uxtb "))
+        .count();
+    assert!(
+        uxtb_count <= 4,
+        "issue #653: expected <= 4 uxtb instructions (prologue + idx), got {uxtb_count}:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("usat ") && fn_asm.contains("ssat "),
+        "issue #653: expected usat/ssat saturating clamps:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("tbb [pc,"),
+        "issue #653: expected tbb [pc, rN] jump table dispatch:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let cases: [u8; 8] = [0, 63, 64, 127, 128, 191, 192, 255];
+    for (v, &val) in cases.iter().enumerate() {
+        for f in 0u8..16u8 {
+            let got = vm.read8(0x2001_0000 + ((v as u32) << 4) + u32::from(f));
+            let expected = if f > 12 {
+                0xAAu8
+            } else {
+                match f {
+                    1 => val.min(63),
+                    4 | 7 => val.min(127),
+                    5 | 6 => (val as i8).clamp(-64, 63) as u8,
+                    12 => {
+                        if v == 0 {
+                            0
+                        } else {
+                            val & 1
+                        }
+                    }
+                    _ => val,
+                }
+            };
+            assert_eq!(got, expected, "V_MIRROR[v={v}, f={f}] (val={val})");
+        }
+    }
+    assert_eq!(vm.read8(0x2001_0000 + (15 << 4) + 12), 1);
+    assert_eq!(vm.read8(0x2001_0000 + (15 << 4) + 13), 0xAA);
+}

@@ -18,6 +18,8 @@ use std::fmt::Write as _;
 #[derive(Clone, Copy)]
 pub(super) struct SatClampEmit {
     pub(super) src: ValueId,
+    pub(super) src_sz: u16,
+    pub(super) src_signed: bool,
     pub(super) dst: ValueId,
     pub(super) dst_sz: u16,
     pub(super) mn: &'static str,
@@ -144,6 +146,69 @@ fn parse_i32_cmp(
         _ => return None,
     };
     Some((x, dir, idx))
+}
+
+/// Extracts `(x, cmp_int_ty, BoundDir, cmp_idx)` from a signed (`i8`/`i16`/`i32`) or narrow
+/// unsigned (`u8`/`u16`) comparison defining `cond` (#653).
+/// Excludes `u32` because Thumb-2 `usat` treats its input as signed 32-bit.
+fn parse_int_cmp(
+    insts: &[IrInst],
+    cond: ValueId,
+    consts: &HashMap<ValueId, (i64, IntType)>,
+) -> Option<(ValueId, IntType, BoundDir, usize)> {
+    let (idx, inst) = insts
+        .iter()
+        .enumerate()
+        .find(|(_, i)| i.dst() == Some(cond))?;
+    let IrInst::BinOp {
+        op,
+        ty: IrType::Int(it),
+        lhs,
+        rhs,
+        ..
+    } = *inst
+    else {
+        return None;
+    };
+    if matches!(it, IntType::U32) {
+        return None;
+    }
+    let to_i32 = |c: i64| -> i32 {
+        match it {
+            IntType::I8 => i32::from(c as i8),
+            IntType::I16 => i32::from(c as i16),
+            IntType::I32 => c as i32,
+            IntType::U8 => i32::from(c as u8),
+            IntType::U16 => i32::from(c as u16),
+            IntType::U32 => unreachable!(),
+        }
+    };
+    let (x, eff_op, k) = if let Some(&(c, ct)) = consts.get(&rhs)
+        && ct == it
+    {
+        (lhs, op, to_i32(c))
+    } else if let Some(&(c, ct)) = consts.get(&lhs)
+        && ct == it
+    {
+        let swapped = match op {
+            IrBinOp::Lt => IrBinOp::Gt,
+            IrBinOp::Le => IrBinOp::Ge,
+            IrBinOp::Gt => IrBinOp::Lt,
+            IrBinOp::Ge => IrBinOp::Le,
+            _ => return None,
+        };
+        (rhs, swapped, to_i32(c))
+    } else {
+        return None;
+    };
+    let dir = match eff_op {
+        IrBinOp::Lt => BoundDir::Lt(k),
+        IrBinOp::Le => BoundDir::Lt(k.checked_add(1)?),
+        IrBinOp::Gt => BoundDir::Gt(k),
+        IrBinOp::Ge => BoundDir::Gt(k.checked_sub(1)?),
+        _ => return None,
+    };
+    Some((x, it, dir, idx))
 }
 
 #[derive(Clone, Copy)]
@@ -785,9 +850,93 @@ impl<'a> Codegen<'a> {
             let Some((k_outer_raw, s_inner_v, outer_inv)) = outer_parts else {
                 continue;
             };
-            if total_uses.get(&cond_outer).copied().unwrap_or(0) != 1
-                || total_uses.get(&s_inner_v).copied().unwrap_or(0) != 1
+            if total_uses.get(&cond_outer).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some((x_outer, src_it, dir_o_raw, cmp_o_i)) =
+                parse_int_cmp(insts, cond_outer, &const_i64)
+            else {
+                continue;
+            };
+            let Some(dir_o) = (if outer_inv {
+                dir_o_raw.invert()
+            } else {
+                Some(dir_o_raw)
+            }) else {
+                continue;
+            };
+
+            // Case 1 (#653): 1-sided unsigned upper clamp on `u8`/`u16` (`value as| u8 in 0..=63`
+            // or `0..=127` -> single-cycle `usat rD, #width, rS`). Safe because zero-extended
+            // `u8`/`u16` inputs are non-negative in signed 32-bit.
+            if matches!(src_it, IntType::U8 | IntType::U16)
+                && let BoundDir::Gt(hi_b) = dir_o
             {
+                let hi_opt = if const_matches_bound(k_outer_raw, hi_b, to_it) {
+                    Some(hi_b)
+                } else if let Some(hi_p1) = hi_b.checked_add(1)
+                    && const_matches_bound(k_outer_raw, hi_p1, to_it)
+                {
+                    Some(hi_p1)
+                } else {
+                    None
+                };
+                if let Some(hi) = hi_opt
+                    && hi >= 1
+                    && let Some((mn, width)) = sat_op_for_bounds(0, hi)
+                    && let Some(val_ext) = sat_val_ext_for_target(mn, width, to_it)
+                {
+                    let mut cast_skip: Option<usize> = None;
+                    let base_ok = if to_it == src_it && s_inner_v == x_outer {
+                        true
+                    } else if let Some(&ci) = def_idx.get(&s_inner_v)
+                        && total_uses.get(&s_inner_v).copied().unwrap_or(0) == 1
+                        && let IrInst::Cast {
+                            val,
+                            from_ty: IrType::Int(ft),
+                            to_ty: IrType::Int(ct),
+                            ..
+                        } = insts[ci]
+                        && val == x_outer
+                        && ft == src_it
+                        && ct == to_it
+                    {
+                        cast_skip = Some(ci);
+                        true
+                    } else {
+                        false
+                    };
+                    if base_ok {
+                        skip.insert(cmp_o_i);
+                        if let Some(ci) = cast_skip {
+                            skip.insert(ci);
+                        }
+                        if let Some(rem) = self.reg.local_rem.get_mut(&x_outer) {
+                            *rem = rem.saturating_sub(1);
+                        }
+                        emit.insert(
+                            ii,
+                            SatClampEmit {
+                                src: x_outer,
+                                src_sz: src_it.byte_size(),
+                                src_signed: false,
+                                dst: s_out,
+                                dst_sz: to_it.byte_size(),
+                                mn,
+                                width,
+                                val_ext,
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Case 2 (#617 / #653): 2-sided signed clamp on `i8`/`i16`/`i32` (`ssat`/`usat`).
+            if !matches!(src_it, IntType::I8 | IntType::I16 | IntType::I32) {
+                continue;
+            }
+            if total_uses.get(&s_inner_v).copied().unwrap_or(0) != 1 {
                 continue;
             }
             let Some(&s_inner_i) = def_idx.get(&s_inner_v) else {
@@ -816,24 +965,14 @@ impl<'a> Codegen<'a> {
             let Some((k_inner_raw, base_v, inner_inv)) = inner_parts else {
                 continue;
             };
-            let Some((x_outer, dir_o_raw, cmp_o_i)) = parse_i32_cmp(insts, cond_outer, &const_i64)
+            let Some((x_inner, src_it_i, dir_i_raw, cmp_i_i)) =
+                parse_int_cmp(insts, cond_inner, &const_i64)
             else {
                 continue;
             };
-            let Some((x_inner, dir_i_raw, cmp_i_i)) = parse_i32_cmp(insts, cond_inner, &const_i64)
-            else {
-                continue;
-            };
-            if x_outer != x_inner {
+            if x_outer != x_inner || src_it != src_it_i {
                 continue;
             }
-            let Some(dir_o) = (if outer_inv {
-                dir_o_raw.invert()
-            } else {
-                Some(dir_o_raw)
-            }) else {
-                continue;
-            };
             let Some(dir_i) = (if inner_inv {
                 dir_i_raw.invert()
             } else {
@@ -841,16 +980,33 @@ impl<'a> Codegen<'a> {
             }) else {
                 continue;
             };
-            let (lo, hi, b_outer, b_inner) = match (dir_o, dir_i) {
-                (BoundDir::Lt(lo), BoundDir::Gt(hi)) => (lo, hi, lo, hi),
-                (BoundDir::Gt(hi), BoundDir::Lt(lo)) => (lo, hi, hi, lo),
+            let (k_lo, lo_b, k_hi, hi_b) = match (dir_o, dir_i) {
+                (BoundDir::Lt(lo_b), BoundDir::Gt(hi_b)) => (k_outer_raw, lo_b, k_inner_raw, hi_b),
+                (BoundDir::Gt(hi_b), BoundDir::Lt(lo_b)) => (k_inner_raw, lo_b, k_outer_raw, hi_b),
                 _ => continue,
             };
-            if !const_matches_bound(k_outer_raw, b_outer, to_it)
-                || !const_matches_bound(k_inner_raw, b_inner, to_it)
+            let Some(lo) = (if const_matches_bound(k_lo, lo_b, to_it) {
+                Some(lo_b)
+            } else if let Some(lo_m1) = lo_b.checked_sub(1)
+                && const_matches_bound(k_lo, lo_m1, to_it)
             {
+                Some(lo_m1)
+            } else {
+                None
+            }) else {
                 continue;
-            }
+            };
+            let Some(hi) = (if const_matches_bound(k_hi, hi_b, to_it) {
+                Some(hi_b)
+            } else if let Some(hi_p1) = hi_b.checked_add(1)
+                && const_matches_bound(k_hi, hi_p1, to_it)
+            {
+                Some(hi_p1)
+            } else {
+                None
+            }) else {
+                continue;
+            };
             let Some((mn, width)) = sat_op_for_bounds(lo, hi) else {
                 continue;
             };
@@ -858,20 +1014,21 @@ impl<'a> Codegen<'a> {
                 continue;
             };
 
-            // Verify `base_v` is either `x_outer` directly (for `I32`) or a single-use
-            // `Cast(x_outer, I32 -> to_it)` in this block.
+            // Verify `base_v` is either `x_outer` directly (`to_it == src_it`) or a single-use
+            // `Cast(x_outer, src_it -> to_it)` in this block.
             let mut cast_skip: Option<usize> = None;
-            let base_ok = if to_it == IntType::I32 && base_v == x_outer {
+            let base_ok = if to_it == src_it && base_v == x_outer {
                 true
             } else if let Some(&ci) = def_idx.get(&base_v)
                 && total_uses.get(&base_v).copied().unwrap_or(0) == 1
                 && let IrInst::Cast {
                     val,
-                    from_ty: IrType::Int(IntType::I32),
+                    from_ty: IrType::Int(ft),
                     to_ty: IrType::Int(ct),
                     ..
                 } = insts[ci]
                 && val == x_outer
+                && ft == src_it
                 && ct == to_it
             {
                 cast_skip = Some(ci);
@@ -899,6 +1056,8 @@ impl<'a> Codegen<'a> {
                 ii,
                 SatClampEmit {
                     src: x_outer,
+                    src_sz: src_it.byte_size(),
+                    src_signed: true,
                     dst: s_out,
                     dst_sz: to_it.byte_size(),
                     mn,
@@ -911,7 +1070,7 @@ impl<'a> Codegen<'a> {
     }
 
     pub(super) fn emit_sat_clamp(&mut self, fid: u32, sc: SatClampEmit) {
-        let xr = self.read_val_reg("r0", fid, sc.src, 4, true);
+        let xr = self.read_val_reg("r0", fid, sc.src, sc.src_sz, sc.src_signed);
         let dst_t = self.alloc_dst_reg(sc.dst, sc.dst_sz, "r0");
         let dr = dst_t.reg;
         let _ = writeln!(self.asm, "    {} {dr}, #{}, {xr}", sc.mn, sc.width);
