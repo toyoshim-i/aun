@@ -366,12 +366,13 @@ pub fn compile_z80_sdasz80(
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
-    let opt_asm = peephole::optimize_lir_full(
+    let opt_asm = peephole::optimize_lir_full_with_goal(
         raw_asm,
         &fn_private_ranges,
         &fn_sb_ranges,
         &no_bc_fns,
         Some(&analysis.remat_info(program, &layout)),
+        program.opt_goal == aun_ir::OptGoal::Size,
     );
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
@@ -598,12 +599,13 @@ impl<'a> PipelineEnv<'a> {
             resolved_spans,
             pass1,
         )?;
-        let opt_asm = peephole::optimize_lir_full(
+        let opt_asm = peephole::optimize_lir_full_with_goal(
             raw_asm,
             private_ranges,
             sb_ranges,
             &self.no_bc_fns,
             Some(&self.analysis.remat_info(self.program, cur_layout)),
+            self.program.opt_goal == aun_ir::OptGoal::Size,
         );
         let opt_asm =
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &HashSet::new());
@@ -1355,12 +1357,13 @@ fn link_overlays(
                 origin,
                 &vis,
             )?;
-            let ovl_opt_asm = peephole::optimize_lir_full(
+            let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
                 raw_ovl,
                 fn_private_ranges,
                 fn_sb_ranges,
                 no_bc_fns,
                 Some(&analysis.remat_info(program, layout)),
+                program.opt_goal == aun_ir::OptGoal::Size,
             );
             let ovl_protected =
                 overlay_protected_smc_syms(program, blob.machine_id, blob.state_id, &ovl_opt_asm);
@@ -1807,12 +1810,13 @@ fn link_overlays(
                     origin,
                     &visible_syms,
                 )?;
-                let ovl_opt_asm = peephole::optimize_lir_full(
+                let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
                     raw_ovl,
                     fn_private_ranges,
                     fn_sb_ranges,
                     no_bc_fns,
                     Some(&analysis.remat_info(program, layout)),
+                    program.opt_goal == aun_ir::OptGoal::Size,
                 );
                 let ovl_protected = overlay_protected_smc_syms(
                     program,

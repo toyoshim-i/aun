@@ -4,7 +4,7 @@
 use super::buffer::LineBuffer;
 use super::index_copy::is_dead_at;
 use super::opt_wave::{
-    inst_of, is_barrier_comment, next_inst_idx, partition_fn_spans, split_walk_addr,
+    WalkBase, inst_of, is_barrier_comment, next_inst_idx, partition_fn_spans, split_walk_addr,
     summarize_straight_line_slice,
 };
 use super::{RuleKind, rule_view};
@@ -615,6 +615,392 @@ pub(super) fn sink_entry_param_spills_past_early_return(
     (out, changed)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticCopyKind {
+    Byte,
+    Word(Reg16),
+    Ldir,
+}
+
+struct StaticCopyItem {
+    start: usize,
+    end: usize,
+    src_expr: SymExpr,
+    dst_expr: SymExpr,
+    src_base: WalkBase,
+    src_off: i32,
+    dst_base: WalkBase,
+    dst_off: i32,
+    byte_len: u32,
+    code_bytes: u32,
+    kind: StaticCopyKind,
+}
+
+fn line_has_region_marker(line: &LirLine) -> bool {
+    matches!(
+        line.annotations.region,
+        Some(
+            LirRegion::AsmBegin
+                | LirRegion::AsmEnd
+                | LirRegion::VolatileBegin
+                | LirRegion::VolatileEnd
+        )
+    )
+}
+
+fn next_clean_inst(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    mut idx: usize,
+    end: usize,
+) -> Option<usize> {
+    while idx < end {
+        if is_barrier_comment(&lines[idx]) || line_has_region_marker(&lines[idx]) {
+            return None;
+        }
+        match &kinds[idx] {
+            RuleKind::EmptyOrComment => idx += 1,
+            RuleKind::Inst { .. } => return Some(idx),
+            RuleKind::Label(_) | RuleKind::Directive => return None,
+        }
+    }
+    None
+}
+
+fn parse_static_copy_item(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    start: usize,
+    fn_e: usize,
+) -> Option<StaticCopyItem> {
+    if is_barrier_comment(&lines[start]) || line_has_region_marker(&lines[start]) {
+        return None;
+    }
+    match inst_of(&lines[start])? {
+        LirInst::LdMem8 {
+            dst: Reg8::A,
+            addr: src,
+        } => {
+            let st_idx = next_clean_inst(lines, kinds, start + 1, fn_e)?;
+            let LirInst::StMem8 {
+                addr: dst,
+                src: Reg8::A,
+            } = inst_of(&lines[st_idx])?
+            else {
+                return None;
+            };
+            let (src_base, src_off) = split_walk_addr(src)?;
+            let (dst_base, dst_off) = split_walk_addr(dst)?;
+            if src_base == dst_base && src_off == dst_off {
+                return None;
+            }
+            Some(StaticCopyItem {
+                start,
+                end: st_idx,
+                src_expr: src.clone(),
+                dst_expr: dst.clone(),
+                src_base,
+                src_off,
+                dst_base,
+                dst_off,
+                byte_len: 1,
+                code_bytes: 6,
+                kind: StaticCopyKind::Byte,
+            })
+        }
+        LirInst::Ld16Mem {
+            dst: r16,
+            addr: src,
+        } if matches!(r16, Reg16::HL | Reg16::DE | Reg16::BC) => {
+            let st_idx = next_clean_inst(lines, kinds, start + 1, fn_e)?;
+            let LirInst::St16Mem {
+                addr: dst,
+                src: r16_st,
+            } = inst_of(&lines[st_idx])?
+            else {
+                return None;
+            };
+            if r16_st != r16 {
+                return None;
+            }
+            let (src_base, src_off) = split_walk_addr(src)?;
+            let (dst_base, dst_off) = split_walk_addr(dst)?;
+            if src_base == dst_base && src_off == dst_off {
+                return None;
+            }
+            Some(StaticCopyItem {
+                start,
+                end: st_idx,
+                src_expr: src.clone(),
+                dst_expr: dst.clone(),
+                src_base,
+                src_off,
+                dst_base,
+                dst_off,
+                byte_len: 2,
+                code_bytes: if *r16 == Reg16::HL { 6 } else { 8 },
+                kind: StaticCopyKind::Word(*r16),
+            })
+        }
+        LirInst::Ld16Imm { dst, val } if matches!(dst, Reg16::HL | Reg16::DE | Reg16::BC) => {
+            let i2 = next_clean_inst(lines, kinds, start + 1, fn_e)?;
+            let i3 = next_clean_inst(lines, kinds, i2 + 1, fn_e)?;
+            let i4 = next_clean_inst(lines, kinds, i3 + 1, fn_e)?;
+            if !matches!(inst_of(&lines[i4]), Some(LirInst::Ldir)) {
+                return None;
+            }
+            let mut hl: Option<&SymExpr> = None;
+            let mut de: Option<&SymExpr> = None;
+            let mut bc: Option<u16> = None;
+            for (r, v) in [
+                Some((*dst, val)),
+                match inst_of(&lines[i2]) {
+                    Some(LirInst::Ld16Imm { dst: d, val: v }) => Some((*d, v)),
+                    _ => None,
+                },
+                match inst_of(&lines[i3]) {
+                    Some(LirInst::Ld16Imm { dst: d, val: v }) => Some((*d, v)),
+                    _ => None,
+                },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                match r {
+                    Reg16::HL if hl.is_none() => hl = Some(v),
+                    Reg16::DE if de.is_none() => de = Some(v),
+                    Reg16::BC if bc.is_none() => {
+                        if let SymExpr::Addr(n) = v
+                            && *n > 0
+                        {
+                            bc = Some(*n);
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let (src, dst, count) = (hl?, de?, bc?);
+            let (src_base, src_off) = split_walk_addr(src)?;
+            let (dst_base, dst_off) = split_walk_addr(dst)?;
+            if src_base == dst_base && src_off == dst_off {
+                return None;
+            }
+            Some(StaticCopyItem {
+                start,
+                end: i4,
+                src_expr: src.clone(),
+                dst_expr: dst.clone(),
+                src_base,
+                src_off,
+                dst_base,
+                dst_off,
+                byte_len: u32::from(count),
+                code_bytes: 11,
+                kind: StaticCopyKind::Ldir,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// #636: Coalesce contiguous static-to-static field copies (`ld a,(S+i); ld (D+i),a`,
+/// `ld hl,(S+i); ld (D+i),hl`, and adjacent `ldir` blocks) whose `(src, dst)` addresses advance
+/// monotonically by the same delta:
+/// - `>= 3` bytes in `goal = "size"` (or `>= 5` bytes in `goal = "speed"`) -> single
+///   `ld hl, S; ld de, D; ld bc, N; ldir` (11 B) when `BC`/`DE`/`HL` (and `A` if written) are
+///   free, flags `H|PV|N` are dead (or run ends with `ldir`), `!no_bc_fns`, and ranges do not
+///   overlap.
+/// - Adjacent 1-byte pairs (`ld a,(S); ld (D),a; ld a,(S+1); ld (D+1),a`) not folded into `ldir`
+///   -> `ld hl, (S); ld (D), hl` (12 B -> 6 B, 52 T -> 32 T) when `A` and `HL` are dead after.
+pub(super) fn coalesce_static_field_copies(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+    size_mode: bool,
+) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = partition_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+    let ldir_min_bytes: u32 = if size_mode { 3 } else { 5 };
+
+    for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => Some(lbl.strip_suffix("__ix").unwrap_or(lbl.as_str())),
+            _ => None,
+        };
+        let forbid_bc = fn_name.is_some_and(|f| no_bc_fns.contains(f));
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut in_asm = false;
+        let mut in_volatile = false;
+        let mut i = fn_s;
+        while i < fn_e {
+            match lines[i].annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => in_asm = false,
+                Some(LirRegion::VolatileBegin) => in_volatile = true,
+                Some(LirRegion::VolatileEnd) => in_volatile = false,
+                _ => {}
+            }
+            if in_asm || in_volatile {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            let Some(first) = parse_static_copy_item(lines, &kinds, i, fn_e) else {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            };
+
+            let mut run = vec![first];
+            let mut total_bytes = run[0].byte_len;
+            let mut orig_code_bytes = run[0].code_bytes;
+            loop {
+                let prev_end = run.last().unwrap().end;
+                let Some(next_start) = next_clean_inst(lines, &kinds, prev_end + 1, fn_e) else {
+                    break;
+                };
+                let Some(next_item) = parse_static_copy_item(lines, &kinds, next_start, fn_e)
+                else {
+                    break;
+                };
+                let f = &run[0];
+                let expected_src = i64::from(f.src_off) + i64::from(total_bytes);
+                let expected_dst = i64::from(f.dst_off) + i64::from(total_bytes);
+                if next_item.src_base == f.src_base
+                    && next_item.dst_base == f.dst_base
+                    && i64::from(next_item.src_off) == expected_src
+                    && i64::from(next_item.dst_off) == expected_dst
+                {
+                    total_bytes += next_item.byte_len;
+                    orig_code_bytes += next_item.code_bytes;
+                    run.push(next_item);
+                } else {
+                    break;
+                }
+            }
+
+            if run.len() < 2 {
+                let end = run[0].end;
+                out.extend_from_slice(&lines[i..=end]);
+                i = end + 1;
+                continue;
+            }
+
+            let run_end = run.last().unwrap().end;
+            let after = run_end + 1;
+            let f = &run[0];
+            let overlaps = f.src_base == f.dst_base && {
+                let s0 = i64::from(f.src_off);
+                let s1 = s0 + i64::from(total_bytes);
+                let d0 = i64::from(f.dst_off);
+                let d1 = d0 + i64::from(total_bytes);
+                s0 < d1 && d0 < s1
+            };
+
+            if !overlaps
+                && !forbid_bc
+                && total_bytes >= ldir_min_bytes
+                && orig_code_bytes > 11
+                && let Ok(len_u16) = u16::try_from(total_bytes)
+            {
+                let ends_with_ldir = run.last().unwrap().kind == StaticCopyKind::Ldir;
+                let mut req_regs = if ends_with_ldir {
+                    RegSet::NONE
+                } else {
+                    RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::BC)
+                };
+                if run.iter().any(|it| it.kind == StaticCopyKind::Byte) {
+                    req_regs |= RegSet::r8(Reg8::A);
+                }
+                let req_flags = if ends_with_ldir {
+                    FlagSet::NONE
+                } else {
+                    FlagSet::H | FlagSet::PV | FlagSet::N
+                };
+                if is_dead_at(lines, &kinds, fn_e, &label_pos, after, req_regs, req_flags) {
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val: f.src_expr.clone(),
+                    }));
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val: f.dst_expr.clone(),
+                    }));
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::BC,
+                        val: SymExpr::Addr(len_u16),
+                    }));
+                    out.push(LirLine::from(LirInst::Ldir));
+                    changed = true;
+                    i = after;
+                    continue;
+                }
+            }
+
+            // Fallback: coalesce adjacent 1-byte static copies into 16-bit `ld hl, (S); ld (D), hl`.
+            let mut k = 0usize;
+            while k < run.len() {
+                if k + 1 < run.len()
+                    && run[k].kind == StaticCopyKind::Byte
+                    && run[k + 1].kind == StaticCopyKind::Byte
+                {
+                    let a = &run[k];
+                    let b = &run[k + 1];
+                    let pair_overlaps = a.src_base == a.dst_base && {
+                        let s0 = i64::from(a.src_off);
+                        let d0 = i64::from(a.dst_off);
+                        s0 < d0 + 2 && d0 < s0 + 2
+                    };
+                    let pair_after = b.end + 1;
+                    let req = RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL);
+                    if !pair_overlaps
+                        && is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            pair_after,
+                            req,
+                            FlagSet::NONE,
+                        )
+                    {
+                        out.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr: a.src_expr.clone(),
+                        }));
+                        out.push(LirLine::from(LirInst::St16Mem {
+                            addr: a.dst_expr.clone(),
+                            src: Reg16::HL,
+                        }));
+                        changed = true;
+                        k += 2;
+                        continue;
+                    }
+                }
+                let item = &run[k];
+                let slice_end = if k + 1 < run.len() {
+                    run[k + 1].start
+                } else {
+                    after
+                };
+                out.extend_from_slice(&lines[item.start..slice_end]);
+                k += 1;
+            }
+            i = after;
+        }
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +1207,219 @@ sum4:
         assert!(
             opt.contains("ld (__aun_ram + 5), a") || !opt.contains("__aun_ram + 5"),
             "issue #622 soundness: must never read __aun_ram + 5 without its feeding store:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue636_coalesces_static_field_copies_to_ldir_and_16bit_pairs_with_guards() {
+        let run = |asm: &str, no_bc: &[&str], size_mode: bool| -> (String, bool) {
+            let lines =
+                LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
+            let no_bc_set: HashSet<String> = no_bc.iter().map(|s| (*s).to_string()).collect();
+            let (out, changed) = coalesce_static_field_copies(&lines, &no_bc_set, size_mode);
+            (
+                out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n"),
+                changed,
+            )
+        };
+
+        // All 4 runs from `sys_stage_end_impl_bb4` in #636 (131 B -> 4 * 11 B = 44 B in size mode):
+        let bbb88_runs = "\
+sys_stage_end:
+    ld a, (0xEC89)
+    ld (0xF355), a
+    ld hl, (0xEC8A)
+    ld (0xF356), hl
+    ld hl, (0xEC8C)
+    ld (0xF358), hl
+    ld a, (0xECA6)
+    ld (0xF35A), a
+    ld a, (0xECA7)
+    ld (0xF35B), a
+    ld a, (0xECA8)
+    ld (0xF35C), a
+    ld a, (0xECA9)
+    ld (0xF35D), a
+    ld hl, (0xF01E)
+    ld (0xF360), hl
+    ld a, (0xF020)
+    ld (0xF362), a
+    ld a, (0xF021)
+    ld (0xF363), a
+    ld a, (0xF022)
+    ld (0xF364), a
+    ld a, (0xF023)
+    ld (0xF365), a
+    ld a, (0xF024)
+    ld (0xF366), a
+    ld a, (0xF025)
+    ld (0xF367), a
+    ld a, (0xF026)
+    ld (0xF368), a
+    ld a, (0xF02E)
+    ld (0xF369), a
+    ld a, (0xF02F)
+    ld (0xF36A), a
+    ld a, (0xF030)
+    ld (0xF36B), a
+    ld a, (0xF031)
+    ld (0xF36C), a
+    ld a, (0xF032)
+    ld (0xF36D), a
+    ld hl, 0xF033
+    ld de, 0xF36E
+    ld bc, 0x0005
+    ldir
+    ret ; @live=-
+";
+        let (got_sz, ch_sz) = run(bbb88_runs, &[], true);
+        assert!(ch_sz);
+        assert_eq!(
+            got_sz.matches("ldir").count(),
+            4,
+            "expected 4 ldirs:\n{got_sz}"
+        );
+        assert!(
+            got_sz.contains("ld hl, 0xEC89\n    ld de, 0xF355\n    ld bc, 0x0005\n    ldir")
+                && got_sz.contains("ld hl, 0xECA6\n    ld de, 0xF35A\n    ld bc, 0x0004\n    ldir")
+                && got_sz.contains("ld hl, 0xF01E\n    ld de, 0xF360\n    ld bc, 0x0009\n    ldir")
+                && got_sz.contains("ld hl, 0xF02E\n    ld de, 0xF369\n    ld bc, 0x000A\n    ldir"),
+            "issue #636: expected all 4 runs coalesced into single ldirs:\n{got_sz}"
+        );
+
+        // Speed mode: 4-byte run uses 2x 16-bit `ld hl` (64 T) instead of `ldir` (109 T),
+        // while 5+/9/10-byte runs use `ldir`.
+        let (got_sp, ch_sp) = run(bbb88_runs, &[], false);
+        assert!(ch_sp);
+        assert_eq!(got_sp.matches("ldir").count(), 3, "speed mode:\n{got_sp}");
+        assert!(
+            got_sp.contains(
+                "ld hl, (0xECA6)\n    ld (0xF35A), hl\n    ld hl, (0xECA8)\n    ld (0xF35C), hl"
+            ),
+            "issue #636 speed mode: 4-byte run should coalesce into 2x 16-bit pairs:\n{got_sp}"
+        );
+
+        // 2-byte run coalesces into `ld hl, (S); ld (D), hl` even in `no_bc_fns`.
+        let pair_asm = "\
+copy2:
+    ld a, (0xC100)
+    ld (0xC200), a
+    ld a, (0xC101)
+    ld (0xC201), a
+    ret ; @live=-
+";
+        let (got_p, ch_p) = run(pair_asm, &["copy2"], true);
+        assert!(ch_p);
+        assert!(
+            got_p.contains("ld hl, (0xC100)\n    ld (0xC200), hl") && !got_p.contains("ld a,"),
+            "issue #636: 2-byte pair should become ld hl,(S); ld (D),hl:\n{got_p}"
+        );
+
+        // Soundness 1: overlapping forward copy (`0xC100..0xC103 -> 0xC101..0xC104`) MUST NOT coalesce.
+        let overlap_asm = "\
+ovl_fn:
+    ld a, (0xC100)
+    ld (0xC101), a
+    ld a, (0xC101)
+    ld (0xC102), a
+    ld a, (0xC102)
+    ld (0xC103), a
+    ret ; @live=-
+";
+        let (_, ch_ov) = run(overlap_asm, &[], true);
+        assert!(
+            !ch_ov,
+            "issue #636 soundness: overlapping range must not coalesce"
+        );
+
+        // Soundness 2: live BC blocks `ldir`, falls back to 16-bit pairs.
+        let bc_live_asm = "\
+bc_live:
+    ld a, (0xC100)
+    ld (0xC200), a
+    ld a, (0xC101)
+    ld (0xC201), a
+    ld a, (0xC102)
+    ld (0xC202), a
+    ld (0xC300), bc
+    ret ; @live=-
+";
+        let (got_bc, _) = run(bc_live_asm, &[], true);
+        assert!(
+            !got_bc.contains("ldir"),
+            "live BC must block ldir:\n{got_bc}"
+        );
+        assert!(
+            got_bc.contains("ld hl, (0xC100)\n    ld (0xC200), hl"),
+            "live BC should still allow 16-bit pair fallback:\n{got_bc}"
+        );
+
+        // Soundness 3: live A after byte run blocks BOTH `ldir` and `ld hl` on final byte.
+        let a_live_asm = "\
+a_live:
+    ld a, (0xC100)
+    ld (0xC200), a
+    ld a, (0xC101)
+    ld (0xC201), a
+    ret ; @live=a
+";
+        let (_, ch_al) = run(a_live_asm, &[], true);
+        assert!(!ch_al, "live A must block coalescing byte copies");
+    }
+
+    #[test]
+    fn issue636_e2e_minimal_repro_coalesces_to_single_9byte_ldir() {
+        let src = r#"
+            target repro : z80 {
+                space Rom : code @ 0x0000..0x7FFF;
+                space Ram : ram  @ 0xC000..0xFFFF;
+            }
+            struct Src { a: u8, b: u8, c: u8, d: u8, e: [u8; 5] }
+            struct Dst { a: u8, b: u8, c: u8, d: u8, e: [u8; 5] }
+            static mut S: Src @ 0xC100;
+            static mut D: Dst @ 0xC200;
+
+            #[inline(never)]
+            pub fn copy_fields() {
+                D.a = S.a;
+                D.b = S.b;
+                D.c = S.c;
+                D.d = S.d;
+                D.e = S.e;
+            }
+
+            pub fn main() {
+                S.a = 1u8;
+                S.b = 2u8;
+                S.c = 3u8;
+                S.d = 4u8;
+                S.e[0] = 5u8;
+                S.e[1] = 6u8;
+                S.e[2] = 7u8;
+                S.e[3] = 8u8;
+                S.e[4] = 9u8;
+                copy_fields();
+            }
+        "#;
+        let mut prog = aun_front::compile_str(0, src).expect("front #636");
+        prog.opt_goal = aun_ir::OptGoal::Size;
+        let opts = crate::CompileOptions {
+            release: true,
+            ..Default::default()
+        };
+        let out = crate::compile_z80_with_options(&prog, &[], opts).expect("compile_z80 #636");
+        let asm = &out.asm_listing;
+        let fn_start = asm.find("copy_fields:").expect("copy_fields label");
+        let fn_rest = &asm[fn_start..];
+        let fn_end = fn_rest.find("\n    ret").map_or(fn_rest.len(), |p| p + 8);
+        let body = &fn_rest[..fn_end];
+        assert!(
+            body.contains("ld hl, 0xC100")
+                && body.contains("ld de, 0xC200")
+                && body.contains("ld bc, 0x0009")
+                && body.contains("ldir")
+                && !body.contains("ld a,"),
+            "issue #636 E2E: expected single 9-byte ldir in copy_fields:\n{body}"
         );
     }
 }

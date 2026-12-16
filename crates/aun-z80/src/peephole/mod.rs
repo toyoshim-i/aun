@@ -77,7 +77,14 @@ pub fn optimize_asm_full(
     no_bc_fns: &HashSet<String>,
 ) -> String {
     let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
-    let lines = optimize_lines(lines, fn_private_ranges, fn_sb_ranges, no_bc_fns, None);
+    let lines = optimize_lines(
+        lines,
+        fn_private_ranges,
+        fn_sb_ranges,
+        no_bc_fns,
+        None,
+        false,
+    );
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
     if src.ends_with('\n') {
         out.push('\n');
@@ -146,6 +153,7 @@ pub(crate) fn build_fn_private_ranges(
     fn_private_ranges
 }
 
+#[cfg(test)]
 pub(crate) fn optimize_lir_full(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
@@ -153,12 +161,31 @@ pub(crate) fn optimize_lir_full(
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) -> LirEmission {
+    optimize_lir_full_with_goal(
+        stream,
+        fn_private_ranges,
+        fn_sb_ranges,
+        no_bc_fns,
+        remat_info,
+        false,
+    )
+}
+
+pub(crate) fn optimize_lir_full_with_goal(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
+) -> LirEmission {
     LirEmission::from_lines(optimize_lines(
         stream.into_lines(),
         fn_private_ranges,
         fn_sb_ranges,
         no_bc_fns,
         remat_info,
+        size_mode,
     ))
 }
 
@@ -168,6 +195,7 @@ fn optimize_lines(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
 ) -> Vec<LirLine> {
     let mut lines: LineBuffer = lines.into();
     let mut converged = false;
@@ -316,6 +344,7 @@ fn optimize_lines(
     lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
     let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
