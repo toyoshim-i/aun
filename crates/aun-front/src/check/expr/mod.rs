@@ -521,11 +521,18 @@ impl<'a> FnLowerer<'a> {
                 }
                 if let Some((cty, cval)) = self.checker.consts.get(name).cloned() {
                     let dst = self.fresh_val();
-                    self.emit(IrInst::ConstInt {
-                        dst,
-                        ty: cty.clone(),
-                        val: cval,
-                    });
+                    if cty == IrType::Bool {
+                        self.emit(IrInst::ConstBool {
+                            dst,
+                            val: cval != 0,
+                        });
+                    } else {
+                        self.emit(IrInst::ConstInt {
+                            dst,
+                            ty: cty.clone(),
+                            val: cval,
+                        });
+                    }
                     if matches!(cty, IrType::Int(_)) {
                         self.val_ranges.insert(dst, IntRange::singleton(cval));
                     }

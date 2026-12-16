@@ -28,5 +28,6 @@ mod overlay_asm_2;
 #[path = "../support/tracking_bench.rs"]
 mod tracking_bench;
 
+mod issue659_665;
 #[path = "../support/lir_effects.rs"]
 mod lir_effects;
