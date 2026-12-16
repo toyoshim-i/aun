@@ -1196,6 +1196,7 @@ tick_a:
     ld de, 0x0030
     or a
     sbc hl, de
+    ld a, l
     jr c, tick_a_1
     ld hl, (0xC000)
     ld de, 0x0030
@@ -1211,6 +1212,7 @@ tick_a_1:
     ld de, 0x00E0
     or a
     sbc hl, de
+    ld a, l
     jr c, tick_a_2
     ld hl, (0xC000)
     ld de, 0x00E0
@@ -1226,6 +1228,7 @@ tick_a_2:
     ld de, 0x01A0
     or a
     sbc hl, de
+    ld a, l
     jr c, tick_a_3
     ld hl, (0xC000)
     ld de, 0x01A0
@@ -1241,6 +1244,7 @@ tick_a_3:
     ld de, 0x0240
     or a
     sbc hl, de
+    ld a, l
     ret c
     ld hl, (0xC000)
     ld de, 0x0240
@@ -1568,5 +1572,166 @@ fn issue582_skips_4byte_micro_outlining_under_size_mode() {
     assert!(
         !out.contains("__aun_out_"),
         "issue #582: expected no __aun_out_ helpers:\n{out}"
+    );
+}
+
+#[test]
+fn issue648_skips_6byte_non_call_and_inline_always_outlining() {
+    // 6-byte non-call fragments (`s5a_dec3` saturating decrement, bool-to-reg, index-pair load)
+    // save only 3 B/site while paying +27 T (`call` + `ret`) and must not be outlined in either
+    // speed or size mode.
+    let asm = "\
+s5a_dec3:
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    inc hl
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    ret
+s5a_dec_other:
+    ld hl, 0xEF20
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    ret
+s5a_pairs:
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld (0xC000), hl
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld (0xC002), hl
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld (0xC004), hl
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld (0xC006), hl
+    ret
+";
+    for size_mode in [false, true] {
+        let mut items = parse_zilog_to_lir(asm);
+        let helpers = outline_lir_with_goal_and_annots(
+            &mut items,
+            &HashSet::new(),
+            "__aun_out_",
+            None,
+            size_mode,
+            &HashSet::new(),
+        );
+        let out = crate::lir::format_zilog_lir(&items);
+        assert_eq!(
+            helpers, 0,
+            "issue #648: 6-byte non-call fragments must not outline (size_mode={size_mode}):\n{out}"
+        );
+    }
+
+    // Short (< 10 B) non-call fragments in a loop-called (`loop_hot`) callee stay inline under
+    // size mode so inner-loop callees do not pay +27 T per iteration for 7-9 B helpers.
+    let loop_callee_asm = "\
+outer_loop:
+outer_loop_bb0:
+    call hot_callee
+    djnz outer_loop_bb0
+    ret
+hot_callee:
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    inc hl
+    ld (0xC000), a
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    inc hl
+    ld (0xC001), a
+    ld a, (hl)
+    sub 0x01
+    adc a, 0x00
+    ld (hl), a
+    inc hl
+    ld (0xC002), a
+    ret
+";
+    let mut lc_items = parse_zilog_to_lir(loop_callee_asm);
+    let lc_helpers = outline_lir_with_goal_and_annots(
+        &mut lc_items,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let lc_out = crate::lir::format_zilog_lir(&lc_items);
+    assert_eq!(
+        lc_helpers, 0,
+        "issue #648: 7-byte non-call fragment in loop-called callee must not outline under size mode:\n{lc_out}"
+    );
+
+    // `#[inline(always)]` functions must be protected in `outline_lir_for_program`.
+    let mut prog = aun_ir::IrProgram {
+        opt_goal: aun_ir::OptGoal::Size,
+        ..Default::default()
+    };
+    prog.functions.push(aun_ir::IrFunction {
+        id: 0,
+        name: "inline_always_fn".to_string(),
+        is_pub: true,
+        inline_hint: aun_ir::InlineHint::Always,
+        is_hot: false,
+        param_count: 0,
+        locals: Vec::new(),
+        ret_ty: aun_ir::IrType::Unit,
+        is_test: false,
+        expected_panic: None,
+        is_reentrant: false,
+        interrupt_source: None,
+        isr_using: None,
+        requires_banks: Vec::new(),
+        requires_di: false,
+        overlay_state: None,
+        owner_state: None,
+        mock_target: None,
+        export_name: None,
+        cycle_budget: None,
+        loop_bounds: HashMap::new(),
+        branch_hints: HashMap::new(),
+        blocks: Vec::new(),
+        next_val: 0,
+    });
+    let ia_asm = "\
+inline_always_fn:
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    ret
+";
+    let mut ia_items = parse_zilog_to_lir(ia_asm);
+    let ia_helpers =
+        outline_lir_for_program(&prog, &mut ia_items, &HashSet::new(), "__aun_out_", None);
+    assert_eq!(
+        ia_helpers, 0,
+        "issue #648: #[inline(always)] function must not be outlined"
     );
 }

@@ -867,10 +867,13 @@ pub(super) fn is_protected_fn_label(name: &str, hot_fns: &HashSet<String>) -> bo
 }
 
 /// Outlines repeated LIR sequences respecting `program.opt_goal`, per-function
-/// `[opt] speed` / `#[hot]` / `#[budget(...)]` protection, and BCD runtime helpers (#308, #564, #582).
-/// Under `OptGoal::Size`, allows 5-byte tail-jumped call setups (`ends_with_call`) and >= 6-byte
-/// non-call fragments (with `>= 3 B` net savings) and outlines unprotected functions even when
-/// called from an outer loop (still skipping instructions strictly inside loops).
+/// `[opt] speed` / `#[hot]` / `#[inline(always)]` / `#[budget(...)]` protection, and BCD
+/// runtime helpers (#308, #564, #582, #648).
+/// Requires >= 7-byte generic non-call fragments (saving >= 4 B/site) so 5-6 byte fragments
+/// do not pay +27 T `call`/`ret` overhead just to save 2-3 B/site. Under `OptGoal::Size`,
+/// also allows 5-byte tail-jumped call setups (`ends_with_call`) and `#621` `u8` table lookup
+/// suffixes outside loop-called functions, and requires >= 10 B for non-call helpers in
+/// loop-called (`loop_hot`) functions (still skipping instructions strictly inside loops).
 pub fn outline_lir_for_program(
     program: &aun_ir::IrProgram,
     items: &mut Vec<LirItem>,
@@ -882,6 +885,7 @@ pub fn outline_lir_for_program(
     let mut protected_fns: HashSet<String> = HashSet::new();
     for f in &program.functions {
         if f.is_hot
+            || f.inline_hint == aun_ir::InlineHint::Always
             || program.fn_opt_goals.get(&f.id) == Some(&aun_ir::OptGoal::Speed)
             || f.cycle_budget.is_some()
         {
@@ -1265,15 +1269,22 @@ pub fn outline_lir_with_goal_and_annots(
                     },
                 ]
             );
-            // Require >= 6 B for generic non-call helpers (saving >= 3 B/site to justify +27 T
-            // `call`/`ret`), while allowing 5 B tail-jumped call setups (`#308`, `#582`) and
-            // `#621` `u8` table lookup suffixes under `--opt=size`.
-            let min_seq_bytes = if size_mode && is_u8_table_idx_4b {
+            // Require >= 7 B (saving >= 4 B/site) for generic non-call helpers so 5-6 B
+            // fragments do not pay +27 T `call`/`ret` overhead just to save 2-3 B/site
+            // (#582, #648). Keep 5 B tail-jumped call setups (`#308`) and `#621` `u8` table
+            // lookup suffixes eligible under `--opt=size`. Also avoid outlining short (< 10 B)
+            // non-call fragments inside loop-called functions (`hot.loop_hot`) under size mode.
+            let any_loop_hot = positions
+                .iter()
+                .any(|&p| hot.item_fn[p].is_some_and(|fid| hot.loop_hot[fid]));
+            let min_seq_bytes = if size_mode && is_u8_table_idx_4b && !any_loop_hot {
                 4
-            } else if size_mode && (ends_with_call || is_u8_table_idx_5b) {
+            } else if size_mode && (ends_with_call || (is_u8_table_idx_5b && !any_loop_hot)) {
                 5
+            } else if !ends_with_call && any_loop_hot {
+                10
             } else {
-                6
+                7
             };
             if seq_bytes < min_seq_bytes {
                 continue;
@@ -1287,6 +1298,8 @@ pub fn outline_lir_with_goal_and_annots(
             let savings = (count * seq_bytes) as isize - (count * 3 + helper_bytes) as isize;
             let min_savings = if size_mode && is_u8_table_idx_5b {
                 2
+            } else if !ends_with_call && seq_bytes < 10 {
+                4
             } else if seq_bytes < 10 {
                 3
             } else {

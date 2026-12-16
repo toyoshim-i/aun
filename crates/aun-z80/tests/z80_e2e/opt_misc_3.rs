@@ -1904,3 +1904,70 @@ pub fn main() -> i16 {
     // big_sum   = 7 + 300 - 50 + 9 = 266
     assert_eq!(cpu.hl() as i16, 962 + 266);
 }
+
+#[test]
+fn z80_e2e_issue648_no_6byte_outliner_stubs_in_s5a_dec3() {
+    let src = r#"
+static mut TIMERS: [u8; 6] = [3, 0, 5, 1, 2, 0];
+
+#[inline(never)]
+fn dec3(t: &mut [u8; 3]) {
+    t[0] = t[0] -| 1u8;
+    t[1] = t[1] -| 1u8;
+    t[2] = t[2] -| 1u8;
+}
+
+#[inline(never)]
+fn dec3_b(t: &mut [u8; 3]) {
+    t[0] = t[0] -| 1u8;
+    t[1] = t[1] -| 1u8;
+    t[2] = t[2] -| 1u8;
+}
+
+pub fn main() -> u8 {
+    let mut a: [u8; 3] = [3u8, 0u8, 5u8];
+    let mut b: [u8; 3] = [1u8, 2u8, 0u8];
+    dec3(&mut a);
+    dec3_b(&mut b);
+    TIMERS[0] = a[0];
+    TIMERS[1] = a[1];
+    TIMERS[2] = a[2];
+    TIMERS[3] = b[0];
+    TIMERS[4] = b[1];
+    TIMERS[5] = b[2];
+    TIMERS[0] +% TIMERS[1] +% TIMERS[2] +% TIMERS[3] +% TIMERS[4] +% TIMERS[5]
+}
+"#;
+    for opt_goal in [aun_ir::OptGoal::Speed, aun_ir::OptGoal::Size] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #648");
+        prog.opt_goal = opt_goal;
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0xC000,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("bin #648");
+        let dec3_start = out
+            .asm_listing
+            .find("dec3:\n")
+            .expect("dec3 label in listing");
+        let dec3_rest = &out.asm_listing[dec3_start..];
+        let dec3_end = dec3_rest.find("\n\n").unwrap_or(dec3_rest.len());
+        let dec3_asm = &dec3_rest[..dec3_end];
+        assert!(
+            !dec3_asm.contains("__aun_out_"),
+            "issue #648: dec3 must not call 6-byte outlined stub (opt_goal={opt_goal:?}):\n{dec3_asm}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        // [3,0,5,1,2,0] -> [2,0,4,0,1,0] -> sum = 7
+        assert_eq!(cpu.a, 7, "opt_goal={opt_goal:?}");
+    }
+}
