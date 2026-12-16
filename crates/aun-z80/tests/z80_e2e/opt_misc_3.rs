@@ -2226,3 +2226,150 @@ pub fn main() -> u8 {
     // First call finds ball[1] rising -> 1; second call has flags=0x80 -> 0; total = 1.
     assert_eq!(cpu.a, 1u8);
 }
+
+#[test]
+fn z80_e2e_issue651_uchiguri_isolates_main_frame_across_naked_machine_dispatch() {
+    let src = r#"
+static mut G_TICK: u8 = 0;
+static mut G_SINK: u16 = 0;
+static mut G_ARR: [u16; 4] = [0xEF01, 0xEF02, 0xEF03, 0xEF04];
+
+#[inline(never)]
+fn s3_bits(p: &mut [u16; 4], x: u8, y: u8, z: u8) -> u16 {
+    // Force Uchiguri local/scratch spills across an inner call so `s3_bits` writes
+    // into its own Uchiguri RAM frame (analogous to `ld (__aun_ram + 799), hl` with 0xEFxx).
+    let a: u16 = p[0] +% (x as u16);
+    let b: u16 = p[1] +% (y as u16);
+    let c: u16 = p[2] +% (z as u16);
+    let d: u16 = p[3] +% a +% b;
+    s3_leaf(a, b, c, d)
+}
+
+#[inline(never)]
+fn s3_leaf(a: u16, b: u16, c: u16, d: u16) -> u16 {
+    G_SINK = a +% b +% c +% d;
+    G_SINK
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Stage1;
+    state Stage3;
+    transitions { Stage1 -> Stage3; }
+    initial Stage1;
+}
+
+impl Game {
+    on Stage1 {
+        fn step_ball_fast() {
+            G_SINK = 1;
+        }
+        fn render_reticles() {
+            G_SINK = G_SINK +% 1;
+        }
+    }
+    on Stage3 {
+        fn step_ball_fast() {
+            G_SINK = s3_bits(&mut G_ARR, 3u8, 5u8, 7u8);
+        }
+        fn render_reticles() {
+            let v: u16 = s3_bits(&mut G_ARR, 11u8, 13u8, 17u8);
+            G_SINK = v;
+        }
+    }
+}
+
+static mut G_GAME: Game = Game::Stage1;
+
+#[naked]
+fn physics_step_frame() {
+    asm!(
+        "call {Game::step_ball_fast}",
+        "jp {Game::render_reticles}",
+    );
+}
+
+pub fn main() -> u8 {
+    G_ARR[0] = 0xEF01;
+    G_ARR[1] = 0xEF02;
+    G_ARR[2] = 0xEF03;
+    G_ARR[3] = 0xEF04;
+    G_TICK = 0x2A;
+    G_GAME.goto(Stage3);
+    // Keep multiple live locals in `main()` across `physics_step_frame()` so they spill into
+    // `main`'s Uchiguri RAM frame; `s3_bits` must NOT overlap or clobber them!
+    let frame_start_tick: u8 = G_TICK;
+    let keep_a: u8 = frame_start_tick +% 1u8;
+    let keep_b: u8 = frame_start_tick +% 2u8;
+    let keep_c: u8 = frame_start_tick +% 3u8;
+    let keep_d: u8 = frame_start_tick +% 4u8;
+    physics_step_frame();
+    let sum: u8 = frame_start_tick +% keep_a +% keep_b +% keep_c +% keep_d;
+    sum
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #651");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("bin #651");
+
+    // Verify `main`'s Uchiguri RAM frame is strictly above (disjoint from) `s3_bits` and
+    // `Game::Stage3::step_ball_fast` / `Game::Stage3::render_reticles`.
+    let main_frame = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main frame");
+    let main_lo = main_frame.locals_base;
+    let main_hi = main_frame.scratch_base + main_frame.scratch_size;
+    assert!(
+        main_hi > main_lo,
+        "issue #651 test must spill live locals in main(): {main_frame:?}"
+    );
+    let mut checked_s3_bits = false;
+    for callee_name in [
+        "s3_bits",
+        "s3_leaf",
+        "Game::Stage3::step_ball_fast",
+        "Game::Stage3::render_reticles",
+    ] {
+        if let Some(cf) = out.fn_frames.iter().find(|f| f.name == callee_name) {
+            let c_lo = cf.locals_base;
+            let c_hi = cf.scratch_base + cf.scratch_size;
+            if callee_name == "s3_bits" {
+                assert!(
+                    c_hi > c_lo,
+                    "issue #651 test must allocate Uchiguri frame for s3_bits: {cf:?}"
+                );
+                checked_s3_bits = true;
+            }
+            if c_hi > c_lo {
+                assert!(
+                    main_lo >= c_hi,
+                    "issue #651: main Uchiguri frame [0x{main_lo:04X}..0x{main_hi:04X}) must not overlap `{callee_name}` frame [0x{c_lo:04X}..0x{c_hi:04X})"
+                );
+            }
+        }
+    }
+    assert!(checked_s3_bits, "expected s3_bits frame in RamLayout");
+
+    // Execute on Z80 VM and confirm live locals in `main()` survive `physics_step_frame()`!
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Run via startup (`__aun_start` / `code_origin`) so SMC dispatch vectors initialize.
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    // Expected: 0x2A + 0x2B + 0x2C + 0x2D + 0x2E = 5 * 42 + 10 = 220 (0xDC)
+    assert_eq!(
+        cpu.a, 220u8,
+        "issue #651: main()'s live locals were clobbered across #[naked] machine dispatch!"
+    );
+}

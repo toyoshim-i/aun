@@ -48,8 +48,10 @@ pub struct RamLayout {
     pub machine_stage_addr: Option<u16>,
 }
 
-use aun_ir::call_graph::mark_reachable as mark_reach;
 pub use aun_ir::call_graph::split_isr_shared_reentrant_fns;
+use aun_ir::call_graph::{
+    mark_reachable as mark_reach, scan_asm_call_targets, scan_extern_call_targets,
+};
 
 /// Allocates fixed RAM addresses for banked globals, unbanked globals, and non-overlapping
 /// call-tree function locals and SSA temporary scratch slots.
@@ -412,15 +414,29 @@ pub fn allocate_uchiguri_with_analysis(
     for f in &program.functions {
         for bb in &f.blocks {
             for inst in &bb.insts {
-                if let IrInst::AddrFn {
-                    target: IrFnTarget::Fn(fid),
-                    ..
-                } = inst
-                {
-                    let c = *fid as usize;
-                    if c < n && addr_taken_seen.insert(c) {
-                        addr_taken_fns.push(c);
+                match inst {
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Fn(fid),
+                        ..
+                    } => {
+                        let c = *fid as usize;
+                        if c < n && addr_taken_seen.insert(c) {
+                            addr_taken_fns.push(c);
+                        }
                     }
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Extern(eid),
+                        ..
+                    } => {
+                        if let Some(scan) = scan_extern_call_targets(program, *eid) {
+                            for c in scan.callees {
+                                if c < n && addr_taken_seen.insert(c) {
+                                    addr_taken_fns.push(c);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -535,18 +551,52 @@ pub fn allocate_uchiguri_with_analysis(
                                 }
                             }
                         }
+                        if let Some(state_eids) = program
+                            .naked_state_methods
+                            .get(&(*machine_id, method.clone()))
+                        {
+                            for &seid in state_eids.values() {
+                                if let Some(scan) = scan_extern_call_targets(program, seid) {
+                                    for c in scan.callees {
+                                        if c != i && seen.insert(c) {
+                                            callees[i].push(c);
+                                        }
+                                    }
+                                    if scan.has_indirect {
+                                        for &c in &addr_taken_fns {
+                                            if c != i && seen.insert(c) {
+                                                callees[i].push(c);
+                                            }
+                                        }
+                                    }
+                                    if scan.has_unknown
+                                        && !program
+                                            .externs
+                                            .get(seid as usize)
+                                            .is_some_and(|ef| ef.no_callback)
+                                    {
+                                        calls_callback_extern[i] = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     IrInst::ExternCall { extern_fn, .. } => {
                         let ef = &program.externs[*extern_fn as usize];
-                        if let Some(naked) = program.naked_bodies.get(extern_fn) {
-                            let (asm_callees, has_unknown) =
-                                scan_asm_call_targets(program, &naked.template);
-                            for c in asm_callees {
+                        if let Some(scan) = scan_extern_call_targets(program, *extern_fn) {
+                            for c in scan.callees {
                                 if c != i && seen.insert(c) {
                                     callees[i].push(c);
                                 }
                             }
-                            if !ef.no_callback && has_unknown {
+                            if scan.has_indirect {
+                                for &c in &addr_taken_fns {
+                                    if c != i && seen.insert(c) {
+                                        callees[i].push(c);
+                                    }
+                                }
+                            }
+                            if !ef.no_callback && scan.has_unknown {
                                 calls_callback_extern[i] = true;
                             }
                         } else if !ef.no_callback {
@@ -557,13 +607,20 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::InlineAsm { template, .. } => {
-                        let (asm_callees, has_unknown) = scan_asm_call_targets(program, template);
-                        for c in asm_callees {
+                        let scan = scan_asm_call_targets(program, template);
+                        for c in scan.callees {
                             if c != i && seen.insert(c) {
                                 callees[i].push(c);
                             }
                         }
-                        if has_unknown {
+                        if scan.has_indirect {
+                            for &c in &addr_taken_fns {
+                                if c != i && seen.insert(c) {
+                                    callees[i].push(c);
+                                }
+                            }
+                        }
+                        if scan.has_unknown {
                             calls_callback_extern[i] = true;
                         }
                     }
@@ -658,13 +715,14 @@ pub fn allocate_uchiguri_with_analysis(
             break;
         }
     }
+    let is_ext_callback_root = |f: &IrFunction| -> bool {
+        !f.is_test
+            && !program.is_isr_root(f)
+            && f.name != "main"
+            && (f.is_pub || f.export_name.is_some() || f.owner_state.is_some())
+    };
     let pub_callbacks: Vec<usize> = (0..n)
-        .filter(|&v| {
-            !program.functions[v].is_test
-                && program.functions[v].is_pub
-                && !program.is_isr_root(&program.functions[v])
-                && program.functions[v].name != "main"
-        })
+        .filter(|&v| is_ext_callback_root(&program.functions[v]))
         .collect();
     if !pub_callbacks.is_empty() {
         for u in 0..n {
@@ -675,7 +733,10 @@ pub fn allocate_uchiguri_with_analysis(
             let cb_max_end = pub_callbacks
                 .iter()
                 .filter(|&&v| {
-                    v != u && (!f.is_pub || f.name == "main" || !trans_callback_extern[v])
+                    v != u
+                        && (!is_ext_callback_root(f)
+                            || f.name == "main"
+                            || !trans_callback_extern[v])
                 })
                 .map(|&v| fn_overlay_offset[v].saturating_add(frame_sizes[v]))
                 .max()
@@ -1770,119 +1831,6 @@ fn align_up(addr: u16, align: u16) -> u16 {
     } else {
         addr.wrapping_add(align - rem)
     }
-}
-
-/// Scans an `asm!` or `#[naked]` template for `call`/`jp`/`rst` targets so Uchiguri
-/// preserves exact Aun callback edges and conservative external-callback isolation (#288).
-fn scan_asm_call_targets(program: &IrProgram, template: &str) -> (Vec<usize>, bool) {
-    let mut local_labels: HashSet<&str> = HashSet::new();
-    for raw in template.lines() {
-        let code = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .trim();
-        if let Some((lbl, _)) = code.split_once(':') {
-            let lbl = lbl.trim();
-            if !lbl.is_empty() && !lbl.contains(char::is_whitespace) {
-                local_labels.insert(lbl);
-            }
-        }
-    }
-
-    let mut exact = Vec::new();
-    let mut has_unknown = false;
-    for raw in template.lines() {
-        let mut code = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .trim();
-        while let Some((lbl, rest)) = code.split_once(':') {
-            let lbl = lbl.trim();
-            if !lbl.is_empty() && !lbl.contains(char::is_whitespace) {
-                code = rest.trim_start_matches(':').trim();
-            } else {
-                break;
-            }
-        }
-        if code.is_empty() {
-            continue;
-        }
-        let mut parts = code.splitn(2, char::is_whitespace);
-        let mnem = parts.next().unwrap_or("");
-        let rest = parts.next().unwrap_or("").trim();
-        if mnem.eq_ignore_ascii_case("rst") {
-            has_unknown = true;
-            continue;
-        }
-        if !(mnem.eq_ignore_ascii_case("call") || mnem.eq_ignore_ascii_case("jp")) {
-            continue;
-        }
-        let target = rest.split(',').next_back().unwrap_or("").trim();
-        if target.is_empty() {
-            continue;
-        }
-        if target.eq_ignore_ascii_case("(hl)")
-            || target.eq_ignore_ascii_case("(ix)")
-            || target.eq_ignore_ascii_case("(iy)")
-        {
-            has_unknown = true;
-            continue;
-        }
-        let sym = target
-            .strip_prefix("@aun_sym(")
-            .and_then(|s| s.strip_suffix(')'))
-            .map(str::trim)
-            .unwrap_or(target);
-        // Local numeric labels (e.g. `1$`, `2f`, `3b`) or labels defined in this template.
-        if local_labels.contains(sym)
-            || sym.ends_with('$')
-            || (sym.len() >= 2
-                && sym.as_bytes()[0].is_ascii_digit()
-                && matches!(sym.as_bytes().last(), Some(b'f' | b'b' | b'F' | b'B')))
-        {
-            continue;
-        }
-        let mut matched_fn = false;
-        for (tfi, tf) in program.functions.iter().enumerate() {
-            if tf.is_test {
-                continue;
-            }
-            let flat = tf.name.replace("::", "__");
-            let stripped = sym.strip_prefix('_').unwrap_or(sym);
-            if tf.name == sym
-                || flat == sym
-                || tf.export_name.as_deref() == Some(sym)
-                || tf.name == stripped
-                || flat == stripped
-            {
-                exact.push(tfi);
-                matched_fn = true;
-            }
-        }
-        if matched_fn {
-            continue;
-        }
-        // Check if target is a known `no_callback` extern or compiler runtime helper.
-        let is_safe_extern = sym.starts_with("__aun_")
-            || program.externs.iter().any(|ef| {
-                ef.no_callback
-                    && (ef.name == sym
-                        || ef.name == sym.strip_prefix('_').unwrap_or(sym)
-                        || format!("_{}", ef.name) == sym)
-            });
-        if !is_safe_extern {
-            has_unknown = true;
-        }
-    }
-    (exact, has_unknown)
 }
 
 #[cfg(test)]

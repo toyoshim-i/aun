@@ -1,12 +1,411 @@
 //! Whole-program call-graph construction, reachability, and ISR-shared `#[reentrant]`
 //! helper cloning shared across static-frame (*Uchiguri*) backends.
 use crate::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Outgoing call targets discovered by scanning an `asm!` or `#[naked]` assembly template
+/// (transitively following `#[naked]` callees and `#[dispatch(patchable)]` machine dispatch
+/// stubs such as `@aun_sym(Game_disp_step_ball_fast)`).
+#[derive(Debug, Default)]
+pub struct AsmCallScan {
+    /// Concrete `program.functions` indices reachable from the scanned assembly.
+    pub callees: Vec<usize>,
+    /// `true` if the assembly performs an indirect jump/call (`jp (hl)`, `call __aun_jp_*`).
+    pub has_indirect: bool,
+    /// `true` if the assembly calls an opaque external/unknown symbol that could call back.
+    pub has_unknown: bool,
+}
+
+fn sym_matches_name(sym: &str, name: &str, export_name: Option<&str>) -> bool {
+    let flat = name.replace("::", "__");
+    let sym_base = sym.strip_prefix('_').unwrap_or(sym);
+    let sym_no_ix = sym_base.strip_suffix("__ix").unwrap_or(sym_base);
+    let name_base = name.strip_prefix('_').unwrap_or(name);
+    let flat_base = flat.strip_prefix('_').unwrap_or(&flat);
+    if sym == name
+        || sym == flat
+        || export_name == Some(sym)
+        || sym_base == name_base
+        || sym_base == flat_base
+        || sym_no_ix == name_base
+        || sym_no_ix == flat_base
+    {
+        return true;
+    }
+    if let Some(exp) = export_name {
+        let exp_base = exp.strip_prefix('_').unwrap_or(exp);
+        if sym_base == exp_base || sym_no_ix == exp_base {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_asm_sym(
+    program: &IrProgram,
+    sym: &str,
+    exact: &mut Vec<usize>,
+    exact_seen: &mut HashSet<usize>,
+    pending_naked: &mut VecDeque<u32>,
+    visited_naked: &mut HashSet<u32>,
+) -> bool {
+    let mut matched = false;
+
+    // 1. Direct match against Aun functions (including `::` -> `__`, `export_name`, leading `_`,
+    //    and `__ix` fast-entry suffix).
+    for (tfi, tf) in program.functions.iter().enumerate() {
+        if tf.is_test {
+            continue;
+        }
+        if sym_matches_name(sym, &tf.name, tf.export_name.as_deref()) {
+            if exact_seen.insert(tfi) {
+                exact.push(tfi);
+            }
+            matched = true;
+        }
+    }
+
+    // 2. Patchable machine dispatch stubs `{M}_disp_{method}` / `{M}_disp_on_exit` (#651).
+    let sym_no_lead = sym.strip_prefix('_').unwrap_or(sym);
+    for mdef in &program.machines {
+        let m_flat = mdef.name.replace("::", "__");
+        let method_opt = sym_no_lead
+            .strip_prefix(&format!("{}_disp_", mdef.name))
+            .or_else(|| sym_no_lead.strip_prefix(&format!("{m_flat}_disp_")));
+        if let Some(method) = method_opt
+            && !method.is_empty()
+        {
+            if method == "on_exit" {
+                for st in &mdef.states {
+                    if let Some(exit_fn) = st.on_exit {
+                        let c = exit_fn as usize;
+                        if c < program.functions.len() && exact_seen.insert(c) {
+                            exact.push(c);
+                        }
+                    }
+                }
+                matched = true;
+            }
+            for st in &mdef.states {
+                if let Some(&fid) = st.methods.get(method) {
+                    let c = fid as usize;
+                    if c < program.functions.len() && exact_seen.insert(c) {
+                        exact.push(c);
+                    }
+                    matched = true;
+                }
+            }
+            if let Some(state_eids) = program
+                .naked_state_methods
+                .get(&(mdef.id, method.to_string()))
+            {
+                for &seid in state_eids.values() {
+                    if program.naked_bodies.contains_key(&seid) && visited_naked.insert(seid) {
+                        pending_naked.push_back(seid);
+                    }
+                    matched = true;
+                }
+            }
+        }
+    }
+
+    // 3. Other `#[naked]` functions (`program.naked_bodies`) -> enqueue for transitive scanning.
+    for (&eid, naked) in &program.naked_bodies {
+        if let Some(ef) = program.externs.get(eid as usize)
+            && sym_matches_name(sym, &ef.name, naked.export_name.as_deref())
+        {
+            if visited_naked.insert(eid) {
+                pending_naked.push_back(eid);
+            }
+            matched = true;
+        }
+    }
+
+    // 4. Synthetic `#[naked]` machine dispatch externs called by extern name.
+    for (&(mid, ref method), &disp_eid) in &program.naked_dispatch_externs {
+        if let Some(ef) = program.externs.get(disp_eid as usize)
+            && sym_matches_name(sym, &ef.name, None)
+        {
+            if let Some(mdef) = program.machines.get(mid as usize) {
+                for st in &mdef.states {
+                    if let Some(&fid) = st.methods.get(method) {
+                        let c = fid as usize;
+                        if c < program.functions.len() && exact_seen.insert(c) {
+                            exact.push(c);
+                        }
+                    }
+                }
+            }
+            if let Some(state_eids) = program.naked_state_methods.get(&(mid, method.clone())) {
+                for &seid in state_eids.values() {
+                    if program.naked_bodies.contains_key(&seid) && visited_naked.insert(seid) {
+                        pending_naked.push_back(seid);
+                    }
+                }
+            }
+            matched = true;
+        }
+    }
+
+    matched
+}
+
+fn scan_template_worklist(
+    program: &IrProgram,
+    initial_template: Option<&str>,
+    initial_naked: Vec<u32>,
+    initial_exact: Vec<usize>,
+) -> AsmCallScan {
+    let mut exact = Vec::new();
+    let mut exact_seen = HashSet::new();
+    for c in initial_exact {
+        if c < program.functions.len() && exact_seen.insert(c) {
+            exact.push(c);
+        }
+    }
+    let mut visited_naked: HashSet<u32> = HashSet::new();
+    let mut pending_naked: VecDeque<u32> = VecDeque::new();
+    for eid in initial_naked {
+        if visited_naked.insert(eid) {
+            pending_naked.push_back(eid);
+        }
+    }
+    let mut has_indirect = false;
+    let mut has_unknown = false;
+
+    let scan_one = |template: &str,
+                    exact: &mut Vec<usize>,
+                    exact_seen: &mut HashSet<usize>,
+                    pending_naked: &mut VecDeque<u32>,
+                    visited_naked: &mut HashSet<u32>,
+                    has_indirect: &mut bool,
+                    has_unknown: &mut bool| {
+        let mut local_labels: HashSet<&str> = HashSet::new();
+        for raw in template.lines() {
+            let code = raw
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Some((lbl, _)) = code.split_once(':') {
+                let lbl = lbl.trim();
+                if !lbl.is_empty() && !lbl.contains(char::is_whitespace) {
+                    local_labels.insert(lbl);
+                }
+            }
+        }
+
+        let mut saw_indirect_here = false;
+        for raw in template.lines() {
+            let mut code = raw
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .trim();
+            while let Some((lbl, rest)) = code.split_once(':') {
+                let lbl = lbl.trim();
+                if !lbl.is_empty() && !lbl.contains(char::is_whitespace) {
+                    code = rest.trim_start_matches(':').trim();
+                } else {
+                    break;
+                }
+            }
+            if code.is_empty() {
+                continue;
+            }
+            let mut parts = code.splitn(2, char::is_whitespace);
+            let mnem = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("").trim();
+            if mnem.eq_ignore_ascii_case("rst") {
+                *has_unknown = true;
+                continue;
+            }
+            if !(mnem.eq_ignore_ascii_case("call")
+                || mnem.eq_ignore_ascii_case("jp")
+                || mnem.eq_ignore_ascii_case("jr"))
+            {
+                continue;
+            }
+            let target = rest.split(',').next_back().unwrap_or("").trim();
+            if target.is_empty() {
+                continue;
+            }
+            if target.eq_ignore_ascii_case("(hl)")
+                || target.eq_ignore_ascii_case("(ix)")
+                || target.eq_ignore_ascii_case("(iy)")
+            {
+                *has_indirect = true;
+                *has_unknown = true;
+                saw_indirect_here = true;
+                continue;
+            }
+            let sym = target
+                .strip_prefix("@aun_sym(")
+                .and_then(|s| s.strip_suffix(')'))
+                .map(str::trim)
+                .unwrap_or(target);
+            // Local labels (`1$`, `2f`, `3b`, `.+N`), numeric literals, or labels in this template.
+            if local_labels.contains(sym)
+                || sym.ends_with('$')
+                || sym.starts_with('.')
+                || (sym.len() >= 2
+                    && sym.as_bytes()[0].is_ascii_digit()
+                    && matches!(sym.as_bytes().last(), Some(b'f' | b'b' | b'F' | b'B')))
+                || sym.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            if sym.starts_with("__aun_jp_") {
+                *has_indirect = true;
+                *has_unknown = true;
+                saw_indirect_here = true;
+                continue;
+            }
+            if resolve_asm_sym(
+                program,
+                sym,
+                exact,
+                exact_seen,
+                pending_naked,
+                visited_naked,
+            ) {
+                continue;
+            }
+            // `jr` to an unresolved non-function target is a local label (e.g. external macro/sub-label).
+            if mnem.eq_ignore_ascii_case("jr") {
+                continue;
+            }
+            // Known `no_callback` extern or non-trampoline compiler runtime helper.
+            let is_safe_extern = sym.starts_with("__aun_")
+                || program.externs.iter().enumerate().any(|(eid, ef)| {
+                    ef.no_callback
+                        && !program.naked_bodies.contains_key(&(eid as u32))
+                        && sym_matches_name(sym, &ef.name, None)
+                });
+            if !is_safe_extern {
+                *has_unknown = true;
+            }
+        }
+
+        // If this template performs an indirect jump/call (`jp (hl)` / `call __aun_jp_*`),
+        // also resolve any `@aun_sym(...)` symbols loaded into registers anywhere in the template.
+        if saw_indirect_here {
+            let mut rest = template;
+            while let Some(pos) = rest.find("@aun_sym(") {
+                let after = &rest[pos + "@aun_sym(".len()..];
+                let Some(end) = after.find(')') else {
+                    break;
+                };
+                let sym = after[..end].trim();
+                if !sym.is_empty() {
+                    let _ = resolve_asm_sym(
+                        program,
+                        sym,
+                        exact,
+                        exact_seen,
+                        pending_naked,
+                        visited_naked,
+                    );
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    };
+
+    if let Some(tpl) = initial_template {
+        scan_one(
+            tpl,
+            &mut exact,
+            &mut exact_seen,
+            &mut pending_naked,
+            &mut visited_naked,
+            &mut has_indirect,
+            &mut has_unknown,
+        );
+    }
+    while let Some(eid) = pending_naked.pop_front() {
+        if let Some(body) = program.naked_bodies.get(&eid) {
+            scan_one(
+                &body.template,
+                &mut exact,
+                &mut exact_seen,
+                &mut pending_naked,
+                &mut visited_naked,
+                &mut has_indirect,
+                &mut has_unknown,
+            );
+        }
+    }
+
+    AsmCallScan {
+        callees: exact,
+        has_indirect,
+        has_unknown,
+    }
+}
+
+/// Scans an inline `asm!` template for outgoing Aun functions, machine dispatch targets,
+/// and transitive `#[naked]` calls (#288, #651).
+pub fn scan_asm_call_targets(program: &IrProgram, template: &str) -> AsmCallScan {
+    scan_template_worklist(program, Some(template), Vec::new(), Vec::new())
+}
+
+/// Resolves outgoing call targets for an `ExternCall { extern_fn }` when `extern_fn` is a
+/// `#[naked]` function (`program.naked_bodies`) or a `#[naked]` machine dispatch entry
+/// (`program.naked_dispatch_externs`). Returns `None` for ordinary opaque externs.
+pub fn scan_extern_call_targets(program: &IrProgram, extern_fn: u32) -> Option<AsmCallScan> {
+    if program.naked_bodies.contains_key(&extern_fn) {
+        return Some(scan_template_worklist(
+            program,
+            None,
+            vec![extern_fn],
+            Vec::new(),
+        ));
+    }
+    for (&(mid, ref method), &disp_eid) in &program.naked_dispatch_externs {
+        if disp_eid == extern_fn {
+            let mut init_exact = Vec::new();
+            let mut init_naked = Vec::new();
+            let mut any_opaque_state = false;
+            if let Some(mdef) = program.machines.get(mid as usize) {
+                for st in &mdef.states {
+                    if let Some(&fid) = st.methods.get(method) {
+                        init_exact.push(fid as usize);
+                    }
+                }
+            }
+            if let Some(state_eids) = program.naked_state_methods.get(&(mid, method.clone())) {
+                for &seid in state_eids.values() {
+                    if program.naked_bodies.contains_key(&seid) {
+                        init_naked.push(seid);
+                    } else if program
+                        .externs
+                        .get(seid as usize)
+                        .is_none_or(|ef| !ef.no_callback)
+                    {
+                        any_opaque_state = true;
+                    }
+                }
+            }
+            let mut scan = scan_template_worklist(program, None, init_naked, init_exact);
+            scan.has_unknown |= any_opaque_state;
+            return Some(scan);
+        }
+    }
+    None
+}
 
 /// Builds a conservative whole-program call graph over `program.functions` indices.
 ///
 /// Includes direct `Call`, `CallIndirect` (all address-taken functions), `StateTransition`
-/// (`on_enter`/`on_exit` hooks and target overlay swap/load hooks), and `StateDispatch` methods.
+/// (`on_enter`/`on_exit` hooks and target overlay swap/load hooks), `StateDispatch` methods,
+/// and outgoing targets through `#[naked]` / `InlineAsm` bodies (#651).
 pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
     let n = program.functions.len();
     let mut addr_taken_fns: Vec<usize> = Vec::new();
@@ -14,15 +413,29 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
     for f in &program.functions {
         for bb in &f.blocks {
             for inst in &bb.insts {
-                if let IrInst::AddrFn {
-                    target: IrFnTarget::Fn(fid),
-                    ..
-                } = inst
-                {
-                    let c = *fid as usize;
-                    if c < n && addr_taken_seen.insert(c) {
-                        addr_taken_fns.push(c);
+                match inst {
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Fn(fid),
+                        ..
+                    } => {
+                        let c = *fid as usize;
+                        if c < n && addr_taken_seen.insert(c) {
+                            addr_taken_fns.push(c);
+                        }
                     }
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Extern(eid),
+                        ..
+                    } => {
+                        if let Some(scan) = scan_extern_call_targets(program, *eid) {
+                            for c in scan.callees {
+                                if c < n && addr_taken_seen.insert(c) {
+                                    addr_taken_fns.push(c);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -118,6 +531,58 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                             if let Some(&fid) = st.methods.get(method) {
                                 let c = fid as usize;
                                 if c < n && seen.insert(c) {
+                                    callees[i].push(c);
+                                }
+                            }
+                        }
+                        if let Some(state_eids) = program
+                            .naked_state_methods
+                            .get(&(*machine_id, method.clone()))
+                        {
+                            for &seid in state_eids.values() {
+                                if let Some(scan) = scan_extern_call_targets(program, seid) {
+                                    for c in scan.callees {
+                                        if c != i && c < n && seen.insert(c) {
+                                            callees[i].push(c);
+                                        }
+                                    }
+                                    if scan.has_indirect {
+                                        for &c in &addr_taken_fns {
+                                            if c != i && seen.insert(c) {
+                                                callees[i].push(c);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IrInst::ExternCall { extern_fn, .. } => {
+                        if let Some(scan) = scan_extern_call_targets(program, *extern_fn) {
+                            for c in scan.callees {
+                                if c != i && c < n && seen.insert(c) {
+                                    callees[i].push(c);
+                                }
+                            }
+                            if scan.has_indirect {
+                                for &c in &addr_taken_fns {
+                                    if c != i && seen.insert(c) {
+                                        callees[i].push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IrInst::InlineAsm { template, .. } => {
+                        let scan = scan_asm_call_targets(program, template);
+                        for c in scan.callees {
+                            if c != i && c < n && seen.insert(c) {
+                                callees[i].push(c);
+                            }
+                        }
+                        if scan.has_indirect {
+                            for &c in &addr_taken_fns {
+                                if c != i && seen.insert(c) {
                                     callees[i].push(c);
                                 }
                             }
@@ -625,6 +1090,159 @@ mod uchiguri_tests {
             ram_bases[4].unwrap() >= mid_ram_end,
             "leaf RAM ({:#x}) must not overlap spilled mid RAM ({mid_ram_end:#x})",
             ram_bases[4].unwrap()
+        );
+    }
+
+    #[test]
+    fn issue651_call_graph_follows_naked_machine_dispatch_and_transitive_naked_calls() {
+        let mut prog = IrProgram::default();
+        let make_fn = |id: u32, name: &str, insts: Vec<IrInst>| IrFunction {
+            id,
+            name: name.into(),
+            is_pub: id == 0,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 0,
+            locals: vec![],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts,
+                term: Terminator::Return(None),
+            }],
+            next_val: 0,
+        };
+        // extern 0: #[naked] physics_step_frame -> calls Game_disp_step_ball_fast + naked_tail
+        // extern 1: #[naked] naked_tail -> jp Game_disp_render_reticles + call stage5a_on_target_hit
+        prog.externs.push(IrExternFn {
+            name: "physics_step_frame".into(),
+            params: vec![],
+            ret: None,
+            clobbers: None,
+            requires_di: false,
+            requires_banks: vec![],
+            fixed_addr: None,
+            no_callback: false,
+            owner_state: None,
+            wcet_tstates: None,
+            stack_bytes: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        });
+        prog.externs.push(IrExternFn {
+            name: "naked_tail".into(),
+            params: vec![],
+            ret: None,
+            clobbers: None,
+            requires_di: false,
+            requires_banks: vec![],
+            fixed_addr: None,
+            no_callback: false,
+            owner_state: None,
+            wcet_tstates: None,
+            stack_bytes: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        });
+        prog.naked_bodies.insert(
+            0,
+            NakedAsmBody {
+                template: "call @aun_sym(Game_disp_step_ball_fast)\ncall _naked_tail\nret".into(),
+                is_pub: false,
+                export_name: Some("_physics_step_frame".into()),
+            },
+        );
+        prog.naked_bodies.insert(
+            1,
+            NakedAsmBody {
+                template: "call stage5a_on_target_hit\njp @aun_sym(Game_disp_render_reticles)"
+                    .into(),
+                is_pub: false,
+                export_name: None,
+            },
+        );
+        // fn 0: main -> ExternCall(0)
+        // fn 1: Game::Stage3::step_ball_fast -> Call(2)
+        // fn 2: s3_bits
+        // fn 3: Game::Stage3::render_reticles
+        // fn 4: stage5a_on_target_hit
+        prog.functions.push(make_fn(
+            0,
+            "main",
+            vec![IrInst::ExternCall {
+                dst: None,
+                extern_fn: 0,
+                args: vec![],
+            }],
+        ));
+        prog.functions.push(make_fn(
+            1,
+            "Game::Stage3::step_ball_fast",
+            vec![IrInst::Call {
+                dst: None,
+                func: 2,
+                args: vec![],
+            }],
+        ));
+        prog.functions.push(make_fn(2, "s3_bits", vec![]));
+        prog.functions
+            .push(make_fn(3, "Game::Stage3::render_reticles", vec![]));
+        prog.functions
+            .push(make_fn(4, "stage5a_on_target_hit", vec![]));
+
+        let mut methods = HashMap::new();
+        methods.insert("step_ball_fast".into(), 1);
+        methods.insert("render_reticles".into(), 3);
+        prog.machines.push(MachineDef {
+            id: 0,
+            name: "Game".into(),
+            strict_transitions: false,
+            smc: true,
+            shared_fields: vec![],
+            states: vec![StateDef {
+                id: 0,
+                name: "Stage3".into(),
+                parent: None,
+                is_leaf: true,
+                initial_child: None,
+                leaf_range: (0, 0),
+                fields: vec![],
+                size: 0,
+                on_enter: None,
+                on_exit: None,
+                methods,
+                overlay_slot: None,
+                swap_boundary: false,
+                code_space: None,
+                extra_code_spaces: vec![],
+            }],
+            initial_state: 0,
+            transitions: vec![0],
+            tag_offset: 0,
+            payload_offset: 2,
+            total_size: 2,
+        });
+
+        let cg = build_call_graph(&prog);
+        let mut reach = vec![false; prog.functions.len()];
+        mark_reachable(0, &cg, &mut reach);
+        assert!(
+            reach[1] && reach[2] && reach[3] && reach[4],
+            "issue #651: main must reach machine dispatch methods, their callees, and transitive naked targets: cg={cg:?}, reach={reach:?}"
         );
     }
 }
