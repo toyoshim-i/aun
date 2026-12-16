@@ -1001,6 +1001,133 @@ pub(super) fn coalesce_static_field_copies(
     (out, changed)
 }
 
+/// #640: Rewrite memory read-modify-write `inc/dec` sequences to `inc/dec (hl)` using full CFG
+/// liveness (`is_dead_at`, supporting loops, conditional branches, `@uses=`, and `@live=`):
+/// - Form 1 (indirect): `ld a, (hl); inc/dec a; ld (hl), a` -> `inc/dec (hl)` (3 B / 18 T -> 1 B / 11 T)
+///   when `A` is dead afterward (`inc/dec (hl)` sets the exact same flags as `inc/dec a`).
+/// - Form 2 (direct): `ld a, (addr); inc/dec a; ld (addr), a` -> `ld hl, addr; inc/dec (hl)`
+///   (7 B / 30 T -> 4 B / 21 T) when both `A` and `HL` are dead afterward.
+pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = partition_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut in_asm = false;
+        let mut in_volatile = false;
+        let mut i = fn_s;
+        while i < fn_e {
+            match lines[i].annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => in_asm = false,
+                Some(LirRegion::VolatileBegin) => in_volatile = true,
+                Some(LirRegion::VolatileEnd) => in_volatile = false,
+                _ => {}
+            }
+            if in_asm
+                || in_volatile
+                || is_barrier_comment(&lines[i])
+                || line_has_region_marker(&lines[i])
+            {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            // Form 1: `ld a, (hl); inc/dec a; ld (hl), a` -> `inc/dec (hl)`
+            if matches!(
+                inst_of(&lines[i]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::HlInd
+                })
+            ) && let Some(i1) = next_clean_inst(lines, &kinds, i + 1, fn_e)
+                && let Some(is_inc) = match inst_of(&lines[i1]) {
+                    Some(LirInst::Inc8(Op8::Reg(Reg8::A))) => Some(true),
+                    Some(LirInst::Dec8(Op8::Reg(Reg8::A))) => Some(false),
+                    _ => None,
+                }
+                && let Some(i2) = next_clean_inst(lines, &kinds, i1 + 1, fn_e)
+                && matches!(
+                    inst_of(&lines[i2]),
+                    Some(LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A)
+                    })
+                )
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    i2 + 1,
+                    RegSet::r8(Reg8::A),
+                    FlagSet::NONE,
+                )
+            {
+                out.push(LirLine::from(if is_inc {
+                    LirInst::Inc8(Op8::HlInd)
+                } else {
+                    LirInst::Dec8(Op8::HlInd)
+                }));
+                changed = true;
+                i = i2 + 1;
+                continue;
+            }
+
+            // Form 2: `ld a, (addr); inc/dec a; ld (addr), a` -> `ld hl, addr; inc/dec (hl)`
+            if let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[i])
+                && let Some(i1) = next_clean_inst(lines, &kinds, i + 1, fn_e)
+                && let Some(is_inc) = match inst_of(&lines[i1]) {
+                    Some(LirInst::Inc8(Op8::Reg(Reg8::A))) => Some(true),
+                    Some(LirInst::Dec8(Op8::Reg(Reg8::A))) => Some(false),
+                    _ => None,
+                }
+                && let Some(i2) = next_clean_inst(lines, &kinds, i1 + 1, fn_e)
+                && let Some(LirInst::StMem8 {
+                    addr: addr2,
+                    src: Reg8::A,
+                }) = inst_of(&lines[i2])
+                && addr2 == addr
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    i2 + 1,
+                    RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL),
+                    FlagSet::NONE,
+                )
+            {
+                out.push(LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val: addr.clone(),
+                }));
+                out.push(LirLine::from(if is_inc {
+                    LirInst::Inc8(Op8::HlInd)
+                } else {
+                    LirInst::Dec8(Op8::HlInd)
+                }));
+                changed = true;
+                i = i2 + 1;
+                continue;
+            }
+
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1420,6 +1547,94 @@ a_live:
                 && body.contains("ldir")
                 && !body.contains("ld a,"),
             "issue #636 E2E: expected single 9-byte ldir in copy_fields:\n{body}"
+        );
+    }
+
+    #[test]
+    fn issue640_folds_indirect_and_direct_mem_inc_dec_to_hl_with_cfg_liveness() {
+        let run_fold = |asm: &str| -> (String, bool) {
+            let lines =
+                LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
+            let (out, changed) = fold_mem_inc_dec_to_hl(&lines);
+            let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+            (text, changed)
+        };
+
+        // 1. Indirect `(hl)` form before conditional branch (Z/NZ flags preserved, A dead):
+        let ind_loop = "\
+ind_fn:
+    ld hl, 0xC100
+ind_fn_lp:
+    ld a, (hl)
+    dec a
+    ld (hl), a
+    jr nz, ind_fn_lp
+    ret ; @live=-
+";
+        let (got, changed) = run_fold(ind_loop);
+        assert!(changed);
+        assert!(
+            got.contains("ind_fn_lp:\n    dec (hl)\n    jr nz, ind_fn_lp"),
+            "issue #640 Form 1: expected `dec (hl)` preserving NZ flag:\n{got}"
+        );
+
+        // 2. Direct `(addr)` form before backward loop `jp nz` (A and HL dead on both paths):
+        let dir_loop = "\
+__aun_ram = 0xC000
+dir_fn:
+    ld hl, __aun_ram + 163
+    ld (hl), 0x03
+dir_fn_lp:
+    ld a, (__aun_ram + 164)
+    inc a
+    ld (__aun_ram + 164), a
+    ld a, (__aun_ram + 163)
+    dec a
+    ld (__aun_ram + 163), a
+    jp nz, dir_fn_lp
+    ret ; @live=-
+";
+        let (got_d, changed_d) = run_fold(dir_loop);
+        assert!(changed_d);
+        assert!(
+            got_d.contains("ld hl, __aun_ram + 164\n    inc (hl)")
+                && got_d.contains("ld hl, __aun_ram + 163\n    dec (hl)\n    jp nz, dir_fn_lp"),
+            "issue #640 Form 2: expected both direct inc/dec folded to ld hl + inc/dec (hl):\n{got_d}"
+        );
+
+        // 3. Soundness: if A is live afterward (e.g. returned in A), MUST NOT fold Form 1 or Form 2.
+        let live_a_ind = "\
+live_a_ind:
+    ld a, (hl)
+    inc a
+    ld (hl), a
+    ret ; @live=a
+";
+        let (_, changed_la) = run_fold(live_a_ind);
+        assert!(!changed_la, "issue #640: must not fold when A is live");
+
+        // 4. Soundness: if HL is live afterward (e.g. returned in HL), MUST NOT fold Form 2,
+        //    but Form 1 STILL folds because `inc (hl)` preserves HL!
+        let live_hl_dir = "\
+live_hl_dir:
+    ld a, (0xECC8)
+    inc a
+    ld (0xECC8), a
+    ret ; @live=h,l
+";
+        let (_, changed_lhl) = run_fold(live_hl_dir);
+        assert!(!changed_lhl, "issue #640: Form 2 must not clobber live HL");
+        let live_hl_ind = "\
+live_hl_ind:
+    ld a, (hl)
+    inc a
+    ld (hl), a
+    ret ; @live=h,l
+";
+        let (got_lhi, changed_lhi) = run_fold(live_hl_ind);
+        assert!(
+            changed_lhi && got_lhi.contains("inc (hl)\n    ret"),
+            "issue #640: Form 1 preserves HL and must still fold when HL is live:\n{got_lhi}"
         );
     }
 }

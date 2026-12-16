@@ -345,8 +345,10 @@ fn optimize_lines(
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
+    let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
+    let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
     let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);

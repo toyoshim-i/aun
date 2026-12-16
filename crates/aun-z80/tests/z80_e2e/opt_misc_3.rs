@@ -1337,3 +1337,78 @@ pub fn main() {
     assert_eq!(cpu.ram[0xC128], 12, "ST[2].extra should be (1+1)+10 = 12");
     assert_eq!(cpu.ram[0xC140], 1 + 4 + 6, "OUT_SUM mismatch");
 }
+
+#[test]
+fn z80_e2e_issue640_peephole_mem_inc_dec_to_hl() {
+    let src = r#"
+target repro : z80 {
+    space Rom : code @ 0x0000..0x7FFF;
+    space Ram : ram  @ 0xC000..0xFFFF;
+}
+
+static mut BUF: [u8; 4] @ 0xC100;
+static mut G_CNT: u8 @ 0xC110;
+static mut G_DOWN: u8 @ 0xC111;
+
+#[inline(never)]
+pub fn bump_indirect(idx: u8) {
+    let p: &mut u8 = &mut BUF[(idx & 3u8) as! u8 in 0..=3];
+    *p = *p +% 1u8;
+}
+
+#[inline(never)]
+pub fn bump_direct_pair() {
+    G_CNT = G_CNT +% 1u8;
+    G_DOWN = G_DOWN -% 1u8;
+}
+
+pub fn main() {
+    BUF[0] = 10u8;
+    BUF[1] = 20u8;
+    G_CNT = 5u8;
+    G_DOWN = 9u8;
+    bump_indirect(0u8);
+    bump_indirect(1u8);
+    bump_direct_pair();
+    bump_direct_pair();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #640");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #640");
+
+    let slice_fn = |name: &str, next: &str| -> String {
+        let start = out
+            .asm_listing
+            .find(&format!("{name}:"))
+            .unwrap_or_else(|| panic!("missing {name}:"));
+        let rest = &out.asm_listing[start..];
+        let end = rest.find(&format!("\n{next}:")).unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+
+    let ind_body = slice_fn("bump_indirect", "bump_direct_pair");
+    assert!(
+        ind_body.contains("inc (hl)") && !ind_body.contains("inc a"),
+        "issue #640: bump_indirect must emit `inc (hl)` instead of `ld a, (hl); inc a; ld (hl), a`:\n{ind_body}"
+    );
+
+    let dir_body = slice_fn("bump_direct_pair", "main");
+    assert!(
+        dir_body.contains("inc (hl)")
+            && dir_body.contains("dec (hl)")
+            && !dir_body.contains("inc a")
+            && !dir_body.contains("dec a"),
+        "issue #640: bump_direct_pair must emit `inc (hl)` / `dec (hl)` (and share HL across adjacent statics):\n{dir_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC100], 11);
+    assert_eq!(cpu.ram[0xC101], 21);
+    assert_eq!(cpu.ram[0xC110], 7);
+    assert_eq!(cpu.ram[0xC111], 7);
+}
