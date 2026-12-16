@@ -1415,6 +1415,16 @@ pub fn inline_functions_with_cost_model(
                             continue;
                         }
                         let callee = &snapshots[callee_idx];
+                        let caller = &snapshots[caller_idx];
+                        // Layout runs after inlining. Preserve both the execution
+                        // space and recursive placement of any remaining calls.
+                        if let Some(space) = program.fn_spaces.get(&callee.id)
+                            && (program.fn_spaces.get(&caller.id) != Some(space)
+                                || (program.fn_spaces_recursive.contains(&callee.id)
+                                    && !program.fn_spaces_recursive.contains(&caller.id)))
+                        {
+                            continue;
+                        }
                         // Avoid auto-inlining a loop-containing callee into a loop-containing
                         // caller (#293): merging two independent loop register sets inflates
                         // cross-block register pressure and spills both loops to RAM.

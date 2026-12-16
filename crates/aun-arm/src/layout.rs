@@ -336,6 +336,16 @@ fn space_is_ram(name: &str) -> bool {
 }
 
 pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutArm, String> {
+    if program
+        .machines
+        .iter()
+        .flat_map(|m| &m.states)
+        .any(|s| s.swap_boundary)
+    {
+        return Err(
+            "ARM does not support #[swap_boundary] overlays or their on_swap transfers".into(),
+        );
+    }
     let variant = resolve_variant(program);
 
     // Default RP2350 (Raspberry Pi Pico 2) memory map:
