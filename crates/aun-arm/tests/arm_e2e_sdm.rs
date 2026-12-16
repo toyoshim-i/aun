@@ -828,3 +828,78 @@ pub fn main() {
         );
     }
 }
+
+/// Issue #647: in non-release builds, dead block-local `AddrGlobal` values whose sole
+/// consumers were skipped by `SharedPtrPlan` must never be spilled by `flush_caller_saved_regs`
+/// into a `[r9]` frame slot already reused by `frame_alloc` for a later live call argument.
+#[test]
+fn arm_e2e_issue647_non_release_call_arg_not_overwritten_by_dead_addr_spill() {
+    let src = r#"
+target issue647 : arm(cortex_m33) {
+    space XipFlash : code @ 0x10000000..0x100FFFFF;
+    space Sram     : ram  @ 0x20000000..0x2007FFFF;
+}
+
+const EGT: [u32; 8] = [10u32, 24u32, 48u32, 96u32, 192u32, 384u32, 768u32, 1536u32];
+static mut V_PG:      [i32; 16] @ 0x20010000;
+static mut V_P_N:     [u32; 16] @ 0x20010040;
+static mut V_P_TOTAL: [u32; 16] @ 0x20010080;
+static mut V_PITCH:   [u16; 16] @ 0x200100C0;
+static mut OUT_ARGS:  [u32; 3]  @ 0x20010100;
+
+#[inline(never)]
+fn ramp_start(idx: u8, delta: i32, total: u32) {
+    OUT_ARGS[0] = idx as u32;
+    OUT_ARGS[1] = delta as u32;
+    OUT_ARGS[2] = total;
+}
+
+#[inline(never)]
+fn start_portamento(v: u8, pt: u8) {
+    let vi: u32 = v as u32;
+    let pi: u32 = pt as u32;
+    V_P_TOTAL[vi] = EGT[pi];
+    V_P_N[vi] = 0u32;
+    ramp_start(48u8 +% v, (V_PITCH[vi] as i32) -% V_PG[vi], EGT[pi]);
+}
+
+pub fn main() {
+    V_PG[5] = 1000i32;
+    V_PITCH[5] = 1420u16;
+    V_P_N[5] = 77u32;
+    V_P_TOTAL[5] = 0u32;
+    start_portamento(5u8, 3u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #647");
+    for (label, opts) in [
+        ("non-release", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = compile_arm(&prog, opts).expect("arm #647");
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        let stop = vm.run(500_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "{label}: got {stop:?}"
+        );
+        assert_eq!(
+            vm.read32(0x2001_0100),
+            53,
+            "{label}: ramp_start arg0 (48 + v)"
+        );
+        assert_eq!(
+            vm.read32(0x2001_0104) as i32,
+            420,
+            "{label}: ramp_start arg1 (pitch - pg)"
+        );
+        assert_eq!(
+            vm.read32(0x2001_0108),
+            96,
+            "{label}: ramp_start arg2 must be EGT[3] == 96, not a RAM address"
+        );
+        assert_eq!(vm.read32(0x2001_0080 + 5 * 4), 96, "{label}: V_P_TOTAL[5]");
+        assert_eq!(vm.read32(0x2001_0040 + 5 * 4), 0, "{label}: V_P_N[5]");
+    }
+}

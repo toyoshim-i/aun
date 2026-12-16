@@ -12,7 +12,10 @@
 //!    `r0..r8, r10..r12` with zero `[r9]` spills).
 
 use super::le16::CoalescedLe16;
-use super::reg::{ARM_R0_IDX, ARM_R1_IDX, ARM_REG_POOL, SharedPtrPlan};
+use super::reg::{
+    ARM_R0_IDX, ARM_R1_IDX, ARM_R2_IDX, ARM_R3_IDX, ARM_R12_IDX, ARM_REG_POOL, BlockRegState,
+    SharedPtrBase, SharedPtrPlan,
+};
 use super::sat::SatClampEmit;
 use super::{Codegen, PhiCopyMap, ValueId};
 use crate::layout::type_size;
@@ -21,7 +24,80 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) type FusedSelectCmpMap = HashMap<usize, (IrBinOp, IrType, ValueId, ValueId)>;
 
+impl BlockRegState {
+    /// Returns `true` when `vid` is a block-local SSA value whose every use in the current
+    /// basic block (including deferred, fused, cluster, terminator, and phi uses) occurs
+    /// strictly before `cur_idx` (#647). Such values must never be spilled into `[r9]` slots
+    /// that `frame_alloc` may already have reused for later live values.
+    pub(super) fn is_local_dead_at(&self, vid: ValueId, cur_idx: usize) -> bool {
+        self.local_rem.contains_key(&vid)
+            && !self
+                .val_use_pos
+                .get(&vid)
+                .is_some_and(|pos| pos.iter().any(|&p| p >= cur_idx))
+    }
+
+    /// Releases any pool register holding a block-local value that has already passed its
+    /// last use (e.g. because its sole consumer was skipped by `shared_ptr_plan` or `sat_skip`)
+    /// without spilling to RAM (#647).
+    pub(super) fn free_dead_local_regs(&mut self, cur_idx: usize) {
+        for idx in 0..ARM_REG_POOL.len() {
+            if let Some(vid) = self.reg_owner[idx]
+                && self.is_local_dead_at(vid, cur_idx)
+            {
+                self.free_reg(idx as u8);
+            }
+        }
+    }
+}
+
 impl<'a> Codegen<'a> {
+    /// Prepares a scratch register for `read_val_reg` / `read_val_reg_raw`, evicting any live
+    /// intra-block value held in `r2`/`r3`/`r12` (always) or `r0`/`r1` (when `r0_r1_intra_avail`)
+    /// and pinning it in `inst_read_mask` (#631, #646).
+    pub(super) fn prepare_scratch_reg(
+        &mut self,
+        fid: u32,
+        preferred: &'static str,
+    ) -> &'static str {
+        if let Some(pidx) = match preferred {
+            "r2" => Some(ARM_R2_IDX),
+            "r3" => Some(ARM_R3_IDX),
+            "r12" => Some(ARM_R12_IDX),
+            _ => None,
+        } {
+            debug_assert_eq!(self.reg.cluster_pin_mask & (1 << pidx), 0);
+            self.evict_reg_if_live(fid, pidx, None);
+            self.reg.inst_read_mask |= 1 << pidx;
+            return ARM_REG_POOL[pidx];
+        }
+        if !self.reg.r0_r1_intra_avail {
+            return preferred;
+        }
+        let pidx = match preferred {
+            "r1" => ARM_R1_IDX,
+            "r0" => ARM_R0_IDX,
+            _ => return preferred,
+        };
+        let chosen = if (self.reg.inst_read_mask & (1 << pidx)) == 0 {
+            pidx
+        } else {
+            let alt = if pidx == ARM_R0_IDX {
+                ARM_R1_IDX
+            } else {
+                ARM_R0_IDX
+            };
+            if (self.reg.inst_read_mask & (1 << alt)) == 0 {
+                alt
+            } else {
+                pidx
+            }
+        };
+        self.evict_reg_if_live(fid, chosen, None);
+        self.reg.inst_read_mask |= 1 << chosen;
+        ARM_REG_POOL[chosen]
+    }
+
     /// Initializes direct-to-slot coalescing and `r0`/`r1` intra-block pool availability for `blk` (#631).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn init_bb_loop_reg_opts(
@@ -36,7 +112,7 @@ impl<'a> Codegen<'a> {
         phi_copies: &PhiCopyMap,
         le16_skip: &HashSet<usize>,
         sat_skip: &HashSet<usize>,
-        shared_ptr_plan: &SharedPtrPlan,
+        shared_ptr_plan: &mut SharedPtrPlan,
         deferred_off_addrs: &HashMap<ValueId, (ValueId, u32)>,
         deferred_rsb_shifts: &HashMap<ValueId, (ValueId, &'static str, u32)>,
         deferred_rhs_shifts: &HashMap<ValueId, (ValueId, &'static str, u32)>,
@@ -44,6 +120,74 @@ impl<'a> Codegen<'a> {
         sat_emit: &HashMap<usize, SatClampEmit>,
         le16_emit: &HashMap<usize, CoalescedLe16>,
     ) -> (HashSet<usize>, FusedSelectCmpMap) {
+        // Record late operand read positions for fused/deferred/clustered consumers so
+        // `is_local_dead_at` never prematurely drops a live value (#647).
+        let mut record_use = |v: ValueId, pos: usize| {
+            let uses = self.reg.val_use_pos.entry(v).or_default();
+            uses.push(pos);
+            uses.sort_unstable();
+        };
+        if emit_end < blk.insts.len() {
+            let term_pos = blk.insts.len();
+            blk.insts[emit_end].for_each_use(|v| record_use(v, term_pos));
+        }
+        for (&emit_i, le) in le16_emit {
+            record_use(le.base, emit_i);
+            if le.byte_offset.is_none() {
+                record_use(le.index, emit_i);
+            }
+        }
+        for (&emit_i, sc) in sat_emit {
+            record_use(sc.src, emit_i);
+        }
+        let mut cluster_first_mem: HashMap<u32, usize> = HashMap::new();
+        for (&mi, &(cid, _)) in shared_ptr_plan
+            .mem_ops
+            .iter()
+            .chain(shared_ptr_plan.le16_ops.iter())
+        {
+            cluster_first_mem
+                .entry(cid)
+                .and_modify(|cur| *cur = (*cur).min(mi))
+                .or_insert(mi);
+        }
+        let mut cluster_kept_bases: HashSet<ValueId> = HashSet::new();
+        for (cid, cl) in shared_ptr_plan.clusters.iter().enumerate() {
+            if let Some(&first_mem) = cluster_first_mem.get(&(cid as u32)) {
+                record_use(cl.index, first_mem);
+                match cl.base {
+                    SharedPtrBase::StaticAddr { base_val, .. } => {
+                        cluster_kept_bases.insert(base_val);
+                        record_use(base_val, first_mem);
+                    }
+                    SharedPtrBase::Val(bv) => {
+                        cluster_kept_bases.insert(bv);
+                        record_use(bv, first_mem);
+                    }
+                }
+            }
+        }
+        // Skip `AddrGlobal` instructions in Pattern A clusters whose sole uses across the
+        // function were absorbed into `shared_ptr_plan.skip_insts` (#647).
+        if !shared_ptr_plan.skip_insts.is_empty() {
+            let mut skipped_use_counts: HashMap<ValueId, usize> = HashMap::new();
+            for &si in &shared_ptr_plan.skip_insts {
+                blk.insts[si].for_each_use(|u| {
+                    *skipped_use_counts.entry(u).or_default() += 1;
+                });
+            }
+            for (ii, inst) in blk.insts[..emit_end].iter().enumerate() {
+                if let IrInst::AddrGlobal { dst, .. } = inst
+                    && !cluster_kept_bases.contains(dst)
+                    && let Some(&tot) = total_uses.get(dst)
+                    && tot > 0
+                    && skipped_use_counts.get(dst).copied() == Some(tot)
+                {
+                    shared_ptr_plan.skip_insts.insert(ii);
+                }
+            }
+        }
+
         let (sel_cmp_skip, fused_sel_cmps) = self.compute_fused_select_cmps(
             fid,
             &blk.insts[..emit_end],

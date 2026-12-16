@@ -939,7 +939,7 @@ impl<'a> Codegen<'a> {
                 &self.fn_consts,
                 &self.fn_val_regs,
             );
-            let shared_ptr_plan = self.compute_shared_ptr_clusters(
+            let mut shared_ptr_plan = self.compute_shared_ptr_clusters(
                 fid,
                 &blk.insts[..emit_end],
                 &total_uses,
@@ -1005,7 +1005,7 @@ impl<'a> Codegen<'a> {
                 &phi_copies,
                 &le16_skip,
                 &sat_skip,
-                &shared_ptr_plan,
+                &mut shared_ptr_plan,
                 &deferred_off_addrs,
                 &deferred_rsb_shifts,
                 &deferred_rhs_shifts,
@@ -1344,6 +1344,7 @@ impl<'a> Codegen<'a> {
             self.emit_term(
                 fid,
                 blk.id,
+                blk.insts.len(),
                 next_bb,
                 &label,
                 &blk.term,
@@ -1542,17 +1543,19 @@ impl<'a> Codegen<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_term(
         &mut self,
         fid: u32,
         cur_bb: BlockId,
+        term_pos: usize,
         next_bb: Option<BlockId>,
         fn_lbl: &str,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
         fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
-        self.reg.begin_inst(usize::MAX);
+        self.reg.begin_inst(term_pos);
         match term {
             Terminator::Goto(target) => {
                 self.emit_phi_edge(fid, cur_bb, *target, phi_copies);

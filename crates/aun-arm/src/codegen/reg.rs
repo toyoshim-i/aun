@@ -164,6 +164,7 @@ impl BlockRegState {
         self.flush_pending_frees();
         self.inst_read_mask = 0;
         self.cur_inst_idx = idx;
+        self.free_dead_local_regs(idx);
     }
 
     /// Returns the earliest instruction index strictly after `idx` where `vid` is used,
@@ -447,52 +448,6 @@ impl<'a> Codegen<'a> {
     /// Return a register holding `v` extended to `(sz, signed)`.
     /// Uses `v`'s allocated pool register directly when already properly extended,
     /// avoiding `mov` ping-pong and redundant `uxtb`/`uxth` (#267, #316).
-    pub(super) fn prepare_scratch_reg(
-        &mut self,
-        fid: u32,
-        preferred: &'static str,
-    ) -> &'static str {
-        // Pool registers (`r2`, `r3`, `r12`) may hold live intra-block values even when
-        // `r0_r1_intra_avail` is false; always evict and pin in `inst_read_mask` before writing
-        // into them (e.g. `uxth`/`ldrh` extensions in `read_val_reg`, #646).
-        if let Some(pidx) = match preferred {
-            "r2" => Some(ARM_R2_IDX),
-            "r3" => Some(ARM_R3_IDX),
-            "r12" => Some(ARM_R12_IDX),
-            _ => None,
-        } {
-            debug_assert_eq!(self.reg.cluster_pin_mask & (1 << pidx), 0);
-            self.evict_reg_if_live(fid, pidx, None);
-            self.reg.inst_read_mask |= 1 << pidx;
-            return ARM_REG_POOL[pidx];
-        }
-        if !self.reg.r0_r1_intra_avail {
-            return preferred;
-        }
-        let pidx = match preferred {
-            "r1" => ARM_R1_IDX,
-            "r0" => ARM_R0_IDX,
-            _ => return preferred,
-        };
-        let chosen = if (self.reg.inst_read_mask & (1 << pidx)) == 0 {
-            pidx
-        } else {
-            let alt = if pidx == ARM_R0_IDX {
-                ARM_R1_IDX
-            } else {
-                ARM_R0_IDX
-            };
-            if (self.reg.inst_read_mask & (1 << alt)) == 0 {
-                alt
-            } else {
-                pidx
-            }
-        };
-        self.evict_reg_if_live(fid, chosen, None);
-        self.reg.inst_read_mask |= 1 << chosen;
-        ARM_REG_POOL[chosen]
-    }
-
     pub(super) fn read_val_reg(
         &mut self,
         fallback: &'static str,
@@ -639,6 +594,7 @@ impl<'a> Codegen<'a> {
             self.reg.reg_owner[reg_idx] = None;
             if let Some(c) = self.reg.val_to_reg.remove(&vid)
                 && !c.in_ram
+                && !self.reg.is_local_dead_at(vid, self.reg.cur_inst_idx)
             {
                 let addr = self.val_loc(fid, vid);
                 let src = ARM_REG_POOL[c.reg_idx as usize];
@@ -666,6 +622,7 @@ impl<'a> Codegen<'a> {
             if let Some(vid) = self.reg.reg_owner[i].take()
                 && let Some(c) = self.reg.val_to_reg.remove(&vid)
                 && !c.in_ram
+                && !self.reg.is_local_dead_at(vid, self.reg.cur_inst_idx)
             {
                 let addr = self.val_loc(fid, vid);
                 let src = ARM_REG_POOL[c.reg_idx as usize];
