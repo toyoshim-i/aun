@@ -1574,37 +1574,53 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                                 }
                                 continue;
                             }
-                            if live_after[k] & rdst_m == 0
-                                && let Some((nmn, ops)) = split_insn(cand)
-                            {
-                                let can_sub = if nmn == "cmp" {
-                                    all_mentioned_mask(ops) & rdst_m != 0
-                                } else if matches!(
-                                    nmn,
-                                    "smlawb"
-                                        | "mul"
-                                        | "add"
-                                        | "sub"
-                                        | "rsb"
-                                        | "and"
-                                        | "orr"
-                                        | "eor"
-                                        | "bic"
-                                        | "ldr"
-                                        | "ldrsh"
-                                        | "ldrh"
-                                        | "ldrb"
-                                        | "ldrsb"
-                                ) && let Some((dst, args)) = ops.split_once(',')
-                                {
-                                    dst.trim() != rdst && all_mentioned_mask(args) & rdst_m != 0
-                                } else {
-                                    false
-                                };
-                                if can_sub {
-                                    lines[fn_start + k] = replace_reg_token(cand, &rdst, rfree);
-                                    lines[fn_start + o].clear();
-                                    folded = true;
+                            if let Some((nmn, ops)) = split_insn(cand) {
+                                if matches!(nmn, "smull" | "umull" | "smlal" | "umlal") {
+                                    let p: Vec<&str> = ops.split(',').map(str::trim).collect();
+                                    let is_acc = matches!(nmn, "smlal" | "umlal");
+                                    let dst_kills_old = !is_acc && (p[0] == rdst || p[1] == rdst);
+                                    if p.len() == 4
+                                        && (p[2] == rdst || p[3] == rdst)
+                                        && (!is_acc || (p[0] != rdst && p[1] != rdst))
+                                        && (dst_kills_old || (live_after[k] & rdst_m) == 0)
+                                    {
+                                        let na = if p[2] == rdst { rfree } else { p[2] };
+                                        let nb = if p[3] == rdst { rfree } else { p[3] };
+                                        lines[fn_start + k] =
+                                            format!("    {nmn} {}, {}, {na}, {nb}", p[0], p[1]);
+                                        lines[fn_start + o].clear();
+                                        folded = true;
+                                    }
+                                } else if live_after[k] & rdst_m == 0 {
+                                    let can_sub = if nmn == "cmp" {
+                                        all_mentioned_mask(ops) & rdst_m != 0
+                                    } else if matches!(
+                                        nmn,
+                                        "smlawb"
+                                            | "mul"
+                                            | "add"
+                                            | "sub"
+                                            | "rsb"
+                                            | "and"
+                                            | "orr"
+                                            | "eor"
+                                            | "bic"
+                                            | "ldr"
+                                            | "ldrsh"
+                                            | "ldrh"
+                                            | "ldrb"
+                                            | "ldrsb"
+                                    ) && let Some((dst, args)) = ops.split_once(',')
+                                    {
+                                        dst.trim() != rdst && all_mentioned_mask(args) & rdst_m != 0
+                                    } else {
+                                        false
+                                    };
+                                    if can_sub {
+                                        lines[fn_start + k] = replace_reg_token(cand, &rdst, rfree);
+                                        lines[fn_start + o].clear();
+                                        folded = true;
+                                    }
                                 }
                             }
                             break;

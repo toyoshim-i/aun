@@ -1160,3 +1160,164 @@ pub fn main() {
     assert_eq!(vm.read32(0x2002_01D8), 17, "cold_helper(16) ran once");
     assert_eq!(vm.read32(0x2002_01DC), 16, "shift reset to 16");
 }
+
+#[test]
+fn arm_e2e_issue669_render_voice_svf_hot_loop_no_mov_or_r9_reload() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut VOICE_OSC: [i16; 32] @ 0x20040100;
+        static mut V_IC1: [i32; 16] @ 0x20040200;
+        static mut V_IC2: [i32; 16] @ 0x20040240;
+        static mut V_SVF_A1: [i32; 16] @ 0x20040280;
+        static mut V_SVF_A2: [i32; 16] @ 0x200402C0;
+        static mut V_SVF_A3: [i32; 16] @ 0x20040300;
+
+        #[inline(always)]
+        fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r12, r0, r0, r1\nsmlal r12, r0, r2, r3\nlsr r12, r12, #28\nlsl r0, r0, #4\norr r0, r0, r12",
+                    in("r0") a1,
+                    in("r1") b1,
+                    in("r2") a2,
+                    in("r3") b2,
+                    out("r0") res,
+                    clobbers(r0, r1, r2, r3, r12)
+                );
+            }
+            res
+        }
+
+        #[inline(never)]
+        fn render_voice_svf_lp(v: u8, fmode: u8, len: u32) {
+            let mut ic1: i32 = V_IC1[v as u32];
+            let mut ic2: i32 = V_IC2[v as u32];
+            let svf_a1: i32 = V_SVF_A1[v as u32];
+            let svf_a2: i32 = V_SVF_A2[v as u32];
+            let svf_a3: i32 = V_SVF_A3[v as u32];
+            if fmode == 1u8 {
+                for n in 0u32..len {
+                    let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                    let v3: i32 = x -% ic2;
+                    let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                    let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                    ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                    ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                    VOICE_OSC[n] = (v2 >> 8i32) as| i16;
+                }
+            } else {
+                for n in 0u32..len {
+                    let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                    let v3: i32 = x -% ic2;
+                    let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                    let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                    ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                    ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                    VOICE_OSC[n] = (v1 >> 8i32) as| i16;
+                }
+            }
+            V_IC1[v as u32] = ic1;
+            V_IC2[v as u32] = ic2;
+        }
+
+        pub fn main() {
+            V_IC1[0] = 10000i32;
+            V_IC2[0] = -20000i32;
+            V_SVF_A1[0] = 214748364i32;
+            V_SVF_A2[0] = 42949673i32;
+            V_SVF_A3[0] = 10737418i32;
+            VOICE_OSC[0] = 16000i16;
+            VOICE_OSC[1] = -12000i16;
+            VOICE_OSC[2] = 24000i16;
+            VOICE_OSC[3] = -28000i16;
+            VOICE_OSC[4] = 8000i16;
+            VOICE_OSC[5] = 4000i16;
+            VOICE_OSC[6] = -16000i16;
+            VOICE_OSC[7] = 12000i16;
+            render_voice_svf_lp(0u8, 1u8, 8u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #669");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #669");
+    let asm = &out.asm_listing;
+    let start = asm
+        .find("// fn render_voice_svf_lp")
+        .expect("render_voice_svf_lp");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+
+    let smull_pos = body.find("smull ").expect("smull in loop");
+    let loop_hdr = body[..smull_pos].rfind(':').expect("loop label");
+    let loop_hdr_line_start = body[..loop_hdr].rfind('\n').map_or(0, |i| i + 1);
+    let loop_tail = body[smull_pos..]
+        .find("\n    b")
+        .map(|o| {
+            body[smull_pos + o + 1..]
+                .find('\n')
+                .map_or(body.len(), |e| smull_pos + o + 1 + e)
+        })
+        .expect("loop back-branch");
+    let loop_body = &body[loop_hdr_line_start..loop_tail];
+
+    let mov_count = loop_body
+        .lines()
+        .filter(|l| l.trim_start().starts_with("mov "))
+        .count();
+    let r9_load_count = loop_body
+        .lines()
+        .filter(|l| l.trim_start().starts_with("ldr ") && l.contains("[r9,"))
+        .count();
+    let lsl_count = loop_body
+        .lines()
+        .filter(|l| l.trim_start().starts_with("lsl "))
+        .count();
+    assert_eq!(
+        mov_count, 0,
+        "issue #669: expected 0 mov instructions in SVF hot loop:\n{loop_body}"
+    );
+    assert_eq!(
+        r9_load_count, 0,
+        "issue #669: expected 0 [r9] reloads in SVF hot loop:\n{loop_body}"
+    );
+    assert_eq!(
+        lsl_count, 0,
+        "issue #669: expected fused `orr ..., lsl #4` with 0 standalone `lsl`:\n{loop_body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let input: [i16; 8] = [16000, -12000, 24000, -28000, 8000, 4000, -16000, 12000];
+    let mut ic1: i32 = 10000;
+    let mut ic2: i32 = -20000;
+    let (a1, a2, a3) = (214748364i64, 42949673i64, 10737418i64);
+    for (i, &s) in input.iter().enumerate() {
+        let x = (s as i32) << 8;
+        let v3 = x.wrapping_sub(ic2);
+        let v1 = ((a1 * ic1 as i64 + a2 * v3 as i64) >> 28) as i32;
+        let v2 = ic2.wrapping_add(((a2 * ic1 as i64 + a3 * v3 as i64) >> 28) as i32);
+        ic1 = v1
+            .wrapping_mul(2)
+            .wrapping_sub(ic1)
+            .clamp(-1073741824, 1073741823);
+        ic2 = v2
+            .wrapping_mul(2)
+            .wrapping_sub(ic2)
+            .clamp(-1073741824, 1073741823);
+        let expected = (v2 >> 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let got = vm.read16(0x20040100 + (i as u32) * 2) as i16;
+        assert_eq!(got, expected, "sample {i}");
+    }
+    assert_eq!(vm.read32(0x20040200) as i32, ic1, "ic1");
+    assert_eq!(vm.read32(0x20040240) as i32, ic2, "ic2");
+}

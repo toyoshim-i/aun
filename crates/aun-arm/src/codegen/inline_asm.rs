@@ -117,7 +117,262 @@ pub(crate) fn isr_extra_high_saved_count(func: &IrFunction) -> u32 {
     high_mask.count_ones()
 }
 
+struct MacShrAsm {
+    signed: bool,
+    k: u32,
+    a1: usize,
+    b1: usize,
+    a2: usize,
+    b2: usize,
+}
+
+fn parse_asm_insn(line: &str) -> Option<(&str, Vec<&str>)> {
+    let t = line.trim();
+    if t.is_empty()
+        || t.contains("//")
+        || t.contains(';')
+        || t.contains('@')
+        || t.ends_with(':')
+        || t.starts_with('.')
+    {
+        return None;
+    }
+    let mut sp = t.splitn(2, char::is_whitespace);
+    let mn = sp.next()?.trim();
+    let ops = sp
+        .next()?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    Some((mn, ops))
+}
+
+fn parse_hash_imm_u32(tok: &str) -> Option<u32> {
+    let s = tok.strip_prefix('#')?;
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Recognizes a pure 4-input, 1-output 64-bit multiply-accumulate + right-shift `asm!` idiom:
+/// ```asm
+/// smull/umull rLo, rHi, rA1, rB1
+/// smlal/umlal rLo, rHi, rA2, rB2
+/// lsr rLo, rLo, #k
+/// lsl rHi, rHi, #(32 - k)      // or fused `orr rD, rLo, rHi, lsl #(32 - k)`
+/// orr rD, rHi, rLo
+/// ```
+/// Lowering this directly with register allocation avoids fixed `r0..r3` `mov`s and clobbers
+/// while preserving arbitrary `asm!` blocks verbatim (#633, #669).
+fn try_parse_mac_shr_asm(
+    template: &str,
+    inputs: &[AsmOperand],
+    outputs: &[AsmOperand],
+    dst: &Option<AsmOperand>,
+    clobbers: &Option<Vec<String>>,
+) -> Option<MacShrAsm> {
+    if !outputs.is_empty() || inputs.len() != 4 {
+        return None;
+    }
+    let (dst_reg, _, _) = dst.as_ref()?;
+    let lines: Vec<&str> = template
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 4 && lines.len() != 5 {
+        return None;
+    }
+    let (m0, o0) = parse_asm_insn(lines[0])?;
+    let (m1, o1) = parse_asm_insn(lines[1])?;
+    let (m2, o2) = parse_asm_insn(lines[2])?;
+    let signed = match (m0, m1) {
+        ("smull", "smlal") => true,
+        ("umull", "umlal") => false,
+        _ => return None,
+    };
+    if o0.len() != 4 || o1.len() != 4 || o2.len() != 3 || m2 != "lsr" {
+        return None;
+    }
+    let (rlo, rhi, ra1, rb1) = (o0[0], o0[1], o0[2], o0[3]);
+    let (rlo2, rhi2, ra2, rb2) = (o1[0], o1[1], o1[2], o1[3]);
+    if rlo != rlo2 || rhi != rhi2 || rlo == rhi {
+        return None;
+    }
+    if rlo == ra2 || rlo == rb2 || rhi == ra2 || rhi == rb2 {
+        return None;
+    }
+    if o2[0] != rlo || o2[1] != rlo {
+        return None;
+    }
+    let k = parse_hash_imm_u32(o2[2])?;
+    if !(1..=31).contains(&k) {
+        return None;
+    }
+    let hi_sh = 32 - k;
+    if lines.len() == 5 {
+        let (m3, o3) = parse_asm_insn(lines[3])?;
+        let (m4, o4) = parse_asm_insn(lines[4])?;
+        if m3 != "lsl" || o3.len() != 3 || o3[0] != rhi || o3[1] != rhi {
+            return None;
+        }
+        if parse_hash_imm_u32(o3[2]) != Some(hi_sh) {
+            return None;
+        }
+        if m4 != "orr" || o4.len() != 3 || o4[0] != dst_reg.as_str() {
+            return None;
+        }
+        if !((o4[1] == rhi && o4[2] == rlo) || (o4[1] == rlo && o4[2] == rhi)) {
+            return None;
+        }
+    } else {
+        let (m3, o3) = parse_asm_insn(lines[3])?;
+        if m3 != "orr" || o3.len() != 4 || o3[0] != dst_reg.as_str() {
+            return None;
+        }
+        if o3[1] != rlo || o3[2] != rhi {
+            return None;
+        }
+        let sh_tok = o3[3].strip_prefix("lsl")?.trim();
+        if parse_hash_imm_u32(sh_tok) != Some(hi_sh) {
+            return None;
+        }
+    }
+    // Every written register must be either `dst_reg` or explicitly clobbered.
+    if let Some(cs) = clobbers {
+        let is_written_ok = |r: &str| r == dst_reg.as_str() || cs.iter().any(|c| c == r);
+        if !is_written_ok(rlo) || !is_written_ok(rhi) {
+            return None;
+        }
+    }
+    // Map the 4 distinct input registers to indices in `inputs`.
+    let find_in = |reg: &str| -> Option<usize> {
+        let mut found = None;
+        for (idx, (r, _, _)) in inputs.iter().enumerate() {
+            if r == reg {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    };
+    let a1 = find_in(ra1)?;
+    let b1 = find_in(rb1)?;
+    let a2 = find_in(ra2)?;
+    let b2 = find_in(rb2)?;
+    let mask = (1u8 << a1) | (1u8 << b1) | (1u8 << a2) | (1u8 << b2);
+    if mask != 0x0F {
+        return None;
+    }
+    Some(MacShrAsm {
+        signed,
+        k,
+        a1,
+        b1,
+        a2,
+        b2,
+    })
+}
+
 impl Codegen<'_> {
+    fn try_emit_mac_shr_inline_asm(
+        &mut self,
+        fid: u32,
+        template: &str,
+        inputs: &[AsmOperand],
+        outputs: &[AsmOperand],
+        dst: &Option<AsmOperand>,
+        clobbers: &Option<Vec<String>>,
+    ) -> bool {
+        let Some(mac) = try_parse_mac_shr_asm(template, inputs, outputs, dst, clobbers) else {
+            return false;
+        };
+        let Some((_, dst_v, dst_ty)) = dst else {
+            return false;
+        };
+        if type_size(self.program, dst_ty) != 4 {
+            return false;
+        }
+        self.r12_global_base = None;
+        self.reg.flush_pending_frees();
+        let saved_r12 = self.reg.r12_intra_avail;
+        let saved_r01 = self.reg.r0_r1_intra_avail;
+        if saved_r12 {
+            self.evict_reg_if_live(fid, ARM_R12_IDX, None);
+        }
+        if saved_r01 {
+            self.evict_reg_if_live(fid, ARM_R0_IDX, None);
+            self.evict_reg_if_live(fid, ARM_R1_IDX, None);
+        }
+        self.reg.r12_intra_avail = false;
+        self.reg.r0_r1_intra_avail = false;
+
+        let (_, a2_v, ref a2_ty) = inputs[mac.a2];
+        let (_, b2_v, ref b2_ty) = inputs[mac.b2];
+        let (_, a1_v, ref a1_ty) = inputs[mac.a1];
+        let (_, b1_v, ref b1_ty) = inputs[mac.b1];
+
+        let ra2 = self.read_val_reg(
+            "r2",
+            fid,
+            a2_v,
+            type_size(self.program, a2_ty),
+            is_signed_ty(a2_ty),
+        );
+        let fb_b2 = if ra2 == "r3" { "r2" } else { "r3" };
+        let rb2 = self.read_val_reg(
+            fb_b2,
+            fid,
+            b2_v,
+            type_size(self.program, b2_ty),
+            is_signed_ty(b2_ty),
+        );
+        let ra1 = self.read_val_reg(
+            "r0",
+            fid,
+            a1_v,
+            type_size(self.program, a1_ty),
+            is_signed_ty(a1_ty),
+        );
+        let fb_b1 = ["r1", "r0", "r2", "r3"]
+            .into_iter()
+            .find(|&r| r != ra1 && r != ra2 && r != rb2)
+            .unwrap_or("r1");
+        let rb1 = self.read_val_reg(
+            fb_b1,
+            fid,
+            b1_v,
+            type_size(self.program, b1_ty),
+            is_signed_ty(b1_ty),
+        );
+
+        self.reg.r12_intra_avail = saved_r12;
+        self.reg.r0_r1_intra_avail = saved_r01;
+
+        let (mul_mn, mla_mn) = if mac.signed {
+            ("smull", "smlal")
+        } else {
+            ("umull", "umlal")
+        };
+        let hi_sh = 32 - mac.k;
+        let _ = writeln!(self.asm, "    {mul_mn} r12, r0, {ra1}, {rb1}");
+        let _ = writeln!(self.asm, "    {mla_mn} r12, r0, {ra2}, {rb2}");
+        let _ = writeln!(self.asm, "    lsr r12, r12, #{}", mac.k);
+        let _ = writeln!(self.asm, "    orr r0, r12, r0, lsl #{hi_sh}");
+
+        let dst_t = self.alloc_dst_reg(*dst_v, 4, "r0");
+        if dst_t.reg != "r0" {
+            let _ = writeln!(self.asm, "    mov {}, r0", dst_t.reg);
+        }
+        self.commit_dst_reg(dst_t, fid, *dst_v, 4, ValExt::Full);
+        true
+    }
+
     pub(super) fn emit_inline_asm(
         &mut self,
         fid: u32,
@@ -127,6 +382,9 @@ impl Codegen<'_> {
         dst: &Option<AsmOperand>,
         clobbers: &Option<Vec<String>>,
     ) {
+        if self.try_emit_mac_shr_inline_asm(fid, template, inputs, outputs, dst, clobbers) {
+            return;
+        }
         self.r12_global_base = None;
         // Only flush caller-saved scratch regs + any callee-saved pool regs explicitly
         // clobbered by THIS `asm!` block (or all if `clobbers` is omitted) (#299).
