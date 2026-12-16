@@ -212,6 +212,15 @@ pub fn licm_with_options(
     hoist_invariant_locals: bool,
     avoid_cheap_spill_hoist: bool,
 ) -> bool {
+    licm_with_costs(func, false, hoist_invariant_locals, avoid_cheap_spill_hoist)
+}
+
+pub(crate) fn licm_with_costs(
+    func: &mut IrFunction,
+    remat_u16_offsets: bool,
+    hoist_invariant_locals: bool,
+    avoid_cheap_spill_hoist: bool,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -370,10 +379,10 @@ pub fn licm_with_options(
             continue;
         }
 
-        // On register-starved 8-bit targets (#568), prune leaf hoisted instructions whose
+        // Prune leaf hoists on 8-bit targets (#568) and ARM (#655) whose
         // spill/reload cost exceeds in-place recomputation. Iterate to fixed point so pruning
         // a leaf Cast can also expose an underlying branch-local immediate byte op.
-        if avoid_cheap_spill_hoist {
+        if avoid_cheap_spill_hoist || remat_u16_offsets {
             let mut const_int_vals: HashSet<ValueId> = HashSet::new();
             for bb in &func.blocks {
                 for inst in &bb.insts {
@@ -396,7 +405,27 @@ pub fn licm_with_options(
                         && !used_by_hoisted.contains(&dst)
                     {
                         let branch_local = !latches.iter().all(|&l| cfg.dominates(bb_id, l));
-                        if is_cheap_z80_spill_op(inst, branch_local, func.is_hot, &const_int_vals) {
+                        if remat_u16_offsets
+                            && branch_local
+                            && let IrInst::BinOp {
+                                op: IrBinOp::Add | IrBinOp::Sub,
+                                mode: ArithMode::Wrapping,
+                                ty: IrType::Int(IntType::U16),
+                                rhs,
+                                ..
+                            } = inst
+                            && const_int_vals.contains(rhs)
+                        {
+                            return false;
+                        }
+                        if avoid_cheap_spill_hoist
+                            && is_cheap_z80_spill_op(
+                                inst,
+                                branch_local,
+                                func.is_hot,
+                                &const_int_vals,
+                            )
+                        {
                             return false;
                         }
                     }
@@ -868,5 +897,64 @@ mod tests {
         assert!(!licm_with_options(&mut z80.functions[0], false, true));
         verify_program(&z80).expect("Z80 LICM output must verify");
         assert_eq!(z80.functions[0].blocks[3].insts.len(), 2);
+    }
+
+    #[test]
+    fn keep_conditional_halfword_offsets_in_the_loop() {
+        let ty = IrType::Int(IntType::U16);
+        let mut f = base_fn(
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: ty.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 6,
+                            ty: ty.clone(),
+                        },
+                        IrInst::ConstBool { dst: 2, val: true },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: ty.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    }],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+            ],
+            4,
+        );
+        f.locals[0].ty = ty;
+        assert!(!licm_with_costs(&mut f, true, true, false));
+        assert_eq!(f.blocks[2].insts.len(), 1);
+        assert!(licm_with_config(&mut f, true));
+        assert!(f.blocks[2].insts.is_empty());
     }
 }

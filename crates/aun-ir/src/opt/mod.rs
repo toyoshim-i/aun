@@ -135,6 +135,8 @@ pub struct OptConfig {
     /// product cannot overflow (both forms then agree). Only for targets with a cheap exact
     /// 32x16 multiply-high (Cortex-M33 `smulwb` / `smlawb`).
     pub fold_narrow_mul_shr16: bool,
+    /// Keep cheap branch-specific halfword offsets near their uses.
+    pub remat_u16_offsets: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -155,6 +157,7 @@ impl OptConfig {
             pack_bool_locals: true,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -174,6 +177,7 @@ impl OptConfig {
             pack_bool_locals: true,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -193,6 +197,7 @@ impl OptConfig {
             pack_bool_locals: true,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -212,6 +217,7 @@ impl OptConfig {
             pack_bool_locals: true,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -232,6 +238,7 @@ impl OptConfig {
             pack_bool_locals: true,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -252,6 +259,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -272,6 +280,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -292,6 +301,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: true,
             fold_narrow_mul_shr16: true,
+            remat_u16_offsets: true,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -311,6 +321,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: true,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -330,6 +341,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: true,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -349,6 +361,7 @@ impl OptConfig {
             pack_bool_locals: false,
             unroll_small_loops: false,
             fold_narrow_mul_shr16: false,
+            remat_u16_offsets: false,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -1177,8 +1190,9 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::gvn::gvn(func);
         changed |= forward_memory_loads(func, cfg.data_layout);
         changed |= crate::select::fuse_same_cond_diamonds(func);
-        changed |= crate::licm::licm_with_options(
+        changed |= crate::licm::licm_with_costs(
             func,
+            cfg.remat_u16_offsets,
             !cfg.rematerialize_local_loads,
             cfg.rematerialize_local_loads,
         );
