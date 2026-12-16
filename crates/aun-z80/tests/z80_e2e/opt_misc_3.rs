@@ -844,3 +844,215 @@ fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
     assert_eq!(cpu.ram[0xC126], 7u8.wrapping_add(0xA6)); // x1 + 0xA6
     assert_eq!(cpu.ram[0xC127], 5); // color
 }
+
+#[test]
+fn z80_e2e_issue637_no_ram_to_ram_spill_shuffle_across_branch() {
+    let src = r#"
+target repro : z80 {
+    space Rom : code @ 0x0000..0x7FFF;
+    space Ram : ram  @ 0xC000..0xFFFF;
+}
+
+struct FlipperAngleEntry {
+    cos_a: i16,
+    sin_a: i16,
+}
+
+static mut WIDE_LV: u8 @ 0xC080;
+static mut FLIP_L_IDX: u8 @ 0xC081;
+static mut FLIP_R_IDX: u8 @ 0xC082;
+static mut OUT_R0: u16 @ 0xC090;
+static mut OUT_R1: u16 @ 0xC092;
+static mut OUT_R2: u16 @ 0xC094;
+static mut OUT_R3: u16 @ 0xC096;
+
+static FLIPPER_L_LUT: [FlipperAngleEntry; 4] = [
+    FlipperAngleEntry { cos_a: 256i16, sin_a: 0i16 },
+    FlipperAngleEntry { cos_a: 240i16, sin_a: 88i16 },
+    FlipperAngleEntry { cos_a: 200i16, sin_a: 160i16 },
+    FlipperAngleEntry { cos_a: 128i16, sin_a: 222i16 },
+];
+
+static FLIPPER_R_LUT: [FlipperAngleEntry; 4] = [
+    FlipperAngleEntry { cos_a: -256i16, sin_a: 0i16 },
+    FlipperAngleEntry { cos_a: -240i16, sin_a: 88i16 },
+    FlipperAngleEntry { cos_a: -200i16, sin_a: 160i16 },
+    FlipperAngleEntry { cos_a: -128i16, sin_a: 222i16 },
+];
+
+#[inline(never)]
+fn fmul_q88(a: i16, b: i16) -> i16 {
+    ((a +% b) >> 1i16)
+}
+
+#[inline(never)]
+fn oct_dist(dx: i16, dy: i16) -> u16 {
+    let ax: i16 = if dx < 0i16 { 0i16 -% dx } else { dx };
+    let ay: i16 = if dy < 0i16 { 0i16 -% dy } else { dy };
+    (ax +% ay) as u16
+}
+
+#[inline(never)]
+fn check_proj_flipper(px: u8, py: u16) -> u16 {
+    if (py -% 328u16) >= 73u16 {
+        return 0xFFFFu16;
+    }
+    let wlv: u8 = WIDE_LV as| u8 in 0..=2;
+    let flen: u8 = (wlv *% 6u8) +% 34u8;
+    let bound: u8 = flen +% 26u8;
+    let dy: i16 = (py as i16) -% 365i16;
+
+    for side in 0u8..2u8 {
+        let dx_chk: u8 = if side == 0u8 { px -% 55u8 } else { 185u8 -% px };
+        if dx_chk > bound {
+            continue;
+        }
+        let piv_x: i16 = if side == 0u8 { 66i16 } else { 174i16 };
+        let e: &FlipperAngleEntry = if side == 0u8 {
+            &FLIPPER_L_LUT[(FLIP_L_IDX & 3u8) as! u8 in 0..=3]
+        } else {
+            &FLIPPER_R_LUT[(FLIP_R_IDX & 3u8) as! u8 in 0..=3]
+        };
+        let cos_a: i16 = e.cos_a;
+        let sin_a: i16 = e.sin_a;
+        let dx: i16 = (px as i16) -% piv_x;
+        let proj: i16 = fmul_q88(dx, cos_a) +% fmul_q88(dy, sin_a);
+        let shifted: u16 = (proj +% 13i16) as u16;
+        if shifted > (bound as u16) {
+            continue;
+        }
+        let t_raw: u8 = proj as| u8 in 0..=255;
+        let t: u8 = if t_raw > flen { flen } else { t_raw };
+        let dist: u16 = oct_dist(
+            dx -% fmul_q88(t as i16, cos_a),
+            dy -% fmul_q88(t as i16, sin_a),
+        );
+        if dist >= 13u16 {
+            continue;
+        }
+        let max_t: u8 = flen -% 2u8;
+        let ret_t: u8 = if t < 4u8 {
+            4u8
+        } else if t > max_t {
+            max_t
+        } else {
+            t
+        };
+        return ((side as u16) << 8u16) | (ret_t as u16);
+    }
+    0xFFFFu16
+}
+
+pub fn main() {
+    WIDE_LV = 1u8;
+    FLIP_L_IDX = 1u8;
+    FLIP_R_IDX = 2u8;
+    OUT_R0 = check_proj_flipper(70u8, 300u16); // out of y range -> 0xFFFF
+    OUT_R1 = check_proj_flipper(70u8, 365u16); // near left flipper
+    OUT_R2 = check_proj_flipper(170u8, 365u16); // near right flipper
+    WIDE_LV = 0u8;
+    FLIP_L_IDX = 0u8;
+    FLIP_R_IDX = 0u8;
+    OUT_R3 = check_proj_flipper(120u8, 365u16); // middle miss
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #637");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #637");
+
+    let start = out
+        .asm_listing
+        .find("check_proj_flipper:")
+        .expect("check_proj_flipper label");
+    let rest = &out.asm_listing[start..];
+    let end = rest.find("\nmain:").unwrap_or(rest.len());
+    let body = &rest[..end];
+
+    // Issue #637: no back-to-back RAM-to-RAM 16-bit spill-slot copies
+    // (`ld hl, (__aun_ram + X)` immediately followed by `ld (__aun_ram + Y), hl`).
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let ram_to_ram_copies: Vec<(&str, &str)> = lines
+        .windows(2)
+        .filter(|w| {
+            w[0].starts_with("ld hl, (__aun_ram")
+                && w[1].starts_with("ld (__aun_ram")
+                && w[1].ends_with(", hl")
+        })
+        .map(|w| (w[0], w[1]))
+        .collect();
+    assert!(
+        ram_to_ram_copies.is_empty(),
+        "issue #637: check_proj_flipper must not emit RAM-to-RAM spill-slot copies, found {ram_to_ram_copies:?}:\n{body}"
+    );
+
+    // Runtime verification against Rust reference model.
+    let fmul_q88 = |a: i16, b: i16| -> i16 { a.wrapping_add(b) >> 1 };
+    let oct_dist = |dx: i16, dy: i16| -> u16 {
+        let ax = if dx < 0 { 0i16.wrapping_sub(dx) } else { dx };
+        let ay = if dy < 0 { 0i16.wrapping_sub(dy) } else { dy };
+        ax.wrapping_add(ay) as u16
+    };
+    let l_lut: [(i16, i16); 4] = [(256, 0), (240, 88), (200, 160), (128, 222)];
+    let r_lut: [(i16, i16); 4] = [(-256, 0), (-240, 88), (-200, 160), (-128, 222)];
+    let ref_check = |px: u8, py: u16, wide_lv: u8, l_idx: u8, r_idx: u8| -> u16 {
+        if py.wrapping_sub(328) >= 73 {
+            return 0xFFFF;
+        }
+        let wlv = wide_lv.min(2);
+        let flen = wlv.wrapping_mul(6).wrapping_add(34);
+        let bound = flen.wrapping_add(26);
+        let dy = (py as i16).wrapping_sub(365);
+        for side in 0u8..2u8 {
+            let dx_chk = if side == 0 {
+                px.wrapping_sub(55)
+            } else {
+                185u8.wrapping_sub(px)
+            };
+            if dx_chk > bound {
+                continue;
+            }
+            let piv_x = if side == 0 { 66i16 } else { 174i16 };
+            let (cos_a, sin_a) = if side == 0 {
+                l_lut[(l_idx & 3) as usize]
+            } else {
+                r_lut[(r_idx & 3) as usize]
+            };
+            let dx = (px as i16).wrapping_sub(piv_x);
+            let proj = fmul_q88(dx, cos_a).wrapping_add(fmul_q88(dy, sin_a));
+            let shifted = proj.wrapping_add(13) as u16;
+            if shifted > bound as u16 {
+                continue;
+            }
+            let t_raw = proj.clamp(0, 255) as u8;
+            let t = t_raw.min(flen);
+            let dist = oct_dist(
+                dx.wrapping_sub(fmul_q88(t as i16, cos_a)),
+                dy.wrapping_sub(fmul_q88(t as i16, sin_a)),
+            );
+            if dist >= 13 {
+                continue;
+            }
+            let max_t = flen.wrapping_sub(2);
+            let ret_t = if t < 4 {
+                4
+            } else if t > max_t {
+                max_t
+            } else {
+                t
+            };
+            return ((side as u16) << 8) | (ret_t as u16);
+        }
+        0xFFFF
+    };
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    let read_u16 = |addr: usize| u16::from_le_bytes([cpu.ram[addr], cpu.ram[addr + 1]]);
+    assert_eq!(read_u16(0xC090), ref_check(70, 300, 1, 1, 2));
+    assert_eq!(read_u16(0xC092), ref_check(70, 365, 1, 1, 2));
+    assert_eq!(read_u16(0xC094), ref_check(170, 365, 1, 1, 2));
+    assert_eq!(read_u16(0xC096), ref_check(120, 365, 0, 0, 0));
+}

@@ -1111,6 +1111,7 @@ pub fn promote_multi_use_ssa_to_slots(
     let n_slots = func.locals.len();
     let mut store_counts = vec![0usize; n_slots];
     let mut addr_taken = vec![false; n_slots];
+    let mut slot_loads: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_slots];
 
     enum DefKind {
         ImmutableLoad(SlotId, IrType),
@@ -1127,6 +1128,11 @@ pub fn promote_multi_use_ssa_to_slots(
     for (bi, bb) in func.blocks.iter().enumerate() {
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(loads) = slot_loads.get_mut(*slot as usize) {
+                        loads.push((bi, ii));
+                    }
+                }
                 IrInst::StoreLocal { slot, .. } => {
                     if let Some(c) = store_counts.get_mut(*slot as usize) {
                         *c += 1;
@@ -1295,9 +1301,12 @@ pub fn promote_multi_use_ssa_to_slots(
         }
     }
 
+    let cfg = Cfg::build(func);
     let mut to_promote: HashMap<ValueId, (SlotId, IrType, bool)> = HashMap::new(); // (slot, ty, drop_def)
     let mut remat_byte_half: HashMap<ValueId, (SlotId, IrType, IrType, bool)> = HashMap::new();
     let mut drop_dead_vals: HashSet<ValueId> = HashSet::new();
+    let mut drop_store_insts: HashSet<(usize, usize)> = HashSet::new();
+    let mut reused_existing_slots: HashSet<SlotId> = HashSet::new();
     let mut def_order: Vec<ValueId> = defs.keys().copied().collect();
     def_order.sort_unstable();
 
@@ -1305,11 +1314,15 @@ pub fn promote_multi_use_ssa_to_slots(
         let Some(u_list) = uses.get(&v) else {
             continue;
         };
-        if u_list.len() < 2 {
-            continue;
-        }
         let (def_bi, def_ii, ref kind) = defs[&v];
         let cross_bb = u_list.iter().any(|&(ubi, _)| ubi != def_bi);
+        if u_list.len() < 2 {
+            // Also coalesce a single cross-block `StoreLocal(slot, v)` back to `def_bi` so `v`
+            // does not allocate a dedicated cross-block scratch slot + RAM-to-RAM copy (#637).
+            if !(u_list.len() == 1 && cross_bb && matches!(kind, DefKind::Computed(_))) {
+                continue;
+            }
+        }
         let same_bb_across_call = !cross_bb && {
             let last_ii = u_list
                 .iter()
@@ -1426,14 +1439,104 @@ pub fn promote_multi_use_ssa_to_slots(
                         continue;
                     }
                 }
-                let new_slot = func.locals.len() as SlotId;
-                func.locals.push(LocalSlot {
-                    id: new_slot,
-                    name: format!("__ssa_r{v}"),
-                    ty: ty.clone(),
-                    mutable: false,
+                // If `v` is already stored to an unescaped local slot of matching type (either in
+                // `def_bi` or in a dominated block `st_bi`, e.g. after `sink_cold_guard_spills`),
+                // and every read of that slot is dominated by that sole store, reuse that slot
+                // directly instead of allocating a duplicate `__ssa_r` slot and emitting a
+                // RAM-to-RAM copy across blocks (#637).
+                let last_same_bb_use = u_list
+                    .iter()
+                    .filter(|&&(ubi, _)| ubi == def_bi)
+                    .map(|&(_, oii)| oii.unwrap_or(func.blocks[def_bi].insts.len()))
+                    .max()
+                    .unwrap_or(def_ii);
+                let def_id = func.blocks[def_bi].id;
+                let existing_store = u_list.iter().find_map(|&(st_bi, oii)| {
+                    let st_ii = oii?;
+                    let IrInst::StoreLocal {
+                        slot,
+                        val,
+                        ty: st_ty,
+                    } = &func.blocks[st_bi].insts[st_ii]
+                    else {
+                        return None;
+                    };
+                    if *val != v || st_ty != ty {
+                        return None;
+                    }
+                    let s = *slot as usize;
+                    if s >= n_slots
+                        || addr_taken[s]
+                        || reused_existing_slots.contains(slot)
+                        || func.locals[s].ty != *ty
+                    {
+                        return None;
+                    }
+                    let st_id = func.blocks[st_bi].id;
+                    let all_loads_dominated_by_store = || -> bool {
+                        s >= func.param_count
+                            && store_counts[s] == 1
+                            && cfg.is_reachable(st_id)
+                            && cfg.dominates(def_id, st_id)
+                            && slot_loads[s].iter().all(|&(l_bi, l_ii)| {
+                                let l_id = func.blocks[l_bi].id;
+                                !cfg.is_reachable(l_id)
+                                    || (l_bi == st_bi && l_ii > st_ii)
+                                    || (l_bi != st_bi && cfg.dominates(st_id, l_id))
+                            })
+                    };
+                    if st_bi == def_bi {
+                        if st_ii <= def_ii {
+                            return None;
+                        }
+                        // Moving the store up to `def_ii + 1` requires no intervening access to `slot`.
+                        let touched_before_store = func.blocks[def_bi].insts[def_ii + 1..st_ii]
+                            .iter()
+                            .any(|i| {
+                                matches!(
+                                    i,
+                                    IrInst::LoadLocal { slot: s2, .. }
+                                        | IrInst::StoreLocal { slot: s2, .. }
+                                        if s2 == slot
+                                )
+                            });
+                        if touched_before_store {
+                            return None;
+                        }
+                        if cross_bb {
+                            if !all_loads_dominated_by_store() {
+                                return None;
+                            }
+                        } else if store_counts[s] > 1 && st_ii + 1 < last_same_bb_use {
+                            let overwritten_in_bb = func.blocks[def_bi].insts
+                                [st_ii + 1..last_same_bb_use]
+                                .iter()
+                                .any(|i| {
+                                    matches!(i, IrInst::StoreLocal { slot: s2, .. } if s2 == slot)
+                                });
+                            if overwritten_in_bb {
+                                return None;
+                            }
+                        }
+                    } else if !all_loads_dominated_by_store() {
+                        return None;
+                    }
+                    Some((*slot, st_bi, st_ii))
                 });
-                to_promote.insert(v, (new_slot, ty.clone(), false));
+                if let Some((existing_slot, st_bi, st_ii)) = existing_store {
+                    reused_existing_slots.insert(existing_slot);
+                    drop_store_insts.insert((st_bi, st_ii));
+                    to_promote.insert(v, (existing_slot, ty.clone(), false));
+                } else if u_list.len() >= 2 {
+                    let new_slot = func.locals.len() as SlotId;
+                    func.locals.push(LocalSlot {
+                        id: new_slot,
+                        name: format!("__ssa_r{v}"),
+                        ty: ty.clone(),
+                        mutable: false,
+                    });
+                    to_promote.insert(v, (new_slot, ty.clone(), false));
+                }
             }
         }
     }
@@ -1455,6 +1558,9 @@ pub fn promote_multi_use_ssa_to_slots(
                 continue;
             }
             if inst.dst().is_some_and(|d| drop_dead_vals.contains(&d)) {
+                continue;
+            }
+            if drop_store_insts.contains(&(bi, ii)) {
                 continue;
             }
             // Collect promoted / rematerialized operands used by this instruction.
@@ -2200,5 +2306,177 @@ mod tests {
             "3 offset IndexAddrs must coalesce to 1 base IndexAddr"
         );
         assert_eq!(field_count, 2, "offsets +1 and +2 must become FieldAddrs");
+    }
+
+    #[test]
+    fn issue637_promote_reuses_dominated_sole_store_slot_and_rejects_loop_carried() {
+        let i16t = IrType::Int(IntType::I16);
+        // 1. Positive: `v` computed in bb0, used in bb0 (Call) and stored to sole-store slot `s`
+        //    in dominated bb1, with all loads of `s` dominated by bb1 (in bb2). Must reuse `s`
+        //    directly without allocating `__ssa_r` or leaving a StoreLocal copy in bb1.
+        let mut f_pos = make_fn(
+            vec![
+                LocalSlot {
+                    id: 0,
+                    name: "p".into(),
+                    ty: i16t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "saved".into(),
+                    ty: i16t.clone(),
+                    mutable: false,
+                },
+            ],
+            i16t.clone(),
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: i16t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: i16t.clone(),
+                            val: 7,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: i16t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                        IrInst::Call {
+                            dst: Some(3),
+                            func: 0,
+                            args: vec![2],
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            ty: i16t.clone(),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: i16t.clone(),
+                            lhs: 3,
+                            rhs: 4,
+                            site_id: 1,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 5,
+                        then_bb: 1,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![IrInst::StoreLocal {
+                        slot: 1,
+                        val: 2,
+                        ty: i16t.clone(),
+                    }],
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 1,
+                        ty: i16t.clone(),
+                    }],
+                    term: Terminator::Return(Some(6)),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 7,
+                        ty: i16t.clone(),
+                        val: 0,
+                    }],
+                    term: Terminator::Return(Some(7)),
+                },
+            ],
+            8,
+        );
+        f_pos.param_count = 1;
+        let orig_locals = f_pos.locals.len();
+        assert!(promote_multi_use_ssa_to_slots(
+            &mut f_pos,
+            std::slice::from_ref(&i16t),
+            &[]
+        ));
+        assert_eq!(
+            f_pos.locals.len(),
+            orig_locals,
+            "must reuse existing slot 1 instead of allocating a duplicate __ssa_r slot: {:?}",
+            f_pos.locals
+        );
+        assert!(
+            f_pos.blocks[1].insts.is_empty(),
+            "bb1 must not retain a RAM-to-RAM StoreLocal copy: {:?}",
+            f_pos.blocks[1].insts
+        );
+        assert!(
+            f_pos.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 2,
+                    ..
+                }
+            )),
+            "bb0 must store v2 directly into slot 1: {:?}",
+            f_pos.blocks[0].insts
+        );
+
+        // 2. Negative soundness: if slot 1 is read in bb2 AFTER a branch that can bypass bb1
+        //    (e.g. a loop-carried conditional update), bb1 does NOT dominate bb2, so slot 1
+        //    must NOT be overwritten unconditionally in bb0.
+        let mut f_neg = f_pos.clone();
+        // Rebuild f_neg with bb0 -> (bb1 | bb2), bb1 -> bb2 so bb1 does not dominate bb2.
+        f_neg.locals.truncate(2);
+        f_neg.blocks[0]
+            .insts
+            .retain(|i| !matches!(i, IrInst::StoreLocal { slot: 1, .. }));
+        f_neg.blocks[0].term = Terminator::Branch {
+            cond: 5,
+            then_bb: 1,
+            else_bb: 2,
+        };
+        f_neg.blocks[1].insts = vec![IrInst::StoreLocal {
+            slot: 1,
+            val: 2,
+            ty: i16t.clone(),
+        }];
+        f_neg.blocks[0]
+            .insts
+            .retain(|i| !matches!(i, IrInst::LoadLocal { slot: 1, .. }));
+        if let IrInst::Call { args, .. } = &mut f_neg.blocks[0].insts[3] {
+            args[0] = 2;
+        }
+        assert!(promote_multi_use_ssa_to_slots(
+            &mut f_neg,
+            std::slice::from_ref(&i16t),
+            &[]
+        ));
+        assert!(
+            f_neg.blocks[1]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 1, .. })),
+            "conditional store in non-dominating bb1 must stay in bb1: {:?}",
+            f_neg.blocks[1].insts
+        );
     }
 }
