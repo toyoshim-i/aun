@@ -1332,11 +1332,83 @@ pub fn schedule_loads_near_use_with_context(
                     }
                 }
                 MoveKind::LoadPtr(addr, load_sz) => {
+                    // Identify `(base_val, base_slot, byte_offset)` for `addr` so we preserve
+                    // ascending field order (`+0` before `+2` ...) for sequential HL walking (#638).
+                    let base_of_addr = |a: ValueId,
+                                        up_to: usize|
+                     -> (ValueId, Option<SlotId>, u16) {
+                        let (base_v, off) = insts[..up_to]
+                            .iter()
+                            .rev()
+                            .find_map(|p| match p {
+                                IrInst::FieldAddr {
+                                    dst,
+                                    base,
+                                    byte_offset,
+                                } if *dst == a => Some((*base, *byte_offset)),
+                                _ => None,
+                            })
+                            .unwrap_or((a, 0));
+                        let base_slot = insts[..up_to].iter().rev().find_map(|p| match p {
+                            IrInst::LoadLocal { dst, slot, .. } if *dst == base_v => Some(*slot),
+                            _ => None,
+                        });
+                        (base_v, base_slot, off)
+                    };
+                    let (self_base, self_slot, self_off) = base_of_addr(addr, ii);
+                    let same_base =
+                        |other_base: ValueId, other_slot: Option<SlotId>, j: usize| -> bool {
+                            if other_base == self_base {
+                                return true;
+                            }
+                            if let (Some(s1), Some(s2)) = (self_slot, other_slot)
+                                && s1 == s2
+                                && !insts[ii + 1..j].iter().any(
+                                    |m| matches!(m, IrInst::StoreLocal { slot, .. } if *slot == s1),
+                                )
+                            {
+                                return true;
+                            }
+                            false
+                        };
+                    let mut hit_call_barrier = false;
                     for (j, mid) in insts.iter().enumerate().take(limit).skip(ii + 1) {
                         let blocked = if is_hard_mem_barrier_for_load_sink(mid) {
+                            hit_call_barrier = matches!(
+                                mid,
+                                IrInst::Call { .. }
+                                    | IrInst::CallIndirect { .. }
+                                    | IrInst::ExternCall { .. }
+                                    | IrInst::StateDispatch { .. }
+                                    | IrInst::StateTransition { .. }
+                            );
                             true
                         } else {
                             match mid {
+                                IrInst::FieldAddr {
+                                    dst: fa_dst,
+                                    base,
+                                    byte_offset,
+                                } if *byte_offset > self_off
+                                    && insts[j + 1..limit].iter().any(|u| {
+                                        matches!(u, IrInst::LoadPtr { addr: a, .. } if a == fa_dst)
+                                    }) =>
+                                {
+                                    let mid_slot =
+                                        insts[..j].iter().rev().find_map(|p| match p {
+                                            IrInst::LoadLocal { dst, slot, .. }
+                                                if *dst == *base =>
+                                            {
+                                                Some(*slot)
+                                            }
+                                            _ => None,
+                                        });
+                                    same_base(*base, mid_slot, j)
+                                }
+                                IrInst::LoadPtr { addr: mid_addr, .. } => {
+                                    let (mb, ms, mo) = base_of_addr(*mid_addr, j);
+                                    mo > self_off && same_base(mb, ms, j)
+                                }
                                 IrInst::StorePtr {
                                     addr: sa,
                                     ty: sty,
@@ -1358,6 +1430,12 @@ pub fn schedule_loads_near_use_with_context(
                             target_pos = j;
                             break;
                         }
+                    }
+                    // If an intervening call barrier blocks the load from reaching its use,
+                    // sinking it down to the call saves no spills of `dst` while extending the
+                    // base pointer's live range across earlier arithmetic (#638).
+                    if hit_call_barrier && target_pos < limit {
+                        target_pos = ii + 1;
                     }
                 }
             }
@@ -2119,5 +2197,153 @@ mod tests {
             &globals,
             &machines
         ));
+    }
+
+    #[test]
+    fn issue638_schedule_preserves_ascending_field_loads_before_call_barrier() {
+        let i16t = IrType::Int(IntType::I16);
+        let ref_pair = IrType::Ref {
+            mutable: false,
+            inner: Box::new(IrType::Struct(0)),
+        };
+        let structs = vec![StructDef {
+            name: "Pair".into(),
+            fields: vec![
+                ("cos_a".into(), i16t.clone(), 0),
+                ("sin_a".into(), i16t.clone(), 2),
+            ],
+            size: 4,
+            export_asm_layout: None,
+        }];
+        let mut func = IrFunction {
+            id: 0,
+            name: "pair_order".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: HashMap::new(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "e".into(),
+                    ty: ref_pair.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "x".into(),
+                    ty: i16t.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: i16t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_pair,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 1,
+                        addr: 0,
+                        ty: i16t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::FieldAddr {
+                        dst: 2,
+                        base: 0,
+                        byte_offset: 2,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 3,
+                        addr: 2,
+                        ty: i16t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 4,
+                        slot: 1,
+                        ty: i16t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: i16t.clone(),
+                        val: 66,
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: i16t.clone(),
+                        lhs: 4,
+                        rhs: 5,
+                        site_id: 0,
+                    },
+                    IrInst::Call {
+                        dst: Some(7),
+                        func: 1,
+                        args: vec![6, 1],
+                    },
+                    IrInst::Call {
+                        dst: Some(8),
+                        func: 1,
+                        args: vec![6, 3],
+                    },
+                    IrInst::BinOp {
+                        dst: 9,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: i16t,
+                        lhs: 7,
+                        rhs: 8,
+                        site_id: 1,
+                    },
+                ],
+                term: Terminator::Return(Some(9)),
+            }],
+            next_val: 10,
+        };
+        schedule_loads_near_use_with_context(&mut func, &structs, &[], &[], &[]);
+        let pos_cos = func.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, IrInst::LoadPtr { dst: 1, .. }))
+            .unwrap();
+        let pos_sin = func.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, IrInst::LoadPtr { dst: 3, .. }))
+            .unwrap();
+        let pos_sub = func.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, IrInst::BinOp { dst: 6, .. }))
+            .unwrap();
+        assert!(
+            pos_cos < pos_sin,
+            "offset +0 load (cos_a) must remain before offset +2 load (sin_a): {:?}",
+            func.blocks[0].insts
+        );
+        assert!(
+            pos_sin < pos_sub,
+            "call-barrier-blocked sin_a must stay before unrelated arithmetic: {:?}",
+            func.blocks[0].insts
+        );
     }
 }

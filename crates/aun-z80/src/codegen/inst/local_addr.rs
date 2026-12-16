@@ -611,6 +611,10 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             IrInst::StoreLocal { slot, val, ty } => {
+                if self.fused_de_store == Some((bb_idx, inst_idx)) {
+                    self.fused_de_store = None;
+                    return Ok(());
+                }
                 if self.fa.is_ix_alias_slot(*slot)
                     || self.fa.is_iy_alias_slot(*slot)
                     || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)

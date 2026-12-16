@@ -451,6 +451,9 @@ pub(super) struct EmitCtx<'a> {
     pub index_cse: HashMap<(String, IndexKey, u16), u16>,
     pub hl_ptr: Option<(HlBase, i32)>,
     pub hl_val: Option<ValueId>,
+    /// Next `(bb_idx, inst_idx)` `StoreLocal` already emitted directly via `ld (nn), de` in
+    /// `LoadPtr` so `HL` stays intact for sequential field walking (#638).
+    pub fused_de_store: Option<(usize, usize)>,
     pub label_counter: u32,
     pub plan: &'a OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,
@@ -524,6 +527,7 @@ impl<'a> EmitCtx<'a> {
         self.index_cse.clear();
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         let ix_borrowing_inner = self.fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
         self.in_inner_ix_region = ix_borrowing_inner.is_some_and(|r| r.inner_bbs.contains(&bb_id));
         if self.in_inner_ix_region {
@@ -713,6 +717,34 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    /// Returns the `HlBase` tracking key for a pointer value currently loaded into `HL` (#638).
+    pub(super) fn hl_base_for_val(&self, v: ValueId) -> Option<HlBase> {
+        if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
+            Some(HlBase::BcReg)
+        } else if let Some(&(fixed_addr, true)) = self.const_addr_loads.get(&v)
+            && matches!(self.const_addr_srcs.get(&v), Some(&ConstAddrSrc::Local(_)))
+        {
+            Some(HlBase::RamPtr(fixed_addr))
+        } else if !self.const_vals.contains_key(&v)
+            && self.lookup_const_addr_load(v).is_none()
+            && !self.ix_val_loads.contains_key(&v)
+            && !self.ix_addrs.contains_key(&v)
+            && !self.iy_addrs.contains_key(&v)
+            && !self.outer_ix_addrs.contains_key(&v)
+            && !self.const_addrs.contains_key(&v)
+            && !self.rom_addrs.contains_key(&v)
+            && !self.val_in_reg.contains_key(&v)
+        {
+            self.val_aliases
+                .get(&v)
+                .copied()
+                .or_else(|| self.try_val_addr(v))
+                .map(HlBase::RamPtr)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn emit_load_hl_from(&mut self, v: ValueId) {
         if self.hl_val == Some(v) {
             return;
@@ -739,6 +771,7 @@ impl<'a> EmitCtx<'a> {
         }
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         if let Some(&c) = self.const_vals.get(&v) {
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&(c as u16))).unwrap();
         } else if let Some(&(addr, is_u)) = self.const_addrs.get(&v) {
@@ -885,6 +918,7 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_load_hlde_from(&mut self, v: ValueId) {
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         if let Some(&(ptr, len)) = self.const_slices.get(&v) {
             self.emit_load_de_from(ptr);
             self.emit_load_hl_from(len);
@@ -1025,6 +1059,7 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_store_dst_hl(&mut self, dst: ValueId) {
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         if self.iy_target_matches(dst) {
             emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
             emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
@@ -1068,6 +1103,7 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_const32_to(&mut self, addr: u16, is_uchiguri: bool, val: i64) {
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         let u = val as u32;
         let lo = (u & 0xFFFF) as u16;
         let hi = (u >> 16) as u16;
@@ -1093,6 +1129,7 @@ impl<'a> EmitCtx<'a> {
         }
         self.hl_ptr = None;
         self.hl_val = None;
+        self.fused_de_store = None;
         let s0 = self.fmt_addr_mem(src, src_uchiguri);
         let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
         let s2 = self.fmt_addr_mem(src.wrapping_add(2), src_uchiguri);

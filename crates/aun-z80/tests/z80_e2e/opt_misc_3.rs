@@ -1056,3 +1056,136 @@ pub fn main() {
     assert_eq!(read_u16(0xC094), ref_check(170, 365, 1, 1, 2));
     assert_eq!(read_u16(0xC096), ref_check(120, 365, 0, 0, 0));
 }
+
+#[test]
+fn z80_e2e_issue638_sequential_16bit_struct_loads_walk_hl_via_ld_de() {
+    let src = r#"
+target repro : z80 {
+    space Rom : code @ 0x0000..0x7FFF;
+    space Ram : ram  @ 0xC000..0xFFFF;
+}
+
+struct Pair {
+    cos_a: i16,
+    sin_a: i16,
+}
+
+static LUT_L: [Pair; 4] = [
+    Pair { cos_a: 256i16, sin_a: 0i16 },
+    Pair { cos_a: 240i16, sin_a: 88i16 },
+    Pair { cos_a: 200i16, sin_a: 160i16 },
+    Pair { cos_a: 128i16, sin_a: 222i16 },
+];
+
+static LUT_R: [Pair; 4] = [
+    Pair { cos_a: -256i16, sin_a: 0i16 },
+    Pair { cos_a: -240i16, sin_a: 88i16 },
+    Pair { cos_a: -200i16, sin_a: 160i16 },
+    Pair { cos_a: -128i16, sin_a: 222i16 },
+];
+
+static mut OUT_PAIR: i16 @ 0xC090;
+static mut OUT_PARAM: i16 @ 0xC092;
+
+#[inline(never)]
+fn mix(x: i16, y: i16) -> i16 {
+    (x +% y) >> 1i16
+}
+
+#[inline(never)]
+fn pair_select_and_mix(side: u8, idx: u8, px: u8, dy: i16) -> i16 {
+    let piv_x: i16 = if side == 0u8 { 66i16 } else { 174i16 };
+    let e: &Pair = if side == 0u8 {
+        &LUT_L[(idx & 3u8) as! u8 in 0..=3]
+    } else {
+        &LUT_R[(idx & 3u8) as! u8 in 0..=3]
+    };
+    let cos_a: i16 = e.cos_a;
+    let sin_a: i16 = e.sin_a;
+    let dx: i16 = (px as i16) -% piv_x;
+    mix(dx, cos_a) +% mix(dy, sin_a) +% mix(dy, cos_a)
+}
+
+#[inline(never)]
+fn pair_index_mix(idx: u8, x: i16) -> i16 {
+    let e: &Pair = &LUT_L[(idx & 3u8) as! u8 in 0..=3];
+    let a: i16 = e.cos_a;
+    let b: i16 = e.sin_a;
+    let d: i16 = x -% 10i16;
+    mix(d, a) +% mix(d, b) +% mix(x, a)
+}
+
+pub fn main() {
+    OUT_PAIR = pair_select_and_mix(0u8, 1u8, 80u8, 20i16)
+        +% pair_select_and_mix(1u8, 2u8, 160u8, -10i16);
+    OUT_PARAM = pair_index_mix(1u8, 50i16) +% pair_index_mix(3u8, -20i16);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #638");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #638");
+
+    let slice_fn = |name: &str, next: &str| -> String {
+        let start = out
+            .asm_listing
+            .find(&format!("{name}:"))
+            .unwrap_or_else(|| panic!("missing {name}:"));
+        let rest = &out.asm_listing[start..];
+        let end = rest.find(&format!("\n{next}:")).unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+
+    // 1. `pair_select_and_mix`: walks +0 then +2 via `ld (__aun_ram...), de` + single `inc hl`,
+    //    without spilling or reloading the base pointer `e` between the two loads.
+    let pair_body = slice_fn("pair_select_and_mix", "pair_index_mix");
+    assert!(
+        pair_body.contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
+            && pair_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)"),
+        "issue #638: pair_select_and_mix must walk +0 -> +2 via ld (addr), de + inc hl:\n{pair_body}"
+    );
+    assert!(
+        !pair_body.contains("inc hl\n    inc hl"),
+        "issue #638: pair_select_and_mix must not reload base pointer and step by +2:\n{pair_body}"
+    );
+
+    // 2. `pair_index_mix`: indexed `&LUT_L[idx]` pointer in HL walks +0 -> +2 via `ld (addr), de`
+    //    + single `inc hl` with zero spill or reload of `e`.
+    let idx_body = slice_fn("pair_index_mix", "main");
+    assert!(
+        idx_body.contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
+            && idx_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)"),
+        "issue #638: pair_index_mix must walk +0 -> +2 via ld (addr), de + inc hl:\n{idx_body}"
+    );
+    assert!(
+        !idx_body.contains("inc hl\n    inc hl"),
+        "issue #638: pair_index_mix must not reload base pointer and step by +2:\n{idx_body}"
+    );
+
+    // Runtime verification on Z80 emulator.
+    let mix = |x: i16, y: i16| -> i16 { x.wrapping_add(y) >> 1 };
+    let exp_pair = (mix(80 - 66, 240)
+        .wrapping_add(mix(20, 88))
+        .wrapping_add(mix(20, 240)))
+    .wrapping_add(
+        mix(160 - 174, -200)
+            .wrapping_add(mix(-10, 160))
+            .wrapping_add(mix(-10, -200)),
+    );
+    let exp_idx = (mix(40, 240)
+        .wrapping_add(mix(40, 88))
+        .wrapping_add(mix(50, 240)))
+    .wrapping_add(
+        mix(-30, 128)
+            .wrapping_add(mix(-30, 222))
+            .wrapping_add(mix(-20, 128)),
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    let read_i16 = |addr: usize| i16::from_le_bytes([cpu.ram[addr], cpu.ram[addr + 1]]);
+    assert_eq!(read_i16(0xC090), exp_pair);
+    assert_eq!(read_i16(0xC092), exp_idx);
+}

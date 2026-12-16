@@ -2019,6 +2019,7 @@ pub(super) fn emit_function(
         index_cse: HashMap::new(),
         hl_ptr: None,
         hl_val: None,
+        fused_de_store: None,
         label_counter: 0,
         plan: env.plan,
         resolved_overlay_syms: env.resolved_overlay_syms,

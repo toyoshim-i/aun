@@ -456,6 +456,9 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_hl_from(*addr);
                     self.hl_val = Some(*addr);
+                    if self.hl_ptr.is_none() {
+                        self.hl_ptr = self.hl_base_for_val(*addr).map(|bk| (bk, 0));
+                    }
                     match self.program.type_size(ty) {
                         1 => {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
@@ -526,8 +529,71 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::mem(b::r16(Reg16::HL)))
                                     .unwrap();
+                                self.val_in_reg
+                                    .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+                                self.index_cse.retain(|(_, ik, _), _| match *ik {
+                                    IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::DE),
+                                    IndexKey::Mem(..) | IndexKey::Const(_) => true,
+                                });
                                 if another_field_follows {
-                                    let da = self.val_addr(*dst);
+                                    // If the next instruction is a 2-byte RAM `StoreLocal` and
+                                    // `*dst` has no other uses, emit `ld (slot), de` directly and
+                                    // skip the `StoreLocal` so `HL` stays intact for sequential
+                                    // field walking (#638).
+                                    let fused_ram_slot_addr = self.func.blocks[bb_idx]
+                                        .insts
+                                        .get(inst_idx + 1)
+                                        .and_then(|next| match next {
+                                            IrInst::StoreLocal {
+                                                slot,
+                                                val,
+                                                ty: st_ty,
+                                            } if *val == *dst
+                                                && self.program.type_size(st_ty) == 2
+                                                && !self.fa.is_ix_alias_slot(*slot)
+                                                && !self.fa.is_iy_alias_slot(*slot)
+                                                && self
+                                                    .fa
+                                                    .iy_local_slot
+                                                    .is_none_or(|(s, _)| s != *slot)
+                                                && !self
+                                                    .fa
+                                                    .remat_global_slots
+                                                    .contains_key(slot)
+                                                && !self.fa.is_ix_local_slot(*slot)
+                                                && !self.fa.is_iy_stepped_slot(*slot)
+                                                && self.fa.reg_alloc.slot_reg(*slot).is_none() =>
+                                            {
+                                                let mut use_count = 0usize;
+                                                for bb in &self.func.blocks {
+                                                    for i in &bb.insts {
+                                                        i.for_each_use(|u| {
+                                                            if u == *dst {
+                                                                use_count += 1;
+                                                            }
+                                                        });
+                                                    }
+                                                    if matches!(
+                                                        bb.term,
+                                                        Terminator::Return(Some(u))
+                                                            | Terminator::Branch { cond: u, .. }
+                                                            if u == *dst
+                                                    ) {
+                                                        use_count += 1;
+                                                    }
+                                                }
+                                                (use_count == 1).then(|| {
+                                                    self.layout.slot_addrs[&(self.func.id, *slot)]
+                                                })
+                                            }
+                                            _ => None,
+                                        });
+                                    let da = if let Some(sa) = fused_ram_slot_addr {
+                                        self.fused_de_store = Some((bb_idx, inst_idx + 1));
+                                        sa
+                                    } else {
+                                        self.val_addr(*dst)
+                                    };
                                     let da_mem = self.fmt_ram_mem(da);
                                     emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::DE))
                                         .unwrap();
