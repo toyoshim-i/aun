@@ -1433,14 +1433,14 @@ impl<'a> EmitCtx<'a> {
                 if *needs_di {
                     emit_inst!(self.asm, Di).unwrap();
                 }
-                emit_bank_switch(self.program, group, banks, self.asm);
+                emit_bank_switch(self.program, group, banks, self.asm)?;
             }
             IrInst::BankExit {
                 group,
                 restore_banks,
                 restore_ei,
             } => {
-                emit_bank_switch(self.program, group, restore_banks, self.asm);
+                emit_bank_switch(self.program, group, restore_banks, self.asm)?;
                 if *restore_ei {
                     emit_inst!(self.asm, Ei).unwrap();
                 }

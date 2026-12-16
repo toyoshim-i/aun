@@ -578,7 +578,7 @@ impl<'a> EmitCtx<'a> {
                             for ic in &target.interrupt_controllers {
                                 if let Some(src) = ic.sources.iter().find(|s| &s.name == src_name) {
                                     for op in &src.rearm {
-                                        emit_port_write_op(op, self.asm);
+                                        emit_port_write_op(op, self.asm)?;
                                     }
                                 }
                             }

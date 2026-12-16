@@ -189,12 +189,12 @@ pub(in crate::codegen) fn emit_bank_switch(
     group: &str,
     banks: &[String],
     asm: &mut LirEmission,
-) {
+) -> Result<(), String> {
     let Some(target) = &program.target else {
-        return;
+        return Ok(());
     };
     let Some(bg) = target.bank_groups.iter().find(|g| g.name == group) else {
-        return;
+        return Ok(());
     };
     let mut sorted_target = banks.to_vec();
     sorted_target.sort();
@@ -204,41 +204,47 @@ pub(in crate::codegen) fn emit_bank_switch(
         s == sorted_target
     }) {
         for op in ops {
-            emit_port_write_op(op, asm);
+            emit_port_write_op(op, asm)?;
         }
     }
+    Ok(())
 }
 
-pub(in crate::codegen) fn emit_port_write_op(op: &PortWriteOp, asm: &mut LirEmission) {
-    let expr = op.val_expr.trim();
-    if let Some(hex) = expr.strip_prefix("0x").or_else(|| expr.strip_prefix("0X"))
-        && let Ok(val) = u8::from_str_radix(hex, 16)
-    {
-        if val == 0 {
-            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
-        } else {
-            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&val)).unwrap();
+pub(in crate::codegen) fn emit_port_write_op(
+    op: &PortWriteOp,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
+    fn byte(s: &str) -> Option<u8> {
+        let s = s.trim();
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u8::from_str_radix(hex, 16).ok(),
+            None => s.parse().ok(),
         }
-        emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
-    } else if let Ok(val) = expr.parse::<u8>() {
-        if val == 0 {
-            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
-        } else {
-            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&val)).unwrap();
-        }
-        emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
-    } else if let Some((sym, mask)) = expr.split_once('|') {
-        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&sym))).unwrap();
-        emit_inst!(asm, Or, b::arg(&mask)).unwrap();
-        emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
-    } else if let Some((sym, mask)) = expr.split_once('&') {
-        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&sym))).unwrap();
-        emit_inst!(asm, And, b::arg(&mask)).unwrap();
-        emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
-    } else {
-        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&expr))).unwrap();
-        emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
     }
+    let expr = op.val_expr.trim();
+    if let Some(val) = byte(expr) {
+        if val == 0 {
+            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+        } else {
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&val)).unwrap();
+        }
+    } else {
+        let (sym, mask) = expr
+            .split_once(['|', '&'])
+            .map_or((expr, None), |(s, m)| (s.trim(), Some(m)));
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&sym))).unwrap();
+        if let Some(mask) = mask {
+            let val =
+                byte(mask).ok_or_else(|| format!("expected byte mask in port write `{expr}`"))?;
+            if expr.contains('|') {
+                emit_inst!(asm, Or, b::arg(&val)).unwrap();
+            } else {
+                emit_inst!(asm, And, b::arg(&val)).unwrap();
+            }
+        }
+    }
+    emit_inst!(asm, Out, b::mem(b::arg(&op.port)), b::r8(Reg8::A)).unwrap();
+    Ok(())
 }
 
 /// Returns `true` if `state_id` owns any mutable non-ROM `#[zero_on_enter]` buffer.
@@ -917,5 +923,25 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
             }
             emit_enter_chain(asm, &enter_fns);
         }
+    }
+}
+
+#[test]
+fn issue659_masked_bank_writes_use_immediates() {
+    for (expr, opcode) in [("_base | 0X40", "or"), ("_base & 63", "and")] {
+        let mut asm = LirEmission::new();
+        emit_port_write_op(
+            &PortWriteOp {
+                port: 0x32,
+                val_expr: expr.into(),
+            },
+            &mut asm,
+        )
+        .unwrap();
+        let text = asm.into_text();
+        assert!(
+            text.contains("(_base)") && text.contains(opcode) && text.contains("out ("),
+            "{text}"
+        );
     }
 }
