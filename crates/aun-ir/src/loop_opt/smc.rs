@@ -642,6 +642,13 @@ pub fn lower_single_caller_state_dispatches(program: &mut IrProgram) -> bool {
         let Some(mdef) = program.machines.get(mid as usize) else {
             continue;
         };
+        if mdef
+            .states
+            .iter()
+            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+        {
+            continue;
+        }
         let leaf_states: Vec<&StateDef> = mdef.states.iter().filter(|s| s.is_leaf).collect();
         if leaf_states.is_empty() || leaf_states.len() > 16 {
             continue;

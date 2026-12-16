@@ -157,3 +157,83 @@ pub fn main() {
         }
     }
 }
+
+#[test]
+fn swap_boundary_single_caller_dispatch_preserves_overlays() {
+    let src = r#"
+target r : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+    on_swap(ops: &const [LoadOp]) => on_swap(ops);
+}
+
+static mut A: [u32; 64];
+static mut MODE: Fw;
+
+fn on_swap(_ops: &const [LoadOp]) {}
+
+#[inline(never)]
+fn synth_work(i: u32) { A[i & 63u32] = A[(i +% 1u32) & 63u32] +% 1u32; }
+#[inline(never)]
+fn game_work(i: u32) { A[(i +% 7u32) & 63u32] = A[i & 63u32] ^ 3u32; }
+
+machine Fw {
+    #[swap_boundary(SramCode)]
+    state Synth;
+    #[swap_boundary(SramCode)]
+    state Game;
+    transitions {
+        Synth -> Game;
+        Game -> Synth;
+    }
+    on Synth {
+        fn step(&mut self, i: u32) { synth_work(i); }
+    }
+    on Game {
+        fn step(&mut self, i: u32) { game_work(i); }
+    }
+}
+
+pub fn main() {
+    MODE = Fw::new();
+    for i in 0u32..4u32 {
+        if (i & 1u32) != 0u32 { MODE.goto(Game); } else { MODE.goto(Synth); }
+        MODE.step(i);
+    }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+    let sym = |name: &str| out.symbols[name];
+    let s0_vma = sym("__aun_overlay_m0_s0_vma");
+    let s1_vma = sym("__aun_overlay_m0_s1_vma");
+    let s0_size = sym("__aun_overlay_m0_s0_size");
+    let s1_size = sym("__aun_overlay_m0_s1_size");
+    assert_eq!(s0_vma, s1_vma);
+    assert!(
+        s0_size > 4,
+        "Synth overlay should not be empty (got {s0_size})"
+    );
+    assert!(
+        s1_size > 4,
+        "Game overlay should not be empty (got {s1_size})"
+    );
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, &v)| k.starts_with("__synth_work_") && v >= s0_vma && v < s0_vma + s0_size),
+        "synth_work should be placed in Synth overlay"
+    );
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, &v)| k.starts_with("__game_work_") && v >= s1_vma && v < s1_vma + s1_size),
+        "game_work should be placed in Game overlay"
+    );
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    assert!(matches!(vm.run(100000), StopReason::HaltLoop(_)));
+}
