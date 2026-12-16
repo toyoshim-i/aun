@@ -411,6 +411,13 @@ where
                 &mut prog,
                 profile.max_native_select_bytes,
             );
+        } else if arch == TargetArch::Arm {
+            crate::select::form_selects_with_ssa_repromote_opts(
+                &mut prog,
+                profile.max_native_select_bytes,
+                opt_config.rematerialize_local_loads,
+                false,
+            );
         } else {
             crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
         }

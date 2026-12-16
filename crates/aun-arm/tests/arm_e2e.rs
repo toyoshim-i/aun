@@ -2381,7 +2381,8 @@ fn rp2350_e2e_issues343_to_346_arm_p1_wave() {
         .next()
         .unwrap_or("");
     assert!(
-        clamp_asm.contains("it lt") && clamp_asm.contains("it gt"),
+        (clamp_asm.contains("it lt") || clamp_asm.contains("ite lt"))
+            && (clamp_asm.contains("it gt") || clamp_asm.contains("ite gt")),
         "issue #344: expected IT if-converted clamp in sdm_clamp:\n{clamp_asm}"
     );
 

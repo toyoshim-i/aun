@@ -192,6 +192,7 @@ pub fn optimize_mir_loops_with_policy(
             osr_byte_copy_loops(func, globals, is_release);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
+            hoist_loop_invariant_index_offsets(func, is_release, pointer_bytes);
             reduce_loop_index_addrs_with_config(
                 func,
                 globals,

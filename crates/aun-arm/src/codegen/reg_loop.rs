@@ -19,6 +19,8 @@ use crate::layout::type_size;
 use aun_ir::{BasicBlock, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator};
 use std::collections::{HashMap, HashSet};
 
+pub(super) type FusedSelectCmpMap = HashMap<usize, (IrBinOp, IrType, ValueId, ValueId)>;
+
 impl<'a> Codegen<'a> {
     /// Initializes direct-to-slot coalescing and `r0`/`r1` intra-block pool availability for `blk` (#631).
     #[allow(clippy::too_many_arguments)]
@@ -30,6 +32,7 @@ impl<'a> Codegen<'a> {
         fid: u32,
         bb_cb_entry_mask: u16,
         all_frame_in_r9: bool,
+        total_uses: &HashMap<ValueId, usize>,
         phi_copies: &PhiCopyMap,
         le16_skip: &HashSet<usize>,
         sat_skip: &HashSet<usize>,
@@ -40,9 +43,17 @@ impl<'a> Codegen<'a> {
         deferred_index_addrs: &HashMap<ValueId, (ValueId, ValueId, u32)>,
         sat_emit: &HashMap<usize, SatClampEmit>,
         le16_emit: &HashMap<usize, CoalescedLe16>,
-    ) {
+    ) -> (HashSet<usize>, FusedSelectCmpMap) {
+        let (sel_cmp_skip, fused_sel_cmps) = self.compute_fused_select_cmps(
+            fid,
+            &blk.insts[..emit_end],
+            total_uses,
+            sat_skip,
+            sat_emit,
+        );
         let mut skipped_insts: HashSet<usize> = le16_skip.iter().copied().collect();
         skipped_insts.extend(sat_skip.iter().copied());
+        skipped_insts.extend(sel_cmp_skip.iter().copied());
         skipped_insts.extend(shared_ptr_plan.skip_insts.iter().copied());
         let mut deferred_vals: HashSet<ValueId> = deferred_off_addrs.keys().copied().collect();
         deferred_vals.extend(deferred_rsb_shifts.keys().copied());
@@ -72,7 +83,6 @@ impl<'a> Codegen<'a> {
             emit_end,
             all_frame_in_r9,
             &self.fn_consts,
-            &self.fn_slot_regs,
             &skipped_insts,
             &deferred_vals,
             sat_emit,
@@ -80,6 +90,7 @@ impl<'a> Codegen<'a> {
             shared_ptr_plan,
             deferred_index_addrs,
         );
+        (sel_cmp_skip, fused_sel_cmps)
     }
 
     pub(super) fn flush_r0_r1_before_term(&mut self, fid: u32) {
@@ -89,6 +100,115 @@ impl<'a> Codegen<'a> {
             self.evict_reg_if_live(fid, ARM_R0_IDX, None);
             self.reg.r0_r1_intra_avail = false;
         }
+    }
+
+    /// Detects single-use block-local comparisons feeding an `IrInst::Select` in the same BB
+    /// so codegen skips materializing a 0/1 boolean and lowers directly to `cmp` + `it`/`ite`
+    /// (#634). Updates `val_use_pos` so `lhs`/`rhs` stay pinned until the `Select` instruction.
+    pub(super) fn compute_fused_select_cmps(
+        &mut self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+        sat_skip: &HashSet<usize>,
+        sat_emit: &HashMap<usize, SatClampEmit>,
+    ) -> (HashSet<usize>, FusedSelectCmpMap) {
+        let mut skip = HashSet::new();
+        let mut fused = HashMap::new();
+        let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
+        let mut load_slot_of: HashMap<ValueId, SlotId> = HashMap::new();
+        for (ii, inst) in insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_pos.insert(d, ii);
+            }
+            if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                load_slot_of.insert(*dst, *slot);
+            }
+        }
+
+        for (si, inst) in insts.iter().enumerate() {
+            if sat_skip.contains(&si) || sat_emit.contains_key(&si) {
+                continue;
+            }
+            let IrInst::Select { cond, .. } = inst else {
+                continue;
+            };
+            let Some(&di) = def_pos.get(cond) else {
+                continue;
+            };
+            if di >= si || sat_skip.contains(&di) || sat_emit.contains_key(&di) {
+                continue;
+            }
+            if total_uses.get(cond).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let IrInst::BinOp {
+                op, ty, lhs, rhs, ..
+            } = &insts[di]
+            else {
+                continue;
+            };
+            if !matches!(
+                op,
+                IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+            ) || !matches!(type_size(self.program, ty), 1 | 2 | 4)
+            {
+                continue;
+            }
+            let mut clobbered = false;
+            for op_v in [*lhs, *rhs] {
+                if self.fn_consts.contains_key(&op_v) {
+                    continue;
+                }
+                let op_reg = self.fn_val_regs.get(&op_v).copied();
+                let op_slot = load_slot_of.get(&op_v).copied();
+                let op_slot_reg = op_slot.and_then(|s| self.fn_slot_regs.get(&s).copied());
+                let op_addr = self.layout.val_addrs.get(&(fid, op_v)).copied();
+                let op_sz = u32::from(self.val_size(fid, op_v));
+                for mid in &insts[di + 1..si] {
+                    if let IrInst::StoreLocal { slot: s2, .. } = mid
+                        && (Some(*s2) == op_slot
+                            || (op_slot_reg.is_some()
+                                && self.fn_slot_regs.get(s2).copied() == op_slot_reg))
+                    {
+                        clobbered = true;
+                        break;
+                    }
+                    if let Some(d) = mid.dst() {
+                        let d_reg = self.fn_val_regs.get(&d).copied();
+                        if d_reg.is_some() && (d_reg == op_reg || d_reg == op_slot_reg) {
+                            clobbered = true;
+                            break;
+                        }
+                        if op_reg.is_none()
+                            && op_slot_reg.is_none()
+                            && let (Some(oa), Some(da)) =
+                                (op_addr, self.layout.val_addrs.get(&(fid, d)).copied())
+                        {
+                            let dsz = u32::from(self.val_size(fid, d));
+                            if da < oa + op_sz && oa < da + dsz {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if clobbered {
+                    break;
+                }
+            }
+            if clobbered {
+                continue;
+            }
+            skip.insert(di);
+            fused.insert(si, (*op, ty.clone(), *lhs, *rhs));
+            for op_v in [*lhs, *rhs] {
+                let uses = self.reg.val_use_pos.entry(op_v).or_default();
+                uses.push(si);
+                uses.sort_unstable();
+            }
+        }
+        (skip, fused)
     }
 }
 
@@ -178,6 +298,11 @@ pub(super) fn compute_direct_slot_coalesce(
         // Only retarget single-instruction 3-operand ARM emitters that read all sources
         // before writing their destination register.
         let def_ok = sat_emit.contains_key(&def_i)
+            || matches!(
+                &blk.insts[def_i],
+                IrInst::Select { ty: sty, .. }
+                    if type_size(program, sty) == 4 && !matches!(sty, IrType::Fixed { .. })
+            )
             || matches!(
                 &blk.insts[def_i],
                 IrInst::BinOp {
@@ -353,7 +478,6 @@ pub(super) fn bb_supports_r0_r1_intra(
     emit_end: usize,
     all_frame_in_r9: bool,
     fn_consts: &HashMap<ValueId, (u32, u16)>,
-    fn_slot_regs: &HashMap<SlotId, &'static str>,
     skipped_insts: &HashSet<usize>,
     deferred_vals: &HashSet<ValueId>,
     sat_emit: &HashMap<usize, SatClampEmit>,
@@ -382,14 +506,14 @@ pub(super) fn bb_supports_r0_r1_intra(
             IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
                 fn_consts.contains_key(dst)
             }
-            IrInst::LoadLocal { slot, ty, .. } | IrInst::StoreLocal { slot, ty, .. } => {
-                fn_slot_regs.contains_key(slot) && matches!(type_size(program, ty), 1 | 2 | 4)
+            IrInst::LoadLocal { ty, .. } | IrInst::StoreLocal { ty, .. } => {
+                matches!(type_size(program, ty), 1 | 2 | 4)
             }
             IrInst::Cast { from_ty, to_ty, .. } => {
                 !matches!(from_ty, IrType::Fixed { .. })
                     && !matches!(to_ty, IrType::Fixed { .. })
-                    && type_size(program, from_ty) == 4
-                    && type_size(program, to_ty) == 4
+                    && matches!(type_size(program, from_ty), 1 | 2 | 4)
+                    && matches!(type_size(program, to_ty), 1 | 2 | 4)
             }
             IrInst::BinOp { op, ty, rhs, .. } => {
                 type_size(program, ty) == 4
@@ -405,8 +529,12 @@ pub(super) fn bb_supports_r0_r1_intra(
                     ) || (matches!(op, IrBinOp::Shl | IrBinOp::Shr)
                         && fn_consts.contains_key(rhs)))
             }
+            IrInst::Select { ty, .. } => {
+                !matches!(ty, IrType::Fixed { .. }) && matches!(type_size(program, ty), 1 | 2 | 4)
+            }
             IrInst::FieldAddr { byte_offset, .. } => *byte_offset <= 4095,
-            IrInst::LoadPtr { addr, ty, .. } | IrInst::StorePtr { addr, ty, .. } => {
+            IrInst::LoadPtr { ty, .. } => matches!(type_size(program, ty), 1 | 2 | 4),
+            IrInst::StorePtr { addr, ty, .. } => {
                 matches!(type_size(program, ty), 1 | 2 | 4)
                     && !deferred_index_addrs.contains_key(addr)
             }

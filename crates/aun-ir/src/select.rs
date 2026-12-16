@@ -71,6 +71,17 @@ pub fn form_selects(program: &mut IrProgram, max_scalar_bytes: u16) -> bool {
 /// on post-`destruct_ssa` functions by temporarily promoting locals to SSA, folding diamonds,
 /// and re-running `destruct_ssa` only when at least one diamond was folded.
 pub fn form_selects_with_ssa_repromote(program: &mut IrProgram, max_scalar_bytes: u16) -> bool {
+    form_selects_with_ssa_repromote_opts(program, max_scalar_bytes, true, true)
+}
+
+/// Configurable version of [`form_selects_with_ssa_repromote`] preserving target-specific
+/// `remat_loads` and 2-return-diamond policies.
+pub fn form_selects_with_ssa_repromote_opts(
+    program: &mut IrProgram,
+    max_scalar_bytes: u16,
+    remat_loads: bool,
+    allow_two_return: bool,
+) -> bool {
     let mut any_changed = false;
     for func in &mut program.functions {
         let has_branch = func
@@ -85,14 +96,14 @@ pub fn form_selects_with_ssa_repromote(program: &mut IrProgram, max_scalar_bytes
             .iter()
             .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Phi { .. })));
         if has_phi {
-            if form_selects_fn(func, max_scalar_bytes, true) {
+            if form_selects_fn(func, max_scalar_bytes, allow_two_return) {
                 any_changed = true;
             }
         } else {
             let mut cand = func.clone();
             crate::ssa::mem2reg(&mut cand);
-            if form_selects_fn(&mut cand, max_scalar_bytes, true) {
-                crate::ssa::destruct_ssa_with_options(&mut cand, true, false);
+            if form_selects_fn(&mut cand, max_scalar_bytes, allow_two_return) {
+                crate::ssa::destruct_ssa_with_options(&mut cand, remat_loads, false);
                 *func = cand;
                 any_changed = true;
             }

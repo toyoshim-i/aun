@@ -404,3 +404,170 @@ fn arm_e2e_issue633_inline_asm_preserves_repeated_lsl_verbatim() {
         "issue #633: internal inline-asm markers must not leak into final listing:\n{asm}"
     );
 }
+
+#[test]
+fn arm_e2e_issue634_delay_line_loop_zero_r9_spills_and_exact_vm_results() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut LINE: [i16; 256] @ 0x20010000;
+        static mut OFF: [u16; 8]    @ 0x20010400;
+        static mut CAP: [u16; 8]    @ 0x20010420;
+        static mut RD: [u16; 8]     @ 0x20010440;
+        static mut LP: [i32; 8]     @ 0x20010460;
+        static mut SUM: [i32; 32]   @ 0x20010500;
+        static mut H: [i32; 128]    @ 0x20010600;
+
+        #[space(SramCode)]
+        #[inline(never)]
+        fn line_read(j: u8 in 0..=7, damp: i32, decay: i32) {
+            let off: u32 = OFF[j] as u32;
+            let end: u32 = off +% (CAP[j] as u32);
+            let mut r: u32 = off +% (RD[j] as u32);
+            let hb: u32 = (j as u32) << 4u32;
+            let sb: u32 = ((j as u32) & 1u32) << 4u32;
+            let mut lp: i32 = LP[j];
+            for k in 0u32..16u32 {
+                let o: i32 = LINE[r] as i32;
+                r = r +% 1u32;
+                if r >= end { r = off; }
+                SUM[sb +% k] = SUM[sb +% k] +% o;
+                lp = lp +% (((o -% lp) *% damp) >> 15i32);
+                H[hb +% k] = (lp *% decay) >> 15i32;
+            }
+            LP[j] = lp;
+        }
+
+        pub fn main() {
+            for i in 0u32..256u32 {
+                let s: i32 = ((i *% 313u32) as i32) -% 20000i32;
+                LINE[i] = s as i16;
+            }
+            for j in 0u8..8u8 {
+                let ju: u32 = j as u32;
+                OFF[j] = (ju *% 32u32) as u16;
+                CAP[j] = (20u32 +% ju) as u16;
+                RD[j] = (10u32 +% ju) as u16;
+                LP[j] = (ju as i32) *% 100i32 -% 300i32;
+            }
+            for k in 0u32..32u32 {
+                SUM[k] = (k as i32) *% 7i32;
+            }
+            for j in 0u8..8u8 {
+                line_read(j, 20000i32, 30000i32);
+            }
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #634");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #634");
+    let asm = &out.asm_listing;
+
+    let fn_start = asm.find("// fn line_read").expect("line_read function");
+    let fn_rest = &asm[fn_start + 1..];
+    let fn_end = fn_rest.find("// fn ").unwrap_or(fn_rest.len());
+    let fn_asm = &fn_rest[..fn_end];
+
+    // Extract the loop body between the loop header label and its conditional back-edge `blo`.
+    let loop_lines: Vec<&str> = fn_asm.lines().collect();
+    let back_idx = loop_lines
+        .iter()
+        .position(|l| l.trim().starts_with("blo "))
+        .expect("expected rotated `blo` loop back-edge in line_read");
+    let target_lbl = loop_lines[back_idx]
+        .trim()
+        .strip_prefix("blo ")
+        .unwrap()
+        .trim();
+    let hdr_idx = loop_lines
+        .iter()
+        .position(|l| l.trim().strip_suffix(':') == Some(target_lbl))
+        .expect("expected loop header label");
+    let loop_body = loop_lines[hdr_idx..=back_idx].join("\n");
+
+    assert!(
+        !loop_body.contains("[r9,"),
+        "issue #634: expected zero [r9] loads/stores inside line_read loop body:\n{loop_body}"
+    );
+    assert!(
+        loop_body.contains("r14"),
+        "issue #634: expected saved lr (r14) used to hold a loop invariant:\n{loop_body}"
+    );
+    assert!(
+        loop_body.contains("it hs") || loop_body.contains("ite hs"),
+        "issue #634: expected branchless IT wrap-around (`if r >= end`) in loop body:\n{loop_body}"
+    );
+
+    // Execute on ThumbVm and verify bit-exact agreement with Rust reference across all 8 lines.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(2_000_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let mut line = [0i16; 256];
+    for (i, slot) in line.iter_mut().enumerate() {
+        *slot = ((i as u32).wrapping_mul(313) as i32).wrapping_sub(20000) as i16;
+    }
+    let mut off = [0u16; 8];
+    let mut cap = [0u16; 8];
+    let mut rd = [0u16; 8];
+    let mut lp = [0i32; 8];
+    for j in 0..8usize {
+        off[j] = (j * 32) as u16;
+        cap[j] = (20 + j) as u16;
+        rd[j] = (10 + j) as u16;
+        lp[j] = (j as i32) * 100 - 300;
+    }
+    let mut sum = [0i32; 32];
+    for (k, slot) in sum.iter_mut().enumerate() {
+        *slot = (k as i32) * 7;
+    }
+    let mut h = [0i32; 128];
+    for j in 0..8usize {
+        let o0 = off[j] as u32;
+        let end = o0.wrapping_add(cap[j] as u32);
+        let mut r = o0.wrapping_add(rd[j] as u32);
+        let hb = j << 4;
+        let sb = (j & 1) << 4;
+        let mut cur_lp = lp[j];
+        for k in 0..16usize {
+            let o = line[r as usize] as i32;
+            r = r.wrapping_add(1);
+            if r >= end {
+                r = o0;
+            }
+            sum[sb + k] = sum[sb + k].wrapping_add(o);
+            cur_lp = cur_lp.wrapping_add((o.wrapping_sub(cur_lp).wrapping_mul(20000)) >> 15);
+            h[hb + k] = (cur_lp.wrapping_mul(30000)) >> 15;
+        }
+        lp[j] = cur_lp;
+    }
+
+    for (j, &exp) in lp.iter().enumerate() {
+        assert_eq!(
+            vm.read32(0x2001_0460 + (j as u32) * 4) as i32,
+            exp,
+            "LP[{j}]"
+        );
+    }
+    for (k, &exp) in sum.iter().enumerate() {
+        assert_eq!(
+            vm.read32(0x2001_0500 + (k as u32) * 4) as i32,
+            exp,
+            "SUM[{k}]"
+        );
+    }
+    for (k, &exp) in h.iter().enumerate() {
+        assert_eq!(
+            vm.read32(0x2001_0600 + (k as u32) * 4) as i32,
+            exp,
+            "H[{k}]"
+        );
+    }
+}

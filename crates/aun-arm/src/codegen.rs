@@ -994,13 +994,14 @@ impl<'a> Codegen<'a> {
                 }
             }
 
-            self.init_bb_loop_reg_opts(
+            let (sel_cmp_skip, fused_sel_cmps) = self.init_bb_loop_reg_opts(
                 func,
                 blk,
                 emit_end,
                 fid,
                 bb_cb_live_masks[bi],
                 all_frame_in_r9,
+                &total_uses,
                 &phi_copies,
                 &le16_skip,
                 &sat_skip,
@@ -1043,8 +1044,13 @@ impl<'a> Codegen<'a> {
                 }
                 if le16_skip.contains(&ii)
                     || sat_skip.contains(&ii)
+                    || sel_cmp_skip.contains(&ii)
                     || shared_ptr_plan.skip_insts.contains(&ii)
                 {
+                    ii += 1;
+                    continue;
+                }
+                if self.try_emit_fused_select(fid, &blk.insts[ii], fused_sel_cmps.get(&ii)) {
                     ii += 1;
                     continue;
                 }

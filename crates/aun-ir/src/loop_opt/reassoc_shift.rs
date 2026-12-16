@@ -578,3 +578,429 @@ pub fn reduce_loop_bitmask_shifts(func: &mut IrFunction) -> bool {
     }
     any_changed
 }
+
+/// Computes a conservative `u32` upper bound for `v` by tracing pure zero-extending casts,
+/// masks, shifts, and wrapping adds (depth-bounded). Returns `None` if unbounded.
+fn u32_upper_bound(
+    v: ValueId,
+    all_defs: &HashMap<ValueId, IrInst>,
+    consts: &HashMap<ValueId, i64>,
+    single_store_slot: &HashMap<SlotId, ValueId>,
+    depth: u8,
+) -> Option<u32> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some(&c) = consts.get(&v) {
+        return u32::try_from(c).ok();
+    }
+    match all_defs.get(&v)? {
+        IrInst::ConstInt { val, ty, .. } => {
+            let mask: u64 = match ty {
+                IrType::Int(IntType::U8) => 0xFF,
+                IrType::Int(IntType::U16) => 0xFFFF,
+                IrType::Int(IntType::U32) => 0xFFFF_FFFF,
+                _ => return None,
+            };
+            Some(((*val as u64) & mask) as u32)
+        }
+        IrInst::Cast {
+            val,
+            from_ty,
+            to_ty: IrType::Int(IntType::U32),
+            ..
+        } => match from_ty {
+            IrType::Int(IntType::U8) => Some(
+                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
+                    .map_or(0xFF, |b| b.min(0xFF)),
+            ),
+            IrType::Int(IntType::U16) => Some(
+                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
+                    .map_or(0xFFFF, |b| b.min(0xFFFF)),
+            ),
+            IrType::Int(IntType::U32) => {
+                u32_upper_bound(*val, all_defs, consts, single_store_slot, depth - 1)
+            }
+            _ => None,
+        },
+        IrInst::LoadLocal { slot, ty, .. } => match ty {
+            IrType::Int(IntType::U8) => Some(0xFF),
+            IrType::Int(IntType::U16) => Some(0xFFFF),
+            IrType::Int(IntType::U32) => single_store_slot.get(slot).and_then(|&sv| {
+                u32_upper_bound(sv, all_defs, consts, single_store_slot, depth - 1)
+            }),
+            _ => None,
+        },
+        IrInst::LoadPtr { ty, .. } => match ty {
+            IrType::Int(IntType::U8) => Some(0xFF),
+            IrType::Int(IntType::U16) => Some(0xFFFF),
+            _ => None,
+        },
+        IrInst::BinOp {
+            op: IrBinOp::BitAnd,
+            ty: IrType::Int(IntType::U32),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1);
+            let rb = u32_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1);
+            match (lb, rb) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Shl,
+            ty: IrType::Int(IntType::U32),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let k = consts.get(rhs).copied()?;
+            if !(0..=31).contains(&k) {
+                return None;
+            }
+            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let shifted = (lb as u64).checked_shl(k as u32)?;
+            u32::try_from(shifted).ok()
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Shr,
+            ty: IrType::Int(IntType::U32),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let k = consts.get(rhs).copied()?;
+            if !(0..=31).contains(&k) {
+                return None;
+            }
+            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            Some(lb >> (k as u32))
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Add,
+            ty: IrType::Int(IntType::U32),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let lb = u32_upper_bound(*lhs, all_defs, consts, single_store_slot, depth - 1)?;
+            let rb = u32_upper_bound(*rhs, all_defs, consts, single_store_slot, depth - 1)?;
+            lb.checked_add(rb)
+        }
+        _ => None,
+    }
+}
+
+/// Hoists loop-invariant `u32` base offsets out of `IndexAddr(base, inv_off +% var_idx, elem_size)`
+/// into the loop preheader (`p0 = IndexAddr(base, inv_off, elem_size)`, rewriting the in-loop site
+/// to `IndexAddr(p0, var_idx, elem_size)`) whenever `inv_off + var_idx` is proven not to wrap `u32`
+/// (#634). This exposes `var_idx` directly to `reduce_loop_index_addrs_with_config`, collapsing
+/// `(base, inv_off, k)` into a single stepped pointer per array.
+pub fn hoist_loop_invariant_index_offsets(
+    func: &mut IrFunction,
+    is_release: bool,
+    pointer_bytes: u16,
+) -> bool {
+    if !is_release || pointer_bytes != 4 || func.blocks.is_empty() {
+        return false;
+    }
+
+    let cfg = Cfg::build(func);
+    let Some(entry_id) = cfg.entry_block() else {
+        return false;
+    };
+    let bb_idx_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    let mut all_defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut slot_stores: HashMap<SlotId, Vec<(BlockId, ValueId)>> = HashMap::new();
+    let escaped = collect_escaped_slots(func);
+    let is_escaped = |s: SlotId| (s as usize) < escaped.len() && escaped[s as usize];
+
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                all_defs.insert(d, inst.clone());
+                def_block.insert(d, bb.id);
+            }
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+            if let IrInst::StoreLocal { slot, val, .. } = inst
+                && !is_escaped(*slot)
+            {
+                slot_stores.entry(*slot).or_default().push((bb.id, *val));
+            }
+        }
+    }
+    let single_store_slot: HashMap<SlotId, ValueId> = slot_stores
+        .iter()
+        .filter_map(|(&s, vs)| (vs.len() == 1).then_some((s, vs[0].1)))
+        .collect();
+
+    // Group natural loops by header.
+    let mut by_header: HashMap<BlockId, BTreeSet<BlockId>> = HashMap::new();
+    for nl in cfg.natural_loops() {
+        by_header
+            .entry(nl.header)
+            .or_default()
+            .extend(nl.body.iter().copied());
+    }
+    if by_header.is_empty() {
+        return false;
+    }
+
+    let mut any_changed = false;
+    let mut headers: Vec<BlockId> = by_header.keys().copied().collect();
+    headers.sort_unstable();
+
+    for header in headers {
+        let body = &by_header[&header];
+        let outside_preds: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p) && cfg.is_reachable(*p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let pre_id = outside_preds[0];
+        if pre_id == entry_id && !cfg.dominates(pre_id, header) {
+            continue;
+        }
+        if !cfg.dominates(pre_id, header) {
+            continue;
+        }
+        let Some(&pre_idx) = bb_idx_map.get(&pre_id) else {
+            continue;
+        };
+
+        // Collect upper bounds for bounded `u32` loop IV loads and `iv +% c` inside `body`.
+        let mut iv_val_max: HashMap<ValueId, u32> = HashMap::new();
+        let mut bounded_slots: HashMap<SlotId, u32> = HashMap::new();
+        if let Some(&hdr_idx) = bb_idx_map.get(&header) {
+            let hdr = &func.blocks[hdr_idx];
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = hdr.term
+                && body.contains(&then_bb)
+                && !body.contains(&else_bb)
+            {
+                let mut hdr_loads: HashMap<ValueId, SlotId> = HashMap::new();
+                for inst in &hdr.insts {
+                    match inst {
+                        IrInst::LoadLocal { dst, slot, .. } => {
+                            hdr_loads.insert(*dst, *slot);
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: op @ (IrBinOp::Lt | IrBinOp::Le),
+                            ty: IrType::Int(IntType::U32),
+                            lhs,
+                            rhs,
+                            ..
+                        } if *dst == cond => {
+                            if let (Some(&slot), Some(&bound)) =
+                                (hdr_loads.get(lhs), consts.get(rhs))
+                                && bound >= 0
+                                && let Ok(b32) = u32::try_from(if *op == IrBinOp::Lt {
+                                    bound
+                                } else {
+                                    bound.saturating_add(1)
+                                })
+                            {
+                                bounded_slots.insert(slot, b32);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for &bid in body {
+            let Some(&bi) = bb_idx_map.get(&bid) else {
+                continue;
+            };
+            for inst in &func.blocks[bi].insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && let Some(&ub) = bounded_slots.get(slot)
+                {
+                    iv_val_max.insert(*dst, ub);
+                } else if let IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    ty: IrType::Int(IntType::U32),
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                {
+                    if let (Some(&ub), Some(&c)) = (iv_val_max.get(lhs), consts.get(rhs))
+                        && (0..=255).contains(&c)
+                        && let Some(sum) = ub.checked_add(c as u32)
+                    {
+                        iv_val_max.insert(*dst, sum);
+                    } else if let (Some(&ub), Some(&c)) = (iv_val_max.get(rhs), consts.get(lhs))
+                        && (0..=255).contains(&c)
+                        && let Some(sum) = ub.checked_add(c as u32)
+                    {
+                        iv_val_max.insert(*dst, sum);
+                    }
+                }
+            }
+        }
+
+        let is_inv_val = |v: ValueId| -> bool {
+            def_block
+                .get(&v)
+                .is_some_and(|db| !body.contains(db) && cfg.dominates(*db, pre_id))
+        };
+        let resolve_inv_val = |v: ValueId| -> Option<ValueId> {
+            if is_inv_val(v) {
+                return Some(v);
+            }
+            if let Some(IrInst::LoadLocal { slot, .. }) = all_defs.get(&v)
+                && let Some(&sv) = single_store_slot.get(slot)
+                && is_inv_val(sv)
+            {
+                return Some(sv);
+            }
+            None
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum BaseKey {
+            Global(u32),
+            Val(ValueId),
+        }
+        let mut hoisted_ptrs: HashMap<(BaseKey, ValueId, u16), ValueId> = HashMap::new();
+        let mut pre_new_insts: Vec<IrInst> = Vec::new();
+        let mut rewrites: Vec<(usize, usize, ValueId, ValueId)> = Vec::new();
+
+        for &bid in body {
+            let Some(&bi) = bb_idx_map.get(&bid) else {
+                continue;
+            };
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                let IrInst::IndexAddr {
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } = inst
+                else {
+                    continue;
+                };
+                if *elem_size == 0 {
+                    continue;
+                }
+                let base_key = match all_defs.get(base) {
+                    Some(IrInst::AddrGlobal { global, .. }) => BaseKey::Global(*global),
+                    _ if is_inv_val(*base) => BaseKey::Val(*base),
+                    _ => continue,
+                };
+                let Some(IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U32),
+                    lhs,
+                    rhs,
+                    ..
+                }) = all_defs.get(index)
+                else {
+                    continue;
+                };
+                if !def_block.get(index).is_some_and(|db| body.contains(db)) {
+                    continue;
+                }
+                let (inv_off, var_idx) = if let Some(iv) = resolve_inv_val(*lhs)
+                    && resolve_inv_val(*rhs).is_none()
+                {
+                    (iv, *rhs)
+                } else if let Some(iv) = resolve_inv_val(*rhs)
+                    && resolve_inv_val(*lhs).is_none()
+                {
+                    (iv, *lhs)
+                } else {
+                    continue;
+                };
+                let Some(max_inv) =
+                    u32_upper_bound(inv_off, &all_defs, &consts, &single_store_slot, 8)
+                else {
+                    continue;
+                };
+                let Some(max_var) = iv_val_max.get(&var_idx).copied().or_else(|| {
+                    u32_upper_bound(var_idx, &all_defs, &consts, &single_store_slot, 8)
+                }) else {
+                    continue;
+                };
+                let sum = (max_inv as u64) + (max_var as u64);
+                if sum > u32::MAX as u64 || sum * (*elem_size as u64) > u32::MAX as u64 {
+                    continue;
+                }
+                let p0 = *hoisted_ptrs
+                    .entry((base_key, inv_off, *elem_size))
+                    .or_insert_with(|| {
+                        let pre_base = match base_key {
+                            BaseKey::Global(gid) => {
+                                let g_v = func.next_val;
+                                func.next_val += 1;
+                                pre_new_insts.push(IrInst::AddrGlobal {
+                                    dst: g_v,
+                                    global: gid,
+                                });
+                                g_v
+                            }
+                            BaseKey::Val(bv) => bv,
+                        };
+                        let p_v = func.next_val;
+                        func.next_val += 1;
+                        pre_new_insts.push(IrInst::IndexAddr {
+                            dst: p_v,
+                            base: pre_base,
+                            index: inv_off,
+                            elem_size: *elem_size,
+                            len: 0,
+                            site_id: 0,
+                        });
+                        p_v
+                    });
+                rewrites.push((bi, ii, p0, var_idx));
+            }
+        }
+
+        if !rewrites.is_empty() {
+            func.blocks[pre_idx].insts.extend(pre_new_insts);
+            for (bi, ii, p0, var_idx) in rewrites {
+                if let IrInst::IndexAddr {
+                    base, index, len, ..
+                } = &mut func.blocks[bi].insts[ii]
+                {
+                    *base = p0;
+                    *index = var_idx;
+                    *len = 0;
+                }
+            }
+            any_changed = true;
+        }
+    }
+
+    if any_changed {
+        remove_dead_pure_insts(func);
+    }
+    any_changed
+}

@@ -714,6 +714,27 @@ impl<'a> Codegen<'a> {
         proven
     }
 
+    fn val_already_in_reg(&self, v: ValueId) -> bool {
+        self.reg.val_to_reg.contains_key(&v)
+            || self.reg.alias_to_fn_reg.contains_key(&v)
+            || self.fn_val_regs.contains_key(&v)
+    }
+
+    fn pick_select_scratch(&mut self, fid: u32, v: ValueId, avoid: &[&str]) -> &'static str {
+        let scratch = ["r2", "r3", "r1", "r0"]
+            .into_iter()
+            .find(|&r| !avoid.contains(&r))
+            .unwrap_or("r0");
+        if !self.val_already_in_reg(v) {
+            match scratch {
+                "r2" => self.evict_reg_if_live(fid, ARM_R2_IDX, Some(v)),
+                "r3" => self.evict_reg_if_live(fid, ARM_R3_IDX, Some(v)),
+                _ => {}
+            }
+        }
+        scratch
+    }
+
     pub(super) fn emit_select(
         &mut self,
         fid: u32,
@@ -726,9 +747,11 @@ impl<'a> Codegen<'a> {
         let sz = type_size(self.program, ty);
         let signed = is_signed_ty(ty);
         let cr = self.read_val_reg("r0", fid, cond, 1, false);
-        let tr = self.read_val_reg("r1", fid, true_val, sz, signed);
-        let fr = self.read_val_reg("r2", fid, false_val, sz, signed);
-        let dst_t = self.alloc_dst_reg(dst, sz, "r3");
+        let tr_scr = self.pick_select_scratch(fid, true_val, &[cr]);
+        let tr = self.read_val_reg(tr_scr, fid, true_val, sz, signed);
+        let fr_scr = self.pick_select_scratch(fid, false_val, &[cr, tr]);
+        let fr = self.read_val_reg(fr_scr, fid, false_val, sz, signed);
+        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
         let dr = dst_t.reg;
         let _ = writeln!(self.asm, "    cmp {cr}, #0");
         if dr == tr {
@@ -743,6 +766,164 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "    ite ne");
             let _ = writeln!(self.asm, "    movne {dr}, {tr}");
             let _ = writeln!(self.asm, "    moveq {dr}, {fr}");
+        }
+        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
+    }
+
+    pub(super) fn try_emit_fused_select(
+        &mut self,
+        fid: u32,
+        inst: &IrInst,
+        fused: Option<&(IrBinOp, IrType, ValueId, ValueId)>,
+    ) -> bool {
+        let Some((op, cty, lhs, rhs)) = fused else {
+            return false;
+        };
+        let IrInst::Select {
+            dst,
+            ty,
+            true_val,
+            false_val,
+            ..
+        } = inst
+        else {
+            return false;
+        };
+        self.emit_select_cmp(fid, *dst, ty, *op, cty, *lhs, *rhs, *true_val, *false_val);
+        true
+    }
+
+    /// Lowers `Select(BinOp(cmp_op, cmp_ty, lhs, rhs), true_val, false_val)` directly to
+    /// `cmp` + `it`/`ite` without materializing a 0/1 boolean (#634).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_select_cmp(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        ty: &IrType,
+        cmp_op: IrBinOp,
+        cmp_ty: &IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+    ) {
+        let sz = type_size(self.program, ty);
+        let v_signed = is_signed_ty(ty);
+        let c_signed = is_signed_ty(cmp_ty);
+        let l_sz = self.val_size(fid, lhs);
+
+        enum CmpRhs {
+            Reg(&'static str),
+            Imm(u32),
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SelOp {
+            Reg(&'static str),
+            Imm(u32),
+        }
+
+        let (lr, cmp_rhs, eff_op) = if let Some(rc) = self
+            .const_val_ext(rhs, l_sz, c_signed)
+            .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
+        {
+            let lr = self.read_val_reg("r0", fid, lhs, l_sz, c_signed);
+            (lr, CmpRhs::Imm(rc), cmp_op)
+        } else if let Some(lc) = self
+            .const_val_ext(lhs, l_sz, c_signed)
+            .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
+        {
+            let rr = self.read_val_reg("r0", fid, rhs, l_sz, c_signed);
+            let flipped = match cmp_op {
+                IrBinOp::Lt => IrBinOp::Gt,
+                IrBinOp::Le => IrBinOp::Ge,
+                IrBinOp::Gt => IrBinOp::Lt,
+                IrBinOp::Ge => IrBinOp::Le,
+                other => other,
+            };
+            (rr, CmpRhs::Imm(lc), flipped)
+        } else {
+            let lr = self.read_val_reg("r0", fid, lhs, l_sz, c_signed);
+            let rr = self.read_val_reg("r1", fid, rhs, l_sz, c_signed);
+            (lr, CmpRhs::Reg(rr), cmp_op)
+        };
+
+        let mut avoid: Vec<&str> = vec![lr];
+        if let CmpRhs::Reg(rr) = cmp_rhs {
+            avoid.push(rr);
+        }
+
+        let t_op = if let Some(c) = self
+            .const_val_ext(true_val, sz, v_signed)
+            .filter(|&c| c <= 0xFFFF)
+        {
+            SelOp::Imm(c)
+        } else {
+            let scr = self.pick_select_scratch(fid, true_val, &avoid);
+            let tr = self.read_val_reg(scr, fid, true_val, sz, v_signed);
+            avoid.push(tr);
+            SelOp::Reg(tr)
+        };
+        let f_op = if let Some(c) = self
+            .const_val_ext(false_val, sz, v_signed)
+            .filter(|&c| c <= 0xFFFF)
+        {
+            SelOp::Imm(c)
+        } else {
+            let scr = self.pick_select_scratch(fid, false_val, &avoid);
+            let fr = self.read_val_reg(scr, fid, false_val, sz, v_signed);
+            SelOp::Reg(fr)
+        };
+
+        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+        let dr = dst_t.reg;
+
+        if t_op == f_op {
+            match t_op {
+                SelOp::Reg(r) if r != dr => {
+                    let _ = writeln!(self.asm, "    mov {dr}, {r}");
+                }
+                SelOp::Imm(c) => self.emit_mov32(dr, c),
+                SelOp::Reg(_) => {}
+            }
+            self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
+            return;
+        }
+
+        match cmp_rhs {
+            CmpRhs::Imm(c) => {
+                let _ = writeln!(self.asm, "    cmp {lr}, #{c}");
+            }
+            CmpRhs::Reg(rr) => {
+                let _ = writeln!(self.asm, "    cmp {lr}, {rr}");
+            }
+        }
+        let (cc_true, cc_false) = match (eff_op, c_signed) {
+            (IrBinOp::Eq, _) => ("eq", "ne"),
+            (IrBinOp::Ne, _) => ("ne", "eq"),
+            (IrBinOp::Lt, true) => ("lt", "ge"),
+            (IrBinOp::Le, true) => ("le", "gt"),
+            (IrBinOp::Gt, true) => ("gt", "le"),
+            (IrBinOp::Ge, true) => ("ge", "lt"),
+            (IrBinOp::Lt, false) => ("lo", "hs"),
+            (IrBinOp::Le, false) => ("ls", "hi"),
+            (IrBinOp::Gt, false) => ("hi", "ls"),
+            _ => ("hs", "lo"),
+        };
+        let fmt_op = |op: SelOp| match op {
+            SelOp::Reg(r) => r.to_string(),
+            SelOp::Imm(c) => format!("#{c}"),
+        };
+        if t_op == SelOp::Reg(dr) {
+            let _ = writeln!(self.asm, "    it {cc_false}");
+            let _ = writeln!(self.asm, "    mov{cc_false} {dr}, {}", fmt_op(f_op));
+        } else if f_op == SelOp::Reg(dr) {
+            let _ = writeln!(self.asm, "    it {cc_true}");
+            let _ = writeln!(self.asm, "    mov{cc_true} {dr}, {}", fmt_op(t_op));
+        } else {
+            let _ = writeln!(self.asm, "    ite {cc_true}");
+            let _ = writeln!(self.asm, "    mov{cc_true} {dr}, {}", fmt_op(t_op));
+            let _ = writeln!(self.asm, "    mov{cc_false} {dr}, {}", fmt_op(f_op));
         }
         self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Unknown);
     }

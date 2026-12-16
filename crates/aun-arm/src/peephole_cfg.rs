@@ -478,6 +478,8 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         {
             demote_short_loop_cs_temps_cfg(&mut flat, start, end);
             hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
+        } else if flat[start..end].iter().any(|l| l.contains("[r9,")) {
+            hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
         }
         crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, start, end);
         start = end;
@@ -1407,6 +1409,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         let mut loop_touched = 0u16;
         let mut load_counts: HashMap<u32, usize> = HashMap::new();
         let mut stored_offs: Vec<u32> = Vec::new();
+        let mut it_rem = 0usize;
         for o in h_off..=latch_off {
             let t = lines[fn_start + o].trim();
             if o > h_off
@@ -1419,11 +1422,27 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                 bad = true;
                 break;
             }
-            if let Some((mn, _)) = split_insn(t)
-                && matches!(mn, "bl" | "blx")
-            {
-                bad = true;
-                break;
+            if let Some((mn, _)) = split_insn(t) {
+                if matches!(mn, "bl" | "blx") {
+                    bad = true;
+                    break;
+                }
+                if it_rem > 0 {
+                    it_rem -= 1;
+                    let (u, d) = insn_use_def(t, true);
+                    loop_touched |= u | d;
+                    if let Some((_, _, r9off)) = parse_r9_word_mem(t) {
+                        stored_offs.push(r9off);
+                    }
+                    continue;
+                }
+                if mn.starts_with("it")
+                    && mn.len() <= 4
+                    && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+                {
+                    it_rem = mn.len() - 1;
+                    continue;
+                }
             }
             let (u, d) = insn_use_def(t, false);
             loop_touched |= u | d;
@@ -1444,16 +1463,15 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
             .filter(|&r| ((loop_touched | live_before[h_off]) & reg_mask(r)) == 0)
             .collect();
         let body = &lines[fn_start + h_off..=fn_start + latch_off];
-        let dsp = !body.iter().any(|l| l.contains('\n'))
+        let single_bb = !body.iter().any(|l| l.contains('\n'))
             && body[..body.len() - 1].iter().all(|l| {
                 split_insn(l).is_none_or(|(m, _)| {
-                    !is_cond_branch_mn(m)
-                        && !matches!(m, "b" | "bx" | "pop" | "push")
-                        && !m.starts_with("it")
+                    !is_cond_branch_mn(m) && !matches!(m, "b" | "bx" | "pop" | "push")
                 })
-            })
-            && body.iter().any(|l| l.trim().starts_with("smlawb "));
-        if rotated && !dsp {
+            });
+        let dsp = single_bb && body.iter().any(|l| l.trim().starts_with("smlawb "));
+        let allow_extra = single_bb && (dsp || rotated);
+        if rotated && !single_bb {
             continue;
         }
         if dsp
@@ -1463,7 +1481,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         {
             continue;
         }
-        if dsp {
+        if allow_extra {
             for r in ["r1", "r0", "r2", "r3", "r12"] {
                 if (loop_touched | live_before[h_off]) & reg_mask(r) == 0 {
                     free_cs.push(r);
@@ -1488,7 +1506,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                 free_cs.push("r14");
             }
         }
-        if free_cs.is_empty() && !dsp {
+        if free_cs.is_empty() && !allow_extra {
             continue;
         }
         let mut ro_loads: Vec<(u32, usize)> = load_counts
@@ -1504,7 +1522,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         for (r9off, count) in ro_loads {
             // A scratch destination with just one definition can itself
             // carry the invariant across iterations.
-            if dsp
+            if allow_extra
                 && count == 1
                 && let Some((_, dst, _)) = lines[fn_start + h_off..=fn_start + latch_off]
                     .iter()
@@ -1533,12 +1551,24 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                     && loff == r9off
                 {
                     let rdst = rdst.to_string();
-                    // Feed the DSP instruction directly if the old load's
+                    // Feed the consumer instruction directly if the old load's
                     // destination dies there. Keep the copy for other users.
-                    if dsp
+                    if allow_extra
                         && o < latch_off
                         && live_after[o + 1] & reg_mask(&rdst) == 0
-                        && let Some(("smlawb", ops)) = split_insn(&lines[fn_start + o + 1])
+                        && let Some((nmn, ops)) = split_insn(&lines[fn_start + o + 1])
+                        && matches!(
+                            nmn,
+                            "smlawb"
+                                | "mul"
+                                | "add"
+                                | "sub"
+                                | "rsb"
+                                | "and"
+                                | "orr"
+                                | "eor"
+                                | "bic"
+                        )
                         && let Some((dst, args)) = ops.split_once(',')
                         && dst.trim() != rdst
                         && all_mentioned_mask(args) & reg_mask(&rdst) != 0
