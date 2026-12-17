@@ -1,0 +1,398 @@
+//! Runtime-bound `0u8..bound` countdown loop conversion (#684).
+
+use crate::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::countdown::slot_live_out_at_any_exit;
+
+/// Converts rotated `0u8..bound` loops with a runtime loop-invariant `u8` bound slot and a
+/// dead induction variable into `u8` countdowns
+/// (`rem = bound; if rem != 0 { do { ..; rem -= 1 } while rem != 0 }`)
+/// so the bound is not reloaded from memory on every outer iteration (#684).
+pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    let mut processed: HashSet<BlockId> = HashSet::new();
+    loop {
+        let cfg = cfg::Cfg::build(func);
+        let Some(entry_id) = cfg.entry_block() else {
+            break;
+        };
+        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+        for lp in cfg.natural_loops() {
+            let e = by_header.entry(lp.header).or_default();
+            e.0.push(lp.latch);
+            e.1.extend(&lp.body);
+        }
+        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+            .into_iter()
+            .filter_map(|(h, (latches, body))| {
+                (h != entry_id && latches.len() == 1 && !processed.contains(&h))
+                    .then_some((h, latches[0], body))
+            })
+            .collect();
+        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
+        let Some((header, latch, body)) = loops.into_iter().next() else {
+            break;
+        };
+        processed.insert(header);
+
+        let outside_preds: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let guard_id = outside_preds[0];
+        let bb_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let (Some(&latch_idx), Some(&guard_idx)) = (bb_idx.get(&latch), bb_idx.get(&guard_id))
+        else {
+            continue;
+        };
+        let Terminator::Branch {
+            cond: l_cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[latch_idx].term
+        else {
+            continue;
+        };
+        if then_bb != header || body.contains(&else_bb) {
+            continue;
+        }
+        let Terminator::Branch {
+            cond: g_cond,
+            then_bb: g_then,
+            else_bb: g_else,
+        } = func.blocks[guard_idx].term
+        else {
+            continue;
+        };
+        if g_then != header || g_else != else_bb {
+            continue;
+        }
+        let escaped = func.escaped_locals();
+        let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    consts.insert(*dst, *val);
+                }
+            }
+        }
+        // Match `iv = iv +% 1; iv < bound_slot` in `latch`.
+        let l_insts = &func.blocks[latch_idx].insts;
+        let Some(l_cmp_i) = l_insts.iter().rposition(|i| i.dst() == Some(l_cond)) else {
+            continue;
+        };
+        let IrInst::BinOp {
+            op: IrBinOp::Lt,
+            ty: IrType::Int(IntType::U8),
+            lhs: l_lhs,
+            rhs: l_rhs,
+            ..
+        } = l_insts[l_cmp_i]
+        else {
+            continue;
+        };
+        let Some(IrInst::LoadLocal {
+            slot: bound_slot,
+            ty: IrType::Int(IntType::U8),
+            ..
+        }) = l_insts[..l_cmp_i]
+            .iter()
+            .rev()
+            .find(|i| i.dst() == Some(l_rhs))
+        else {
+            continue;
+        };
+        let bound_slot = *bound_slot;
+        if escaped[bound_slot as usize] {
+            continue;
+        }
+        // Locate `StoreLocal(iv_slot, next)` and `next = LoadLocal(iv_slot) +% 1`.
+        let iv_info = l_insts[..l_cmp_i]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(si, i)| {
+                let IrInst::StoreLocal {
+                    slot: iv_slot,
+                    val: next,
+                    ty: IrType::Int(IntType::U8),
+                } = *i
+                else {
+                    return None;
+                };
+                if iv_slot == bound_slot || escaped[iv_slot as usize] {
+                    return None;
+                }
+                let lhs_ok = l_lhs == next
+                    || l_insts[si + 1..l_cmp_i].iter().any(|li| {
+                        matches!(li, IrInst::LoadLocal { dst, slot, .. } if *dst == l_lhs && *slot == iv_slot)
+                    });
+                if !lhs_ok {
+                    return None;
+                }
+                let (ai, add_inst) = l_insts[..si]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, x)| x.dst() == Some(next))?;
+                let IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    lhs: inc_l,
+                    rhs: inc_r,
+                    ..
+                } = *add_inst
+                else {
+                    return None;
+                };
+                let cur_v = if consts.get(&inc_r) == Some(&1) {
+                    inc_l
+                } else if consts.get(&inc_l) == Some(&1) {
+                    inc_r
+                } else {
+                    return None;
+                };
+                let cur_ok = l_insts[..ai].iter().any(|li| {
+                    matches!(li, IrInst::LoadLocal { dst, slot, .. } if *dst == cur_v && *slot == iv_slot)
+                });
+                cur_ok.then_some((iv_slot, si, cur_v, next))
+            });
+        let Some((iv_slot, latch_store_i, cur_v, next_v)) = iv_info else {
+            continue;
+        };
+        // Ensure `bound_slot` is loop-invariant and `iv_slot` is dead everywhere except latch step/cmp.
+        let mut ok = !slot_live_out_at_any_exit(func, &cfg, &body, iv_slot);
+        let mut iv_loads_in_latch = 0usize;
+        for &bid in &body {
+            let Some(&bi) = bb_idx.get(&bid) else {
+                ok = false;
+                break;
+            };
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                match inst {
+                    IrInst::StoreLocal { slot, .. } if *slot == bound_slot => ok = false,
+                    IrInst::StoreLocal { slot, .. }
+                        if *slot == iv_slot && (bid != latch || ii != latch_store_i) =>
+                    {
+                        ok = false;
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } if *slot == iv_slot => {
+                        if bid == latch && (*dst == cur_v || *dst == l_lhs) {
+                            iv_loads_in_latch += 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ok || iv_loads_in_latch == 0 {
+            continue;
+        }
+        // Verify guard checks `(0 | LoadLocal(iv_slot)) < LoadLocal(bound_slot)` with `iv_slot = 0`.
+        let g_insts = &func.blocks[guard_idx].insts;
+        let Some(g_cmp_i) = g_insts.iter().rposition(|i| i.dst() == Some(g_cond)) else {
+            continue;
+        };
+        let IrInst::BinOp {
+            op: IrBinOp::Lt,
+            ty: IrType::Int(IntType::U8),
+            lhs: g_lhs,
+            rhs: g_rhs,
+            ..
+        } = g_insts[g_cmp_i]
+        else {
+            continue;
+        };
+        let g_rhs_ok = g_insts[..g_cmp_i]
+            .iter()
+            .rev()
+            .find(|i| i.dst() == Some(g_rhs))
+            .is_some_and(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == bound_slot));
+        let g_lhs_load = g_insts[..g_cmp_i].iter().rposition(|i| {
+            matches!(i, IrInst::LoadLocal { dst, slot, .. } if *dst == g_lhs && *slot == iv_slot)
+        });
+        if !g_rhs_ok || (g_lhs_load.is_none() && consts.get(&g_lhs) != Some(&0)) {
+            continue;
+        }
+        let init_loc = if let Some(si) = g_insts[..g_lhs_load.unwrap_or(g_cmp_i)]
+            .iter()
+            .rposition(|i| {
+                matches!(i, IrInst::StoreLocal { slot, val, .. } if *slot == iv_slot && consts.get(val) == Some(&0))
+            }) {
+            Some((guard_idx, si))
+        } else if cfg.preds(guard_id).len() == 1 {
+            let pre_id = cfg.preds(guard_id)[0];
+            bb_idx.get(&pre_id).and_then(|&pi| {
+                matches!(func.blocks[pi].term, Terminator::Goto(t) if t == guard_id)
+                    .then(|| {
+                        func.blocks[pi].insts.iter().rposition(|i| {
+                            matches!(i, IrInst::StoreLocal { slot, val, .. } if *slot == iv_slot && consts.get(val) == Some(&0))
+                        })
+                    })
+                    .flatten()
+                    .map(|si| (pi, si))
+            })
+        } else {
+            None
+        };
+        let Some((init_bi, init_ii)) = init_loc else {
+            continue;
+        };
+        // Ensure `cur_v`, `next_v`, `l_lhs`, `l_cond` have no unexpected external uses.
+        let drop_l: HashSet<ValueId> = [cur_v, next_v, l_lhs, l_cond].into_iter().collect();
+        let mut ext_use = false;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                let is_l = bi == latch_idx
+                    && (ii == latch_store_i || inst.dst().is_some_and(|d| drop_l.contains(&d)));
+                if !is_l {
+                    inst.for_each_use(|v| {
+                        if drop_l.contains(&v) {
+                            ext_use = true;
+                        }
+                    });
+                }
+            }
+            if bi != latch_idx
+                && matches!(bb.term, Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if drop_l.contains(&v))
+            {
+                ext_use = true;
+            }
+        }
+        if ext_use {
+            continue;
+        }
+
+        // Rewrite guard: `b = LoadLocal(bound_slot); StoreLocal(iv_slot, b); g_cond = (b != 0)`.
+        let u8_ty = IrType::Int(IntType::U8);
+        let mut nv = func.next_val;
+        let mut alloc = || {
+            let v = nv;
+            nv += 1;
+            v
+        };
+        if init_bi != guard_idx {
+            func.blocks[init_bi].insts.remove(init_ii);
+        }
+        let g_b = alloc();
+        let g_z = alloc();
+        let g_nz = alloc();
+        let g_bb = &mut func.blocks[guard_idx];
+        let mut new_g = Vec::with_capacity(g_bb.insts.len() + 2);
+        for (ii, inst) in g_bb.insts.drain(..).enumerate() {
+            if (init_bi == guard_idx && ii == init_ii) || ii == g_cmp_i {
+                continue;
+            }
+            new_g.push(inst);
+        }
+        new_g.extend([
+            IrInst::LoadLocal {
+                dst: g_b,
+                slot: bound_slot,
+                ty: u8_ty.clone(),
+            },
+            IrInst::StoreLocal {
+                slot: iv_slot,
+                val: g_b,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: g_z,
+                ty: u8_ty.clone(),
+                val: 0,
+            },
+            IrInst::BinOp {
+                dst: g_nz,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty.clone(),
+                lhs: g_b,
+                rhs: g_z,
+                site_id: 0,
+            },
+        ]);
+        g_bb.insts = new_g;
+        g_bb.term = Terminator::Branch {
+            cond: g_nz,
+            then_bb: header,
+            else_bb,
+        };
+
+        // Rewrite latch: `c = LoadLocal(iv_slot); d = c -% 1; StoreLocal(iv_slot, d); d != 0`.
+        let c_ld = alloc();
+        let c_1 = alloc();
+        let c_dec = alloc();
+        let c_0 = alloc();
+        let c_nz = alloc();
+        let l_bb = &mut func.blocks[latch_idx];
+        let mut new_l = Vec::with_capacity(l_bb.insts.len() + 2);
+        for (ii, inst) in l_bb.insts.drain(..).enumerate() {
+            if ii == latch_store_i || inst.dst().is_some_and(|d| drop_l.contains(&d)) {
+                continue;
+            }
+            new_l.push(inst);
+        }
+        new_l.extend([
+            IrInst::LoadLocal {
+                dst: c_ld,
+                slot: iv_slot,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: c_1,
+                ty: u8_ty.clone(),
+                val: 1,
+            },
+            IrInst::BinOp {
+                dst: c_dec,
+                op: IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty.clone(),
+                lhs: c_ld,
+                rhs: c_1,
+                site_id: 0,
+            },
+            IrInst::StoreLocal {
+                slot: iv_slot,
+                val: c_dec,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: c_0,
+                ty: u8_ty.clone(),
+                val: 0,
+            },
+            IrInst::BinOp {
+                dst: c_nz,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty,
+                lhs: c_dec,
+                rhs: c_0,
+                site_id: 0,
+            },
+        ]);
+        l_bb.insts = new_l;
+        l_bb.term = Terminator::Branch {
+            cond: c_nz,
+            then_bb,
+            else_bb,
+        };
+        func.next_val = nv;
+        any_changed = true;
+    }
+    any_changed
+}

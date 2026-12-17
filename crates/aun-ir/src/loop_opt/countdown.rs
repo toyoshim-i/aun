@@ -460,7 +460,8 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         );
         let should_rotate = !hdr_nonconst_used_outside
             && ((!hdr_any_used_outside && entry_ok)
-                || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp)));
+                || (hdr_insts.len() <= 3
+                    && ((!is_wide_cmp && body.len() <= 8) || (body.len() <= 3 && !size_mode))));
         if !should_rotate {
             continue;
         }
@@ -1165,6 +1166,8 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
         func.next_val = next_val;
         any_changed = true;
     }
+
+    any_changed |= super::countdown_u8_rt::convert_runtime_u8_trip_counters_to_countdown(func);
 
     if any_changed {
         remove_dead_unreachable_blocks(func);

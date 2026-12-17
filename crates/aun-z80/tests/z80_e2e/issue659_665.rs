@@ -557,3 +557,56 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
         "issue #682: put3 should reuse zeroed A across bank outs (got {xor_a_count} `xor a`):\n{body}"
     );
 }
+
+#[test]
+fn issue684_byte_cursor_hl_across_call_and_outer_countdown() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut N: u8 = 3u8;
+
+        #[inline(never)]
+        fn get() -> u8 {
+            io_in(0x10u8)
+        }
+
+        #[inline(never)]
+        pub fn load(dst0: u16, nsec: u8) {
+            let mut dst: u16 = dst0;
+            for _s in 0u8..nsec {
+                for _b in 0u16..256u16 {
+                    unsafe { mem_write_u8(dst, get()); }
+                    dst = dst +% 1u16;
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            load(0x8000u16, N);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("load:").expect("load");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("ix"),
+        "issue #684: load must demote byte cursor from IX to HL across HL-clean call:\n{body}"
+    );
+    let loop_start = body.find("load_bb").expect("load loop");
+    let loop_body = &body[loop_start..];
+    assert!(
+        !loop_body.contains("__aun_ram"),
+        "issue #684: load must count down nsec in a register without reloading bound inside loop:\n{body}"
+    );
+    assert!(
+        body.contains("ld (hl), a") && body.contains("inc hl") && body.contains("djnz"),
+        "issue #684: expected ld (hl), a; inc hl; djnz inner loop:\n{body}"
+    );
+}

@@ -3,6 +3,7 @@
 mod countdown;
 mod countdown_u16;
 mod countdown_u32;
+mod countdown_u8_rt;
 mod iv_reduce;
 mod local_ssa;
 mod mem_coalesce;

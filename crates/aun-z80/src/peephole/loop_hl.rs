@@ -937,11 +937,55 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
     let lines = folded.as_slice();
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut fn_span_map: HashMap<&str, (usize, usize)> = HashMap::with_capacity(fn_spans.len());
+    for &(s, e) in &fn_spans {
+        if let RuleKind::Label(lbl) = &kinds[s] {
+            fn_span_map.insert(lbl.as_str(), (s, e));
+        }
+    }
     let mut out = LineBuffer::with_capacity(lines.len());
     let hl_mask = RegSet::r16(Reg16::HL);
     let de_mask = RegSet::r16(Reg16::DE);
     let ix_mask = RegSet::r16(Reg16::IX);
     let iy_mask = RegSet::r16(Reg16::IY);
+    let callee_preserves_reg =
+        |target: &str, reg: Reg16| -> bool {
+            let Some(&(fs, fe)) = fn_span_map.get(target) else {
+                return false;
+            };
+            let mask = RegSet::r16(reg);
+            for idx in (fs + 1)..fe {
+                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                    return false;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment | RuleKind::Label(_) => continue,
+                    RuleKind::Directive => return false,
+                    RuleKind::Inst { inst, .. } => {
+                        if matches!(inst, LirInst::Ret(_)) {
+                            if reg == Reg16::HL
+                                && lines[idx].annotations.live.as_ref().is_none_or(|l| {
+                                    l.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
+                                })
+                            {
+                                return false;
+                            }
+                            continue;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
+                            || eff.reads.intersects(mask)
+                            || eff.writes.intersects(mask)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+    let callee_preserves_hl = |target: &str| callee_preserves_reg(target, Reg16::HL);
 
     for (start, end) in fn_spans {
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
@@ -1021,6 +1065,26 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                         break;
                     }
                     RuleKind::Inst { inst, .. } => {
+                        // Allow internal `call`s whose body is proven to neither read nor
+                        // clobber `HL` (e.g. a leaf `io_in` helper clobbering only `A`/`F`, #684).
+                        if let LirInst::Call { target, .. } = inst {
+                            if !callee_preserves_hl(target.as_str()) {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if matches!(inst, LirInst::Ret(_)) {
+                            let hl_dead =
+                                lines[idx].annotations.live.as_ref().is_some_and(|l| {
+                                    !l.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
+                                });
+                            if !hl_dead {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
                         let eff = inst.effects();
                         if eff.unknown
                             || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
@@ -1200,6 +1264,45 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             }
                             break;
                         }
+                        // Allow stepping past a preheader zero-trip guard branch (`jr cc, exit`
+                        // or `jp cc, exit` or `ret cc`) whose exit path leaves `HL`/`IX` dead (#684).
+                        if let Some(target) = match inst {
+                            LirInst::Jr {
+                                cond: Some(_),
+                                target: t,
+                            }
+                            | LirInst::Jp {
+                                cond: Some(_),
+                                target: t,
+                            } => Some(t.as_str()),
+                            _ => None,
+                        } {
+                            if let Some(&tp) = label_pos.get(target)
+                                && (tp < hdr || tp > be)
+                                && is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    end,
+                                    &label_pos,
+                                    tp + 1,
+                                    hl_mask | ix_mask,
+                                    FlagSet::NONE,
+                                )
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if matches!(inst, LirInst::Ret(Some(_))) {
+                            let hl_dead =
+                                lines[p].annotations.live.as_ref().is_some_and(|l| {
+                                    !l.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
+                                });
+                            if hl_dead {
+                                continue;
+                            }
+                            break;
+                        }
                         let eff = inst.effects();
                         if eff.unknown
                             || eff.flow != ControlFlow::Next
@@ -1341,8 +1444,8 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             .collect();
 
         if !claimed_ranges.is_empty() {
-            strip_unused_index_save_restore(&mut fn_lines, Reg16::IY);
-            strip_unused_index_save_restore(&mut fn_lines, Reg16::IX);
+            strip_unused_index_save_restore(&mut fn_lines, Reg16::IY, &callee_preserves_reg);
+            strip_unused_index_save_restore(&mut fn_lines, Reg16::IX, &callee_preserves_reg);
         }
 
         for line in fn_lines {
@@ -1356,7 +1459,11 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
 /// Removes a balanced `push ix`/`pop ix` or `push iy`/`pop iy` (at function entry / before
 /// every `ret`, including nested `push ix; push iy ... pop iy; pop ix; ret`) when no other
 /// instruction in the function touches that index register or depends on stack layout.
-fn strip_unused_index_save_restore(fn_lines: &mut Vec<LirLine>, reg: Reg16) {
+fn strip_unused_index_save_restore(
+    fn_lines: &mut Vec<LirLine>,
+    reg: Reg16,
+    callee_preserves_reg: &impl Fn(&str, Reg16) -> bool,
+) {
     let first_inst = fn_lines
         .iter()
         .position(|l| matches!(l.item, LirItem::Inst(_)));
@@ -1440,6 +1547,14 @@ fn strip_unused_index_save_restore(fn_lines: &mut Vec<LirLine>, reg: Reg16) {
         } && !fn_labels.contains(target)
         {
             return;
+        }
+        // Allow internal calls whose callee is proven not to touch `reg` (#684).
+        if let LirInst::Call { target, .. } = inst {
+            if !callee_preserves_reg(target.as_str(), reg) {
+                return;
+            }
+            i += 1;
+            continue;
         }
         // Any other touch of `reg`, SP-relative instruction, conditional/unmatched `ret`, or
         // inter-function tail jump aborts cleanup.
