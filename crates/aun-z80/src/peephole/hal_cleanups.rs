@@ -988,7 +988,7 @@ pub(super) fn fuse_zero_tests_and_const_sub16(lines: &LineBuffer) -> LineBuffer 
                 continue;
             }
             let rr_mask = RegSet::r16(rr);
-            if !is_dead_at(
+            let dead_after = if is_dead_at(
                 lines,
                 &kinds,
                 end,
@@ -997,6 +997,24 @@ pub(super) fn fuse_zero_tests_and_const_sub16(lines: &LineBuffer) -> LineBuffer 
                 rr_mask,
                 FlagSet::ALL,
             ) {
+                true
+            } else if rr == Reg16::DE
+                && let Some(i3) = next_in_bb(i2 + 1, &delete, &fn_lines)
+                && matches!(&fn_lines[i3 - start].item, LirItem::Inst(LirInst::ExDeHl))
+            {
+                is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    i3 + 1,
+                    RegSet::r16(Reg16::HL),
+                    FlagSet::ALL,
+                )
+            } else {
+                false
+            };
+            if !dead_after {
                 continue;
             }
             fn_lines[i - start] = LirLine::from(LirInst::Ld16Imm {
