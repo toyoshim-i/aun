@@ -1010,6 +1010,237 @@ pub(super) fn fuse_zero_tests_and_const_sub16(lines: &LineBuffer) -> LineBuffer 
             });
         }
 
+        // Pass 3 (#711): forward dataflow tracking constant `DE`/`BC` values across the
+        // function's CFG (preserving `DE`/`BC` across `__aun_cmp_s16` and overflow-trampoline
+        // labels) so indexed 16-bit constant stores reuse the live register pair
+        // (`ld (ix+d), #lo; ld (ix+d+1), #hi` -> `ld (ix+d), e; ld (ix+d+1), d`).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Const16 {
+            Unvisited,
+            Val(u16),
+            Top,
+        }
+        let meet = |a: Const16, b: Const16| -> Const16 {
+            match (a, b) {
+                (Const16::Unvisited, x) | (x, Const16::Unvisited) => x,
+                (Const16::Val(x), Const16::Val(y)) if x == y => Const16::Val(x),
+                _ => Const16::Top,
+            }
+        };
+        let mut lbl_in: HashMap<usize, (Const16, Const16)> = HashMap::new();
+        lbl_in.insert(start, (Const16::Top, Const16::Top));
+        for &pos in label_pos.values() {
+            lbl_in
+                .entry(pos)
+                .or_insert((Const16::Unvisited, Const16::Unvisited));
+        }
+        let mut df_changed = true;
+        let mut df_iters = 0usize;
+        while df_changed && df_iters < 16 {
+            df_changed = false;
+            df_iters += 1;
+            let mut cur_de = Const16::Top;
+            let mut cur_bc = Const16::Top;
+            let mut reachable = true;
+            for i in start..end {
+                if delete.contains(&i) {
+                    continue;
+                }
+                if let LirItem::Label(_) = &fn_lines[i - start].item {
+                    if reachable {
+                        let e = lbl_in
+                            .entry(i)
+                            .or_insert((Const16::Unvisited, Const16::Unvisited));
+                        let nd = meet(e.0, cur_de);
+                        let nb = meet(e.1, cur_bc);
+                        if (nd, nb) != *e {
+                            *e = (nd, nb);
+                            df_changed = true;
+                        }
+                    }
+                    let (ed, eb) = lbl_in[&i];
+                    cur_de = ed;
+                    cur_bc = eb;
+                    reachable = cur_de != Const16::Unvisited || cur_bc != Const16::Unvisited;
+                    continue;
+                }
+                if !reachable {
+                    continue;
+                }
+                match &fn_lines[i - start].item {
+                    LirItem::Org(_)
+                    | LirItem::Bndry(_)
+                    | LirItem::DataBytes(_)
+                    | LirItem::DataWords(_)
+                    | LirItem::Equ(..) => {
+                        reachable = false;
+                    }
+                    LirItem::Region(
+                        crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd,
+                    ) => {
+                        cur_de = Const16::Top;
+                        cur_bc = Const16::Top;
+                    }
+                    LirItem::Inst(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val: SymExpr::Addr(k),
+                    }) => cur_de = Const16::Val(*k),
+                    LirItem::Inst(LirInst::Ld16Imm {
+                        dst: Reg16::BC,
+                        val: SymExpr::Addr(k),
+                    }) => cur_bc = Const16::Val(*k),
+                    LirItem::Inst(LirInst::Call { target, .. }) if target == "__aun_cmp_s16" => {}
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                            cur_de = Const16::Top;
+                        }
+                        if eff.writes.intersects(RegSet::r16(Reg16::BC)) {
+                            cur_bc = Const16::Top;
+                        }
+                        match eff.flow {
+                            ControlFlow::Next => {}
+                            ControlFlow::Branch {
+                                target,
+                                conditional,
+                            } => {
+                                if let Some(&tpos) = label_pos.get(target) {
+                                    let e = lbl_in
+                                        .entry(tpos)
+                                        .or_insert((Const16::Unvisited, Const16::Unvisited));
+                                    let nd = meet(e.0, cur_de);
+                                    let nb = meet(e.1, cur_bc);
+                                    if (nd, nb) != *e {
+                                        *e = (nd, nb);
+                                        df_changed = true;
+                                    }
+                                }
+                                if !conditional {
+                                    reachable = false;
+                                }
+                            }
+                            ControlFlow::Call { .. } => {
+                                cur_de = Const16::Top;
+                                cur_bc = Const16::Top;
+                            }
+                            _ => {
+                                reachable = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Rewrite indexed 16-bit constant stores using the converged `Const16` facts.
+        let mut cur_de = Const16::Top;
+        let mut cur_bc = Const16::Top;
+        let mut i = start;
+        while i < end {
+            if delete.contains(&i) {
+                i += 1;
+                continue;
+            }
+            match &fn_lines[i - start].item {
+                LirItem::Label(_) => {
+                    let (ed, eb) = lbl_in
+                        .get(&i)
+                        .copied()
+                        .unwrap_or((Const16::Top, Const16::Top));
+                    cur_de = ed;
+                    cur_bc = eb;
+                }
+                LirItem::Org(_)
+                | LirItem::Bndry(_)
+                | LirItem::DataBytes(_)
+                | LirItem::DataWords(_)
+                | LirItem::Equ(..)
+                | LirItem::Region(
+                    crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd,
+                ) => {
+                    cur_de = Const16::Top;
+                    cur_bc = Const16::Top;
+                }
+                LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val: SymExpr::Addr(k),
+                }) => cur_de = Const16::Val(*k),
+                LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::BC,
+                    val: SymExpr::Addr(k),
+                }) => cur_bc = Const16::Val(*k),
+                LirItem::Inst(LirInst::Call { target, .. }) if target == "__aun_cmp_s16" => {}
+                LirItem::Inst(LirInst::LdInd8 {
+                    reg,
+                    disp,
+                    src: Op8::Imm(b0),
+                }) => {
+                    if let Some(i1) = next_in_bb(i + 1, &delete, &fn_lines)
+                        && let LirItem::Inst(LirInst::LdInd8 {
+                            reg: reg1,
+                            disp: disp1,
+                            src: Op8::Imm(b1),
+                        }) = &fn_lines[i1 - start].item
+                        && *reg1 == *reg
+                        && (*disp1 == disp.wrapping_add(1) || *disp == disp1.wrapping_add(1))
+                    {
+                        let (lo_b, hi_b, lo_first) = if *disp1 == disp.wrapping_add(1) {
+                            (*b0, *b1, true)
+                        } else {
+                            (*b1, *b0, false)
+                        };
+                        let val16 = u16::from_le_bytes([lo_b, hi_b]);
+                        let pair_regs = if cur_de == Const16::Val(val16) {
+                            Some((Reg8::E, Reg8::D))
+                        } else if cur_bc == Const16::Val(val16) {
+                            Some((Reg8::C, Reg8::B))
+                        } else {
+                            None
+                        };
+                        if let Some((r_lo, r_hi)) = pair_regs {
+                            let (r0, r1) = if lo_first { (r_lo, r_hi) } else { (r_hi, r_lo) };
+                            let (r_a, d_a) = (*reg, *disp);
+                            let (r_b, d_b) = (*reg1, *disp1);
+                            fn_lines[i - start] = LirLine::from(LirInst::LdInd8 {
+                                reg: r_a,
+                                disp: d_a,
+                                src: Op8::Reg(r0),
+                            });
+                            fn_lines[i1 - start] = LirLine::from(LirInst::LdInd8 {
+                                reg: r_b,
+                                disp: d_b,
+                                src: Op8::Reg(r1),
+                            });
+                            i = i1 + 1;
+                            continue;
+                        }
+                    }
+                }
+                LirItem::Inst(inst) => {
+                    let eff = inst.effects();
+                    match eff.flow {
+                        ControlFlow::Next
+                        | ControlFlow::Branch {
+                            conditional: true, ..
+                        } => {
+                            if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                                cur_de = Const16::Top;
+                            }
+                            if eff.writes.intersects(RegSet::r16(Reg16::BC)) {
+                                cur_bc = Const16::Top;
+                            }
+                        }
+                        _ => {
+                            cur_de = Const16::Top;
+                            cur_bc = Const16::Top;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
         for (offset, line) in fn_lines.into_iter().enumerate() {
             if !delete.contains(&(start + offset)) {
                 out.push(line);

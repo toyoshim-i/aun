@@ -2010,3 +2010,56 @@ pub fn main() {
         "issue #710: tick() must keep all 3 cursors in IX/HL/DE with no IY or __aun_ram:\n{body}"
     );
 }
+
+#[test]
+fn issue711_clamp_store_reuses_de_and_sub_const16_uses_add_hl_neg_k() {
+    let src = r#"
+pub struct Ball { active: bool, pad0: [u8; 2], y: i16, vx: i16, vy: i16, pad1: [u8; 3], in_shooter: bool, pad2: [u8; 19], magnet_held: u8 }
+static mut BALLS: [Ball; 3] @ 0xEC00;
+static mut SEED: u16 = 1u16;
+
+#[inline(never)]
+fn rand16() -> u16 { SEED = SEED *% 75u16 +% 74u16; SEED }
+
+#[inline(never)]
+pub fn lift() {
+    for i in 0u8..3u8 {
+        let b: &mut Ball = &mut BALLS[i];
+        if b.active && !b.in_shooter && b.magnet_held == 0u8 && b.y >= 6981i16 {
+            if b.vy >= -796i16 {
+                b.vy = -796i16;
+            }
+            b.vx = b.vx +% (((rand16() & 0x00FFu16) as i16) -% 128i16);
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() { lift(); }
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue711",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let start = asm.find("lift:").expect("lift");
+    let end = asm[start + 1..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + 1 + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("ld 7(ix), e") && body.contains("ld 8(ix), d"),
+        "issue #711: clamp store should reuse DE (ld 7(ix), e / ld 8(ix), d) instead of immediates:\n{body}"
+    );
+    let bb13 = &body[body.find("call rand16").expect("call rand16")..];
+    assert!(
+        !bb13.contains("sbc hl, de") && bb13.contains("ld de, #0xFF80"),
+        "issue #711: x - 128 should lower to ld de, #0xFF80; add hl, de instead of sbc hl, de:\n{bb13}"
+    );
+}

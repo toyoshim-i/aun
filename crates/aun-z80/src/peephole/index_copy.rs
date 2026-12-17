@@ -521,6 +521,25 @@ pub(super) fn is_dead_at(
                 RuleKind::Directive => return false,
                 RuleKind::Inst { mnemonic, ops, .. } => {
                     if let LirItem::Inst(ref inst) = lines[cur].item {
+                        if matches!(inst, LirInst::ExDeHl) {
+                            let mut swapped =
+                                rem_regs.without(RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL));
+                            if rem_regs.intersects(RegSet::r8(Reg8::D)) {
+                                swapped |= RegSet::r8(Reg8::H);
+                            }
+                            if rem_regs.intersects(RegSet::r8(Reg8::E)) {
+                                swapped |= RegSet::r8(Reg8::L);
+                            }
+                            if rem_regs.intersects(RegSet::r8(Reg8::H)) {
+                                swapped |= RegSet::r8(Reg8::D);
+                            }
+                            if rem_regs.intersects(RegSet::r8(Reg8::L)) {
+                                swapped |= RegSet::r8(Reg8::E);
+                            }
+                            rem_regs = swapped;
+                            cur += 1;
+                            continue;
+                        }
                         let eff = inst.effects();
                         if matches!(
                             eff.flow,
