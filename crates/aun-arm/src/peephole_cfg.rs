@@ -1610,6 +1610,9 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                                             | "ldrh"
                                             | "ldrb"
                                             | "ldrsb"
+                                            | "str"
+                                            | "strh"
+                                            | "strb"
                                     ) && let Some((dst, args)) = ops.split_once(',')
                                     {
                                         dst.trim() != rdst && all_mentioned_mask(args) & rdst_m != 0

@@ -1393,3 +1393,107 @@ fn arm_e2e_issue670_shared_base_not_read_before_init() {
         "ACC matches drained items"
     );
 }
+
+#[test]
+fn arm_e2e_issue675_rv_mix_smmla_const_cse_and_hoist() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        type Q15 = fixed<i32, 15>;
+
+        static mut RV_H: [i32; 128] @ 0x2001_0000;
+        static mut RV_IN: [i32; 16] @ 0x2001_0400;
+
+        #[inline(always)]
+        fn mul_shr15_i32(a: i32, b: i32) -> i32 {
+            (Q15::from_raw(a) * Q15::from_raw(b)).raw()
+        }
+
+        #[inline(always)]
+        fn sat16(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[space(SramCode)]
+        #[inline(never)]
+        fn rv_mix() {
+            for k in 0u32..16u32 {
+                let x: i32 = RV_IN[k];
+                let a0: i32 = RV_H[k];
+                let a1: i32 = RV_H[k +% 16u32];
+                let a2: i32 = RV_H[k +% 32u32];
+                let a3: i32 = RV_H[k +% 48u32];
+                let a4: i32 = RV_H[k +% 64u32];
+                let a5: i32 = RV_H[k +% 80u32];
+                let a6: i32 = RV_H[k +% 96u32];
+                let a7: i32 = RV_H[k +% 112u32];
+
+                let b0: i32 = a0 +% a1;
+                let b1: i32 = a0 -% a1;
+                let b2: i32 = a2 +% a3;
+                let b3: i32 = a2 -% a3;
+                let b4: i32 = a4 +% a5;
+                let b5: i32 = a4 -% a5;
+                let b6: i32 = a6 +% a7;
+                let b7: i32 = a6 -% a7;
+
+                let u0: i32 = b0 +% b2;
+                let u1: i32 = b1 +% b3;
+                let u2: i32 = b0 -% b2;
+                let u3: i32 = b1 -% b3;
+                let u4: i32 = b4 +% b6;
+                let u5: i32 = b5 +% b7;
+                let u6: i32 = b4 -% b6;
+                let u7: i32 = b5 -% b7;
+
+                RV_H[k] = sat16(mul_shr15_i32(u0 +% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 16u32] = sat16(mul_shr15_i32(u1 +% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 32u32] = sat16(mul_shr15_i32(u2 +% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 48u32] = sat16(mul_shr15_i32(u3 +% u7, 11585i32) +% x) as i32;
+                RV_H[k +% 64u32] = sat16(mul_shr15_i32(u0 -% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 80u32] = sat16(mul_shr15_i32(u1 -% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 96u32] = sat16(mul_shr15_i32(u2 -% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 112u32] = sat16(mul_shr15_i32(u3 -% u7, 11585i32) +% x) as i32;
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..16u32 {
+                RV_IN[i] = (i as i32) *% 100i32;
+                for j in 0u32..8u32 {
+                    RV_H[j *% 16u32 +% i] = ((i +% j) as i32) *% 250i32;
+                }
+            }
+            rv_mix();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #675");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #675");
+    let asm = &out.asm_listing;
+    let start = asm.find("// fn rv_mix").expect("rv_mix");
+    let rest = &asm[start + 1..];
+    let end = rest.find("// fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+
+    let movt_5a82_count = body.matches("#0x5A82").count();
+    let mul_count = body.matches("smmla ").count() + body.matches("smmul ").count();
+    assert_eq!(mul_count, 8, "expected 8 smmul/smmla instructions:\n{body}");
+    assert_eq!(
+        movt_5a82_count, 1,
+        "issue #675: expected 0x5A82_0000 hoisted once before loop (got {movt_5a82_count}):\n{body}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(500_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // Verify k = 0: x = 0, a = [0, 250, 500, 750, 1000, 1250, 1500, 1750]
+    // sum(a) = 7000; (7000 * 11585) >> 15 = 2474.
+    assert_eq!(vm.read32(0x2001_0000) as i32, 2474, "RV_H[0]");
+}

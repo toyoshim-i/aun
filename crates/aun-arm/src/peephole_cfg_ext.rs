@@ -1115,11 +1115,374 @@ fn lower_match_to_tbb_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) 
     }
 }
 
+fn reg_idx_0_12(r: &str) -> Option<usize> {
+    let m = reg_mask(r);
+    if m == 0 {
+        return None;
+    }
+    let idx = m.trailing_zeros() as usize;
+    (idx <= 12).then_some(idx)
+}
+
+fn parse_movw_movt_ext(line: &str) -> Option<(&str, usize, u32)> {
+    let (mn, ops) = split_insn(line)?;
+    if mn != "movw" && mn != "movt" {
+        return None;
+    }
+    let (rd_s, imm_s) = ops.split_once(',')?;
+    let rd = reg_idx_0_12(rd_s.trim())?;
+    let imm = parse_imm_u32(imm_s.trim())?;
+    (imm <= 0xFFFF).then_some((mn, rd, imm))
+}
+
+/// Intra-BB `movw`/`movt` constant CSE after `ssat` collapse, block merging, DSP fusion, and
+/// loop-invariant hoisting (#675), so repeated `smmla` constants (e.g. `0x5A82_0000`) are
+/// materialized once per BB instead of before every `smmla`.
+fn cse_movw_movt_after_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    let mut known_const: [Option<u32>; 13] = [None; 13];
+    let mut off = 0usize;
+    let mut it_rem = 0usize;
+    while off < len {
+        let abs = fn_start + off;
+        if in_asm[abs] {
+            known_const = [None; 13];
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        let t = lines[abs].trim();
+        if t.is_empty() || t.starts_with("//") {
+            off += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            known_const = [None; 13];
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        let Some((mn, ops)) = split_insn(t) else {
+            known_const = [None; 13];
+            off += 1;
+            continue;
+        };
+        if it_rem > 0 {
+            it_rem -= 1;
+            known_const = [None; 13];
+            off += 1;
+            continue;
+        }
+        if mn.starts_with("it") && mn.len() <= 5 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_rem = mn.len() - 1;
+            known_const = [None; 13];
+            off += 1;
+            continue;
+        }
+        if is_bb_barrier_insn(mn) {
+            known_const = [None; 13];
+            off += 1;
+            continue;
+        }
+        if let Some(("movw", rd, lo)) = parse_movw_movt_ext(t) {
+            if let Some(next_off) = next_insn_in_bb(lines, fn_start, off + 1, len)
+                && !in_asm[fn_start + next_off]
+                && let Some(("movt", rd2, hi)) = parse_movw_movt_ext(&lines[fn_start + next_off])
+                && rd2 == rd
+            {
+                let full = (hi << 16) | lo;
+                if known_const[rd] == Some(full) {
+                    lines[abs].clear();
+                    lines[fn_start + next_off].clear();
+                } else if let Some(rk) = known_const.iter().position(|&c| c == Some(full)) {
+                    lines[abs] = format!("    mov r{rd}, r{rk}");
+                    lines[fn_start + next_off].clear();
+                    known_const[rd] = Some(full);
+                } else {
+                    known_const[rd] = Some(full);
+                }
+                off = next_off + 1;
+                continue;
+            }
+            if known_const[rd] == Some(lo) {
+                lines[abs].clear();
+            } else {
+                known_const[rd] = Some(lo);
+            }
+            off += 1;
+            continue;
+        }
+        if matches!(mn, "mov" | "movs")
+            && let Some((rd_s, src_s)) = ops.split_once(',')
+            && let Some(rd) = reg_idx_0_12(rd_s.trim())
+        {
+            if let Some(imm) = parse_imm_u32(src_s.trim()) {
+                known_const[rd] = Some(imm);
+            } else if let Some(rs) = reg_idx_0_12(src_s.trim()) {
+                known_const[rd] = known_const[rs];
+            } else {
+                known_const[rd] = None;
+            }
+            off += 1;
+            continue;
+        }
+        let (_, def_mask) = insn_use_def(t, false);
+        for (r, slot) in known_const.iter_mut().enumerate() {
+            if (def_mask & (1u16 << r)) != 0 {
+                *slot = None;
+            }
+        }
+        off += 1;
+    }
+}
+
+/// Hoists loop-invariant `movw rX, #lo; movt rX, #hi` pairs out of a single-BB call-free loop:
+/// 1. When `rX` is dead on entry and defined nowhere else in the loop, hoists `movw`/`movt` in place.
+/// 2. When the same 32-bit constant is materialized >= 2 times in the loop (even if `rX` is reused
+///    as scratch in between), hoists it once into a free register (such as `r14` when saved/restored
+///    via `push {..., lr}` / `pop {..., pc}`) and feeds consumers (`smmul`/`smmla`/ALU) directly (#675).
+fn hoist_loop_movw_movt_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 6 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let fn_r14_ok = {
+        let chunk = &lines[fn_start..fn_end];
+        chunk
+            .iter()
+            .find_map(|l| split_insn(l))
+            .is_some_and(|(mn, ops)| mn == "push" && ops.ends_with("lr}"))
+            && chunk
+                .iter()
+                .any(|l| l.trim().starts_with("pop {") && l.contains("pc}"))
+            && chunk.iter().all(|l| {
+                l.trim().starts_with("push {")
+                    || !l
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|s| matches!(s, "lr" | "r14"))
+            })
+    };
+    let mut r14_loops: Vec<(usize, usize)> = Vec::new();
+    let mut label_off: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut branch_srcs: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_off.insert(lbl.to_string(), off);
+        } else if let Some((mn, ops)) = split_insn(t)
+            && (mn == "b"
+                || matches!(
+                    mn,
+                    "beq"
+                        | "bne"
+                        | "blt"
+                        | "bge"
+                        | "ble"
+                        | "bgt"
+                        | "blo"
+                        | "bhs"
+                        | "bls"
+                        | "bhi"
+                        | "cbz"
+                        | "cbnz"
+                ))
+        {
+            let tgt = if matches!(mn, "cbz" | "cbnz") {
+                ops.split_once(',').map_or("", |(_, tg)| tg.trim())
+            } else {
+                ops
+            };
+            if !tgt.is_empty() {
+                branch_srcs.entry(tgt.to_string()).or_default().push(off);
+            }
+        }
+    }
+    let mut headers: Vec<_> = label_off.iter().collect();
+    headers.sort_unstable_by_key(|&(_, off)| *off);
+    for (hdr_lbl, &h_off) in headers {
+        if h_off == 0 {
+            continue;
+        }
+        // Preheader must fall through directly into `hdr_lbl:`.
+        let prev_t = lines[fn_start + h_off - 1].trim();
+        if let Some((pmn, pops)) = split_insn(prev_t)
+            && (pmn == "b"
+                || (pmn == "bx" && pops == "lr")
+                || (pmn == "pop" && pops.contains("pc")))
+        {
+            continue;
+        }
+        let Some(srcs) = branch_srcs.get(hdr_lbl) else {
+            continue;
+        };
+        let back_edges: Vec<usize> = srcs.iter().copied().filter(|&s| s > h_off).collect();
+        if back_edges.len() != 1 || srcs.iter().any(|&s| s < h_off) {
+            continue;
+        }
+        let latch_off = back_edges[0];
+        // Require a single-BB call-free loop body.
+        let single_bb = (h_off..latch_off).all(|o| {
+            let t = lines[fn_start + o].trim();
+            !t.contains('\n')
+                && !in_asm[fn_start + o]
+                && split_insn(t).is_none_or(|(m, _)| !is_bb_barrier_insn(m) && !m.starts_with("it"))
+        });
+        if !single_bb {
+            continue;
+        }
+        // Pass 1: hoist `movw rX; movt rX` in-place when `rX` is dead on entry and never redefined.
+        type Mov32Site = (usize, usize, usize);
+        let mut prefix = String::new();
+        let mut o = h_off + 1;
+        let mut repeated: std::collections::HashMap<(u32, u32), Vec<Mov32Site>> =
+            std::collections::HashMap::new();
+        while o < latch_off {
+            if let Some(("movw", rd, lo)) = parse_movw_movt_ext(&lines[fn_start + o])
+                && let Some(next_o) = next_insn_in_bb(lines, fn_start, o + 1, latch_off)
+                && let Some(("movt", rd2, hi)) = parse_movw_movt_ext(&lines[fn_start + next_o])
+                && rd2 == rd
+            {
+                let rm = 1u16 << rd;
+                let other_def = (h_off + 1..=latch_off).any(|k| {
+                    k != o && k != next_o && (insn_use_def(&lines[fn_start + k], false).1 & rm) != 0
+                });
+                if (live_before[h_off] & rm) == 0 && !other_def {
+                    prefix.push_str(&lines[fn_start + o]);
+                    prefix.push('\n');
+                    prefix.push_str(&lines[fn_start + next_o]);
+                    prefix.push('\n');
+                    lines[fn_start + o].clear();
+                    lines[fn_start + next_o].clear();
+                } else {
+                    repeated.entry((lo, hi)).or_default().push((o, next_o, rd));
+                }
+                o = next_o + 1;
+                continue;
+            }
+            o += 1;
+        }
+
+        // Pass 2: hoist the most-repeated 32-bit constant (>= 2 occurrences) into `r14` when
+        // `r14` is available for this loop (#675).
+        if fn_r14_ok && r14_loops.iter().all(|&(a, b)| latch_off < a || h_off > b) {
+            let mut best: Option<((u32, u32), Vec<Mov32Site>)> = None;
+            for (k, sites) in repeated {
+                if sites.len() >= 2 && best.as_ref().is_none_or(|(_, bs)| sites.len() > bs.len()) {
+                    best = Some((k, sites));
+                }
+            }
+            if let Some(((lo, hi), sites)) = best {
+                prefix.push_str(&format!("    movw r14, #0x{lo:04X}\n"));
+                prefix.push_str(&format!("    movt r14, #0x{hi:04X}\n"));
+                r14_loops.push((h_off, latch_off));
+                for (w_off, t_off, rd) in sites {
+                    let rd_name = format!("r{rd}");
+                    let rd_m = 1u16 << rd;
+                    // Check if all consumers of `rd` before its next def in `(t_off + 1)..=latch_off`
+                    // can accept `r14` directly as a source operand and `rd` dies at the last one.
+                    let mut consumers: Vec<usize> = Vec::new();
+                    let mut can_direct = true;
+                    let mut last_killed_by_def = false;
+                    for k in (t_off + 1)..=latch_off {
+                        let kt = lines[fn_start + k].trim();
+                        if kt.is_empty() || kt.starts_with("//") {
+                            continue;
+                        }
+                        let (cu, cd) = insn_use_def(kt, false);
+                        if (cu & rd_m) != 0 {
+                            let Some((cmn, cops)) = split_insn(kt) else {
+                                can_direct = false;
+                                break;
+                            };
+                            let supported = matches!(
+                                cmn,
+                                "smmul"
+                                    | "smmla"
+                                    | "mul"
+                                    | "mla"
+                                    | "mls"
+                                    | "add"
+                                    | "sub"
+                                    | "rsb"
+                                    | "and"
+                                    | "orr"
+                                    | "eor"
+                                    | "bic"
+                            );
+                            if !supported
+                                || !cops.split_once(',').is_some_and(|(dst, rhs)| {
+                                    dst.trim() != rd_name && (all_mentioned_mask(rhs) & rd_m) != 0
+                                })
+                            {
+                                can_direct = false;
+                                break;
+                            }
+                            consumers.push(k);
+                        }
+                        if (cd & rd_m) != 0 {
+                            last_killed_by_def = true;
+                            break;
+                        }
+                    }
+                    let dead_after = last_killed_by_def
+                        || consumers
+                            .last()
+                            .is_some_and(|&lk| (live_after[lk] & rd_m) == 0);
+                    if can_direct && !consumers.is_empty() && dead_after {
+                        for k in consumers {
+                            let kt = lines[fn_start + k].trim().to_string();
+                            if let Some((cmn, cops)) = split_insn(&kt)
+                                && let Some((dst, rhs)) = cops.split_once(',')
+                            {
+                                let new_rhs: Vec<String> = rhs
+                                    .split(',')
+                                    .map(|p| {
+                                        let pt = p.trim();
+                                        if pt == rd_name {
+                                            "r14".to_string()
+                                        } else {
+                                            pt.to_string()
+                                        }
+                                    })
+                                    .collect();
+                                lines[fn_start + k] =
+                                    format!("    {cmn} {}, {}", dst.trim(), new_rhs.join(", "));
+                            }
+                        }
+                        lines[fn_start + w_off].clear();
+                        lines[fn_start + t_off].clear();
+                    } else {
+                        lines[fn_start + w_off] = format!("    mov {rd_name}, r14");
+                        lines[fn_start + t_off].clear();
+                    }
+                }
+            }
+        }
+
+        if !prefix.is_empty() {
+            prefix.push_str(&lines[fn_start + h_off]);
+            lines[fn_start + h_off] = prefix;
+        }
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
     forward_mov_into_store_cfg(lines, fn_start, fn_end);
     coalesce_alu_mov_across_independent_cfg(lines, fn_start, fn_end);
     fold_add_imm_zero_mem_cfg(lines, fn_start, fn_end);
+    cse_movw_movt_after_cfg(lines, fn_start, fn_end);
+    hoist_loop_movw_movt_cfg(lines, fn_start, fn_end);
     lower_match_to_tbb_cfg(lines, fn_start, fn_end);
 }
 
