@@ -1436,3 +1436,96 @@ pub fn main() {
     // MIX_RES[1] = 5 + 0x2000 + 7 + 9 = 0x2015
     assert_eq!(cpu.read16(0xD102), 0x2015);
 }
+
+#[test]
+fn issue698_three_cursor_strided_loop_keeps_cursors_in_ix_hl_de_without_ram_spill() {
+    let src = r#"
+pub struct Ball {
+    active: bool,
+    pad: [u8; 32],
+}
+pub struct Relics {
+    chakra_tmr: [u8; 3],
+}
+pub struct Cap {
+    ball_is_fission: [u8; 3],
+}
+static mut BALLS: [Ball; 3] @ 0xEC00;
+static mut RELICS: Relics @ 0xECF1;
+static mut CAP: Cap @ 0xF04D;
+
+#[inline(never)]
+pub fn tick() {
+    for i in 0u8..3u8 {
+        if BALLS[i].active {
+            RELICS.chakra_tmr[i] = RELICS.chakra_tmr[i] -| 1u8;
+        } else {
+            RELICS.chakra_tmr[i] = 0u8;
+            CAP.ball_is_fission[i] = 0u8;
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    tick();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("tick:").expect("tick");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("__aun_ram"),
+        "issue #698: tick should not spill third cursor to __aun_ram:\n{body}"
+    );
+    assert!(
+        !body.contains("push iy") && !body.contains("pop iy"),
+        "issue #698: tick should not save/restore IY:\n{body}"
+    );
+    assert!(
+        body.contains("add ix, bc") && body.contains("inc hl") && body.contains("inc de"),
+        "issue #698: tick should use IX + HL + DE cursors:\n{body}"
+    );
+
+    // Execute in Z80 VM to verify runtime behavior.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Ball 0 active, chakra_tmr[0] = 5, fission[0] = 1 -> chakra_tmr[0] = 4, fission[0] = 1
+    cpu.write8(0xEC00, 1);
+    cpu.write8(0xECF1, 5);
+    cpu.write8(0xF04D, 1);
+    // Ball 1 inactive, chakra_tmr[1] = 3, fission[1] = 1 -> both cleared to 0
+    cpu.write8(0xEC00 + 33, 0);
+    cpu.write8(0xECF2, 3);
+    cpu.write8(0xF04E, 1);
+    // Ball 2 active, chakra_tmr[2] = 0, fission[2] = 1 -> saturates at 0, fission[2] = 1
+    cpu.write8(0xEC00 + 66, 1);
+    cpu.write8(0xECF3, 0);
+    cpu.write8(0xF04F, 1);
+    cpu.ix = 0x1122;
+    cpu.iy = 0x3344;
+    cpu.call(&mut hal, out.symbols["tick"], 0, 100_000);
+    assert_eq!(cpu.ix, 0x1122, "IX must be preserved");
+    assert_eq!(cpu.iy, 0x3344, "IY must be preserved");
+    assert_eq!(cpu.read8(0xECF1), 4);
+    assert_eq!(cpu.read8(0xF04D), 1);
+    assert_eq!(cpu.read8(0xECF2), 0);
+    assert_eq!(cpu.read8(0xF04E), 0);
+    assert_eq!(cpu.read8(0xECF3), 0);
+    assert_eq!(cpu.read8(0xF04F), 1);
+}

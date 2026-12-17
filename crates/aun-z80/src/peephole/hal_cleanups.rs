@@ -16,8 +16,8 @@ use super::buffer::LineBuffer;
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet,
-    SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, Op8, Reg8, Reg16,
+    RegSet, SymExpr,
 };
 
 fn is_private_ram(addr: &SymExpr) -> bool {
@@ -1014,6 +1014,603 @@ pub(super) fn fuse_zero_tests_and_const_sub16(lines: &LineBuffer) -> LineBuffer 
             if !delete.contains(&(start + offset)) {
                 out.push(line);
             }
+        }
+    }
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
+}
+
+fn rewrite_op8_index(op: Op8, from: IndexReg, to: IndexReg) -> Op8 {
+    match op {
+        Op8::Indexed(r, d) if r == from => Op8::Indexed(to, d),
+        other => other,
+    }
+}
+
+fn rewrite_inst_index_reg(inst: &LirInst, from: IndexReg, to: IndexReg) -> Option<LirInst> {
+    let from_r16 = match from {
+        IndexReg::IX => Reg16::IX,
+        IndexReg::IY => Reg16::IY,
+    };
+    let eff = inst.effects();
+    if !eff.reads.intersects(RegSet::r16(from_r16)) && !eff.writes.intersects(RegSet::r16(from_r16))
+    {
+        return Some(inst.clone());
+    }
+    match inst {
+        LirInst::Ld8 { dst, src } => Some(LirInst::Ld8 {
+            dst: *dst,
+            src: rewrite_op8_index(*src, from, to),
+        }),
+        LirInst::LdInd8 { reg, disp, src } if *reg == from => Some(LirInst::LdInd8 {
+            reg: to,
+            disp: *disp,
+            src: *src,
+        }),
+        LirInst::Alu8 { op, src } => Some(LirInst::Alu8 {
+            op: *op,
+            src: rewrite_op8_index(*src, from, to),
+        }),
+        LirInst::Inc8(op) => Some(LirInst::Inc8(rewrite_op8_index(*op, from, to))),
+        LirInst::Dec8(op) => Some(LirInst::Dec8(rewrite_op8_index(*op, from, to))),
+        LirInst::Shift8 { op, target } => Some(LirInst::Shift8 {
+            op: *op,
+            target: rewrite_op8_index(*target, from, to),
+        }),
+        LirInst::Bit { bit, target } => Some(LirInst::Bit {
+            bit: *bit,
+            target: rewrite_op8_index(*target, from, to),
+        }),
+        LirInst::Set { bit, target } => Some(LirInst::Set {
+            bit: *bit,
+            target: rewrite_op8_index(*target, from, to),
+        }),
+        LirInst::Res { bit, target } => Some(LirInst::Res {
+            bit: *bit,
+            target: rewrite_op8_index(*target, from, to),
+        }),
+        _ => None,
+    }
+}
+
+fn rewrite_op8_unit_to_hl(op: Op8, unit: IndexReg) -> Option<Op8> {
+    match op {
+        Op8::Indexed(r, 0) if r == unit => Some(Op8::HlInd),
+        Op8::Indexed(r, _) if r == unit => None,
+        other => Some(other),
+    }
+}
+
+fn rewrite_inst_unit_to_hl(inst: &LirInst, unit: IndexReg) -> Option<LirInst> {
+    let unit_r16 = match unit {
+        IndexReg::IX => Reg16::IX,
+        IndexReg::IY => Reg16::IY,
+    };
+    let eff = inst.effects();
+    if !eff.reads.intersects(RegSet::r16(unit_r16)) && !eff.writes.intersects(RegSet::r16(unit_r16))
+    {
+        return Some(inst.clone());
+    }
+    match inst {
+        LirInst::Ld8 { dst, src } => Some(LirInst::Ld8 {
+            dst: *dst,
+            src: rewrite_op8_unit_to_hl(*src, unit)?,
+        }),
+        LirInst::LdInd8 { reg, disp: 0, src } if *reg == unit => {
+            Some(LirInst::StHlInd8 { src: *src })
+        }
+        LirInst::Alu8 { op, src } => Some(LirInst::Alu8 {
+            op: *op,
+            src: rewrite_op8_unit_to_hl(*src, unit)?,
+        }),
+        LirInst::Inc8(op) => Some(LirInst::Inc8(rewrite_op8_unit_to_hl(*op, unit)?)),
+        LirInst::Dec8(op) => Some(LirInst::Dec8(rewrite_op8_unit_to_hl(*op, unit)?)),
+        LirInst::Shift8 { op, target } => Some(LirInst::Shift8 {
+            op: *op,
+            target: rewrite_op8_unit_to_hl(*target, unit)?,
+        }),
+        LirInst::Bit { bit, target } => Some(LirInst::Bit {
+            bit: *bit,
+            target: rewrite_op8_unit_to_hl(*target, unit)?,
+        }),
+        LirInst::Set { bit, target } => Some(LirInst::Set {
+            bit: *bit,
+            target: rewrite_op8_unit_to_hl(*target, unit)?,
+        }),
+        LirInst::Res { bit, target } => Some(LirInst::Res {
+            bit: *bit,
+            target: rewrite_op8_unit_to_hl(*target, unit)?,
+        }),
+        LirInst::Inc16(r) if *r == unit_r16 => Some(LirInst::Inc16(Reg16::HL)),
+        LirInst::Dec16(r) if *r == unit_r16 => Some(LirInst::Dec16(Reg16::HL)),
+        _ => None,
+    }
+}
+
+/// Issue #698: In a call-free `djnz` loop over three parallel cursors:
+/// - Cursor 1: strided `IY`/`IX` stepped by `add iy/ix, de` with loop-invariant `DE = stride`
+/// - Cursor 2: unit-stepped (`inc`/`dec`) other index reg (`IX`/`IY`), only accessed at offset 0
+/// - Cursor 3: unit-stepped (`inc`/`dec`) 16-bit cursor spilled to a private `__aun_ram` slot,
+///   with `HL` otherwise free in the loop
+///
+/// Reassigns Cursor 1 -> `IX` (stepping via `push bc; ld bc, stride; add ix, bc; pop bc`),
+/// Cursor 2 -> `HL` (`(hl)` + `inc/dec hl`), and Cursor 3 -> `DE` (`(de)` + `inc/dec de`).
+/// This frees `IY` completely (subsequently stripped by `cleanup_hal_leftovers`) and eliminates
+/// all `__aun_ram` cursor spills and reloads.
+pub(super) fn promote_three_cursor_strided_loop(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    if fn_private_ranges.is_empty() {
+        return lines.to_vec().into();
+    }
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (start, end) in fn_spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let priv_ranges = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(|v| v.as_slice()),
+            _ => None,
+        };
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let Some(ranges) = priv_ranges else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if ranges.is_empty() || !is_call_free_local_fn(&kinds, start, end, &label_pos) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        let in_priv = |addr: &SymExpr| -> bool {
+            let abs_opt = match addr {
+                SymExpr::Sym(s) if s == "__aun_ram" => Some(uchiguri_base),
+                SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
+                    Some(uchiguri_base.wrapping_add(*off as u16))
+                }
+                _ => None,
+            };
+            abs_opt.is_some_and(|a| ranges.iter().any(|&(lo, hi)| a >= lo && a < hi))
+        };
+
+        // Find a single `djnz <hdr>` or `dec b; jp/jr nz, <hdr>` loop in this function.
+        let mut djnz_found: Option<(usize, usize)> = None;
+        for idx in start..end {
+            let back_target: Option<&str> = match &lines[idx].item {
+                LirItem::Inst(LirInst::Djnz(target)) => Some(target.as_str()),
+                LirItem::Inst(
+                    LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }
+                    | LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target,
+                    },
+                ) if idx > start
+                    && matches!(
+                        &lines[idx - 1].item,
+                        LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B)))
+                    ) =>
+                {
+                    Some(target.as_str())
+                }
+                _ => None,
+            };
+            if let Some(target) = back_target
+                && let Some(&hdr) = label_pos.get(target)
+                && hdr < idx
+            {
+                if djnz_found.is_some() {
+                    djnz_found = None;
+                    break;
+                }
+                djnz_found = Some((hdr, idx));
+            }
+        }
+        let Some((hdr, djnz_pos)) = djnz_found else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+
+        // Ensure no pushes/pops inside the loop and no control flow escaping/entering weirdly.
+        let mut loop_clean = true;
+        let mut add_de_idx: Option<(usize, IndexReg)> = None;
+        for (idx, line) in lines.iter().enumerate().take(djnz_pos + 1).skip(hdr + 1) {
+            match &line.item {
+                LirItem::Inst(LirInst::Push(_) | LirInst::Pop(_) | LirInst::ExDeHl) => {
+                    loop_clean = false;
+                    break;
+                }
+                LirItem::Inst(LirInst::Add16 {
+                    dst: r @ (Reg16::IX | Reg16::IY),
+                    src: Reg16::DE,
+                }) => {
+                    if add_de_idx.is_some() {
+                        loop_clean = false;
+                        break;
+                    }
+                    let ireg = if *r == Reg16::IX {
+                        IndexReg::IX
+                    } else {
+                        IndexReg::IY
+                    };
+                    add_de_idx = Some((idx, ireg));
+                }
+                LirItem::Inst(
+                    LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
+                ) => {
+                    if let Some(&tpos) = label_pos.get(target.as_str()) {
+                        if tpos < hdr || tpos > djnz_pos {
+                            loop_clean = false;
+                            break;
+                        }
+                    } else {
+                        loop_clean = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some((strided_step_pos, strided_reg)) = add_de_idx else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if !loop_clean {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        let unit_reg = match strided_reg {
+            IndexReg::IX => IndexReg::IY,
+            IndexReg::IY => IndexReg::IX,
+        };
+        let strided_r16 = match strided_reg {
+            IndexReg::IX => Reg16::IX,
+            IndexReg::IY => Reg16::IY,
+        };
+        let unit_r16 = match unit_reg {
+            IndexReg::IX => Reg16::IX,
+            IndexReg::IY => Reg16::IY,
+        };
+
+        // Verify DE is untouched in the loop except `add strided_reg, de`.
+        let de_mask = RegSet::r16(Reg16::DE);
+        let de_only_at_add = ((hdr + 1)..=djnz_pos).all(|idx| {
+            if idx == strided_step_pos {
+                return true;
+            }
+            if let LirItem::Inst(inst) = &lines[idx].item {
+                let eff = inst.effects();
+                !eff.reads.intersects(de_mask) && !eff.writes.intersects(de_mask)
+            } else {
+                true
+            }
+        });
+        if !de_only_at_add {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Verify preheader [start..hdr] has no intervening labels/branches and contains:
+        // - `ld de, stride`
+        // - `ld strided_r16, init_strided`
+        // - `ld unit_r16, init_unit`
+        // - `ld hl, init_spill; ld (spill_sym), hl` (with `spill_sym` in `in_priv`)
+        let mut pre_ok = true;
+        let mut de_init_pos: Option<(usize, SymExpr)> = None;
+        let mut strided_init_pos: Option<usize> = None;
+        let mut unit_init_pos: Option<usize> = None;
+        let mut spill_init: Option<(usize, usize, SymExpr, SymExpr)> = None;
+        let mut last_hl_imm: Option<(usize, SymExpr)> = None;
+        for (idx, line) in lines.iter().enumerate().take(hdr).skip(start + 1) {
+            match &line.item {
+                LirItem::Label(_) => {
+                    pre_ok = false;
+                    break;
+                }
+                LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val,
+                }) => {
+                    de_init_pos = Some((idx, val.clone()));
+                }
+                LirItem::Inst(LirInst::Ld16Imm { dst, .. }) if *dst == strided_r16 => {
+                    strided_init_pos = Some(idx);
+                }
+                LirItem::Inst(LirInst::Ld16Imm { dst, .. }) if *dst == unit_r16 => {
+                    unit_init_pos = Some(idx);
+                }
+                LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val,
+                }) => {
+                    last_hl_imm = Some((idx, val.clone()));
+                }
+                LirItem::Inst(LirInst::St16Mem {
+                    addr,
+                    src: Reg16::HL,
+                }) if in_priv(addr) => {
+                    if let Some((hl_pos, hl_val)) = last_hl_imm.take()
+                        && spill_init.is_none()
+                    {
+                        spill_init = Some((hl_pos, idx, hl_val, addr.clone()));
+                    } else {
+                        pre_ok = false;
+                        break;
+                    }
+                }
+                LirItem::Inst(inst) => {
+                    let eff = inst.effects();
+                    if eff.flow != ControlFlow::Next {
+                        pre_ok = false;
+                        break;
+                    }
+                    if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                        last_hl_imm = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (
+            Some((de_pos, stride_val)),
+            Some(s_init_pos),
+            Some(u_init_pos),
+            Some((sp_hl_pos, sp_st_pos, spill_init_val, spill_sym)),
+        ) = (de_init_pos, strided_init_pos, unit_init_pos, spill_init)
+        else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if !pre_ok {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Ensure `HL` and `DE` are dead after the loop, and neither `IX`/`IY` is read after the loop
+        // (only `pop ix`/`pop iy`).
+        let hl_de_dead = is_dead_at(
+            lines,
+            &kinds,
+            end,
+            &label_pos,
+            djnz_pos + 1,
+            RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE),
+            FlagSet::NONE,
+        );
+        let idx_dead_after = ((djnz_pos + 1)..end).all(|idx| match &lines[idx].item {
+            LirItem::Inst(LirInst::Pop(Reg16::IX | Reg16::IY)) => true,
+            LirItem::Inst(inst) => {
+                let eff = inst.effects();
+                !eff.reads
+                    .intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY))
+            }
+            _ => true,
+        });
+        let spill_unused_outside = (start..end).all(|idx| {
+            if idx == sp_st_pos || (idx > hdr && idx <= djnz_pos) {
+                return true;
+            }
+            !overlaps_sym(&lines[idx], &spill_sym, 2)
+        });
+        if !hl_de_dead || !idx_dead_after || !spill_unused_outside {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Classify every `HL` / `spill_sym` use inside the loop.
+        enum SpillAction {
+            Delete,
+            Replace(Vec<LirInst>),
+        }
+        let mut spill_actions: HashMap<usize, SpillAction> = HashMap::new();
+        let hl_mask = RegSet::r16(Reg16::HL);
+        let mut body_ok = true;
+        let mut idx = hdr + 1;
+        while idx <= djnz_pos {
+            if let LirItem::Inst(LirInst::Ld16Mem {
+                dst: Reg16::HL,
+                addr,
+            }) = &lines[idx].item
+                && addr == &spill_sym
+            {
+                // Pattern A: `ld hl, (spill); inc/dec hl; ld (spill), hl` -> `inc/dec de`
+                if idx + 2 <= djnz_pos
+                    && let LirItem::Inst(
+                        step @ (LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL)),
+                    ) = &lines[idx + 1].item
+                    && matches!(
+                        &lines[idx + 2].item,
+                        LirItem::Inst(LirInst::St16Mem {
+                            addr: a2,
+                            src: Reg16::HL,
+                        }) if a2 == &spill_sym
+                    )
+                {
+                    let de_step = if matches!(step, LirInst::Inc16(_)) {
+                        LirInst::Inc16(Reg16::DE)
+                    } else {
+                        LirInst::Dec16(Reg16::DE)
+                    };
+                    spill_actions.insert(idx, SpillAction::Replace(vec![de_step]));
+                    spill_actions.insert(idx + 1, SpillAction::Delete);
+                    spill_actions.insert(idx + 2, SpillAction::Delete);
+                    idx += 3;
+                    continue;
+                }
+                // Pattern B: `ld hl, (spill); ld (hl), imm` -> `xor a / ld a, imm; ld (de), a`
+                if idx < djnz_pos {
+                    match &lines[idx + 1].item {
+                        LirItem::Inst(LirInst::StHlInd8 { src: Op8::Imm(v) })
+                            if is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                idx + 2,
+                                RegSet::r8(Reg8::A),
+                                FlagSet::ALL,
+                            ) =>
+                        {
+                            let load_a = if *v == 0 {
+                                LirInst::Alu8 {
+                                    op: AluOp8::Xor,
+                                    src: Op8::Reg(Reg8::A),
+                                }
+                            } else {
+                                LirInst::Ld8 {
+                                    dst: Reg8::A,
+                                    src: Op8::Imm(*v),
+                                }
+                            };
+                            spill_actions.insert(idx, SpillAction::Delete);
+                            spill_actions.insert(
+                                idx + 1,
+                                SpillAction::Replace(vec![load_a, LirInst::StInd16A(Reg16::DE)]),
+                            );
+                            idx += 2;
+                            continue;
+                        }
+                        LirItem::Inst(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::A),
+                        }) => {
+                            spill_actions.insert(idx, SpillAction::Delete);
+                            spill_actions.insert(
+                                idx + 1,
+                                SpillAction::Replace(vec![LirInst::StInd16A(Reg16::DE)]),
+                            );
+                            idx += 2;
+                            continue;
+                        }
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::HlInd,
+                        }) => {
+                            spill_actions.insert(idx, SpillAction::Delete);
+                            spill_actions.insert(
+                                idx + 1,
+                                SpillAction::Replace(vec![LirInst::LdAInd16(Reg16::DE)]),
+                            );
+                            idx += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                body_ok = false;
+                break;
+            }
+            if overlaps_sym(&lines[idx], &spill_sym, 2) {
+                body_ok = false;
+                break;
+            }
+            if let LirItem::Inst(inst) = &lines[idx].item {
+                let eff = inst.effects();
+                if eff.reads.intersects(hl_mask) || eff.writes.intersects(hl_mask) {
+                    body_ok = false;
+                    break;
+                }
+                if idx != strided_step_pos
+                    && (rewrite_inst_index_reg(inst, strided_reg, IndexReg::IX).is_none()
+                        || rewrite_inst_unit_to_hl(inst, unit_reg).is_none())
+                {
+                    body_ok = false;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if !body_ok || spill_actions.is_empty() {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Emit transformed function!
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+            if idx == sp_hl_pos || idx == sp_st_pos {
+                continue;
+            }
+            if idx == de_pos {
+                out.push(LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val: spill_init_val.clone(),
+                }));
+                continue;
+            }
+            if idx == s_init_pos {
+                if let LirItem::Inst(LirInst::Ld16Imm { val, .. }) = &line.item {
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::IX,
+                        val: val.clone(),
+                    }));
+                }
+                continue;
+            }
+            if idx == u_init_pos {
+                if let LirItem::Inst(LirInst::Ld16Imm { val, .. }) = &line.item {
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val: val.clone(),
+                    }));
+                }
+                continue;
+            }
+            if idx == strided_step_pos {
+                out.push(LirLine::from(LirInst::Push(Reg16::BC)));
+                out.push(LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::BC,
+                    val: stride_val.clone(),
+                }));
+                out.push(LirLine::from(LirInst::Add16 {
+                    dst: Reg16::IX,
+                    src: Reg16::BC,
+                }));
+                out.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                continue;
+            }
+            if let Some(action) = spill_actions.get(&idx) {
+                match action {
+                    SpillAction::Delete => {}
+                    SpillAction::Replace(repl) => {
+                        for inst in repl {
+                            out.push(LirLine::from(inst.clone()));
+                        }
+                    }
+                }
+                continue;
+            }
+            if idx > hdr
+                && idx <= djnz_pos
+                && let LirItem::Inst(inst) = &line.item
+            {
+                let mut cur = inst.clone();
+                if unit_reg == IndexReg::IX {
+                    cur = rewrite_inst_unit_to_hl(&cur, IndexReg::IX).unwrap();
+                    cur = rewrite_inst_index_reg(&cur, IndexReg::IY, IndexReg::IX).unwrap();
+                } else {
+                    cur = rewrite_inst_unit_to_hl(&cur, IndexReg::IY).unwrap();
+                }
+                out.push(LirLine::from(cur));
+                continue;
+            }
+            out.push(line.clone());
         }
     }
     while cursor < lines.len() {
