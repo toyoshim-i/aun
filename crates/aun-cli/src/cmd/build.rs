@@ -306,6 +306,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 memory_report_full = true;
                 i += 1;
             }
+            "--timings" => {
+                aun_ir::timings::enable();
+                i += 1;
+            }
             a if a.starts_with("--checks=") => {
                 explicit_checks = Some(a["--checks=".len()..].to_string());
                 i += 1;
@@ -1521,10 +1525,12 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let path = parsed.source_paths[0].clone();
+    let front_t = aun_ir::timings::phase("front");
     let Ok((src, mut program)) = compile_files_with_fmt(&parsed.source_paths, parsed.msg_format)
     else {
         return ExitCode::FAILURE;
     };
+    drop(front_t);
     match apply_opt_config(&mut program, &parsed.toml_opt_cfg, parsed.cli_opt_goal) {
         Ok(Some(warn)) => eprintln!("{warn}"),
         Ok(None) => {}

@@ -911,6 +911,8 @@ fn search(window: &[LirInst], live: u16) -> Option<Vec<LirInst>> {
 /// Rewrites register-only windows into verified cheaper equivalents; returns the rewrite count.
 /// `annots` must be index-aligned with `items` (see [`parse_annotations`]); it is kept aligned.
 pub fn optimize_lir(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize {
+    let _t_sup =
+        aun_ir::timings::phase_detail("z80::superopt", || format!("{} items", items.len()));
     annots.resize(items.len(), Annot::default());
     let mut cache: HashMap<(Vec<LirInst>, u16), Option<Vec<LirInst>>> = HashMap::new();
     let mut total = 0usize;

@@ -331,6 +331,9 @@ pub fn prepare_with_cost_model_and_hook<F>(
 where
     F: FnOnce(&mut IrProgram),
 {
+    let _t_prep = crate::timings::phase_detail("ir::prepare_mir", || {
+        format!("{arch:?}, {} fns", program.functions.len())
+    });
     let profile = arch.opt_profile();
     let mut prog = program.clone();
     if prog.target.is_none() && arch == TargetArch::Pi32v2 {
@@ -384,7 +387,10 @@ where
         crate::loop_opt::lower_single_caller_state_dispatches(&mut prog);
     }
 
-    crate::opt::optimize_program_with_cost_model(&mut prog, &opt_config, cost_model);
+    {
+        let _t = crate::timings::phase("ir::optimize_program");
+        crate::opt::optimize_program_with_cost_model(&mut prog, &opt_config, cost_model);
+    }
 
     if !profile.has_hw_bcd && !profile.lower_bcd_before_opt {
         crate::bcd::lower_portable(&mut prog);
@@ -442,6 +448,7 @@ where
     }
 
     if profile.uses_uchiguri_static_frames {
+        let _t = crate::timings::phase("ir::split_isr");
         crate::call_graph::split_isr_shared_reentrant_fns(&mut prog);
     }
 

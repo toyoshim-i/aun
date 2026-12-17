@@ -202,9 +202,14 @@ fn optimize_lines(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
 ) -> Vec<LirLine> {
+    let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
+        format!("{} lines, {} fns", lines.len(), fn_private_ranges.len())
+    });
     let mut lines: LineBuffer = lines.into();
     let mut converged = false;
+    let mut iters = 0usize;
     for _ in 0..24 {
+        iters += 1;
         let (next, changed1) = run_pass(&lines);
         let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
         let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
@@ -334,6 +339,7 @@ fn optimize_lines(
             break;
         }
     }
+    aun_ir::timings::note(|| format!("z80::peephole iters={iters} converged={converged}"));
     if !converged {
         let (next, _) = run_pass(&lines);
         let (next, _) = eliminate_redundant_reg_reloads_with_bc(

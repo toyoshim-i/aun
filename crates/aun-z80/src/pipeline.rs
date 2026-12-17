@@ -1353,6 +1353,9 @@ fn link_overlays(
                     }
                 }
             }
+            let _t_probe = aun_ir::timings::phase_detail("z80::probe_blob", || {
+                format!("blob#{} {}", blob.blob_id, blob.space_name)
+            });
             let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                 program,
                 analysis,
@@ -1824,6 +1827,9 @@ fn link_overlays(
                     }
                 }
 
+                let _t_ovl = aun_ir::timings::phase_detail("z80::overlay_blob", || {
+                    format!("blob#{} {}", bi, blob.space_name)
+                });
                 let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                     program,
                     analysis,

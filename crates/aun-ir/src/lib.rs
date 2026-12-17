@@ -33,6 +33,7 @@ pub mod specialize;
 pub mod ssa;
 pub mod switch_detect;
 pub mod tabulate;
+pub mod timings;
 pub mod verify;
 pub mod vrp;
 

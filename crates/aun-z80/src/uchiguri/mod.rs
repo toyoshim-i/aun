@@ -74,6 +74,9 @@ pub fn allocate_uchiguri_with_analysis(
     // If `requested_ram_base` falls inside a switchable `bank_group` window (e.g. PC-88 HighWindow
     // at 0xC000..0xFFFF), automatically pick an unbanked RAM base inside the primary `space`
     // strictly above any `overlay_slot` and below `stack` so switching banks never unmaps locals!
+    let _t_uch = aun_ir::timings::phase_detail("z80::uchiguri", || {
+        format!("{} fns", program.functions.len())
+    });
     let mut ram_base = requested_ram_base;
     if let Some(target) = &program.target {
         let in_bank_window = target

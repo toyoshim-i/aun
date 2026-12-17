@@ -944,6 +944,9 @@ pub fn outline_lir_with_goal_and_annots(
     const MAX_LEN: usize = 16;
     const MAX_ITERS: usize = 128;
 
+    let _t_out = aun_ir::timings::phase_detail("z80::outliner::main", || {
+        format!("{} items, size_mode={size_mode}", items.len())
+    });
     let mut helpers: Vec<LirItem> = Vec::new();
     let mut helper_id = 0usize;
 
@@ -1782,6 +1785,9 @@ fn merge_shared_tails(
 ) -> usize {
     const MAX_ITERS: usize = 256;
     const MIN_BYTES: usize = 5;
+    let _t_tail = aun_ir::timings::phase_detail("z80::outliner::tail_merge", || {
+        format!("{} items", items.len())
+    });
     let mut merged = 0usize;
 
     for _ in 0..MAX_ITERS {
