@@ -318,3 +318,64 @@ fn issue586_space_attr_on_aggregate_const_items() {
         "expected scalar const #[space] error, got: {errs:?}"
     );
 }
+
+#[test]
+fn issue703_private_struct_array_bits_enum_drops_invalid_enum_trap() {
+    let src = r#"
+        enum Phase: u8 { Off = 0u8, Atk = 1u8, Dec = 2u8, Sus = 3u8, Rel = 4u8 }
+        #[bits]
+        struct Flags {
+            active: bool,
+            key_on: bool,
+            tie: bool,
+            dirty: bool,
+            phase: Phase,
+        }
+        struct Ch {
+            flags: Flags,
+            lvl: u8,
+        }
+        static mut CH: [Ch; 2];
+        #[inline(never)]
+        fn step(c: &mut Ch) {
+            let ph: Phase = c.flags.phase;
+            if ph == Phase::Off { return; }
+            match ph {
+                Phase::Off => { return; }
+                Phase::Atk => { c.lvl = c.lvl +% 3u8; c.flags.phase = Phase::Dec; }
+                Phase::Dec => { c.lvl = c.lvl -% 1u8; c.flags.phase = Phase::Sus; }
+                Phase::Sus => { c.lvl = c.lvl -% 2u8; c.flags.phase = Phase::Rel; }
+                Phase::Rel => { c.lvl = 0u8; c.flags.phase = Phase::Off; }
+            }
+        }
+        pub fn trigger(idx: u8) {
+            if idx < 2u8 {
+                CH[idx].flags.active = true;
+                CH[idx].flags.key_on = true;
+                CH[idx].flags.tie = false;
+                CH[idx].flags.dirty = true;
+                CH[idx].flags.phase = Phase::Atk;
+            }
+        }
+        pub fn main() {
+            trigger(0u8);
+            for i in 0u8..2u8 {
+                step(&mut CH[i]);
+            }
+        }
+    "#;
+    let mut p = crate::compile_str(0, src).unwrap();
+    aun_ir::opt::optimize_program(&mut p);
+    aun_ir::verify::verify_program(&p).unwrap();
+    let f = p.functions.iter().find(|f| f.name == "step").unwrap();
+    let traps = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(
+            i,
+            aun_ir::IrInst::Panic {
+                code: aun_ir::PanicCode::InvalidEnum,
+                ..
+            }
+        )
+    });
+    assert!(!traps, "step kept InvalidEnum trap:\n{f:#?}");
+}

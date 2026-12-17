@@ -1529,3 +1529,80 @@ pub fn main() {
     assert_eq!(cpu.read8(0xECF3), 0);
     assert_eq!(cpu.read8(0xF04F), 1);
 }
+
+#[test]
+fn issue703_exhaustive_enum_match_in_private_struct_array_drops_panic() {
+    // Tests both `#[bits]` enum field with multiple unrelated booleans AND non-inlined
+    // `&mut Ch` helper + zero MemSet reset, matching mdxnt's `step_ssg_env`.
+    let src = r#"
+enum Phase: u8 { Off = 0u8, Atk = 1u8, Dec = 2u8, Sus = 3u8, Rel = 4u8 }
+#[bits]
+struct Flags {
+    active: bool,
+    key_on: bool,
+    tie: bool,
+    dirty: bool,
+    phase: Phase,
+}
+struct Ch {
+    flags: Flags,
+    lvl: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    d: u16,
+}
+static mut CH: [Ch; 2];
+
+#[inline(never)]
+fn step(c: &mut Ch) {
+    let ph: Phase = c.flags.phase;
+    if ph == Phase::Off { return; }
+    match ph {
+        Phase::Off => { return; }
+        Phase::Atk => { c.lvl = c.lvl +% 3u8; c.flags.phase = Phase::Dec; }
+        Phase::Dec => { c.lvl = c.lvl -% 1u8; c.flags.phase = Phase::Sus; }
+        Phase::Sus => { c.lvl = c.lvl -% 2u8; c.flags.phase = Phase::Rel; }
+        Phase::Rel => { c.lvl = 0u8; c.flags.phase = Phase::Off; }
+    }
+}
+
+pub fn trigger(idx: u8) {
+    if idx < 2u8 {
+        CH[idx].flags.active = true;
+        CH[idx].flags.key_on = true;
+        CH[idx].flags.tie = false;
+        CH[idx].flags.dirty = true;
+        CH[idx].flags.phase = Phase::Atk;
+    }
+}
+
+pub fn main() {
+    trigger(0u8);
+    for i in 0u8..2u8 {
+        step(&mut CH[i]);
+    }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    assert!(
+        !out.asm_listing.contains("__aun_panic"),
+        "issue #703: exhaustive enum match on proven private struct-array bits field must not emit __aun_panic:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "issue #703: static stack analysis must succeed without __aun_panic: {:?}",
+        out.stack_analysis.unknowns
+    );
+}
