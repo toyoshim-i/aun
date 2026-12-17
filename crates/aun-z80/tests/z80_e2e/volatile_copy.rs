@@ -787,3 +787,107 @@ pub fn main() {
         assert_eq!(dn_mem[160 + col], (0x20 + col) as u8);
     }
 }
+
+#[test]
+fn issue712_nested_ldir_row_loop_keeps_hl_cursor_when_d_used_after_loop() {
+    let src = r#"
+#[export_name = "_g_level"]
+static mut G_LEVEL: u8 = 0u8;
+
+target demo : z80 {
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0xF1, _g_level); }
+            VramAlu => { io_out(0xF1, 0x80); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable  => asm!("ei");
+    }
+}
+
+#[space(VramAlu)] volatile static mut GA: [u8; 16000] @ 0xC000;
+static mut G_D0: u16 = 0u16;
+static mut G_W: u8 = 0u8;
+static mut G_H: u8 = 0u8;
+static mut G_UP: u8 = 0u8;
+
+#[inline(never)]
+pub fn copy_rows(d0: u16, w: u8, h: u8, up: bool) {
+    let stride: u16 = if up { 80u16 } else { 0u16 -% 80u16 };
+    let mut d: u16 = d0;
+    with bank(VramAlu) {
+        for _r in 1u8..h {
+            let s: u16 = d +% stride;
+            let n: u16 = w as u16;
+            for i in 0u16..n {
+                GA[d +% i] = GA[s +% i];
+            }
+            d = s;
+        }
+        GA[d] = 0xFFu8;
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    copy_rows(G_D0, G_W, G_H, G_UP != 0u8);
+}
+"#;
+    let p = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &p,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("copy_rows:").expect("copy_rows");
+    let end = asm[start + 1..]
+        .find("\nmain:")
+        .map_or(asm.len(), |o| start + 1 + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("djnz ") && body.contains("ldir") && body.contains("pop de"),
+        "issue #712: row loop must keep HL cursor + djnz even when d is used after loop:\n{body}"
+    );
+
+    let run_case = |d0: u16, w: u8, h: u8, up: u8| -> Vec<u8> {
+        let mut cpu = Z80::new();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for row in 0..6usize {
+            for col in 0..8usize {
+                cpu.ram[0xC000 + row * 80 + col] = ((row + 1) * 0x10 + col) as u8;
+            }
+        }
+        cpu.write16(out.symbols["G_D0"], d0);
+        cpu.write8(out.symbols["G_W"], w);
+        cpu.write8(out.symbols["G_H"], h);
+        cpu.write8(out.symbols["G_UP"], up);
+        let mut hal = MockHal::default();
+        cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+        cpu.ram[0xC000..0xC000 + 6 * 80].to_vec()
+    };
+
+    // w = 6, h = 4, up = 1: shifts rows 1..=3 from 2..=4, then writes 0xFF at row 4 (offset 320).
+    let up_mem = run_case(80, 6, 4, 1);
+    for col in 0..6usize {
+        assert_eq!(up_mem[80 + col], (0x30 + col) as u8);
+        assert_eq!(up_mem[160 + col], (0x40 + col) as u8);
+        assert_eq!(up_mem[240 + col], (0x50 + col) as u8);
+    }
+    assert_eq!(up_mem[320], 0xFF);
+
+    // w = 0, h = 4, up = 1: no LDIR copies, d still advances 3*80 to offset 320, writes 0xFF.
+    let zero_w = run_case(80, 0, 4, 1);
+    assert_eq!(zero_w[80], 0x20);
+    assert_eq!(zero_w[320], 0xFF);
+}

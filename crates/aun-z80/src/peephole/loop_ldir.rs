@@ -339,12 +339,41 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                 continue;
             }
 
-            // Verify `M_dp` and `M_tmp` are not touched anywhere else (accounting for byte overlap).
-            let dp_other = (start..end).any(|k| {
-                k != pre_store_abs
-                    && k != body_idxs[0]
+            // Allow a single post-exit `ld hl, (M_dp)` immediately after `djnz` (no intervening
+            // label/branch) because `HL` already holds the final `M_dp` value on loop exit (#712).
+            let mut exit_hl_load_abs: Option<usize> = None;
+            for (k, line) in lines.iter().enumerate().take(end).skip(be_abs + 1) {
+                match &line.item {
+                    LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => continue,
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    }) if *addr == m_dp => {
+                        exit_hl_load_abs = Some(k);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            // Verify `M_dp` is not touched after `pre_store_abs` (except inside the loop and
+            // `exit_hl_load_abs`), and that no jump from after `pre_store_abs` branches back before
+            // `pre_store_abs` (so earlier Uchiguri slot reuse before `pre_store_abs` is safe, #712).
+            let dp_other = ((pre_store_abs + 1)..end).any(|k| {
+                k != body_idxs[0]
                     && k != body_idxs[4]
+                    && Some(k) != exit_hl_load_abs
                     && overlaps_word_slot(&lines[k], &m_dp)
+            }) || ((pre_store_abs + 1)..end).any(|k| {
+                if let LirItem::Inst(
+                    LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
+                ) = &lines[k].item
+                {
+                    label_pos
+                        .get(target.as_str())
+                        .is_none_or(|&tpos| tpos <= pre_store_abs)
+                } else {
+                    false
+                }
             });
             let tmp_other = (start..end).any(|k| {
                 k != body_idxs[1] && k != de_load_abs && overlaps_word_slot(&lines[k], &m_tmp)
@@ -392,7 +421,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             new_fn.extend(ldir_lines);
             new_fn.push(LirLine::from(LirInst::Pop(Reg16::BC)));
             new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
-            if latch_start_abs != be_abs
+            let tail_start = if latch_start_abs != be_abs
                 && is_dead_at(
                     lines,
                     &kinds,
@@ -401,12 +430,17 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                     be_abs + 1,
                     RegSet::NONE,
                     FlagSet::ALL,
-                )
-            {
+                ) {
                 new_fn.push(LirLine::from(LirInst::Djnz(target.to_string())));
-                new_fn.extend_from_slice(&fn_lines[(be_abs - start + 1)..]);
+                be_abs - start + 1
             } else {
-                new_fn.extend_from_slice(&fn_lines[rel_latch..]);
+                rel_latch
+            };
+            for (rel_idx, line) in fn_lines.iter().enumerate().skip(tail_start) {
+                if Some(start + rel_idx) == exit_hl_load_abs {
+                    continue;
+                }
+                new_fn.push(line.clone());
             }
             fn_lines = new_fn;
             applied = true;

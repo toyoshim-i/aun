@@ -327,10 +327,10 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         || d_slot == copy.src
         || d_slot == copy.count
         || f.locals[d_slot as usize].ty != IrType::Int(IntType::U16)
-        || !slot_dead_after(f, out_exit, &outer_body, d_slot)
     {
         return false;
     }
+    let d_live_after = !slot_dead_after(f, out_exit, &outer_body, d_slot);
 
     // Match a constant or loop-invariant `u16` runtime stride operand (#689, #696).
     let match_stride_val = |v: ValueId| -> Option<RowStride> {
@@ -611,6 +611,30 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     let next_bb_id = f.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
     let pre_count_bb = next_bb_id;
     let pre_bias_bb = next_bb_id + 1;
+    let unbias_bb = next_bb_id + 2;
+    let zero_count_bb = next_bb_id + 3;
+
+    // When `d_slot` is live after the loop (#712), keep the biased loop cursor in a dedicated
+    // local slot `dp_slot`, unbias back into `d_slot` on loop exit (`unbias_bb`), and preserve
+    // `d_slot` advancement on the cold `count == 0` path (`zero_count_bb`).
+    let dp_slot = if d_live_after {
+        let id = f.locals.len() as SlotId;
+        f.locals.push(LocalSlot {
+            id,
+            name: format!("__ldir_dp_{id}"),
+            ty: word.clone(),
+            mutable: true,
+        });
+        id
+    } else {
+        d_slot
+    };
+    let zero_exit_target = if d_live_after {
+        zero_count_bb
+    } else {
+        out_exit
+    };
+    let loop_exit_target = if d_live_after { unbias_bb } else { out_exit };
 
     // 1. Redirect `pre -> outer_hdr` to `pre -> pre_count_bb`.
     match &mut f.blocks[pre_idx].term {
@@ -658,11 +682,11 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         term: Terminator::Branch {
             cond: pc_nz,
             then_bb: pre_bias_bb,
-            else_bb: out_exit,
+            else_bb: zero_exit_target,
         },
     };
 
-    // 3. Build `pre_bias_bb`: `dp = d_slot +% base; StoreLocal(d_slot, dp); Goto(copy.guard)`.
+    // 3. Build `pre_bias_bb`: `dp = d_slot +% base; StoreLocal(dp_slot, dp); Goto(outer_hdr)`.
     let pb_d = alloc();
     let pb_base = alloc();
     let pb_dp = alloc();
@@ -685,7 +709,7 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
                 site_id: 0,
             },
             IrInst::StoreLocal {
-                slot: d_slot,
+                slot: dp_slot,
                 val: pb_dp,
                 ty: word.clone(),
             },
@@ -693,13 +717,13 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         term: Terminator::Goto(outer_hdr),
     };
 
-    // 4. Build merged single-block loop body in `copy.guard`.
+    // 4. Build merged single-block loop body in `outer_hdr`.
     let lp_dst = alloc();
     let lp_stride = alloc();
     let lp_src = alloc();
     let mut merged_insts = vec![IrInst::LoadLocal {
         dst: lp_dst,
-        slot: d_slot,
+        slot: dp_slot,
         ty: word.clone(),
     }];
     let stride_val = match stride {
@@ -731,7 +755,7 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         site_id: 0,
     });
     merged_insts.push(IrInst::StoreLocal {
-        slot: d_slot,
+        slot: dp_slot,
         val: lp_src,
         ty: word.clone(),
     });
@@ -771,7 +795,7 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
             });
             c_val = widened;
         }
-        inputs.push(("bc".to_string(), c_val, word));
+        inputs.push(("bc".to_string(), c_val, word.clone()));
     }
     merged_insts.push(IrInst::InlineAsm {
         template: "ldir".into(),
@@ -780,17 +804,128 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         dst: None,
         clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
     });
+    let extra_live_blocks: Vec<BasicBlock> = if d_live_after {
+        // Unbias `dp_slot` back into `d_slot` on loop exit.
+        let ub_dp = alloc();
+        let ub_base = alloc();
+        let ub_d = alloc();
+        let unbias_block = BasicBlock {
+            id: unbias_bb,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: ub_dp,
+                    slot: dp_slot,
+                    ty: word.clone(),
+                },
+                emit_inv_base(&inv_base, ub_base, word.clone()),
+                IrInst::BinOp {
+                    dst: ub_d,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: word.clone(),
+                    lhs: ub_dp,
+                    rhs: ub_base,
+                    site_id: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: d_slot,
+                    val: ub_d,
+                    ty: word.clone(),
+                },
+            ],
+            term: Terminator::Goto(out_exit),
+        };
+        // Cold `count == 0` fallback loop that still advances `d_slot` across all rows.
+        let zc_d = alloc();
+        let zc_stride_dst = alloc();
+        let zc_next = alloc();
+        let mut zc_insts = vec![IrInst::LoadLocal {
+            dst: zc_d,
+            slot: d_slot,
+            ty: word.clone(),
+        }];
+        let zc_stride_val = match stride {
+            RowStride::Const(val) => {
+                zc_insts.push(IrInst::ConstInt {
+                    dst: zc_stride_dst,
+                    ty: word.clone(),
+                    val,
+                });
+                zc_stride_dst
+            }
+            RowStride::Slot(slot) => {
+                zc_insts.push(IrInst::LoadLocal {
+                    dst: zc_stride_dst,
+                    slot,
+                    ty: word.clone(),
+                });
+                zc_stride_dst
+            }
+            RowStride::Value(v) => v,
+        };
+        zc_insts.push(IrInst::BinOp {
+            dst: zc_next,
+            op: IrBinOp::Add,
+            mode: ArithMode::Wrapping,
+            ty: word.clone(),
+            lhs: zc_d,
+            rhs: zc_stride_val,
+            site_id: 0,
+        });
+        zc_insts.push(IrInst::StoreLocal {
+            slot: d_slot,
+            val: zc_next,
+            ty: word.clone(),
+        });
+        let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+        for ci in &exit_counter_insts {
+            let mut cloned = ci.clone();
+            cloned.for_each_use_mut(|v| {
+                if let Some(&nv) = val_map.get(v) {
+                    *v = nv;
+                }
+            });
+            if let Some(d) = cloned.dst_mut() {
+                let nv = alloc();
+                val_map.insert(*d, nv);
+                *d = nv;
+            }
+            zc_insts.push(cloned);
+        }
+        let zc_cond = val_map.get(&outer_cond).copied().unwrap_or(outer_cond);
+        let zero_count_block = BasicBlock {
+            id: zero_count_bb,
+            insts: zc_insts,
+            term: Terminator::Branch {
+                cond: zc_cond,
+                then_bb: zero_count_bb,
+                else_bb: out_exit,
+            },
+        };
+        vec![unbias_block, zero_count_block]
+    } else {
+        Vec::new()
+    };
+
     merged_insts.extend(exit_counter_insts);
 
     f.blocks[outer_hdr_idx].insts = merged_insts;
     f.blocks[outer_hdr_idx].term = Terminator::Branch {
         cond: outer_cond,
         then_bb: outer_hdr,
-        else_bb: out_exit,
+        else_bb: loop_exit_target,
     };
     f.next_val = next_val;
 
-    // Insert preheader blocks right before `outer_hdr` and drop unreachable blocks.
+    // Insert preheader blocks right before `outer_hdr`, append `unbias_bb` right after `outer_hdr`
+    // (so `djnz` falls straight into `unbias_bb`), and drop unreachable blocks.
+    let mut extra_iter = extra_live_blocks.into_iter();
+    if let Some(unbias_block) = extra_iter.next() {
+        f.blocks.insert(outer_hdr_idx + 1, unbias_block);
+    }
+    if let Some(zero_count_block) = extra_iter.next() {
+        f.blocks.push(zero_count_block);
+    }
     f.blocks.insert(outer_hdr_idx, pre_bias_block);
     f.blocks.insert(outer_hdr_idx, pre_count_block);
     let mut drop_ids: HashSet<BlockId> = [copy.body, copy.exit].into_iter().collect();
