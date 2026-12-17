@@ -725,3 +725,120 @@ fn issue686_nonconst_accumulator_init_keeps_hl_de_without_spills() {
         );
     }
 }
+
+#[test]
+fn issue687_hoist_di_and_bank_restore_out_of_multi_plane_loop() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+
+        target demo : z80 {
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramB @ 0xC000..0xFFFF requires di;
+                bank VramR @ 0xC000..0xFFFF requires di;
+                bank VramG @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => {
+                        io_out(0x5F, 0x00);
+                        io_out(0xE4, _g_level);
+                    }
+                    VramB => { io_out(0x5C, 0x00); }
+                    VramR => { io_out(0x5D, 0x00); }
+                    VramG => { io_out(0x5E, 0x00); }
+                }
+            }
+            interrupt_controller Int {
+                disable => asm!("di");
+                enable  => asm!("ei");
+            }
+        }
+
+        #[space(VramB)] static mut GB: [u8; 16000] @ 0xC000;
+        #[space(VramR)] static mut GR: [u8; 16000] @ 0xC000;
+        #[space(VramG)] static mut GG: [u8; 16000] @ 0xC000;
+        static mut SRC: [u8; 64] = [0u8; 64];
+
+        #[inline(never)]
+        pub fn blit_row(g0: u16, n: u8) {
+            let mut g: u16 = g0;
+            let mut p: u8 = 0u8;
+            for _c in 0u8..n {
+                let vb: u8 = SRC[p];
+                let vr: u8 = SRC[p +% 1u8];
+                let vg: u8 = SRC[p +% 2u8];
+                with bank(VramB) { GB[g] = vb; }
+                with bank(VramR) { GR[g] = vr; }
+                with bank(VramG) { GG[g] = vg; }
+                p = p +% 3u8;
+                g = g +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn blit_row_cond(g0: u16, n: u8) {
+            let mut g: u16 = g0;
+            let mut p: u8 = 0u8;
+            for _c in 0u8..n {
+                let vb: u8 = SRC[p];
+                if vb != 0u8 {
+                    let vr: u8 = SRC[p +% 1u8];
+                    let vg: u8 = SRC[p +% 2u8];
+                    with bank(VramB) { GB[g] = vb; }
+                    with bank(VramR) { GR[g] = vr; }
+                    with bank(VramG) { GG[g] = vg; }
+                }
+                p = p +% 3u8;
+                g = g +% 1u16;
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            blit_row(80u16, 8u8);
+            blit_row_cond(80u16, 8u8);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    for (name, next_lbl) in [
+        ("blit_row", "\nblit_row_cond:"),
+        ("blit_row_cond", "\n_main:"),
+    ] {
+        let lbl = format!("{name}:");
+        let start = asm.find(&lbl).unwrap_or_else(|| panic!("missing {name}"));
+        let end = asm[start..].find(next_lbl).map_or(asm.len(), |o| start + o);
+        let body = &asm[start..end];
+        // `di`, default-bank restore (`out (0x5F)` / `out (0xE4)` / `ei`), and `0xC000 + g`
+        // base addition must all be hoisted out of the loop body.
+        let loop_start = body.find("_bb").expect("missing loop label");
+        let loop_body_end = body
+            .rfind("jr nz,")
+            .or_else(|| body.rfind("djnz "))
+            .or_else(|| body.rfind("jr c,"))
+            .expect("missing loop backedge");
+        let loop_body = &body[loop_start..loop_body_end];
+        assert!(
+            !loop_body.contains("\n    di\n")
+                && !loop_body.contains("\n    ei\n")
+                && !loop_body.contains("out (0x5F)")
+                && !loop_body.contains("out (0xE4)"),
+            "issue #687: {name} must hoist di / default-bank restore out of loop:\n{body}"
+        );
+        assert!(
+            !loop_body.contains("0xC000"),
+            "issue #687: {name} must hoist 0xC000 + g into a stepped pointer across iterations:\n{body}"
+        );
+        if name == "blit_row" {
+            assert!(
+                !loop_body.contains("__aun_ram"),
+                "issue #687: {name} loop body must not spill g or plane bytes to __aun_ram:\n{body}"
+            );
+        }
+    }
+}

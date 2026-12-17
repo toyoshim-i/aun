@@ -742,6 +742,11 @@ pub fn reduce_loop_index_addrs_with_config(
 
         let can_materialize_osr_base = |root_v: ValueId| -> Option<(OsrBaseKey, bool)> {
             if let Some((gid, off)) = global_offset_of(root_v) {
+                let gid = globals
+                    .get(gid as usize)
+                    .and_then(|g| g.fixed_addr)
+                    .and_then(|a| globals.iter().position(|o| o.fixed_addr == Some(a)))
+                    .map_or(gid, |p| p as u32);
                 return Some(if off == 0 {
                     (OsrBaseKey::Global(gid), false)
                 } else {
@@ -1054,33 +1059,26 @@ pub fn reduce_loop_index_addrs_with_config(
                         Some(init) if init < 0 => continue,
                         Some(_) => {}
                         None => {
-                            let unsigned_iv = func.locals.iter().any(|l| {
-                                l.id == iv_slot
-                                    && matches!(
-                                        l.ty,
-                                        IrType::Int(IntType::U8 | IntType::U16)
-                                            | IrType::Int(IntType::U32)
-                                            if pointer_bytes >= 4
-                                                || !matches!(l.ty, IrType::Int(IntType::U32))
-                                    )
-                            });
-                            let bounded_fixed_arr = is_release && *len > 0 && *len <= 255;
-                            let wide_step_ok = pointer_bytes >= 4 && is_release && unsigned_iv;
-                            let strided_or_dec_ok = is_release
-                                && unsigned_iv
-                                && (step == -1
-                                    || ((2..=4).contains(&step)
-                                        && (bounded_fixed_arr
-                                            || loop_header_guards_iv_below(
-                                                func, header, &body, iv_slot,
-                                            ))));
-                            if (!wide_step_ok && !strided_or_dec_ok && step != 1)
-                                || !unsigned_iv
-                                || (!wide_step_ok
-                                    && !strided_or_dec_ok
-                                    && !loop_header_guards_iv_below(func, header, &body, iv_slot)
-                                    && !bounded_fixed_arr)
-                            {
+                            let iv_ty = func.locals.iter().find(|l| l.id == iv_slot).map(|l| &l.ty);
+                            let is_u16 = matches!(iv_ty, Some(IrType::Int(IntType::U16)));
+                            let unsigned_iv = is_u16
+                                || matches!(iv_ty, Some(IrType::Int(IntType::U8)))
+                                || (pointer_bytes >= 4
+                                    && matches!(iv_ty, Some(IrType::Int(IntType::U32))));
+                            if !unsigned_iv {
+                                continue;
+                            }
+                            let bounded = is_release
+                                && ((*len > 0 && *len <= 255)
+                                    || (*elem_size == 1 && pointer_bytes == 2 && is_u16));
+                            let guarded = bounded
+                                || loop_header_guards_iv_below(func, header, &body, iv_slot);
+                            let ok = (is_release
+                                && (pointer_bytes >= 4
+                                    || step == -1
+                                    || ((2..=4).contains(&step) && guarded)))
+                                || (step == 1 && guarded);
+                            if !ok {
                                 continue;
                             }
                         }
@@ -1154,6 +1152,14 @@ pub fn reduce_loop_index_addrs_with_config(
                     })
             })
         };
+        let iv_used_in_header = |iv_slot: SlotId| -> bool {
+            bb_idx_map.get(&header).is_some_and(|&hbi| {
+                func.blocks[hbi]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
+            })
+        };
         let iv_dead_after_osr = |iv_slot: SlotId| -> bool {
             if has_inner_loop || has_call {
                 return false;
@@ -1165,20 +1171,8 @@ pub fn reduce_loop_index_addrs_with_config(
             if !is_u16_iv && !is_u8_iv && !is_u32_iv {
                 return false;
             }
-            if is_u8_iv {
-                // Secondary `u8` cursor (e.g. `LINE[p] = ...; p = p +% 1u8;`): only dead after
-                // OSR if not read in the loop header or after the loop.
-                if let Some(&hdr_bi) = bb_idx_map.get(&header)
-                    && func.blocks[hdr_bi]
-                        .insts
-                        .iter()
-                        .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
-                {
-                    return false;
-                }
-                if iv_read_after_loop(iv_slot) {
-                    return false;
-                }
+            if is_u8_iv && (iv_used_in_header(iv_slot) || iv_read_after_loop(iv_slot)) {
+                return false;
             }
             iv_body_loads_only_osr(
                 func,
@@ -1274,10 +1268,11 @@ pub fn reduce_loop_index_addrs_with_config(
             }
             let dead = iv_dead_after_osr(g.iv_slot);
             if dead
-                && func
-                    .locals
-                    .iter()
-                    .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U8))
+                && !iv_used_in_header(g.iv_slot)
+                && !iv_read_after_loop(g.iv_slot)
+                && func.locals.iter().any(|l| {
+                    l.id == g.iv_slot && matches!(l.ty, IrType::Int(IntType::U8 | IntType::U16))
+                })
             {
                 dead_u8_ivs.insert(g.iv_slot);
             }
