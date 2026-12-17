@@ -441,3 +441,139 @@ fn issue679_typed_volatile_array_copy_lowers_to_ldir_and_nonvolatile_walks_ptr()
         );
     }
 }
+
+#[test]
+fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+
+        target demo : z80 {
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramAlu @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => {
+                        io_out(0xF1, _g_level);
+                    }
+                    VramAlu => { io_out(0xF1, 0x80); }
+                }
+            }
+            interrupt_controller Int {
+                disable => asm!("di");
+                enable  => asm!("ei");
+            }
+        }
+
+        #[space(VramAlu)] volatile static mut GA: [u8; 16000] @ 0xC000;
+        static mut G_W: u8 = 0u8;
+        static mut G_H: u8 = 0u8;
+
+        #[inline(never)]
+        pub fn copy_rows(d0: u16, w: u8, h: u8) {
+            let mut d: u16 = d0;
+            with bank(VramAlu) {
+                for _r in 1u8..h {
+                    let s: u16 = d +% 80u16;
+                    let n: u16 = w as u16;
+                    for i in 0u16..n {
+                        GA[d +% i] = GA[s +% i];
+                    }
+                    d = s;
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            copy_rows(80u16, G_W, G_H);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &p,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("copy_rows:").expect("copy_rows");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("ldir"),
+        "issue #689: must select ldir:\n{body}"
+    );
+    let loop_start = body.find("\ncopy_rows_bb").expect("missing row loop label");
+    let loop_end = body
+        .rfind("djnz ")
+        .or_else(|| body.rfind("jr nz,"))
+        .expect("missing row loop backedge");
+    let loop_body = &body[loop_start..loop_end];
+    assert!(
+        !loop_body.contains("0xC000") && !loop_body.contains("0xc000"),
+        "issue #689: row loop must hoist 0xC000 array base out of loop:\n{body}"
+    );
+    assert!(
+        !loop_body.contains("__aun_ram"),
+        "issue #689: row loop must keep cursor and width in registers without __aun_ram spills:\n{body}"
+    );
+    assert!(
+        body.contains("djnz "),
+        "issue #689: outer 1u8..h row loop must count down with djnz:\n{body}"
+    );
+
+    // Execute in Z80 emulator:
+    // Case 1: h=4 (3 row shifts: row1<-row2, row2<-row3, row3<-row4), w=6, d0=80.
+    let run_case = |w: u8, h: u8| -> Vec<u8> {
+        let mut cpu = Z80::new();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for row in 0..6usize {
+            for col in 0..8usize {
+                cpu.ram[0xC000 + row * 80 + col] = ((row + 1) * 0x10 + col) as u8;
+            }
+        }
+        cpu.write8(out.symbols["G_W"], w);
+        cpu.write8(out.symbols["G_H"], h);
+        let mut hal = MockHal::default();
+        cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+        cpu.ram[0xC000..0xC000 + 6 * 80].to_vec()
+    };
+
+    let mem = run_case(6, 4);
+    for col in 0..6usize {
+        assert_eq!(mem[80 + col], (0x30 + col) as u8, "row1 col {col}");
+        assert_eq!(mem[160 + col], (0x40 + col) as u8, "row2 col {col}");
+        assert_eq!(mem[240 + col], (0x50 + col) as u8, "row3 col {col}");
+        assert_eq!(
+            mem[320 + col],
+            (0x50 + col) as u8,
+            "row4 unchanged col {col}"
+        );
+    }
+    // Columns outside w=6 must be untouched.
+    assert_eq!(mem[80 + 6], 0x26);
+    assert_eq!(mem[160 + 6], 0x36);
+
+    // Case 2: h=1 (0 rows) and w=0 (0 width) must leave VRAM untouched.
+    for (w, h) in [(6, 1), (0, 4)] {
+        let mem0 = run_case(w, h);
+        for row in 0..5usize {
+            assert_eq!(
+                mem0[row * 80],
+                ((row + 1) * 0x10) as u8,
+                "w={w} h={h} row={row}"
+            );
+        }
+    }
+}

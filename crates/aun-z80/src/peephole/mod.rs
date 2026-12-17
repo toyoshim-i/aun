@@ -20,6 +20,7 @@ use view::{Operand, OperandValue};
 mod index_copy;
 mod local;
 mod loop_hl;
+mod loop_ldir;
 mod opt_wave;
 mod opt_wave_ext;
 mod pair_copy;
@@ -347,6 +348,7 @@ fn optimize_lines(
     lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);

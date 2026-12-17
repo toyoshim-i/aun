@@ -1,0 +1,765 @@
+//! Outer row-loop optimization around lowered `LDIR` volatile copies (#689).
+//!
+//! When a lowered `LDIR` (`guard -> body -> exit`) sits directly inside an enclosing row loop
+//! whose cursor `d` is stepped by a constant `stride` (`s = d +% stride; ...; d = s`) and every
+//! use of `d` / `s` in the outer loop is `base +% d` and `base +% s` (for a loop-invariant
+//! `AddrGlobal` or `ConstInt` base like `0xC000`):
+//! 1. Bias `d` by `base` once on entry to the outer loop (`dp = d0 +% base`), eliminating the
+//!    per-row `+ base` and duplicate `s` slot / memory-to-memory copy.
+//! 2. When `copy.count` is loop-invariant and the outer loop has no other side effects, hoist
+//!    the `count != 0` guard to the outer preheader edge and collapse `guard + body + exit`
+//!    into a single-block `LDIR` loop.
+
+use aun_ir::cfg::Cfg;
+use aun_ir::loop_opt::VolatileCopy;
+use aun_ir::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, PartialEq, Eq)]
+enum InvBase {
+    Global(u32),
+    Const(i64),
+}
+
+fn match_inv_base(inst: &IrInst) -> Option<InvBase> {
+    match inst {
+        IrInst::AddrGlobal { global, .. } => Some(InvBase::Global(*global)),
+        IrInst::ConstInt { val, .. } => Some(InvBase::Const(*val)),
+        _ => None,
+    }
+}
+
+fn emit_inv_base(base: &InvBase, dst: ValueId, ty: IrType) -> IrInst {
+    match *base {
+        InvBase::Global(global) => IrInst::AddrGlobal { dst, global },
+        InvBase::Const(val) => IrInst::ConstInt { dst, ty, val },
+    }
+}
+
+/// Checks whether `slot` is never loaded on any path reachable from `out_exit` (ignoring
+/// blocks inside `outer_body`).
+fn slot_dead_after(
+    f: &IrFunction,
+    out_exit: BlockId,
+    outer_body: &HashSet<BlockId>,
+    slot: SlotId,
+) -> bool {
+    let mut visited: HashSet<BlockId> = HashSet::new();
+    let mut work = vec![out_exit];
+    while let Some(bid) = work.pop() {
+        if !visited.insert(bid) || outer_body.contains(&bid) {
+            continue;
+        }
+        let Some(bb) = f.blocks.iter().find(|b| b.id == bid) else {
+            continue;
+        };
+        if bb
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::LoadLocal { slot: s, .. } if *s == slot))
+        {
+            return false;
+        }
+        match bb.term {
+            Terminator::Goto(t) => work.push(t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                work.push(then_bb);
+                work.push(else_bb);
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+    true
+}
+
+/// Optimizes a single lowered `VolatileCopy` (`guard -> body(ldir) -> exit`) if it is the sole
+/// body of an enclosing row loop with a constant-stride cursor biased by a fixed array base.
+pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileCopy) -> bool {
+    let cfg = Cfg::build(f);
+    let escaped = f.escaped_locals();
+
+    // Find enclosing natural loop with `latch == copy.exit` and either:
+    // - 3 blocks `{copy.guard, copy.body, copy.exit}` (`header == copy.guard`), or
+    // - 4 blocks `{hdr, copy.guard, copy.body, copy.exit}` where `hdr` has `Goto(copy.guard)`
+    //   and `copy.guard` has `hdr` as its sole predecessor.
+    let outer_loop = cfg.natural_loops().iter().find_map(|lp| {
+        if lp.latch != copy.exit {
+            return None;
+        }
+        if lp.header == copy.guard && lp.body.len() == 3 {
+            let expected: HashSet<BlockId> =
+                [copy.guard, copy.body, copy.exit].into_iter().collect();
+            if lp.body.iter().all(|b| expected.contains(b)) {
+                return Some((copy.guard, None, expected));
+            }
+        }
+        if lp.header != copy.guard && lp.body.len() == 4 {
+            let hdr_bb = f.blocks.iter().find(|b| b.id == lp.header)?;
+            if matches!(hdr_bb.term, Terminator::Goto(t) if t == copy.guard)
+                && cfg.preds(copy.guard) == [lp.header]
+            {
+                let expected: HashSet<BlockId> = [lp.header, copy.guard, copy.body, copy.exit]
+                    .into_iter()
+                    .collect();
+                if lp.body.iter().all(|b| expected.contains(b)) {
+                    return Some((lp.header, Some(lp.header), expected));
+                }
+            }
+        }
+        None
+    });
+    let Some((outer_hdr, extra_hdr_opt, outer_body)) = outer_loop else {
+        return false;
+    };
+
+    // Require single outside predecessor `pre_id` of `outer_hdr`.
+    let outside_preds: Vec<BlockId> = cfg
+        .preds(outer_hdr)
+        .iter()
+        .copied()
+        .filter(|p| !outer_body.contains(p))
+        .collect();
+    if outside_preds.len() != 1 {
+        return false;
+    }
+    let pre_id = outside_preds[0];
+
+    let outer_hdr_idx = f.blocks.iter().position(|b| b.id == outer_hdr).unwrap();
+    let guard_idx = f.blocks.iter().position(|b| b.id == copy.guard).unwrap();
+    let body_idx = f.blocks.iter().position(|b| b.id == copy.body).unwrap();
+    let exit_idx = f.blocks.iter().position(|b| b.id == copy.exit).unwrap();
+    let pre_idx = f.blocks.iter().position(|b| b.id == pre_id).unwrap();
+
+    // `copy.exit` must terminate with `Branch { cond, then_bb: outer_hdr, else_bb: out_exit }`.
+    let Terminator::Branch {
+        cond: outer_cond,
+        then_bb: exit_then,
+        else_bb: out_exit,
+    } = f.blocks[exit_idx].term
+    else {
+        return false;
+    };
+    if exit_then != outer_hdr || outer_body.contains(&out_exit) {
+        return false;
+    }
+
+    // `copy.guard` must branch on `count != 0` to `copy.body` / `copy.exit`.
+    let Terminator::Branch {
+        cond: guard_cond,
+        then_bb: g_then,
+        else_bb: g_else,
+    } = f.blocks[guard_idx].term
+    else {
+        return false;
+    };
+    if g_then != copy.body || g_else != copy.exit {
+        return false;
+    }
+
+    // Determine the loop-invariant count slot `eff_count_slot`: either `copy.count` itself (never
+    // stored in `outer_body`), or `w_slot` when `copy.guard` copies `copy.count = LoadLocal(w_slot)`
+    // (e.g. `let n: u16 = w as u16;` inside the outer loop, #689).
+    let mut defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                defs.insert(d, inst.clone());
+            }
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+        }
+    }
+    let unwrap_cast = |mut v: ValueId| -> ValueId {
+        while let Some(IrInst::Cast { val, .. }) = defs.get(&v) {
+            v = *val;
+        }
+        v
+    };
+    let slot_invariant_in_outer = |sl: SlotId| -> bool {
+        !escaped[sl as usize]
+            && outer_body.iter().all(|&bid| {
+                let bb = f.blocks.iter().find(|b| b.id == bid).unwrap();
+                !bb.insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == sl))
+            })
+    };
+    // Combined straight-line instructions executed before the `ldir` guard in each outer iteration.
+    let mut pre_ldir_insts: Vec<IrInst> = Vec::new();
+    if let Some(eh) = extra_hdr_opt {
+        let eh_idx = f.blocks.iter().position(|b| b.id == eh).unwrap();
+        pre_ldir_insts.extend(f.blocks[eh_idx].insts.iter().cloned());
+    }
+    pre_ldir_insts.extend(f.blocks[guard_idx].insts.iter().cloned());
+
+    let mut count_copy_slots: Vec<SlotId> = Vec::new();
+    let mut cur_cnt = copy.count;
+    for _ in 0..4 {
+        if slot_invariant_in_outer(cur_cnt) {
+            break;
+        }
+        if escaped[cur_cnt as usize] {
+            return false;
+        }
+        let other_store = [copy.body, copy.exit].iter().any(|&bid| {
+            let bb = f.blocks.iter().find(|b| b.id == bid).unwrap();
+            bb.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == cur_cnt))
+        });
+        if other_store {
+            return false;
+        }
+        let g_stores: Vec<ValueId> = pre_ldir_insts
+            .iter()
+            .filter_map(|i| match i {
+                IrInst::StoreLocal { slot, val, .. } if *slot == cur_cnt => Some(*val),
+                _ => None,
+            })
+            .collect();
+        if g_stores.len() != 1 {
+            return false;
+        }
+        let Some(IrInst::LoadLocal { slot: w_slot, .. }) = defs.get(&unwrap_cast(g_stores[0]))
+        else {
+            return false;
+        };
+        count_copy_slots.push(cur_cnt);
+        cur_cnt = *w_slot;
+    }
+    if !slot_invariant_in_outer(cur_cnt) {
+        return false;
+    }
+    let eff_count_slot = cur_cnt;
+
+    // Verify `guard_cond` is `LoadLocal(copy.count | count_copy_slots | eff_count_slot) != 0`.
+    let is_count_val = |v: ValueId| -> bool {
+        let u = unwrap_cast(v);
+        matches!(defs.get(&u), Some(IrInst::LoadLocal { slot, .. }) if *slot == copy.count || *slot == eff_count_slot || count_copy_slots.contains(slot))
+    };
+    let guard_cond_ok = match defs.get(&guard_cond) {
+        Some(IrInst::BinOp {
+            op: IrBinOp::Ne,
+            lhs,
+            rhs,
+            ..
+        }) => {
+            (is_count_val(*lhs) && consts.get(rhs) == Some(&0))
+                || (is_count_val(*rhs) && consts.get(lhs) == Some(&0))
+        }
+        _ => false,
+    };
+    if !guard_cond_ok {
+        return false;
+    }
+
+    // Locate `StoreLocal(copy.dst, dst_v)` and `StoreLocal(copy.src, src_v)` in `pre_ldir_insts`.
+    let g_insts = pre_ldir_insts.as_slice();
+    let Some(dst_v) = g_insts.iter().rev().find_map(|i| {
+        matches!(i, IrInst::StoreLocal { slot, .. } if *slot == copy.dst).then(|| match i {
+            IrInst::StoreLocal { val, .. } => *val,
+            _ => unreachable!(),
+        })
+    }) else {
+        return false;
+    };
+    let Some(src_v) = g_insts.iter().rev().find_map(|i| {
+        matches!(i, IrInst::StoreLocal { slot, .. } if *slot == copy.src).then(|| match i {
+            IrInst::StoreLocal { val, .. } => *val,
+            _ => unreachable!(),
+        })
+    }) else {
+        return false;
+    };
+
+    // Match `dst_v = base +% LoadLocal(d_slot)` or `IndexAddr(base, LoadLocal(d_slot), 1)`.
+    let match_base_plus_slot = |v: ValueId| -> Option<(InvBase, SlotId)> {
+        match defs.get(&unwrap_cast(v))? {
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size: 1,
+                ..
+            } => {
+                let b = match_inv_base(defs.get(&unwrap_cast(*base))?)?;
+                let IrInst::LoadLocal { slot, .. } = defs.get(&unwrap_cast(*index))? else {
+                    return None;
+                };
+                Some((b, *slot))
+            }
+            IrInst::BinOp {
+                op: IrBinOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Some(b) = defs.get(&unwrap_cast(*lhs)).and_then(match_inv_base)
+                    && let Some(IrInst::LoadLocal { slot, .. }) = defs.get(&unwrap_cast(*rhs))
+                {
+                    Some((b, *slot))
+                } else if let Some(b) = defs.get(&unwrap_cast(*rhs)).and_then(match_inv_base)
+                    && let Some(IrInst::LoadLocal { slot, .. }) = defs.get(&unwrap_cast(*lhs))
+                {
+                    Some((b, *slot))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let Some((inv_base, d_slot)) = match_base_plus_slot(dst_v) else {
+        return false;
+    };
+    if escaped[d_slot as usize]
+        || d_slot == copy.dst
+        || d_slot == copy.src
+        || d_slot == copy.count
+        || f.locals[d_slot as usize].ty != IrType::Int(IntType::U16)
+        || !slot_dead_after(f, out_exit, &outer_body, d_slot)
+    {
+        return false;
+    }
+
+    // Match `src_v` as `dst_v +% stride` (or `base +% (d_slot +% stride)`).
+    let match_add_const = |v: ValueId, target: ValueId| -> Option<i64> {
+        match defs.get(&unwrap_cast(v))? {
+            IrInst::BinOp {
+                op: IrBinOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if unwrap_cast(*lhs) == unwrap_cast(target) {
+                    consts.get(rhs).copied()
+                } else if unwrap_cast(*rhs) == unwrap_cast(target) {
+                    consts.get(lhs).copied()
+                } else {
+                    None
+                }
+            }
+            IrInst::FieldAddr {
+                base, byte_offset, ..
+            } if unwrap_cast(*base) == unwrap_cast(target) => Some(i64::from(*byte_offset)),
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size: 1,
+                ..
+            } if unwrap_cast(*base) == unwrap_cast(target) => consts.get(index).copied(),
+            _ => None,
+        }
+    };
+
+    let stride = if let Some(k) = match_add_const(src_v, dst_v) {
+        k
+    } else if let Some((b2, s_load)) = match_base_plus_slot(src_v)
+        && b2 == inv_base
+    {
+        // `s_load` must be stored in `guard` as `d_slot +% k`.
+        let Some(s_val) = g_insts.iter().rev().find_map(|i| {
+            matches!(i, IrInst::StoreLocal { slot, .. } if *slot == s_load).then(|| match i {
+                IrInst::StoreLocal { val, .. } => *val,
+                _ => unreachable!(),
+            })
+        }) else {
+            return false;
+        };
+        let Some(IrInst::BinOp {
+            op: IrBinOp::Add,
+            lhs,
+            rhs,
+            ..
+        }) = defs.get(&unwrap_cast(s_val))
+        else {
+            return false;
+        };
+        if matches!(defs.get(&unwrap_cast(*lhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot || *slot == s_load)
+            && let Some(&k) = consts.get(rhs)
+        {
+            k
+        } else if matches!(defs.get(&unwrap_cast(*rhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot || *slot == s_load)
+            && let Some(&k) = consts.get(lhs)
+        {
+            k
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    if stride == 0 {
+        return false;
+    }
+
+    // Verify how `d_slot` is updated in `outer` (either directly `d = d +% stride`, or via
+    // `s_slot`: `s_slot = (s_slot | d_slot) +% stride` in `guard` and `d_slot = s_slot` in `exit`).
+    let e_insts = &f.blocks[exit_idx].insts;
+    let mut s_slot_opt: Option<SlotId> = None;
+    let mut d_update_ok = false;
+
+    // Check `StoreLocal(d_slot, val)` in `exit`.
+    if let Some(d_new) = e_insts.iter().rev().find_map(|i| {
+        matches!(i, IrInst::StoreLocal { slot, .. } if *slot == d_slot).then(|| match i {
+            IrInst::StoreLocal { val, .. } => *val,
+            _ => unreachable!(),
+        })
+    }) {
+        if let Some(IrInst::LoadLocal { slot: s_slot, .. }) = defs.get(&unwrap_cast(d_new))
+            && *s_slot != d_slot
+            && !escaped[*s_slot as usize]
+            && slot_dead_after(f, out_exit, &outer_body, *s_slot)
+        {
+            let s_slot = *s_slot;
+            // Verify `s_slot` is updated in `guard` as `(d_slot | s_slot) +% stride`.
+            let s_step_ok = g_insts.iter().any(|i| {
+                let IrInst::StoreLocal { slot, val, .. } = i else {
+                    return false;
+                };
+                if *slot != s_slot {
+                    return false;
+                }
+                let Some(IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                }) = defs.get(&unwrap_cast(*val))
+                else {
+                    return false;
+                };
+                let (base_op, c_op) = if consts.get(rhs) == Some(&stride) {
+                    (*lhs, *rhs)
+                } else if consts.get(lhs) == Some(&stride) {
+                    (*rhs, *lhs)
+                } else {
+                    return false;
+                };
+                let _ = c_op;
+                match defs.get(&unwrap_cast(base_op)) {
+                    Some(IrInst::LoadLocal { slot: bs, .. }) if *bs == d_slot => true,
+                    Some(IrInst::LoadLocal { slot: bs, .. }) if *bs == s_slot => {
+                        // Also verify `d_slot` was initialized in `pre` to `s_slot` (e.g. param 0
+                        // copied to `d_slot`) or both were initialized to the same value.
+                        let pre_init = |sl: SlotId| -> Option<ValueId> {
+                            f.blocks[pre_idx].insts.iter().rev().find_map(|pi| {
+                                matches!(pi, IrInst::StoreLocal { slot, .. } if *slot == sl).then(
+                                    || match pi {
+                                        IrInst::StoreLocal { val, .. } => *val,
+                                        _ => unreachable!(),
+                                    },
+                                )
+                            })
+                        };
+                        let d_init = pre_init(d_slot);
+                        let s_init = pre_init(s_slot);
+                        (s_init.is_some() && s_init == d_init)
+                            || d_init.is_some_and(|dv| {
+                                matches!(defs.get(&unwrap_cast(dv)), Some(IrInst::LoadLocal { slot, .. }) if *slot == s_slot)
+                            })
+                    }
+                    _ => false,
+                }
+            });
+            if s_step_ok {
+                s_slot_opt = Some(s_slot);
+                d_update_ok = true;
+            }
+        } else if let Some(IrInst::BinOp {
+            op: IrBinOp::Add,
+            lhs,
+            rhs,
+            ..
+        }) = defs.get(&unwrap_cast(d_new))
+        {
+            let is_d_plus_stride = (matches!(defs.get(&unwrap_cast(*lhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot)
+                && consts.get(rhs) == Some(&stride))
+                || (matches!(defs.get(&unwrap_cast(*rhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot)
+                    && consts.get(lhs) == Some(&stride));
+            d_update_ok = is_d_plus_stride;
+        }
+    }
+    if !d_update_ok {
+        return false;
+    }
+
+    // Ensure `guard` and `exit` have NO side effects other than stores to `d_slot`, `s_slot_opt`,
+    // `copy.dst`, `copy.src`, and the outer loop counter slot(s) in `exit` (which must be dead
+    // outside `outer_body`).
+    let mut allowed_guard_stores: HashSet<SlotId> = [copy.dst, copy.src].into_iter().collect();
+    allowed_guard_stores.extend(count_copy_slots.iter().copied());
+    if let Some(ss) = s_slot_opt {
+        allowed_guard_stores.insert(ss);
+    }
+    for inst in g_insts {
+        match inst {
+            IrInst::StoreLocal { slot, .. } if allowed_guard_stores.contains(slot) => {}
+            IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. }
+            | IrInst::AddrGlobal { .. }
+            | IrInst::LoadLocal { .. }
+            | IrInst::BinOp { .. }
+            | IrInst::UnOp { .. }
+            | IrInst::Cast { .. }
+            | IrInst::FieldAddr { .. }
+            | IrInst::IndexAddr { .. } => {}
+            _ => return false,
+        }
+    }
+
+    let mut exit_counter_insts: Vec<IrInst> = Vec::new();
+    for inst in e_insts {
+        match inst {
+            IrInst::StoreLocal { slot, .. } if *slot == d_slot => {
+                // Dropped: replaced by `StoreLocal(d_slot, src)` in the merged loop body.
+            }
+            IrInst::StoreLocal { slot, .. } => {
+                if escaped[*slot as usize] || !slot_dead_after(f, out_exit, &outer_body, *slot) {
+                    return false;
+                }
+                exit_counter_insts.push(inst.clone());
+            }
+            IrInst::LoadLocal { slot, .. } if Some(*slot) == s_slot_opt => {
+                // Only fed `StoreLocal(d_slot, ...)`.
+            }
+            IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. }
+            | IrInst::LoadLocal { .. }
+            | IrInst::BinOp { .. }
+            | IrInst::UnOp { .. }
+            | IrInst::Cast { .. } => {
+                exit_counter_insts.push(inst.clone());
+            }
+            _ => return false,
+        }
+    }
+    // Verify `exit_counter_insts` still defines `outer_cond` and does not reference `d_slot`/`s_slot`.
+    if !exit_counter_insts
+        .iter()
+        .any(|i| i.dst() == Some(outer_cond))
+    {
+        return false;
+    }
+    if exit_counter_insts.iter().any(|i| {
+        matches!(i, IrInst::LoadLocal { slot, .. } if *slot == d_slot || Some(*slot) == s_slot_opt)
+    }) {
+        return false;
+    }
+
+    // Perform the transformation!
+    let mut next_val = f.next_val;
+    let mut alloc = || {
+        let v = next_val;
+        next_val += 1;
+        v
+    };
+    let word = IrType::Int(IntType::U16);
+    let u8_ty = IrType::Int(IntType::U8);
+    let count_ty = f.locals[eff_count_slot as usize].ty.clone();
+
+    let next_bb_id = f.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+    let pre_count_bb = next_bb_id;
+    let pre_bias_bb = next_bb_id + 1;
+
+    // 1. Redirect `pre -> outer_hdr` to `pre -> pre_count_bb`.
+    match &mut f.blocks[pre_idx].term {
+        Terminator::Goto(t) if *t == outer_hdr => *t = pre_count_bb,
+        Terminator::Branch {
+            then_bb, else_bb, ..
+        } => {
+            if *then_bb == outer_hdr {
+                *then_bb = pre_count_bb;
+            }
+            if *else_bb == outer_hdr {
+                *else_bb = pre_count_bb;
+            }
+        }
+        _ => return false,
+    }
+
+    // 2. Build `pre_count_bb`: `if count != 0 { goto pre_bias_bb } else { goto out_exit }`.
+    let pc_cnt = alloc();
+    let pc_zero = alloc();
+    let pc_nz = alloc();
+    let pre_count_block = BasicBlock {
+        id: pre_count_bb,
+        insts: vec![
+            IrInst::LoadLocal {
+                dst: pc_cnt,
+                slot: eff_count_slot,
+                ty: count_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: pc_zero,
+                ty: count_ty.clone(),
+                val: 0,
+            },
+            IrInst::BinOp {
+                dst: pc_nz,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: count_ty.clone(),
+                lhs: pc_cnt,
+                rhs: pc_zero,
+                site_id: 0,
+            },
+        ],
+        term: Terminator::Branch {
+            cond: pc_nz,
+            then_bb: pre_bias_bb,
+            else_bb: out_exit,
+        },
+    };
+
+    // 3. Build `pre_bias_bb`: `dp = d_slot +% base; StoreLocal(d_slot, dp); Goto(copy.guard)`.
+    let pb_d = alloc();
+    let pb_base = alloc();
+    let pb_dp = alloc();
+    let pre_bias_block = BasicBlock {
+        id: pre_bias_bb,
+        insts: vec![
+            IrInst::LoadLocal {
+                dst: pb_d,
+                slot: d_slot,
+                ty: word.clone(),
+            },
+            emit_inv_base(&inv_base, pb_base, word.clone()),
+            IrInst::BinOp {
+                dst: pb_dp,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: word.clone(),
+                lhs: pb_d,
+                rhs: pb_base,
+                site_id: 0,
+            },
+            IrInst::StoreLocal {
+                slot: d_slot,
+                val: pb_dp,
+                ty: word.clone(),
+            },
+        ],
+        term: Terminator::Goto(outer_hdr),
+    };
+
+    // 4. Build merged single-block loop body in `copy.guard`.
+    let lp_dst = alloc();
+    let lp_stride = alloc();
+    let lp_src = alloc();
+    let mut merged_insts = vec![
+        IrInst::LoadLocal {
+            dst: lp_dst,
+            slot: d_slot,
+            ty: word.clone(),
+        },
+        IrInst::ConstInt {
+            dst: lp_stride,
+            ty: word.clone(),
+            val: stride,
+        },
+        IrInst::BinOp {
+            dst: lp_src,
+            op: IrBinOp::Add,
+            mode: ArithMode::Wrapping,
+            ty: word.clone(),
+            lhs: lp_dst,
+            rhs: lp_stride,
+            site_id: 0,
+        },
+        IrInst::StoreLocal {
+            slot: d_slot,
+            val: lp_src,
+            ty: word.clone(),
+        },
+    ];
+    let mut inputs = vec![
+        ("de".to_string(), lp_dst, word.clone()),
+        ("hl".to_string(), lp_src, word.clone()),
+    ];
+    if count_ty == u8_ty {
+        let c_val = alloc();
+        let z_val = alloc();
+        merged_insts.push(IrInst::LoadLocal {
+            dst: c_val,
+            slot: eff_count_slot,
+            ty: u8_ty.clone(),
+        });
+        merged_insts.push(IrInst::ConstInt {
+            dst: z_val,
+            ty: u8_ty.clone(),
+            val: 0,
+        });
+        inputs.push(("c".to_string(), c_val, u8_ty.clone()));
+        inputs.push(("b".to_string(), z_val, u8_ty));
+    } else {
+        let mut c_val = alloc();
+        merged_insts.push(IrInst::LoadLocal {
+            dst: c_val,
+            slot: eff_count_slot,
+            ty: count_ty.clone(),
+        });
+        if count_ty != word {
+            let widened = alloc();
+            merged_insts.push(IrInst::Cast {
+                dst: widened,
+                val: c_val,
+                from_ty: count_ty,
+                to_ty: word.clone(),
+            });
+            c_val = widened;
+        }
+        inputs.push(("bc".to_string(), c_val, word));
+    }
+    merged_insts.push(IrInst::InlineAsm {
+        template: "ldir".into(),
+        inputs,
+        outputs: vec![],
+        dst: None,
+        clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
+    });
+    merged_insts.extend(exit_counter_insts);
+
+    f.blocks[outer_hdr_idx].insts = merged_insts;
+    f.blocks[outer_hdr_idx].term = Terminator::Branch {
+        cond: outer_cond,
+        then_bb: outer_hdr,
+        else_bb: out_exit,
+    };
+    f.next_val = next_val;
+
+    // Insert preheader blocks right before `outer_hdr` and drop unreachable blocks.
+    f.blocks.insert(outer_hdr_idx, pre_bias_block);
+    f.blocks.insert(outer_hdr_idx, pre_count_block);
+    let mut drop_ids: HashSet<BlockId> = [copy.body, copy.exit].into_iter().collect();
+    if extra_hdr_opt.is_some() {
+        drop_ids.insert(copy.guard);
+    }
+    f.blocks.retain(|b| !drop_ids.contains(&b.id));
+    let _ = body_idx;
+
+    // Drop any dead stores to `s_slot_opt`, `copy.dst`, `copy.src` if they are no longer read.
+    for dead_slot in [Some(copy.dst), Some(copy.src), s_slot_opt]
+        .into_iter()
+        .flatten()
+    {
+        let still_read = f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == dead_slot))
+        });
+        if !still_read {
+            for b in &mut f.blocks {
+                b.insts.retain(
+                    |i| !matches!(i, IrInst::StoreLocal { slot, .. } if *slot == dead_slot),
+                );
+            }
+        }
+    }
+
+    true
+}

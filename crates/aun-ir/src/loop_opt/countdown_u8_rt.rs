@@ -214,7 +214,8 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         if !ok || iv_loads_in_latch == 0 {
             continue;
         }
-        // Verify guard checks `(0 | LoadLocal(iv_slot)) < LoadLocal(bound_slot)` with `iv_slot = 0`.
+        // Verify guard checks `(K | LoadLocal(iv_slot)) < LoadLocal(bound_slot)` with
+        // constant `iv_slot = K` (`0 <= K < 255`).
         let g_insts = &func.blocks[guard_idx].insts;
         let Some(g_cmp_i) = g_insts.iter().rposition(|i| i.dst() == Some(g_cond)) else {
             continue;
@@ -237,31 +238,45 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         let g_lhs_load = g_insts[..g_cmp_i].iter().rposition(|i| {
             matches!(i, IrInst::LoadLocal { dst, slot, .. } if *dst == g_lhs && *slot == iv_slot)
         });
-        if !g_rhs_ok || (g_lhs_load.is_none() && consts.get(&g_lhs) != Some(&0)) {
+        let g_lhs_const = consts
+            .get(&g_lhs)
+            .copied()
+            .filter(|&v| (0..255).contains(&v));
+        if !g_rhs_ok || (g_lhs_load.is_none() && g_lhs_const.is_none()) {
             continue;
         }
-        let init_loc = if let Some(si) = g_insts[..g_lhs_load.unwrap_or(g_cmp_i)]
-            .iter()
-            .rposition(|i| {
-                matches!(i, IrInst::StoreLocal { slot, val, .. } if *slot == iv_slot && consts.get(val) == Some(&0))
-            }) {
-            Some((guard_idx, si))
+        let find_init = |insts: &[IrInst]| -> Option<(usize, i64)> {
+            insts.iter().enumerate().rev().find_map(|(si, i)| {
+                let IrInst::StoreLocal { slot, val, .. } = i else {
+                    return None;
+                };
+                if *slot != iv_slot {
+                    return None;
+                }
+                let k = consts
+                    .get(val)
+                    .copied()
+                    .filter(|&v| (0..255).contains(&v))?;
+                if g_lhs_load.is_none() && g_lhs_const != Some(k) {
+                    return None;
+                }
+                Some((si, k))
+            })
+        };
+        let init_loc = if let Some((si, k)) = find_init(&g_insts[..g_lhs_load.unwrap_or(g_cmp_i)]) {
+            Some((guard_idx, si, k))
         } else if cfg.preds(guard_id).len() == 1 {
             let pre_id = cfg.preds(guard_id)[0];
             bb_idx.get(&pre_id).and_then(|&pi| {
                 matches!(func.blocks[pi].term, Terminator::Goto(t) if t == guard_id)
-                    .then(|| {
-                        func.blocks[pi].insts.iter().rposition(|i| {
-                            matches!(i, IrInst::StoreLocal { slot, val, .. } if *slot == iv_slot && consts.get(val) == Some(&0))
-                        })
-                    })
+                    .then(|| find_init(&func.blocks[pi].insts))
                     .flatten()
-                    .map(|si| (pi, si))
+                    .map(|(si, k)| (pi, si, k))
             })
         } else {
             None
         };
-        let Some((init_bi, init_ii)) = init_loc else {
+        let Some((init_bi, init_ii, init_val)) = init_loc else {
             continue;
         };
         // Ensure `cur_v`, `next_v`, `l_lhs`, `l_cond` have no unexpected external uses.
@@ -301,45 +316,83 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             func.blocks[init_bi].insts.remove(init_ii);
         }
         let g_b = alloc();
-        let g_z = alloc();
-        let g_nz = alloc();
         let g_bb = &mut func.blocks[guard_idx];
-        let mut new_g = Vec::with_capacity(g_bb.insts.len() + 2);
+        let mut new_g = Vec::with_capacity(g_bb.insts.len() + 5);
         for (ii, inst) in g_bb.insts.drain(..).enumerate() {
             if (init_bi == guard_idx && ii == init_ii) || ii == g_cmp_i {
                 continue;
             }
             new_g.push(inst);
         }
-        new_g.extend([
-            IrInst::LoadLocal {
-                dst: g_b,
-                slot: bound_slot,
-                ty: u8_ty.clone(),
-            },
-            IrInst::StoreLocal {
-                slot: iv_slot,
-                val: g_b,
-                ty: u8_ty.clone(),
-            },
-            IrInst::ConstInt {
-                dst: g_z,
-                ty: u8_ty.clone(),
-                val: 0,
-            },
-            IrInst::BinOp {
-                dst: g_nz,
-                op: IrBinOp::Ne,
-                mode: ArithMode::Wrapping,
-                ty: u8_ty.clone(),
-                lhs: g_b,
-                rhs: g_z,
-                site_id: 0,
-            },
-        ]);
+        new_g.push(IrInst::LoadLocal {
+            dst: g_b,
+            slot: bound_slot,
+            ty: u8_ty.clone(),
+        });
+        let g_cond_new = if init_val == 0 {
+            let g_z = alloc();
+            let g_nz = alloc();
+            new_g.extend([
+                IrInst::StoreLocal {
+                    slot: iv_slot,
+                    val: g_b,
+                    ty: u8_ty.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: g_z,
+                    ty: u8_ty.clone(),
+                    val: 0,
+                },
+                IrInst::BinOp {
+                    dst: g_nz,
+                    op: IrBinOp::Ne,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: g_b,
+                    rhs: g_z,
+                    site_id: 0,
+                },
+            ]);
+            g_nz
+        } else {
+            let g_k = alloc();
+            let g_rem = alloc();
+            let g_gt = alloc();
+            new_g.extend([
+                IrInst::ConstInt {
+                    dst: g_k,
+                    ty: u8_ty.clone(),
+                    val: init_val,
+                },
+                IrInst::BinOp {
+                    dst: g_rem,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: g_b,
+                    rhs: g_k,
+                    site_id: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: iv_slot,
+                    val: g_rem,
+                    ty: u8_ty.clone(),
+                },
+                IrInst::BinOp {
+                    dst: g_gt,
+                    op: IrBinOp::Lt,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: g_k,
+                    rhs: g_b,
+                    site_id: 0,
+                },
+            ]);
+            g_gt
+        };
         g_bb.insts = new_g;
         g_bb.term = Terminator::Branch {
-            cond: g_nz,
+            cond: g_cond_new,
             then_bb: header,
             else_bb,
         };

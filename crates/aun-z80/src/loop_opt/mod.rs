@@ -4,6 +4,7 @@
 //! Z80-specific MIR passes (IX displacement coalescing, div/rem colocation, Z80 regalloc slot
 //! promotion, and cross-block rematerialization).
 
+mod nested_ldir;
 #[cfg(test)]
 mod tests;
 
@@ -195,6 +196,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     }
                 }
             }
+            nested_ldir::optimize_nested_ldir_row_loop(f, &copy);
         }
     }
 }
