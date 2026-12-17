@@ -78,18 +78,21 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         if g_then != header || g_else != else_bb {
             continue;
         }
-        // Leave single-block volatile memory loops intact so backend `volatile_copy`
-        // can lower them directly to Z80 `LDIR` (#666, #678, #679, #680).
-        if body.len() == 1
-            && func.blocks[latch_idx].insts.iter().any(|i| {
-                matches!(
-                    i,
-                    IrInst::LoadPtr { volatile: true, .. }
-                        | IrInst::StorePtr { volatile: true, .. }
-                )
-            })
-        {
-            continue;
+        // Leave single-block volatile-copy loops (both a volatile load and a volatile store)
+        // intact so backend `volatile_copy` can lower them directly to Z80 `LDIR`
+        // (#666, #678, #679, #680), while allowing non-copy loops with volatile stores (#695)
+        // to rotate into runtime `u8` countdowns.
+        if body.len() == 1 {
+            let insts = &func.blocks[latch_idx].insts;
+            let has_vol_load = insts
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadPtr { volatile: true, .. }));
+            let has_vol_store = insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StorePtr { volatile: true, .. }));
+            if has_vol_load && has_vol_store {
+                continue;
+            }
         }
         let escaped = func.escaped_locals();
         let mut consts: HashMap<ValueId, i64> = HashMap::new();

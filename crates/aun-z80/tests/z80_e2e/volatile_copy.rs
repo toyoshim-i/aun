@@ -577,3 +577,86 @@ fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
         }
     }
 }
+
+#[test]
+fn issue695_volatile_store_loop_keeps_runtime_u8_countdown() {
+    let src = r#"
+#[export_name = "_g_level"]
+static mut G_LEVEL: u8 = 0u8;
+
+target demo : z80 {
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => {
+                io_out(0x5F, 0x00);
+                io_out(0xE4, _g_level);
+            }
+            VramAlu => { io_out(0x35, 0x80); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable  => asm!("ei");
+    }
+}
+
+#[space(VramAlu)] volatile static mut GA: [u8; 16000] @ 0xC000;
+static mut BUF: [u8; 256] = [0u8; 256];
+const ROWS: [u8; 5] = [10u8, 8u8, 6u8, 5u8, 4u8];
+const SKIP: [u8; 5] = [3u8, 6u8, 12u8, 15u8, 0u8];
+const CLR: [u8; 5] = [0u8, 1u8, 6u8, 4u8, 7u8];
+
+#[inline(never)]
+pub fn orb(col: u8, y: u8) {
+    let y16: u16 = y as u16;
+    let mut gv_base: u16 = (((y16 << 2u16) +% y16) << 4u16) +% (col as u16);
+    let mut src: u8 = 0u8;
+    with bank(VramAlu) {
+        for li in 0u8..5u8 {
+            io_out(0x34u8, CLR[li]);
+            let mut gv: u16 = gv_base;
+            let rows: u8 = ROWS[li];
+            for _r in 0u8..rows {
+                GA[gv] = BUF[src];
+                GA[gv +% 1u16] = BUF[src +% 1u8];
+                GA[gv +% 2u16] = BUF[src +% 2u8];
+                src = src +% 3u8;
+                gv = gv +% 80u16;
+            }
+            src = src +% SKIP[li];
+            if li == 0u8 {
+                gv_base = gv_base +% 80u16;
+            }
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    orb(io_in(0x10u8), io_in(0x11u8));
+}
+"#;
+    let p = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &p,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("orb:").expect("orb");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("dec b") || body.contains("djnz "),
+        "issue #695: inner volatile-store loop must count down in B (dec b / djnz) without reloading bound from __aun_ram:\n{body}"
+    );
+}
