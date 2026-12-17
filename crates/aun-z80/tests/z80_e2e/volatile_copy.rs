@@ -323,3 +323,121 @@ fn issue678_volatile_copy_ldir_keeps_args_in_regs_and_matches_indexed() {
         assert_eq!(cpu.ram[base + 8], 0);
     }
 }
+
+#[test]
+fn issue679_typed_volatile_array_copy_lowers_to_ldir_and_nonvolatile_walks_ptr() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+        static mut G_COL: u8 = 3u8;
+        static mut G_W: u8 = 8u8;
+        static mut PAT: [u8; 8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8];
+
+        target demo : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramAlu @ 0xC000..0xFFFF requires di;
+                bank VramB @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0xF1, _g_level); }
+                    VramAlu => { io_out(0xF1, 0x80); }
+                    VramB => { io_out(0xF1, 0x40); }
+                }
+            }
+        }
+
+        #[space(VramAlu)]
+        volatile static mut GVRAM: [u8; 16000] @ 0xC000;
+
+        #[space(VramB)]
+        static mut PLANE_B: [u8; 16000] @ 0xC000;
+
+        #[inline(never)]
+        pub fn row_copy(d: u16, s: u16, w: u8) {
+            with bank(VramAlu) {
+                for i in 0u8..w {
+                    GVRAM[d +% (i as u16)] = GVRAM[s +% (i as u16)];
+                }
+            }
+        }
+
+        #[inline(never)]
+        pub fn blit_masked(d: u16, w: u8, mask: u8) {
+            with bank(VramB) {
+                for i in 0u8..w {
+                    let cur: u8 = PLANE_B[d +% (i as u16)];
+                    PLANE_B[d +% (i as u16)] = (cur & mask) | PAT[i];
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            row_copy(G_COL as u16, 80u16 +% (G_COL as u16), G_W);
+            blit_masked(G_COL as u16, G_W, 0x0Fu8);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &p,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+
+    // 1. Volatile typed array copy `row_copy` must select `ldir`.
+    let rc_start = asm.find("row_copy:").expect("row_copy");
+    let rc_end = asm[rc_start..]
+        .find("\nblit_masked:")
+        .map_or(asm.len(), |o| rc_start + o);
+    let rc_body = &asm[rc_start..rc_end];
+    assert!(
+        rc_body.contains("ldir"),
+        "issue #679: typed volatile GVRAM[d+i] = GVRAM[s+i] must select ldir:\n{rc_body}"
+    );
+
+    // 2. Non-volatile fixed-address array `blit_masked` must strength-reduce `d + i + 0xC000`
+    //    out of the loop body (no `0xC000` inside the inner loop).
+    let bm_start = asm.find("blit_masked:").expect("blit_masked");
+    let bm_end = asm[bm_start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| bm_start + o);
+    let bm_body = &asm[bm_start..bm_end];
+    let loop_start = bm_body.find("blit_masked_bb").expect("blit_masked loop");
+    let loop_body = &bm_body[loop_start..];
+    assert!(
+        !loop_body.contains("0xC000") && !loop_body.contains("0xc000"),
+        "issue #679: non-volatile PLANE_B[d+i] must hoist 0xC000+d out of the loop:\n{bm_body}"
+    );
+
+    // 3. Execute in Z80 emulator to verify both `row_copy` and `blit_masked`.
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.write8(out.symbols["G_COL"], 3);
+    cpu.write8(out.symbols["G_W"], 8);
+    for i in 0..8usize {
+        cpu.ram[out.symbols["PAT"] as usize + i] = ((i + 1) * 0x10) as u8;
+        cpu.ram[0xC000 + 80 + 3 + i] = (0xA0 + i) as u8;
+    }
+    let mut hal = MockHal::default();
+    cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+    for i in 0..8usize {
+        // row_copy copied 0xA0+i to C003+i, then blit_masked did (cur & 0x0F) | ((i+1)*0x10).
+        let expected = ((0xA0 + i) & 0x0F) | ((i + 1) * 0x10);
+        assert_eq!(
+            cpu.ram[0xC000 + 3 + i],
+            expected as u8,
+            "offset {i}:\n{rc_body}\n{bm_body}"
+        );
+    }
+}

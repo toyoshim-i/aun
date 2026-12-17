@@ -97,11 +97,40 @@ These patterns let the optimizer produce code close to hand-written assembly. Ta
 
 ### 3.2 Z80 volatile byte copies
 
-For a forward transfer, use local 16-bit addresses and a runtime unsigned
-count. The Z80 release backend can select `ldir` for a guarded loop with
-one volatile read followed by a write of the same byte.
+Prefer a fixed-address typed `volatile static mut` array and safe indexed
+element copies for forward transfers (for example, PC-88 ALU VRAM copies).
+In Z80 release builds, the compiler hoists the invariant base offsets and
+selects `ldir` behind the existing zero-trip guard:
 
 ```aun
+#[space(VramAlu)]
+volatile static mut GVRAM: [u8; 16000] @ 0xC000;
+
+with bank(VramAlu) {
+    for i in 0u8..w {
+        GVRAM[d +% (i as u16)] = GVRAM[s +% (i as u16)];
+    }
+}
+```
+
+The same `ldir` selection also applies when copying between two different
+volatile `[u8; N]` statics, and the index offset hoisting applies to
+non-volatile fixed-address array statics (such as direct VRAM plane writes)
+so inner loops walk a single pointer register instead of recomputing
+`base + d + i` each byte.
+
+For raw 16-bit addresses that do not correspond to a typed static, both the
+indexed and cursor `unsafe` `mem_*_volatile` forms also select `ldir`:
+
+```aun
+// Indexed form
+for i in 0u8..w {
+    unsafe {
+        mem_write_u8_volatile(dst +% (i as u16), mem_read_u8_volatile(src +% (i as u16)));
+    }
+}
+
+// Cursor form
 let mut sp: u16 = src;
 let mut dp: u16 = dst;
 for _i in 0u16..n {
@@ -114,8 +143,8 @@ for _i in 0u16..n {
 }
 ```
 
-Keep the two cursors private to the loop. Additional I/O, changes to the
-byte, or uses of the final cursor values prevent this optimization.
+Keep the loop body to a single volatile read followed by a write of the same
+byte with unit stride, and do not read the final cursor values after the loop.
 Overlapping ranges retain forward byte-by-byte behavior.
 
 To require this instruction explicitly, use register operands and guard

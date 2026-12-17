@@ -174,85 +174,158 @@ fn match_body(
             .flat_map(|b| &b.insts)
             .any(|i| matches!(i, ConstInt { dst, val, .. } if *dst == v && *val == n))
     };
-    let mut ops = bb.insts.iter().filter(|i| !matches!(i, ConstInt { .. }));
-    let LoadLocal {
-        dst: s, slot: src, ..
-    } = *ops.next()?
-    else {
-        return None;
-    };
-    let LoadPtr {
-        dst: byte,
-        addr,
-        ty: IrType::Int(IntType::U8),
-        volatile: true,
-    } = *ops.next()?
-    else {
-        return None;
-    };
-    let LoadLocal {
-        dst: d, slot: dst, ..
-    } = *ops.next()?
-    else {
-        return None;
-    };
-    let StorePtr {
-        addr: to,
-        val,
-        ty: IrType::Int(IntType::U8),
-        volatile: true,
-    } = *ops.next()?
-    else {
-        return None;
-    };
-    if addr != s || to != d || val != byte {
+    let mut load_ptr: Option<(usize, ValueId, ValueId)> = None;
+    let mut store_ptr: Option<(usize, ValueId, ValueId)> = None;
+    let mut store_locals: Vec<(usize, SlotId, ValueId)> = Vec::new();
+    let mut def_map: std::collections::HashMap<ValueId, (usize, &IrInst)> =
+        std::collections::HashMap::with_capacity(bb.insts.len());
+
+    for (idx, inst) in bb.insts.iter().enumerate() {
+        if let Some(d) = inst.dst() {
+            def_map.insert(d, (idx, inst));
+        }
+        match inst {
+            ConstInt { .. }
+            | LoadLocal { .. }
+            | BinOp { .. }
+            | IndexAddr { elem_size: 1, .. }
+            | FieldAddr { byte_offset: 1, .. } => {}
+            LoadPtr {
+                dst,
+                addr,
+                ty: IrType::Int(IntType::U8),
+                volatile: true,
+            } => {
+                if load_ptr.is_some() {
+                    return None;
+                }
+                load_ptr = Some((idx, *dst, *addr));
+            }
+            StorePtr {
+                addr,
+                val,
+                ty: IrType::Int(IntType::U8),
+                volatile: true,
+            } => {
+                if store_ptr.is_some() {
+                    return None;
+                }
+                store_ptr = Some((idx, *addr, *val));
+            }
+            StoreLocal { slot, val, .. } => {
+                store_locals.push((idx, *slot, *val));
+            }
+            _ => return None,
+        }
+    }
+
+    let (ld_idx, byte, s_addr) = load_ptr?;
+    let (st_idx, d_addr, st_val) = store_ptr?;
+    if ld_idx >= st_idx || st_val != byte || store_locals.len() != 3 {
         return None;
     }
-    for (ptr, slot) in [(s, src), (d, dst)] {
-        let BinOp {
-            dst: v,
-            op: IrBinOp::Add,
-            mode: ArithMode::Wrapping,
-            ty: IrType::Int(IntType::U16),
-            lhs,
-            rhs,
-            ..
-        } = *ops.next()?
-        else {
-            return None;
+
+    let &(s_ld_idx, s_inst) = def_map.get(&s_addr)?;
+    let LoadLocal { slot: src, .. } = *s_inst else {
+        return None;
+    };
+    let &(d_ld_idx, d_inst) = def_map.get(&d_addr)?;
+    let LoadLocal { slot: dst, .. } = *d_inst else {
+        return None;
+    };
+    if src == dst {
+        return None;
+    }
+
+    let is_unit_step_ptr = |val: ValueId, target_slot: SlotId, st_i: usize| -> bool {
+        let Some(&(vi, inst)) = def_map.get(&val) else {
+            return false;
         };
-        if lhs != ptr
-            || !constant(rhs, 1)
-            || !matches!(ops.next()?,StoreLocal{slot:t,val,..} if *t==slot && *val==v)
-        {
+        if vi >= st_i {
+            return false;
+        }
+        let base = match *inst {
+            BinOp {
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping | ArithMode::Checked,
+                ty: IrType::Int(IntType::U16) | IrType::Ref { .. } | IrType::VolatileRef { .. },
+                lhs,
+                rhs,
+                ..
+            } => {
+                if constant(rhs, 1) {
+                    lhs
+                } else if constant(lhs, 1) {
+                    rhs
+                } else {
+                    return false;
+                }
+            }
+            IndexAddr {
+                base,
+                index,
+                elem_size: 1,
+                ..
+            } if constant(index, 1) => base,
+            FieldAddr {
+                base,
+                byte_offset: 1,
+                ..
+            } => base,
+            _ => return false,
+        };
+        def_map.get(&base).is_some_and(|&(bi, binst)| {
+            bi < st_i && matches!(binst, LoadLocal { slot, .. } if *slot == target_slot)
+        })
+    };
+
+    let mut src_updated = false;
+    let mut dst_updated = false;
+    let mut counter_store: Option<(usize, SlotId, ValueId)> = None;
+    for &(si, slot, val) in &store_locals {
+        if slot == src && !src_updated {
+            if si <= s_ld_idx || !is_unit_step_ptr(val, src, si) {
+                return None;
+            }
+            src_updated = true;
+        } else if slot == dst && !dst_updated {
+            if si <= d_ld_idx || !is_unit_step_ptr(val, dst, si) {
+                return None;
+            }
+            dst_updated = true;
+        } else if counter_store.is_none() {
+            counter_store = Some((si, slot, val));
+        } else {
             return None;
         }
     }
-    let LoadLocal {
-        dst: cur,
-        slot: counter,
-        ty: IrType::Int(IntType::U8 | IntType::U16),
-    } = *ops.next()?
-    else {
+    if !src_updated || !dst_updated {
         return None;
-    };
+    }
+    let (counter_st_idx, counter, next) = counter_store?;
+    let &(next_idx, next_inst) = def_map.get(&next)?;
+    if next_idx >= counter_st_idx {
+        return None;
+    }
     let BinOp {
-        dst: next,
         op,
         mode: ArithMode::Wrapping,
-        lhs,
-        rhs,
+        ty: IrType::Int(IntType::U8 | IntType::U16),
+        lhs: inc_l,
+        rhs: inc_r,
         ..
-    } = *ops.next()?
+    } = *next_inst
     else {
         return None;
     };
-    if lhs != cur
-        || !constant(rhs, 1)
-        || !matches!(ops.next()?,StoreLocal{slot,val,..} if *slot==counter && *val==next)
+    if !constant(inc_r, 1)
+        || !def_map.get(&inc_l).is_some_and(|&(ci, cinst)| {
+            ci < counter_st_idx && matches!(cinst, LoadLocal { slot, .. } if *slot == counter)
+        })
     {
         return None;
     }
+
     let guard_cmp_idx = guard.insts.iter().rposition(|i| i.dst() == Some(check))?;
     let BinOp {
         op: cmp,
@@ -263,12 +336,7 @@ fn match_body(
     else {
         return None;
     };
-    let is_zero_val = |v: ValueId| {
-        f.blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, ConstInt { dst, val: 0, .. } if *dst == v))
-    };
+    let is_zero_val = |v: ValueId| constant(v, 0);
     let start_load_idx = guard.insts[..guard_cmp_idx].iter().rposition(|i| {
         matches!(
             i,
@@ -309,81 +377,66 @@ fn match_body(
         };
         *val
     };
-    let (left, right, count, body_cmp) = match (op, cmp, bound_inst) {
-        (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. }) if start_load_idx.is_some() => {
-            let BinOp { rhs, .. } = bb.insts.last()? else {
-                return None;
-            };
-            if !constant(*rhs, 0) {
-                return None;
-            }
-            (next, *rhs, counter, IrBinOp::Ne)
-        }
-        (IrBinOp::Add, IrBinOp::Lt, LoadLocal { slot: count, .. })
-            if *count != counter && (start_load_idx.is_some() || is_zero_val(g_l)) =>
-        {
-            // The ascending induction variable must start at zero.
-            if !is_zero_val(init) {
-                return None;
-            }
-            let (l, r) = match *ops.next()? {
-                LoadLocal {
-                    dst: l, slot: a, ..
-                } if a == counter => {
-                    let LoadLocal {
-                        dst: r, slot: b, ..
-                    } = *ops.next()?
-                    else {
-                        return None;
-                    };
-                    if b != *count {
-                        return None;
-                    }
-                    (l, r)
-                }
-                LoadLocal {
-                    dst: r, slot: b, ..
-                } if b == *count => (next, r),
-                _ => return None,
-            };
-            (l, r, *count, IrBinOp::Lt)
-        }
-        (IrBinOp::Add, IrBinOp::Ne, ConstInt { val: 0, .. }) if is_zero_val(init) => {
-            // Simplified ascending guard: `count != 0` with `counter` initialized to 0.
-            let LoadLocal { slot: count, .. } = *guard.insts[..guard_cmp_idx]
-                .iter()
-                .rev()
-                .find(|i| i.dst() == Some(g_l))?
-            else {
-                return None;
-            };
-            if count == counter {
-                return None;
-            }
-            let LoadLocal {
-                dst: l, slot: a, ..
-            } = *ops.next()?
-            else {
-                return None;
-            };
-            let LoadLocal {
-                dst: r, slot: b, ..
-            } = *ops.next()?
-            else {
-                return None;
-            };
-            if a != counter || b != count {
-                return None;
-            }
-            (l, r, count, IrBinOp::Lt)
-        }
-        _ => return None,
+
+    let &(_, cond_inst) = def_map.get(&cond)?;
+    let BinOp {
+        op: body_op,
+        lhs: body_l,
+        rhs: body_r,
+        ..
+    } = *cond_inst
+    else {
+        return None;
     };
-    if !matches!(ops.next()?,BinOp{dst,op,lhs,rhs,..} if *dst==cond && *op==body_cmp && *lhs==left && *rhs==right)
-        || ops.next().is_some()
-    {
+    let body_l_is_counter = body_l == next
+        || def_map.get(&body_l).is_some_and(|&(i, inst)| {
+            i > counter_st_idx && matches!(inst, LoadLocal { slot, .. } if *slot == counter)
+        });
+    if !body_l_is_counter {
         return None;
     }
+
+    let count =
+        match (op, cmp, bound_inst) {
+            (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. }) if start_load_idx.is_some() => {
+                if body_op != IrBinOp::Ne || !constant(body_r, 0) {
+                    return None;
+                }
+                counter
+            }
+            (IrBinOp::Add, IrBinOp::Lt, LoadLocal { slot: count, .. })
+                if *count != counter && (start_load_idx.is_some() || is_zero_val(g_l)) =>
+            {
+                if !is_zero_val(init) || body_op != IrBinOp::Lt {
+                    return None;
+                }
+                if !def_map.get(&body_r).is_some_and(
+                    |&(_, inst)| matches!(inst, LoadLocal { slot, .. } if *slot == *count),
+                ) {
+                    return None;
+                }
+                *count
+            }
+            (IrBinOp::Add, IrBinOp::Ne, ConstInt { val: 0, .. }) if is_zero_val(init) => {
+                let LoadLocal { slot: count, .. } = *guard.insts[..guard_cmp_idx]
+                    .iter()
+                    .rev()
+                    .find(|i| i.dst() == Some(g_l))?
+                else {
+                    return None;
+                };
+                if count == counter || body_op != IrBinOp::Lt {
+                    return None;
+                }
+                if !def_map.get(&body_r).is_some_and(
+                    |&(_, inst)| matches!(inst, LoadLocal { slot, .. } if *slot == count),
+                ) {
+                    return None;
+                }
+                count
+            }
+            _ => return None,
+        };
     Some((src, dst, counter, count, op == IrBinOp::Add))
 }
 

@@ -73,7 +73,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     slot,
                     ty: ty.clone(),
                 });
-                if ty != word {
+                if ty != word && !matches!(ty, IrType::Ref { .. } | IrType::VolatileRef { .. }) {
                     let val = dst;
                     dst = f.next_val;
                     f.next_val += 1;

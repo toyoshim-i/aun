@@ -1049,6 +1049,22 @@ pub fn hoist_loop_invariant_index_offsets(
                             iv_val_max.insert(*dst, ub);
                         }
                     }
+                } else if let IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty: IrType::Int(from_it),
+                    to_ty: IrType::Int(to_it),
+                } = inst
+                    && unsigned_int_bits(*from_it).is_some()
+                    && unsigned_int_bits(*to_it).is_some()
+                    && unsigned_int_bits(*from_it) <= unsigned_int_bits(*to_it)
+                {
+                    if let Some(&slot) = iv_load_slot.get(val) {
+                        iv_load_slot.insert(*dst, slot);
+                    }
+                    if let Some(&ub) = iv_val_max.get(val) {
+                        iv_val_max.insert(*dst, ub);
+                    }
                 } else if let IrInst::BinOp {
                     dst,
                     op: IrBinOp::Add,
@@ -1257,7 +1273,10 @@ pub fn hoist_loop_invariant_index_offsets(
                 }
 
                 // Prove `inv_off + var_idx` cannot wrap `ty` and `(inv_off + var_idx) * elem_size <= ptr_max`.
-                let mut non_wrapping = false;
+                // For byte arrays (`elem_size == 1`) with pointer-width unsigned index arithmetic
+                // (e.g. `u16` on Z80), `(base +% (inv_off +% var_idx)) == ((base +% inv_off) +% var_idx)`
+                // holds unconditionally by associativity of modular addition (#679).
+                let mut non_wrapping = *elem_size == 1 && idx_ty_max == ptr_max;
                 if let Some(max_inv) =
                     unsigned_upper_bound(inv_bound_val, &all_defs, &consts, &single_store_slot, 8)
                     && let Some(max_var) = iv_val_max.get(&var_idx).copied().or_else(|| {
