@@ -724,3 +724,51 @@ render_voice_svf__hp:
         "issue #716: expected at least 2 of 3 [r9] reloads hoisted (r11 + r14), got {reloads_in_loop}:\n{out}"
     );
 }
+
+#[test]
+fn issue715_cse_frame_loads_across_it_cond_branch_and_distinct_r9_stores() {
+    let asm = "\
+osc_fm_w:
+    push {r4, r5, r11, lr}
+    add r5, r9, #16
+    ldr r3, [r9, #400]
+    add r11, r4, r3
+    sub r2, r4, r3
+    cmp r4, r3
+    it lt
+    movlt r2, r4
+    cmp r4, #0
+    it ge
+    movge r11, r2
+    cmp r11, #0
+    blt osc_fm_w__out
+    ldr r1, [r9, #400]
+    cmp r11, r1
+    bge osc_fm_w__out
+    ldrsh r3, [r2, #0]
+    str r3, [r9, #384]
+    ldrsh r3, [r2, #2]
+    ldr r0, [r9, #384]
+    str r3, [r9, #440]
+    ldrsh r3, [r2, #4]
+    ldrsh r2, [r2, #6]
+    ldr r1, [r9, #440]
+    ldr r4, [r9, #384]
+    sub r1, r0, r1
+    sub r2, r2, r0
+    sub r4, r3, r4
+osc_fm_w__out:
+    pop {r4, r5, r11, pc}
+";
+    let out = crate::peephole_dsp::cse_frame_loads(asm);
+    assert_eq!(
+        out.matches("[r9, #400]").count(),
+        1,
+        "issue #715: second ldr r1, [r9, #400] after IT/blt should reuse r3:\n{out}"
+    );
+    assert_eq!(
+        out.matches("ldr r4, [r9, #384]").count(),
+        0,
+        "issue #715: duplicate ldr r4, [r9, #384] after str [r9, #440] should reuse r0:\n{out}"
+    );
+}

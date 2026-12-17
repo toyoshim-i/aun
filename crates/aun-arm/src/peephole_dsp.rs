@@ -1618,7 +1618,22 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
             }
             if it_skip > 0 {
                 it_skip -= 1;
-                cache = [None; 13];
+                // Only invalidate the destination register of conditional ALU/mov ops inside IT
+                // blocks so untouched cached `[r9, #off]` regs survive (#715).
+                let cond_dest = t.split_once(' ').and_then(|(mn, rest)| {
+                    if mn.starts_with("str") || mn.starts_with('b') || mn.starts_with("cb") {
+                        None
+                    } else if let Some((rd, _)) = rest.split_once(',') {
+                        reg_idx(rd.trim())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rd_idx) = cond_dest {
+                    cache[rd_idx] = None;
+                } else {
+                    cache = [None; 13];
+                }
                 out.push_str(line);
                 out.push('\n');
                 continue;
@@ -1629,7 +1644,6 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
             {
                 it_skip = mn.len() - 1;
-                cache = [None; 13];
                 out.push_str(line);
                 out.push('\n');
                 continue;
@@ -1658,16 +1672,13 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                     out.push('\n');
                     continue;
                 } else {
-                    // Store to [r9, #off]: invalidate any cached entry overlapping [off..off+4).
-                    if has_r9_escape {
-                        cache = [None; 13];
-                    } else {
-                        for entry in &mut cache {
-                            if let Some((_, _, coff)) = *entry
-                                && coff.abs_diff(off) < 4
-                            {
-                                *entry = None;
-                            }
+                    // Direct store to `[r9, #off]` only aliases overlapping offsets `[off-3..off+3]`,
+                    // even when `r9` escapes elsewhere (#715).
+                    for entry in &mut cache {
+                        if let Some((_, _, coff)) = *entry
+                            && coff.abs_diff(off) < 4
+                        {
+                            *entry = None;
                         }
                     }
                     if mn == "str"
@@ -1688,7 +1699,9 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                 continue;
             };
             match mn {
-                "cmp" | "cmn" | "tst" | "teq" => {}
+                "cmp" | "cmn" | "tst" | "teq" | "beq" | "bne" | "blt" | "bge" | "bgt" | "ble"
+                | "blo" | "bhs" | "bhi" | "bls" | "bmi" | "bpl" | "bcc" | "bcs" | "cbz"
+                | "cbnz" => {}
                 "str" | "strb" | "strh" => {
                     if has_r9_escape {
                         cache = [None; 13];
