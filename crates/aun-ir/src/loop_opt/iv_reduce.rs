@@ -952,6 +952,7 @@ pub fn reduce_loop_index_addrs_with_config(
                     IrInst::BinOp {
                         dst,
                         op: IrBinOp::Add,
+                        ty,
                         lhs,
                         rhs,
                         ..
@@ -969,7 +970,11 @@ pub fn reduce_loop_index_addrs_with_config(
                         } else {
                             None
                         };
-                        let max_k = if pointer_bytes >= 4 { 16 } else { 4 };
+                        let max_k = match (pointer_bytes >= 4, ty) {
+                            (true, _) => 16,
+                            (false, IrType::Int(it)) if it.byte_size() >= 2 => 127,
+                            _ => 4,
+                        };
                         if let Some((slot, base_off, k, after_store)) = pair
                             && (1..=max_k).contains(&k)
                             && (-1..=0).contains(&base_off)

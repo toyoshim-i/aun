@@ -1606,3 +1606,67 @@ pub fn main() {
         out.stack_analysis.unknowns
     );
 }
+
+#[test]
+fn issue704_slice_reads_at_const_offsets_fold_into_ix_disp_and_drop_ram_iv() {
+    let src = r#"
+const DATA: [u8; 64] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+    24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8,
+    40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+];
+static mut TL: [u8; 4] @ 0xD000;
+fn out(reg: u8, val: u8) { io_out(0xF0u8, reg); io_out(0xF1u8, val); }
+#[inline(never)]
+fn load(data: &const [u8], ch: u8, base: u16) {
+    let mut p: u16 = base;
+    for op in 0u8..4u8 {
+        let off: u8 = (op << 2u8) +% ch;
+        out(0x30u8 +% off, data[p]);
+        TL[op] = data[p +% 4u16];
+        out(0x50u8 +% off, data[p +% 8u16]);
+        out(0x60u8 +% off, data[p +% 12u16]);
+        out(0x70u8 +% off, data[p +% 16u16]);
+        p = p +% 1u16;
+    }
+}
+pub fn main() {
+    load(&DATA, 1u8, 2u16);
+    load(&DATA, 2u8, 7u16);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("\nload:").expect("load");
+    let end = asm[start + 1..]
+        .find("\nmain:")
+        .map_or(asm.len(), |o| start + 1 + o);
+    let body = &asm[start..end];
+    for disp in [0, 4, 8, 12, 16] {
+        assert!(
+            body.contains(&format!("(ix + {disp})")),
+            "issue #704: expected (ix + {disp}) in load:\n{body}"
+        );
+    }
+    assert!(
+        !body.contains("ld de, 0x0008")
+            && !body.contains("ld de, 0x000C")
+            && !body.contains("ld de, 0x0010"),
+        "issue #704: should not recompute p + 8/12/16 via 16-bit add:\n{body}"
+    );
+}
