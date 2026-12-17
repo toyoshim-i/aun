@@ -1321,3 +1321,75 @@ fn arm_e2e_issue669_render_voice_svf_hot_loop_no_mov_or_r9_reload() {
     assert_eq!(vm.read32(0x20040200) as i32, ic1, "ic1");
     assert_eq!(vm.read32(0x20040240) as i32, ic2, "ic2");
 }
+
+#[test]
+fn arm_e2e_issue670_shared_base_not_read_before_init() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut SPSC_OFF: [u16; 256] @ 0x2007_CED8;
+        static mut SPSC_VAL: [u8; 256]  @ 0x2007_D0D8;
+        static mut SPSC_HEAD: u32       @ 0x2007_D1D8;
+        static mut SPSC_TAIL: u32       @ 0x2007_D1DC;
+        static mut ACC: u32             @ 0x2007_D200;
+
+        #[inline(never)]
+        fn queued_head() -> u32 {
+            SPSC_HEAD
+        }
+
+        #[inline(never)]
+        fn chip_write_reg(off: u16, val: u8) {
+            ACC = ACC +% ((off as u32) << 8u32) +% (val as u32);
+        }
+
+        #[hot]
+        #[inline(never)]
+        pub fn spsc_drain_to_core() {
+            let mut tail: u32 = SPSC_TAIL;
+            let head: u32 = queued_head();
+            while tail != head {
+                let idx: u8 = (tail & 255u32) as u8;
+                chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
+                tail = tail +% 1u32;
+            }
+            SPSC_TAIL = tail;
+        }
+
+        pub fn main() {
+            SPSC_OFF[0] = 0x12u16;
+            SPSC_VAL[0] = 0x34u8;
+            SPSC_OFF[1] = 0x56u16;
+            SPSC_VAL[1] = 0x78u8;
+            SPSC_TAIL = 0u32;
+            SPSC_HEAD = 2u32;
+            ACC = 0u32;
+            // Poison r6 before calling spsc_drain_to_core so reading uninitialized r6 faults/fails.
+            unsafe {
+                asm!(
+                    "movw r6, #0xDEAD\nmovt r6, #0xBEEF",
+                    clobbers(r6)
+                );
+            }
+            spsc_drain_to_core();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #670");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #670");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2007_D1DC), 2, "SPSC_TAIL updated to 2");
+    assert_eq!(
+        vm.read32(0x2007_D200),
+        0x1234 + 0x5678,
+        "ACC matches drained items"
+    );
+}

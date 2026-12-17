@@ -2236,18 +2236,24 @@ impl<'a> Codegen<'a> {
             Some((r, pool_idx))
         };
 
-        // Collect unique-owner RAM `AddrGlobal` values defined in entry block `bb0`
-        // (guaranteed to dominate every use in the function) and already in `fn_val_regs`.
-        let mut reg_ram_globals: Vec<(ValueId, u32, usize)> = Vec::new();
+        // Collect unique-owner callee-saved RAM `AddrGlobal` values defined in entry block `bb0`
+        // along with their instruction index in `bb0` (so uses in `bb0` before `base_idx` never
+        // fold onto an uninitialized base register, #670).
+        let mut reg_ram_globals: Vec<(ValueId, u32, usize, usize)> = Vec::new();
+        let mut min_bb0_use: HashMap<ValueId, usize> = HashMap::new();
         if let Some(entry_blk) = func.blocks.first() {
-            for inst in &entry_blk.insts {
+            for (ii, inst) in entry_blk.insts.iter().enumerate() {
                 if let IrInst::AddrGlobal { dst, global } = inst
                     && let Some((_, pool_idx)) = is_unique_base_reg(*dst)
+                    && pool_idx < ARM_CALLEE_SAVED_COUNT
                     && let Some(&GlobalLoc::Ram(addr)) =
                         self.layout.global_locs.get(&(*global as usize))
                 {
-                    reg_ram_globals.push((*dst, addr, pool_idx));
+                    reg_ram_globals.push((*dst, addr, pool_idx, ii));
                 }
+                inst.for_each_use(|u| {
+                    min_bb0_use.entry(u).or_insert(ii);
+                });
             }
         }
 
@@ -2297,17 +2303,19 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     IrInst::AddrGlobal { global, .. } => {
+                        let first_bb0_use = min_bb0_use.get(&dst).copied();
                         self.layout.global_locs.get(&(*global as usize)).and_then(
                             |loc| match *loc {
-                                GlobalLoc::Ram(addr) => {
-                                    reg_ram_globals
-                                        .iter()
-                                        .find_map(|&(base_v, base_addr, pidx)| {
-                                            addr.checked_sub(base_addr)
-                                                .filter(|&off| off <= 4095)
-                                                .map(|off| (base_v, off, pidx))
-                                        })
-                                }
+                                GlobalLoc::Ram(addr) => reg_ram_globals.iter().find_map(
+                                    |&(base_v, base_addr, pidx, base_idx)| {
+                                        if first_bb0_use.is_some_and(|u| u <= base_idx) {
+                                            return None;
+                                        }
+                                        addr.checked_sub(base_addr)
+                                            .filter(|&off| off <= 4095)
+                                            .map(|off| (base_v, off, pidx))
+                                    },
+                                ),
                                 GlobalLoc::Rom(_) => None,
                             },
                         )

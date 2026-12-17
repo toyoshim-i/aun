@@ -703,16 +703,20 @@ impl<'a> Codegen<'a> {
         callee_saved_regs: u8,
         caller_saved_regs: u8,
     ) -> aun_ir::regalloc::CrossBlockRegAlloc {
-        let mut entry_ram_globals: Vec<(u32, ValueId)> = Vec::new();
+        let mut entry_ram_globals: Vec<(u32, ValueId, usize)> = Vec::new();
+        let mut min_bb0_use: HashMap<ValueId, usize> = HashMap::new();
         if let Some(entry_blk) = func.blocks.first() {
-            for inst in &entry_blk.insts {
+            for (ii, inst) in entry_blk.insts.iter().enumerate() {
                 if let IrInst::AddrGlobal { dst, global } = inst
                     && fn_val_sizes.contains_key(dst)
                     && let Some(&crate::layout::GlobalLoc::Ram(addr)) =
                         self.layout.global_locs.get(&(*global as usize))
                 {
-                    entry_ram_globals.push((addr, *dst));
+                    entry_ram_globals.push((addr, *dst, ii));
                 }
+                inst.for_each_use(|u| {
+                    min_bb0_use.entry(u).or_insert(ii);
+                });
             }
         }
         entry_ram_globals.sort_unstable();
@@ -720,7 +724,7 @@ impl<'a> Codegen<'a> {
         // Determine which entry-block RAM globals are used strictly as scalar LoadPtr/StorePtr
         // address operands across the whole function.
         let mut scalar_addr_only: HashSet<ValueId> =
-            entry_ram_globals.iter().map(|&(_, v)| v).collect();
+            entry_ram_globals.iter().map(|&(_, v, _)| v).collect();
         if !scalar_addr_only.is_empty() {
             for blk in &func.blocks {
                 for inst in &blk.insts {
@@ -758,16 +762,18 @@ impl<'a> Codegen<'a> {
         }
 
         // Partition sorted entry-block RAM globals into 4 KiB proximity clusters.
+        // A follower can only fold onto an anchor defined strictly before its first use in `bb0` (#670).
         let mut clusters: Vec<(ValueId, Vec<ValueId>)> = Vec::new();
-        let mut cur_anchor: Option<(u32, ValueId)> = None;
-        for (addr, vid) in entry_ram_globals {
-            if let Some((a_addr, _)) = cur_anchor
+        let mut cur_anchor: Option<(u32, ValueId, usize)> = None;
+        for (addr, vid, def_idx) in entry_ram_globals {
+            if let Some((a_addr, _, a_def_idx)) = cur_anchor
                 && addr.saturating_sub(a_addr) <= 4095
                 && scalar_addr_only.contains(&vid)
+                && min_bb0_use.get(&vid).is_none_or(|&u| u > a_def_idx)
             {
                 clusters.last_mut().unwrap().1.push(vid);
             } else {
-                cur_anchor = Some((addr, vid));
+                cur_anchor = Some((addr, vid, def_idx));
                 clusters.push((vid, Vec::new()));
             }
         }
@@ -807,7 +813,7 @@ impl<'a> Codegen<'a> {
             let anchor_unique = alloc
                 .val_regs
                 .get(anchor_v)
-                .is_some_and(|c| color_owners.get(c).copied() == Some(1));
+                .is_some_and(|c| *c < callee_saved_regs && color_owners.get(c).copied() == Some(1));
             if !anchor_unique {
                 for &fv in followers {
                     if let Some(&sz) = fn_val_sizes.get(&fv) {
