@@ -364,6 +364,18 @@ pub(super) fn promote_single_block_spills_to_regs(
         }
 
         let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let fn_uses_ix_unit = (start..end).any(|k| {
+            matches!(
+                &lines[k].item,
+                crate::lir::LirItem::Inst(crate::lir::LirInst::Inc16(crate::lir::Reg16::IX))
+            )
+        });
+        let fn_uses_iy_unit = (start..end).any(|k| {
+            matches!(
+                &lines[k].item,
+                crate::lir::LirItem::Inst(crate::lir::LirInst::Inc16(crate::lir::Reg16::IY))
+            )
+        });
         let mut in_guarded = false;
         let mut i = start;
         while i < end {
@@ -608,11 +620,15 @@ pub(super) fn promote_single_block_spills_to_regs(
                     let mut crossed_bb_diamond_at: Option<usize> = None;
                     let mut fwd_targets: Vec<(usize, usize)> = Vec::new();
                     let mut in_vol = false;
+                    let mut crossed_vol_at: Option<usize> = None;
                     for j in (i + 1)..end {
                         match &kinds[j] {
                             RuleKind::EmptyOrComment => match lines[j].annotations.region {
                                 Some(LirRegion::AsmBegin | LirRegion::AsmEnd) => break,
-                                Some(LirRegion::VolatileBegin) => in_vol = true,
+                                Some(LirRegion::VolatileBegin) => {
+                                    in_vol = true;
+                                    crossed_vol_at.get_or_insert(j);
+                                }
                                 Some(LirRegion::VolatileEnd) => in_vol = false,
                                 _ => {}
                             },
@@ -636,7 +652,15 @@ pub(super) fn promote_single_block_spills_to_regs(
                             }
                             RuleKind::Directive => break,
                             RuleKind::Inst { .. } if in_vol => {
-                                if inst_touches_mem_range_sz(&kinds[j], addr, 1) {
+                                if inst_touches_mem_range_sz(&kinds[j], addr, 1)
+                                    || matches!(
+                                        &lines[j].item,
+                                        crate::lir::LirItem::Inst(
+                                            crate::lir::LirInst::LdMem8 { .. }
+                                                | crate::lir::LirInst::Ld16Mem { .. }
+                                        )
+                                    )
+                                {
                                     break;
                                 }
                             }
@@ -775,6 +799,29 @@ pub(super) fn promote_single_block_spills_to_regs(
                                 continue;
                             }
                             reg_order.push(er);
+                        }
+                        // Preserve free `HL`/`DE` for `loop_hl`'s unit-stride `IX -> HL` /
+                        // `IY -> DE` demotion (#672, #683, #686, #694).
+                        let _ = crossed_vol_at;
+                        if fn_uses_ix_unit {
+                            let hl_untouched = ((i + 1)..=last_load).all(|k| {
+                                matches!(kinds[k], RuleKind::Label(_))
+                                    || (inst_reads_writes_reg8(&kinds[k], 'h') == (false, false)
+                                        && inst_reads_writes_reg8(&kinds[k], 'l') == (false, false))
+                            });
+                            if hl_untouched {
+                                reg_order.retain(|r| !matches!(r, 'h' | 'l'));
+                            }
+                        }
+                        if fn_uses_iy_unit {
+                            let de_untouched = ((i + 1)..=last_load).all(|k| {
+                                matches!(kinds[k], RuleKind::Label(_))
+                                    || (inst_reads_writes_reg8(&kinds[k], 'd') == (false, false)
+                                        && inst_reads_writes_reg8(&kinds[k], 'e') == (false, false))
+                            });
+                            if de_untouched {
+                                reg_order.retain(|r| !matches!(r, 'd' | 'e'));
+                            }
                         }
                         let load_set: HashSet<usize> =
                             loads_8.iter().map(|&(idx, _)| idx).collect();

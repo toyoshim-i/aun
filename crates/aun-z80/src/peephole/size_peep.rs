@@ -1796,7 +1796,10 @@ pub(super) fn parse_u16_lit(s: &str) -> Option<u16> {
 /// Returns `true` if Z80 instruction line `t` reads or writes `h`, `l`, `hl`, or `(hl)`,
 /// or is a control-flow / call / label / directive barrier.
 fn line_touches_hl_or_barrier(t: &str) -> bool {
-    if t.is_empty() || t.starts_with(';') {
+    if t.starts_with(';') {
+        return t.contains("@aun:volatile_") || t.contains("@aun:asm_");
+    }
+    if t.is_empty() {
         return false;
     }
     if t.ends_with(':') || t.starts_with('.') {

@@ -1509,8 +1509,11 @@ fn issue52_u16_bitpack_8bit_de_accumulators_and_soundness() {
         );
         assert!(
             (asm.contains("or\te") || asm.contains("or e"))
-                && (asm.contains("or\td") || asm.contains("or d")),
-            "{name} should accumulate low/high bytes in E and D:\n{asm}"
+                && (asm.contains("or\td")
+                    || asm.contains("or d")
+                    || asm.contains("or\th")
+                    || asm.contains("or h")),
+            "{name} should accumulate low/high bytes in E and D/H:\n{asm}"
         );
     }
 
