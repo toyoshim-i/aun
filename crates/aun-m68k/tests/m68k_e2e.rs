@@ -291,3 +291,89 @@ fn m68k_e2e_negative_const_32bit_mul_div_be_struct_and_odd_field() {
         assert_eq!(vm.read16(0xFF0722), 0x1234, "release={release}");
     }
 }
+
+#[test]
+fn m68k_e2e_issue700_memset_coalesced_zero_and_nonzero_fill() {
+    let src = r#"
+        target md : m68k {
+            space Rom @ 0x000000..0x3FFFFF;
+            space Ram @ 0xFF0000..0xFFFFFF;
+        }
+        struct Ch {
+            a: u8,
+            b: u8,
+            c: u16,
+            d: u16,
+            e: u16,
+            f: u16,
+            g: u16,
+            tail: u8,
+        }
+        static mut CH: Ch @ 0xFF0800;
+        static mut BUF: [u8; 16] @ 0xFF0820;
+
+        #[inline(never)]
+        fn reset_ch(ch: &mut Ch) {
+            ch.a = 0u8;
+            ch.b = 0u8;
+            ch.c = 0u16;
+            ch.d = 0u16;
+            ch.e = 0u16;
+            ch.f = 0u16;
+            ch.g = 0u16;
+        }
+
+        pub fn main() {
+            CH.a = 0x11u8;
+            CH.b = 0x22u8;
+            CH.c = 0x3344u16;
+            CH.d = 0x5566u16;
+            CH.e = 0x7788u16;
+            CH.f = 0x99AAu16;
+            CH.g = 0xBBCBu16;
+            CH.tail = 0xEEu8;
+            reset_ch(&mut CH);
+
+            BUF[0] = 0x12u8;
+            BUF[15] = 0x34u8;
+            for i in 1u8..13u8 {
+                BUF[i] = 0xA5u8;
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile m68k");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.md_header = Some(aun_link::MdHeaderConfig::new("AUN M68K MEMSET"));
+        let out = compile_m68k(&prog, opts).expect("compile m68k");
+        if release {
+            assert!(
+                out.asm_listing.contains("mset"),
+                "expected MemSet lowering in release m68k asm:\n{}",
+                out.asm_listing
+            );
+        }
+        let md = out.md_rom.as_ref().expect("md_rom");
+        let mut vm = M68kVm::new();
+        vm.load_rom(md).expect("load md rom");
+        let stop = vm.run(200_000);
+        assert!(matches!(stop, StopReason::HaltLoop(_)), "release={release}");
+        for off in 0u32..12u32 {
+            assert_eq!(vm.read8(0xFF0800 + off), 0, "CH+{off} release={release}");
+        }
+        assert_eq!(vm.read8(0xFF0800 + 12), 0xEE, "CH.tail release={release}");
+        assert_eq!(vm.read8(0xFF0820), 0x12, "BUF[0] release={release}");
+        for off in 1u32..13u32 {
+            assert_eq!(
+                vm.read8(0xFF0820 + off),
+                0xA5,
+                "BUF[{off}] release={release}"
+            );
+        }
+        assert_eq!(vm.read8(0xFF0820 + 15), 0x34, "BUF[15] release={release}");
+    }
+}

@@ -688,6 +688,18 @@ impl<'a> Codegen<'a> {
                     );
                 }
             }
+            IrInst::MemSet { dst_addr, val, len } => {
+                if *len > 0 {
+                    let v = self.val_addr(fid, *val);
+                    let lbl = self.fresh_lbl("mset");
+                    self.emit_load_ptr("a0", fid, *dst_addr);
+                    let _ = writeln!(
+                        self.asm,
+                        "    move.b ${v:08X}.L, d1\n    move.l #${:08X}, d0\n{lbl}:\n    move.b d1, (a0)+\n    subq.l #1, d0\n    bne.w {lbl}",
+                        *len as u32
+                    );
+                }
+            }
             IrInst::MemFill {
                 dst_addr,
                 elem_size,
