@@ -84,3 +84,55 @@ fn issue664_volatile_word_truncation_preserves_width_without_spilling() {
         "{asm}"
     );
 }
+
+#[test]
+fn issue671_dynamic_port_loop_counter_stays_in_register() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[inline(never)]
+        pub fn read_keys(buf15: &mut [u8; 15] in HL) {
+            for i in 0u8..15u8 {
+                buf15[i] = !io_in(i);
+            }
+        }
+
+        #[inline(never)]
+        pub fn set_pal(pal_rb: &[u8; 8] in HL, pal_g: &[u8; 8] in DE) {
+            for i in 0u8..8u8 {
+                let port: u8 = 0x54u8 +% i;
+                io_out(port, pal_rb[i]);
+                io_out(port, pal_g[i]);
+            }
+        }
+
+        static mut BUF: [u8; 15];
+        static mut RB: [u8; 8];
+        static mut G: [u8; 8];
+        pub fn main() {
+            read_keys(&mut BUF);
+            set_pal(&RB, &G);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let extract_fn = |name: &str| -> String {
+        let hdr = format!("{name}:");
+        let start = asm.find(&hdr).expect(name);
+        let body = &asm[start..];
+        let end = body.find("\n    ret\n").map_or(body.len(), |o| o + 9);
+        body[..end].to_string()
+    };
+    let rk = extract_fn("read_keys");
+    let sp = extract_fn("set_pal");
+    assert!(
+        !rk.contains("__aun_ram"),
+        "issue #671: read_keys should keep loop counter in register without __aun_ram spills:\n{rk}"
+    );
+    assert!(
+        !sp.contains("__aun_ram"),
+        "issue #671: set_pal should keep loop counter/port in registers without __aun_ram spills:\n{sp}"
+    );
+}

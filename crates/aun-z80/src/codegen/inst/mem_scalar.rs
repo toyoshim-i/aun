@@ -2198,17 +2198,18 @@ impl<'a> EmitCtx<'a> {
                     )
                     .unwrap();
                 } else {
-                    // Dynamic I/O reserves BC. In the A/C cycle save C
-                    // in B before moving the incoming port from A to C.
+                    // Dynamic I/O only clobbers C. In the A/C cycle save C in L
+                    // before moving the incoming port from A to C (#671).
                     let value_in_c = self
                         .val_in_reg
                         .get(val)
                         .is_some_and(|r| r.reg8_name() == "c");
                     if self.entry_a_val == Some(*port) && value_in_c && port != val {
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::C)).unwrap();
                         self.emit_load_a_from(*port);
+                        self.clear_hl_tracking();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
                     } else if port == val {
                         self.emit_load_a_from(*port);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();

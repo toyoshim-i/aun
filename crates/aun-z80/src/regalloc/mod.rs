@@ -213,6 +213,8 @@ fn inst_de_clobber_mask(
         | IrInst::AddrLocal { .. }
         | IrInst::AddrGlobal { .. }
         | IrInst::AddrFn { .. }
+        | IrInst::PortIn { .. }
+        | IrInst::PortOut { .. }
         | IrInst::Call { .. }
         | IrInst::CallIndirect { .. }
         | IrInst::ExternCall { .. } => RegMask::NONE,
@@ -513,7 +515,7 @@ pub(crate) fn inst_internal_clobber_mask(
             if const_ints.contains_key(port) {
                 RegMask::NONE
             } else {
-                RegMask::BC
+                RegMask::C
             }
         }
         IrInst::MemSet { len, .. } => {
