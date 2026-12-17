@@ -458,10 +458,54 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
                 ..
             })
         );
+        // Allow rotating larger (`body.len() <= 8`) outer `0u8..bound` loops with a runtime
+        // `u8` bound ONLY when the induction variable is dead in the loop body (only loaded
+        // once in `latch` for `iv +% 1`) so `countdown_u8_rt` can lower it to `dec r; jr nz`
+        // (#684) without perturbing multi-BB loops whose IV is live in the body (#63, #64).
+        let is_dead_runtime_u8_lt_cmp = match hdr_insts.as_slice() {
+            [
+                IrInst::LoadLocal {
+                    dst: lhs_v,
+                    slot: iv_slot,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::LoadLocal {
+                    dst: rhs_v,
+                    ty: IrType::Int(IntType::U8),
+                    ..
+                },
+                IrInst::BinOp {
+                    op: IrBinOp::Lt,
+                    ty: IrType::Int(IntType::U8),
+                    lhs,
+                    rhs,
+                    ..
+                },
+            ] if lhs == lhs_v && rhs == rhs_v => {
+                let mut body_iv_loads = 0usize;
+                let mut only_in_latch = true;
+                for bb in &func.blocks {
+                    if bb.id == header || !body.contains(&bb.id) {
+                        continue;
+                    }
+                    for inst in &bb.insts {
+                        if matches!(inst, IrInst::LoadLocal { slot, .. } if *slot == *iv_slot) {
+                            body_iv_loads += 1;
+                            if bb.id != latch {
+                                only_in_latch = false;
+                            }
+                        }
+                    }
+                }
+                only_in_latch && body_iv_loads == 1
+            }
+            _ => false,
+        };
         let should_rotate = !hdr_nonconst_used_outside
             && ((!hdr_any_used_outside && entry_ok)
                 || (hdr_insts.len() <= 3
-                    && ((!is_wide_cmp && body.len() <= 8) || (body.len() <= 3 && !size_mode))));
+                    && ((body.len() <= 3 && (!size_mode || !is_wide_cmp))
+                        || (is_dead_runtime_u8_lt_cmp && body.len() <= 8))));
         if !should_rotate {
             continue;
         }
