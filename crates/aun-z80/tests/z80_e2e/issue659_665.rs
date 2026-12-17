@@ -136,3 +136,61 @@ fn issue671_dynamic_port_loop_counter_stays_in_register() {
         "issue #671: set_pal should keep loop counter/port in registers without __aun_ram spills:\n{sp}"
     );
 }
+
+#[test]
+fn issue672_walk_array_params_in_hl_de_instead_of_ix_iy() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[inline(never)]
+        pub fn plain_loop(buf15: &mut [u8; 15] in HL) {
+            for i in 0u8..15u8 {
+                buf15[i] = !i;
+            }
+        }
+
+        #[inline(never)]
+        pub fn copy_two(a: &[u8; 8] in HL, b: &[u8; 8] in DE) {
+            for i in 0u8..8u8 {
+                io_out(0x54u8, a[i]);
+                io_out(0x54u8, b[i]);
+            }
+        }
+
+        #[inline(never)]
+        pub fn set_pal(pal_rb: &[u8; 8] in HL, pal_g: &[u8; 8] in DE) {
+            for i in 0u8..8u8 {
+                let port: u8 = 0x54u8 +% i;
+                io_out(port, pal_rb[i]);
+                io_out(port, pal_g[i]);
+            }
+        }
+
+        static mut BUF: [u8; 15];
+        static mut RB: [u8; 8];
+        static mut G: [u8; 8];
+        pub fn main() {
+            plain_loop(&mut BUF);
+            copy_two(&RB, &G);
+            set_pal(&RB, &G);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let extract_fn = |name: &str| -> String {
+        let hdr = format!("{name}:");
+        let start = asm.find(&hdr).expect(name);
+        let body = &asm[start..];
+        let end = body.find("\n    ret\n").map_or(body.len(), |o| o + 9);
+        body[..end].to_string()
+    };
+    for name in ["plain_loop", "copy_two", "set_pal"] {
+        let body = extract_fn(name);
+        assert!(
+            !body.contains("ix") && !body.contains("iy"),
+            "issue #672: {name} should walk HL/DE instead of IX/IY:\n{body}"
+        );
+    }
+}

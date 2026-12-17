@@ -831,16 +831,117 @@ fn rewrite_ix_loop_inst(inst: &LirInst) -> Option<(LirInst, Option<i8>)> {
     }
 }
 
+fn rewrite_iy_loop_inst_to_de(inst: &LirInst) -> Option<(LirInst, bool)> {
+    match inst {
+        LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Indexed(IndexReg::IY, 0),
+        } => Some((LirInst::LdAInd16(Reg16::DE), false)),
+        LirInst::LdInd8 {
+            reg: IndexReg::IY,
+            disp: 0,
+            src: Op8::Reg(Reg8::A),
+        } => Some((LirInst::StInd16A(Reg16::DE), false)),
+        LirInst::Inc16(Reg16::IY) => Some((LirInst::Inc16(Reg16::DE), true)),
+        LirInst::Dec16(Reg16::IY) => Some((LirInst::Dec16(Reg16::DE), true)),
+        _ => None,
+    }
+}
+
+/// Folds `ld r, (ix/iy + d); ld dst, a; ld a, r` -> `ld dst, a; ld a, (ix/iy + d)` when `r`
+/// is a dead 8-bit scratch register (`r != dst`), saving 1 B + 4 T and freeing `r` (e.g. `E`
+/// in `set_pal`, #672) so `DE` can hold the second array pointer instead of `IY`.
+fn fold_dead_indexed_load_through_reg(lines: &[LirLine]) -> Vec<LirLine> {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = Vec::with_capacity(lines.len());
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut i = start;
+        while i < end {
+            if i + 2 < end
+                && !lines[i].is_barrier()
+                && !lines[i].inline_asm
+                && !lines[i + 1].is_barrier()
+                && !lines[i + 1].inline_asm
+                && !lines[i + 2].is_barrier()
+                && !lines[i + 2].inline_asm
+                && let RuleKind::Inst {
+                    inst:
+                        LirInst::Ld8 {
+                            dst: r,
+                            src: Op8::Indexed(idx_reg, disp),
+                        },
+                    ..
+                } = &kinds[i]
+                && *r != Reg8::A
+                && let RuleKind::Inst {
+                    inst:
+                        LirInst::Ld8 {
+                            dst: mid_dst,
+                            src: Op8::Reg(Reg8::A),
+                        },
+                    ..
+                } = &kinds[i + 1]
+                && *mid_dst != *r
+                && *mid_dst != Reg8::A
+                && let RuleKind::Inst {
+                    inst:
+                        LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(r2),
+                        },
+                    ..
+                } = &kinds[i + 2]
+                && *r2 == *r
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    i + 3,
+                    RegSet::r8(*r),
+                    FlagSet::NONE,
+                )
+            {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: *mid_dst,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Indexed(*idx_reg, *disp),
+                }));
+                i += 3;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Demotes single-field `IX` struct-array scan loops (`ld ix, BASE; ... (ix + K) ...; add ix, de; djnz`)
 /// to biased `HL = BASE + K` with `(hl)` and `add hl, de` when `HL` is unused inside the loop and
 /// both `HL` and `IX` are dead on all loop exits, then strips any now-unused `push ix` / `pop ix`
-/// prologue/epilogue pair (#607).
+/// prologue/epilogue pair (#607). Also demotes sequential `push hl; pop ix` (+ optional
+/// `ex de, hl; push hl; pop iy`) array-parameter loops into `HL` / `DE` (#672).
 pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> LineBuffer {
+    let folded = fold_dead_indexed_load_through_reg(lines);
+    let lines = folded.as_slice();
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
     let hl_mask = RegSet::r16(Reg16::HL);
+    let de_mask = RegSet::r16(Reg16::DE);
     let ix_mask = RegSet::r16(Reg16::IX);
+    let iy_mask = RegSet::r16(Reg16::IY);
 
     for (start, end) in fn_spans {
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
@@ -867,7 +968,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             }
         }
 
-        let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
+        let mut replace_line: HashMap<usize, Option<LirLine>> = HashMap::new();
         let mut claimed_ranges: Vec<(usize, usize)> = Vec::new();
 
         for (hdr, be) in backedges {
@@ -992,9 +1093,38 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                 continue;
             }
 
-            // Walk backward in the preheader (same basic block before `hdr`) to find
-            // `ld ix, BASE` with no intervening `IX` or `HL` touch.
-            let mut pre_init: Option<(usize, SymExpr)> = None;
+            // Walk backward in the preheader (same basic block before `hdr`) to find:
+            // - `ld ix, BASE` (any single displacement `disp`),
+            // - `push hl; pop ix` (when `disp == 0`, #672), or
+            // - `push hl; pop ix; ex de, hl; push hl; pop iy` (when `disp == 0`, #672)
+            // with no intervening `IX` or `HL` touch.
+            enum PreInit {
+                Imm(usize, SymExpr),
+                PushHlPopIx(usize, usize),
+                DualHlDeToIxIy {
+                    push_hl1: usize,
+                    pop_ix: usize,
+                    ex_de_hl: usize,
+                    push_hl2: usize,
+                    pop_iy: usize,
+                },
+            }
+            let prev_non_empty = |from: usize| -> Option<usize> {
+                let mut q = from;
+                while q > start {
+                    q -= 1;
+                    if matches!(kinds[q], RuleKind::EmptyOrComment) {
+                        continue;
+                    }
+                    if lines[q].is_barrier() || lines[q].inline_asm || replace_line.contains_key(&q)
+                    {
+                        return None;
+                    }
+                    return Some(q);
+                }
+                None
+            };
+            let mut pre_init: Option<PreInit> = None;
             let mut p = hdr;
             while p > start {
                 p -= 1;
@@ -1008,6 +1138,68 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                     RuleKind::EmptyOrComment => continue,
                     RuleKind::Label(_) | RuleKind::Directive => break,
                     RuleKind::Inst { inst, .. } => {
+                        if let LirInst::Pop(Reg16::IY) = inst
+                            && disp == 0
+                            && !replace_line.contains_key(&p)
+                            && let Some(p_hl2) = prev_non_empty(p)
+                            && matches!(
+                                kinds[p_hl2],
+                                RuleKind::Inst {
+                                    inst: LirInst::Push(Reg16::HL),
+                                    ..
+                                }
+                            )
+                            && let Some(ex_idx) = prev_non_empty(p_hl2)
+                            && matches!(
+                                kinds[ex_idx],
+                                RuleKind::Inst {
+                                    inst: LirInst::ExDeHl,
+                                    ..
+                                }
+                            )
+                            && let Some(p_ix) = prev_non_empty(ex_idx)
+                            && matches!(
+                                kinds[p_ix],
+                                RuleKind::Inst {
+                                    inst: LirInst::Pop(Reg16::IX),
+                                    ..
+                                }
+                            )
+                            && let Some(p_hl1) = prev_non_empty(p_ix)
+                            && matches!(
+                                kinds[p_hl1],
+                                RuleKind::Inst {
+                                    inst: LirInst::Push(Reg16::HL),
+                                    ..
+                                }
+                            )
+                        {
+                            pre_init = Some(PreInit::DualHlDeToIxIy {
+                                push_hl1: p_hl1,
+                                pop_ix: p_ix,
+                                ex_de_hl: ex_idx,
+                                push_hl2: p_hl2,
+                                pop_iy: p,
+                            });
+                            break;
+                        }
+                        if let LirInst::Pop(Reg16::IX) = inst
+                            && disp == 0
+                            && !replace_line.contains_key(&p)
+                        {
+                            if let Some(q) = prev_non_empty(p)
+                                && matches!(
+                                    kinds[q],
+                                    RuleKind::Inst {
+                                        inst: LirInst::Push(Reg16::HL),
+                                        ..
+                                    }
+                                )
+                            {
+                                pre_init = Some(PreInit::PushHlPopIx(q, p));
+                            }
+                            break;
+                        }
                         let eff = inst.effects();
                         if eff.unknown
                             || eff.flow != ControlFlow::Next
@@ -1022,7 +1214,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                         } = inst
                         {
                             if !replace_line.contains_key(&p) {
-                                pre_init = Some((p, val.clone()));
+                                pre_init = Some(PreInit::Imm(p, val.clone()));
                             }
                             break;
                         }
@@ -1032,34 +1224,125 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                     }
                 }
             }
-            let Some((init_idx, base_expr)) = pre_init else {
-                continue;
-            };
-            let Some(biased_expr) = bias_sym_expr(&base_expr, disp) else {
-                continue;
-            };
-
-            replace_line.insert(
-                init_idx,
-                LirLine::from(LirInst::Ld16Imm {
-                    dst: Reg16::HL,
-                    val: biased_expr,
-                }),
-            );
+            let mut iy_rewrites: Vec<(usize, LirLine)> = Vec::new();
+            match pre_init {
+                Some(PreInit::Imm(init_idx, base_expr)) => {
+                    let Some(biased_expr) = bias_sym_expr(&base_expr, disp) else {
+                        continue;
+                    };
+                    replace_line.insert(
+                        init_idx,
+                        Some(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::HL,
+                            val: biased_expr,
+                        })),
+                    );
+                }
+                Some(PreInit::PushHlPopIx(push_idx, pop_idx)) => {
+                    replace_line.insert(push_idx, None);
+                    replace_line.insert(pop_idx, None);
+                }
+                Some(PreInit::DualHlDeToIxIy {
+                    push_hl1,
+                    pop_ix,
+                    ex_de_hl,
+                    push_hl2,
+                    pop_iy,
+                }) => {
+                    // Check whether `DE` is untouched between `pop_iy` and `hdr` AND inside the
+                    // loop, and every `IY` access in the loop can be rewritten to `(de)` / `inc de`.
+                    let mut de_clean = true;
+                    for kind in kinds.iter().take(hdr).skip(pop_iy + 1) {
+                        if let RuleKind::Inst { inst, .. } = kind {
+                            let eff = inst.effects();
+                            if eff.reads.intersects(de_mask) || eff.writes.intersects(de_mask) {
+                                de_clean = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut iy_ok = de_clean;
+                    let mut iy_saw_deref = false;
+                    let mut iy_saw_step = false;
+                    if iy_ok {
+                        for (idx, kind) in kinds.iter().enumerate().take(be + 1).skip(hdr + 1) {
+                            if let RuleKind::Inst { inst, .. } = kind {
+                                let eff = inst.effects();
+                                if eff.reads.intersects(de_mask) || eff.writes.intersects(de_mask) {
+                                    iy_ok = false;
+                                    break;
+                                }
+                                if eff.reads.intersects(iy_mask) || eff.writes.intersects(iy_mask) {
+                                    if let Some((new_inst, is_step)) =
+                                        rewrite_iy_loop_inst_to_de(inst)
+                                    {
+                                        if is_step {
+                                            iy_saw_step = true;
+                                        } else {
+                                            iy_saw_deref = true;
+                                        }
+                                        iy_rewrites.push((idx, LirLine::from(new_inst)));
+                                    } else {
+                                        iy_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if iy_ok
+                        && iy_saw_deref
+                        && iy_saw_step
+                        && exit_starts.iter().all(|&es| {
+                            is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                es,
+                                de_mask | iy_mask,
+                                FlagSet::NONE,
+                            )
+                        })
+                    {
+                        replace_line.insert(push_hl1, None);
+                        replace_line.insert(pop_ix, None);
+                        replace_line.insert(ex_de_hl, None);
+                        replace_line.insert(push_hl2, None);
+                        replace_line.insert(pop_iy, None);
+                    } else {
+                        // Still demote `IX -> HL` and replace `ex de, hl; push hl; pop iy` with `push de; pop iy`.
+                        iy_rewrites.clear();
+                        replace_line.insert(push_hl1, None);
+                        replace_line.insert(pop_ix, None);
+                        replace_line.insert(ex_de_hl, None);
+                        replace_line
+                            .insert(push_hl2, Some(LirLine::from(LirInst::Push(Reg16::DE))));
+                    }
+                }
+                None => continue,
+            }
             for (idx, rep) in loop_rewrites {
-                replace_line.insert(idx, rep);
+                replace_line.insert(idx, Some(rep));
+            }
+            for (idx, rep) in iy_rewrites {
+                replace_line.insert(idx, Some(rep));
             }
             claimed_ranges.push((hdr, be));
         }
 
-        // Build rewritten span lines, then strip unused `push ix` / `pop ix` if this pass
-        // eliminated every other reference to `IX` in the function.
+        // Build rewritten span lines, then strip unused `push iy`/`pop iy` and `push ix`/`pop ix`
+        // if this pass eliminated every other reference to them in the function.
         let mut fn_lines: Vec<LirLine> = (start..end)
-            .map(|i| replace_line.remove(&i).unwrap_or_else(|| lines[i].clone()))
+            .filter_map(|i| match replace_line.remove(&i) {
+                Some(opt) => opt,
+                None => Some(lines[i].clone()),
+            })
             .collect();
 
         if !claimed_ranges.is_empty() {
-            strip_unused_ix_save_restore(&mut fn_lines);
+            strip_unused_index_save_restore(&mut fn_lines, Reg16::IY);
+            strip_unused_index_save_restore(&mut fn_lines, Reg16::IX);
         }
 
         for line in fn_lines {
@@ -1070,21 +1353,37 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
     out
 }
 
-/// Removes a balanced `push ix` (at function entry) / `pop ix` (before every `ret`) pair
-/// when no other instruction in the function touches `IX` or depends on stack layout.
-fn strip_unused_ix_save_restore(fn_lines: &mut Vec<LirLine>) {
+/// Removes a balanced `push ix`/`pop ix` or `push iy`/`pop iy` (at function entry / before
+/// every `ret`, including nested `push ix; push iy ... pop iy; pop ix; ret`) when no other
+/// instruction in the function touches that index register or depends on stack layout.
+fn strip_unused_index_save_restore(fn_lines: &mut Vec<LirLine>, reg: Reg16) {
     let first_inst = fn_lines
         .iter()
         .position(|l| matches!(l.item, LirItem::Inst(_)));
-    let Some(push_idx) = first_inst else {
+    let Some(first_idx) = first_inst else {
         return;
     };
-    if !matches!(
-        fn_lines[push_idx].item,
-        LirItem::Inst(LirInst::Push(Reg16::IX))
-    ) {
+    let (push_idx, outer_reg) = if matches!(fn_lines[first_idx].item, LirItem::Inst(LirInst::Push(r)) if r == reg)
+    {
+        (first_idx, None)
+    } else if reg == Reg16::IY
+        && matches!(
+            fn_lines[first_idx].item,
+            LirItem::Inst(LirInst::Push(Reg16::IX))
+        )
+        && let Some(second_idx) = fn_lines[first_idx + 1..]
+            .iter()
+            .position(|l| matches!(l.item, LirItem::Inst(_)))
+            .map(|o| first_idx + 1 + o)
+        && matches!(
+            fn_lines[second_idx].item,
+            LirItem::Inst(LirInst::Push(Reg16::IY))
+        )
+    {
+        (second_idx, Some(Reg16::IX))
+    } else {
         return;
-    }
+    };
 
     let fn_labels: HashSet<&str> = fn_lines
         .iter()
@@ -1095,6 +1394,7 @@ fn strip_unused_ix_save_restore(fn_lines: &mut Vec<LirLine>) {
         .collect();
     let mut pop_indices: Vec<usize> = Vec::new();
     let mut i = push_idx + 1;
+    let reg_mask = RegSet::r16(reg);
     while i < fn_lines.len() {
         if fn_lines[i].is_barrier() || fn_lines[i].inline_asm {
             return;
@@ -1103,13 +1403,26 @@ fn strip_unused_ix_save_restore(fn_lines: &mut Vec<LirLine>) {
             i += 1;
             continue;
         };
-        if matches!(inst, LirInst::Pop(Reg16::IX)) {
-            // Must be immediately followed by an unconditional `ret`.
+        if matches!(inst, LirInst::Pop(r) if *r == reg) {
+            // Must be immediately followed by `[pop outer_reg;] ret`.
             let mut j = i + 1;
             while j < fn_lines.len()
                 && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
             {
                 j += 1;
+            }
+            if let Some(outer) = outer_reg {
+                if j >= fn_lines.len()
+                    || !matches!(fn_lines[j].item, LirItem::Inst(LirInst::Pop(r)) if r == outer)
+                {
+                    return;
+                }
+                j += 1;
+                while j < fn_lines.len()
+                    && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
+                {
+                    j += 1;
+                }
             }
             if j < fn_lines.len() && matches!(fn_lines[j].item, LirItem::Inst(LirInst::Ret(None))) {
                 pop_indices.push(i);
@@ -1128,13 +1441,12 @@ fn strip_unused_ix_save_restore(fn_lines: &mut Vec<LirLine>) {
         {
             return;
         }
-        // Any other `IX` touch, SP-relative instruction, conditional/unmatched `ret`, or
+        // Any other touch of `reg`, SP-relative instruction, conditional/unmatched `ret`, or
         // inter-function tail jump aborts cleanup.
         let eff = inst.effects();
-        let ix_mask = RegSet::r16(Reg16::IX);
         if eff.unknown
-            || eff.reads.intersects(ix_mask)
-            || eff.writes.intersects(ix_mask)
+            || eff.reads.intersects(reg_mask)
+            || eff.writes.intersects(reg_mask)
             || matches!(
                 inst,
                 LirInst::Ret(_)
