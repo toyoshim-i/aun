@@ -1514,7 +1514,6 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         }
         let mut free_cs: Vec<&'static str> = pushed_cs
             .iter()
-            .chain(unpushed_cs.iter())
             .copied()
             .filter(|&r| ((loop_touched | live_before[h_off]) & reg_mask(r)) == 0)
             .collect();
@@ -1540,6 +1539,11 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         if allow_extra {
             for r in ["r1", "r0", "r2", "r3", "r12"] {
                 if (loop_touched | live_before[h_off]) & reg_mask(r) == 0 {
+                    free_cs.push(r);
+                }
+            }
+            for &r in &unpushed_cs {
+                if (loop_touched | live_before[h_off]) & reg_mask(r) == 0 && !free_cs.contains(&r) {
                     free_cs.push(r);
                 }
             }
