@@ -15,6 +15,7 @@ use buffer::LineBuffer;
 mod cfg;
 mod global_reload;
 mod hal_cleanups;
+mod hal_cleanups_ext;
 mod isr_dedup;
 pub(crate) use isr_dedup::fold_identical_isr_clones;
 mod view;
@@ -1269,7 +1270,7 @@ fn reg8_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
@@ -1448,7 +1449,7 @@ fn reg_pair_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
@@ -1619,7 +1620,7 @@ fn flags_carry_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {

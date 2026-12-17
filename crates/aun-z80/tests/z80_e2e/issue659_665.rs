@@ -2104,3 +2104,162 @@ pub fn main() { lift(); }
         "issue #711: x - 128 should lower to ld de, #0xFF80; add hl, de instead of sbc hl, de:\n{bb13}"
     );
 }
+
+#[test]
+fn issue714_hal_pc88_leftovers_fade_in_read_pad_load() {
+    let src = r#"
+#[export_name = "_g_vrtc_ticks"]
+volatile static mut G_TICKS: u16 = 0u16;
+static mut PAL_RB: [u8; 8] = [0u8; 8];
+static mut PAL_G: [u8; 8] = [0u8; 8];
+
+#[inline(never)]
+pub fn wait_vsync_now() {
+    let prev: u8 = G_TICKS as u8;
+    while (G_TICKS as u8) == prev {}
+}
+
+#[inline(never)]
+fn scale(c: u8, step: u8) -> u8 {
+    ((c *% step) +% 4u8) >> 3u8
+}
+
+#[inline(never)]
+pub fn fade_in(pal_rb: &[u8; 8], pal_g: &[u8; 8]) {
+    for step in 1u8..9u8 {
+        wait_vsync_now();
+        for i in 0u8..8u8 {
+            let port: u8 = 0x54u8 +% i;
+            let rb: u8 = pal_rb[i];
+            let b_c: u8 = scale(rb & 0x07u8, step);
+            let r_c: u8 = scale((rb >> 3u8) & 0x07u8, step);
+            io_out(port, (r_c << 3u8) | b_c);
+            io_out(port, scale(pal_g[i] & 0x07u8, step) | 0x40u8);
+        }
+    }
+}
+
+#[inline(never)]
+fn opn_read(reg: u8) -> u16 {
+    for _i in 0u8..16u8 {
+        if (io_in(0x44u8) & 0x80u8) == 0u8 {
+            io_out(0x44u8, reg);
+            return io_in(0x45u8) as u16;
+        }
+    }
+    0x0100u16
+}
+
+#[inline(never)]
+pub fn read_pad() -> u8 in A {
+    let r0: u16 = opn_read(0x0Eu8);
+    if r0 < 256u16 {
+        let r1: u16 = opn_read(0x0Fu8);
+        if r1 < 256u16 {
+            return ((!(r0 as u8)) & 0x0Fu8) | (((!(r1 as u8)) & 0x03u8) << 4u8);
+        }
+    }
+    0u8
+}
+
+pub struct Op { trk: u8, sec: u8, nsec: u8, dst: u16 }
+static mut OP: Op = Op { trk: 1u8, sec: 2u8, nsec: 2u8, dst: 0x8000u16 };
+
+#[inline(never)]
+fn stream_init(n: u8 in A, ts: u16 in DE) {
+    io_out(0x10u8, n);
+    io_out(0x11u8, ts as u8);
+}
+#[inline(never)]
+fn stream_get() -> u8 in A { io_in(0x12u8) }
+
+#[inline(never)]
+pub fn load(op: &Op) {
+    stream_init(op.nsec, ((op.trk as u16) << 8u16) | (op.sec as u16));
+    let mut dst: u16 = op.dst;
+    for _s in 0u8..op.nsec {
+        let mut c: u8 = 0u8;
+        loop {
+            unsafe { mem_write_u8(dst, stream_get()); }
+            dst = dst +% 1u16;
+            c = c +% 1u8;
+            if c == 0u8 { break; }
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    fade_in(&PAL_RB, &PAL_G);
+    io_out(0x20u8, read_pad());
+    load(&OP);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue714",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let fn_body = |name: &str| -> String {
+        let marker = format!("\n{name}:\n");
+        let start = asm
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start + marker.len()..];
+        let mut end = rest.len();
+        for (i, line) in rest.lines().enumerate() {
+            if i > 0
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && line.ends_with(':')
+                && !line.starts_with(&format!("{name}_"))
+            {
+                end = rest.find(&format!("\n{line}")).unwrap_or(rest.len());
+                break;
+            }
+        }
+        rest[..end].to_string()
+    };
+
+    let fade = fn_body("fade_in");
+    let pad = fn_body("read_pad");
+    let ld = fn_body("load");
+
+    // A3: arg setup loads E before computing A (no `ld d, a; ld a, (...); ld e, a; ld a, d`).
+    assert!(
+        !fade.contains("ld a, d"),
+        "issue #714 A3: fade_in should not round-trip byte arg through D:\n{fade}"
+    );
+    // A4: C survives `call scale`, so no `ld a, c; push af ... pop af; ld c, a`.
+    assert!(
+        !fade.contains("ld a, c\n        push af"),
+        "issue #714 A4: fade_in should not push/pop C around `call scale`:\n{fade}"
+    );
+    // C2: `(trk << 8) | sec` loads directly into DE (`ld e, 1(ix)`) without `ld h, d; ex de, hl`.
+    assert!(
+        ld.contains("ld e, 1(ix)") && !ld.contains("ex de, hl"),
+        "issue #714 C2: load should build DE directly without ex de, hl:\n{ld}"
+    );
+    // C4: `dst` stays in HL (`ld (hl), a; inc hl`), dropping `push iy`/`pop iy`.
+    assert!(
+        ld.contains("ld (hl), a") && !ld.contains("iy"),
+        "issue #714 C4: load should keep dst in HL across stream_get without IY:\n{ld}"
+    );
+    // C5: inner u8 wrap-around test uses `inc c; jr nz` directly without `ld a, c; or a`.
+    let ld_inner = &ld[ld.find("load_bb5:").expect("load_bb5")..];
+    assert!(
+        ld_inner.contains("inc c\n        jr nz, load_bb5") && !ld_inner.contains("ld a, c"),
+        "issue #714 C5: load should branch directly on `inc c` Z flag:\n{ld}"
+    );
+    // B2: `read_pad` tests `ld a, h` directly without `ld b, h; ld c, l; ld a, b`.
+    assert!(
+        !pad.contains("ld b, h"),
+        "issue #714 B2: read_pad should not copy H through B before testing:\n{pad}"
+    );
+}

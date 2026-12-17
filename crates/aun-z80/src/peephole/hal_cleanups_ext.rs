@@ -1,0 +1,951 @@
+//! Extended HAL / I/O peephole cleanups (#714):
+//! 1. `inc/dec r; ld a, r; or a; jr/jp z|nz, L` -> `inc/dec r; jr/jp z|nz, L`.
+//! 2. `ld hi_dst, hi_src; ld lo_dst, lo_src; ld a, hi_dst` (dead `hi_dst`) -> `ld lo_dst, lo_src; ld a, hi_src`.
+//! 3. Hoist `ld a, (addr); ld arg, a` before a pure `A`-computing chain to drop `ld tmp, a` / `ld a, tmp`.
+//! 4. Strip redundant `ld a, r; push af; ...; pop af; ld r, a` saves when `r` is preserved across the BB span.
+//! 5. Demote `push hl; pop iy` cursor (`ld 0(iy), r` / `ld r, 0(iy)` / `inc/dec iy`) to `HL` when
+//!    `HL` is unused and preserved by all callees in the tail region, and drop unused `push/pop iy`.
+
+use std::collections::{HashMap, HashSet};
+
+use super::buffer::LineBuffer;
+use super::hal_cleanups::{is_private_ram, rewrite_inst_unit_to_hl};
+use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
+use super::{RuleKind, rule_view};
+use crate::lir::{
+    AluOp8, Cond, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
+};
+
+fn all_gpr_mask() -> RegSet {
+    RegSet::r8(Reg8::A)
+        | RegSet::r16(Reg16::BC)
+        | RegSet::r16(Reg16::DE)
+        | RegSet::r16(Reg16::HL)
+        | RegSet::r16(Reg16::IX)
+        | RegSet::r16(Reg16::IY)
+}
+
+/// Computes conservative transitive register clobber sets for every local function in `lines`
+/// using fixed-point propagation over `Call` / cross-function `Jp` targets and
+/// `known_runtime_call_abi` (#714).
+fn compute_lir_fn_clobbers<'a>(
+    lines: &'a [LirLine],
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+) -> HashMap<&'a str, RegSet> {
+    let all_regs = all_gpr_mask();
+    let mut fn_names: Vec<Option<&'a str>> = Vec::with_capacity(fn_spans.len());
+    let mut direct: Vec<RegSet> = Vec::with_capacity(fn_spans.len());
+    let mut callees: Vec<Vec<&'a str>> = Vec::with_capacity(fn_spans.len());
+    let mut name_to_idx: HashMap<&'a str, usize> = HashMap::new();
+
+    for (fi, &(s, e)) in fn_spans.iter().enumerate() {
+        let name = match &lines[s].item {
+            LirItem::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
+        };
+        if let Some(n) = name {
+            name_to_idx.insert(n, fi);
+        }
+        fn_names.push(name);
+
+        let mut local_labels: HashSet<&'a str> = HashSet::new();
+        for l in &lines[s..e] {
+            if let LirItem::Label(lbl) = &l.item {
+                local_labels.insert(lbl.as_str());
+            }
+        }
+
+        let mut clob = RegSet::NONE;
+        let mut calls: Vec<&'a str> = Vec::new();
+        let mut in_asm = false;
+        for idx in s..e {
+            if let Some(reg) = lines[idx].annotations.region {
+                match reg {
+                    LirRegion::AsmBegin => {
+                        in_asm = true;
+                        clob = all_regs;
+                    }
+                    LirRegion::AsmEnd => in_asm = false,
+                    _ => {}
+                }
+            }
+            if in_asm {
+                continue;
+            }
+            if let LirItem::Inst(inst) = &lines[idx].item {
+                match inst {
+                    LirInst::Call { target, .. } => {
+                        if let Some((_, c)) = known_runtime_call_abi(target) {
+                            clob |= c;
+                        } else {
+                            calls.push(target.as_str());
+                        }
+                    }
+                    LirInst::Jp { target, .. } if !local_labels.contains(target.as_str()) => {
+                        if let Some((_, c)) = known_runtime_call_abi(target) {
+                            clob |= c;
+                        } else {
+                            calls.push(target.as_str());
+                        }
+                    }
+                    LirInst::JpInd(_) => clob = all_regs,
+                    _ => clob |= inst.effects().writes,
+                }
+            } else if matches!(kinds[idx], RuleKind::Directive) {
+                clob = all_regs;
+            }
+        }
+        direct.push(clob);
+        callees.push(calls);
+    }
+
+    let mut summary = direct;
+    for _ in 0..8 {
+        let mut changed = false;
+        for fi in 0..fn_spans.len() {
+            let mut cur = summary[fi];
+            for &tgt in &callees[fi] {
+                let add = name_to_idx.get(tgt).map_or(all_regs, |&ti| summary[ti]);
+                cur |= add;
+            }
+            if cur != summary[fi] {
+                summary[fi] = cur;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut map = HashMap::new();
+    for (fi, name) in fn_names.into_iter().enumerate() {
+        if let Some(n) = name {
+            map.insert(n, summary[fi]);
+        }
+    }
+    map
+}
+
+/// Returns the set of local functions whose entry block unconditionally kills `A` (writes `A`
+/// before any read of `A`, branch, call, or inline asm), such as `stream_get` (`in a, (n); ret`).
+fn compute_fn_kills_a_on_entry<'a>(
+    lines: &'a [LirLine],
+    fn_spans: &[(usize, usize)],
+) -> HashSet<&'a str> {
+    let a_mask = RegSet::r8(Reg8::A);
+    let mut kills = HashSet::new();
+    for &(s, e) in fn_spans {
+        let LirItem::Label(name) = &lines[s].item else {
+            continue;
+        };
+        for line in &lines[(s + 1)..e] {
+            if matches!(line.annotations.region, Some(LirRegion::AsmBegin)) {
+                break;
+            }
+            match &line.item {
+                LirItem::Blank
+                | LirItem::Comment(_)
+                | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => continue,
+                LirItem::Inst(inst) => {
+                    if matches!(
+                        inst,
+                        LirInst::Call { .. }
+                            | LirInst::Jp { .. }
+                            | LirInst::Jr { .. }
+                            | LirInst::Djnz(_)
+                            | LirInst::JpInd(_)
+                            | LirInst::Ret(_)
+                            | LirInst::Reti
+                            | LirInst::Retn
+                    ) {
+                        break;
+                    }
+                    if matches!(inst, LirInst::InAImm(_)) {
+                        kills.insert(name.as_str());
+                        break;
+                    }
+                    let eff = inst.effects();
+                    if eff.reads.intersects(a_mask) {
+                        break;
+                    }
+                    if eff.writes.intersects(a_mask) {
+                        kills.insert(name.as_str());
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    kills
+}
+
+/// Local CFG deadness check for #714 Sub-passes 1 & 2, aware that:
+/// - Unconditional `call` ignores flags and kills `A` when the callee kills `A` on entry.
+/// - `djnz` reads/writes only `B` (never flags or `A`).
+/// - Unannotated `ret` in Aun Z80 ABI can return `A`/`DE`/`HL` (never `B`/`C` or flags).
+#[allow(clippy::too_many_arguments)]
+fn is_dead_714(
+    lines: &[LirLine],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    fn_kills_a: &HashSet<&str>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+    deleting_write: bool,
+) -> bool {
+    let a_mask = RegSet::r8(Reg8::A);
+    let abi_ret_mask = a_mask | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL);
+    let bc_mask = RegSet::r16(Reg16::BC);
+    let mut visited: HashSet<(usize, u16, u8)> = HashSet::new();
+    let mut work: Vec<(usize, RegSet, FlagSet)> = vec![(from_idx, reg_mask, flag_mask)];
+    while let Some((mut cur, mut rem_regs, mut rem_flags)) = work.pop() {
+        while cur < end {
+            if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                break;
+            }
+            if !visited.insert((cur, rem_regs.bits(), rem_flags.bits())) {
+                break;
+            }
+            if visited.len() > 256 {
+                return false;
+            }
+            if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
+                return false;
+            }
+            match &lines[cur].item {
+                LirItem::Blank
+                | LirItem::Comment(_)
+                | LirItem::Label(_)
+                | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => {
+                    cur += 1;
+                }
+                LirItem::Inst(inst) => match inst {
+                    LirInst::Call {
+                        cond: None, target, ..
+                    } => {
+                        if rem_regs == a_mask && fn_kills_a.contains(target.as_str()) {
+                            rem_regs = RegSet::NONE;
+                        }
+                        if rem_regs != RegSet::NONE {
+                            return false;
+                        }
+                        break;
+                    }
+                    LirInst::Ret(None) => {
+                        let mut live = lines[cur]
+                            .annotations
+                            .live
+                            .as_ref()
+                            .map_or(abi_ret_mask, |r| {
+                                r.iter().fold(RegSet::NONE, |acc, &x| acc | RegSet::r8(x))
+                            });
+                        if deleting_write {
+                            // `B`/`C` are never Z80 ABI return registers (only IPRA-preserved);
+                            // deleting a write to `B`/`C` cannot violate IPRA preservation.
+                            live = live.without(bc_mask);
+                        }
+                        if live.intersects(rem_regs) {
+                            return false;
+                        }
+                        break;
+                    }
+                    LirInst::Djnz(target) => {
+                        if rem_regs.intersects(RegSet::r8(Reg8::B)) {
+                            return false;
+                        }
+                        let Some(&tp) = label_pos.get(target.as_str()) else {
+                            return false;
+                        };
+                        work.push((tp, rem_regs, rem_flags));
+                        cur += 1;
+                    }
+                    LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => {
+                        let Some(&tp) = label_pos.get(target.as_str()) else {
+                            return false;
+                        };
+                        work.push((tp, rem_regs, rem_flags));
+                        break;
+                    }
+                    LirInst::Jr {
+                        cond: Some(_),
+                        target,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(_),
+                        target,
+                    } => {
+                        let eff = inst.effects();
+                        if eff.flags_read.intersects(rem_flags) {
+                            return false;
+                        }
+                        let Some(&tp) = label_pos.get(target.as_str()) else {
+                            return false;
+                        };
+                        work.push((tp, rem_regs, rem_flags));
+                        cur += 1;
+                    }
+                    LirInst::Call { cond: Some(_), .. }
+                    | LirInst::Ret(Some(_))
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::JpInd(_)
+                    | LirInst::Halt => return false,
+                    _ => {
+                        let eff = inst.effects();
+                        if eff.reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
+                            return false;
+                        }
+                        rem_regs = rem_regs.without(eff.writes);
+                        rem_flags = rem_flags.without(eff.flags_written);
+                        cur += 1;
+                    }
+                },
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans);
+    let fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans);
+    let all_regs = all_gpr_mask();
+
+    let mut external_targets: HashMap<&str, usize> = HashMap::new();
+    for (fi, &(s, e)) in fn_spans.iter().enumerate() {
+        for line in &lines[s..e] {
+            if let LirItem::Inst(
+                LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
+            ) = &line.item
+            {
+                let entry = external_targets.entry(target.as_str()).or_insert(fi);
+                if *entry != fi {
+                    *entry = usize::MAX;
+                }
+            }
+        }
+    }
+
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (fi, &(start, end)) in fn_spans.iter().enumerate() {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut delete: HashSet<usize> = HashSet::new();
+
+        let next_in_bb = |mut idx: usize, del: &HashSet<usize>, fl: &[LirLine]| -> Option<usize> {
+            while idx < end {
+                if del.contains(&idx) {
+                    idx += 1;
+                    continue;
+                }
+                if fl[idx - start].annotations.region.is_some() {
+                    return None;
+                }
+                match &fl[idx - start].item {
+                    LirItem::Blank | LirItem::Comment(_) => idx += 1,
+                    LirItem::Inst(_) => return Some(idx),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        // Sub-pass 1: `inc/dec r; ld a, r; or a; jr/jp z|nz, L` -> `inc/dec r; jr/jp z|nz, L`.
+        for i in start..end {
+            if delete.contains(&i) {
+                continue;
+            }
+            let r = match &fn_lines[i - start].item {
+                LirItem::Inst(LirInst::Inc8(Op8::Reg(r)) | LirInst::Dec8(Op8::Reg(r))) => *r,
+                _ => continue,
+            };
+            let Some(i1) = next_in_bb(i + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let Some(i2) = next_in_bb(i1 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let Some(i3) = next_in_bb(i2 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let is_ld_or = matches!(
+                &fn_lines[i1 - start].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r2),
+                }) if *r2 == r
+            ) && matches!(
+                &fn_lines[i2 - start].item,
+                LirItem::Inst(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::A),
+                })
+            );
+            if !is_ld_or {
+                continue;
+            }
+            let tgt = match &fn_lines[i3 - start].item {
+                LirItem::Inst(
+                    LirInst::Jr {
+                        cond: Some(Cond::Z | Cond::NZ),
+                        target,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(Cond::Z | Cond::NZ),
+                        target,
+                    },
+                ) => target.as_str(),
+                _ => continue,
+            };
+            let Some(&tgt_pos) = label_pos.get(tgt) else {
+                continue;
+            };
+            if is_dead_714(
+                lines,
+                end,
+                &label_pos,
+                &fn_kills_a,
+                i3,
+                RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+                false,
+            ) && is_dead_714(
+                lines,
+                end,
+                &label_pos,
+                &fn_kills_a,
+                i3 + 1,
+                RegSet::NONE,
+                FlagSet::ALL,
+                false,
+            ) && is_dead_714(
+                lines,
+                end,
+                &label_pos,
+                &fn_kills_a,
+                tgt_pos,
+                RegSet::NONE,
+                FlagSet::ALL,
+                false,
+            ) {
+                delete.insert(i1);
+                delete.insert(i2);
+            }
+        }
+
+        // Sub-pass 2: `ld hi_dst, hi_src; ld lo_dst, lo_src; ld a, hi_dst` (dead `hi_dst`).
+        for i in start..end {
+            if delete.contains(&i) {
+                continue;
+            }
+            let (hi_dst, hi_src) = match &fn_lines[i - start].item {
+                LirItem::Inst(LirInst::Ld8 {
+                    dst,
+                    src: Op8::Reg(src),
+                }) if *dst != Reg8::A && *dst != *src => (*dst, *src),
+                _ => continue,
+            };
+            let Some(i1) = next_in_bb(i + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let Some(i2) = next_in_bb(i1 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let ok_mid = matches!(
+                &fn_lines[i1 - start].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: lo_dst,
+                    src: Op8::Reg(lo_src),
+                }) if *lo_dst != hi_src && *lo_dst != hi_dst && *lo_src != hi_dst
+            );
+            let ok_end = matches!(
+                &fn_lines[i2 - start].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r),
+                }) if *r == hi_dst
+            );
+            if ok_mid
+                && ok_end
+                && is_dead_714(
+                    lines,
+                    end,
+                    &label_pos,
+                    &fn_kills_a,
+                    i2 + 1,
+                    RegSet::r8(hi_dst),
+                    FlagSet::NONE,
+                    true,
+                )
+            {
+                delete.insert(i);
+                fn_lines[i2 - start] = LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(hi_src),
+                });
+            }
+        }
+
+        // Sub-pass 3: hoist `ld a, (addr); ld arg, a` before a pure `A`-computing chain.
+        for k0 in start..end {
+            if delete.contains(&k0) {
+                continue;
+            }
+            let tmp = match &fn_lines[k0 - start].item {
+                LirItem::Inst(LirInst::Ld8 {
+                    dst,
+                    src: Op8::Reg(Reg8::A),
+                }) if *dst != Reg8::A => *dst,
+                _ => continue,
+            };
+            let Some(k1) = next_in_bb(k0 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let Some(k2) = next_in_bb(k1 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let Some(k3) = next_in_bb(k2 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: ref mem_addr,
+            }) = fn_lines[k1 - start].item
+            else {
+                continue;
+            };
+            if !is_private_ram(mem_addr) {
+                continue;
+            }
+            let arg = match &fn_lines[k2 - start].item {
+                LirItem::Inst(LirInst::Ld8 {
+                    dst,
+                    src: Op8::Reg(Reg8::A),
+                }) if *dst != Reg8::A && *dst != tmp => *dst,
+                _ => continue,
+            };
+            if !matches!(
+                &fn_lines[k3 - start].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(t),
+                }) if *t == tmp
+            ) || !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                k3 + 1,
+                RegSet::r8(tmp),
+                FlagSet::NONE,
+            ) {
+                continue;
+            }
+            let mut chain_indices: Vec<usize> = Vec::new();
+            let mut scan = k0;
+            let mut found_head = false;
+            while scan > start {
+                scan -= 1;
+                if delete.contains(&scan) {
+                    continue;
+                }
+                if fn_lines[scan - start].annotations.region.is_some() {
+                    break;
+                }
+                match &fn_lines[scan - start].item {
+                    LirItem::Blank | LirItem::Comment(_) => continue,
+                    LirItem::Inst(inst) => match inst {
+                        LirInst::Alu8 {
+                            op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Add | AluOp8::Sub,
+                            src: Op8::Imm(_),
+                        }
+                        | LirInst::Alu8 {
+                            op: AluOp8::Add,
+                            src: Op8::Reg(Reg8::A),
+                        }
+                        | LirInst::Rrca
+                        | LirInst::Rlca
+                        | LirInst::Rra
+                        | LirInst::Rla
+                        | LirInst::Cpl => chain_indices.push(scan),
+                        LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: src_op,
+                        } => {
+                            let src_ok = match src_op {
+                                Op8::Reg(r) => *r != Reg8::A && *r != arg,
+                                Op8::Indexed(_, _) => true,
+                                Op8::HlInd => arg != Reg8::H && arg != Reg8::L,
+                                _ => false,
+                            };
+                            if src_ok {
+                                chain_indices.push(scan);
+                                found_head = true;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            if !found_head {
+                continue;
+            }
+            chain_indices.reverse();
+            let ld_mem_line = fn_lines[k1 - start].clone();
+            let ld_arg_line = fn_lines[k2 - start].clone();
+            let saved_chain: Vec<LirLine> = chain_indices
+                .iter()
+                .map(|&idx| fn_lines[idx - start].clone())
+                .collect();
+            let mut slots = chain_indices;
+            slots.push(k0);
+            slots.push(k1);
+            fn_lines[slots[0] - start] = ld_mem_line;
+            fn_lines[slots[1] - start] = ld_arg_line;
+            for (slot, line) in slots[2..].iter().zip(saved_chain) {
+                fn_lines[*slot - start] = line;
+            }
+            delete.insert(k2);
+            delete.insert(k3);
+        }
+
+        // Sub-pass 4: strip redundant `ld a, r; push af; ...; pop af; ld r, a`.
+        for i in start..end {
+            if delete.contains(&i) {
+                continue;
+            }
+            let saved_r = match &fn_lines[i - start].item {
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r),
+                }) if *r != Reg8::A => *r,
+                _ => continue,
+            };
+            let Some(i_push) = next_in_bb(i + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            if !matches!(
+                &fn_lines[i_push - start].item,
+                LirItem::Inst(LirInst::Push(Reg16::AF))
+            ) {
+                continue;
+            }
+            let Some(after_push) = next_in_bb(i_push + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            if !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                after_push,
+                RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+            ) {
+                continue;
+            }
+            let saved_mask = RegSet::r8(saved_r);
+            let mut depth = 1i32;
+            let mut cur = after_push;
+            let mut matched_pop = None;
+            let mut clobbered = false;
+            while cur < end {
+                if delete.contains(&cur) {
+                    cur += 1;
+                    continue;
+                }
+                if fn_lines[cur - start].annotations.region.is_some() {
+                    clobbered = true;
+                    break;
+                }
+                match &fn_lines[cur - start].item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        cur += 1;
+                        continue;
+                    }
+                    LirItem::Inst(inst) => match inst {
+                        LirInst::Push(_) => depth += 1,
+                        LirInst::Pop(rr) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if *rr == Reg16::AF {
+                                    matched_pop = Some(cur);
+                                }
+                                break;
+                            }
+                            if RegSet::r16(*rr).intersects(saved_mask) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        LirInst::Call { target, .. } => {
+                            let c = known_runtime_call_abi(target)
+                                .map(|(_, cl)| cl)
+                                .or_else(|| fn_clobbers.get(target.as_str()).copied())
+                                .unwrap_or(all_regs);
+                            if c.intersects(saved_mask) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        LirInst::Jp { .. }
+                        | LirInst::Jr { .. }
+                        | LirInst::Djnz(_)
+                        | LirInst::JpInd(_)
+                        | LirInst::Ret(_)
+                        | LirInst::Reti
+                        | LirInst::Retn => {
+                            clobbered = true;
+                            break;
+                        }
+                        _ => {
+                            if inst.effects().writes.intersects(saved_mask) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                    },
+                    _ => {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                cur += 1;
+            }
+            let Some(i_pop) = (!clobbered).then_some(matched_pop).flatten() else {
+                continue;
+            };
+            let Some(i_restore) = next_in_bb(i_pop + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            if !matches!(
+                &fn_lines[i_restore - start].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst,
+                    src: Op8::Reg(Reg8::A),
+                }) if *dst == saved_r
+            ) || !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                i_restore + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::ALL,
+            ) {
+                continue;
+            }
+            delete.insert(i);
+            delete.insert(i_push);
+            delete.insert(i_pop);
+            delete.insert(i_restore);
+            let mut prev_inst = None;
+            let mut p = i_pop;
+            while p > after_push {
+                p -= 1;
+                if !delete.contains(&p) && matches!(fn_lines[p - start].item, LirItem::Inst(_)) {
+                    prev_inst = Some(p);
+                    break;
+                }
+            }
+            if let Some(i_pre) = prev_inst
+                && let Some(i_post) = next_in_bb(i_restore + 1, &delete, &fn_lines)
+                && let LirItem::Inst(LirInst::Ld8 {
+                    dst: tmp_e,
+                    src: Op8::Reg(Reg8::A),
+                }) = fn_lines[i_pre - start].item
+                && matches!(
+                    fn_lines[i_post - start].item,
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(t2),
+                    }) if t2 == tmp_e
+                )
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    i_post + 1,
+                    RegSet::r8(tmp_e),
+                    FlagSet::NONE,
+                )
+            {
+                delete.insert(i_pre);
+                delete.insert(i_post);
+            }
+        }
+
+        // Sub-pass 5: demote `push hl; pop iy` cursor to `HL` when `HL` is unused and preserved.
+        let hl_mask = RegSet::r16(Reg16::HL);
+        let iy_mask = RegSet::r16(Reg16::IY);
+        let mut init_pair: Option<(usize, usize)> = None;
+        let mut multiple_iy_init = false;
+        for idx in start..end {
+            if delete.contains(&idx) {
+                continue;
+            }
+            if matches!(
+                fn_lines[idx - start].item,
+                LirItem::Inst(LirInst::Push(Reg16::HL))
+            ) && let Some(next_i) = next_in_bb(idx + 1, &delete, &fn_lines)
+                && matches!(
+                    fn_lines[next_i - start].item,
+                    LirItem::Inst(LirInst::Pop(Reg16::IY))
+                )
+            {
+                if init_pair.is_some() {
+                    multiple_iy_init = true;
+                } else {
+                    init_pair = Some((idx, next_i));
+                }
+            }
+        }
+        if !multiple_iy_init && let Some((p_hl, p_iy)) = init_pair {
+            let mut can_demote = true;
+            let mut push_iy_positions: Vec<usize> = Vec::new();
+            let mut pop_iy_positions: Vec<usize> = Vec::new();
+            for idx in start..p_hl {
+                if delete.contains(&idx) {
+                    continue;
+                }
+                if fn_lines[idx - start].annotations.region.is_some() {
+                    can_demote = false;
+                    break;
+                }
+                if let LirItem::Inst(inst) = &fn_lines[idx - start].item {
+                    if matches!(inst, LirInst::Push(Reg16::IY)) {
+                        push_iy_positions.push(idx);
+                    } else if inst.effects().reads.intersects(iy_mask)
+                        || inst.effects().writes.intersects(iy_mask)
+                    {
+                        can_demote = false;
+                        break;
+                    }
+                    if let LirInst::Jp { target, .. }
+                    | LirInst::Jr { target, .. }
+                    | LirInst::Djnz(target) = inst
+                        && let Some(&tp) = label_pos.get(target.as_str())
+                        && tp > p_hl
+                    {
+                        can_demote = false;
+                        break;
+                    }
+                }
+            }
+            let mut rewrites: Vec<(usize, LirInst)> = Vec::new();
+            let mut has_call = false;
+            if can_demote {
+                for idx in (p_iy + 1)..end {
+                    if delete.contains(&idx) {
+                        continue;
+                    }
+                    if fn_lines[idx - start].annotations.region.is_some() {
+                        can_demote = false;
+                        break;
+                    }
+                    if let LirItem::Inst(inst) = &fn_lines[idx - start].item {
+                        match inst {
+                            LirInst::Pop(Reg16::IY) => pop_iy_positions.push(idx),
+                            LirInst::Push(Reg16::IY) | LirInst::JpInd(_) => {
+                                can_demote = false;
+                                break;
+                            }
+                            LirInst::Call { target, .. } => {
+                                has_call = true;
+                                let c = known_runtime_call_abi(target)
+                                    .map(|(_, cl)| cl)
+                                    .or_else(|| fn_clobbers.get(target.as_str()).copied())
+                                    .unwrap_or(all_regs);
+                                if c.intersects(hl_mask) {
+                                    can_demote = false;
+                                    break;
+                                }
+                            }
+                            LirInst::Jp { target, .. }
+                            | LirInst::Jr { target, .. }
+                            | LirInst::Djnz(target) => {
+                                if label_pos.get(target.as_str()).is_none_or(|&tp| tp <= p_iy) {
+                                    can_demote = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                let eff = inst.effects();
+                                if eff.reads.intersects(hl_mask) || eff.writes.intersects(hl_mask) {
+                                    can_demote = false;
+                                    break;
+                                }
+                                if eff.reads.intersects(iy_mask) || eff.writes.intersects(iy_mask) {
+                                    if let Some(rw) = rewrite_inst_unit_to_hl(inst, IndexReg::IY) {
+                                        rewrites.push((idx, rw));
+                                    } else {
+                                        can_demote = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if can_demote && has_call && !rewrites.is_empty() {
+                delete.insert(p_hl);
+                delete.insert(p_iy);
+                for (idx, rw) in rewrites {
+                    fn_lines[idx - start] = LirLine::from(rw);
+                }
+                let has_external_label = (start..end).any(|idx| {
+                    matches!(&fn_lines[idx - start].item, LirItem::Label(lbl)
+                        if idx > start
+                            && external_targets
+                                .get(lbl.as_str())
+                                .is_some_and(|&owner| owner != fi))
+                });
+                if !has_external_label
+                    && push_iy_positions.len() == 1
+                    && !pop_iy_positions.is_empty()
+                {
+                    delete.insert(push_iy_positions[0]);
+                    for p in pop_iy_positions {
+                        delete.insert(p);
+                    }
+                }
+            }
+        }
+
+        for (offset, line) in fn_lines.into_iter().enumerate() {
+            if !delete.contains(&(start + offset)) {
+                out.push(line);
+            }
+        }
+    }
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
+}

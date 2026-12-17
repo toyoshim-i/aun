@@ -20,7 +20,7 @@ use crate::lir::{
     RegSet, SymExpr,
 };
 
-fn is_private_ram(addr: &SymExpr) -> bool {
+pub(super) fn is_private_ram(addr: &SymExpr) -> bool {
     matches!(addr, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram")
 }
 
@@ -234,7 +234,8 @@ pub(super) fn cleanup_hal_leftovers(
     let lines = strip_dead_ix_iy_saves(lines);
     let lines = simplify_ex_de_hl_and_de_spill(&lines);
     let lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
-    fold_u16_hi_lo_build_and_hl_push_pop(&lines)
+    let lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
+    super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines)
 }
 
 fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
@@ -677,23 +678,18 @@ fn fold_u16_hi_lo_build_and_hl_push_pop(lines: &[LirLine]) -> LineBuffer {
             None
         };
 
-        // Pass A: `ld l, (hl); ld h, d; ex de, hl` (with `HL` dead after `ex de, hl`) -> `ld e, (hl)`.
+        // Pass A: `ld l, <src>; ld h, d; ex de, hl` (with `HL` dead after `ex de, hl`) -> `ld e, <src>` (#694, #714).
         for i in start..end {
             if delete.contains(&i) {
                 continue;
             }
-            if !matches!(
-                &kinds[i],
+            let src_op = match &kinds[i] {
                 RuleKind::Inst {
-                    inst: LirInst::Ld8 {
-                        dst: Reg8::L,
-                        src: Op8::HlInd,
-                    },
+                    inst: LirInst::Ld8 { dst: Reg8::L, src },
                     ..
-                }
-            ) {
-                continue;
-            }
+                } => *src,
+                _ => continue,
+            };
             let Some(i1) = next_code(i + 1, &delete) else {
                 continue;
             };
@@ -726,7 +722,7 @@ fn fold_u16_hi_lo_build_and_hl_push_pop(lines: &[LirLine]) -> LineBuffer {
             ) {
                 fn_lines[i - start] = LirLine::from(LirInst::Ld8 {
                     dst: Reg8::E,
-                    src: Op8::HlInd,
+                    src: src_op,
                 });
                 delete.insert(i1);
                 delete.insert(i2);
@@ -1349,7 +1345,7 @@ fn rewrite_op8_unit_to_hl(op: Op8, unit: IndexReg) -> Option<Op8> {
     }
 }
 
-fn rewrite_inst_unit_to_hl(inst: &LirInst, unit: IndexReg) -> Option<LirInst> {
+pub(super) fn rewrite_inst_unit_to_hl(inst: &LirInst, unit: IndexReg) -> Option<LirInst> {
     let unit_r16 = match unit {
         IndexReg::IX => Reg16::IX,
         IndexReg::IY => Reg16::IY,
