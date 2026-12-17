@@ -5,8 +5,8 @@
 use crate::cfg::Cfg;
 use crate::licm::ensure_loop_preheader;
 use crate::{
-    BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator,
-    ValueId,
+    BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, SlotId,
+    Terminator, ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -16,14 +16,14 @@ const MAX_LOOP_INSTS: usize = 128;
 /// Largest `#[hot]` loop specialized once via a conjunctive guard over multiple invariant flags (#520).
 const MAX_CONJUNCTIVE_LOOP_INSTS: usize = 256;
 
+/// Largest loop (in instructions, all blocks) duplicated by single-branch unswitching
+/// in non-`#[hot]` functions (e.g. small blit/dispatch loops under `OptGoal::Speed`, #697).
+const MAX_NON_HOT_LOOP_INSTS: usize = 96;
+
 fn clonable(inst: &IrInst) -> bool {
     !matches!(
         inst,
-        IrInst::InlineAsm { .. }
-            | IrInst::StateDispatch { .. }
-            | IrInst::StateTransition { .. }
-            | IrInst::BankEnter { .. }
-            | IrInst::BankExit { .. }
+        IrInst::InlineAsm { .. } | IrInst::StateDispatch { .. } | IrInst::StateTransition { .. }
     )
 }
 
@@ -66,6 +66,9 @@ struct Candidate {
     /// specializes one fast-path copy for all `(branch_bb, cond, then_bb, else_bb, prefer_then)` while
     /// leaving the original loop as fallback (`conjunctive == true`).
     split_cond: Option<ValueId>,
+    /// When `split_cond` is a loop-invariant `LoadLocal` inside `body` (e.g. on targets with
+    /// `rematerialize_local_loads`), holds `(slot, ty)` so the preheader can load it once (#697).
+    split_cond_load: Option<(SlotId, IrType)>,
     branches: Vec<(BlockId, ValueId, BlockId, BlockId, bool)>,
     conjunctive: bool,
     /// Dedicated single exit block and loop-defined values escaping directly outside `body`
@@ -251,8 +254,10 @@ fn find_candidate(
         .enumerate()
         .map(|(i, b)| (b.id, i))
         .collect();
+    let escaped_locals = func.escaped_locals();
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
     let mut def_ty: HashMap<ValueId, IrType> = HashMap::new();
+    let mut def_load_local: HashMap<ValueId, (SlotId, IrType)> = HashMap::new();
     let mut const_bools: HashSet<ValueId> = HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -261,6 +266,9 @@ fn find_candidate(
                 if let Some(ty) = inst_result_ty(inst) {
                     def_ty.insert(d, ty);
                 }
+            }
+            if let IrInst::LoadLocal { dst, slot, ty } = inst {
+                def_load_local.insert(*dst, (*slot, ty.clone()));
             }
             if let IrInst::ConstBool { dst, .. } = inst {
                 const_bools.insert(*dst);
@@ -355,6 +363,26 @@ fn find_candidate(
                 escaped: typed,
             })
         };
+        let mut body_stored_slots: HashSet<SlotId> = HashSet::new();
+        for &b in &body {
+            for inst in &func.blocks[idx[&b]].insts {
+                if let IrInst::StoreLocal { slot, .. } = inst {
+                    body_stored_slots.insert(*slot);
+                }
+            }
+        }
+        let inv_load_slot = |v: ValueId| -> Option<(SlotId, IrType)> {
+            let (slot, ty) = def_load_local.get(&v)?;
+            if (*slot as usize) < escaped_locals.len()
+                && !escaped_locals[*slot as usize]
+                && !body_stored_slots.contains(slot)
+                && *ty == IrType::Bool
+            {
+                Some((*slot, ty.clone()))
+            } else {
+                None
+            }
+        };
         let mut inv_branches: Vec<(BlockId, ValueId, BlockId, BlockId)> = Vec::new();
         let mut uses_by_cond: HashMap<ValueId, usize> = HashMap::new();
         let mut branches_by_cond: HashMap<ValueId, usize> = HashMap::new();
@@ -376,10 +404,11 @@ fn find_candidate(
             else {
                 continue;
             };
+            let cond_is_inv = !in_body(cond) || inv_load_slot(cond).is_some();
             if then_bb == else_bb
                 || !body.contains(&then_bb)
                 || !body.contains(&else_bb)
-                || in_body(cond)
+                || !cond_is_inv
                 || const_bools.contains(&cond)
             {
                 continue;
@@ -402,9 +431,24 @@ fn find_candidate(
             let cond = unique_conds[0];
             let has_branch = branches_by_cond.get(&cond).copied().unwrap_or(0) > 0;
             let count = uses_by_cond[&cond];
-            if (has_branch && n_insts <= MAX_LOOP_INSTS)
-                || (count >= 2 && n_insts <= MAX_CONJUNCTIVE_LOOP_INSTS)
-            {
+            let has_bank_ops = body.iter().any(|b| {
+                func.blocks[idx[b]]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::BankEnter { .. }))
+            });
+            let single_ok = if func.is_hot {
+                (has_branch && n_insts <= MAX_LOOP_INSTS)
+                    || (count >= 2 && n_insts <= MAX_CONJUNCTIVE_LOOP_INSTS)
+            } else {
+                has_branch && has_bank_ops && n_insts <= MAX_NON_HOT_LOOP_INSTS
+            };
+            if single_ok {
+                let split_cond_load = if in_body(cond) {
+                    inv_load_slot(cond)
+                } else {
+                    None
+                };
                 let branches = inv_branches
                     .into_iter()
                     .filter(|&(_, c, _, _)| c == cond)
@@ -414,11 +458,19 @@ fn find_candidate(
                     header,
                     body,
                     split_cond: Some(cond),
+                    split_cond_load,
                     branches,
                     conjunctive: false,
                     lcssa_exit,
                 });
             }
+            continue;
+        }
+        if !func.is_hot {
+            continue;
+        }
+        // Only outside-defined conditions are eligible for 2-flag / conjunctive unswitching.
+        if unique_conds.iter().any(|&c| in_body(c)) {
             continue;
         }
 
@@ -449,6 +501,7 @@ fn find_candidate(
                 header,
                 body,
                 split_cond: Some(best_cond),
+                split_cond_load: None,
                 branches,
                 conjunctive: false,
                 lcssa_exit,
@@ -481,6 +534,7 @@ fn find_candidate(
             header,
             body,
             split_cond: None,
+            split_cond_load: None,
             branches,
             conjunctive: true,
             lcssa_exit,
@@ -502,7 +556,7 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
     func: &mut IrFunction,
     conjunctive_done: &mut HashSet<BlockId>,
 ) -> bool {
-    if !func.is_hot || func.blocks.is_empty() {
+    if func.blocks.is_empty() {
         return false;
     }
     let cfg = Cfg::build(func);
@@ -697,6 +751,7 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
                 *c = c_true;
             }
         }
+        let clone_cond = rv(cond);
         for bb in &mut clones {
             for inst in &mut bb.insts {
                 if bb.id == clone_header
@@ -706,20 +761,20 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
                         if *p == pre {
                             *p = else_pre_id;
                         }
-                        if *v == cond {
+                        if *v == clone_cond {
                             *v = c_false;
                         }
                     }
                     continue;
                 }
                 inst.for_each_use_mut(|u| {
-                    if *u == cond {
+                    if *u == clone_cond {
                         *u = c_false;
                     }
                 });
             }
             if let Terminator::Branch { cond: c, .. } | Terminator::Return(Some(c)) = &mut bb.term
-                && *c == cond
+                && *c == clone_cond
             {
                 *c = c_false;
             }
@@ -739,8 +794,18 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
             }
         }
 
+        let pre_cond = if let Some((slot, ty)) = cand.split_cond_load {
+            let v = func.next_val;
+            func.next_val += 1;
+            func.blocks[idx[&pre]]
+                .insts
+                .push(IrInst::LoadLocal { dst: v, slot, ty });
+            v
+        } else {
+            cond
+        };
         func.blocks[idx[&pre]].term = Terminator::Branch {
-            cond,
+            cond: pre_cond,
             then_bb: then_pre_id,
             else_bb: else_pre_id,
         };

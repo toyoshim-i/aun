@@ -464,8 +464,20 @@ pub fn optimize_program_with_cost_model(
         .map(|f| program.fn_opt_goal(f.id))
         .collect();
     for (func, goal) in program.functions.iter_mut().zip(fn_goals) {
-        if goal == crate::OptGoal::Speed && thread_correlated_branches(func) {
-            run_cleanup_loop(func, cfg);
+        if goal == crate::OptGoal::Speed {
+            let mut changed = thread_correlated_branches(func);
+            if !cfg.unroll_small_loops && !func.blocks.is_empty() {
+                let mut unswitch_done = std::collections::HashSet::new();
+                if crate::loop_opt::unswitch_hot_invariant_loop_branches_tracking(
+                    func,
+                    &mut unswitch_done,
+                ) {
+                    changed = true;
+                }
+            }
+            if changed {
+                run_cleanup_loop(func, cfg);
+            }
         }
     }
     if cfg.rematerialize_local_loads

@@ -1117,3 +1117,108 @@ pub fn main() {
         "issue #694.4: start must fold u16 hi|lo build to ld d,(hl); inc hl; ld e,(hl); inc hl:\n{st}"
     );
 }
+
+#[test]
+fn issue697_fusion_blit_unswitches_front_and_walks_src_osr_pointer() {
+    let src = r#"
+#[export_name = "_g_level"]
+static mut G_LEVEL: u8 = 0u8;
+
+target demo : z80 {
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        bank VramR @ 0xC000..0xFFFF requires di;
+        bank VramG @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => {
+                io_out(0xF1, _g_level);
+            }
+            VramB => { io_out(0xF2, 0x00); }
+            VramR => { io_out(0xF3, 0x00); }
+            VramG => { io_out(0xF4, 0x00); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable  => asm!("ei");
+    }
+}
+
+#[space(VramB)] static mut GB: [u8; 16000] @ 0xC000;
+#[space(VramR)] static mut GR: [u8; 16000] @ 0xC000;
+#[space(VramG)] static mut GG: [u8; 16000] @ 0xC000;
+static mut SRC: [u8; 256] = [0u8; 256];
+
+#[inline(never)]
+pub fn blit_row(g0: u16, n_cols: u8, front: bool, pos: u8) {
+    let mut g: u16 = g0;
+    let mut p: u8 = pos;
+    for _c in 0u8..n_cols {
+        let m: u8 = SRC[p];
+        if m != 0u8 {
+            let vb: u8 = SRC[p +% 1u8];
+            let vr: u8 = SRC[p +% 2u8];
+            let vg: u8 = SRC[p +% 3u8];
+            if front && m != 0xFFu8 {
+                let k: u8 = !m;
+                with bank(VramB) { GB[g] = (GB[g] & k) | vb; }
+                with bank(VramR) { GR[g] = (GR[g] & k) | vr; }
+                with bank(VramG) { GG[g] = (GG[g] & k) | vg; }
+            } else {
+                with bank(VramB) { GB[g] = vb; }
+                with bank(VramR) { GR[g] = vr; }
+                with bank(VramG) { GG[g] = vg; }
+            }
+        }
+        p = p +% 4u8;
+        g = g +% 1u16;
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    blit_row(80u16, io_in(0x10u8), io_in(0x11u8) != 0u8, 0u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("blit_row:").expect("blit_row");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+
+    // 1. Unswitched into 2 countdown loops (djnz / dec b) on `front`.
+    let countdown_count = body.matches("djnz ").count() + body.matches("dec b").count();
+    assert!(
+        countdown_count >= 2,
+        "issue #697: blit_row must unswitch on `front` into 2 countdown loops:\n{body}"
+    );
+    // 2. SRC is walked via an OSR pointer (`+ 1`, `+ 2`, `+ 3`), not re-indexed from base inside the loop.
+    assert!(
+        body.contains("(ix + 1)") && body.contains("(ix + 2)") && body.contains("(ix + 3)"),
+        "issue #697: SRC[p + 0..3] must use stepped OSR pointer instead of re-indexing:\n{body}"
+    );
+    // 3. Direct-store (front == false) loop has zero `__aun_ram` spills inside its body.
+    let first_djnz = body.find("djnz ").expect("first djnz");
+    let first_target = body[first_djnz + 5..].lines().next().unwrap().trim();
+    let first_loop_start = body
+        .find(&format!("\n{first_target}:"))
+        .expect("first loop label");
+    let first_loop = &body[first_loop_start..first_djnz];
+    assert!(
+        !first_loop.contains("__aun_ram"),
+        "issue #697: direct-store unswitched loop must have zero __aun_ram spills:\n{body}"
+    );
+}

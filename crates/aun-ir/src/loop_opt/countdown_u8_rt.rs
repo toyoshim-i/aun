@@ -267,19 +267,48 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             })
         };
         let init_loc = if let Some((si, k)) = find_init(&g_insts[..g_lhs_load.unwrap_or(g_cmp_i)]) {
-            Some((guard_idx, si, k))
-        } else if cfg.preds(guard_id).len() == 1 {
-            let pre_id = cfg.preds(guard_id)[0];
-            bb_idx.get(&pre_id).and_then(|&pi| {
-                matches!(func.blocks[pi].term, Terminator::Goto(t) if t == guard_id)
-                    .then(|| find_init(&func.blocks[pi].insts))
-                    .flatten()
-                    .map(|(si, k)| (pi, si, k))
-            })
+            Some((guard_idx, si, k, true))
         } else {
-            None
+            // Walk up at most 2 single-predecessor blocks (e.g. `bb0 (iv=0, br front) -> pre -> guard`
+            // after loop unswitching, #697), stopping if any intermediate block writes `iv_slot`.
+            let mut cur_id = guard_id;
+            let mut all_goto = true;
+            let mut found = None;
+            for _ in 0..2 {
+                if cfg.preds(cur_id).len() != 1 {
+                    break;
+                }
+                let pre_id = cfg.preds(cur_id)[0];
+                let Some(&pi) = bb_idx.get(&pre_id) else {
+                    break;
+                };
+                let is_goto = matches!(func.blocks[pi].term, Terminator::Goto(t) if t == cur_id);
+                let is_branch = matches!(
+                    func.blocks[pi].term,
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } if then_bb == cur_id || else_bb == cur_id
+                );
+                if !is_goto && !is_branch {
+                    break;
+                }
+                all_goto &= is_goto;
+                if let Some((si, k)) = find_init(&func.blocks[pi].insts) {
+                    found = Some((pi, si, k, all_goto));
+                    break;
+                }
+                if func.blocks[pi]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot))
+                {
+                    break;
+                }
+                cur_id = pre_id;
+            }
+            found
         };
-        let Some((init_bi, init_ii, init_val)) = init_loc else {
+        let Some((init_bi, init_ii, init_val, drop_init)) = init_loc else {
             continue;
         };
         // Ensure `cur_v`, `next_v`, `l_lhs`, `l_cond` have no unexpected external uses.
@@ -315,7 +344,7 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             nv += 1;
             v
         };
-        if init_bi != guard_idx {
+        if drop_init && init_bi != guard_idx {
             func.blocks[init_bi].insts.remove(init_ii);
         }
         let g_b = alloc();

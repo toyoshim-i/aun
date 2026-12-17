@@ -1069,7 +1069,7 @@ pub fn reduce_loop_index_addrs_with_config(
                                 continue;
                             }
                             let bounded = is_release
-                                && ((*len > 0 && *len <= 255)
+                                && ((*len > 0 && *len <= 256)
                                     || (*elem_size == 1 && pointer_bytes == 2 && is_u16));
                             let guarded = bounded
                                 || loop_header_guards_iv_below(func, header, &body, iv_slot);

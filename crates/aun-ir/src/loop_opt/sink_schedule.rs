@@ -357,6 +357,22 @@ pub fn escaped_slot_may_alias(
     }
 }
 
+fn is_bank_transparent_for_load(
+    inst: &IrInst,
+    origins: &HashMap<ValueId, PtrOrigin>,
+    addr: ValueId,
+    globals: &[IrGlobal],
+) -> bool {
+    matches!(inst, IrInst::BankEnter { .. } | IrInst::BankExit { .. })
+        && match origins.get(&addr).copied().unwrap_or(PtrOrigin::Unknown) {
+            PtrOrigin::Local(..) => true,
+            PtrOrigin::Global(gid, _) => globals
+                .get(gid as usize)
+                .is_some_and(|g| g.space.is_none() && g.fixed_addr.is_none()),
+            _ => false,
+        }
+}
+
 pub fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
     matches!(
         inst,
@@ -957,7 +973,9 @@ pub fn insts_invariant_for_load(
     globals: &[IrGlobal],
 ) -> bool {
     for inst in insts {
-        if is_hard_mem_barrier_for_load_sink(inst) {
+        if is_hard_mem_barrier_for_load_sink(inst)
+            && !is_bank_transparent_for_load(inst, origins, addr, globals)
+        {
             return false;
         }
         match inst {
@@ -1373,7 +1391,9 @@ pub fn schedule_loads_near_use_with_context(
                         };
                     let mut hit_call_barrier = false;
                     for (j, mid) in insts.iter().enumerate().take(limit).skip(ii + 1) {
-                        let blocked = if is_hard_mem_barrier_for_load_sink(mid) {
+                        let blocked = if is_hard_mem_barrier_for_load_sink(mid)
+                            && !is_bank_transparent_for_load(mid, &origins, addr, globals)
+                        {
                             hit_call_barrier = matches!(
                                 mid,
                                 IrInst::Call { .. }
