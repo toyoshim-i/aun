@@ -610,3 +610,53 @@ fn issue684_byte_cursor_hl_across_call_and_outer_countdown() {
         "issue #684: expected ld (hl), a; inc hl; djnz inner loop:\n{body}"
     );
 }
+
+#[test]
+fn issue683_derived_iv_and_split_or_accumulators() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut PA: [u8; 8] = [0u8; 8];
+        static mut PB: [u8; 8] = [0u8; 8];
+
+        #[inline(never)]
+        pub fn set_pal_flags(pal_rb: &[u8; 8] in HL, pal_g: &[u8; 8] in DE) -> u8 in A {
+            let mut flags: u8 = 0u8;
+            for i in 0u8..8u8 {
+                let port: u8 = 0x54u8 +% i;
+                let rb: u8 = pal_rb[i];
+                io_out(port, rb);
+                let g: u8 = pal_g[i];
+                io_out(port, g);
+                flags |= (rb & 0x24u8) | (g & 0x04u8);
+            }
+            flags
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            io_out(0x53u8, set_pal_flags(&PA, &PB));
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("set_pal_flags:").expect("set_pal_flags");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("add a, 0x54"),
+        "issue #683: derived IV `0x54 + i` must be shifted directly into the loop counter:\n{body}"
+    );
+    assert!(
+        !body.contains("__aun_ram"),
+        "issue #683: flags accumulator must stay in a register without RAM spills:\n{body}"
+    );
+    assert!(
+        !body.contains("ix") && !body.contains("iy"),
+        "issue #683: pal_rb/pal_g must stay in HL/DE without IX/IY:\n{body}"
+    );
+}

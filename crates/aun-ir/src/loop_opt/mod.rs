@@ -5,6 +5,7 @@ mod countdown_u16;
 mod countdown_u32;
 mod countdown_u8_rt;
 mod iv_reduce;
+mod iv_shift;
 mod local_ssa;
 mod mem_coalesce;
 mod osr_byte_copy;
@@ -22,6 +23,7 @@ pub use countdown::*;
 pub use countdown_u16::*;
 pub use countdown_u32::*;
 pub use iv_reduce::*;
+pub use iv_shift::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
 pub use osr_byte_copy::*;
@@ -222,6 +224,8 @@ pub fn optimize_mir_loops_with_policy(
         if policy.rotate_counted_loops {
             rotate_counted_loops_with_options(func, size_mode);
         }
+        shift_derived_u8_iv(func);
+        split_or_accumulators(func);
         if policy.narrow_u16_to_u8 {
             narrow_u16_countdown_locals(func);
         }

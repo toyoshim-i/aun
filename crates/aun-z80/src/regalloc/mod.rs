@@ -1698,8 +1698,28 @@ pub fn allocate_fn_regs_full(
                         }
                     }
                     if ic.intersects(RegMask::C) {
+                        // A dynamic `PortIn`/`PortOut` whose `port` operand is `LoadLocal(s)`
+                        // (with `s` not overwritten between the load and the port op) already
+                        // wants `s` in `C` and does not clobber `s` when `s` is allocated to `C` (#683).
+                        let self_port_slot = match other {
+                            IrInst::PortIn { port, .. } | IrInst::PortOut { port, .. } => {
+                                val_slot.get(port).copied().filter(|&ps| {
+                                    let load_pos = bb.insts[..ii]
+                                        .iter()
+                                        .rposition(|x| x.dst() == Some(*port));
+                                    load_pos.is_some_and(|lp| {
+                                        !bb.insts[lp + 1..ii].iter().any(|x| {
+                                            matches!(x, IrInst::StoreLocal { slot, .. } if *slot as usize == ps)
+                                        })
+                                    })
+                                })
+                            }
+                            _ => None,
+                        };
                         for &s in &live {
-                            blocked_c[s] = true;
+                            if self_port_slot != Some(s) {
+                                blocked_c[s] = true;
+                            }
                         }
                     }
                     if ic.intersects(RegMask::D) {
