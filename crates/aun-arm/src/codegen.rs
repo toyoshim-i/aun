@@ -322,10 +322,13 @@ impl<'a> Codegen<'a> {
         self.r12_global_base = None;
         let callee_space = self.layout.fn_code_space[target_fid as usize];
         let target = fn_label(self.program, target_fid);
-        if caller_space == callee_space {
+        if self
+            .layout
+            .spaces_within_bl_range(caller_space, callee_space)
+        {
             let _ = writeln!(self.asm, "    bl {target}");
         } else {
-            // Cross-space XIP <-> SRAM call (256 MiB apart > +/-16 MiB BL range).
+            // Cross-space call exceeding +/-16 MiB BL range (e.g. XIP <-> SRAM, 256 MiB apart).
             self.emit_mov_sym("r12", &target);
             let _ = writeln!(self.asm, "    orr r12, r12, #1");
             let _ = writeln!(self.asm, "    blx r12");
@@ -334,7 +337,10 @@ impl<'a> Codegen<'a> {
 
     fn emit_call_xip_helper(&mut self, caller_space: CodeSpace, helper: &str) {
         self.r12_global_base = None;
-        if caller_space == CodeSpace::Xip {
+        if self
+            .layout
+            .spaces_within_bl_range(caller_space, CodeSpace::Xip)
+        {
             let _ = writeln!(self.asm, "    bl {helper}");
         } else {
             self.emit_mov_sym("r12", helper);

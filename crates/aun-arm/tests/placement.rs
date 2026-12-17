@@ -326,3 +326,77 @@ pub fn main() {
         "expected ScratchYCode overflow error, got: {err}"
     );
 }
+
+#[test]
+fn arm_e2e_issue702_direct_bl_between_nearby_sram_code_spaces() {
+    let src = r#"
+        target rp2350 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code @ 0x20000000..0x2000DFFF;
+            space ScratchYCode : sram_code @ 0x20081600..0x20081DFF;
+            space MainRam @ 0x20010000..0x2001FFFF;
+        }
+
+        static mut OUT: [u32; 2] @ 0x20011000;
+
+        #[space(SramCode)]
+        #[inline(never)]
+        pub fn sram_helper(x: u32) -> u32 {
+            (x +% 7u32) *% 3u32
+        }
+
+        #[space(ScratchYCode)]
+        #[inline(never)]
+        pub fn scratch_y_caller(v: u32) -> u32 {
+            sram_helper(v) +% 1u32
+        }
+
+        pub fn main() {
+            OUT[0] = scratch_y_caller(10u32);
+            OUT[1] = sram_helper(20u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+
+    // 1. Call from ScratchYCode (0x20081600) to SramCode (0x20000000) is ~518 KiB apart
+    // (< +/-16 MiB), so it must use a direct `bl` instead of `movw`/`movt`/`orr`/`blx r12`.
+    let caller_start = asm
+        .find("\n__scratch_y_caller")
+        .expect("scratch_y_caller def");
+    let caller_end = asm[caller_start..]
+        .find(".end_sram_code")
+        .map_or(asm.len(), |o| caller_start + o);
+    let caller_body = &asm[caller_start..caller_end];
+    assert!(
+        caller_body
+            .lines()
+            .any(|l| l.trim().starts_with("bl ") && l.contains("sram_helper")),
+        "issue #702: expected direct `bl sram_helper` between ScratchYCode and SramCode:\n{caller_body}"
+    );
+    assert!(
+        !caller_body.contains("blx r12"),
+        "issue #702: unexpected long-call veneer `blx r12` between nearby sram_code spaces:\n{caller_body}"
+    );
+
+    // 2. Call from XipFlash (0x10000000) to ScratchYCode/SramCode (0x20000000+, 256 MiB apart)
+    // must still use `blx r12`.
+    let main_start = asm.find("\n__main_").expect("main");
+    let main_end = asm[main_start + 1..]
+        .find("\n.sram_code")
+        .map_or(asm.len(), |o| main_start + 1 + o);
+    let main_body = &asm[main_start..main_end];
+    assert!(
+        main_body.contains("blx r12"),
+        "issue #702: XIP -> SRAM call (256 MiB apart) must still use long-call veneer:\n{main_body}"
+    );
+
+    // 3. Execute in the Thumb-2 VM to verify the PC-relative BL offset lands cleanly at SramCode.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(100_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_1000), (10 + 7) * 3 + 1);
+    assert_eq!(vm.read32(0x2001_1004), (20 + 7) * 3);
+}

@@ -20,6 +20,32 @@ pub struct SramCodeSpace {
     pub end: u32,
 }
 
+impl LayoutArm {
+    /// Returns `true` if a Thumb-2 `bl` (signed ±16 MiB PC-relative range) is guaranteed to reach
+    /// from any address in `caller` to any address in `callee`.
+    pub fn spaces_within_bl_range(&self, caller: CodeSpace, callee: CodeSpace) -> bool {
+        if caller == callee {
+            return true;
+        }
+        let range = |sp: CodeSpace| -> Option<(u32, u32)> {
+            match sp {
+                CodeSpace::Xip => Some((self.xip_origin, self.xip_end)),
+                CodeSpace::Sram(idx) => self.sram_code_spaces.get(idx).map(|s| (s.start, s.end)),
+            }
+        };
+        let (Some((a_start, a_end)), Some((b_start, b_end))) = (range(caller), range(callee))
+        else {
+            return false;
+        };
+        // Worst-case `target - (pc + 4)`:
+        // - max positive: b_end - (a_start + 4) <= 16_777_214 (0x00FF_FFFE)
+        // - max negative: b_start - (a_end + 4) >= -16_777_216 (-0x0100_0000)
+        let max_pos = (b_end as i64) - (a_start as i64 + 4);
+        let max_neg = (b_start as i64) - (a_end as i64 + 4);
+        max_pos <= 16_777_214 && max_neg >= -16_777_216
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalLoc {
     Ram(u32),
