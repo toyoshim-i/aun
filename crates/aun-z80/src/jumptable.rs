@@ -190,6 +190,165 @@ enum FnCallSpec {
     },
 }
 
+/// Analyzes an internal function's emitted LIR entry to determine which of
+/// `A` (bit 0), `D` (bit 1), `E` (bit 2), `H` (bit 3), `L` (bit 4) may be read
+/// before being overwritten. Returns `None` if the budget expires or an
+/// unanalyzable construct is hit (caller falls back to conservative type-based reads).
+fn analyze_callee_entry_reads(
+    items: &[LirItem],
+    label_pos: &HashMap<String, usize>,
+    start_idx: usize,
+    callee_ret: RetReg,
+) -> Option<u8> {
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        items: &[LirItem],
+        label_pos: &HashMap<String, usize>,
+        mut idx: usize,
+        mut killed: u8,
+        callee_ret: RetReg,
+        reads: &mut u8,
+        visited: &mut HashSet<(usize, u8)>,
+        budget: &mut usize,
+    ) -> bool {
+        const REGS: [(Reg8, u8); 5] = [
+            (Reg8::A, 0x01),
+            (Reg8::D, 0x02),
+            (Reg8::E, 0x04),
+            (Reg8::H, 0x08),
+            (Reg8::L, 0x10),
+        ];
+        while idx < items.len() {
+            if killed == 0x1F || (*reads | killed) == 0x1F {
+                return true;
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if !visited.insert((idx, killed)) {
+                return true;
+            }
+            match &items[idx] {
+                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Label(_) => {
+                    idx += 1;
+                }
+                LirItem::DataBytes(_)
+                | LirItem::DataWords(_)
+                | LirItem::Org(_)
+                | LirItem::Bndry(_)
+                | LirItem::Equ(_, _) => return false,
+                LirItem::Inst(inst) => match inst {
+                    LirInst::ExDeHl => {
+                        let d = (killed & 0x02) != 0;
+                        let e = (killed & 0x04) != 0;
+                        let h = (killed & 0x08) != 0;
+                        let l = (killed & 0x10) != 0;
+                        killed = (killed & 0x01)
+                            | (u8::from(h) << 1)
+                            | (u8::from(l) << 2)
+                            | (u8::from(d) << 3)
+                            | (u8::from(e) << 4);
+                        idx += 1;
+                    }
+                    LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
+                        if let Some(&tpos) = label_pos.get(target) {
+                            idx = tpos + 1;
+                        } else {
+                            *reads |= (!killed) & 0x1F;
+                            return true;
+                        }
+                    }
+                    LirInst::Jp {
+                        cond: Some(_),
+                        target,
+                    }
+                    | LirInst::Jr {
+                        cond: Some(_),
+                        target,
+                    }
+                    | LirInst::Djnz(target) => {
+                        let Some(&tpos) = label_pos.get(target) else {
+                            *reads |= (!killed) & 0x1F;
+                            return true;
+                        };
+                        if !dfs(
+                            items,
+                            label_pos,
+                            idx + 1,
+                            killed,
+                            callee_ret,
+                            reads,
+                            visited,
+                            budget,
+                        ) {
+                            return false;
+                        }
+                        return dfs(
+                            items,
+                            label_pos,
+                            tpos + 1,
+                            killed,
+                            callee_ret,
+                            reads,
+                            visited,
+                            budget,
+                        );
+                    }
+                    LirInst::Call { .. } | LirInst::JpInd(_) | LirInst::Raw(_) => {
+                        *reads |= (!killed) & 0x1F;
+                        return true;
+                    }
+                    LirInst::Ret(cond) => {
+                        match callee_ret {
+                            RetReg::Void => {}
+                            RetReg::RegA => *reads |= (!killed) & 0x01,
+                            RetReg::RegHl => *reads |= (!killed) & 0x18,
+                        }
+                        if cond.is_none() {
+                            return true;
+                        }
+                        idx += 1;
+                    }
+                    _ => {
+                        let eff = inst.effects();
+                        for (reg, bit) in REGS {
+                            if (killed & bit) == 0 && eff.reads.contains(RegSet::r8(reg)) {
+                                *reads |= bit;
+                            }
+                        }
+                        for (reg, bit) in REGS {
+                            if eff.writes.contains(RegSet::r8(reg)) {
+                                killed |= bit;
+                            }
+                        }
+                        idx += 1;
+                    }
+                },
+            }
+        }
+        false
+    }
+
+    let mut reads = 0u8;
+    let mut visited = HashSet::new();
+    let mut budget = 512usize;
+    if dfs(
+        items,
+        label_pos,
+        start_idx,
+        0,
+        callee_ret,
+        &mut reads,
+        &mut visited,
+        &mut budget,
+    ) {
+        Some(reads)
+    } else {
+        None
+    }
+}
+
 /// Checks forward across all reachable control-flow paths from `start_idx` whether
 /// dispatch-clobbered registers (`A`, `D`, `E`, `H`, `L`, `Z/S/PV`, `C`) are never read before
 /// being overwritten. On `default` (`!check_de_hl`), `a_preserved` reflects whether `A` arrives
@@ -279,6 +438,10 @@ fn check_dead_dfs(
                     if let Some(&tpos) = label_pos.get(target) {
                         idx = tpos + 1;
                         continue;
+                    }
+                    // Tail-call to an external function (not in `label_pos`): check its ABI reads.
+                    if let Some(FnCallSpec::Extern { reads, .. }) = fn_specs.get(target) {
+                        return reads.iter().all(|r| !k.is_live_named(r));
                     }
                     return false;
                 }
@@ -502,8 +665,26 @@ pub fn compress_jump_tables_with_annots(
         span: u8,
         table_label: String,
         entries: Vec<String>,
+        default_label: String,
         fallthrough_label: String,
         needs_fallthrough_label: bool,
+    }
+
+    // Refine internal function parameter reads using actual emitted LIR entry code
+    // (e.g. `ix_in_reg` functions take their pointer parameter in IX rather than HL/DE).
+    for (sym, spec) in &mut fn_specs {
+        if let FnCallSpec::Internal { ra, rd, re, rhl } = spec
+            && (*ra || *rd || *re || *rhl)
+            && let Some(&entry_pos) = label_pos.get(sym)
+        {
+            let ret = fn_ret_reg.get(sym).copied().unwrap_or(RetReg::Void);
+            if let Some(reads) = analyze_callee_entry_reads(items, &label_pos, entry_pos + 1, ret) {
+                *ra &= (reads & 0x01) != 0;
+                *rd &= (reads & 0x02) != 0;
+                *re &= (reads & 0x04) != 0;
+                *rhl &= (reads & 0x18) != 0;
+            }
+        }
     }
 
     let mut replacements: Vec<ChosenTable> = Vec::new();
@@ -548,125 +729,217 @@ pub fn compress_jump_tables_with_annots(
             chain.push(ek);
         }
 
-        if chain.len() < 5 {
+        // Aun's `match` lowers the final arm as an inverted branch:
+        //   [load A;] cp #LAST; jr/jp nz, default_lbl
+        //   <last arm body>
+        // Capture it so non-zero-base matches don't leave `A` live at `rep_end`.
+        let trailing_inverted = parse_inverted_entry(
+            items,
+            cur,
+            expected_load.as_ref(),
+            &label_refs,
+            &fn_ret_reg,
+            chain.len() == 1,
+            chain[0].start_idx,
+        );
+
+        let total_entries = chain.len() + usize::from(trailing_inverted.is_some());
+        if total_entries < 5 {
             i = cur.max(i + 1);
             continue;
         }
 
-        // Find the best contiguous chain slice `chain[lo..chain.len()]` (suffix) with dense values!
-        let mut best_slice: Option<(isize, usize, u8, u8, Vec<String>)> = None;
-        for lo in 0..=(chain.len() - 5) {
-            // Verify `chain[lo]` either is `lo == 0` or its leading load matches; if `chain[lo]` expects `A` already loaded, keep `load_inst` behavior:
-            let rep_start = if lo == 0 {
-                // Keep `e0`'s own `load_inst` if present, so replace starting at `cp`!
-                find_cp_idx(items, chain[0].start_idx)
-            } else {
-                // For lo > 0, `A` is live from previous cp or load at `chain[lo]`; replace starting at `chain[lo].start_idx` (or after its load).
-                if chain[lo].load_inst.is_some() {
-                    find_cp_idx(items, chain[lo].start_idx)
+        struct BestSlice {
+            savings: isize,
+            rep_start: usize,
+            rep_end: usize,
+            min_v: u8,
+            span: u8,
+            entries: Vec<String>,
+            explicit_default: Option<String>,
+        }
+        let mut best_slice: Option<BestSlice> = None;
+        let modes: [bool; 2] = if trailing_inverted.is_some() {
+            [true, false]
+        } else {
+            [false, false]
+        };
+        let mode_count = if trailing_inverted.is_some() { 2 } else { 1 };
+        for &use_inverted in &modes[..mode_count] {
+            let eff_len = chain.len() + usize::from(use_inverted);
+            if eff_len < 5 {
+                continue;
+            }
+            for lo in 0..=(eff_len - 5).min(chain.len().saturating_sub(1)) {
+                // Verify `chain[lo]` either is `lo == 0` or its leading load matches; if `chain[lo]` expects `A` already loaded, keep `load_inst` behavior:
+                let rep_start = if lo == 0 {
+                    // Keep `e0`'s own `load_inst` if present, so replace starting at `cp`!
+                    find_cp_idx(items, chain[0].start_idx)
                 } else {
-                    chain[lo].start_idx
+                    // For lo > 0, `A` is live from previous cp or load at `chain[lo]`; replace starting at `chain[lo].start_idx` (or after its load).
+                    if chain[lo].load_inst.is_some() {
+                        find_cp_idx(items, chain[lo].start_idx)
+                    } else {
+                        chain[lo].start_idx
+                    }
+                };
+                let rep_end = if use_inverted {
+                    trailing_inverted.as_ref().unwrap().2
+                } else {
+                    chain[chain.len() - 1].end_idx
+                };
+
+                let slice = &chain[lo..];
+                let mut val_map: BTreeMap<u8, String> = BTreeMap::new();
+                for e in slice {
+                    val_map.entry(e.imm).or_insert_with(|| e.target.clone());
                 }
-            };
-            let rep_end = chain[chain.len() - 1].end_idx;
+                if use_inverted {
+                    let (last_imm, _, _) = trailing_inverted.as_ref().unwrap();
+                    val_map
+                        .entry(*last_imm)
+                        .or_insert_with(|| "__AUN_JT_LAST__".to_string());
+                }
+                if val_map.len() < 5 {
+                    continue;
+                }
+                let min_v = *val_map.keys().next().unwrap();
+                let max_v = *val_map.keys().next_back().unwrap();
+                let span_u16 = (max_v as u16) - (min_v as u16) + 1;
+                if span_u16 > 127 {
+                    continue;
+                }
+                let span = span_u16 as u8;
+                if val_map.len() * 2 < span as usize {
+                    continue;
+                }
 
-            let slice = &chain[lo..];
-            let mut val_map: BTreeMap<u8, String> = BTreeMap::new();
-            for e in slice {
-                val_map.entry(e.imm).or_insert_with(|| e.target.clone());
-            }
-            if val_map.len() < 5 {
-                continue;
-            }
-            let min_v = *val_map.keys().next().unwrap();
-            let max_v = *val_map.keys().next_back().unwrap();
-            let span_u16 = (max_v as u16) - (min_v as u16) + 1;
-            if span_u16 > 127 {
-                continue;
-            }
-            let span = span_u16 as u8;
-            if val_map.len() * 2 < span as usize {
-                continue;
-            }
+                // Check that all case targets have dead A, DE, HL, and flags!
+                let all_targets_safe = val_map.values().all(|t| {
+                    if t == "__AUN_JT_LAST__" {
+                        check_dead_at(
+                            items, &label_pos, &fn_specs, rep_end, true, false, cur_fn_ret,
+                        )
+                    } else {
+                        label_pos.get(t).is_some_and(|&tp| {
+                            check_dead_at(
+                                items,
+                                &label_pos,
+                                &fn_specs,
+                                tp + 1,
+                                true,
+                                false,
+                                cur_fn_ret,
+                            )
+                        })
+                    }
+                });
+                if !all_targets_safe {
+                    continue;
+                }
 
-            // Check that all case targets have dead A, DE, HL, and flags!
-            let all_targets_safe = val_map.values().all(|t| {
-                label_pos.get(t).is_some_and(|&tp| {
+                // Default path preserves A only when min_v == 0 with no holes (cp #span; jp nc).
+                let has_holes = val_map.len() < span as usize;
+                let a_preserved_default = min_v == 0 && !has_holes;
+                let default_safe = if use_inverted {
+                    let (_, def_lbl, _) = trailing_inverted.as_ref().unwrap();
+                    label_pos.get(def_lbl).is_some_and(|&dp| {
+                        check_dead_at(
+                            items,
+                            &label_pos,
+                            &fn_specs,
+                            dp + 1,
+                            has_holes,
+                            a_preserved_default,
+                            cur_fn_ret,
+                        )
+                    })
+                } else {
                     check_dead_at(
                         items,
                         &label_pos,
                         &fn_specs,
-                        tp + 1,
-                        true,
+                        rep_end,
                         false,
+                        a_preserved_default,
                         cur_fn_ret,
                     )
-                })
-            });
-            if !all_targets_safe {
-                continue;
-            }
-
-            // Default path preserves A only when min_v == 0 with no holes (cp #span; jp nc).
-            let a_preserved_default = min_v == 0 && val_map.len() == span as usize;
-            if !check_dead_at(
-                items,
-                &label_pos,
-                &fn_specs,
-                rep_end,
-                false,
-                a_preserved_default,
-                cur_fn_ret,
-            ) {
-                continue;
-            }
-
-            let before_bytes: usize = items[rep_start..rep_end]
-                .iter()
-                .filter_map(|it| match it {
-                    LirItem::Inst(ins) => Some(ins.byte_len()),
-                    _ => None,
-                })
-                .sum();
-            let has_top_bound = (min_v as u16) + (span as u16) < 256;
-            let after_bytes = usize::from(min_v > 0) * 2
-                + usize::from(has_top_bound) * 2
-                + 3 // jp nc/c, default
-                + 3 // ld hl, #table
-                + 3 // jp __aun_jtbl_dispatch
-                + (span as usize) * 2;
-            let dispatch_overhead = if !reuse_dispatch && replacements.is_empty() && table_id == 0 {
-                10
-            } else {
-                0
-            };
-            let savings = (before_bytes as isize) - ((after_bytes + dispatch_overhead) as isize);
-            if savings < 2 {
-                continue;
-            }
-
-            if best_slice.as_ref().is_none_or(|b| savings > b.0) {
-                let mut entries = Vec::with_capacity(span as usize);
-                for offset in 0..span {
-                    let v = min_v + offset;
-                    entries.push(
-                        val_map
-                            .get(&v)
-                            .cloned()
-                            .unwrap_or_else(|| "__AUN_JT_DEFAULT__".to_string()),
-                    );
+                };
+                if !default_safe {
+                    continue;
                 }
-                best_slice = Some((savings, rep_start, min_v, span, entries));
+
+                let before_bytes: usize = items[rep_start..rep_end]
+                    .iter()
+                    .filter_map(|it| match it {
+                        LirItem::Inst(ins) => Some(ins.byte_len()),
+                        _ => None,
+                    })
+                    .sum();
+                let has_top_bound = (min_v as u16) + (span as u16) < 256;
+                let after_bytes = usize::from(min_v > 0) * 2
+                    + usize::from(has_top_bound) * 2
+                    + 3 // jp nc/c, default
+                    + 3 // ld hl, #table
+                    + 3 // jp __aun_jtbl_dispatch
+                    + (span as usize) * 2;
+                let dispatch_overhead =
+                    if !reuse_dispatch && replacements.is_empty() && table_id == 0 {
+                        10
+                    } else {
+                        0
+                    };
+                let savings =
+                    (before_bytes as isize) - ((after_bytes + dispatch_overhead) as isize);
+                if savings < 2 {
+                    continue;
+                }
+
+                if best_slice.as_ref().is_none_or(|b| savings > b.savings) {
+                    let mut entries = Vec::with_capacity(span as usize);
+                    for offset in 0..span {
+                        let v = min_v + offset;
+                        entries.push(
+                            val_map
+                                .get(&v)
+                                .cloned()
+                                .unwrap_or_else(|| "__AUN_JT_DEFAULT__".to_string()),
+                        );
+                    }
+                    let explicit_default = if use_inverted {
+                        Some(trailing_inverted.as_ref().unwrap().1.clone())
+                    } else {
+                        None
+                    };
+                    best_slice = Some(BestSlice {
+                        savings,
+                        rep_start,
+                        rep_end,
+                        min_v,
+                        span,
+                        entries,
+                        explicit_default,
+                    });
+                }
             }
         }
 
-        if let Some((_, rep_start, min_v, span, entries)) = best_slice {
-            let rep_end = chain[chain.len() - 1].end_idx;
+        if let Some(BestSlice {
+            rep_start,
+            rep_end,
+            min_v,
+            span,
+            entries,
+            explicit_default,
+            ..
+        }) = best_slice
+        {
             let (fallthrough_label, needs_fallthrough_label) = match find_next_label(items, rep_end)
             {
                 Some(l) => (l, false),
                 None => (format!("{label_prefix}def_{table_id}"), true),
             };
+            let default_label = explicit_default.unwrap_or_else(|| fallthrough_label.clone());
             let table_label = format!("{label_prefix}{table_id}");
             table_id += 1;
 
@@ -677,9 +950,11 @@ pub fn compress_jump_tables_with_annots(
                 span,
                 table_label,
                 entries,
+                default_label,
                 fallthrough_label,
                 needs_fallthrough_label,
             });
+            cur = cur.max(rep_end);
         }
 
         i = cur.max(i + 1);
@@ -725,7 +1000,7 @@ pub fn compress_jump_tables_with_annots(
 
         new_items.push(LirItem::Inst(LirInst::Jp {
             cond: Some(oob_cond),
-            target: rep.fallthrough_label.clone(),
+            target: rep.default_label.clone(),
         }));
         new_items.push(LirItem::Inst(LirInst::Ld16Imm {
             dst: Reg16::HL,
@@ -746,9 +1021,11 @@ pub fn compress_jump_tables_with_annots(
             );
         }
 
-        // Point any hole entries to the fallthrough label.
+        // Point hole entries to `default_label` and inverted-last entry to `fallthrough_label`.
         for e in &mut rep.entries {
             if e == "__AUN_JT_DEFAULT__" {
+                *e = rep.default_label.clone();
+            } else if e == "__AUN_JT_LAST__" {
                 *e = rep.fallthrough_label.clone();
             }
         }
@@ -944,6 +1221,83 @@ fn parse_entry(
         target,
         end_idx: idx,
     })
+}
+
+fn parse_inverted_entry(
+    items: &[LirItem],
+    mut idx: usize,
+    expected_load: Option<&LirInst>,
+    label_refs: &HashMap<String, usize>,
+    fn_ret_reg: &HashMap<String, RetReg>,
+    is_second_entry: bool,
+    first_start_idx: usize,
+) -> Option<(u8, String, usize)> {
+    while idx < items.len()
+        && matches!(
+            items[idx],
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+        )
+    {
+        idx += 1;
+    }
+    if idx < items.len()
+        && let LirItem::Label(lbl) = &items[idx]
+    {
+        if label_refs.get(lbl).copied().unwrap_or(0) > 0 || fn_ret_reg.contains_key(lbl) {
+            return None;
+        }
+        idx += 1;
+    }
+    while idx < items.len()
+        && matches!(
+            items[idx],
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+        )
+    {
+        idx += 1;
+    }
+
+    if idx < items.len()
+        && let LirItem::Inst(inst) = &items[idx]
+        && is_a_load(inst)
+    {
+        if let Some(exp) = expected_load {
+            if inst != exp {
+                return None;
+            }
+        } else if !(is_second_entry && prev_saved_a_into(items, first_start_idx, inst)) {
+            return None;
+        }
+        idx += 1;
+    }
+
+    let imm = match items.get(idx)? {
+        LirItem::Inst(LirInst::Alu8 {
+            op: AluOp8::Cp,
+            src: Op8::Imm(imm),
+        }) => *imm,
+        LirItem::Inst(LirInst::Alu8 {
+            op: AluOp8::Or,
+            src: Op8::Reg(Reg8::A),
+        }) => 0,
+        _ => return None,
+    };
+    idx += 1;
+
+    let default_target = match items.get(idx)? {
+        LirItem::Inst(LirInst::Jp {
+            cond: Some(Cond::NZ),
+            target,
+        }) => target.clone(),
+        LirItem::Inst(LirInst::Jr {
+            cond: Some(Cond::NZ),
+            target,
+        }) => target.clone(),
+        _ => return None,
+    };
+    idx += 1;
+
+    Some((imm, default_target, idx))
 }
 
 #[cfg(test)]
@@ -1380,6 +1734,127 @@ stage1_hit_bb8:
                 .iter()
                 .any(|it| matches!(it, LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, .. }))),
             "leading ld a, (__aun_ram + 809) must be preserved"
+        );
+    }
+
+    #[test]
+    fn compresses_trailing_inverted_match_with_ix_in_reg_callee_and_extern_tail() {
+        let asm = "\
+fetch_u8:
+    ld l, (ix+1)
+    ld h, (ix+2)
+    inc hl
+    ld (ix+1), l
+    ld (ix+2), h
+    dec hl
+    ld a, (hl)
+    ret
+dispatch:
+    call fetch_u8
+    cp 0xF5
+    jp z, c_f5
+    cp 0xF6
+    jp z, c_f6
+    cp 0xF7
+    jp z, c_f7
+    cp 0xF8
+    jp z, c_f8
+    cp 0xF9
+    jp z, c_f9
+    cp 0xFA
+    jp z, c_fa
+    cp 0xFB
+    jp z, c_fb
+    cp 0xFC
+    jp z, c_fc
+    cp 0xFD
+    jp z, c_fd
+    cp 0xFE
+    jp z, c_fe
+    cp 0xFF
+    jp nz, def_arm
+    call fetch_u8
+    ret
+c_f5:
+    call fetch_u8
+    ret
+c_f6:
+    call fetch_u8
+    ret
+c_f7:
+    call fetch_u8
+    ret
+c_f8:
+    call fetch_u8
+    ret
+c_f9:
+    call fetch_u8
+    ret
+c_fa:
+    call fetch_u8
+    ret
+c_fb:
+    call fetch_u8
+    ret
+c_fc:
+    call fetch_u8
+    ret
+c_fd:
+    call fetch_u8
+    ret
+c_fe:
+    call fetch_u8
+    ret
+def_arm:
+    ld e, 0x28
+    xor a
+    jp ext_write
+";
+        let mut prog = IrProgram::default();
+        let mut fetch_fn = dummy_fn("fetch_u8", IrType::Int(aun_ir::IntType::U8));
+        fetch_fn.param_count = 1;
+        fetch_fn.locals.push(aun_ir::LocalSlot {
+            id: 0,
+            name: "c".into(),
+            ty: IrType::Int(aun_ir::IntType::U16),
+            mutable: false,
+        });
+        prog.functions.push(fetch_fn);
+        prog.functions.push(dummy_fn("dispatch", IrType::Unit));
+        prog.externs.push(aun_ir::IrExternFn {
+            name: "ext_write".into(),
+            params: vec![
+                ("reg".into(), IrType::Int(aun_ir::IntType::U8), "E".into()),
+                ("val".into(), IrType::Int(aun_ir::IntType::U8), "A".into()),
+            ],
+            ret: None,
+            clobbers: Some(vec!["AF".into(), "DE".into(), "HL".into()]),
+            requires_di: false,
+            requires_banks: vec![],
+            fixed_addr: None,
+            no_callback: false,
+            owner_state: None,
+            wcet_tstates: None,
+            stack_bytes: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        });
+
+        let mut items = parse_zilog_to_lir(asm);
+        let n = compress_jump_tables(&prog, &mut items);
+        assert_eq!(
+            n, 1,
+            "expected non-zero-base match with trailing inverted branch, ix_in_reg callee, and extern tail-call to form 1 jump table"
+        );
+        assert!(items.iter().any(|it| matches!(
+            it,
+            LirItem::Label(l) if l == "__aun_jtbl_dispatch"
+        )));
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, LirItem::DataWords(w) if w.len() == 11)),
+            "expected 11-entry jump table for cases 0xF5..=0xFF"
         );
     }
 }
