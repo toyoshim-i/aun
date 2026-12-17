@@ -1327,11 +1327,15 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         return;
     }
     let mut pushed_cs: Vec<&'static str> = Vec::new();
-    for l in &lines[fn_start..fn_end] {
+    let mut entry_push_off: Option<usize> = None;
+    let mut entry_push_inner = String::new();
+    for (off, l) in lines[fn_start..fn_end].iter().enumerate() {
         let t = l.trim();
         if let Some(rest) = t.strip_prefix("push {")
             && let Some(inner) = rest.strip_suffix('}')
         {
+            entry_push_off = Some(off);
+            entry_push_inner = inner.to_string();
             for &cand in &["r4", "r5", "r6", "r7", "r8", "r10", "r11"] {
                 if (all_mentioned_mask(inner) & reg_mask(cand)) != 0 {
                     pushed_cs.push(cand);
@@ -1340,9 +1344,41 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
             break;
         }
     }
-    if pushed_cs.is_empty() {
+    // Unused callee-saved regs (e.g. `r11`) can be added to a leaf function's `push {..., lr}` /
+    // `pop {..., pc}` when `sp` is never referenced directly (#716).
+    let unpushed_cs: Vec<&'static str> = {
+        let chunk = &lines[fn_start..fn_end];
+        let can_widen = entry_push_off.is_some()
+            && entry_push_inner.ends_with("lr")
+            && chunk.iter().any(|l| {
+                let t = l.trim();
+                t.starts_with("pop {") && t.ends_with("pc}")
+            })
+            && !chunk.iter().any(|l| {
+                let t = l.trim();
+                t.contains("sp")
+                    || t.starts_with("bl ")
+                    || t.starts_with("blx ")
+                    || t.starts_with("bx ")
+                    || (t.starts_with("push {") && t != format!("push {{{entry_push_inner}}}"))
+                    || (t.starts_with("pop {") && !t.ends_with("pc}"))
+            });
+        if can_widen {
+            let fn_mask = chunk
+                .iter()
+                .fold(0u16, |acc, l| acc | all_mentioned_mask(l));
+            ["r4", "r5", "r6", "r7", "r8", "r10", "r11"]
+                .into_iter()
+                .filter(|&r| !pushed_cs.contains(&r) && (fn_mask & reg_mask(r)) == 0)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if pushed_cs.is_empty() && unpushed_cs.is_empty() {
         return;
     }
+    let mut newly_pushed: Vec<&'static str> = Vec::new();
     // Skip functions with `r9` address escape (non-frame uses of `r9`).
     if lines[fn_start..fn_end].iter().any(|l| {
         let t = l.trim();
@@ -1478,6 +1514,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
         }
         let mut free_cs: Vec<&'static str> = pushed_cs
             .iter()
+            .chain(unpushed_cs.iter())
             .copied()
             .filter(|&r| ((loop_touched | live_before[h_off]) & reg_mask(r)) == 0)
             .collect();
@@ -1551,6 +1588,9 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                 continue;
             }
             let Some(rfree) = free.next() else { continue };
+            if unpushed_cs.contains(&rfree) && !newly_pushed.contains(&rfree) {
+                newly_pushed.push(rfree);
+            }
             if rfree == "r14" {
                 r14_loops.push((h_off, latch_off));
             }
@@ -1639,6 +1679,22 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
             prefix.push_str(&lines[fn_start + h_off]);
             lines[fn_start + h_off] = prefix;
             hoisted_any[h_off] = true;
+        }
+    }
+    if !newly_pushed.is_empty()
+        && let Some(poff) = entry_push_off
+    {
+        let mut all_cs: Vec<&'static str> = pushed_cs;
+        all_cs.extend(newly_pushed);
+        all_cs.sort_by_key(|r| reg_mask(r).trailing_zeros());
+        all_cs.dedup();
+        let list = all_cs.join(", ");
+        lines[fn_start + poff] = format!("    push {{{list}, lr}}");
+        for l in &mut lines[fn_start..fn_end] {
+            let t = l.trim();
+            if t.starts_with("pop {") && t.ends_with("pc}") {
+                *l = format!("    pop {{{list}, pc}}");
+            }
         }
     }
 }

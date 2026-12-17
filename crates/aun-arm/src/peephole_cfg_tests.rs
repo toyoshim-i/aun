@@ -678,3 +678,49 @@ __mix__bb3:
         "issue #635: expected loop counter r12 increment preserved:\n{out}"
     );
 }
+
+#[test]
+fn issue716_hoist_loop_r9_loads_widens_leaf_push_pop_to_use_r11() {
+    let asm = "\
+render_voice_svf:
+    push {r4, r5, r6, r7, r8, r10, lr}
+    mov r7, r0
+render_voice_svf__hp:
+    ldrsh r8, [r7, #0]
+    add r12, r8, r4
+    ldr r2, [r9, #184]
+    smlawb r10, r2, r12, r5
+    add r2, r10, r6
+    ldr r0, [r9, #188]
+    smlawb r3, r0, r4, r6
+    add r0, r3, r2
+    strh r0, [r7, #0]
+    add r7, r7, #2
+    ldr r1, [r9, #196]
+    cmp r7, r1
+    add r1, r1, #1
+    blo render_voice_svf__hp
+    add r0, r4, r5
+    add r0, r0, r6
+    add r0, r0, r8
+    add r0, r0, r10
+    pop {r4, r5, r6, r7, r8, r10, pc}
+";
+    let out = run_cfg_post_opts(asm);
+    assert!(
+        out.contains("push {r4, r5, r6, r7, r8, r10, r11, lr}")
+            && out.contains("pop {r4, r5, r6, r7, r8, r10, r11, pc}"),
+        "issue #716: unused callee-saved r11 should be added to leaf push/pop:\n{out}"
+    );
+    assert!(
+        out.contains("ldr r11, [r9, #"),
+        "issue #716: a loop-invariant [r9] load should be hoisted into r11:\n{out}"
+    );
+    let lp_start = out.find("render_voice_svf__hp:").unwrap();
+    let lp_body = &out[lp_start..];
+    let reloads_in_loop = lp_body.matches("[r9, #").count();
+    assert!(
+        reloads_in_loop <= 1,
+        "issue #716: expected at least 2 of 3 [r9] reloads hoisted (r11 + r14), got {reloads_in_loop}:\n{out}"
+    );
+}
