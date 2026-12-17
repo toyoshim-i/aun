@@ -139,6 +139,108 @@ pub(super) fn emit_function(
     let use_fast_entry = fa.uses_ix_static_fast_entry(env.opts.check_bounds);
     let only_fast = fa.uses_ix_static_only_fast(env.opts.check_bounds);
     let body_save_ix = if use_fast_entry { false } else { save_ix };
+    let has_fixed_stack_params = program.fixed_abi_stack_params.contains_key(&func.id);
+    if let Some(stack_params) = program.fixed_abi_stack_params.get(&func.id) {
+        // #699: Unpack any incoming register params (`0` in A/HL/DEHL, `1` in E/DE) into their
+        // Uchiguri slots first so AF/BC/DE/HL are all free to pop the callee-cleanup stack args
+        // without clobbering IX or IY.
+        if func.param_count > 0
+            && !stack_params.contains(&0)
+            && slot_is_read(func, 0)
+            && let Some(&p0_addr) = layout.slot_addrs.get(&(func.id, func.locals[0].id))
+        {
+            let m0 = fmt_uchiguri_mem(layout.ram_base, p0_addr);
+            match program.type_size(&func.locals[0].ty) {
+                1 => {
+                    emit_inst!(asm, Ld, b::arg(&m0), b::r8(Reg8::A)).unwrap();
+                }
+                2 => {
+                    emit_inst!(asm, Ld, b::arg(&m0), b::r16(Reg16::HL)).unwrap();
+                }
+                4 => {
+                    let m2 = fmt_uchiguri_mem(layout.ram_base, p0_addr.wrapping_add(2));
+                    emit_inst!(asm, Ld, b::arg(&m0), b::r16(Reg16::DE)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m2), b::r16(Reg16::HL)).unwrap();
+                }
+                _ => {}
+            }
+        }
+        if fa.uses_reg_param1
+            && func.param_count > 1
+            && !stack_params.contains(&1)
+            && slot_is_read(func, 1)
+            && let Some(&p1_addr) = layout.slot_addrs.get(&(func.id, func.locals[1].id))
+        {
+            let m1 = fmt_uchiguri_mem(layout.ram_base, p1_addr);
+            match program.type_size(&func.locals[1].ty) {
+                1 => {
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m1), b::r8(Reg8::A)).unwrap();
+                }
+                2 => {
+                    emit_inst!(asm, Ld, b::arg(&m1), b::r16(Reg16::DE)).unwrap();
+                }
+                _ => {}
+            }
+        }
+        // Pop return address into HL, pop each stack arg (left-to-right, matching right-to-left
+        // caller push) into its Uchiguri slot, then push the return address back.
+        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+        let mut si = 0usize;
+        while si < stack_params.len() {
+            let p_idx = stack_params[si];
+            let p = &func.locals[p_idx];
+            let sz = program.type_size(&p.ty);
+            let addr = layout.slot_addrs.get(&(func.id, p.id)).copied();
+            if sz == 4 {
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+                if let Some(a) = addr {
+                    let m_lo = fmt_uchiguri_mem(layout.ram_base, a);
+                    emit_inst!(asm, Ld, b::arg(&m_lo), b::r16(Reg16::BC)).unwrap();
+                }
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+                if let Some(a) = addr {
+                    let m_hi = fmt_uchiguri_mem(layout.ram_base, a.wrapping_add(2));
+                    emit_inst!(asm, Ld, b::arg(&m_hi), b::r16(Reg16::BC)).unwrap();
+                }
+                si += 1;
+            } else if sz == 2 {
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+                if let Some(a) = addr {
+                    let m = fmt_uchiguri_mem(layout.ram_base, a);
+                    emit_inst!(asm, Ld, b::arg(&m), b::r16(Reg16::BC)).unwrap();
+                }
+                si += 1;
+            } else if si + 1 < stack_params.len()
+                && program.type_size(&func.locals[stack_params[si + 1]].ty) == 1
+            {
+                let next_p = &func.locals[stack_params[si + 1]];
+                let next_addr = layout.slot_addrs.get(&(func.id, next_p.id)).copied();
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+                if let Some(a0) = addr {
+                    let m0 = fmt_uchiguri_mem(layout.ram_base, a0);
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m0), b::r8(Reg8::A)).unwrap();
+                }
+                if let Some(a1) = next_addr {
+                    let m1 = fmt_uchiguri_mem(layout.ram_base, a1);
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m1), b::r8(Reg8::A)).unwrap();
+                }
+                si += 2;
+            } else {
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+                emit_inst!(asm, Dec, b::r16(Reg16::SP)).unwrap();
+                if let Some(a0) = addr {
+                    let m0 = fmt_uchiguri_mem(layout.ram_base, a0);
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m0), b::r8(Reg8::A)).unwrap();
+                }
+                si += 1;
+            }
+        }
+        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+    }
     if ix_param_slot.is_none() && body_save_ix {
         emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
     }
@@ -734,6 +836,7 @@ pub(super) fn emit_function(
     }
     let mut entry_hl_ptr: Option<(super::HlBase, i32)> = None;
     if func.param_count > 0
+        && !has_fixed_stack_params
         && fast_skip_slot != Some(0)
         && iy_param_slot != Some(0)
         && !p0_unpacked
@@ -794,6 +897,7 @@ pub(super) fn emit_function(
         }
     }
     if fa.uses_reg_param1
+        && !has_fixed_stack_params
         && fast_skip_slot != Some(1)
         && iy_param_slot != Some(1)
         && !fa.entry_direct_params.contains_key(&1)

@@ -1576,6 +1576,22 @@ pub fn analyze_program_with_contract(
             }
         }
     }
+    for (&fid, stack_params) in &program.fixed_abi_stack_params {
+        if let Some(f) = program.functions.get(fid as usize) {
+            let cleanup: u16 = stack_params
+                .iter()
+                .filter_map(|&p| f.locals.get(p))
+                .map(|l| program.type_size(&l.ty))
+                .sum();
+            if cleanup > 0 {
+                callee_cleanup_bytes.insert(f.name.clone(), cleanup);
+                callee_cleanup_bytes.insert(z80_sym(&f.name), cleanup);
+                if let Some(ref exp) = f.export_name {
+                    callee_cleanup_bytes.insert(exp.clone(), cleanup);
+                }
+            }
+        }
+    }
     for (k, &bytes) in &contract.extern_bytes {
         let norm = normalize_stack_target(k);
         let detail = format!("declared stack({bytes}) in aun.toml [stack.externs]");

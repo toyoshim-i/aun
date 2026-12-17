@@ -131,6 +131,9 @@ fn collect_pub_trampoline_stack_slots(
     ram_base: u16,
     ram_end: u16,
 ) -> Option<Vec<(u16, u16)>> {
+    if program.fixed_abi_stack_params.contains_key(&fid) {
+        return None;
+    }
     let func = &program.functions[fid as usize];
     let stack_start = if param_count >= 2 {
         let p0_sz = program.type_size(&func.locals[0].ty);

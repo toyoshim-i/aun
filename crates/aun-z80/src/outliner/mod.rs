@@ -27,6 +27,14 @@ pub fn collect_stack_cleanup_extern_syms(program: &aun_ir::IrProgram) -> HashSet
             out.insert(ef.name.clone());
         }
     }
+    for &fid in program.fixed_abi_stack_params.keys() {
+        if let Some(f) = program.functions.get(fid as usize) {
+            out.insert(crate::analysis::z80_sym(&f.name));
+            if let Some(ref exp) = f.export_name {
+                out.insert(exp.clone());
+            }
+        }
+    }
     out
 }
 

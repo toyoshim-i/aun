@@ -745,6 +745,7 @@ impl ProgramAnalysis {
                     || drop_cold_prefix
                     || drop_tiny_readonly_ptr
                     || drop_seq_hl_leaf_ptr
+                    || program.fixed_abi_stack_params.contains_key(&func.id)
                 {
                     ix_param_slot = None;
                     ix_param_alias_slots.clear();
@@ -1245,6 +1246,7 @@ impl ProgramAnalysis {
                 .chain(fns[i].ix_local_slots())
                 .collect();
             if fns[i].uses_ix()
+                && !program.fixed_abi_stack_params.contains_key(&func.id)
                 && let Some((iy_p, iy_aliases)) = detect_iy_param(
                     program,
                     func,

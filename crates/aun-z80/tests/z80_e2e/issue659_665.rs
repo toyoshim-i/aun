@@ -1316,3 +1316,123 @@ pub fn main() {
         "jitter should compute 52 - 128 = -76"
     );
 }
+
+#[test]
+fn issue699_non_naked_in_stack_params_work_from_aun_and_asm() {
+    let src = r#"
+pub struct HitFlash {
+    timer: u8,
+    x_px: u8,
+    y_px: u16,
+    color: u8,
+}
+pub struct State {
+    flash_next: u8,
+    flashes: [HitFlash; 4],
+}
+static mut G_STATE: State @ 0xD000;
+static mut MIX_RES: [u16; 2] @ 0xD100;
+
+#[inline(never)]
+#[export_name = "_physics_add_flash"]
+pub fn _physics_add_flash(x_px: u8 in stack, y_px: u16 in stack, color: u8 in stack) {
+    let idx: u8 = G_STATE.flash_next;
+    G_STATE.flash_next = (idx +% 1u8) & 3u8;
+    let f: &mut HitFlash = &mut G_STATE.flashes[idx];
+    f.timer = 2u8;
+    f.x_px = x_px;
+    f.y_px = y_px;
+    f.color = color;
+}
+
+#[inline(never)]
+#[export_name = "_mix_add"]
+pub fn _mix_add(a: u8 in A, b: u16 in stack, c: u8 in stack, d: u8 in stack) -> u16 in HL {
+    (a as u16) +% b +% (c as u16) +% (d as u16)
+}
+
+#[export_name = "_main"]
+pub fn main() {
+    // 1. Call all-stack fn from Aun
+    _physics_add_flash(0x12u8, 0x3456u16, 0x78u8);
+    // 2. Call all-stack fn from asm (push color, y_px, x_px right-to-left)
+    asm!("
+        ld a, 0xCD
+        push af
+        inc sp
+        ld hl, 0x9ABC
+        push hl
+        ld a, 0xEF
+        push af
+        inc sp
+        call _physics_add_flash
+    ", clobbers(A, F, B, C, D, E, H, L));
+    // 3. Call mixed reg+stack fn from Aun
+    MIX_RES[0] = _mix_add(10u8, 0x1000u16, 20u8, 30u8);
+    // 4. Call mixed reg+stack fn from asm (a=5 in A, b=0x2000, c=7, d=9 on stack)
+    asm!("
+        ld a, 9
+        push af
+        inc sp
+        ld a, 7
+        push af
+        inc sp
+        ld hl, 0x2000
+        push hl
+        ld a, 5
+        call _mix_add
+        ld (0xD102), hl
+    ", clobbers(A, F, B, C, D, E, H, L));
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("issue #699 front-end should accept in stack");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #699 z80 codegen should succeed");
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ix = 0x55AA;
+    cpu.iy = 0xAA55;
+    cpu.call(&mut hal, out.symbols["_main"], 0, 200_000);
+    assert_eq!(cpu.sp, 0xF000, "SP must be balanced after callee-pop calls");
+    assert_eq!(cpu.ix, 0x55AA, "IX must be preserved");
+    assert_eq!(cpu.iy, 0xAA55, "IY must be preserved");
+
+    // G_STATE.flash_next == 2
+    assert_eq!(cpu.read8(0xD000), 2);
+    // flashes[0] @ 0xD001: timer=2, x_px=0x12, y_px=0x3456, color=0x78
+    assert_eq!(cpu.read8(0xD001), 2);
+    assert_eq!(cpu.read8(0xD002), 0x12);
+    assert_eq!(cpu.read16(0xD003), 0x3456);
+    assert_eq!(cpu.read8(0xD005), 0x78);
+    // flashes[1] @ 0xD006: timer=2, x_px=0xEF, y_px=0x9ABC, color=0xCD
+    assert_eq!(cpu.read8(0xD006), 2);
+    assert_eq!(cpu.read8(0xD007), 0xEF);
+    assert_eq!(cpu.read16(0xD008), 0x9ABC);
+    assert_eq!(cpu.read8(0xD00A), 0xCD);
+    assert!(
+        out.stack_analysis
+            .function_bounds
+            .contains_key("_physics_add_flash"),
+        "expected static stack bound for _physics_add_flash, unknowns={:?}",
+        out.stack_analysis.unknowns
+    );
+    assert!(
+        out.stack_analysis.function_bounds.contains_key("_mix_add"),
+        "expected static stack bound for _mix_add, unknowns={:?}",
+        out.stack_analysis.unknowns
+    );
+    // MIX_RES[0] = 10 + 0x1000 + 20 + 30 = 0x103C
+    assert_eq!(cpu.read16(0xD100), 0x103C);
+    // MIX_RES[1] = 5 + 0x2000 + 7 + 9 = 0x2015
+    assert_eq!(cpu.read16(0xD102), 0x2015);
+}

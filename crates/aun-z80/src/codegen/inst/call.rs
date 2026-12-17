@@ -183,9 +183,11 @@ impl<'a> EmitCtx<'a> {
                                 .any(|inst| matches!(inst, IrInst::InlineAsm { .. }))
                         })
                 };
+                let callee_stack_params = self.program.fixed_abi_stack_params.get(callee_id);
                 for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
                     if skip_fast_idx_slot == Some(idx as SlotId)
                         || callee_fa.extra_reg_params.iter().any(|&(p, _)| p == idx)
+                        || callee_stack_params.is_some_and(|sp| sp.contains(&idx))
                     {
                         continue;
                     }
@@ -382,9 +384,40 @@ impl<'a> EmitCtx<'a> {
                     args.get(p as usize)
                         .is_some_and(|ix_arg| self.ix_addrs.get(ix_arg) != Some(&0))
                 }) && self.fa.uses_ix();
-                let bc_saved_early = need_save_bc && !staged_regs.is_empty();
+                let bc_saved_early =
+                    need_save_bc && (!staged_regs.is_empty() || callee_stack_params.is_some());
                 if bc_saved_early {
                     emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                if let Some(stack_params) = callee_stack_params {
+                    for &p_idx in stack_params.iter().rev() {
+                        if let Some(&arg_val) = args.get(p_idx)
+                            && let Some(p) = self.program.functions[cidx].locals.get(p_idx)
+                        {
+                            let psz = self.program.type_size(&p.ty);
+                            match psz {
+                                1 => {
+                                    self.emit_load_a_from(arg_val);
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                                    emit_inst!(self.asm, Inc, b::r16(Reg16::SP)).unwrap();
+                                }
+                                2 => {
+                                    if self.ix_addrs.get(&arg_val) == Some(&0) {
+                                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                                    } else {
+                                        self.emit_load_hl_from(arg_val);
+                                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    }
+                                }
+                                4 => {
+                                    self.emit_load_hlde_from(arg_val);
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 let ix_saved_early = will_save_ix && !staged_regs.is_empty();
                 if ix_saved_early {
@@ -472,6 +505,7 @@ impl<'a> EmitCtx<'a> {
                     });
                 if ix_reg_slot != Some(0)
                     && skip_fast_idx_slot != Some(0)
+                    && !callee_stack_params.is_some_and(|sp| sp.contains(&0))
                     && let Some(&a0) = args.first()
                 {
                     let p0_sz = self.program.functions[cidx]

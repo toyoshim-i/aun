@@ -1093,6 +1093,9 @@ pub struct IrProgram {
     /// Non-naked functions whose parameter/return registers are pinned via explicit `in REG`
     /// annotations to the target's fixed standard register ABI (#543).
     pub fixed_abi_fns: std::collections::HashSet<u32>,
+    /// Explicit `in stack` (callee-pop) parameter indices for non-naked `fixed_abi_fns` (#699).
+    /// Maps `fn_id -> Vec<usize>` (parameter indices in declaration order passed on the stack).
+    pub fixed_abi_stack_params: HashMap<u32, Vec<usize>>,
 }
 
 impl IrProgram {

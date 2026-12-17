@@ -976,6 +976,7 @@ pub(super) fn collect_entry_direct_params(
         || func.blocks.is_empty()
         || func.param_count == 0
         || fa.ix_static_elem.is_some()
+        || program.fixed_abi_stack_params.contains_key(&func.id)
     {
         return out;
     }
@@ -1585,6 +1586,10 @@ pub(super) fn uses_reg_param1(
         || func.param_count < 2
         || func.locals.len() < func.param_count
         || func.interrupt_source.is_some()
+        || program
+            .fixed_abi_stack_params
+            .get(&func.id)
+            .is_some_and(|sp| sp.contains(&0) || sp.contains(&1))
     {
         return false;
     }

@@ -331,19 +331,12 @@ impl Checker {
             );
             ok = false;
         }
-        if sig_params.len() > 2 {
-            self.error(
-                format!(
-                    "non-naked Z80 register ABI on `{sig_name}` supports at most 2 register parameters (use `#[naked]` for custom conventions)"
-                ),
-                f.span,
-            );
-            ok = false;
-        }
         let is_reg_scalar = |ty: &IrType| {
             ty.is_scalar() && !matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
         };
         let mut p0_sz = 0u16;
+        let mut reg_idx = 0usize;
+        let mut stack_params: Vec<usize> = Vec::new();
         for (i, (p, pty)) in f.params.iter().zip(sig_params.iter()).enumerate() {
             let Some(reg) = p.reg.as_deref() else {
                 self.error(
@@ -368,7 +361,33 @@ impl Checker {
                 continue;
             }
             let sz = self.program.type_size(pty);
-            match i {
+            if reg.eq_ignore_ascii_case("stack") {
+                if !matches!(sz, 1 | 2 | 4) {
+                    self.error(
+                        format!(
+                            "non-naked Z80 `in stack` parameter `{}` ({sz}B) on `{sig_name}` must be 1, 2, or 4 bytes",
+                            p.name
+                        ),
+                        p.span,
+                    );
+                    ok = false;
+                } else {
+                    stack_params.push(i);
+                }
+                continue;
+            }
+            if !stack_params.is_empty() {
+                self.error(
+                    format!(
+                        "non-naked Z80 register parameter `{}` (`in {reg}`) on `{sig_name}` cannot follow `in stack` parameters",
+                        p.name
+                    ),
+                    p.span,
+                );
+                ok = false;
+                continue;
+            }
+            match reg_idx {
                 0 => {
                     p0_sz = sz;
                     let valid = match sz {
@@ -438,8 +457,17 @@ impl Checker {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    self.error(
+                        format!(
+                            "non-naked Z80 register ABI on `{sig_name}` supports at most 2 register parameters (use `in stack` or `#[naked]` for additional parameters)"
+                        ),
+                        p.span,
+                    );
+                    ok = false;
+                }
             }
+            reg_idx += 1;
         }
         if *ret_ty == IrType::Unit {
             if let Some(ref rreg) = f.ret_reg {
@@ -496,6 +524,9 @@ impl Checker {
         }
         if ok {
             self.program.fixed_abi_fns.insert(id);
+            if !stack_params.is_empty() {
+                self.program.fixed_abi_stack_params.insert(id, stack_params);
+            }
         }
     }
 

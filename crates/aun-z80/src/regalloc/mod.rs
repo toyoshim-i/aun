@@ -1893,7 +1893,9 @@ pub fn allocate_fn_regs_full(
         if sz != 1 && sz != 2 {
             continue;
         }
-        if s < func.param_count && !is_reg_param(s) {
+        if s < func.param_count
+            && (!is_reg_param(s) || program.fixed_abi_stack_params.contains_key(&func.id))
+        {
             continue;
         }
         let u = uses[s];
