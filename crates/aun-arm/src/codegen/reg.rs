@@ -631,6 +631,91 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// Returns `true` if `val`'s storage (its `fn_val_regs` register, its aliased `fn_slot_regs`
+    /// register when defined by `LoadLocal` in `insts`, or its RAM spill slot) may be clobbered
+    /// by any instruction in `insts[start..end]` — including AAPCS caller-saved `r12` clobbers
+    /// across calls / inline asm (#681).
+    pub(super) fn is_val_clobbered_between(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        val: ValueId,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let val_reg = self.fn_val_regs.get(&val).copied();
+        let val_slot = insts[..start].iter().find_map(|inst| match inst {
+            IrInst::LoadLocal { dst, slot, .. } if *dst == val => Some(*slot),
+            _ => None,
+        });
+        let val_slot_reg = val_slot.and_then(|s| self.fn_slot_regs.get(&s).copied());
+        let val_addr = self.layout.val_addrs.get(&(fid, val)).copied();
+        let val_sz = u32::from(self.val_size(fid, val));
+        let uses_r12 = val_reg == Some("r12") || val_slot_reg == Some("r12");
+
+        for mid in &insts[start..end] {
+            if uses_r12 && Self::inst_clobbers_r12(mid) {
+                return true;
+            }
+            if let IrInst::StoreLocal { slot: s2, .. } = mid {
+                let s2_reg = self.fn_slot_regs.get(s2).copied();
+                if Some(*s2) == val_slot
+                    || (val_reg.is_some() && s2_reg == val_reg)
+                    || (val_slot_reg.is_some() && s2_reg == val_slot_reg)
+                {
+                    return true;
+                }
+            }
+            if let Some(d) = mid.dst() {
+                let d_reg = self.fn_val_regs.get(&d).copied();
+                if d_reg.is_some() && (d_reg == val_reg || d_reg == val_slot_reg) {
+                    return true;
+                }
+                if val_reg.is_none()
+                    && val_slot_reg.is_none()
+                    && let (Some(va), Some(da)) =
+                        (val_addr, self.layout.val_addrs.get(&(fid, d)).copied())
+                {
+                    let dsz = u32::from(self.val_size(fid, d));
+                    if da < va + val_sz && va < da + dsz {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn inst_clobbers_r12(inst: &IrInst) -> bool {
+        match inst {
+            IrInst::Call { .. }
+            | IrInst::CallIndirect { .. }
+            | IrInst::ExternCall { .. }
+            | IrInst::StateTransition { .. }
+            | IrInst::StateDispatch { .. } => true,
+            IrInst::BinOp {
+                op: IrBinOp::Div,
+                ty: IrType::Fixed { base, frac_bits },
+                ..
+            } if *frac_bits > 0 && base.byte_size() == 4 => true,
+            IrInst::InlineAsm {
+                inputs,
+                outputs,
+                dst,
+                clobbers,
+                ..
+            } => clobbers.as_ref().is_none_or(|cs| {
+                cs.iter()
+                    .map(String::as_str)
+                    .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+                    .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                    .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                    .any(|r| r == "r12")
+            }),
+            _ => false,
+        }
+    }
+
     /// Collects single-use block-local constant-offset address computations (`FieldAddr`,
     /// constant `IndexAddr`, or `Add(base, const_off)` with `0 <= off <= 4095`) whose sole
     /// use is a scalar `LoadPtr`/`StorePtr` in the same basic block, so codegen folds them
@@ -724,30 +809,7 @@ impl<'a> Codegen<'a> {
             }
             let u_i = last_use_idx;
             // Ensure `base` is not clobbered between `idx_i` and `u_i`.
-            let base_reg = self.fn_val_regs.get(&base).copied();
-            let base_addr = self.layout.val_addrs.get(&(fid, base)).copied();
-            let base_sz = u32::from(self.val_size(fid, base));
-            let mut clobbered = false;
-            for mid in &insts[idx_i + 1..u_i] {
-                if let Some(d) = mid.dst() {
-                    let d_reg = self.fn_val_regs.get(&d).copied();
-                    if d_reg.is_some() && d_reg == base_reg {
-                        clobbered = true;
-                        break;
-                    }
-                    if base_reg.is_none()
-                        && let (Some(ba), Some(da)) =
-                            (base_addr, self.layout.val_addrs.get(&(fid, d)).copied())
-                    {
-                        let dsz = u32::from(self.val_size(fid, d));
-                        if da < ba + base_sz && ba < da + dsz {
-                            clobbered = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !clobbered {
+            if !self.is_val_clobbered_between(fid, insts, base, idx_i + 1, u_i) {
                 out.insert(dst, (base, off));
             }
         }
@@ -806,41 +868,15 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 if !bad_use && bb_mem_uses == tot {
-                    let base_reg = self.fn_val_regs.get(base).copied();
-                    let idx_reg = self.fn_val_regs.get(index).copied();
-                    let base_addr = self.layout.val_addrs.get(&(fid, *base)).copied();
-                    let idx_addr = self.layout.val_addrs.get(&(fid, *index)).copied();
-                    let base_sz = u32::from(self.val_size(fid, *base));
-                    let idx_sz = u32::from(self.val_size(fid, *index));
-                    let mut clobbered = false;
-                    for mid in &insts[idx_i + 1..last_use_i] {
-                        if let Some(d) = mid.dst() {
-                            let d_reg = self.fn_val_regs.get(&d).copied();
-                            if d_reg.is_some() && (d_reg == base_reg || d_reg == idx_reg) {
-                                clobbered = true;
-                                break;
-                            }
-                            if let Some(da) = self.layout.val_addrs.get(&(fid, d)).copied() {
-                                let dsz = u32::from(self.val_size(fid, d));
-                                if base_reg.is_none()
-                                    && let Some(ba) = base_addr
-                                    && da < ba + base_sz
-                                    && ba < da + dsz
-                                {
-                                    clobbered = true;
-                                    break;
-                                }
-                                if idx_reg.is_none()
-                                    && let Some(ia) = idx_addr
-                                    && da < ia + idx_sz
-                                    && ia < da + dsz
-                                {
-                                    clobbered = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let clobbered =
+                        self.is_val_clobbered_between(fid, insts, *base, idx_i + 1, last_use_i)
+                            || self.is_val_clobbered_between(
+                                fid,
+                                insts,
+                                *index,
+                                idx_i + 1,
+                                last_use_i,
+                            );
                     if !clobbered {
                         deferred_index_addrs
                             .insert(*idx_dst, (*base, *index, elem_size.trailing_zeros()));
@@ -928,30 +964,7 @@ impl<'a> Codegen<'a> {
                 continue;
             }
             // Ensure `lhs` is not clobbered between `idx_i` and `u_i`.
-            let lhs_reg = self.fn_val_regs.get(lhs).copied();
-            let lhs_addr = self.layout.val_addrs.get(&(fid, *lhs)).copied();
-            let lhs_sz = u32::from(self.val_size(fid, *lhs));
-            let mut clobbered = false;
-            for mid in &insts[idx_i + 1..u_i] {
-                if let Some(d) = mid.dst() {
-                    let d_reg = self.fn_val_regs.get(&d).copied();
-                    if d_reg.is_some() && d_reg == lhs_reg {
-                        clobbered = true;
-                        break;
-                    }
-                    if lhs_reg.is_none()
-                        && let (Some(la), Some(da)) =
-                            (lhs_addr, self.layout.val_addrs.get(&(fid, d)).copied())
-                    {
-                        let dsz = u32::from(self.val_size(fid, d));
-                        if da < la + lhs_sz && la < da + dsz {
-                            clobbered = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !clobbered {
+            if !self.is_val_clobbered_between(fid, insts, *lhs, idx_i + 1, u_i) {
                 out.insert(*sh_dst, (*lhs, sh_mn, k));
             }
         }
@@ -2174,30 +2187,7 @@ impl<'a> Codegen<'a> {
             if bad {
                 continue;
             }
-            let lhs_reg = self.fn_val_regs.get(lhs).copied();
-            let lhs_addr = self.layout.val_addrs.get(&(fid, *lhs)).copied();
-            let lhs_sz = u32::from(self.val_size(fid, *lhs));
-            let mut clobbered = false;
-            for mid in &insts[idx_i + 1..u_i] {
-                if let Some(d) = mid.dst() {
-                    let d_reg = self.fn_val_regs.get(&d).copied();
-                    if d_reg.is_some() && d_reg == lhs_reg {
-                        clobbered = true;
-                        break;
-                    }
-                    if lhs_reg.is_none()
-                        && let (Some(la), Some(da)) =
-                            (lhs_addr, self.layout.val_addrs.get(&(fid, d)).copied())
-                    {
-                        let dsz = u32::from(self.val_size(fid, d));
-                        if da < la + lhs_sz && la < da + dsz {
-                            clobbered = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !clobbered {
+            if !self.is_val_clobbered_between(fid, insts, *lhs, idx_i + 1, u_i) {
                 out.insert(*sh_dst, (*lhs, sh_mn, k));
             }
         }

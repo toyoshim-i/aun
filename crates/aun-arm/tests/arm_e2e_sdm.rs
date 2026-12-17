@@ -1497,3 +1497,70 @@ fn arm_e2e_issue675_rv_mix_smmla_const_cse_and_hoist() {
     // sum(a) = 7000; (7000 * 11585) >> 15 = 2474.
     assert_eq!(vm.read32(0x2001_0000) as i32, 2474, "RV_H[0]");
 }
+
+#[test]
+fn arm_e2e_issue681_loop_acc_across_call_not_in_r12() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut DATA: [u8; 16] @ 0x2001_0000;
+        static mut POS: u32       @ 0x2001_0020;
+        static mut OUT: u32       @ 0x2001_0024;
+
+        #[inline(never)]
+        fn get(i: u32) -> u8 {
+            // Clobber r12 (AAPCS caller-saved) just like Flash streaming path in #681!
+            unsafe {
+                asm!(
+                    "movw r12, #0xDEAD\nmovt r12, #0xBEEF",
+                    clobbers(r12)
+                );
+            }
+            DATA[i & 15u32]
+        }
+
+        #[inline(always)]
+        fn be(i: u32, n: u32) -> u32 {
+            let mut v: u32 = 0u32;
+            for k in 0u32..n {
+                v = (v << 8u32) | (get(i +% k) as u32);
+            }
+            v
+        }
+
+        #[inline(never)]
+        pub fn header() -> u32 {
+            let p: u32 = POS;
+            let magic: u32 = be(p, 4u32);
+            POS = p +% 4u32;
+            magic
+        }
+
+        pub fn main() {
+            DATA[0] = 0x4Du8; // 'M'
+            DATA[1] = 0x54u8; // 'T'
+            DATA[2] = 0x68u8; // 'h'
+            DATA[3] = 0x64u8; // 'd'
+            POS = 0u32;
+            OUT = header();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #681");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #681");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(
+        vm.read32(0x2001_0024),
+        0x4D54_6864,
+        "issue #681: header() must read MThd (0x4D546864) even when get() clobbers r12:\n{}",
+        out.asm_listing
+    );
+}

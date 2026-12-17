@@ -304,40 +304,8 @@ impl<'a> Codegen<'a> {
                 if self.fn_consts.contains_key(&op_v) {
                     continue;
                 }
-                let op_reg = self.fn_val_regs.get(&op_v).copied();
-                let op_slot = load_slot_of.get(&op_v).copied();
-                let op_slot_reg = op_slot.and_then(|s| self.fn_slot_regs.get(&s).copied());
-                let op_addr = self.layout.val_addrs.get(&(fid, op_v)).copied();
-                let op_sz = u32::from(self.val_size(fid, op_v));
-                for mid in &insts[di + 1..si] {
-                    if let IrInst::StoreLocal { slot: s2, .. } = mid
-                        && (Some(*s2) == op_slot
-                            || (op_slot_reg.is_some()
-                                && self.fn_slot_regs.get(s2).copied() == op_slot_reg))
-                    {
-                        clobbered = true;
-                        break;
-                    }
-                    if let Some(d) = mid.dst() {
-                        let d_reg = self.fn_val_regs.get(&d).copied();
-                        if d_reg.is_some() && (d_reg == op_reg || d_reg == op_slot_reg) {
-                            clobbered = true;
-                            break;
-                        }
-                        if op_reg.is_none()
-                            && op_slot_reg.is_none()
-                            && let (Some(oa), Some(da)) =
-                                (op_addr, self.layout.val_addrs.get(&(fid, d)).copied())
-                        {
-                            let dsz = u32::from(self.val_size(fid, d));
-                            if da < oa + op_sz && oa < da + dsz {
-                                clobbered = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if clobbered {
+                if self.is_val_clobbered_between(fid, insts, op_v, di + 1, si) {
+                    clobbered = true;
                     break;
                 }
             }
