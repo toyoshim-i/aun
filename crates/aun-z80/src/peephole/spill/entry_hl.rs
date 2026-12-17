@@ -243,6 +243,7 @@ pub(in crate::peephole) fn promote_entry_16bit_spills_to_hl_or_stack(
                 &hl_set,
                 &de_set,
                 &[i1, i2, i3],
+                false,
             ) && reg_untouched_until_loads(
                 lines,
                 &kinds,
@@ -253,6 +254,7 @@ pub(in crate::peephole) fn promote_entry_16bit_spills_to_hl_or_stack(
                 &de_set,
                 &hl_set,
                 &[i1, i2, i3],
+                false,
             ) {
                 replace.insert(i1, Vec::new());
                 replace.insert(i2, Vec::new());
@@ -303,6 +305,7 @@ pub(in crate::peephole) fn promote_entry_16bit_spills_to_hl_or_stack(
                         &lset,
                         &already_deleted,
                         &[store_idx],
+                        true,
                     ) {
                         replace.insert(store_idx, Vec::new());
                         for idx in same_loads.into_iter().chain(extra_del) {
@@ -749,6 +752,7 @@ pub(in crate::peephole) fn promote_entry_16bit_spills_to_hl_or_stack(
                 &lset,
                 &already_deleted,
                 &[i_st],
+                true,
             ) {
                 replace.insert(i_st, Vec::new());
                 for (i_r, i_mv) in reload_pairs {
@@ -1144,6 +1148,7 @@ fn reg_untouched_until_loads(
     load_set: &HashSet<usize>,
     skip_set: &HashSet<usize>,
     forbidden: &[usize],
+    allow_reads: bool,
 ) -> bool {
     reg_mask_untouched_until_loads(
         lines,
@@ -1155,6 +1160,7 @@ fn reg_untouched_until_loads(
         load_set,
         skip_set,
         forbidden,
+        allow_reads,
     )
 }
 
@@ -1169,6 +1175,7 @@ fn reg_mask_untouched_until_loads(
     load_set: &HashSet<usize>,
     skip_set: &HashSet<usize>,
     forbidden: &[usize],
+    allow_reads: bool,
 ) -> bool {
     // Reject if any reload is inside a loop (reachable from after a reload),
     // because the register may be overwritten after the first reload (#680).
@@ -1221,7 +1228,7 @@ fn reg_mask_untouched_until_loads(
                         continue;
                     }
                     let eff = inst.effects();
-                    if eff.reads.intersects(reg_mask)
+                    if (!allow_reads && eff.reads.intersects(reg_mask))
                         || eff.writes.intersects(reg_mask)
                         || matches!(
                             eff.flow,
