@@ -1564,3 +1564,63 @@ fn arm_e2e_issue681_loop_acc_across_call_not_in_r12() {
         out.asm_listing
     );
 }
+
+#[test]
+fn arm_e2e_issue685_phi_slot_mul64_in_join_block() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut SEQ_DATA: [u8; 16]  @ 0x2001_0000;
+        static mut CACHE:    [u32; 256] @ 0x2001_0100;
+        static mut FLASH:    bool      @ 0x2001_0600;
+        static mut EDGE:     u32       @ 0x2001_0604;
+        static mut FIRST:    u32       @ 0x2001_0608;
+        static mut SECOND:   u32       @ 0x2001_060C;
+        static mut OUT_A:    u32       @ 0x2001_0610;
+        static mut OUT_B:    u32       @ 0x2001_0614;
+
+        #[inline(never)]
+        fn get(i: u32) -> u8 {
+            if !FLASH { return SEQ_DATA[i]; }
+            let slot: u32 = if i < EDGE { FIRST } else { SECOND };
+            let w: u32 = CACHE[slot *% 64u32 +% ((i & 255u32) >> 2u32)];
+            (w >> ((i & 3u32) << 3u32)) as u8
+        }
+
+        pub fn main() {
+            FLASH = true;
+            EDGE = 10u32;
+            FIRST = 1u32;
+            SECOND = 2u32;
+            CACHE[0] = 0x0000_0000u32;
+            CACHE[64 + 1] = 0xDDCC_BBAAu32;
+            CACHE[128 + 3] = 0x4433_2211u32;
+            OUT_A = get(5u32) as u32;  // slot=1 -> CACHE[64 + 1] byte 1 = 0xBB
+            OUT_B = get(14u32) as u32; // slot=2 -> CACHE[128 + 3] byte 2 = 0x33
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #685");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #685");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(
+        vm.read32(0x2001_0610),
+        0xBB,
+        "issue #685: OUT_A (slot=FIRST=1) must be 0xBB:\n{}",
+        out.asm_listing
+    );
+    assert_eq!(
+        vm.read32(0x2001_0614),
+        0x33,
+        "issue #685: OUT_B (slot=SECOND=2) must be 0x33:\n{}",
+        out.asm_listing
+    );
+}

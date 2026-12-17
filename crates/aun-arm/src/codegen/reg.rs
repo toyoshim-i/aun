@@ -2112,6 +2112,23 @@ impl<'a> Codegen<'a> {
         deferred_rsb_shifts: &HashMap<ValueId, (ValueId, &'static str, u32)>,
     ) -> HashMap<ValueId, (ValueId, &'static str, u32)> {
         let mut out = HashMap::new();
+        // A single Thumb-2 ALU instruction can fold at most ONE barrel-shifted operand (#685).
+        // Track every consumer instruction index already claimed by `deferred_rsb_shifts` or
+        // an earlier deferred shift so we never skip both operands of `Add(sh1, sh2)` / `Sub(sh1, sh2)`.
+        let mut claimed_consumers: HashSet<usize> = HashSet::new();
+        if !deferred_rsb_shifts.is_empty() {
+            for (ci, inst) in insts.iter().enumerate() {
+                let mut uses_rsb = false;
+                inst.for_each_use(|u| {
+                    if deferred_rsb_shifts.contains_key(&u) {
+                        uses_rsb = true;
+                    }
+                });
+                if uses_rsb {
+                    claimed_consumers.insert(ci);
+                }
+            }
+        }
         for (idx_i, inst) in insts.iter().enumerate() {
             let IrInst::BinOp {
                 dst: sh_dst,
@@ -2184,10 +2201,11 @@ impl<'a> Codegen<'a> {
                 }
             }
             let Some(u_i) = use_idx else { continue };
-            if bad {
+            if bad || claimed_consumers.contains(&u_i) {
                 continue;
             }
             if !self.is_val_clobbered_between(fid, insts, *lhs, idx_i + 1, u_i) {
+                claimed_consumers.insert(u_i);
                 out.insert(*sh_dst, (*lhs, sh_mn, k));
             }
         }
