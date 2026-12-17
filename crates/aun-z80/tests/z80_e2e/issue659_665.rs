@@ -1894,3 +1894,56 @@ fn main() {
         "expected re-entrancy hazard error, got: {err}"
     );
 }
+
+#[test]
+fn issue708_value_set_folding_ignores_stores_from_unreachable_functions() {
+    let src = r#"
+enum Cmd: u8 { None = 0u8, Play = 1u8, Stop = 2u8 }
+static mut BGM_CMD: Cmd = Cmd::None;
+static mut SE_CMD: Cmd = Cmd::None;
+static mut ACC: u8 = 0u8;
+
+fn play_bgm() { BGM_CMD = Cmd::Play; }
+fn play_se() { SE_CMD = Cmd::Play; }
+
+fn tick() {
+    match BGM_CMD {
+        Cmd::None => {}
+        Cmd::Play => { BGM_CMD = Cmd::None; io_out(0x44u8, 0x26u8); io_out(0x45u8, ACC); ACC = ACC +% 7u8; }
+        Cmd::Stop => { BGM_CMD = Cmd::None; io_out(0x44u8, 0x28u8); io_out(0x45u8, 0u8); }
+    }
+    match SE_CMD {
+        Cmd::None => {}
+        Cmd::Play => { SE_CMD = Cmd::None; io_out(0x44u8, 0x08u8); io_out(0x45u8, ACC); }
+        Cmd::Stop => { SE_CMD = Cmd::None; io_out(0x44u8, 0x09u8); io_out(0x45u8, 0u8); }
+    }
+}
+
+#[isr_entry]
+#[export_name("_isr_tick")]
+pub fn isr_tick() { tick(); }
+
+fn main() {
+    loop { play_se(); }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue708",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    assert!(
+        !asm.contains("#0x26") && !asm.contains("#0x28"),
+        "issue #708: unreachable play_bgm() must not keep BGM_CMD Play/Stop arms alive:\n{asm}"
+    );
+    assert!(
+        asm.contains("#0x08") && !asm.contains("#0x09"),
+        "issue #708: reachable SE_CMD Play arm must remain while Stop arm folds:\n{asm}"
+    );
+}

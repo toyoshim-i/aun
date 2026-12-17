@@ -453,6 +453,9 @@ pub fn optimize_program_with_cost_model(
             run_cleanup_loop(func, cfg);
         }
     }
+    // Drop unreachable private functions before finite value-set analysis so dead callers'
+    // stores do not pollute reachable globals' proven value sets (#708).
+    eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
     if crate::finite::fold_proven_branches(program, cfg) {
         for func in &mut program.functions {
             run_cleanup_loop(func, cfg);
