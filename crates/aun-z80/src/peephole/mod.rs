@@ -14,6 +14,7 @@ use buffer::LineBuffer;
 
 mod cfg;
 mod global_reload;
+mod hal_cleanups;
 mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
@@ -346,10 +347,12 @@ fn optimize_lines(
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
     lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+    lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
+    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);

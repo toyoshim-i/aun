@@ -998,3 +998,122 @@ fn issue691_struct_field_loops_continue_hl_and_demote_two_store_attr_loop() {
         }
     }
 }
+
+#[test]
+fn issue694_hal_pc88_leftovers_dead_ix_iy_read_keys_wait_vsync_start() {
+    let src = r#"
+static mut PAL_A: [u8; 8] = [0u8; 8];
+static mut PAL_B: [u8; 8] = [0u8; 8];
+static mut KEYS: [u8; 15] = [0u8; 15];
+#[export_name = "_g_vrtc_ticks"]
+volatile static mut G_TICKS: u16 = 0u16;
+
+pub struct DiskRamOp {
+    trk: u8,
+    sec: u8,
+    nsec: u8,
+    dst_addr: u16,
+}
+static mut OP: DiskRamOp = DiskRamOp { trk: 1u8, sec: 2u8, nsec: 3u8, dst_addr: 0x8000u16 };
+
+#[inline(never)]
+pub fn set_pal_flags(a: &[u8; 8] in HL, b: &[u8; 8] in DE) -> u8 in A {
+    let mut flags: u8 = if (b[0] & 0x06u8) == 0x06u8 { 0x80u8 } else { 0u8 };
+    for i in 0u8..8u8 {
+        let p: u8 = 0x54u8 +% i;
+        let va: u8 = a[i];
+        io_out(p, va);
+        let vb: u8 = b[i];
+        io_out(p, vb);
+        flags = flags | ((va & 0x24u8) | (vb & 0x04u8));
+    }
+    flags
+}
+
+#[inline(never)]
+pub fn read_keys(buf15: &mut [u8; 15] in HL) {
+    for i in 0u8..15u8 {
+        buf15[i] = !io_in(i);
+    }
+}
+
+#[inline(never)]
+pub fn wait_vsync(prev: u8 in A) -> u16 in HL {
+    let mut spin: u16 = 0u16;
+    while (G_TICKS as u8) == prev {
+        spin = spin +% 1u16;
+    }
+    spin
+}
+
+#[inline(never)]
+pub fn take(n: u8 in A, ts: u16 in DE) {
+    io_out(n, (ts >> 8u16) as u8);
+    io_out(n, ts as u8);
+}
+
+#[inline(never)]
+pub fn start(op: &DiskRamOp) {
+    take(op.nsec, ((op.trk as u16) << 8u16) | (op.sec as u16));
+}
+
+#[export_name("_main")]
+pub fn main() {
+    io_out(0x10u8, set_pal_flags(&PAL_A, &PAL_B));
+    read_keys(&mut KEYS);
+    io_out(0x10u8, wait_vsync(io_in(0x11u8)) as u8);
+    start(&OP);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let slice_fn = |name: &str, next: &str| -> &str {
+        let s = asm.find(&format!("{name}:")).expect(name);
+        let e = asm[s..]
+            .find(&format!("\n{next}:"))
+            .map_or(asm.len(), |o| s + o);
+        &asm[s..e]
+    };
+
+    // 1. set_pal_flags: no dead push/pop ix/iy, no __aun_ram DE spill, uses ld a, (de).
+    let spf = slice_fn("set_pal_flags", "read_keys");
+    assert!(
+        !spf.contains("ix") && !spf.contains("iy") && !spf.contains("__aun_ram"),
+        "issue #694.1: set_pal_flags must not emit dead IX/IY saves or __aun_ram DE spill:\n{spf}"
+    );
+    assert!(
+        spf.contains("ld a, (de)"),
+        "issue #694.1: set_pal_flags should read (de) directly without ex de, hl round trip:\n{spf}"
+    );
+
+    // 2. read_keys: stays in HL without IX or ld h, c detour.
+    let rk = slice_fn("read_keys", "wait_vsync");
+    assert!(
+        !rk.contains("ix") && !rk.contains("ld h, c"),
+        "issue #694.2: read_keys must keep cursor in HL without IX or ld h, c detour:\n{rk}"
+    );
+
+    // 3. wait_vsync: keeps prev in register without spilling prev to __aun_ram.
+    let wv = slice_fn("wait_vsync", "_main");
+    let ram_refs = wv.matches("__aun_ram").count();
+    assert!(
+        ram_refs <= 1,
+        "issue #694.3: wait_vsync must only reference G_TICKS in __aun_ram, not spill prev:\n{wv}"
+    );
+
+    // 4. start: uses ld e, (hl) without push/pop hl or ex de, hl detour.
+    let st = slice_fn("start", "take");
+    assert!(
+        st.contains("ld e, (hl)") && !st.contains("ex de, hl") && !st.contains("push hl"),
+        "issue #694.4: start must fold u16 hi|lo build to ld d,(hl); inc hl; ld e,(hl); inc hl:\n{st}"
+    );
+}
