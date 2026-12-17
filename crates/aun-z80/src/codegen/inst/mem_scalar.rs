@@ -148,7 +148,13 @@ impl<'a> EmitCtx<'a> {
                     && slice_val_only_uses_ptr(self.func, *dst);
                 let eff_sz = if slice_ptr_only { 2 } else { sz };
                 let mut end_volatile = *volatile;
-                if *volatile {
+                let narrow_volatile_hl = *volatile
+                    && eff_sz == 1
+                    && !self.aligned256_addrs.contains_key(addr)
+                    && !self.const_addrs.contains_key(addr)
+                    && !self.ix_addrs.contains_key(addr)
+                    && !self.iy_addrs.contains_key(addr);
+                if *volatile && !narrow_volatile_hl {
                     self.asm
                         .emit_region(crate::lir::LirRegion::VolatileBegin)
                         .unwrap();
@@ -474,8 +480,19 @@ impl<'a> EmitCtx<'a> {
                     }
                     match self.program.type_size(ty) {
                         1 => {
+                            if narrow_volatile_hl {
+                                self.asm
+                                    .emit_region(crate::lir::LirRegion::VolatileBegin)
+                                    .unwrap();
+                            }
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
                                 .unwrap();
+                            if narrow_volatile_hl {
+                                self.asm
+                                    .emit_region(crate::lir::LirRegion::VolatileEnd)
+                                    .unwrap();
+                                end_volatile = false;
+                            }
                             self.emit_store_dst_a(*dst);
                         }
                         2 => {
@@ -669,13 +686,24 @@ impl<'a> EmitCtx<'a> {
                 ty,
                 volatile,
             } => {
-                if *volatile {
+                let sz = self.program.type_size(ty);
+                let narrow_volatile_hl_store = *volatile
+                    && sz == 1
+                    && !self.aligned256_addrs.contains_key(addr)
+                    && !self.const_addrs.contains_key(addr)
+                    && !self.ix_addrs.contains_key(addr)
+                    && !self.iy_addrs.contains_key(addr)
+                    && !self.iy_param_addr_vals.contains_key(addr)
+                    && !self.ix_param_addr_vals.contains_key(addr)
+                    && !self.outer_ix_param_addr_vals.contains_key(addr);
+                if *volatile && !narrow_volatile_hl_store {
                     self.asm
                         .emit_region(crate::lir::LirRegion::VolatileBegin)
                         .unwrap();
                 }
-                let sz = self.program.type_size(ty);
-                self.invalidate_hl_on_store_ptr(*addr, sz);
+                if !narrow_volatile_hl_store {
+                    self.invalidate_hl_on_store_ptr(*addr, sz);
+                }
                 if let Some(&(hi, lo, idx_v)) = self.aligned256_addrs.get(addr) {
                     if let Some(&c_idx) = self.const_vals.get(&idx_v) {
                         let fixed =
@@ -1012,8 +1040,16 @@ impl<'a> EmitCtx<'a> {
                     match sz {
                         1 => {
                             self.emit_load_hl_from(*addr);
+                            if narrow_volatile_hl_store {
+                                self.invalidate_hl_on_store_ptr(*addr, sz);
+                            }
                             self.hl_val = Some(*addr);
                             if let Some(&c) = self.const_vals.get(val) {
+                                if narrow_volatile_hl_store {
+                                    self.asm
+                                        .emit_region(crate::lir::LirRegion::VolatileBegin)
+                                        .unwrap();
+                                }
                                 emit_inst!(
                                     self.asm,
                                     Ld,
@@ -1023,6 +1059,11 @@ impl<'a> EmitCtx<'a> {
                                 .unwrap();
                             } else {
                                 self.emit_load_a_from(*val);
+                                if narrow_volatile_hl_store {
+                                    self.asm
+                                        .emit_region(crate::lir::LirRegion::VolatileBegin)
+                                        .unwrap();
+                                }
                                 emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A))
                                     .unwrap();
                             }

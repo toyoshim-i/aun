@@ -282,3 +282,47 @@ fn issue673_coalesce_adjacent_and_loop_with_bank_regions() {
         "issue #673: blit_cols should hoist di before loop and restore after loop:\n{bc}"
     );
 }
+
+#[test]
+fn issue674_volatile_rmw_no_spills_or_push_pop_af() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        volatile static mut M: u8 = 0x0Fu8;
+        volatile static mut V: u8 = 0x05u8;
+
+        #[inline(never)]
+        pub fn rmw(gv: u16, m: u8, v: u8) {
+            unsafe {
+                mem_write_u8_volatile(gv, (mem_read_u8_volatile(gv) & !m) | v);
+            }
+        }
+
+        pub fn main() {
+            M = 0x0Fu8;
+            V = 0x05u8;
+            rmw(0xD000u16, M, V);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("rmw:").expect("rmw");
+    let end = asm[start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| start + o + 9);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("__aun_ram") && !body.contains("push af") && !body.contains("pop af"),
+        "issue #674: rmw should keep gv/m/v in registers without __aun_ram or push/pop af:\n{body}"
+    );
+    // Execute in Z80 emulator to verify exact result: (0xA3 & !0x0F) | 0x05 == 0xA5.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ram[0xD000] = 0xA3;
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xD000], 0xA5, "rmw result:\n{body}");
+}

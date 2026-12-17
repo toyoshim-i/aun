@@ -225,16 +225,7 @@ fn inst_de_clobber_mask(
                 RegMask::DE
             }
         }
-        IrInst::LoadPtr {
-            ty,
-            volatile: false,
-            ..
-        }
-        | IrInst::StorePtr {
-            ty,
-            volatile: false,
-            ..
-        } => {
+        IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => {
             if program.type_size(ty) == 1 {
                 RegMask::NONE
             } else {
