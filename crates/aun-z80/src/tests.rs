@@ -494,56 +494,6 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
 }
 
 #[test]
-fn mdxnt_drv_ssa_roundtrip_verifies_cleanly() {
-    let src = include_str!("../../../bench/suite/mdxnt_drv.aun");
-    let mut prog = aun_front::compile_str(0, src).expect("mdxnt_drv compile should succeed");
-    aun_ir::opt::optimize_program(&mut prog);
-    aun_ir::verify::verify_program(&prog).expect("optimized mdxnt_drv MIR must verify");
-
-    let mut phi_count = 0usize;
-    for f in &mut prog.functions {
-        aun_ir::ssa::mem2reg(f);
-        for bb in &f.blocks {
-            phi_count += bb
-                .insts
-                .iter()
-                .filter(|i| matches!(i, IrInst::Phi { .. }))
-                .count();
-        }
-    }
-    assert!(
-        phi_count > 0,
-        "mem2reg should insert Phi nodes on mdxnt_drv.aun"
-    );
-    aun_ir::verify::verify_program(&prog).expect("mdxnt_drv SSA MIR must verify");
-
-    for f in &mut prog.functions {
-        aun_ir::sccp::sccp(f);
-        aun_ir::gvn::gvn(f);
-        aun_ir::licm::licm(f);
-        aun_ir::osr::osr(f);
-        aun_ir::opt::dce(f);
-    }
-    aun_ir::verify::verify_program(&prog).expect("mdxnt_drv SSA+SCCP+GVN+LICM+OSR MIR must verify");
-
-    for f in &mut prog.functions {
-        aun_ir::ssa::destruct_ssa(f);
-        assert!(
-            !f.blocks
-                .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Phi { .. }))),
-            "fn `{}` still contains Phi after destruct_ssa",
-            f.name
-        );
-    }
-    aun_ir::verify::verify_program(&prog).expect("mdxnt_drv MIR after destruct_ssa must verify");
-
-    let mut prog2 = aun_front::compile_str(0, src).expect("mdxnt_drv compile should succeed");
-    aun_ir::opt::optimize_program(&mut prog2);
-    aun_ir::verify::verify_program(&prog2).expect("mdxnt_drv optimize_program MIR must verify");
-}
-
-#[test]
 fn mem_write_fixed_addr_and_extern_static_sdasz80() {
     let src = r#"
         struct GameState {

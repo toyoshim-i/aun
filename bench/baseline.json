@@ -967,28 +967,6 @@
       "tstates": null,
       "result": null,
       "wcet_tstates": null
-    },
-    {
-      "case": "mdxnt",
-      "variant": "aun",
-      "input": "fm_ssg",
-      "code_bytes": 5345,
-      "ram_bytes": 481,
-      "stack_bytes": null,
-      "tstates": 90527,
-      "result": 8272128253492109308,
-      "wcet_tstates": null
-    },
-    {
-      "case": "mdxnt",
-      "variant": "asm_reference",
-      "input": "fm_ssg",
-      "code_bytes": 4028,
-      "ram_bytes": 439,
-      "stack_bytes": null,
-      "tstates": 91899,
-      "result": 8272128253492109308,
-      "wcet_tstates": null
     }
   ],
   "size_rows": [
@@ -1947,28 +1925,6 @@
       "stack_bytes": null,
       "tstates": null,
       "result": null,
-      "wcet_tstates": null
-    },
-    {
-      "case": "mdxnt",
-      "variant": "aun",
-      "input": "fm_ssg",
-      "code_bytes": 4884,
-      "ram_bytes": 472,
-      "stack_bytes": null,
-      "tstates": 92072,
-      "result": 8272128253492109308,
-      "wcet_tstates": null
-    },
-    {
-      "case": "mdxnt",
-      "variant": "asm_reference",
-      "input": "fm_ssg",
-      "code_bytes": 4028,
-      "ram_bytes": 439,
-      "stack_bytes": null,
-      "tstates": 91899,
-      "result": 8272128253492109308,
       "wcet_tstates": null
     }
   ]

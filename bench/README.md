@@ -11,7 +11,7 @@ Run from any directory:
 Runner comparison checks can be tested with `python3 bench/test_track.py`.
 
 Requires Rust/Cargo, Python 3, `sdasz80` and `sdldz80` (assembly tools for the
-original samples and MDXNT). There is no SDCC C compilation or dependency on a
+original samples). There is no SDCC C compilation or dependency on a
 local application checkout. The existing unit/E2E tests remain unchanged; the measurement entry
 point is ignored by normal `cargo test` and selected explicitly by the runner.
 
@@ -102,9 +102,3 @@ STACK is the compiler's static maximum, not sampled peak usage. T-states count
 from bench entry through RET, excluding the harness's 4T HALT sentinel. There
 are no hardware wait states, contention or interrupt timings. No test asserts
 that the emulator is an exact model of every physical Z80 system.
-
-MDXNT is a separate long-term application target. It preserves the existing
-relocatable C-ABI driver harness and FM+SSG scenarios, including setup calls and
-HALT sentinels in its historical cycle total. Its CODE is the assembled `_CODE`
-area, RAM is the Aun allocator report; these are not directly aggregated with
-resident-binary kernel sizes. See [the reference provenance](mdxnt_reference.md).

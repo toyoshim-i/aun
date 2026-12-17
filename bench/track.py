@@ -34,7 +34,7 @@ def compiler_fingerprint():
 def workload_fingerprint():
     workload_files = list((ROOT/'bench/kernels').glob('*.aun')) + [
         ROOT/'bench/kernels/vectors.tsv',*sorted((ROOT/'bench/suite').glob('*.aun')),
-        ROOT/'bench/mdxnt_reference.csv',ROOT/'crates/aun-z80/tests/support/tracking_bench.rs',
+        ROOT/'crates/aun-z80/tests/support/tracking_bench.rs',
         ROOT/'crates/aun-z80/tests/support/z80_vm.rs',ROOT/'bench/track.py']
     return hashlib.sha256(fingerprint(workload_files).encode()).hexdigest()
 
@@ -132,18 +132,6 @@ def main():
         print(f'\n[size vs speed] {len(diffs)} differing case(s):')
         for key, sp, sr in diffs:
             print(f"  {'/'.join(key):35} code {sp['code_bytes']}->{sr['code_bytes']} ({sr['code_bytes']-sp['code_bytes']:+d}), T {sp['tstates']}->{sr['tstates']}")
-    # Long-term reference stays separate from ordinary per-case history.
-    mdx = {r['variant']:r for r in rows if r['case']=='mdxnt'}
-    print(f'\nMDXNT long-term target (Aun [{primary_goal}] / fixed ASM):')
-    for metric in ('code_bytes','ram_bytes','tstates'):
-        a,b=mdx['aun'][metric],mdx['asm_reference'][metric]
-        print(f'  {metric}: {a} / {b} ({100*a/b:.2f}%)')
-    if size_rows is not None:
-        mdx_sz = {r['variant']:r for r in size_rows if r['case']=='mdxnt'}
-        print('\nMDXNT long-term target (Aun [size] / fixed ASM):')
-        for metric in ('code_bytes','ram_bytes','tstates'):
-            a,b=mdx_sz['aun'][metric],mdx_sz['asm_reference'][metric]
-            print(f'  {metric}: {a} / {b} ({100*a/b:.2f}%)')
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(result,indent=2)+'\n')
     if args.write_baseline and not failed:

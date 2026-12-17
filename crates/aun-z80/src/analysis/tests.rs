@@ -43,63 +43,6 @@ fn locally_indexed_element_keeps_ix_across_inlined_alias() {
 }
 
 #[test]
-fn ix_param_promotes_through_ssa_alias_slots() {
-    let src = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bench/suite/mdxnt_drv.aun"),
-    )
-    .unwrap();
-    let mut prog = aun_front::compile_str(0, &src).unwrap();
-    aun_ir::opt::optimize_program(&mut prog);
-    crate::loop_opt::optimize_z80_program(&mut prog, true);
-    let an = ProgramAnalysis::analyze(&prog);
-    let idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "step_ssg_env")
-        .unwrap();
-    let fa = &an.fns[idx];
-    assert_eq!(fa.ix_param_slot, Some(0));
-    assert!(fa.ix_in_reg);
-    assert!(!fa.save_ix);
-    assert!(!fa.ix_param_alias_slots.is_empty());
-}
-
-#[test]
-fn iy_bb_ptr_promotes_fm_load_voice_and_skips_ix_only_fns() {
-    let src = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bench/suite/mdxnt_drv.aun"),
-    )
-    .unwrap();
-    let mut prog = aun_front::compile_str(0, &src).unwrap();
-    aun_ir::opt::optimize_program(&mut prog);
-    crate::loop_opt::optimize_z80_program(&mut prog, true);
-    let an = ProgramAnalysis::analyze(&prog);
-    let fm_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "fm_load_voice")
-        .unwrap();
-    assert_eq!(an.fns[fm_idx].ix_param_slot, Some(1));
-    assert!(an.fns[fm_idx].ix_in_reg);
-    assert!(!an.fns[fm_idx].iy_bb_ptrs.is_empty());
-    let act_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "fm_apply_carrier_tl")
-        .unwrap();
-    assert_eq!(an.fns[act_idx].ix_param_slot, Some(1));
-    assert!(an.fns[act_idx].ix_in_reg);
-    let step_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "step_channel")
-        .unwrap();
-    assert!(an.fns[step_idx].iy_bb_ptrs.is_empty());
-}
-
-#[test]
 fn target_reserved_regs_iy_disables_iy_promotion() {
     let src = r#"
         target no_iy : z80 {

@@ -497,12 +497,7 @@ fn examples_and_bench_suite_build_and_test_cleanly() {
     // 3. bench/suite/entity_pool.aun: host tests + sdasz80 build
     let entity_pool = root.join("bench/suite/entity_pool.aun");
     run_host_tests(&entity_pool);
-    for name in [
-        "entity_pool.aun",
-        "mdxnt_drv.aun",
-        "game_tally.aun",
-        "sfx_dispatch.aun",
-    ] {
+    for name in ["entity_pool.aun", "game_tally.aun", "sfx_dispatch.aun"] {
         let p = root.join("bench/suite").join(name);
         let out_dir = tmp.join(name);
         assert_eq!(

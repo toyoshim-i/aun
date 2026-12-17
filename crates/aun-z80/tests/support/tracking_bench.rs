@@ -139,7 +139,6 @@ fn track_workloads() {
             .unwrap_or_default();
         writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,,").unwrap();
     }
-    track_mdxnt(&root, opt_goal, &mut csv);
 }
 
 /// The compiler's static stack bound is a guarantee, so the depth actually reached from the
@@ -150,65 +149,6 @@ fn assert_stack_within_bound(cpu: &Z80, bound: u16, what: &str) {
         used <= bound,
         "{what}: used {used} B of stack, static bound is {bound} B"
     );
-}
-
-fn snapshot_hash(snapshot: &ScenarioSnapshot) -> u64 {
-    // Stable FNV-1a over observable output, excluding cycle counts.
-    let bytes = snapshot
-        .regs_after_fm
-        .iter()
-        .copied()
-        .chain(snapshot.writes_fm.iter().flat_map(|&(r, v)| [r, v]))
-        .chain(
-            snapshot
-                .ticks_ssg_regs
-                .iter()
-                .flat_map(|r| r.iter().copied()),
-        )
-        .chain(snapshot.writes_ssg.iter().flat_map(|&(r, v)| [r, v]));
-    bytes.fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    })
-}
-
-fn track_mdxnt(root: &Path, opt_goal: aun_ir::OptGoal, csv: &mut fs::File) {
-    let source = fs::read_to_string(root.join("bench/suite/mdxnt_drv.aun")).unwrap();
-    let mut prog = aun_front::compile_str(0, &source).unwrap();
-    prog.opt_goal = opt_goal;
-    let (sdas, ram, stack) =
-        compile_z80_sdasz80("mdxnt_tracking", &prog, CompileOptions::release()).unwrap();
-    let tmp = TempDirGuard::new("tracking");
-    let hal = tmp.path.join("hal.s");
-    let hal_rel = tmp.path.join("hal.rel");
-    fs::write(&hal, MOCK_HAL_ASM).unwrap();
-    assemble_sdasz80(&hal, &hal_rel);
-    let asm = tmp.path.join("driver.s");
-    let rel = tmp.path.join("driver.rel");
-    fs::write(&asm, sdas).unwrap();
-    assemble_sdasz80(&asm, &rel);
-    let code = code_area_size(&rel);
-    let img = link_sdldz80(&tmp.path.join("driver"), &[&hal_rel, &rel]);
-    let snapshot = run_both_scenarios(&mut DriverVm::from_image(img));
-    let hash = snapshot_hash(&snapshot);
-    // The fixed reference is checked in; never inspect a local external checkout here.
-    let reference = fs::read_to_string(root.join("bench/mdxnt_reference.csv")).unwrap();
-    let row: Vec<_> = reference.lines().nth(1).unwrap().split(',').collect();
-    assert_eq!(
-        hash,
-        row[7].parse::<u64>().unwrap(),
-        "MDXNT observable output changed"
-    );
-    let stack = stack
-        .max_stack_bytes
-        .map(|n| n.to_string())
-        .unwrap_or_default();
-    writeln!(
-        csv,
-        "mdxnt,aun,fm_ssg,{code},{ram},{stack},{},{hash},",
-        snapshot.total_cycles
-    )
-    .unwrap();
-    writeln!(csv, "{},", reference.lines().nth(1).unwrap()).unwrap();
 }
 
 fn code_area_size(rel: &Path) -> usize {

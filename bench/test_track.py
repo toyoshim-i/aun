@@ -20,8 +20,7 @@ class TrackingTests(unittest.TestCase):
         self.out = Path(self.temp.name)/'out.json'
         self.csv = ('case,variant,input,code_bytes,ram_bytes,stack_bytes,tstates,result\n'
                     'kernel,plain,0,100,20,4,1000,7\n'
-                    'mdxnt,aun,fm_ssg,5000,481,30,90749,123\n'
-                    'mdxnt,asm_reference,fm_ssg,4028,439,,91899,123\n')
+                    'sample,aun,code_only,200,30,,\n')
 
     def invoke(self, *extra):
         def run(args, **kwargs):
@@ -39,7 +38,7 @@ class TrackingTests(unittest.TestCase):
         self.invoke('--max-regression','0')
         result=json.loads(self.out.read_text())
         self.assertIsNone(result['rows'][-1]['stack_bytes'])
-        self.assertEqual(len(result['rows']),3)
+        self.assertEqual(len(result['rows']),2)
 
     def test_regression_fails_and_keeps_baseline(self):
         self.invoke('--write-baseline')
