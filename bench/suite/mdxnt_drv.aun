@@ -59,11 +59,11 @@ enum EnvPhase: u8 {
 
 #[bits]
 struct ChFlags {
+    env_phase: EnvPhase,
     active: bool,
     tie: bool,
     key_on: bool,
     lfo_on: bool,
-    env_phase: EnvPhase,
 }
 
 const MDXNT_NUM_BGM_CH: u8 = 6u8;
@@ -79,22 +79,24 @@ struct MdxntCh {
     base: u16,
     voice_tbl: u16,
     wait: u16,
-    gate: u16,
     q: u8,
     vol: u8,
+    ssg_nfreq: u8,
+    cur_freq: u16,
+    cur_blk: u8,
+    fm_con: u8,
+    lfo_dir: i8,
+    // Zero-initialized tail (coalesced into a single LDIR in ch_reset)
+    gate: u16,
     cur_vol: u8,
     voice: u8,
     env_cnt: u8,
     env_lvl: u8,
     ssg_mode: u8,
-    ssg_nfreq: u8,
     detune: i16,
     sweep: i16,
-    cur_freq: u16,
-    cur_blk: u8,
-    fm_con: u8,
-    fm_tl: [u8; 4],
     rep_sp: u8,
+    fm_tl: [u8; 4],
     rep_cnt: [u8; 4],
     lfo_delay: u8,
     lfo_speed: u8,
@@ -103,7 +105,6 @@ struct MdxntCh {
     lfo_d_cnt: u8,
     lfo_s_cnt: u8,
     lfo_c_cnt: u8,
-    lfo_dir: i8,
     lfo_cur: i16,
 }
 
@@ -194,8 +195,8 @@ fn fm_apply_tl(fm_ch: u8, c: &MdxntCh) {
     for op in 0u8..4u8 {
         let mut tl: u8 = c.fm_tl[op];
         if (cmask & (1u8 << op)) != 0u8 {
-            let v: u16 = (tl as u16) +% (atten as u16);
-            tl = if v > 127u16 { 127u8 } else { v as u8 };
+            let v: u8 = tl +| atten;
+            tl = if v > 127u8 { 127u8 } else { v };
         }
         _mdxnt_opn_write(0x40u8 +% (op << 2u8) +% fm_ch, tl);
     }
@@ -206,8 +207,8 @@ fn fm_apply_carrier_tl(fm_ch: u8, c: &MdxntCh) {
     let atten: u8 = FM_VOL_TL[c.vol & 15u8];
     for op in 0u8..4u8 {
         if (cmask & (1u8 << op)) != 0u8 {
-            let v: u16 = (c.fm_tl[op] as u16) +% (atten as u16);
-            let tl: u8 = if v > 127u16 { 127u8 } else { v as u8 };
+            let v: u8 = c.fm_tl[op] +| atten;
+            let tl: u8 = if v > 127u8 { 127u8 } else { v };
             _mdxnt_opn_write(0x40u8 +% (op << 2u8) +% fm_ch, tl);
         }
     }
@@ -217,18 +218,18 @@ fn fm_load_voice(fm_ch: u8, c: &mut MdxntCh, vnum: u8) {
     if c.voice_tbl == 0u16 {
         return;
     }
-    let vp: u16 = c.voice_tbl +% ((vnum as u16) * 26u16);
+    let mut p: u16 = c.voice_tbl +% ((vnum as u16) * 26u16);
     for op in 0u8..4u8 {
         let off: u8 = (op << 2u8) +% fm_ch;
-        let op16: u16 = op as u16;
-        _mdxnt_opn_write(0x30u8 +% off, unsafe { mem_read_u8(vp +% op16) });
-        c.fm_tl[op] = unsafe { mem_read_u8(vp +% 4u16 +% op16) };
-        _mdxnt_opn_write(0x50u8 +% off, unsafe { mem_read_u8(vp +% 8u16 +% op16) });
-        _mdxnt_opn_write(0x60u8 +% off, unsafe { mem_read_u8(vp +% 12u16 +% op16) });
-        _mdxnt_opn_write(0x70u8 +% off, unsafe { mem_read_u8(vp +% 16u16 +% op16) });
-        _mdxnt_opn_write(0x80u8 +% off, unsafe { mem_read_u8(vp +% 20u16 +% op16) });
+        _mdxnt_opn_write(0x30u8 +% off, unsafe { mem_read_u8(p) });
+        c.fm_tl[op] = unsafe { mem_read_u8(p +% 4u16) };
+        _mdxnt_opn_write(0x50u8 +% off, unsafe { mem_read_u8(p +% 8u16) });
+        _mdxnt_opn_write(0x60u8 +% off, unsafe { mem_read_u8(p +% 12u16) });
+        _mdxnt_opn_write(0x70u8 +% off, unsafe { mem_read_u8(p +% 16u16) });
+        _mdxnt_opn_write(0x80u8 +% off, unsafe { mem_read_u8(p +% 20u16) });
+        p = p +% 1u16;
     }
-    let fb_con: u8 = unsafe { mem_read_u8(vp +% 24u16) };
+    let fb_con: u8 = unsafe { mem_read_u8(p +% 20u16) };
     c.fm_con = fb_con & 7u8;
     _mdxnt_opn_write(0xB0u8 +% fm_ch, fb_con);
     fm_apply_tl(fm_ch, c);
@@ -345,25 +346,27 @@ fn ch_reset(c: &mut MdxntCh, base: u16, vtbl: u16, off: u16) {
     c.ptr = base +% off;
     c.voice_tbl = vtbl;
     c.wait = 1u16;
-    c.gate = 0u16;
     c.q = 7u8;
     c.vol = 12u8;
+    c.ssg_nfreq = 12u8;
+    c.cur_freq = 256u16;
+    c.cur_blk = 4u8;
+    c.fm_con = 4u8;
+    c.lfo_dir = 1i8;
+    // Zero-initialized tail
+    c.gate = 0u16;
     c.cur_vol = 0u8;
     c.voice = 0u8;
     c.env_cnt = 0u8;
     c.env_lvl = 0u8;
     c.ssg_mode = 0u8;
-    c.ssg_nfreq = 12u8;
     c.detune = 0i16;
     c.sweep = 0i16;
-    c.cur_freq = 256u16;
-    c.cur_blk = 4u8;
-    c.fm_con = 4u8;
+    c.rep_sp = 0u8;
     for i in 0u8..4u8 {
         c.fm_tl[i] = 0u8;
         c.rep_cnt[i] = 0u8;
     }
-    c.rep_sp = 0u8;
     c.lfo_delay = 0u8;
     c.lfo_speed = 0u8;
     c.lfo_count = 0u8;
@@ -371,7 +374,6 @@ fn ch_reset(c: &mut MdxntCh, base: u16, vtbl: u16, off: u16) {
     c.lfo_d_cnt = 0u8;
     c.lfo_s_cnt = 0u8;
     c.lfo_c_cnt = 0u8;
-    c.lfo_dir = 1i8;
     c.lfo_cur = 0i16;
 }
 
@@ -482,6 +484,18 @@ fn apply_vol(c: &mut MdxntCh, hw_ch: u8, is_fm: bool, can_out: bool) {
     }
 }
 
+fn fetch_u8(c: &mut MdxntCh) -> u8 {
+    let p: u16 = c.ptr;
+    c.ptr = p +% 1u16;
+    unsafe { mem_read_u8(p) }
+}
+
+fn fetch_u16(c: &mut MdxntCh) -> u16 {
+    let p: u16 = c.ptr;
+    c.ptr = p +% 2u16;
+    unsafe { mem_read_u16(p) }
+}
+
 // --------------------------------------------------------------------------
 // Channel Sequencer Step (1 Timer-B tick)
 // --------------------------------------------------------------------------
@@ -576,8 +590,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
 
     // 2. Fetch next MDX-compatible command(s) until a note/rest or end
     for _guard in 0u8..64u8 {
-        let cmd: u8 = unsafe { mem_read_u8(c.ptr) };
-        c.ptr = c.ptr +% 1u16;
+        let cmd: u8 = fetch_u8(c);
 
         if cmd < 0x80u8 {
             // Rest: ticks = cmd + 1
@@ -602,8 +615,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
         if cmd < 0xE0u8 {
             // Note
             let note: u8 = cmd -% 0x80u8;
-            let ticks: u16 = (unsafe { mem_read_u8(c.ptr) } as u16) +% 1u16;
-            c.ptr = c.ptr +% 1u16;
+            let ticks: u16 = (fetch_u8(c) as u16) +% 1u16;
             let mut oct: u8 = 0u8;
             let mut semi: u8 = note;
             let was_tie: bool = c.flags.tie && c.flags.key_on;
@@ -700,15 +712,13 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
         // Extended MDX commands 0xE0..0xFF
         match cmd {
             0xFFu8 => {
-                let tb: u8 = unsafe { mem_read_u8(c.ptr) };
-                c.ptr = c.ptr +% 1u16;
+                let tb: u8 = fetch_u8(c);
                 if !is_se || !bgm_any_active() {
                     _mdxnt_opn_write(0x26u8, tb);
                 }
             }
             0xFDu8 => {
-                let v: u8 = unsafe { mem_read_u8(c.ptr) };
-                c.ptr = c.ptr +% 1u16;
+                let v: u8 = fetch_u8(c);
                 c.voice = v;
                 if is_fm {
                     if c.flags.key_on && !c.flags.tie {
@@ -719,8 +729,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
             0xFBu8 => {
-                c.vol = unsafe { mem_read_u8(c.ptr) } & 15u8;
-                c.ptr = c.ptr +% 1u16;
+                c.vol = fetch_u8(c) & 15u8;
                 apply_vol(c, hw_ch, is_fm, can_out);
             }
             0xFAu8 => {
@@ -736,15 +745,14 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 apply_vol(c, hw_ch, is_fm, can_out);
             }
             0xF8u8 => {
-                c.q = unsafe { mem_read_u8(c.ptr) };
-                c.ptr = c.ptr +% 1u16;
+                c.q = fetch_u8(c);
             }
             0xF7u8 => {
                 c.flags.tie = true;
             }
             0xF6u8 => {
-                let cnt: u8 = unsafe { mem_read_u8(c.ptr) };
-                c.ptr = c.ptr +% 2u16;
+                let cnt: u8 = fetch_u8(c);
+                c.ptr = c.ptr +% 1u16;
                 if c.rep_sp < MDXNT_REP_DEPTH {
                     let sp: u8 = c.rep_sp;
                     c.rep_cnt[sp] = cnt;
@@ -752,8 +760,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
             0xF5u8 => {
-                let rel: u16 = unsafe { mem_read_u16(c.ptr) };
-                c.ptr = c.ptr +% 2u16;
+                let rel: u16 = fetch_u16(c);
                 if c.rep_sp > 0u8 {
                     let top: u8 = c.rep_sp -% 1u8;
                     if c.rep_cnt[top] > 1u8 {
@@ -765,8 +772,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
             0xF4u8 => {
-                let rel: u16 = unsafe { mem_read_u16(c.ptr) };
-                c.ptr = c.ptr +% 2u16;
+                let rel: u16 = fetch_u16(c);
                 if c.rep_sp > 0u8 {
                     let top: u8 = c.rep_sp -% 1u8;
                     if c.rep_cnt[top] == 1u8 {
@@ -776,19 +782,16 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
             0xF3u8 => {
-                c.detune = unsafe { mem_read_u16(c.ptr) } as i16;
-                c.ptr = c.ptr +% 2u16;
+                c.detune = fetch_u16(c) as i16;
             }
             0xF2u8 => {
-                c.sweep = unsafe { mem_read_u16(c.ptr) } as i16;
-                c.ptr = c.ptr +% 2u16;
+                c.sweep = fetch_u16(c) as i16;
             }
             0xEEu8 => {
-                c.lfo_delay = unsafe { mem_read_u8(c.ptr) };
-                c.lfo_speed = unsafe { mem_read_u8(c.ptr +% 1u16) };
-                c.lfo_depth = unsafe { mem_read_u16(c.ptr +% 2u16) } as i16;
-                let mut lcnt: u8 = unsafe { mem_read_u8(c.ptr +% 4u16) };
-                c.ptr = c.ptr +% 5u16;
+                c.lfo_delay = fetch_u8(c);
+                c.lfo_speed = fetch_u8(c);
+                c.lfo_depth = fetch_u16(c) as i16;
+                let mut lcnt: u8 = fetch_u8(c);
                 if lcnt < 2u8 {
                     lcnt = 2u8;
                 } else if lcnt == 255u8 {
@@ -805,13 +808,11 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 c.lfo_cur = 0i16;
             }
             0xEDu8 => {
-                c.ssg_mode = unsafe { mem_read_u8(c.ptr) };
-                c.ssg_nfreq = unsafe { mem_read_u8(c.ptr +% 1u16) };
-                c.ptr = c.ptr +% 2u16;
+                c.ssg_mode = fetch_u8(c);
+                c.ssg_nfreq = fetch_u8(c);
             }
             0xF1u8 => {
-                let loop_off: u16 = unsafe { mem_read_u16(c.ptr) };
-                c.ptr = c.ptr +% 2u16;
+                let loop_off: u16 = fetch_u16(c);
                 if loop_off != 0u16 {
                     c.rep_sp = 0u8;
                     c.ptr = c.base +% loop_off;
