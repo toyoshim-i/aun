@@ -116,7 +116,7 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
             }
             let tmp_mask = RegSet::r8(*tmp);
             let src_mask = RegSet::r8(*src);
-            let mut found_j = None;
+            let mut found_j: Option<(usize, Option<AluOp8>)> = None;
             for (j, kj) in kinds.iter().enumerate().take(end).skip(i + 1) {
                 if delete.contains(&j) {
                     continue;
@@ -128,7 +128,16 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                             inst,
                             LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(r) } if *r == *tmp
                         ) {
-                            found_j = Some(j);
+                            found_j = Some((j, None));
+                            break;
+                        }
+                        if let LirInst::Alu8 {
+                            op,
+                            src: Op8::Reg(r),
+                        } = inst
+                            && *r == *tmp
+                        {
+                            found_j = Some((j, Some(*op)));
                             break;
                         }
                         let eff = inst.effects();
@@ -143,7 +152,7 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                     _ => break,
                 }
             }
-            let Some(j) = found_j else {
+            let Some((j, alu_op)) = found_j else {
                 continue;
             };
             if !is_dead_at(
@@ -158,6 +167,13 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                 continue;
             }
             delete.insert(i);
+            if let Some(op) = alu_op {
+                fn_lines[j - start] = LirLine::from(LirInst::Alu8 {
+                    op,
+                    src: Op8::Reg(*src),
+                });
+                continue;
+            }
             fn_lines[j - start] = LirLine::from(LirInst::Ld8 {
                 dst: Reg8::A,
                 src: Op8::Reg(*src),

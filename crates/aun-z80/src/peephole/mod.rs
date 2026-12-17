@@ -253,13 +253,18 @@ fn optimize_lines(
         let (next2c, changed2c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
             (next2b, false)
         } else {
-            promote_single_block_spills_to_regs(
+            let (p, ch) = promote_single_block_spills_to_regs(
                 &next2b,
                 fn_private_ranges,
                 fn_sb_ranges,
                 &['h', 'l', 'b', 'c'],
                 Some(no_bc_fns),
-            )
+            );
+            if ch {
+                (hal_cleanups::elide_redundant_reg_copies(&p), true)
+            } else {
+                (p, false)
+            }
         };
         let (next3, changed3) = if fn_private_ranges.is_empty() {
             (next2c, false)
@@ -300,6 +305,11 @@ fn optimize_lines(
         let (next4d, changed4d) = size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c);
         let (next4d2, changed4d2) = size_peep_ext2::coalesce_pop_push_pairs(&next4d);
         let (next4e, changed4e) = optimize_pair_copies(&next4d2);
+        let next4e = if changed2c || changed4b || changed4c || changed4d {
+            hal_cleanups::elide_redundant_reg_copies(&next4e)
+        } else {
+            next4e
+        };
         let (next4f, changed4f) = global_reload::optimize_global_reloads(&next4e, no_bc_fns);
         let (next4g, changed4g) = shrink_wrap::shrink_wrap_cold_push_pop_ix(&next4f);
         let (next5, changed5) = optimize_cfg(&next4g);
@@ -1259,7 +1269,7 @@ fn reg8_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
@@ -1438,7 +1448,7 @@ fn reg_pair_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
@@ -1609,7 +1619,7 @@ fn flags_carry_dead_dfs(
             return true;
         }
         let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+        if t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {

@@ -1221,6 +1221,47 @@ pub fn main() {
         !first_loop.contains("__aun_ram"),
         "issue #697: direct-store unswitched loop must have zero __aun_ram spills:\n{body}"
     );
+    // 4. Issue #713 (speed): masked (front == true) loop must also have zero `__aun_ram` spills.
+    let second_djnz_rel = body[first_djnz + 5..].find("djnz ").expect("second djnz");
+    let second_djnz = first_djnz + 5 + second_djnz_rel;
+    let second_target = body[second_djnz + 5..].lines().next().unwrap().trim();
+    let second_loop_start = body
+        .find(&format!("\n{second_target}:"))
+        .expect("second loop label");
+    let second_loop = &body[second_loop_start..second_djnz];
+    assert!(
+        !second_loop.contains("__aun_ram"),
+        "issue #713: masked front loop under speed must have zero __aun_ram spills:\n{body}"
+    );
+    // 5. Issue #713 (size): under OptGoal::Size, plane bytes and mask must not spill to __aun_ram.
+    let mut size_prog = prog.clone();
+    size_prog.opt_goal = aun_ir::OptGoal::Size;
+    let size_out = aun_z80::compile_z80_with_options(
+        &size_prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let s_asm = &size_out.asm_listing;
+    let s_start = s_asm.find("blit_row:").expect("size blit_row");
+    let s_end = s_asm[s_start..]
+        .find("\n_main:")
+        .map_or(s_asm.len(), |o| s_start + o);
+    let s_body = &s_asm[s_start..s_end];
+    let s_djnz = s_body.find("djnz ").expect("size djnz");
+    let s_target = s_body[s_djnz + 5..].lines().next().unwrap().trim();
+    let s_loop_start = s_body
+        .find(&format!("\n{s_target}:"))
+        .expect("size loop label");
+    let s_loop = &s_body[s_loop_start..s_djnz];
+    // Allow at most 1 `__aun_ram` ref (for `front` param) or 0 if kept in reg, never 4+ plane/mask spills.
+    assert!(
+        s_loop.matches("__aun_ram").count() <= 1,
+        "issue #713: size-mode blit_row loop must keep vb/vr/vg/k in regs (D/E/H/L):\n{s_body}"
+    );
 }
 
 #[test]
