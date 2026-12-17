@@ -326,3 +326,62 @@ fn issue674_volatile_rmw_no_spills_or_push_pop_af() {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(cpu.ram[0xD000], 0xA5, "rmw result:\n{body}");
 }
+
+#[test]
+fn issue676_retarget_trampoline_and_invert_branch() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut BROKEN_L: bool = false;
+        static mut BROKEN_R: bool = false;
+        static mut HP: [u8; 6] = [0u8; 6];
+
+        #[inline(never)]
+        pub fn hook(k: u8) {
+            unsafe { asm!("nop"); }
+        }
+
+        #[inline(never)]
+        pub fn check() -> u8 {
+            let mut newly_l: bool = false;
+            let mut newly_r: bool = false;
+            if !BROKEN_L && HP[0u8] == 0u8 && HP[1u8] == 0u8 && HP[2u8] == 0u8 {
+                BROKEN_L = true;
+                hook(1u8);
+                newly_l = true;
+            }
+            if !BROKEN_R && HP[3u8] == 0u8 && HP[4u8] == 0u8 && HP[5u8] == 0u8 {
+                BROKEN_R = true;
+                hook(2u8);
+                newly_r = true;
+            }
+            (newly_l as u8) | ((newly_r as u8) << 1u8)
+        }
+
+        pub fn main() {
+            hook(check());
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("check:").expect("check");
+    let end = asm[start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| start + o + 9);
+    let body = &asm[start..end];
+    // Must not contain any jump-only `_bbN: jr check_tail...` trampoline!
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    for w in lines.windows(2) {
+        if w[0].ends_with(':')
+            && w[0].contains("_bb")
+            && (w[1].starts_with("jr check_tail") || w[1].starts_with("jp check_tail"))
+        {
+            panic!(
+                "issue #676: jump-only trampoline `{}` -> `{}` should be eliminated:\n{body}",
+                w[0], w[1]
+            );
+        }
+    }
+}

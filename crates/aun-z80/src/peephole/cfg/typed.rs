@@ -47,30 +47,46 @@ fn is_unconditional_terminator(line: &LirLine) -> bool {
     }
 }
 
-/// Keep JP-only rewriting and the old two-node-cycle guard. Threading JR before
-/// relaxation could exceed its displacement range; longer cycles still consume
-/// only the existing outer optimizer iteration budget.
+fn is_bb_or_tail_label(lbl: &str) -> bool {
+    is_bb_label(lbl)
+        || lbl
+            .rsplit_once("_tail")
+            .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Retargets `jp`/`jr` branches aimed at jump-only `_bb`/`_tail` trampolines directly to the
+/// trampoline target, widening threaded `jr` to `jp` so `relax_jp_to_jr` can safely re-shorten
+/// it if within displacement range (#676).
 pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    let in_asm = compute_in_asm(lines);
     let mut redirect = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
+        if in_asm[i] {
+            continue;
+        }
         let LirItem::Label(label) = &line.item else {
             continue;
         };
-        if !is_bb_label(label) {
+        if !is_bb_or_tail_label(label) {
             continue;
         }
         let mut k = i + 1;
         while k < lines.len()
+            && !in_asm[k]
             && (is_trivia(&lines[k]) || matches!(lines[k].item, LirItem::Label(_)))
         {
             k += 1;
         }
-        if let Some(LirLine {
-            item:
-                LirItem::Inst(LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target }),
-            ..
-        }) = lines.get(k)
-            && is_bb_label(target)
+        if k < lines.len()
+            && !in_asm[k]
+            && let LirLine {
+                item:
+                    LirItem::Inst(
+                        LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target },
+                    ),
+                ..
+            } = &lines[k]
+            && is_bb_or_tail_label(target)
             && target != label
         {
             redirect.insert(label.clone(), target.clone());
@@ -79,8 +95,11 @@ pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
     let mut changed = false;
     let out = lines
         .iter()
-        .map(|line| {
-            if let LirItem::Inst(LirInst::Jp { cond, target }) = &line.item
+        .enumerate()
+        .map(|(i, line)| {
+            if !in_asm[i]
+                && let LirItem::Inst(LirInst::Jp { cond, target } | LirInst::Jr { cond, target }) =
+                    &line.item
                 && let Some(new_target) = redirect.get(target)
                 && redirect.get(new_target) != Some(target)
             {
@@ -1258,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_jp_but_preserves_jr_and_two_node_cycles() {
+    fn threads_jp_and_jr_and_preserves_two_node_cycles() {
         let source = "f:\n jp z, f_bb1 ; @live=a\n jr f_bb1\nf_bb1:\n ; gap\n alias:\n jr f_bb2\nf_bb2:\n nop\n ret";
         let (out, changed) = thread_empty_jumps(&lines(source));
         assert!(changed);
@@ -1270,7 +1289,7 @@ mod tests {
             })
         );
         assert_eq!(out[1].annotations.live, None);
-        assert!(text(out).contains(" jr f_bb1"));
+        assert!(text(out).contains(" jp f_bb2"));
         let source = "f_bb1:\n jp f_bb2\nf_bb2:\n jp f_bb1";
         let (out, changed) = thread_empty_jumps(&lines(source));
         assert!(!changed);
