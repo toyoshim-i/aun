@@ -8,8 +8,8 @@ use super::buffer::LineBuffer;
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet,
-    SymExpr,
+    AluOp8, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
+    RegSet, SymExpr,
 };
 
 fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Option<usize> {
@@ -1048,12 +1048,22 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             // - No calls, barriers, inline asm, or `HL` uses/defs.
             // - All `IX` uses must be a single constant displacement `d` plus `IX` step ops.
             let mut single_disp: Option<i8> = None;
+            let mut saw_disp = false;
             let mut saw_step = false;
             let mut loop_rewrites: Vec<(usize, LirLine)> = Vec::new();
             let mut exit_starts: Vec<usize> = Vec::new();
             let mut body_ok = true;
+            // Track consecutive 2-store `(ix + 0) = v0; (ix + 1) = v1; inc ix; inc ix` (#691).
+            let mut ix_ops: Vec<(usize, LirInst, Option<i8>)> = Vec::new();
 
             for idx in (hdr + 1)..=be {
+                let is_vol_region = matches!(
+                    lines[idx].item,
+                    LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+                );
+                if is_vol_region {
+                    continue;
+                }
                 if lines[idx].is_barrier() || lines[idx].inline_asm {
                     body_ok = false;
                     break;
@@ -1115,14 +1125,14 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                                 body_ok = false;
                                 break;
                             };
+                            ix_ops.push((idx, new_inst.clone(), disp_opt));
                             if let Some(d) = disp_opt {
-                                if let Some(prev) = single_disp {
-                                    if prev != d {
-                                        body_ok = false;
-                                        break;
-                                    }
-                                } else {
+                                if !saw_disp {
+                                    saw_disp = true;
                                     single_disp = Some(d);
+                                } else if single_disp != Some(d) {
+                                    // Defer rejection: may still match 2-store `(ix+0)/(ix+1); inc ix; inc ix`.
+                                    single_disp = None;
                                 }
                             } else {
                                 saw_step = true;
@@ -1131,6 +1141,34 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                         }
                     }
                 }
+            }
+            // Check 2-store consecutive `(ix + 0) = v0; (ix + 1) = v1; inc ix; inc ix` ->
+            // `ld (hl), v0; inc hl; ld (hl), v1; inc hl` (#691).
+            if body_ok
+                && single_disp.is_none()
+                && ix_ops.len() == 4
+                && ix_ops[0].2 == Some(0)
+                && ix_ops[1].2 == Some(1)
+                && ix_ops[2].2.is_none()
+                && ix_ops[3].2.is_none()
+                && matches!(ix_ops[0].1, LirInst::StHlInd8 { .. })
+                && matches!(ix_ops[1].1, LirInst::StHlInd8 { .. })
+                && matches!(ix_ops[2].1, LirInst::Inc16(Reg16::HL))
+                && matches!(ix_ops[3].1, LirInst::Inc16(Reg16::HL))
+                && ((ix_ops[0].0 + 1)..ix_ops[3].0).all(|k| {
+                    k == ix_ops[1].0
+                        || k == ix_ops[2].0
+                        || matches!(kinds[k], RuleKind::EmptyOrComment)
+                })
+            {
+                single_disp = Some(0);
+                saw_step = true;
+                loop_rewrites = vec![
+                    (ix_ops[0].0, LirLine::from(ix_ops[0].1.clone())),
+                    (ix_ops[1].0, LirLine::from(LirInst::Inc16(Reg16::HL))),
+                    (ix_ops[2].0, LirLine::from(ix_ops[1].1.clone())),
+                    (ix_ops[3].0, LirLine::from(LirInst::Inc16(Reg16::HL))),
+                ];
             }
             let Some(disp) = single_disp else {
                 continue;
@@ -1835,6 +1873,14 @@ fn strip_unused_index_save_restore(
     let mut i = push_idx + 1;
     let reg_mask = RegSet::r16(reg);
     while i < fn_lines.len() {
+        let is_vol_region = matches!(
+            fn_lines[i].item,
+            LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+        );
+        if is_vol_region {
+            i += 1;
+            continue;
+        }
         if fn_lines[i].is_barrier() || fn_lines[i].inline_asm {
             return;
         }

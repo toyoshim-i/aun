@@ -842,3 +842,159 @@ fn issue687_hoist_di_and_bank_restore_out_of_multi_plane_loop() {
         }
     }
 }
+
+#[test]
+fn issue690_volatile_store_loops_use_hl_and_continue_across_rows() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+
+        target demo : z80 {
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramAlu @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0xF1, _g_level); }
+                    VramAlu => { io_out(0xF1, 0x80); }
+                }
+            }
+            interrupt_controller Int {
+                disable => asm!("di");
+                enable  => asm!("ei");
+            }
+        }
+
+        #[space(VramAlu)] volatile static mut GA: [u8; 320] @ 0xC000;
+
+        #[inline(never)]
+        pub fn fill_vol() {
+            with bank(VramAlu) {
+                for i in 0u16..320u16 {
+                    GA[i] = 0xFFu8;
+                }
+            }
+        }
+
+        #[inline(never)]
+        pub fn fill_vol_rows() {
+            with bank(VramAlu) {
+                let mut o: u16 = 0u16;
+                for _r in 0u8..4u8 {
+                    for c in 0u8..80u8 {
+                        GA[o +% (c as u16)] = 0xA5u8;
+                    }
+                    o = o +% 80u16;
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            fill_vol();
+            fill_vol_rows();
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    for (name, next_lbl) in [
+        ("fill_vol", "\nfill_vol_rows:"),
+        ("fill_vol_rows", "\n_main:"),
+    ] {
+        let lbl = format!("{name}:");
+        let start = asm.find(&lbl).unwrap_or_else(|| panic!("missing {name}"));
+        let end = asm[start..].find(next_lbl).map_or(asm.len(), |o| start + o);
+        let body = &asm[start..end];
+        assert!(
+            !body.contains("ix") && body.contains("ld (hl),"),
+            "issue #690: {name} must use HL instead of IX for volatile stores:\n{body}"
+        );
+        if name == "fill_vol_rows" {
+            assert!(
+                !body.contains("__aun_ram"),
+                "issue #690: fill_vol_rows must continue HL across rows without __aun_ram spill:\n{body}"
+            );
+        }
+    }
+
+    // Execute in Z80 emulator to verify all 320 bytes are written with 0xA5.
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let mut hal = MockHal::default();
+    cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+    for i in 0..320usize {
+        assert_eq!(cpu.ram[0xC000 + i], 0xA5, "offset {i}");
+    }
+    assert_eq!(cpu.ram[0xC000 + 320], 0x00, "must not overwrite past 320");
+}
+
+#[test]
+fn issue691_struct_field_loops_continue_hl_and_demote_two_store_attr_loop() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        pub struct TvRow {
+            left: [u8; 36],
+            hud: [u8; 44],
+            attr: [u8; 40],
+        }
+        pub static mut TVRAM: [TvRow; 25] @ 0xF3C8;
+
+        #[inline(never)]
+        pub fn clear_tv() {
+            for row in 0u8..25u8 {
+                let r: &mut TvRow = &mut TVRAM[row];
+                for c in 0u8..36u8 {
+                    r.left[c] = 0x20u8;
+                }
+                for c in 0u8..44u8 {
+                    r.hud[c] = 0x20u8;
+                }
+                for a in 0u8..20u8 {
+                    r.attr[a *% 2u8] = 0x50u8;
+                    r.attr[(a *% 2u8) +% 1u8] = 0xE8u8;
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            clear_tv();
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("clear_tv:").expect("missing clear_tv");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("ix") && !body.contains("__aun_ram") && !body.contains("xor a"),
+        "issue #691: clear_tv must continue HL across all field loops without IX, __aun_ram, or dead xor a:\n{body}"
+    );
+
+    // Execute in Z80 emulator to verify all 25 rows x 120 bytes.
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let mut hal = MockHal::default();
+    cpu.call(&mut hal, out.symbols["_main"], 0, 200_000);
+    for row in 0..25usize {
+        let base = 0xF3C8 + row * 120;
+        for c in 0..80usize {
+            assert_eq!(cpu.ram[base + c], 0x20, "row {row} text col {c}");
+        }
+        for a in 0..20usize {
+            assert_eq!(cpu.ram[base + 80 + a * 2], 0x50, "row {row} attr0 {a}");
+            assert_eq!(cpu.ram[base + 80 + a * 2 + 1], 0xE8, "row {row} attr1 {a}");
+        }
+    }
+}
