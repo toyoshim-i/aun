@@ -4,11 +4,20 @@
 use aun_ir::{ArmVariant, IrAddrSpace, IrGlobal, IrProgram, IrType, TargetCpu, ValueId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Whether a function executes from XIP Flash or is copied into SRAM at startup.
+/// Whether a function executes from XIP Flash or is copied into an SRAM code space at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeSpace {
     Xip,
-    Sram,
+    /// Index into `LayoutArm::sram_code_spaces`.
+    Sram(usize),
+}
+
+/// An SRAM code region declared via `sram_code` in the target block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SramCodeSpace {
+    pub name: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +31,10 @@ pub struct LayoutArm {
     pub variant: ArmVariant,
     pub xip_origin: u32,
     pub xip_end: u32,
-    /// Optional SRAM code space `(start, end)` for zero-wait-state hot code / ISRs.
+    /// Primary SRAM code space `(start, end)` for zero-wait-state hot code / ISRs / overlays.
     pub sram_code_range: Option<(u32, u32)>,
+    /// All declared `sram_code` spaces (index 0 is the primary space used for `#[hot]` / ISRs / overlays).
+    pub sram_code_spaces: Vec<SramCodeSpace>,
     /// Start of SRAM data / Uchiguri state-frame region.
     pub ram_start: u32,
     /// End of allocated non-fixed RAM globals (`.bss` zero-fill range is `ram_start..ram_bss_end`).
@@ -345,7 +356,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     // - Hardware Stack: 0x2008_0000..=0x2008_1FFC (8 KiB Scratch X/Y)
     let mut xip_origin = 0x1000_0000u32;
     let mut xip_end = 0x103F_FFFFu32;
-    let mut sram_code_range: Option<(u32, u32)> = None;
+    let mut sram_code_spaces: Vec<SramCodeSpace> = Vec::new();
     let mut ram_start = 0x2000_0000u32;
     let mut ram_limit = 0x2007_FFFFu32;
     let mut dedicated_frame_range: Option<(u32, u32)> = None;
@@ -353,7 +364,6 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut stack_budget = 0x1000u32;
 
     let mut xip_space_name: Option<String> = None;
-    let mut sram_code_space_name: Option<String> = None;
     let mut state_frame_space_name: Option<String> = None;
     let mut ram_space_name: Option<String> = None;
 
@@ -376,8 +386,11 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                 xip_end = sp.end;
                 xip_space_name = Some(sp.name.clone());
             } else if is_sram_code {
-                sram_code_range = Some((align_up(sp.start, 4), sp.end));
-                sram_code_space_name = Some(sp.name.clone());
+                sram_code_spaces.push(SramCodeSpace {
+                    name: sp.name.clone(),
+                    start: align_up(sp.start, 4),
+                    end: sp.end,
+                });
             } else if is_state_frame {
                 dedicated_frame_range = Some((sp.start, sp.end));
                 state_frame_space_name = Some(sp.name.clone());
@@ -399,18 +412,20 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             stack_budget = stk.end.saturating_sub(stk.start).saturating_add(1);
         }
     }
+    let sram_code_range = sram_code_spaces.first().map(|s| (s.start, s.end));
+    let primary_sram_code_name = sram_code_spaces.first().map(|s| s.name.as_str());
 
     // Decide XIP vs SRAM code placement for each function:
     // Explicit `#[space(Name)]` takes precedence; otherwise when an `SramCode` space is
-    // declared, `#[hot]` functions and `#[interrupt]` handlers default to SRAM execution.
-    // `#[space(Name, recursive)]` propagates transitively across the call graph, stopping
-    // at any callee with an explicit `#[space(...)]` or `#[cold]`.
+    // declared, `#[hot]` functions and `#[interrupt]` handlers default to the primary SRAM
+    // code space. `#[space(Name, recursive)]` propagates transitively across the call graph,
+    // stopping at any callee with an explicit `#[space(...)]` or `#[cold]`.
     let callees = aun_ir::call_graph::build_call_graph(program);
     let mut fn_code_space = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
         let cs = if let Some(sp_name) = program.fn_spaces.get(&f.id) {
-            if sram_code_space_name.as_deref() == Some(sp_name.as_str()) {
-                CodeSpace::Sram
+            if let Some(idx) = sram_code_spaces.iter().position(|s| s.name == *sp_name) {
+                CodeSpace::Sram(idx)
             } else if xip_space_name.as_deref() == Some(sp_name.as_str()) {
                 CodeSpace::Xip
             } else {
@@ -419,8 +434,8 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                     f.name
                 ));
             }
-        } else if sram_code_range.is_some() && (f.is_hot || program.is_isr_root(f)) {
-            CodeSpace::Sram
+        } else if !sram_code_spaces.is_empty() && (f.is_hot || program.is_isr_root(f)) {
+            CodeSpace::Sram(0)
         } else {
             CodeSpace::Xip
         };
@@ -455,7 +470,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let overlays = crate::overlay::Plan::build(
         program,
         &callees,
-        sram_code_space_name.as_deref(),
+        primary_sram_code_name,
         &mut fn_code_space,
     )?;
     // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM
@@ -490,7 +505,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                 } else if ram_space_name.as_deref() == Some(gsp.as_str()) {
                     false
                 } else if xip_space_name.as_deref() == Some(gsp.as_str())
-                    || sram_code_space_name.as_deref() == Some(gsp.as_str())
+                    || sram_code_spaces.iter().any(|s| s.name == *gsp)
                 {
                     return Err(format!(
                         "ARM mutable static `{}` cannot be placed in code space `{gsp}`",
@@ -802,6 +817,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         xip_origin,
         xip_end,
         sram_code_range,
+        sram_code_spaces,
         ram_start,
         ram_bss_end,
         ram_end: ram_limit,

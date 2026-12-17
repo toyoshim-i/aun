@@ -237,3 +237,92 @@ pub fn main() {
     vm.load_flash(&out.resident_bin);
     assert!(matches!(vm.run(100000), StopReason::HaltLoop(_)));
 }
+
+#[test]
+fn issue693_multiple_sram_code_spaces_copy_execute_and_check_limits() {
+    let src = r#"
+target pico2 : arm(cortex_m33) {
+    space XipFlash @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code @ 0x20000000..0x2000DFFF;
+    space SramData @ 0x20010000..0x2007FFFF;
+    space ScratchX @ 0x20080000..0x20080FFF;
+    space ScratchYCode : sram_code @ 0x20081400..0x20081DFF;
+    stack Msp @ 0x20081E00..0x20081FFF;
+}
+
+static mut OUT: [u32; 3] @ 0x20011000;
+
+#[space(SramCode)]
+#[inline(never)]
+pub fn core0_synth(x: u32) -> u32 {
+    x +% 10u32
+}
+
+#[inline(never)]
+fn core1_helper(x: u32) -> u32 {
+    x +% 20u32
+}
+
+#[space(ScratchYCode, recursive)]
+#[inline(never)]
+pub fn core1_bus_loop(x: u32) -> u32 {
+    core1_helper(x) +% 3u32
+}
+
+pub fn main() {
+    OUT[0] = core0_synth(5u32);
+    OUT[1] = core1_bus_loop(7u32);
+    OUT[2] = 0x6930_0693u32;
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+
+    let s0_vma = out.symbols["__aun_sram_code_vma"];
+    let s0_end = out.symbols["__aun_sram_code_end"];
+    let s1_vma = out.symbols["__aun_sram_code_1_vma"];
+    let s1_end = out.symbols["__aun_sram_code_1_end"];
+    assert_eq!(s0_vma, 0x2000_0000);
+    assert_eq!(s1_vma, 0x2008_1400);
+    assert!(s0_end > s0_vma && s0_end <= 0x2000_E000);
+    assert!(s1_end > s1_vma && s1_end <= 0x2008_1E00);
+
+    // core0_synth is placed in SramCode; core1_bus_loop and its recursive callee
+    // core1_helper are placed in ScratchYCode.
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, &v)| k.starts_with("__core0_synth_") && v >= s0_vma && v < s0_end),
+        "core0_synth must be placed in SramCode"
+    );
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, &v)| k.starts_with("__core1_bus_loop_") && v >= s1_vma && v < s1_end),
+        "core1_bus_loop must be placed in ScratchYCode"
+    );
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, &v)| k.starts_with("__core1_helper_") && v >= s1_vma && v < s1_end),
+        "core1_helper must inherit ScratchYCode via recursive placement"
+    );
+
+    // Boot copy loops copy both SRAM code spaces from Flash to their respective VMAs and run.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(100_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_1000), 15);
+    assert_eq!(vm.read32(0x2001_1004), 30);
+    assert_eq!(vm.read32(0x2001_1008), 0x6930_0693);
+
+    // Overflowing the second sram_code space must report ScratchYCode overflow.
+    let tight = src.replace("0x20081DFF", "0x20081407");
+    let prog_tight = aun_front::compile_str(0, &tight).unwrap();
+    let err = compile_arm(&prog_tight, CompileOptions::release()).unwrap_err();
+    assert!(
+        err.contains("ScratchYCode overflow"),
+        "expected ScratchYCode overflow error, got: {err}"
+    );
+}

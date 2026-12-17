@@ -5,7 +5,7 @@
 //! `movw`/`movt`/`blx r12` for cross-space XIP ↔ SRAM calls, and emits an RP2350
 //! vector table + PICOBIN `IMAGE_DEF` block.
 
-use crate::asm::assemble_arm;
+use crate::asm::assemble_arm_with_sram_limits;
 use crate::layout::{CodeSpace, GlobalLoc, LayoutArm, compute_layout, type_size};
 use aun_ir::{BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, Terminator, ValueId};
 use std::collections::HashMap;
@@ -344,25 +344,33 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_halt_branch(&mut self, caller_space: CodeSpace) {
-        if caller_space == CodeSpace::Sram {
-            let _ = writeln!(self.asm, "    b __aun_sram_halt");
-        } else {
-            let _ = writeln!(self.asm, "    b __aun_halt");
+        match caller_space {
+            CodeSpace::Sram(0) => {
+                let _ = writeln!(self.asm, "    b __aun_sram_halt");
+            }
+            CodeSpace::Sram(idx) => {
+                let _ = writeln!(self.asm, "    b __aun_sram_halt_{idx}");
+            }
+            CodeSpace::Xip => {
+                let _ = writeln!(self.asm, "    b __aun_halt");
+            }
         }
     }
 
     fn emit_program(&mut self) -> Result<(), String> {
-        let has_sram_code = !self.layout.overlays.images.is_empty()
-            || self
-                .layout
-                .fn_code_space
-                .iter()
-                .enumerate()
-                .any(|(i, &sp)| {
-                    sp == CodeSpace::Sram
-                        && !self.program.functions[i].is_test
-                        && !self.program.functions[i].blocks.is_empty()
-                });
+        let mut has_sram_space = vec![false; self.layout.sram_code_spaces.len()];
+        if !self.layout.overlays.images.is_empty() && !has_sram_space.is_empty() {
+            has_sram_space[0] = true;
+        }
+        for (i, &sp) in self.layout.fn_code_space.iter().enumerate() {
+            if let CodeSpace::Sram(idx) = sp
+                && !self.program.functions[i].is_test
+                && !self.program.functions[i].blocks.is_empty()
+            {
+                has_sram_space[idx] = true;
+            }
+        }
+        let any_sram_code = has_sram_space.iter().any(|&b| b);
 
         let _ = writeln!(
             self.asm,
@@ -400,26 +408,36 @@ impl<'a> Codegen<'a> {
         // call main, then halt.
         let _ = writeln!(self.asm, "\n.align 4");
         let _ = writeln!(self.asm, "__aun_start:");
-        if has_sram_code {
+        if any_sram_code {
             for image in &self.layout.overlays.images {
                 self.emit_mov_sym("r1", &format!("{}_vma", image.name));
                 self.emit_mov32("r0", 0);
                 writeln!(self.asm, "    str r0, [r1, #0]").unwrap();
             }
-            let copy_lp = self.fresh_lbl("sram_code_cp");
-            let copy_dn = self.fresh_lbl("sram_code_dn");
-            self.emit_mov_sym("r0", "__aun_sram_code_lma");
-            self.emit_mov_sym("r1", "__aun_sram_code_vma");
-            self.emit_mov_sym("r2", "__aun_sram_code_end");
-            let _ = writeln!(self.asm, "{copy_lp}:");
-            let _ = writeln!(self.asm, "    cmp r1, r2");
-            let _ = writeln!(self.asm, "    bhs {copy_dn}");
-            let _ = writeln!(self.asm, "    ldr r3, [r0, #0]");
-            let _ = writeln!(self.asm, "    str r3, [r1, #0]");
-            let _ = writeln!(self.asm, "    add r0, r0, #4");
-            let _ = writeln!(self.asm, "    add r1, r1, #4");
-            let _ = writeln!(self.asm, "    b {copy_lp}");
-            let _ = writeln!(self.asm, "{copy_dn}:");
+            for (idx, &active) in has_sram_space.iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                let sym = if idx == 0 {
+                    "__aun_sram_code".to_string()
+                } else {
+                    format!("__aun_sram_code_{idx}")
+                };
+                let copy_lp = self.fresh_lbl("sram_code_cp");
+                let copy_dn = self.fresh_lbl("sram_code_dn");
+                self.emit_mov_sym("r0", &format!("{sym}_lma"));
+                self.emit_mov_sym("r1", &format!("{sym}_vma"));
+                self.emit_mov_sym("r2", &format!("{sym}_end"));
+                let _ = writeln!(self.asm, "{copy_lp}:");
+                let _ = writeln!(self.asm, "    cmp r1, r2");
+                let _ = writeln!(self.asm, "    bhs {copy_dn}");
+                let _ = writeln!(self.asm, "    ldr r3, [r0, #0]");
+                let _ = writeln!(self.asm, "    str r3, [r1, #0]");
+                let _ = writeln!(self.asm, "    add r0, r0, #4");
+                let _ = writeln!(self.asm, "    add r1, r1, #4");
+                let _ = writeln!(self.asm, "    b {copy_lp}");
+                let _ = writeln!(self.asm, "{copy_dn}:");
+            }
             let _ = writeln!(self.asm, "    dsb");
             let _ = writeln!(self.asm, "    isb");
         }
@@ -496,28 +514,38 @@ impl<'a> Codegen<'a> {
             self.emit_function(idx as u32)?;
         }
 
-        // Emit SRAM-resident hot / ISR functions (VMA = SramCode, LMA = XipFlash).
-        if has_sram_code {
-            let sram_vma = self
-                .layout
-                .sram_code_range
-                .map(|(s, _)| s)
-                .unwrap_or(0x2000_0000);
-            let _ = writeln!(self.asm, "\n.sram_code 0x{sram_vma:08X}");
-            let _ = writeln!(self.asm, "__aun_sram_halt:");
-            let _ = writeln!(self.asm, "    b __aun_sram_halt");
+        // Emit SRAM-resident hot / ISR / dedicated-space functions (VMA = sram_code, LMA = XipFlash).
+        for (sp_idx, &active) in has_sram_space.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let sram_vma = self.layout.sram_code_spaces[sp_idx].start;
+            if sp_idx == 0 {
+                let _ = writeln!(self.asm, "\n.sram_code 0x{sram_vma:08X}");
+                let _ = writeln!(self.asm, "__aun_sram_halt:");
+                let _ = writeln!(self.asm, "    b __aun_sram_halt");
+            } else {
+                let _ = writeln!(
+                    self.asm,
+                    "\n.sram_code 0x{sram_vma:08X} __aun_sram_code_{sp_idx}"
+                );
+                let _ = writeln!(self.asm, "__aun_sram_halt_{sp_idx}:");
+                let _ = writeln!(self.asm, "    b __aun_sram_halt_{sp_idx}");
+            }
             for (idx, f) in self.program.functions.iter().enumerate() {
                 if f.is_test
                     || f.blocks.is_empty()
                     || self.layout.overlays.functions[idx].is_some()
-                    || self.layout.fn_code_space[idx] != CodeSpace::Sram
+                    || self.layout.fn_code_space[idx] != CodeSpace::Sram(sp_idx)
                 {
                     continue;
                 }
                 self.emit_function(idx as u32)?;
             }
             let _ = writeln!(self.asm, ".end_sram_code");
-            self.emit_overlays()?;
+            if sp_idx == 0 {
+                self.emit_overlays()?;
+            }
         }
 
         // Emit ROM const globals and RAM initializer tables in XIP Flash.
@@ -2417,11 +2445,19 @@ pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutpu
     } else {
         None
     };
-    let assembled = assemble_arm(
+    let extra_sram_limits: HashMap<String, (String, u32)> = layout
+        .sram_code_spaces
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(idx, sp)| (format!(".__aun_sram_code_{idx}"), (sp.name.clone(), sp.end)))
+        .collect();
+    let assembled = assemble_arm_with_sram_limits(
         &asm_listing,
         layout.xip_origin,
         layout.xip_end,
         layout.sram_code_range.map(|(_, e)| e),
+        &extra_sram_limits,
         uf2_cfg,
     )?;
 

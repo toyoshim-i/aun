@@ -1020,13 +1020,33 @@ struct Segment {
     data: Vec<u8>,
 }
 
-/// Assembles Thumb-2 source with optional `.sram_code <vma>` / `.end_sram_code` VMA!=LMA
-/// sections into flat binary, ELF32 (`EM_ARM`), and optional RP2350 UF2.
+/// Assembles Thumb-2 source with optional `.sram_code <vma> [sym_prefix]` / `.end_sram_code`
+/// VMA!=LMA sections into flat binary, ELF32 (`EM_ARM`), and optional RP2350 UF2.
 pub fn assemble_arm(
     src: &str,
     xip_origin: u32,
     xip_limit: u32,
     sram_code_limit: Option<u32>,
+    uf2_cfg: Option<aun_link::Uf2Config>,
+) -> Result<ArmAssembled, String> {
+    assemble_arm_with_sram_limits(
+        src,
+        xip_origin,
+        xip_limit,
+        sram_code_limit,
+        &HashMap::new(),
+        uf2_cfg,
+    )
+}
+
+/// Like [`assemble_arm`], with per-section VMA upper limits for additional `sram_code` spaces
+/// (keyed by section name such as `".__aun_sram_code_1"` -> `(space_name, end_addr)`).
+pub fn assemble_arm_with_sram_limits(
+    src: &str,
+    xip_origin: u32,
+    xip_limit: u32,
+    sram_code_limit: Option<u32>,
+    extra_sram_limits: &HashMap<String, (String, u32)>,
     uf2_cfg: Option<aun_link::Uf2Config>,
 ) -> Result<ArmAssembled, String> {
     let mut syms: HashMap<String, u32> = HashMap::new();
@@ -1046,6 +1066,8 @@ pub fn assemble_arm(
         let mut group = None;
         let mut group_base = 0;
         let mut peak = 0;
+        let mut primary_sram_bytes = 0u32;
+        let mut extra_sram_bytes = 0u32;
         let mut saved_xip_lma: Option<u32> = None;
 
         let flush_seg = |segments: &mut Vec<Segment>,
@@ -1133,7 +1155,7 @@ pub fn assemble_arm(
                         &mut cur_bytes,
                         pass2,
                     );
-                    let (name, sram_vma) = if head_lo == ".sram_overlay" {
+                    let (name, sram_vma, sec_name) = if head_lo == ".sram_overlay" {
                         if peak == 0 || !syms.contains_key("__aun_sram_code_vma") {
                             return Err(".sram_overlay must follow resident SRAM code".into());
                         }
@@ -1142,11 +1164,17 @@ pub fn assemble_arm(
                             group = Some(mid);
                             group_base = peak;
                         }
-                        (name, group_base)
+                        (name, group_base, format!(".{name}"))
+                    } else if let Some((vma_tok, sym_prefix)) = tail.split_once(' ') {
+                        let sym_prefix = sym_prefix.trim();
+                        let vma = eval_expr_opt(vma_tok.trim(), pc, &syms)
+                            .ok_or("invalid .sram_code")? as u32;
+                        (sym_prefix, vma, format!(".{sym_prefix}"))
                     } else {
                         (
                             "__aun_sram_code",
                             eval_expr_opt(tail, pc, &syms).ok_or("invalid .sram_code")? as u32,
+                            ".sram_code".into(),
                         )
                     };
                     if !pass2 {
@@ -1157,11 +1185,7 @@ pub fn assemble_arm(
                     pc = sram_vma;
                     cur_vma = sram_vma;
                     cur_lma = lma_start;
-                    cur_name = if head_lo == ".sram_code" {
-                        ".sram_code".into()
-                    } else {
-                        format!(".{name}")
-                    };
+                    cur_name = sec_name;
                 }
                 ".end_sram_code" => {
                     let pad = (4 - (pc & 3)) & 3;
@@ -1175,26 +1199,37 @@ pub fn assemble_arm(
                         format!("line {}: .end_sram_code without .sram_code", lineno + 1)
                     })?;
                     let sz = pc - cur_vma;
-                    peak = peak.max(pc);
-                    let base = *syms
-                        .get("__aun_sram_code_vma")
-                        .ok_or("missing ARM SRAM base")?;
-                    sram_code_bytes = peak - base;
-                    let name = if cur_name == ".sram_code" {
+                    let is_primary_sram = cur_name == ".sram_code";
+                    let is_overlay = cur_name.starts_with(".__aun_overlay_");
+                    let name = if is_primary_sram {
                         "__aun_sram_code"
                     } else {
                         cur_name.trim_start_matches('.')
                     };
-                    if cur_name != ".sram_code" && (cur_vma - base > 65535 || sz > 65535) {
-                        return Err("ARM overlay offset or size exceeds LoadOp u16".into());
-                    }
-                    if !pass2 {
-                        syms.insert(format!("{name}_end"), pc);
-                        syms.insert(format!("{name}_size"), sz);
-                        if cur_name != ".sram_code" {
-                            syms.insert(format!("{name}_offset"), cur_vma - base);
+                    if is_primary_sram || is_overlay {
+                        peak = peak.max(pc);
+                        let base = *syms
+                            .get("__aun_sram_code_vma")
+                            .ok_or("missing ARM SRAM base")?;
+                        primary_sram_bytes = peak - base;
+                        if is_overlay && (cur_vma - base > 65535 || sz > 65535) {
+                            return Err("ARM overlay offset or size exceeds LoadOp u16".into());
+                        }
+                        if !pass2 {
+                            syms.insert(format!("{name}_end"), pc);
+                            syms.insert(format!("{name}_size"), sz);
+                            if is_overlay {
+                                syms.insert(format!("{name}_offset"), cur_vma - base);
+                            }
+                        }
+                    } else {
+                        extra_sram_bytes = extra_sram_bytes.saturating_add(sz);
+                        if !pass2 {
+                            syms.insert(format!("{name}_end"), pc);
+                            syms.insert(format!("{name}_size"), sz);
                         }
                     }
+                    sram_code_bytes = primary_sram_bytes.saturating_add(extra_sram_bytes);
                     flush_seg(
                         &mut segments,
                         &cur_name,
@@ -1313,6 +1348,14 @@ pub fn assemble_arm(
             if vma_end > sram_lim.saturating_add(1) {
                 return Err(format!(
                     "ARM SramCode overflow: section `.sram_code` ends at 0x{vma_end:08X} (limit 0x{sram_lim:08X})"
+                ));
+            }
+        } else if let Some((sp_name, sram_lim)) = extra_sram_limits.get(&seg.name) {
+            let vma_end = seg.vma.saturating_add(seg.data.len() as u32);
+            if vma_end > sram_lim.saturating_add(1) {
+                return Err(format!(
+                    "ARM {sp_name} overflow: section `{}` ends at 0x{vma_end:08X} (limit 0x{sram_lim:08X})",
+                    seg.name
                 ));
             }
         }

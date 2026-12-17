@@ -102,7 +102,7 @@ impl Plan {
                 && p.fn_spaces.get(&(i as u32)).is_none_or(|sp| sp == space)
             {
                 plan.functions[i] = Some(index);
-                placement[i] = CodeSpace::Sram;
+                placement[i] = CodeSpace::Sram(0);
             }
         }
         Ok(plan)
