@@ -16,7 +16,8 @@ use super::buffer::LineBuffer;
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    ControlFlow, FlagSet, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet, SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet,
+    SymExpr,
 };
 
 fn is_private_ram(addr: &SymExpr) -> bool {
@@ -795,6 +796,229 @@ fn fold_u16_hi_lo_build_and_hl_push_pop(lines: &[LirLine]) -> LineBuffer {
                 out.push(line);
             }
         }
+    }
+    out
+}
+
+/// Issue #701 peepholes:
+/// 1. Fuse consecutive same-target `nz` byte-zero tests:
+///    `or a; jr nz, L; ld a, <op2>; or a; jr nz, L` -> `or <op2>; jr nz, L`
+///    (and chains `or <op1>; jr nz, L; ld a, <op2>; or a; jr nz, L` -> `or <op1>; or <op2>; jr nz, L`)
+///    when `A` and flags are dead at `L`.
+/// 2. Rewrite 16-bit constant subtract `ld rr, K; or a; sbc hl, rr` (with `rr` in `{DE, BC}`,
+///    `K != 0`) into `ld rr, -K; add hl, rr` when `rr` and flags are dead afterwards.
+pub(super) fn fuse_zero_tests_and_const_sub16(lines: &LineBuffer) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (start, end) in spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + idx);
+            }
+        }
+
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut delete: HashSet<usize> = HashSet::new();
+
+        let next_in_bb = |mut idx: usize, del: &HashSet<usize>, fl: &[LirLine]| -> Option<usize> {
+            while idx < end {
+                if del.contains(&idx) {
+                    idx += 1;
+                    continue;
+                }
+                match &fl[idx - start].item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        idx += 1;
+                    }
+                    LirItem::Inst(_) => return Some(idx),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        // Pass 1: fuse consecutive same-target `nz` byte-zero tests.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in start..end {
+                if delete.contains(&i) {
+                    continue;
+                }
+                let is_or_a = match &fn_lines[i - start].item {
+                    LirItem::Inst(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src,
+                    }) => matches!(src, Op8::Reg(Reg8::A)),
+                    _ => continue,
+                };
+                let Some(i1) = next_in_bb(i + 1, &delete, &fn_lines) else {
+                    continue;
+                };
+                let (t1, br1_is_jp) = match &fn_lines[i1 - start].item {
+                    LirItem::Inst(LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }) => (target.clone(), false),
+                    LirItem::Inst(LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }) => (target.clone(), true),
+                    _ => continue,
+                };
+                let Some(i2) = next_in_bb(i1 + 1, &delete, &fn_lines) else {
+                    continue;
+                };
+                let op2 = match &fn_lines[i2 - start].item {
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: src @ (Op8::Reg(_) | Op8::HlInd | Op8::Indexed(_, _)),
+                    }) if !matches!(src, Op8::Reg(Reg8::A)) => *src,
+                    _ => continue,
+                };
+                let Some(i3) = next_in_bb(i2 + 1, &delete, &fn_lines) else {
+                    continue;
+                };
+                if !matches!(
+                    &fn_lines[i3 - start].item,
+                    LirItem::Inst(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                ) {
+                    continue;
+                }
+                let Some(i4) = next_in_bb(i3 + 1, &delete, &fn_lines) else {
+                    continue;
+                };
+                let (t2, br2_is_jp) = match &fn_lines[i4 - start].item {
+                    LirItem::Inst(LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }) => (target.as_str(), false),
+                    LirItem::Inst(LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }) => (target.as_str(), true),
+                    _ => continue,
+                };
+                if t1 != t2 {
+                    continue;
+                }
+                let Some(&target_pos) = label_pos.get(t1.as_str()) else {
+                    continue;
+                };
+                if !is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    target_pos,
+                    RegSet::r8(Reg8::A),
+                    FlagSet::ALL,
+                ) {
+                    continue;
+                }
+                if is_or_a {
+                    fn_lines[i - start] = LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: op2,
+                    });
+                    delete.insert(i1);
+                } else {
+                    fn_lines[i1 - start] = LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: op2,
+                    });
+                }
+                delete.insert(i2);
+                delete.insert(i3);
+                if br1_is_jp && !br2_is_jp {
+                    fn_lines[i4 - start] = LirLine::from(LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target: t1,
+                    });
+                }
+                changed = true;
+                break;
+            }
+        }
+
+        // Pass 2: `ld rr, K; or a; sbc hl, rr` -> `ld rr, -K; add hl, rr` when `rr` & flags dead.
+        for i in start..end {
+            if delete.contains(&i) {
+                continue;
+            }
+            let (rr, k) = match &fn_lines[i - start].item {
+                LirItem::Inst(LirInst::Ld16Imm {
+                    dst: rr @ (Reg16::DE | Reg16::BC),
+                    val: SymExpr::Addr(k),
+                }) if *k != 0 => (*rr, *k),
+                _ => continue,
+            };
+            let Some(i1) = next_in_bb(i + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            if !matches!(
+                &fn_lines[i1 - start].item,
+                LirItem::Inst(LirInst::Alu8 {
+                    op: AluOp8::Or | AluOp8::And,
+                    src: Op8::Reg(Reg8::A),
+                })
+            ) {
+                continue;
+            }
+            let Some(i2) = next_in_bb(i1 + 1, &delete, &fn_lines) else {
+                continue;
+            };
+            if !matches!(
+                &fn_lines[i2 - start].item,
+                LirItem::Inst(LirInst::SbcHl { src }) if *src == rr
+            ) {
+                continue;
+            }
+            let rr_mask = RegSet::r16(rr);
+            if !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                i2 + 1,
+                rr_mask,
+                FlagSet::ALL,
+            ) {
+                continue;
+            }
+            fn_lines[i - start] = LirLine::from(LirInst::Ld16Imm {
+                dst: rr,
+                val: SymExpr::Addr(0u16.wrapping_sub(k)),
+            });
+            delete.insert(i1);
+            fn_lines[i2 - start] = LirLine::from(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: rr,
+            });
+        }
+
+        for (offset, line) in fn_lines.into_iter().enumerate() {
+            if !delete.contains(&(start + offset)) {
+                out.push(line);
+            }
+        }
+    }
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
     }
     out
 }

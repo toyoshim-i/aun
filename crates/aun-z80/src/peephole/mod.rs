@@ -353,6 +353,7 @@ fn optimize_lines(
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges);
+    lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);

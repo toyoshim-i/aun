@@ -1222,3 +1222,97 @@ pub fn main() {
         "issue #697: direct-store unswitched loop must have zero __aun_ram spills:\n{body}"
     );
 }
+
+#[test]
+fn issue701_fuses_same_target_zero_tests_and_const_sub16() {
+    let src = r#"
+pub struct Ball {
+    active: bool,
+    pad: [u8; 11],
+    in_shooter: bool,
+    pad2: [u8; 19],
+    magnet_held: u8,
+}
+static mut BALLS: [Ball; 3] @ 0xEC00;
+static mut RNG: u16 = 0x1234u16;
+static mut OUT: i16 = 0i16;
+
+#[inline(never)]
+pub fn count_free() -> u8 {
+    let mut n: u8 = 0u8;
+    for i in 0u8..3u8 {
+        let b: &Ball = &BALLS[i];
+        if b.active && !b.in_shooter && b.magnet_held == 0u8 {
+            n = n +% 1u8;
+        }
+    }
+    n
+}
+
+#[inline(never)]
+pub fn jitter() {
+    OUT = ((RNG & 0x00FFu16) as i16) -% 128i16;
+}
+
+#[export_name("_main")]
+pub fn main() {
+    io_out(0x10u8, count_free());
+    jitter();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    assert!(
+        asm.contains("or (ix + 32)"),
+        "issue #701: expected `or (ix + 32)` fusion in count_free:\n{asm}"
+    );
+    assert!(
+        asm.contains("ld de, 0xFF80") && asm.contains("add hl, de") && !asm.contains("sbc hl, de"),
+        "issue #701: expected `ld de, 0xFF80; add hl, de` in jitter:\n{asm}"
+    );
+
+    // Execute both functions in the Z80 VM to verify runtime semantics.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Ball 0: active=1, in_shooter=0, magnet_held=0 -> free (counted)
+    cpu.write8(0xEC00, 1);
+    cpu.write8(0xEC00 + 12, 0);
+    cpu.write8(0xEC00 + 32, 0);
+    // Ball 1: active=1, in_shooter=1, magnet_held=0 -> not free
+    cpu.write8(0xEC00 + 33, 1);
+    cpu.write8(0xEC00 + 33 + 12, 1);
+    cpu.write8(0xEC00 + 33 + 32, 0);
+    // Ball 2: active=1, in_shooter=0, magnet_held=2 -> not free
+    cpu.write8(0xEC00 + 66, 1);
+    cpu.write8(0xEC00 + 66 + 12, 0);
+    cpu.write8(0xEC00 + 66 + 32, 2);
+    cpu.call(&mut hal, out.symbols["count_free"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "count_free should count only ball 0");
+
+    // Ball 2 becomes free too -> count == 2
+    cpu.write8(0xEC00 + 66 + 32, 0);
+    cpu.call(&mut hal, out.symbols["count_free"], 0, 100_000);
+    assert_eq!(cpu.a, 2, "count_free should count balls 0 and 2");
+
+    // Verify jitter: RNG = 0x1234 -> (0x34) - 128 = 52 - 128 = -76 = 0xFFB4
+    let rng_addr = out.symbols["RNG"];
+    let out_addr = out.symbols["OUT"];
+    cpu.write16(rng_addr, 0x1234);
+    cpu.call(&mut hal, out.symbols["jitter"], 0, 100_000);
+    assert_eq!(
+        cpu.read16(out_addr),
+        (-76i16) as u16,
+        "jitter should compute 52 - 128 = -76"
+    );
+}
