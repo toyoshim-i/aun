@@ -2,6 +2,7 @@
 
 mod bank;
 mod bcd;
+mod bitwise;
 mod const_init_ldir;
 mod global_remat;
 mod memory;
@@ -550,6 +551,7 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
         changed |= did_sroa;
         changed |= fold_constants(func, cfg);
         changed |= simplify_insts_and_branches(func);
+        changed |= bitwise::fold_bitwise_and_known_bits(func);
         changed |= narrow_truncating_binops(func);
         changed |= narrow_zero_extended_locals(func);
         changed |= simplify_cfg(func);

@@ -385,3 +385,92 @@ fn issue676_retarget_trampoline_and_invert_branch() {
         }
     }
 }
+
+#[test]
+fn issue677_fold_bitwise_chains_and_known_zero_masks() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut PENDING: u8 = 0u8;
+        const PATCH_A: u8 = 0x01u8;
+        const PATCH_B: u8 = 0x04u8;
+
+        #[inline(never)]
+        pub fn mark() {
+            PENDING = PENDING | PATCH_A | PATCH_B;
+        }
+
+        static mut BROKEN_L: bool = false;
+        static mut BROKEN_R: bool = false;
+        static mut HP: [u8; 6] = [0u8; 6];
+        static mut OUT_R: u8 = 0u8;
+
+        #[inline(never)]
+        pub fn hook(k: u8) {
+            unsafe { asm!("nop"); }
+        }
+
+        #[inline(never)]
+        pub fn check() -> u8 {
+            let mut newly_l: bool = false;
+            let mut newly_r: bool = false;
+            if !BROKEN_L && HP[0u8] == 0u8 && HP[1u8] == 0u8 && HP[2u8] == 0u8 {
+                BROKEN_L = true;
+                hook(1u8);
+                newly_l = true;
+            }
+            if !BROKEN_R && HP[3u8] == 0u8 && HP[4u8] == 0u8 && HP[5u8] == 0u8 {
+                BROKEN_R = true;
+                hook(2u8);
+                newly_r = true;
+            }
+            (newly_l as u8) | ((newly_r as u8) << 1u8)
+        }
+
+        pub fn main() {
+            mark();
+            OUT_R = check();
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+
+    // Repro 1: `PENDING | 0x01 | 0x04` must fold into a single `or 0x05`.
+    let m_start = asm.find("mark:").expect("mark");
+    let m_end = asm[m_start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| m_start + o + 9);
+    let mark_body = &asm[m_start..m_end];
+    assert!(
+        mark_body.contains("or 0x05")
+            && !mark_body.contains("or 0x01")
+            && !mark_body.contains("or 0x04"),
+        "issue #677 repro 1: expected folded `or 0x05`:\n{mark_body}"
+    );
+
+    // Repro 2 & 3: `check()` must not emit `and 0xFE`, `and 0xFD`, `and 0x01`, `and 0x02`, or `or e`.
+    let c_start = asm.find("check:").expect("check");
+    let c_end = asm[c_start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| c_start + o + 9);
+    let check_body = &asm[c_start..c_end];
+    for forbidden in ["and 0xFE", "and 0xFD", "and 0x01", "and 0x02", "or e"] {
+        assert!(
+            !check_body.contains(forbidden),
+            "issue #677 repro 2/3: unexpected `{forbidden}` in check():\n{check_body}"
+        );
+    }
+
+    // Verify execution in Z80 emulator: PENDING becomes 0x05, check() returns 0x03 (both L & R broken).
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    let pending_addr = out.symbols["PENDING"] as usize;
+    let out_r_addr = out.symbols["OUT_R"] as usize;
+    assert_eq!(cpu.ram[pending_addr], 0x05, "PENDING:\n{mark_body}");
+    assert_eq!(cpu.ram[out_r_addr], 0x03, "OUT_R:\n{check_body}");
+}
