@@ -43,9 +43,29 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
         }
     }
 
+    let mut addr_taken_slots: HashSet<u32> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                addr_taken_slots.insert(*slot);
+            }
+        }
+    }
+
     for bb in &mut func.blocks {
         let mut field_base_off: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
         let mut zero_consts: HashSet<ValueId> = HashSet::new();
+        let mut written_or_addr_slots: HashSet<u32> = HashSet::new();
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
+                    written_or_addr_slots.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+        let mut slot_canon: HashMap<u32, ValueId> = HashMap::new();
+        let mut val_canon: HashMap<ValueId, ValueId> = HashMap::new();
 
         #[derive(Clone, Copy)]
         struct ZeroStoreRec {
@@ -53,12 +73,17 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
             root_base: ValueId,
             off: u16,
             size: u16,
+            is_memset: bool,
         }
 
         for inst in &bb.insts {
             match inst {
                 IrInst::ConstInt { dst, val: 0, .. } | IrInst::ConstBool { dst, val: false } => {
                     zero_consts.insert(*dst);
+                }
+                IrInst::LoadLocal { dst, slot, .. } if !written_or_addr_slots.contains(slot) => {
+                    let canon = *slot_canon.entry(*slot).or_insert(*dst);
+                    val_canon.insert(*dst, canon);
                 }
                 IrInst::FieldAddr {
                     dst,
@@ -70,7 +95,8 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
                             field_base_off.insert(*dst, (root, tot));
                         }
                     } else {
-                        field_base_off.insert(*dst, (*base, *byte_offset));
+                        let canon_base = val_canon.get(base).copied().unwrap_or(*base);
+                        field_base_off.insert(*dst, (canon_base, *byte_offset));
                     }
                 }
                 _ => {}
@@ -87,6 +113,8 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
                 | IrInst::AddrLocal { .. }
                 | IrInst::AddrGlobal { .. }
                 | IrInst::FieldAddr { .. } => {}
+                IrInst::LoadLocal { slot, .. } if !written_or_addr_slots.contains(slot) => {}
+                IrInst::StoreLocal { slot, .. } if !addr_taken_slots.contains(slot) => {}
                 IrInst::StorePtr {
                     addr,
                     val,
@@ -99,8 +127,10 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
                         _ => 0,
                     };
                     if w > 0 {
-                        let (root_base, off) =
-                            field_base_off.get(addr).copied().unwrap_or((*addr, 0));
+                        let (root_base, off) = field_base_off
+                            .get(addr)
+                            .copied()
+                            .unwrap_or_else(|| (val_canon.get(addr).copied().unwrap_or(*addr), 0));
                         if cur_run
                             .last()
                             .is_some_and(|prev| prev.root_base != root_base)
@@ -112,10 +142,30 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
                             root_base,
                             off,
                             size: w,
+                            is_memset: false,
                         });
                     } else if !cur_run.is_empty() {
                         runs.push(std::mem::take(&mut cur_run));
                     }
+                }
+                IrInst::MemSet { dst_addr, val, len } if zero_consts.contains(val) && *len > 0 => {
+                    let (root_base, off) =
+                        field_base_off.get(dst_addr).copied().unwrap_or_else(|| {
+                            (val_canon.get(dst_addr).copied().unwrap_or(*dst_addr), 0)
+                        });
+                    if cur_run
+                        .last()
+                        .is_some_and(|prev| prev.root_base != root_base)
+                    {
+                        runs.push(std::mem::take(&mut cur_run));
+                    }
+                    cur_run.push(ZeroStoreRec {
+                        inst_idx: ii,
+                        root_base,
+                        off,
+                        size: *len,
+                        is_memset: true,
+                    });
                 }
                 _ => {
                     if !cur_run.is_empty() {
@@ -132,7 +182,8 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
         // from right to left so instruction indices remain stable while splicing.
         let mut splices: Vec<(Vec<usize>, usize, ValueId, u16, u16)> = Vec::new();
         for run in runs {
-            if run.len() < 3 {
+            let memset_count = run.iter().filter(|r| r.is_memset).count();
+            if run.len() < 2 || (memset_count == 0 && run.len() < 3) {
                 continue;
             }
             let root = run[0].root_base;
@@ -153,7 +204,9 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
             }
             let start_off = sorted[0].off;
             let total_bytes = cursor.saturating_sub(start_off);
-            let min_bytes = if ref_param_loads.contains(&root) {
+            let min_bytes = if memset_count >= 2 {
+                2
+            } else if ref_param_loads.contains(&root) {
                 12
             } else {
                 6

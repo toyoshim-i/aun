@@ -190,8 +190,10 @@ pub fn optimize_mir_loops_with_policy(
         }
         access_ref_locals_directly(func);
         thread_short_circuit_joins(func);
-        if policy.lower_memset_memcpy {
-            lower_memset_memcpy_loops_with_globals(func, globals, is_release);
+        if policy.lower_memset_memcpy
+            && lower_memset_memcpy_loops_with_globals(func, globals, is_release)
+        {
+            crate::opt::simplify_cfg(func);
         }
         if policy.pointer_osr {
             osr_byte_copy_loops(func, globals, is_release);

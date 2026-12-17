@@ -993,7 +993,7 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     changed
 }
 
-pub(super) fn simplify_cfg(func: &mut IrFunction) -> bool {
+pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
