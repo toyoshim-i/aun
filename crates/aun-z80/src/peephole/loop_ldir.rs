@@ -176,10 +176,14 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             // Match prefix:
             //   0: ld hl, (M_dp)
             //   1: ld (M_tmp), hl
-            //   2: ld de, stride
+            //   2: ld de, stride   (either immediate #stride or invariant memory (M_stride))
             //   3: add hl, de
             //   4: ld (M_dp), hl
-            let Ok((m_tmp, stride)) = (|| -> Result<(SymExpr, SymExpr), ()> {
+            enum StrideLoad {
+                Imm(SymExpr),
+                Mem(SymExpr),
+            }
+            let Ok((m_tmp, stride)) = (|| -> Result<(SymExpr, StrideLoad), ()> {
                 if !matches!(
                     &lines[body_idxs[0]].item,
                     LirItem::Inst(LirInst::Ld16Mem { dst: Reg16::HL, addr }) if *addr == m_dp
@@ -196,12 +200,16 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                 if !is_private_sym(m_tmp) || *m_tmp == m_dp {
                     return Err(());
                 }
-                let LirItem::Inst(LirInst::Ld16Imm {
-                    dst: Reg16::DE,
-                    val: stride,
-                }) = &lines[body_idxs[2]].item
-                else {
-                    return Err(());
+                let stride = match &lines[body_idxs[2]].item {
+                    LirItem::Inst(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val,
+                    }) => StrideLoad::Imm(val.clone()),
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::DE,
+                        addr,
+                    }) if *addr != m_dp && *addr != *m_tmp => StrideLoad::Mem(addr.clone()),
+                    _ => return Err(()),
                 };
                 if !matches!(
                     &lines[body_idxs[3]].item,
@@ -218,7 +226,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                 ) {
                     return Err(());
                 }
-                Ok((m_tmp.clone(), stride.clone()))
+                Ok((m_tmp.clone(), stride))
             })() else {
                 continue;
             };
@@ -363,9 +371,15 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             }
             new_fn.extend_from_slice(&fn_lines[(rel_pre + 1)..=rel_hdr]);
             new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
-            new_fn.push(LirLine::from(LirInst::Ld16Imm {
-                dst: Reg16::DE,
-                val: stride,
+            new_fn.push(LirLine::from(match stride {
+                StrideLoad::Imm(val) => LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val,
+                },
+                StrideLoad::Mem(addr) => LirInst::Ld16Mem {
+                    dst: Reg16::DE,
+                    addr,
+                },
             }));
             new_fn.push(LirLine::from(LirInst::Add16 {
                 dst: Reg16::HL,

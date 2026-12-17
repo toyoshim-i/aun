@@ -15,6 +15,13 @@ use aun_ir::loop_opt::VolatileCopy;
 use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowStride {
+    Const(i64),
+    Slot(SlotId),
+    Value(ValueId),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum InvBase {
     Global(u32),
@@ -162,11 +169,13 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     // stored in `outer_body`), or `w_slot` when `copy.guard` copies `copy.count = LoadLocal(w_slot)`
     // (e.g. `let n: u16 = w as u16;` inside the outer loop, #689).
     let mut defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
     for bb in &f.blocks {
         for inst in &bb.insts {
             if let Some(d) = inst.dst() {
                 defs.insert(d, inst.clone());
+                def_block.insert(d, bb.id);
             }
             if let IrInst::ConstInt { dst, val, .. } = inst {
                 consts.insert(*dst, *val);
@@ -276,41 +285,38 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         return false;
     };
 
-    // Match `dst_v = base +% LoadLocal(d_slot)` or `IndexAddr(base, LoadLocal(d_slot), 1)`.
-    let match_base_plus_slot = |v: ValueId| -> Option<(InvBase, SlotId)> {
+    // Match `v = base +% idx` or `IndexAddr(base, idx, 1)`.
+    let match_base_plus_val = |v: ValueId| -> Option<(InvBase, ValueId)> {
         match defs.get(&unwrap_cast(v))? {
             IrInst::IndexAddr {
                 base,
                 index,
                 elem_size: 1,
                 ..
-            } => {
-                let b = match_inv_base(defs.get(&unwrap_cast(*base))?)?;
-                let IrInst::LoadLocal { slot, .. } = defs.get(&unwrap_cast(*index))? else {
-                    return None;
-                };
-                Some((b, *slot))
-            }
+            } => Some((match_inv_base(defs.get(&unwrap_cast(*base))?)?, *index)),
             IrInst::BinOp {
                 op: IrBinOp::Add,
                 lhs,
                 rhs,
                 ..
             } => {
-                if let Some(b) = defs.get(&unwrap_cast(*lhs)).and_then(match_inv_base)
-                    && let Some(IrInst::LoadLocal { slot, .. }) = defs.get(&unwrap_cast(*rhs))
-                {
-                    Some((b, *slot))
-                } else if let Some(b) = defs.get(&unwrap_cast(*rhs)).and_then(match_inv_base)
-                    && let Some(IrInst::LoadLocal { slot, .. }) = defs.get(&unwrap_cast(*lhs))
-                {
-                    Some((b, *slot))
+                if let Some(b) = defs.get(&unwrap_cast(*lhs)).and_then(match_inv_base) {
+                    Some((b, *rhs))
                 } else {
-                    None
+                    defs.get(&unwrap_cast(*rhs))
+                        .and_then(match_inv_base)
+                        .map(|b| (b, *lhs))
                 }
             }
             _ => None,
         }
+    };
+    let match_base_plus_slot = |v: ValueId| -> Option<(InvBase, SlotId)> {
+        let (b, idx) = match_base_plus_val(v)?;
+        let IrInst::LoadLocal { slot, .. } = defs.get(&unwrap_cast(idx))? else {
+            return None;
+        };
+        Some((b, *slot))
     };
 
     let Some((inv_base, d_slot)) = match_base_plus_slot(dst_v) else {
@@ -326,8 +332,32 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         return false;
     }
 
+    // Match a constant or loop-invariant `u16` runtime stride operand (#689, #696).
+    let match_stride_val = |v: ValueId| -> Option<RowStride> {
+        let u = unwrap_cast(v);
+        if let Some(&k) = consts.get(&u) {
+            return (k != 0).then_some(RowStride::Const(k));
+        }
+        if let Some(IrInst::LoadLocal { slot, .. }) = defs.get(&u)
+            && *slot != d_slot
+            && *slot != copy.dst
+            && *slot != copy.src
+            && f.locals[*slot as usize].ty == IrType::Int(IntType::U16)
+            && slot_invariant_in_outer(*slot)
+        {
+            return Some(RowStride::Slot(*slot));
+        }
+        if let Some(&dbid) = def_block.get(&u)
+            && !outer_body.contains(&dbid)
+            && cfg.dominates(dbid, outer_hdr)
+        {
+            return Some(RowStride::Value(u));
+        }
+        None
+    };
+
     // Match `src_v` as `dst_v +% stride` (or `base +% (d_slot +% stride)`).
-    let match_add_const = |v: ValueId, target: ValueId| -> Option<i64> {
+    let match_add_stride = |v: ValueId, target: ValueId| -> Option<RowStride> {
         match defs.get(&unwrap_cast(v))? {
             IrInst::BinOp {
                 op: IrBinOp::Add,
@@ -336,39 +366,57 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
                 ..
             } => {
                 if unwrap_cast(*lhs) == unwrap_cast(target) {
-                    consts.get(rhs).copied()
+                    match_stride_val(*rhs)
                 } else if unwrap_cast(*rhs) == unwrap_cast(target) {
-                    consts.get(lhs).copied()
+                    match_stride_val(*lhs)
                 } else {
                     None
                 }
             }
             IrInst::FieldAddr {
                 base, byte_offset, ..
-            } if unwrap_cast(*base) == unwrap_cast(target) => Some(i64::from(*byte_offset)),
+            } if unwrap_cast(*base) == unwrap_cast(target) && *byte_offset != 0 => {
+                Some(RowStride::Const(i64::from(*byte_offset)))
+            }
             IrInst::IndexAddr {
                 base,
                 index,
                 elem_size: 1,
                 ..
-            } if unwrap_cast(*base) == unwrap_cast(target) => consts.get(index).copied(),
+            } if unwrap_cast(*base) == unwrap_cast(target) => match_stride_val(*index),
             _ => None,
         }
     };
 
-    let stride = if let Some(k) = match_add_const(src_v, dst_v) {
-        k
-    } else if let Some((b2, s_load)) = match_base_plus_slot(src_v)
+    let stride = if let Some(st) = match_add_stride(src_v, dst_v) {
+        st
+    } else if let Some((b2, src_idx)) = match_base_plus_val(src_v)
         && b2 == inv_base
     {
-        // `s_load` must be stored in `guard` as `d_slot +% k`.
-        let Some(s_val) = g_insts.iter().rev().find_map(|i| {
-            matches!(i, IrInst::StoreLocal { slot, .. } if *slot == s_load).then(|| match i {
-                IrInst::StoreLocal { val, .. } => *val,
-                _ => unreachable!(),
-            })
-        }) else {
-            return false;
+        // Either `src_idx` is `LoadLocal(s_load)` stored in `guard` as `(d_slot|s_load) +% stride`,
+        // or `src_idx` is directly `(d_slot|s_load) +% stride` (when local forwarding eliminated
+        // the reload of `s_load`, #696).
+        let (s_val, s_load_opt) = if let Some(IrInst::LoadLocal { slot: s_load, .. }) =
+            defs.get(&unwrap_cast(src_idx))
+        {
+            let Some(sv) = g_insts.iter().rev().find_map(|i| {
+                matches!(i, IrInst::StoreLocal { slot, .. } if *slot == *s_load).then(|| match i {
+                    IrInst::StoreLocal { val, .. } => *val,
+                    _ => unreachable!(),
+                })
+            }) else {
+                return false;
+            };
+            (sv, Some(*s_load))
+        } else {
+            let s_load_opt = g_insts.iter().rev().find_map(|i| {
+                    matches!(i, IrInst::StoreLocal { val, .. } if unwrap_cast(*val) == unwrap_cast(src_idx))
+                        .then(|| match i {
+                            IrInst::StoreLocal { slot, .. } => *slot,
+                            _ => unreachable!(),
+                        })
+                });
+            (src_idx, s_load_opt)
         };
         let Some(IrInst::BinOp {
             op: IrBinOp::Add,
@@ -379,23 +427,21 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         else {
             return false;
         };
-        if matches!(defs.get(&unwrap_cast(*lhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot || *slot == s_load)
-            && let Some(&k) = consts.get(rhs)
+        let is_cursor_load = |v: ValueId| matches!(defs.get(&unwrap_cast(v)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot || s_load_opt == Some(*slot));
+        if is_cursor_load(*lhs)
+            && let Some(st) = match_stride_val(*rhs)
         {
-            k
-        } else if matches!(defs.get(&unwrap_cast(*rhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot || *slot == s_load)
-            && let Some(&k) = consts.get(lhs)
+            st
+        } else if is_cursor_load(*rhs)
+            && let Some(st) = match_stride_val(*lhs)
         {
-            k
+            st
         } else {
             return false;
         }
     } else {
         return false;
     };
-    if stride == 0 {
-        return false;
-    }
 
     // Verify how `d_slot` is updated in `outer` (either directly `d = d +% stride`, or via
     // `s_slot`: `s_slot = (s_slot | d_slot) +% stride` in `guard` and `d_slot = s_slot` in `exit`).
@@ -433,9 +479,9 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
                 else {
                     return false;
                 };
-                let (base_op, c_op) = if consts.get(rhs) == Some(&stride) {
+                let (base_op, c_op) = if match_stride_val(*rhs) == Some(stride) {
                     (*lhs, *rhs)
-                } else if consts.get(lhs) == Some(&stride) {
+                } else if match_stride_val(*lhs) == Some(stride) {
                     (*rhs, *lhs)
                 } else {
                     return false;
@@ -478,9 +524,9 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         }) = defs.get(&unwrap_cast(d_new))
         {
             let is_d_plus_stride = (matches!(defs.get(&unwrap_cast(*lhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot)
-                && consts.get(rhs) == Some(&stride))
+                && match_stride_val(*rhs) == Some(stride))
                 || (matches!(defs.get(&unwrap_cast(*rhs)), Some(IrInst::LoadLocal { slot, .. }) if *slot == d_slot)
-                    && consts.get(lhs) == Some(&stride));
+                    && match_stride_val(*lhs) == Some(stride));
             d_update_ok = is_d_plus_stride;
         }
     }
@@ -651,32 +697,44 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     let lp_dst = alloc();
     let lp_stride = alloc();
     let lp_src = alloc();
-    let mut merged_insts = vec![
-        IrInst::LoadLocal {
-            dst: lp_dst,
-            slot: d_slot,
-            ty: word.clone(),
-        },
-        IrInst::ConstInt {
-            dst: lp_stride,
-            ty: word.clone(),
-            val: stride,
-        },
-        IrInst::BinOp {
-            dst: lp_src,
-            op: IrBinOp::Add,
-            mode: ArithMode::Wrapping,
-            ty: word.clone(),
-            lhs: lp_dst,
-            rhs: lp_stride,
-            site_id: 0,
-        },
-        IrInst::StoreLocal {
-            slot: d_slot,
-            val: lp_src,
-            ty: word.clone(),
-        },
-    ];
+    let mut merged_insts = vec![IrInst::LoadLocal {
+        dst: lp_dst,
+        slot: d_slot,
+        ty: word.clone(),
+    }];
+    let stride_val = match stride {
+        RowStride::Const(val) => {
+            merged_insts.push(IrInst::ConstInt {
+                dst: lp_stride,
+                ty: word.clone(),
+                val,
+            });
+            lp_stride
+        }
+        RowStride::Slot(slot) => {
+            merged_insts.push(IrInst::LoadLocal {
+                dst: lp_stride,
+                slot,
+                ty: word.clone(),
+            });
+            lp_stride
+        }
+        RowStride::Value(v) => v,
+    };
+    merged_insts.push(IrInst::BinOp {
+        dst: lp_src,
+        op: IrBinOp::Add,
+        mode: ArithMode::Wrapping,
+        ty: word.clone(),
+        lhs: lp_dst,
+        rhs: stride_val,
+        site_id: 0,
+    });
+    merged_insts.push(IrInst::StoreLocal {
+        slot: d_slot,
+        val: lp_src,
+        ty: word.clone(),
+    });
     let mut inputs = vec![
         ("de".to_string(), lp_dst, word.clone()),
         ("hl".to_string(), lp_src, word.clone()),
