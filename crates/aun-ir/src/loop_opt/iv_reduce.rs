@@ -1143,14 +1143,10 @@ pub fn reduce_loop_index_addrs_with_config(
             let copy_slot = iv_candidates
                 .get(&iv_slot)
                 .and_then(|c| c.copy_slot.map(|(cs, _, _)| cs));
-            func.blocks.iter().any(|bb| {
-                !body.contains(&bb.id)
-                    && bb.id != preheader_id
-                    && !cfg.dominates(bb.id, preheader_id)
-                    && bb.insts.iter().any(|i| {
-                        matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot || copy_slot == Some(*slot))
-                    })
-            })
+            super::countdown::slot_live_out_at_any_exit(func, &cfg, &body, iv_slot)
+                || copy_slot.is_some_and(|cs| {
+                    super::countdown::slot_live_out_at_any_exit(func, &cfg, &body, cs)
+                })
         };
         let iv_used_in_header = |iv_slot: SlotId| -> bool {
             bb_idx_map.get(&header).is_some_and(|&hbi| {
