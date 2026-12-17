@@ -72,15 +72,17 @@ fn recognize(
     }
     // Replacing the loop must not change any observable final local
     // or remove an SSA definition used on an outgoing edge.
+    // A cursor or counter slot that is coalesced with an outer-loop variable
+    // is still safe to replace as long as it is dead on entry to `exit` (#680).
+    if private
+        .iter()
+        .any(|&s| is_slot_live_at_block_entry(f, cfg, exit, s))
+    {
+        return None;
+    }
     let defs: HashSet<_> = bb.insts.iter().filter_map(IrInst::dst).collect();
     for b in f.blocks.iter().filter(|b| b.id != bb.id) {
         for i in &b.insts {
-            if let IrInst::LoadLocal { slot, .. } = i
-                && private.contains(slot)
-                && !(b.id == guard.id && *slot == counter)
-            {
-                return None;
-            }
             let mut external = false;
             i.for_each_use(|v| external |= defs.contains(&v));
             if external {
@@ -101,6 +103,43 @@ fn recognize(
     })
 }
 
+/// Returns `true` if `target` can be read on any CFG path starting at `start`
+/// before being overwritten by a `StoreLocal` to `target`.
+fn is_slot_live_at_block_entry(
+    f: &IrFunction,
+    cfg: &cfg::Cfg,
+    start: BlockId,
+    target: SlotId,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut worklist = vec![start];
+    visited.insert(start);
+    while let Some(bid) = worklist.pop() {
+        let Some(bb) = f.blocks.iter().find(|b| b.id == bid) else {
+            continue;
+        };
+        let mut killed = false;
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } if *slot == target => return true,
+                IrInst::StoreLocal { slot, .. } if *slot == target => {
+                    killed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !killed {
+            for &succ in cfg.succs(bid) {
+                if visited.insert(succ) {
+                    worklist.push(succ);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn match_body(
     f: &IrFunction,
     bb: &BasicBlock,
@@ -111,9 +150,10 @@ fn match_body(
 ) -> Option<(SlotId, SlotId, SlotId, SlotId)> {
     use IrInst::*;
     let constant = |v, n| {
-        bb.insts
+        f.blocks
             .iter()
-            .any(|i| matches!(i,ConstInt{dst,val,..} if *dst==v && *val==n))
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, ConstInt { dst, val, .. } if *dst == v && *val == n))
     };
     let mut ops = bb.insts.iter().filter(|i| !matches!(i, ConstInt { .. }));
     let LoadLocal {
@@ -194,68 +234,111 @@ fn match_body(
     {
         return None;
     }
-    let [
-        LoadLocal {
-            dst: start, slot, ..
-        },
-        bound,
-        BinOp {
-            dst: test,
-            op: cmp,
-            lhs: g_l,
-            rhs: g_r,
-            ..
-        },
-    ] = guard.insts.as_slice()
+    let guard_cmp_idx = guard.insts.iter().rposition(|i| i.dst() == Some(check))?;
+    let BinOp {
+        op: cmp,
+        lhs: g_l,
+        rhs: g_r,
+        ..
+    } = guard.insts[guard_cmp_idx]
     else {
         return None;
     };
-    if *slot != counter || *test != check || start != g_l {
-        return None;
-    }
-    // The guard can run again in an outer loop. The induction variable
-    // must be initialized afresh, since the transfer removes its updates.
-    if cfg.entry_block() == Some(guard.id) {
-        return None;
-    }
-    let [pre] = cfg.preds(guard.id) else {
-        return None;
+    let is_zero_val = |v: ValueId| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, ConstInt { dst, val: 0, .. } if *dst == v))
     };
-    let pre = f.blocks.iter().find(|b| b.id == *pre)?;
-    let StoreLocal { val: init, .. } = pre
-        .insts
+    let start_load_idx = guard.insts[..guard_cmp_idx].iter().rposition(|i| {
+        matches!(
+            i,
+            LoadLocal { dst, slot, .. } if *dst == g_l && *slot == counter
+        )
+    });
+    let bound_inst = guard.insts[..guard_cmp_idx]
         .iter()
         .rev()
-        .find(|i| matches!(i,StoreLocal{slot,..} if *slot==counter))?
-    else {
-        return None;
+        .find(|i| i.dst() == Some(g_r))?;
+    // The guard can run again in an outer loop. The induction variable
+    // must be initialized afresh, since the transfer removes its updates.
+    // The initialization may live earlier in `guard` itself (when CFG
+    // simplification merged the preheader into `guard`, #680) or in its
+    // unique predecessor block.
+    let init_search_end = start_load_idx.unwrap_or(guard_cmp_idx);
+    let init = if let Some(StoreLocal { val, .. }) = guard.insts[..init_search_end]
+        .iter()
+        .rev()
+        .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))
+    {
+        *val
+    } else {
+        if cfg.entry_block() == Some(guard.id) {
+            return None;
+        }
+        let [pre] = cfg.preds(guard.id) else {
+            return None;
+        };
+        let pre = f.blocks.iter().find(|b| b.id == *pre)?;
+        let StoreLocal { val, .. } = pre
+            .insts
+            .iter()
+            .rev()
+            .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))?
+        else {
+            return None;
+        };
+        *val
     };
-    let (left, right, count) = match (op, cmp, bound) {
-        (IrBinOp::Sub, IrBinOp::Ne, ConstInt { dst: z, val: 0, .. }) if z == g_r => {
+    let (left, right, count, body_cmp) = match (op, cmp, bound_inst) {
+        (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. }) if start_load_idx.is_some() => {
             let BinOp { rhs, .. } = bb.insts.last()? else {
                 return None;
             };
             if !constant(*rhs, 0) {
                 return None;
             }
-            (next, *rhs, counter)
+            (next, *rhs, counter, IrBinOp::Ne)
         }
-        (
-            IrBinOp::Add,
-            IrBinOp::Lt,
-            LoadLocal {
-                dst: limit,
-                slot: count,
-                ..
-            },
-        ) if limit == g_r && *count != counter => {
+        (IrBinOp::Add, IrBinOp::Lt, LoadLocal { slot: count, .. })
+            if *count != counter && (start_load_idx.is_some() || is_zero_val(g_l)) =>
+        {
             // The ascending induction variable must start at zero.
-            if !f
-                .blocks
+            if !is_zero_val(init) {
+                return None;
+            }
+            let (l, r) = match *ops.next()? {
+                LoadLocal {
+                    dst: l, slot: a, ..
+                } if a == counter => {
+                    let LoadLocal {
+                        dst: r, slot: b, ..
+                    } = *ops.next()?
+                    else {
+                        return None;
+                    };
+                    if b != *count {
+                        return None;
+                    }
+                    (l, r)
+                }
+                LoadLocal {
+                    dst: r, slot: b, ..
+                } if b == *count => (next, r),
+                _ => return None,
+            };
+            (l, r, *count, IrBinOp::Lt)
+        }
+        (IrBinOp::Add, IrBinOp::Ne, ConstInt { val: 0, .. }) if is_zero_val(init) => {
+            // Simplified ascending guard: `count != 0` with `counter` initialized to 0.
+            let LoadLocal { slot: count, .. } = *guard.insts[..guard_cmp_idx]
                 .iter()
-                .flat_map(|b| &b.insts)
-                .any(|i| matches!(i, ConstInt { dst, val: 0, .. } if dst == init))
-            {
+                .rev()
+                .find(|i| i.dst() == Some(g_l))?
+            else {
+                return None;
+            };
+            if count == counter {
                 return None;
             }
             let LoadLocal {
@@ -270,14 +353,14 @@ fn match_body(
             else {
                 return None;
             };
-            if a != counter || b != *count {
+            if a != counter || b != count {
                 return None;
             }
-            (l, r, *count)
+            (l, r, count, IrBinOp::Lt)
         }
         _ => return None,
     };
-    if !matches!(ops.next()?,BinOp{dst,op,lhs,rhs,..} if *dst==cond && op==cmp && *lhs==left && *rhs==right)
+    if !matches!(ops.next()?,BinOp{dst,op,lhs,rhs,..} if *dst==cond && *op==body_cmp && *lhs==left && *rhs==right)
         || ops.next().is_some()
     {
         return None;

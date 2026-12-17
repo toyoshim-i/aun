@@ -133,3 +133,88 @@ fn issue666_runtime_word_copy_keeps_zero_guard_and_forward_overlap() {
         assert!(!compile(&other).asm_listing.contains("ldir"), "{other}");
     }
 }
+
+#[test]
+fn issue680_nested_row_loop_selects_ldir() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut G_DP: u16 = 0x9000u16;
+        static mut G_W: u8 = 8u8;
+        static mut G_H: u8 = 4u8;
+
+        #[inline(never)]
+        pub fn rows_a(dp0: u16, stride: u16, w: u8, h: u8) {
+            let mut dp: u16 = dp0;
+            for _r in 1u8..h {
+                let mut sp: u16 = dp +% stride;
+                let mut d: u16 = dp;
+                for _i in 0u8..w {
+                    unsafe {
+                        let px: u8 = mem_read_u8_volatile(sp);
+                        mem_write_u8_volatile(d, px);
+                    }
+                    sp = sp +% 1u16;
+                    d = d +% 1u16;
+                }
+                dp = dp +% stride;
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            rows_a(G_DP, 16u16, G_W, G_H);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("rows_a:").expect("rows_a");
+    let end = asm[start..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("ldir"),
+        "issue #680: expected ldir in nested row loop rows_a:\n{body}"
+    );
+
+    // Execute in Z80 emulator: 4 rows of stride 16, copy 8 bytes upward for 3 rows.
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.write16(out.symbols["G_DP"], 0x9000);
+    cpu.write8(out.symbols["G_W"], 8);
+    cpu.write8(out.symbols["G_H"], 4);
+    for r in 0..4usize {
+        for c in 0..16usize {
+            cpu.ram[0x9000 + r * 16 + c] = (r * 16 + c) as u8;
+        }
+    }
+    let mut hal = MockHal::default();
+    cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+    for r in 0..3usize {
+        for c in 0..16usize {
+            let expected = if c < 8 { (r + 1) * 16 + c } else { r * 16 + c };
+            assert_eq!(
+                cpu.ram[0x9000 + r * 16 + c],
+                expected as u8,
+                "row {r} col {c}:\n{body}"
+            );
+        }
+    }
+    // Zero width must be a no-op (guard skips ldir).
+    cpu.write8(out.symbols["G_W"], 0);
+    for r in 0..4usize {
+        for c in 0..16usize {
+            cpu.ram[0x9000 + r * 16 + c] = (r * 16 + c) as u8;
+        }
+    }
+    cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+    for r in 0..4usize {
+        for c in 0..16usize {
+            assert_eq!(cpu.ram[0x9000 + r * 16 + c], (r * 16 + c) as u8);
+        }
+    }
+}
