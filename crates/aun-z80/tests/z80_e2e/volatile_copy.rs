@@ -218,3 +218,108 @@ fn issue680_nested_row_loop_selects_ldir() {
         }
     }
 }
+
+#[test]
+fn issue678_volatile_copy_ldir_keeps_args_in_regs_and_matches_indexed() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        static mut G_SRC: u16 = 0x9050u16;
+        static mut G_DST: u16 = 0x9000u16;
+        static mut G_W: u8 = 8u8;
+
+        #[inline(never)]
+        pub fn copy_a(src: u16, dst: u16, w: u8) {
+            let n: u16 = w as u16;
+            let mut sp: u16 = src;
+            let mut dp: u16 = dst;
+            for _i in 0u16..n {
+                unsafe {
+                    let px: u8 = mem_read_u8_volatile(sp);
+                    mem_write_u8_volatile(dp, px);
+                }
+                sp = sp +% 1u16;
+                dp = dp +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn copy_b(src: u16, dst: u16, w: u8) {
+            let mut sp: u16 = src;
+            let mut dp: u16 = dst;
+            for _i in 0u8..w {
+                unsafe {
+                    let px: u8 = mem_read_u8_volatile(sp);
+                    mem_write_u8_volatile(dp, px);
+                }
+                sp = sp +% 1u16;
+                dp = dp +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn copy_c(src: u16, dst: u16, w: u8) {
+            for i in 0u8..w {
+                unsafe {
+                    mem_write_u8_volatile(
+                        dst +% (i as u16),
+                        mem_read_u8_volatile(src +% (i as u16)),
+                    );
+                }
+            }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            copy_a(G_SRC, G_DST, G_W);
+            copy_b(G_SRC, G_DST +% 16u16, G_W);
+            copy_c(G_SRC, G_DST +% 32u16, G_W);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    for name in ["copy_a", "copy_b", "copy_c"] {
+        let lbl = format!("{name}:");
+        let start = asm.find(&lbl).unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &asm[start..];
+        // Find next top-level function label.
+        let end = rest[lbl.len()..]
+            .find("\ncopy_")
+            .or_else(|| rest[lbl.len()..].find("\n_main:"))
+            .map_or(asm.len(), |o| start + lbl.len() + o);
+        let body = &asm[start..end];
+        assert!(
+            body.contains("ldir"),
+            "issue #678: {name} must select ldir:\n{body}"
+        );
+        assert!(
+            !body.contains("__aun_ram"),
+            "issue #678: {name} must keep args in HL/DE/BC without RAM spills:\n{body}"
+        );
+        assert!(
+            body.contains("or a"),
+            "issue #678: {name} must use `or a` zero-count guard:\n{body}"
+        );
+    }
+
+    // Verify all three in Z80 emulator.
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.write16(out.symbols["G_SRC"], 0x9050);
+    cpu.write16(out.symbols["G_DST"], 0x9000);
+    cpu.write8(out.symbols["G_W"], 8);
+    for i in 0..8usize {
+        cpu.ram[0x9050 + i] = (0xA0 + i) as u8;
+    }
+    let mut hal = MockHal::default();
+    cpu.call(&mut hal, out.symbols["_main"], 0, 50_000);
+    for base in [0x9000usize, 0x9010, 0x9020] {
+        for i in 0..8usize {
+            assert_eq!(cpu.ram[base + i], (0xA0 + i) as u8, "base {base:#x} +{i}");
+        }
+        assert_eq!(cpu.ram[base + 8], 0);
+    }
+}

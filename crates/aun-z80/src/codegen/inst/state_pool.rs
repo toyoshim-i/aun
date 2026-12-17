@@ -1886,10 +1886,11 @@ impl<'a> EmitCtx<'a> {
                 let mut deferred_a: Option<ValueId> = None;
                 let mut deferred_hl: Option<ValueId> = None;
                 let mut deferred_hlde: Option<(ValueId, bool)> = None;
-                // For block transfers the three word inputs are simultaneous.
+                // For block transfers the word/byte inputs are simultaneous.
                 // Read HL before overwriting either allocated source pair, and
-                // protect a count in DE until the destination has consumed BC.
+                // protect a count in DE (or D/E) until the destination has consumed BC/DE.
                 let mut saved_count = false;
+                let mut saved_count_a = false;
                 let mut early_hl = false;
                 if let [(de, _, dt), (hl, src, st), (bc, count, ct)] = inputs.as_slice()
                     && de == "de"
@@ -1905,12 +1906,41 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                         saved_count = true;
                     }
+                } else if let [
+                    (de, _, dt),
+                    (hl, src, st),
+                    (c_reg, count, ct),
+                    (b_reg, _, bt),
+                ] = inputs.as_slice()
+                    && de == "de"
+                    && hl == "hl"
+                    && c_reg == "c"
+                    && b_reg == "b"
+                    && self.program.type_size(dt) == 2
+                    && self.program.type_size(st) == 2
+                    && self.program.type_size(ct) == 1
+                    && self.program.type_size(bt) == 1
+                {
+                    if self.val_in_reg.contains_key(src) {
+                        self.emit_load_hl_from(*src);
+                        early_hl = true;
+                    }
+                    if let Some(&vr) = self.val_in_reg.get(count)
+                        && matches!(vr, RegLoc::D | RegLoc::E)
+                    {
+                        let rname = vr.reg8_name();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&rname)).unwrap();
+                        saved_count_a = true;
+                    }
                 }
                 for (reg, val, ty) in inputs {
                     let r = reg.to_ascii_lowercase();
                     let sz = self.program.type_size(ty);
                     match (sz, r.as_str()) {
                         (1, "a") => deferred_a = Some(*val),
+                        (1, "c") if saved_count_a => {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                        }
                         (1, "b" | "c" | "d" | "e" | "h" | "l") => {
                             if let Some(&c) = self.const_vals.get(val) {
                                 emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
