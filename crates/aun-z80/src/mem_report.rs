@@ -111,11 +111,33 @@ fn is_internal_code_label(sym: &str) -> bool {
         "_bcd_",
         "_cast_bool_",
         "_idx_ok_",
+        "_idx2_",
+        "_clamp16_",
         "_bcl_exit_",
         "_ixpop_",
         "_ixpush_",
     ] {
         if sym.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `sym` is a backend-emitted function-local label of the form
+/// `<fn>_<tag>_<digits>` where `<fn>` is a known Aun function in `fn_names` (#718).
+fn is_fn_local_label(sym: &str, fn_names: &HashSet<String>) -> bool {
+    let Some((stem, digits)) = sym.rsplit_once('_') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Walk underscore boundaries in `stem` (strictly shorter than `stem`, so at least one
+    // `<tag>` segment separates `<fn>` from `_<digits>`).
+    for (pos, ch) in stem.rmatch_indices('_') {
+        let _ = ch;
+        if pos > 0 && fn_names.contains(&stem[..pos]) {
             return true;
         }
     }
@@ -145,7 +167,13 @@ pub fn compute_region_top_symbols(
     let mut by_addr: BTreeMap<usize, (String, &'static str)> = BTreeMap::new();
     for (name, &addr_u16) in syms {
         let addr = addr_u16 as usize;
-        if addr < start || addr >= end || is_internal_code_label(name) {
+        if addr < start
+            || addr >= end
+            || is_internal_code_label(name)
+            || (!fn_names.contains(name)
+                && !rom_names.contains(name)
+                && is_fn_local_label(name, fn_names))
+        {
             continue;
         }
         let kind: &'static str = if fn_names.contains(name) {
@@ -1088,5 +1116,36 @@ mod tests {
                 && rep.contains("Game::Stage5B in `HighMainRam`"),
             "issue #709: --memory-report should show both MainRam and HighMainRam blobs:\n{rep}"
         );
+    }
+
+    #[test]
+    fn issue718_internal_idx2_and_clamp16_labels_do_not_split_functions() {
+        let mut syms: HashMap<String, u16> = HashMap::new();
+        syms.insert("s5b_step_projectiles".to_string(), 0x8000);
+        syms.insert("s5b_step_projectiles_idx2_0".to_string(), 0x8100);
+        syms.insert("main".to_string(), 0x8200);
+        syms.insert("main_clamp16_hi_1".to_string(), 0x8210);
+        syms.insert("main_clamp16_done_1".to_string(), 0x8220);
+        syms.insert("main_custom_future_tag_7".to_string(), 0x8230);
+        syms.insert("real_ext_asm_0".to_string(), 0x8280);
+
+        let fn_names: HashSet<String> = ["s5b_step_projectiles", "main"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rom_names: HashSet<String> = HashSet::new();
+
+        let rows =
+            compute_region_top_symbols(0x8000, 0x0300, &syms, &fn_names, &rom_names, &[], 20);
+        let by_name: HashMap<&str, (usize, &str)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), (r.bytes, r.kind)))
+            .collect();
+        assert_eq!(by_name.get("s5b_step_projectiles"), Some(&(0x200, "fn")));
+        assert_eq!(by_name.get("main"), Some(&(0x80, "fn")));
+        assert_eq!(by_name.get("real_ext_asm_0"), Some(&(0x80, "asm")));
+        assert!(!by_name.contains_key("s5b_step_projectiles_idx2_0"));
+        assert!(!by_name.contains_key("main_clamp16_done_1"));
+        assert!(!by_name.contains_key("main_custom_future_tag_7"));
     }
 }
