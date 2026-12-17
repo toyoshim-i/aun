@@ -1308,7 +1308,23 @@ pub(super) fn promote_three_cursor_strided_loop(
             continue;
         }
 
-        // Verify preheader [start..hdr] has no intervening labels/branches and contains:
+        // Locate the immediate preheader basic block `(pre_start..hdr)` preceding `hdr`,
+        // allowing arbitrary straight-line / branching code earlier in the function (#710).
+        let mut pre_start = start;
+        for idx in (start + 1..hdr).rev() {
+            match &lines[idx].item {
+                LirItem::Label(_) => {
+                    pre_start = idx;
+                    break;
+                }
+                LirItem::Inst(inst) if inst.effects().flow != ControlFlow::Next => {
+                    pre_start = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Scan `(pre_start..hdr)` for:
         // - `ld de, stride`
         // - `ld strided_r16, init_strided`
         // - `ld unit_r16, init_unit`
@@ -1319,12 +1335,8 @@ pub(super) fn promote_three_cursor_strided_loop(
         let mut unit_init_pos: Option<usize> = None;
         let mut spill_init: Option<(usize, usize, SymExpr, SymExpr)> = None;
         let mut last_hl_imm: Option<(usize, SymExpr)> = None;
-        for (idx, line) in lines.iter().enumerate().take(hdr).skip(start + 1) {
+        for (idx, line) in lines.iter().enumerate().take(hdr).skip(pre_start + 1) {
             match &line.item {
-                LirItem::Label(_) => {
-                    pre_ok = false;
-                    break;
-                }
                 LirItem::Inst(LirInst::Ld16Imm {
                     dst: Reg16::DE,
                     val,
@@ -1358,10 +1370,6 @@ pub(super) fn promote_three_cursor_strided_loop(
                 }
                 LirItem::Inst(inst) => {
                     let eff = inst.effects();
-                    if eff.flow != ControlFlow::Next {
-                        pre_ok = false;
-                        break;
-                    }
                     if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
                         last_hl_imm = None;
                     }
@@ -1379,7 +1387,30 @@ pub(super) fn promote_three_cursor_strided_loop(
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
-        if !pre_ok {
+        // Ensure no other instruction in the preheader after each init clobbers its new register.
+        let pre_interfere = |from: usize, mask: RegSet| -> bool {
+            ((from + 1)..hdr).any(|idx| {
+                if idx == sp_hl_pos
+                    || idx == sp_st_pos
+                    || idx == de_pos
+                    || idx == s_init_pos
+                    || idx == u_init_pos
+                {
+                    return false;
+                }
+                if let LirItem::Inst(inst) = &lines[idx].item {
+                    let eff = inst.effects();
+                    eff.reads.intersects(mask) || eff.writes.intersects(mask)
+                } else {
+                    false
+                }
+            })
+        };
+        if !pre_ok
+            || pre_interfere(u_init_pos, RegSet::r16(Reg16::HL))
+            || pre_interfere(s_init_pos, RegSet::r16(Reg16::IX))
+            || pre_interfere(de_pos, RegSet::r16(Reg16::DE))
+        {
             out.extend_from_slice(&lines[start..end]);
             continue;
         }

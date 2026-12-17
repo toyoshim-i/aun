@@ -1947,3 +1947,66 @@ fn main() {
         "issue #708: reachable SE_CMD Play arm must remain while Stop arm folds:\n{asm}"
     );
 }
+
+#[test]
+fn issue710_three_cursor_loop_keeps_ix_hl_de_with_preceding_statements() {
+    let src = r#"
+pub struct Ball {
+    active: bool,
+    pad: [u8; 32],
+}
+pub struct Relics {
+    fission_cd: u8,
+    noa_cd: u16,
+    parry: [u8; 2],
+    chakra_tmr: [u8; 3],
+}
+pub struct Cap {
+    ball_is_fission: [u8; 3],
+}
+static mut BALLS: [Ball; 3] @ 0xEC00;
+static mut RELICS: Relics @ 0xECEA;
+static mut CAP: Cap @ 0xF04D;
+
+#[inline(never)]
+pub fn tick() {
+    RELICS.fission_cd = RELICS.fission_cd -| 1u8;
+    RELICS.noa_cd = RELICS.noa_cd -| 1u16;
+    RELICS.parry[0u8] = RELICS.parry[0u8] -| 1u8;
+    RELICS.parry[1u8] = RELICS.parry[1u8] -| 1u8;
+    for i in 0u8..3u8 {
+        if BALLS[i].active {
+            RELICS.chakra_tmr[i] = RELICS.chakra_tmr[i] -| 1u8;
+        } else {
+            RELICS.chakra_tmr[i] = 0u8;
+            CAP.ball_is_fission[i] = 0u8;
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    tick();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue710",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let start = asm.find("tick:").expect("tick");
+    let end = asm[start + 1..]
+        .find("\n_main:")
+        .map_or(asm.len(), |o| start + 1 + o);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("__aun_ram") && !body.contains("iy"),
+        "issue #710: tick() must keep all 3 cursors in IX/HL/DE with no IY or __aun_ram:\n{body}"
+    );
+}
