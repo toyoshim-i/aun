@@ -102,6 +102,32 @@ pub trait TargetCostModel {
         }
     }
 
+    /// Maximum estimated body byte size for `is_hot_small_leaf` inlining when the caller
+    /// resides in a code overlay.
+    ///
+    /// Returns `Some(max_bytes)` when the target permits small `#[hot]` / `asm!` / wide-target
+    /// leaf helpers to inline into an overlay caller (subject to `callee_body_bytes <= max_bytes`),
+    /// or `None` to forbid `is_hot_small_leaf` inside overlays (tight 8-bit overlay budgets).
+    fn max_overlay_hot_small_leaf_bytes(
+        &self,
+        _callee: &IrFunction,
+        _same_placement: bool,
+        _goal: OptGoal,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Returns `true` when `pub fn` tiny leaves (already gated by `max_tiny_leaf_bytes`) may
+    /// inline into an overlay caller.
+    fn allow_overlay_pub_tiny_leaf(
+        &self,
+        _callee: &IrFunction,
+        _same_placement: bool,
+        _goal: OptGoal,
+    ) -> bool {
+        false
+    }
+
     /// Maximum estimated body byte size for `is_size_neutral_small` inlining under
     /// `OptGoal::Size` for a private leaf helper with `call_count` call sites.
     fn max_size_neutral_bytes(&self, call_count: usize) -> usize {
@@ -319,6 +345,32 @@ impl TargetCostModel for DefaultCostModel {
     fn call_site_bytes(&self, callee: &IrFunction) -> usize {
         let call_op = if self.native_wide_arith { 4 } else { 3 };
         call_op + callee.param_count.saturating_mul(2)
+    }
+
+    fn max_overlay_hot_small_leaf_bytes(
+        &self,
+        callee: &IrFunction,
+        same_placement: bool,
+        goal: OptGoal,
+    ) -> Option<usize> {
+        if self.native_wide_arith && goal == OptGoal::Speed {
+            if same_placement {
+                Some(usize::MAX)
+            } else {
+                Some(self.call_site_bytes(callee).saturating_add(32))
+            }
+        } else {
+            None
+        }
+    }
+
+    fn allow_overlay_pub_tiny_leaf(
+        &self,
+        _callee: &IrFunction,
+        same_placement: bool,
+        goal: OptGoal,
+    ) -> bool {
+        self.native_wide_arith && (goal == OptGoal::Speed || same_placement)
     }
 
     fn is_runtime_call_inst(&self, inst: &IrInst, consts: &HashSet<ValueId>) -> bool {

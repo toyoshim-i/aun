@@ -904,9 +904,14 @@ fn should_inline_site(
     // is comparable to call setup and avoids caller-saved register spill cascades even in
     // large hot callers. On tight 8-bit budgets, restrict this bypass to `#[hot]` or `asm!`
     // leaves so Z80 code-size budgets (e.g. MDXNT) are preserved.
+    let same_placement = callee_placement == caller_placement;
+    let overlay_hot_small_leaf_ok = !caller_in_overlay
+        || cost_model
+            .max_overlay_hot_small_leaf_bytes(callee, same_placement, caller_goal)
+            .is_some_and(|limit| callee_body_bytes <= limit);
     let is_hot_small_leaf = is_hot_site
         && caller_goal == OptGoal::Speed
-        && !caller_in_overlay
+        && overlay_hot_small_leaf_ok
         && callee_is_leaf
         && callee_cost <= 24
         && (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10);
@@ -915,11 +920,14 @@ fn should_inline_site(
     // or across `Resident -> Overlay` boundaries, gate on the target cost model's encoded
     // byte estimate so small-MIR-count ops like `MemSet`/`MemCopy` are not duplicated as
     // large inline loops (#553). On wide 32/64-bit targets, also allow `pub fn` tiny leaves
-    // outside overlays (the exported copy is kept).
+    // (with overlay eligibility governed by `TargetCostModel`, #692).
     let tiny_leaf_bytes_ok = cost_model
         .max_tiny_leaf_bytes(callee, caller_in_overlay, caller_goal)
         .is_none_or(|limit| callee_body_bytes <= limit);
-    let is_tiny_leaf = (!callee.is_pub || (policy.max_tiny_leaf_insts >= 10 && !caller_in_overlay))
+    let pub_tiny_leaf_ok = policy.max_tiny_leaf_insts >= 10
+        && (!caller_in_overlay
+            || cost_model.allow_overlay_pub_tiny_leaf(callee, same_placement, caller_goal));
+    let is_tiny_leaf = (!callee.is_pub || pub_tiny_leaf_ok)
         && call_count >= 1
         && callee_is_leaf
         && callee_cost <= policy.max_tiny_leaf_insts
@@ -940,6 +948,7 @@ fn should_inline_site(
     if caller_in_overlay
         && callee_placement == FnPlacement::Resident
         && !is_tiny_leaf
+        && !is_hot_small_leaf
         && !is_forwarding_wrapper
         && !is_explicit_always
     {

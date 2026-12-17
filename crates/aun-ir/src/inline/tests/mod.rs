@@ -2104,3 +2104,165 @@ fn issue553_custom_target_cost_model_controls_tiny_leaf_inlining() {
     assert!(changed);
     assert!(prog.functions[0].blocks.is_empty());
 }
+
+#[test]
+fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
+    let i32t = IrType::Int(IntType::I32);
+    let build_prog = |goal: OptGoal| {
+        // 0: Resident `pub fn sat16(x: i32) -> i32` with `asm!` (1 inst, ~6 B on ARM).
+        let mut sat16 = make_test_fn(
+            0,
+            "sat16",
+            true,
+            1,
+            vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: i32t.clone(),
+                mutable: false,
+            }],
+            i32t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: i32t.clone(),
+                    },
+                    IrInst::InlineAsm {
+                        template: "ssat {out}, #16, {x}".into(),
+                        inputs: vec![("x".into(), 0, i32t.clone())],
+                        outputs: vec![],
+                        dst: Some(("out".into(), 1, i32t.clone())),
+                        clobbers: None,
+                    },
+                ],
+                term: Terminator::Return(Some(1)),
+            }],
+            2,
+        );
+        sat16.is_hot = true;
+
+        // 1: Overlay function `synth` calling `sat16` inside a hot loop.
+        let mut synth = make_test_fn(
+            1,
+            "synth",
+            true,
+            1,
+            vec![LocalSlot {
+                id: 0,
+                name: "n".into(),
+                ty: i32t.clone(),
+                mutable: true,
+            }],
+            i32t.clone(),
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: i32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            val: 0,
+                            ty: i32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Ne,
+                            ty: i32t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            mode: ArithMode::Wrapping,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::Call {
+                            dst: Some(3),
+                            func: 0,
+                            args: vec![0],
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            val: 1,
+                            ty: i32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Sub,
+                            ty: i32t.clone(),
+                            lhs: 3,
+                            rhs: 4,
+                            mode: ArithMode::Wrapping,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 5,
+                            ty: i32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 0,
+                        ty: i32t.clone(),
+                    }],
+                    term: Terminator::Return(Some(6)),
+                },
+            ],
+            7,
+        );
+        synth.overlay_state = Some(("FcMode".into(), "Synth".into()));
+
+        IrProgram {
+            opt_goal: goal,
+            functions: vec![sat16, synth],
+            ..Default::default()
+        }
+    };
+
+    // 1. 32-bit ARM (`OptGoal::Speed`): TargetCostModel allows small leaf inlining into overlay.
+    let mut arm_prog = build_prog(OptGoal::Speed);
+    let arm_cfg = OptConfig::arm();
+    let changed = inline_functions(&mut arm_prog, &arm_cfg);
+    assert!(changed, "ARM Speed overlay must inline pub hot asm! leaf");
+    assert!(
+        !arm_prog.functions[1]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, IrInst::Call { .. })),
+        "ARM Speed overlay must have no remaining call to sat16"
+    );
+    verify::verify_program(&arm_prog).expect("ARM MIR must verify");
+
+    // 2. 8-bit Z80 (`OptGoal::Speed`): tight overlay budget keeps Resident hot leaf out-of-line.
+    let mut z80_prog = build_prog(OptGoal::Speed);
+    let changed = inline_functions(&mut z80_prog, &OptConfig::z80());
+    assert!(
+        !changed,
+        "Z80 Speed overlay must keep Resident pub hot asm! leaf out-of-line"
+    );
+}
