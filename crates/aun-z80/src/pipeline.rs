@@ -378,6 +378,7 @@ pub fn compile_z80_sdasz80(
         program.opt_goal == aun_ir::OptGoal::Size,
     );
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
+    let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let mut stack_items = items.clone();
     stack_depth::append_naked_stack_items(&mut stack_items, program, 0);
@@ -612,6 +613,8 @@ impl<'a> PipelineEnv<'a> {
         );
         let opt_asm =
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &HashSet::new());
+        let opt_asm =
+            peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(
             self.program,
@@ -1372,6 +1375,8 @@ fn link_overlays(
                 overlay_protected_smc_syms(program, blob.machine_id, blob.state_id, &ovl_opt_asm);
             let ovl_opt_asm =
                 peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
+            let ovl_opt_asm =
+                peephole::fold_identical_isr_clones(ovl_opt_asm, program, layout, &ovl_protected);
             let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
             let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
             let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
@@ -1845,6 +1850,12 @@ fn link_overlays(
                 );
                 let ovl_opt_asm =
                     peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
+                let ovl_opt_asm = peephole::fold_identical_isr_clones(
+                    ovl_opt_asm,
+                    program,
+                    layout,
+                    &ovl_protected,
+                );
                 let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");

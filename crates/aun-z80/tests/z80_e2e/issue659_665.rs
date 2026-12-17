@@ -1670,3 +1670,135 @@ pub fn main() {
         "issue #704: should not recompute p + 8/12/16 via 16-bit add:\n{body}"
     );
 }
+
+#[test]
+fn issue705_frameless_reentrant_isr_helpers_fold_while_stateful_stay_cloned() {
+    let src = r#"
+static mut VOL: [u8; 3] = [10u8, 20u8, 30u8];
+static mut OUT: [u8; 2];
+
+#[reentrant]
+#[inline(never)]
+fn write_vol(ch: u8, v: u8) {
+    io_out(0xF0u8, 8u8 +% ch);
+    io_out(0xF3u8, v);
+}
+
+#[reentrant]
+#[inline(never)]
+fn write_vol_twice(ch: u8, v: u8) {
+    write_vol(ch, v);
+    write_vol(ch, v +% 1u8);
+}
+
+#[reentrant]
+#[inline(never)]
+fn stateful_mix(idx: u8, seed: u8) -> u8 {
+    let mut buf: [u8; 4] = [seed, seed +% 1u8, seed +% 2u8, seed +% 3u8];
+    let i: u8 = idx & 3u8;
+    buf[i] = buf[i] +% 5u8;
+    buf[0] +% buf[1] +% buf[2] +% buf[3]
+}
+
+#[isr_entry]
+#[export_name("_isr_tick")]
+pub fn isr_tick(k: u8) {
+    for i in 0u8..3u8 {
+        write_vol_twice(i, VOL[i]);
+    }
+    OUT[1] = stateful_mix(k, 10u8);
+}
+
+pub fn main_step(k: u8) -> u8 {
+    write_vol_twice(1u8, 0u8);
+    let r: u8 = stateful_mix(k, 20u8);
+    OUT[0] = r;
+    r
+}
+"#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+
+    // Frameless helpers (and callers of frameless helpers) must fold to a single copy:
+    assert!(out.symbols.contains_key("write_vol"));
+    assert!(
+        !out.symbols.contains_key("write_vol__isr_p0"),
+        "issue #705: frameless write_vol should not emit write_vol__isr_p0:\n{}",
+        out.asm_listing
+    );
+    assert!(out.symbols.contains_key("write_vol_twice"));
+    assert!(
+        !out.symbols.contains_key("write_vol_twice__isr_p0"),
+        "issue #705: frameless write_vol_twice should fold once write_vol folds:\n{}",
+        out.asm_listing
+    );
+
+    // Stateful helper with a real Uchiguri frame must keep its isolated ISR clone:
+    assert!(out.symbols.contains_key("stateful_mix"));
+    assert!(
+        out.symbols.contains_key("stateful_mix__isr_p0"),
+        "issue #705: stateful_mix uses a static frame and must keep its __isr_p0 clone:\n{}",
+        out.asm_listing
+    );
+
+    // Also verify sdasz80 relocatable output folds frameless clones:
+    let (s_asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue705",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    assert!(
+        !s_asm.contains("write_vol__isr_p0") && !s_asm.contains("write_vol_twice__isr_p0"),
+        "issue #705: sdasz80 output must also fold frameless ISR clones:\n{s_asm}"
+    );
+    assert!(
+        s_asm.contains("stateful_mix__isr_p0"),
+        "issue #705: sdasz80 output must keep stateful_mix__isr_p0:\n{s_asm}"
+    );
+
+    // Execute both main_step(1) and isr_tick(2) on the Z80 emulator:
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+
+    cpu.sp = 0xF000;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.a = 1;
+    cpu.pc = out.symbols["main_step"];
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+    }
+    // 20 + 21 + 22 + 23 + 5 = 91
+    assert_eq!(cpu.a, 91);
+
+    cpu.sp = 0xF000;
+    cpu.push16(0xFFFF);
+    cpu.a = 2;
+    cpu.pc = out.symbols["_isr_tick"];
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+    }
+    let out_addr = out.globals.iter().find(|g| g.name == "OUT").unwrap().addr;
+    // 10 + 11 + 12 + 13 + 5 = 51
+    assert_eq!(cpu.read8(out_addr), 91);
+    assert_eq!(cpu.read8(out_addr + 1), 51);
+}

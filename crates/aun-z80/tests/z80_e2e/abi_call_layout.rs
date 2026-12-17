@@ -625,9 +625,10 @@ fn z80_e2e_isr_entry_and_reentrant_helper_isolation() {
     )
     .expect("compile_z80_with_options should succeed");
 
-    // Both copies must exist and have distinct Uchiguri frames:
+    // `shared_accum` lives purely in registers (no Uchiguri frame), so #705 folds
+    // `shared_accum__isr_p0` back into `shared_accum`; caller frames stay disjoint:
     assert!(out.symbols.contains_key("shared_accum"));
-    assert!(out.symbols.contains_key("shared_accum__isr_p0"));
+    assert!(!out.symbols.contains_key("shared_accum__isr_p0"));
     let api_f = out.fn_frames.iter().find(|f| f.name == "api_tick").unwrap();
     let isr_f = out.fn_frames.iter().find(|f| f.name == "on_irq").unwrap();
     assert!(

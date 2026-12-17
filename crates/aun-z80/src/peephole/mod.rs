@@ -15,6 +15,8 @@ use buffer::LineBuffer;
 mod cfg;
 mod global_reload;
 mod hal_cleanups;
+mod isr_dedup;
+pub(crate) use isr_dedup::fold_identical_isr_clones;
 mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
