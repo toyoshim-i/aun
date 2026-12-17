@@ -267,54 +267,8 @@ pub fn collect_sdasz80_layout_equates(
     ))
 }
 
-/// The E006 text for an overlay that does not fit. The budget applies to the size rounded up to
-/// the load alignment, so that figure is shown whenever it differs from the real size.
-fn overlay_overflow_message(
-    state: &str,
-    space: &str,
-    origin: u16,
-    (size, aligned_size, align): (usize, usize, usize),
-    (budget, limit): (usize, u16),
-) -> String {
-    let sizes = if aligned_size != size {
-        format!("{size} bytes, aligned {aligned_size} bytes to {align}B")
-    } else {
-        format!("{size}")
-    };
-    format!(
-        "overlay `{state}` exceeds `{space}` budget (0x{origin:04X}, {sizes} > {budget} bytes, limit 0x{limit:04X})"
-    )
-}
-
-/// Reject operations that require an unimplemented 64-bit intermediate before
-/// MIR optimizations can turn their raw fixed-point operands into integer idioms.
-fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
-    for f in &program.functions {
-        if f.is_test {
-            continue;
-        }
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let aun_ir::IrInst::BinOp {
-                op:
-                    op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::MulFixedTrunc | aun_ir::IrBinOp::Div),
-                ty:
-                    aun_ir::IrType::Fixed {
-                        base: aun_ir::IntType::I32 | aun_ir::IntType::U32,
-                        frac_bits,
-                    },
-                ..
-            } = inst
-                && *frac_bits != 0
-            {
-                return Err(format!(
-                    "Z80 does not yet support 32-bit fixed-point {op:?} with {frac_bits} fraction bits in `{}`: a 64-bit intermediate is required",
-                    f.name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+use crate::validate_fixed32_arithmetic;
+use mem_report::overlay_overflow_message;
 
 fn overlay_protected_smc_syms(
     program: &IrProgram,
@@ -1435,7 +1389,11 @@ fn link_overlays(
             Ok((ovl_assembled.bytes.len(), ovl_assembled.code_symbols))
         };
 
-        type MultiSpaceSpillResult = (overlay::OverlayPlan, HashMap<(u32, u8), usize>);
+        type MultiSpaceSpillResult = (
+            overlay::OverlayPlan,
+            HashMap<(u32, u8), usize>,
+            HashMap<(u32, u8), String>,
+        );
         let run_multi_space_spill = |cur_res_end: u16,
                                      cur_res_syms: &HashMap<String, u16>,
                                      extra_margins: &HashMap<(u32, u8), usize>|
@@ -1446,6 +1404,7 @@ fn link_overlays(
                 .clone();
             let mut probe_spans: Vec<(u16, u16)> = vec![(0, 0); cur_plan.blobs.len()];
             let mut probed_primary_sizes: HashMap<(u32, u8), usize> = HashMap::new();
+            let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
             let multi_states: Vec<(u32, u8)> = {
                 let mut keys: Vec<(u32, u8)> = Vec::new();
                 for blob in &cur_plan.blobs {
@@ -1582,18 +1541,31 @@ fn link_overlays(
                     // Share the failed-probe budget across the initial and
                     // refinement passes. Successful placements remain unlimited.
                     let mut failures = 0;
+                    let mut skipped_note: Option<String> = None;
                     let mut try_spill_one = |plan: &mut overlay::OverlayPlan,
                                              sec_budgets: &mut Vec<(usize, u16, usize, usize)>,
                                              cand_used: &mut [bool],
                                              overflow: usize|
                      -> Result<Option<usize>, String> {
+                        let sec_avail: usize = sec_budgets
+                            .iter()
+                            .map(|&(_, _, used, lim)| lim.saturating_sub(used))
+                            .sum();
                         if !opts.max_pack_effort
-                            && overflow
-                                > sec_budgets
-                                    .iter()
-                                    .map(|&(_, _, used, lim)| lim.saturating_sub(used))
-                                    .sum::<usize>()
+                            && !opts.allow_budget_overflow
+                            && overflow > sec_avail
                         {
+                            let secs: Vec<(&str, usize)> = sec_budgets
+                                .iter()
+                                .map(|&(sbi, _, used, lim)| {
+                                    (
+                                        plan.blobs[sbi].space_name.as_str(),
+                                        lim.saturating_sub(used),
+                                    )
+                                })
+                                .collect();
+                            skipped_note =
+                                Some(mem_report::format_skipped_spill_note(&secs, overflow));
                             return Ok(None);
                         }
                         // `cands` is sorted descending by size:
@@ -1684,24 +1656,29 @@ fn link_overlays(
                             probe_spans[sbi] = (so, used as u16);
                         }
                     }
+                    if let Some(note) = skipped_note {
+                        skipped_spill_notes.insert((mid, sid), note);
+                    }
                 }
                 probe_spans[primary_bi] = (p_orig, cur_p_size as u16);
                 probed_primary_sizes.insert((mid, sid), cur_p_size);
             }
 
             cur_plan.prune_empty_secondary_blobs();
-            Ok((cur_plan, probed_primary_sizes))
+            Ok((cur_plan, probed_primary_sizes, skipped_spill_notes))
         };
 
         let mut extra_margins: HashMap<(u32, u8), usize> = HashMap::new();
         let mut last_spill_res_end: Option<u16> = None;
         let mut last_probed_primary_sizes: HashMap<(u32, u8), usize> = HashMap::new();
+        let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
         if has_multi_space {
-            let (spilled_plan, probed_sizes) =
+            let (spilled_plan, probed_sizes, skipped_notes) =
                 run_multi_space_spill(res_end, &assembled.symbols, &extra_margins)?;
             *plan = spilled_plan;
             last_spill_res_end = Some(res_end);
             last_probed_primary_sizes = probed_sizes;
+            skipped_spill_notes = skipped_notes;
         }
 
         let max_iters = 4;
@@ -1968,13 +1945,14 @@ fn link_overlays(
                             let entry = next_margins.entry(state_key).or_insert(0);
                             *entry = (*entry).max(needed_margin);
                         }
-                        let (new_plan, new_probed_sizes) =
+                        let (new_plan, new_probed_sizes, new_skipped_notes) =
                             run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
                         if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
                             *plan = new_plan;
                             extra_margins = next_margins;
                             last_spill_res_end = Some(res_end);
                             last_probed_primary_sizes = new_probed_sizes;
+                            skipped_spill_notes = new_skipped_notes;
                             has_multi_space_state =
                                 plan.state_blob_indices.values().any(|v| v.len() > 1);
                             prev_blob_syms = vec![HashMap::new(); plan.blobs.len()];
@@ -1994,6 +1972,10 @@ fn link_overlays(
                         (size, aligned_size, ovl_align.into()),
                         (max_ovl_size, budget_end),
                     );
+                    if let Some(note) = skipped_spill_notes.get(&(blob.machine_id, blob.state_id)) {
+                        base_err.push_str("\nnote: ");
+                        base_err.push_str(note);
+                    }
                     if has_multi_space && !opts.max_pack_effort {
                         base_err.push_str("\nnote: try rebuilding with --pack-effort=max for exhaustive multi-space packing");
                     }

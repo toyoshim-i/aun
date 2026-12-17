@@ -490,6 +490,39 @@ pub fn format_ram_overflow_summary(
     out.trim_end().to_string()
 }
 
+/// The E006 text for an overlay that does not fit. The budget applies to the size rounded up to
+/// the load alignment, so that figure is shown whenever it differs from the real size.
+pub(crate) fn overlay_overflow_message(
+    state: &str,
+    space: &str,
+    origin: u16,
+    (size, aligned_size, align): (usize, usize, usize),
+    (budget, limit): (usize, u16),
+) -> String {
+    let sizes = if aligned_size != size {
+        format!("{size} bytes, aligned {aligned_size} bytes to {align}B")
+    } else {
+        format!("{size}")
+    };
+    format!(
+        "overlay `{state}` exceeds `{space}` budget (0x{origin:04X}, {sizes} > {budget} bytes, limit 0x{limit:04X})"
+    )
+}
+
+/// Explains why a multi-space secondary spill was skipped on an overflowing state (#709).
+pub(crate) fn format_skipped_spill_note(sec_spaces: &[(&str, usize)], overflow: usize) -> String {
+    let total_avail: usize = sec_spaces.iter().map(|&(_, avail)| avail).sum();
+    let net_over = overflow.saturating_sub(total_avail);
+    let desc: Vec<String> = sec_spaces
+        .iter()
+        .map(|&(name, avail)| format!("{name}: {avail} B available"))
+        .collect();
+    format!(
+        "secondary space split ({}) was not applied because overflow ({overflow} B) exceeds secondary capacity (net overage >= {net_over} B)",
+        desc.join(", ")
+    )
+}
+
 /// Formats the `--memory-report` output for CLI display (top symbols per region).
 pub fn format_memory_report(report: &MemoryReport) -> String {
     format_memory_report_full(report, false)
@@ -983,6 +1016,77 @@ mod tests {
             overlap.fn_tstates.get("main"),
             far.fn_tstates.get("main"),
             "fixed-addr extern inside main's PC span must not split main's fn_tstates"
+        );
+    }
+
+    #[test]
+    fn issue709_split_overlay_overflow_reports_secondary_spill_reason_and_memory_report_splits() {
+        let src = r#"
+            target pc88sr : z80 {
+                space MainRam     @ 0x0100..0x04FF;
+                space HighMainRam @ 0xD000..0xD17F;
+                stack MainStack   @ 0x04C0..0x04FF;
+
+                on_swap(ops: &const [LoadOp]) => dummy_swap(ops);
+            }
+
+            fn dummy_swap(_ops: &const [LoadOp]) {}
+
+            const BIG_A: [u8; 900] = [0x11u8; 900];
+            const BIG_B: [u8; 320] = [0x22u8; 320];
+
+            #[dispatch(patchable)]
+            machine Game {
+                state Title { c: u8 };
+                #[swap_boundary(MainRam, HighMainRam)]
+                state Stage5B { hp: u8 };
+
+                transitions {
+                    Title -> Stage5B;
+                    Stage5B -> Title;
+                }
+
+                on Title {
+                    fn tick(&mut self) -> u8 { self.c }
+                }
+
+                on Stage5B {
+                    fn tick(&mut self) -> u8 {
+                        BIG_A[self.hp as u16] +% BIG_B[self.hp as u16]
+                    }
+                }
+            }
+
+            pub fn main() -> u8 {
+                let mut g: Game = Game::new();
+                g.goto(Stage5B { hp: 1u8 });
+                g.tick()
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front");
+
+        // 1. Plain build (allow_budget_overflow = false): secondary spill is skipped because
+        //    primary overflow exceeds HighMainRam capacity; E006 must explain this (#709).
+        let mut opts = CompileOptions::release();
+        opts.ram_base = 0xC000;
+        let err = compile_z80_with_options(&prog, &[], opts.clone())
+            .expect_err("expected Stage5B overflow");
+        assert!(
+            err.contains("secondary space split (HighMainRam:")
+                && err.contains("was not applied because overflow"),
+            "issue #709: E006 should explain why HighMainRam split was skipped:\n{err}"
+        );
+
+        // 2. `--memory-report` (allow_budget_overflow = true): spills BIG_B into HighMainRam
+        //    and reports both MainRam (with reduced real overage) and HighMainRam!
+        opts.allow_budget_overflow = true;
+        let out =
+            compile_z80_with_options(&prog, &[], opts).expect("memory-report mode should complete");
+        let rep = format_memory_report(&out.memory_report);
+        assert!(
+            rep.contains("Game::Stage5B in `MainRam`")
+                && rep.contains("Game::Stage5B in `HighMainRam`"),
+            "issue #709: --memory-report should show both MainRam and HighMainRam blobs:\n{rep}"
         );
     }
 }

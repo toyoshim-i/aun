@@ -156,6 +156,36 @@ impl CompileOptions {
     }
 }
 
+/// Reject operations that require an unimplemented 64-bit intermediate before
+/// MIR optimizations can turn their raw fixed-point operands into integer idioms.
+pub(crate) fn validate_fixed32_arithmetic(program: &aun_ir::IrProgram) -> Result<(), String> {
+    for f in &program.functions {
+        if f.is_test {
+            continue;
+        }
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let aun_ir::IrInst::BinOp {
+                op:
+                    op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::MulFixedTrunc | aun_ir::IrBinOp::Div),
+                ty:
+                    aun_ir::IrType::Fixed {
+                        base: aun_ir::IntType::I32 | aun_ir::IntType::U32,
+                        frac_bits,
+                    },
+                ..
+            } = inst
+                && *frac_bits != 0
+            {
+                return Err(format!(
+                    "Z80 does not yet support 32-bit fixed-point {op:?} with {frac_bits} fraction bits in `{}`: a 64-bit intermediate is required",
+                    f.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn fn_export_alias(
     f: &aun_ir::IrFunction,
     symbol_prefix: Option<&str>,
