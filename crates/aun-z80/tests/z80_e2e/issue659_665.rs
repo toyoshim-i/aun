@@ -1802,3 +1802,95 @@ pub fn main_step(k: u8) -> u8 {
     assert_eq!(cpu.read8(out_addr), 91);
     assert_eq!(cpu.read8(out_addr + 1), 51);
 }
+
+#[test]
+fn issue706_indirect_call_does_not_make_addr_taken_isr_entry_main_reachable() {
+    // Exact #706 scenario plus a same-signature VoidFn callback in main:
+    // storing `isr_tick` into `ISR_PTR` and making indirect calls in `main`
+    // must NOT mark `isr_tick` (or its private `helper`) as main-reachable.
+    let src = r#"
+pub type IsrFn = extern "asm" fn() clobbers(A, B, C, D, E, H, L, F);
+pub type CbFn = extern "asm" fn(v: u8 in A) clobbers(A, B, C, D, E, H, L, F);
+static mut ISR_PTR: IsrFn;
+static mut ACC: u8 = 0u8;
+
+fn helper(v: u8) { ACC = ACC +% v; }
+
+#[isr_entry]
+#[export_name("_isr_tick")]
+pub fn isr_tick() { helper(1u8); }
+
+#[export_name("_on_key")]
+pub fn on_key(v: u8 in A) { ACC = v; }
+
+#[export_name("_on_noop")]
+pub fn on_noop() { ACC = ACC +% 4u8; }
+
+fn main() {
+    ISR_PTR = isr_tick;
+    let cb: CbFn = on_key;
+    let vcb: IsrFn = on_noop;
+    loop {
+        ACC = ACC +% 2u8;
+        cb(3u8);
+        vcb();
+    }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    aun_z80::compile_z80_sdasz80(
+        "issue706",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #706: address-taken #[isr_entry] must not trigger main/ISR re-entrancy hazard");
+    aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #706: binary build should also succeed");
+
+    // Negative check: a non-#[reentrant] non-ISR function that IS genuinely reachable
+    // from both main and an ISR via matching-signature indirect calls must still be rejected.
+    let bad_src = r#"
+pub type CbFn = extern "asm" fn(v: u8 in A) clobbers(A, B, C, D, E, H, L, F);
+static mut ACC: u8 = 0u8;
+
+pub fn shared_cb(v: u8 in A) { ACC = ACC +% v; }
+
+#[isr_entry]
+pub fn isr_tick() {
+    let cb: CbFn = shared_cb;
+    cb(1u8);
+}
+
+fn main() {
+    let cb: CbFn = shared_cb;
+    loop { cb(2u8); }
+}
+"#;
+    let bad_prog = aun_front::compile_str(0, bad_src).unwrap();
+    let err = aun_z80::compile_z80_with_options(
+        &bad_prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect_err("genuine shared indirect callback must still fail ISR isolation");
+    assert!(
+        err.contains("re-entrancy hazard"),
+        "expected re-entrancy hazard error, got: {err}"
+    );
+}

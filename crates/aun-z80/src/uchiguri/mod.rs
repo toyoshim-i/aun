@@ -50,7 +50,7 @@ pub struct RamLayout {
 
 pub use aun_ir::call_graph::split_isr_shared_reentrant_fns;
 use aun_ir::call_graph::{
-    mark_reachable as mark_reach, scan_asm_call_targets, scan_extern_call_targets,
+    AddrTakenTargets, mark_reachable as mark_reach, scan_asm_call_targets, scan_extern_call_targets,
 };
 
 /// Allocates fixed RAM addresses for banked globals, unbanked globals, and non-overlapping
@@ -409,38 +409,7 @@ pub fn allocate_uchiguri_with_analysis(
 
     // 2. Build static call graph over internal functions and detect extern calls
     let n = program.functions.len();
-    let mut addr_taken_fns: Vec<usize> = Vec::new();
-    let mut addr_taken_seen = HashSet::new();
-    for f in &program.functions {
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::AddrFn {
-                        target: IrFnTarget::Fn(fid),
-                        ..
-                    } => {
-                        let c = *fid as usize;
-                        if c < n && addr_taken_seen.insert(c) {
-                            addr_taken_fns.push(c);
-                        }
-                    }
-                    IrInst::AddrFn {
-                        target: IrFnTarget::Extern(eid),
-                        ..
-                    } => {
-                        if let Some(scan) = scan_extern_call_targets(program, *eid) {
-                            for c in scan.callees {
-                                if c < n && addr_taken_seen.insert(c) {
-                                    addr_taken_fns.push(c);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    let addr_taken = AddrTakenTargets::collect(program);
     let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut calls_callback_extern = vec![false; n];
     let swap_and_load_fids: Vec<usize> = program
@@ -475,13 +444,13 @@ pub fn allocate_uchiguri_with_analysis(
                             callees[i].push(c);
                         }
                     }
-                    IrInst::CallIndirect { .. } => {
+                    IrInst::CallIndirect { sig, .. } => {
                         calls_callback_extern[i] = true;
-                        for &c in &addr_taken_fns {
+                        addr_taken.for_indirect_call(program, *sig, |c| {
                             if c != i && seen.insert(c) {
                                 callees[i].push(c);
                             }
-                        }
+                        });
                     }
                     IrInst::StateTransition {
                         machine_id,
@@ -563,7 +532,7 @@ pub fn allocate_uchiguri_with_analysis(
                                         }
                                     }
                                     if scan.has_indirect {
-                                        for &c in &addr_taken_fns {
+                                        for &c in &addr_taken.all_non_isr {
                                             if c != i && seen.insert(c) {
                                                 callees[i].push(c);
                                             }
@@ -590,7 +559,7 @@ pub fn allocate_uchiguri_with_analysis(
                                 }
                             }
                             if scan.has_indirect {
-                                for &c in &addr_taken_fns {
+                                for &c in &addr_taken.all_non_isr {
                                     if c != i && seen.insert(c) {
                                         callees[i].push(c);
                                     }
@@ -614,7 +583,7 @@ pub fn allocate_uchiguri_with_analysis(
                             }
                         }
                         if scan.has_indirect {
-                            for &c in &addr_taken_fns {
+                            for &c in &addr_taken.all_non_isr {
                                 if c != i && seen.insert(c) {
                                     callees[i].push(c);
                                 }

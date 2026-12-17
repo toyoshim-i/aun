@@ -401,45 +401,187 @@ pub fn scan_extern_call_targets(program: &IrProgram, extern_fn: u32) -> Option<A
     None
 }
 
-/// Builds a conservative whole-program call graph over `program.functions` indices.
+/// Address-taken non-ISR call targets collected for indirect call-graph edges (#706).
 ///
-/// Includes direct `Call`, `CallIndirect` (all address-taken functions), `StateTransition`
-/// (`on_enter`/`on_exit` hooks and target overlay swap/load hooks), `StateDispatch` methods,
-/// and outgoing targets through `#[naked]` / `InlineAsm` bodies (#651).
-pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
-    let n = program.functions.len();
-    let mut addr_taken_fns: Vec<usize> = Vec::new();
-    let mut addr_taken_seen = HashSet::new();
-    for f in &program.functions {
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::AddrFn {
-                        target: IrFnTarget::Fn(fid),
-                        ..
-                    } => {
-                        let c = *fid as usize;
-                        if c < n && addr_taken_seen.insert(c) {
-                            addr_taken_fns.push(c);
-                        }
-                    }
-                    IrInst::AddrFn {
-                        target: IrFnTarget::Extern(eid),
-                        ..
-                    } => {
-                        if let Some(scan) = scan_extern_call_targets(program, *eid) {
-                            for c in scan.callees {
-                                if c < n && addr_taken_seen.insert(c) {
-                                    addr_taken_fns.push(c);
+/// `#[interrupt]` / `#[isr_entry]` roots are excluded because they are entered by
+/// interrupt dispatch rather than main-thread indirect calls.
+pub struct AddrTakenTargets {
+    /// Non-ISR address-taken `IrFunction` indices (from `IrFnTarget::Fn`).
+    pub direct_fns: Vec<usize>,
+    /// Non-ISR `(extern_id, scan_callees)` for address-taken `IrFnTarget::Extern` targets.
+    pub extern_fns: Vec<(u32, Vec<usize>)>,
+    /// Deduplicated union of all non-ISR address-taken function indices (for untyped indirect calls).
+    pub all_non_isr: Vec<usize>,
+}
+
+fn fn_matches_ptr_sig(func: &IrFunction, sig: &IrFnPtrSig) -> bool {
+    if func.param_count != sig.params.len() {
+        return false;
+    }
+    for (p, (sig_ty, _)) in sig.params.iter().enumerate() {
+        if func.locals.get(p).is_none_or(|l| l.ty != *sig_ty) {
+            return false;
+        }
+    }
+    let ret_ok = match &sig.ret {
+        None => matches!(func.ret_ty, IrType::Unit | IrType::Never),
+        Some((ret_ty, _)) => func.ret_ty == *ret_ty,
+    };
+    if !ret_ok {
+        return false;
+    }
+    if func.requires_di && !sig.requires_di {
+        return false;
+    }
+    if func
+        .requires_banks
+        .iter()
+        .any(|b| !sig.requires_banks.iter().any(|sb| sb == b))
+    {
+        return false;
+    }
+    true
+}
+
+fn extern_matches_ptr_sig(ef: &IrExternFn, sig: &IrFnPtrSig) -> bool {
+    if ef.params.len() != sig.params.len() {
+        return false;
+    }
+    for ((_, ety, ereg), (tty, treg)) in ef.params.iter().zip(sig.params.iter()) {
+        if ety != tty || !ereg.eq_ignore_ascii_case(treg) {
+            return false;
+        }
+    }
+    let ret_ok = match (&ef.ret, &sig.ret) {
+        (None, None) => true,
+        (Some((et, er)), Some((tt, tr))) => et == tt && er.eq_ignore_ascii_case(tr),
+        _ => false,
+    };
+    if !ret_ok {
+        return false;
+    }
+    if ef.requires_di && !sig.requires_di {
+        return false;
+    }
+    if ef
+        .requires_banks
+        .iter()
+        .any(|b| !sig.requires_banks.iter().any(|sb| sb == b))
+    {
+        return false;
+    }
+    true
+}
+
+impl AddrTakenTargets {
+    /// Collects all non-ISR address-taken functions in `program`.
+    pub fn collect(program: &IrProgram) -> Self {
+        let n = program.functions.len();
+        let mut direct_fns: Vec<usize> = Vec::new();
+        let mut direct_seen = HashSet::new();
+        let mut extern_fns: Vec<(u32, Vec<usize>)> = Vec::new();
+        let mut extern_seen = HashSet::new();
+        let mut all_non_isr: Vec<usize> = Vec::new();
+        let mut all_seen = HashSet::new();
+
+        for f in &program.functions {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::AddrFn {
+                            target: IrFnTarget::Fn(fid),
+                            ..
+                        } => {
+                            let c = *fid as usize;
+                            if c < n
+                                && program.isr_priority(&program.functions[c]).is_none()
+                                && direct_seen.insert(c)
+                            {
+                                direct_fns.push(c);
+                                if all_seen.insert(c) {
+                                    all_non_isr.push(c);
                                 }
                             }
                         }
+                        IrInst::AddrFn {
+                            target: IrFnTarget::Extern(eid),
+                            ..
+                        } => {
+                            if extern_seen.insert(*eid)
+                                && let Some(scan) = scan_extern_call_targets(program, *eid)
+                            {
+                                let filtered: Vec<usize> = scan
+                                    .callees
+                                    .into_iter()
+                                    .filter(|&c| {
+                                        c < n
+                                            && program.isr_priority(&program.functions[c]).is_none()
+                                    })
+                                    .collect();
+                                for &c in &filtered {
+                                    if all_seen.insert(c) {
+                                        all_non_isr.push(c);
+                                    }
+                                }
+                                if !filtered.is_empty() {
+                                    extern_fns.push((*eid, filtered));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
+        Self {
+            direct_fns,
+            extern_fns,
+            all_non_isr,
+        }
     }
+
+    /// Visits every candidate target index for a `CallIndirect` with optional signature `sig`.
+    pub fn for_indirect_call(
+        &self,
+        program: &IrProgram,
+        sig: Option<u32>,
+        mut visit: impl FnMut(usize),
+    ) {
+        if let Some(sig_id) = sig
+            && let Some(ptr_sig) = program.fn_ptr_sigs.get(sig_id as usize)
+        {
+            for &c in &self.direct_fns {
+                if fn_matches_ptr_sig(&program.functions[c], ptr_sig) {
+                    visit(c);
+                }
+            }
+            for (eid, callees) in &self.extern_fns {
+                if program
+                    .externs
+                    .get(*eid as usize)
+                    .is_some_and(|ef| extern_matches_ptr_sig(ef, ptr_sig))
+                {
+                    for &c in callees {
+                        visit(c);
+                    }
+                }
+            }
+        } else {
+            for &c in &self.all_non_isr {
+                visit(c);
+            }
+        }
+    }
+}
+
+/// Builds a conservative whole-program call graph over `program.functions` indices.
+///
+/// Includes direct `Call`, `CallIndirect` (signature-matched non-ISR address-taken functions),
+/// `StateTransition` (`on_enter`/`on_exit` hooks and target overlay swap/load hooks),
+/// `StateDispatch` methods, and outgoing targets through `#[naked]` / `InlineAsm` bodies (#651).
+pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
+    let n = program.functions.len();
+    let addr_taken = AddrTakenTargets::collect(program);
     let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, f) in program.functions.iter().enumerate() {
         let mut seen = HashSet::new();
@@ -452,12 +594,12 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                             callees[i].push(c);
                         }
                     }
-                    IrInst::CallIndirect { .. } => {
-                        for &c in &addr_taken_fns {
+                    IrInst::CallIndirect { sig, .. } => {
+                        addr_taken.for_indirect_call(program, *sig, |c| {
                             if c != i && seen.insert(c) {
                                 callees[i].push(c);
                             }
-                        }
+                        });
                     }
                     IrInst::StateTransition {
                         machine_id,
@@ -547,7 +689,7 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                                         }
                                     }
                                     if scan.has_indirect {
-                                        for &c in &addr_taken_fns {
+                                        for &c in &addr_taken.all_non_isr {
                                             if c != i && seen.insert(c) {
                                                 callees[i].push(c);
                                             }
@@ -565,7 +707,7 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                                 }
                             }
                             if scan.has_indirect {
-                                for &c in &addr_taken_fns {
+                                for &c in &addr_taken.all_non_isr {
                                     if c != i && seen.insert(c) {
                                         callees[i].push(c);
                                     }
@@ -581,7 +723,7 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                             }
                         }
                         if scan.has_indirect {
-                            for &c in &addr_taken_fns {
+                            for &c in &addr_taken.all_non_isr {
                                 if c != i && seen.insert(c) {
                                     callees[i].push(c);
                                 }
