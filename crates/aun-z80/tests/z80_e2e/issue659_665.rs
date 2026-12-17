@@ -194,3 +194,91 @@ fn issue672_walk_array_params_in_hl_de_instead_of_ix_iy() {
         );
     }
 }
+
+#[test]
+fn issue673_coalesce_adjacent_and_loop_with_bank_regions() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+
+        target demo : z80 {
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramB @ 0xC000..0xFFFF requires di;
+                bank VramR @ 0xC000..0xFFFF requires di;
+                bank VramG @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => {
+                        io_out(0x5F, 0x00);
+                        io_out(0xE4, _g_level);
+                    }
+                    VramB => { io_out(0x5C, 0x00); }
+                    VramR => { io_out(0x5D, 0x00); }
+                    VramG => { io_out(0x5E, 0x00); }
+                }
+            }
+            interrupt_controller Int {
+                disable => asm!("di");
+                enable  => asm!("ei");
+            }
+        }
+
+        #[inline(never)]
+        pub fn straight() {
+            with bank(VramB) { unsafe { mem_write_u8_volatile(0xC000u16, 0x11u8); } }
+            with bank(VramR) { unsafe { mem_write_u8_volatile(0xC000u16, 0x22u8); } }
+            with bank(VramG) { unsafe { mem_write_u8_volatile(0xC000u16, 0x33u8); } }
+        }
+
+        #[inline(never)]
+        pub fn blit_cols(w: u8) {
+            for x in 0u8..w {
+                let addr: u16 = 0xC000u16 +% (x as u16);
+                with bank(VramB) { unsafe { mem_write_u8_volatile(addr, 0x11u8); } }
+                with bank(VramR) { unsafe { mem_write_u8_volatile(addr, 0x22u8); } }
+                with bank(VramG) { unsafe { mem_write_u8_volatile(addr, 0x33u8); } }
+            }
+        }
+
+        pub fn main() {
+            straight();
+            blit_cols(4u8);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    // Across both `straight` and `blit_cols`, there must be exactly 2 `di`s (one per function)
+    // and at most 2 default restores / `ei`s (1 if tail-merged).
+    assert_eq!(
+        asm.matches("\n    di\n").count(),
+        2,
+        "issue #673: expected 1 `di` per function:\n{asm}"
+    );
+    assert!(
+        (1..=2).contains(&asm.matches("\n    ei\n").count()),
+        "issue #673: expected 1..=2 `ei`s total:\n{asm}"
+    );
+    assert!(
+        (1..=2).contains(&asm.matches("out (0x5F), a").count()),
+        "issue #673: expected 1..=2 default restores (0x5F) total:\n{asm}"
+    );
+    // In `blit_cols`, `di` must precede the loop back-branch and `out (0x5F), a` / `ei` must
+    // follow the loop back-branch.
+    let bc_start = asm.find("blit_cols:").expect("blit_cols");
+    let bc_end = asm[bc_start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| bc_start + o + 9);
+    let bc = &asm[bc_start..bc_end];
+    let di_pos = bc.find("\n    di\n").unwrap();
+    let restore_pos = bc.find("out (0x5F), a").unwrap();
+    let back_br = bc.rfind("jr ").or_else(|| bc.rfind("djnz ")).unwrap();
+    assert!(
+        di_pos < back_br && restore_pos > back_br,
+        "issue #673: blit_cols should hoist di before loop and restore after loop:\n{bc}"
+    );
+}

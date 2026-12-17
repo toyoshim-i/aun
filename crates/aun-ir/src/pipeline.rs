@@ -404,6 +404,9 @@ where
     }
 
     crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
+    if opts.release {
+        crate::opt::coalesce_bank_regions(&mut prog);
+    }
 
     if opts.release && profile.max_native_select_bytes > 0 {
         if arch == TargetArch::Pi32v2 {

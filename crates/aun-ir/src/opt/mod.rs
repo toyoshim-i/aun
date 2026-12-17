@@ -1,5 +1,6 @@
 //! Layer 2: Target-independent MIR optimization passes (`aun-ir::opt`).
 
+mod bank;
 mod bcd;
 mod const_init_ldir;
 mod global_remat;
@@ -13,6 +14,7 @@ mod sroa;
 #[cfg(test)]
 mod tests;
 
+pub use bank::coalesce_bank_regions;
 pub use bcd::*;
 use memory::*;
 pub use narrow_pack::*;
@@ -480,6 +482,7 @@ pub fn optimize_program_with_cost_model(
             sink::sink_pure_defs(func, true);
         }
     }
+    bank::coalesce_bank_regions(program);
     crate::outline::outline_semantic_mir(program);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
