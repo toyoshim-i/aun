@@ -84,6 +84,31 @@ impl RegCache {
         self.r8_iy_disp = [None; 6];
     }
 
+    fn invalidate_non_private_mem(
+        &mut self,
+        cur_private: Option<&[(u16, u16)]>,
+        uchiguri_base: Option<u16>,
+    ) {
+        if let Some(priv_ranges) = cur_private {
+            self.hl_addrs
+                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
+            self.de_addrs
+                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
+            self.a_addrs
+                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
+            if let Some((base, _)) = self.hl_base_off
+                && !in_private_ranges(base, uchiguri_base, priv_ranges)
+            {
+                self.hl_base_off = None;
+            }
+        } else {
+            self.hl_addrs.clear();
+            self.de_addrs.clear();
+            self.a_addrs.clear();
+            self.hl_base_off = None;
+        }
+    }
+
     fn invalidate_ix_byte(&mut self, wd: i8) {
         if let Some(hd) = self.hl_ix_disp
             && (wd == hd || hd.checked_add(1) == Some(wd))
@@ -1640,6 +1665,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         match src_l.as_str() {
                             "hl" => {
                                 cache.hl_addrs.insert(addr);
+                                if cache.hl_base_off.is_none() {
+                                    cache.hl_base_off = Some((addr, 0));
+                                }
                                 if private && let Some(d) = cache.hl_ix_disp {
                                     cache.ix_disp_in_mem.insert(d, addr);
                                 }
@@ -1663,27 +1691,10 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     // Indirect memory write `ld (ix + d), ...`: only invalidates ix_disp if overlapping,
                     // and retains non-escaping private locals/scratch that pointers cannot alias.
                     if dst_l.contains('(') {
-                        if let Some(priv_ranges) = cur_private {
-                            cache
-                                .hl_addrs
-                                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
-                            cache
-                                .de_addrs
-                                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
-                            cache
-                                .a_addrs
-                                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
-                            if let Some((base, _)) = cache.hl_base_off
-                                && !in_private_ranges(base, uchiguri_base, priv_ranges)
-                            {
-                                cache.hl_base_off = None;
-                            }
-                        } else {
-                            cache.hl_addrs.clear();
-                            cache.de_addrs.clear();
-                            cache.a_addrs.clear();
-                            cache.hl_base_off = None;
-                        }
+                        cache.invalidate_non_private_mem(
+                            cur_private.map(Vec::as_slice),
+                            uchiguri_base,
+                        );
                         if let Some(wd) = ix_displacement(&ops[0]) {
                             cache.invalidate_ix_byte(wd);
                             cache.clear_iy_caches();
@@ -2361,6 +2372,35 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         _ => {}
                     }
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+
+                // `di` and `push` preserve all cached registers and private RAM (#682).
+                if matches!(mnemonic.as_str(), "di" | "push") {
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+                // `out` and `ei` preserve CPU registers and private RAM, invalidating
+                // only non-private and IX/IY memory caches (#682).
+                if matches!(mnemonic.as_str(), "out" | "ei") {
+                    cache.invalidate_non_private_mem(cur_private.map(Vec::as_slice), uchiguri_base);
+                    cache.clear_ix_caches();
+                    cache.clear_iy_caches();
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+                // `pop af` modifies only A and flags (#682).
+                if mnemonic == "pop" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("af") {
+                    cache.a_addrs.clear();
+                    cache.a_ix_disp = None;
+                    cache.a_iy_disp = None;
+                    cache.a_eq_reg = None;
+                    cache.a_imm = None;
+                    cache.a_zero_flags = false;
                     out.push(lines[i].clone());
                     i += 1;
                     continue;

@@ -474,3 +474,86 @@ fn issue677_fold_bitwise_chains_and_known_zero_masks() {
     assert_eq!(cpu.ram[pending_addr], 0x05, "PENDING:\n{mark_body}");
     assert_eq!(cpu.ram[out_r_addr], 0x03, "OUT_R:\n{check_body}");
 }
+
+#[test]
+fn issue682_reuse_bank_array_element_addr_and_zero_a() {
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        #[export_name = "_g_level"]
+        static mut G_LEVEL: u8 = 0u8;
+        static mut G_G: u16 = 3u16;
+        static mut G_V: [u8; 3] = [1u8, 2u8, 3u8];
+
+        target demo : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramB @ 0xC000..0xFFFF requires di;
+                bank VramR @ 0xC000..0xFFFF requires di;
+                bank VramG @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0x5F, 0x00); io_out(0xE4, _g_level); }
+                    VramB => { io_out(0x5C, 0x00); }
+                    VramR => { io_out(0x5D, 0x00); }
+                    VramG => { io_out(0x5E, 0x00); }
+                }
+            }
+        }
+
+        #[space(VramB)]
+        static mut GV_B: [u8; 16000] @ 0xC000;
+        #[space(VramR)]
+        static mut GV_R: [u8; 16000] @ 0xC000;
+        #[space(VramG)]
+        static mut GV_G: [u8; 16000] @ 0xC000;
+
+        #[inline(never)]
+        pub fn put3(g: u16, vb: u8, vr: u8, vg: u8) {
+            with bank(VramB) { GV_B[g] = vb; }
+            with bank(VramR) { GV_R[g] = vr; }
+            with bank(VramG) { GV_G[g] = vg; }
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            put3(G_G, G_V[0u8], G_V[1u8], G_V[2u8]);
+        }
+    "#,
+    )
+    .unwrap();
+    let out = aun_z80::compile_z80_with_options(
+        &p,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let asm = &out.asm_listing;
+    let start = asm.find("put3:").expect("put3");
+    let end = asm[start..]
+        .find("\n    ret\n")
+        .map_or(asm.len(), |o| start + o + 9);
+    let body = &asm[start..end];
+    assert!(
+        !body.contains("__aun_ram"),
+        "issue #682: put3 must not spill `g` to __aun_ram:\n{body}"
+    );
+    assert!(
+        !body.contains("__aun_out_"),
+        "issue #682: put3 must not call an outlined address-recompute helper:\n{body}"
+    );
+    let add_hl_count = body.matches("add hl, de").count();
+    assert_eq!(
+        add_hl_count, 1,
+        "issue #682: put3 must compute base+g exactly once (got {add_hl_count}):\n{body}"
+    );
+    let xor_a_count = body.matches("xor a").count();
+    assert!(
+        xor_a_count <= 2,
+        "issue #682: put3 should reuse zeroed A across bank outs (got {xor_a_count} `xor a`):\n{body}"
+    );
+}
