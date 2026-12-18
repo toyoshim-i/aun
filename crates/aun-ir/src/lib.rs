@@ -4,6 +4,7 @@ pub mod bcd;
 pub mod call_graph;
 pub mod cfg;
 pub mod checks;
+pub mod cluster;
 pub mod cluster_osr;
 pub mod cost_model;
 mod cubic;
