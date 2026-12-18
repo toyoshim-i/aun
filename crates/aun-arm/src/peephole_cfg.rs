@@ -409,88 +409,70 @@ pub(crate) fn compute_fn_liveness(
     (live_before, live_after)
 }
 
-/// Runs all CFG-liveness-backed post-DSP optimizations (#386, #387, #388, #389, #391, #392).
+/// Runs all CFG-liveness-backed post-DSP optimizations (#386, #387, #388, #389, #391, #392)
+/// in parallel per function chunk (`// fn ...`) while preserving canonical output order.
 pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
-    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut chunks: Vec<Vec<String>> = Vec::new();
     let mut fn_start = 0usize;
     while fn_start < lines.len() {
         let mut fn_end = fn_start + 1;
         while fn_end < lines.len() && !lines[fn_end].starts_with("// fn ") {
             fn_end += 1;
         }
-        collapse_it_add_with_carry_cfg(&mut lines, fn_start, fn_end);
-        retarget_clobbering_spill_def_cfg(&mut lines, fn_start, fn_end);
-        demote_short_loop_cs_temps_cfg(&mut lines, fn_start, fn_end);
-        hoist_loop_r9_loads_cfg(&mut lines, fn_start, fn_end, false);
+        chunks.push(lines[fn_start..fn_end].to_vec());
         fn_start = fn_end;
     }
-    // Re-split in case loop hoisting prepended `ldr` lines before headers.
-    let mut flat: Vec<String> = Vec::with_capacity(lines.len() + 16);
-    for l in lines {
-        for sub in l.lines() {
-            if !sub.is_empty() {
-                flat.push(sub.to_string());
+
+    let flatten = |buf: Vec<String>| -> Vec<String> {
+        let mut flat = Vec::with_capacity(buf.len() + 8);
+        for l in buf {
+            for sub in l.lines() {
+                if !sub.is_empty() {
+                    flat.push(sub.to_string());
+                }
             }
         }
-    }
-    let mut fn_start = 0usize;
-    while fn_start < flat.len() {
-        let mut fn_end = fn_start + 1;
-        while fn_end < flat.len() && !flat[fn_end].starts_with("// fn ") {
-            fn_end += 1;
+        flat
+    };
+
+    let opt_chunks = aun_ir::parallel::par_map_into(chunks, |_, mut chunk| {
+        let end = chunk.len();
+        collapse_it_add_with_carry_cfg(&mut chunk, 0, end);
+        retarget_clobbering_spill_def_cfg(&mut chunk, 0, end);
+        demote_short_loop_cs_temps_cfg(&mut chunk, 0, end);
+        hoist_loop_r9_loads_cfg(&mut chunk, 0, end, false);
+
+        // Re-split in case loop hoisting prepended `ldr` lines before headers.
+        let mut flat = flatten(chunk);
+        let end = flat.len();
+        optimize_fn_chunk(&mut flat, 0, end);
+
+        // #503: earlier rewrites may pack several lines (e.g. hoisted loads + a label) into one
+        // entry; re-split so loop rotation sees every label and header instruction.
+        let mut flat = flatten(flat);
+        let end = flat.len();
+        rotate_r9_bound_loops_cfg(&mut flat, 0, end);
+
+        // #519: after rotation the guard no longer occupies scratch registers
+        // inside the loop. Recompute liveness before allocating invariant loads.
+        let mut flat = flatten(flat);
+        let end = flat.len();
+        if flat.iter().any(|l| l.trim().starts_with("smlawb ")) {
+            demote_short_loop_cs_temps_cfg(&mut flat, 0, end);
+            hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
+        } else if flat.iter().any(|l| l.contains("[r9,")) {
+            hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
         }
-        optimize_fn_chunk(&mut flat, fn_start, fn_end);
-        fn_start = fn_end;
-    }
-    // #503: earlier rewrites may pack several lines (e.g. hoisted loads + a label) into one
-    // entry; re-split so loop rotation sees every label and header instruction.
-    let mut flat: Vec<String> = flat
-        .iter()
-        .flat_map(|l| l.lines().map(str::to_string).collect::<Vec<_>>())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let mut fn_start = 0usize;
-    while fn_start < flat.len() {
-        let mut fn_end = fn_start + 1;
-        while fn_end < flat.len() && !flat[fn_end].starts_with("// fn ") {
-            fn_end += 1;
-        }
-        rotate_r9_bound_loops_cfg(&mut flat, fn_start, fn_end);
-        fn_start = fn_end;
-    }
-    // #519: after rotation the guard no longer occupies scratch registers
-    // inside the loop. Recompute liveness before allocating invariant loads.
-    let mut flat: Vec<String> = flat
-        .iter()
-        .flat_map(|l| l.lines())
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut start = 0;
-    while start < flat.len() {
-        let mut end = start + 1;
-        while end < flat.len() && !flat[end].starts_with("// fn ") {
-            end += 1;
-        }
-        if flat[start..end]
-            .iter()
-            .any(|l| l.trim().starts_with("smlawb "))
-        {
-            demote_short_loop_cs_temps_cfg(&mut flat, start, end);
-            hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
-        } else if flat[start..end].iter().any(|l| l.contains("[r9,")) {
-            hoist_loop_r9_loads_cfg(&mut flat, start, end, true);
-        }
-        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, start, end);
-        start = end;
-    }
+        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, 0, end);
+        flatten(flat)
+    });
+
     let mut out = String::with_capacity(asm.len());
-    for l in flat {
-        for sub in l.lines() {
-            if !sub.is_empty() {
-                out.push_str(sub);
-                out.push('\n');
-            }
+    for chunk in opt_chunks {
+        for l in chunk {
+            out.push_str(&l);
+            out.push('\n');
         }
     }
     out
