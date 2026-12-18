@@ -1865,7 +1865,78 @@ pub fn align_hot_loop_headers(
                     encode_inst(m, &ops, 0, &empty_syms, false, false)
                         .is_ok_and(|bytes| bytes.len() >= 4)
                 });
-                if is_32bit_code {
+                // #747: Skip `.balign 4` before tiny volatile spin-wait poll loops
+                // (e.g. `ldr.w ip, [r4]; tst.w ip, #256; bne loop`): aligning an idle
+                // hardware-polling loop yields zero speedup while adding a +1 clock NOP
+                // on every non-spinning fall-through entry.
+                let is_tiny_poll_spin_loop = {
+                    let mut inst_count = 0usize;
+                    let mut has_load = false;
+                    let mut only_poll_ops = true;
+                    for raw_l in &lines[(lbl_idx + 1)..=idx] {
+                        let s = strip_comment(raw_l).trim();
+                        if s.is_empty() || s.ends_with(':') || s.starts_with('.') {
+                            continue;
+                        }
+                        inst_count += 1;
+                        if inst_count > 4 {
+                            only_poll_ops = false;
+                            break;
+                        }
+                        let m = s
+                            .split(|c: char| c.is_ascii_whitespace())
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let base = m
+                            .strip_suffix(".n")
+                            .or_else(|| m.strip_suffix(".w"))
+                            .unwrap_or(&m);
+                        if matches!(
+                            base,
+                            "ldr"
+                                | "ldrb"
+                                | "ldrh"
+                                | "ldrsb"
+                                | "ldrsh"
+                                | "ldrex"
+                                | "ldrexb"
+                                | "ldrexh"
+                        ) {
+                            has_load = true;
+                        } else if matches!(
+                            base,
+                            "tst"
+                                | "cmp"
+                                | "cmn"
+                                | "teq"
+                                | "and"
+                                | "ands"
+                                | "bic"
+                                | "bics"
+                                | "lsr"
+                                | "lsrs"
+                                | "lsl"
+                                | "lsls"
+                                | "uxtb"
+                                | "uxth"
+                                | "mov"
+                                | "movs"
+                                | "dmb"
+                                | "dsb"
+                                | "isb"
+                                | "nop"
+                        ) || is_thumb_branch_mnemonic(&m).is_some()
+                        {
+                            // Allowed pure poll / test / branch instruction.
+                        } else {
+                            only_poll_ops = false;
+                            break;
+                        }
+                    }
+                    has_load && only_poll_ops && inst_count <= 4
+                };
+                if is_32bit_code && !is_tiny_poll_spin_loop {
                     // #744: If duplicate alias labels share this PC (e.g. `__bb1:` followed by
                     // `__bb2:`), hoist `.balign 4` before the FIRST label in the contiguous run
                     // so no NOP splits the alias labels and every alias is 4-byte aligned.
@@ -2177,8 +2248,8 @@ __core__cold_helper_99__bb1:
 __rp2350b_fc_bus__core1_bus_loop_202:
     movs r0, #0
 __rp2350b_fc_bus__core1_bus_loop_202__bb1:
-    ldr.w r12, [r4]
-    tst.w r12, #256
+    add.w r0, r0, #1
+    cmp r0, #16
     bne __rp2350b_fc_bus__core1_bus_loop_202__bb1
 __rp2350b_fc_bus__core1_bus_loop_202__bb2:
     ldr r6, [r4, #28]
@@ -2188,8 +2259,8 @@ __rp2350b_fc_bus__core1_bus_loop_202__bb3:
     bne __rp2350b_fc_bus__core1_bus_loop_202__bb3
     b __rp2350b_fc_bus__core1_bus_loop_202__bb2
 __rp2350b_fc_bus__core1_bus_loop_202__bb4:
-    ldr.w r12, [r4]
-    tst.w r12, #256
+    add.w r1, r1, #1
+    cmp r1, #16
     bne __rp2350b_fc_bus__core1_bus_loop_202__bb4
 __rp2350b_fc_bus__core1_bus_loop_202__bb5:
     ldr.w r6, [r4, #28]
@@ -2223,6 +2294,30 @@ __rp2350b_fc_bus__core1_bus_loop_202__bb5:
         assert_eq!(
             out.symbols["__rp2350b_fc_bus__core1_bus_loop_202__bb1"] % 4,
             0
+        );
+    }
+
+    #[test]
+    fn issue747_skips_balign4_before_volatile_spin_wait_poll_loop() {
+        let src = r#".org 0x200818c0
+__rp2350b_fc_bus__core1_bus_loop_203:
+    cmp r6, #0
+    bne __rp2350b_fc_bus__core1_bus_loop_203__bb9
+__rp2350b_fc_bus__core1_bus_loop_203__bb1:
+    ldr.w r12, [r4]
+    tst.w r12, #256
+    bne __rp2350b_fc_bus__core1_bus_loop_203__bb1
+__rp2350b_fc_bus__core1_bus_loop_203__bb9:
+    bx lr
+"#;
+        let speed_fns: std::collections::HashSet<String> =
+            ["__rp2350b_fc_bus__core1_bus_loop_203".to_string()]
+                .into_iter()
+                .collect();
+        let aligned = align_hot_loop_headers(src, &speed_fns, &speed_fns);
+        assert!(
+            !aligned.contains(".balign 4"),
+            "issue #747: tiny volatile spin-wait poll loop must not get .balign 4 NOP:\n{aligned}"
         );
     }
 }
