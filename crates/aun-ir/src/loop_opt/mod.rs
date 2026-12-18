@@ -8,6 +8,7 @@ mod iv_reduce;
 mod iv_shift;
 mod local_ssa;
 mod mem_coalesce;
+mod nonzero_guard;
 mod osr_byte_copy;
 mod reassoc_shift;
 mod sink_schedule;
@@ -26,6 +27,7 @@ pub use iv_reduce::*;
 pub use iv_shift::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
+pub use nonzero_guard::is_slot_proven_nonzero_at;
 pub use osr_byte_copy::*;
 pub use reassoc_shift::*;
 pub use sink_schedule::*;
@@ -241,6 +243,7 @@ pub fn optimize_mir_loops_with_policy(
             narrow_u16_countup_ivs(func);
             narrow_live_u8_ranged_u16_ivs(func);
         }
+        nonzero_guard::fold_dominated_nonzero_guards(func);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
             schedule_loads_near_use_with_context(func, structs, machines, globals, externs);

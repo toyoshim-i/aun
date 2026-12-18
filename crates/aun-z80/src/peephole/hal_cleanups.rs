@@ -251,7 +251,26 @@ fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
             }
         }
         let mut delete: HashSet<usize> = HashSet::new();
-        if is_call_free_local_fn(&kinds, start, end, &label_pos) {
+        let fn_has_unsafe_barrier = (start..end).any(|idx| {
+            lines[idx].is_barrier()
+                || lines[idx].inline_asm
+                || matches!(
+                    &kinds[idx],
+                    RuleKind::Directive
+                        | RuleKind::Inst {
+                            inst: LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn,
+                            ..
+                        }
+                )
+                || matches!(
+                    &kinds[idx],
+                    RuleKind::Inst {
+                        inst: LirInst::Jp { target, .. } | LirInst::Jr { target, .. },
+                        ..
+                    } if !label_pos.contains_key(target.as_str())
+                )
+        });
+        if !fn_has_unsafe_barrier {
             for reg in [Reg16::IX, Reg16::IY] {
                 let mask = RegSet::r16(reg);
                 let mut pushes = Vec::new();
@@ -270,6 +289,18 @@ fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
                                 pushes.push(idx);
                             } else if *inst == LirInst::Pop(reg) {
                                 pops.push(idx);
+                            } else if let LirInst::Call { target, .. } = inst {
+                                let preserved = super::hal_cleanups_ext::module_callee_preserves_reg(
+                                    target.as_str(),
+                                    reg,
+                                )
+                                    || super::index_copy::known_runtime_call_abi(target.as_str())
+                                        .is_some_and(|(u, c)| !(u | c).intersects(mask));
+                                if !preserved {
+                                    other_use = true;
+                                    break;
+                                }
+                                seen_branch_or_label = true;
                             } else {
                                 let eff = inst.effects();
                                 if eff.reads.intersects(mask) || eff.writes.intersects(mask) {

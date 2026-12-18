@@ -629,24 +629,31 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     } else {
         d_slot
     };
+    let count_proven_nonzero =
+        aun_ir::loop_opt::is_slot_proven_nonzero_at(f, &cfg, pre_id, eff_count_slot);
     let zero_exit_target = if d_live_after {
         zero_count_bb
     } else {
         out_exit
     };
     let loop_exit_target = if d_live_after { unbias_bb } else { out_exit };
+    let pre_target = if count_proven_nonzero {
+        pre_bias_bb
+    } else {
+        pre_count_bb
+    };
 
-    // 1. Redirect `pre -> outer_hdr` to `pre -> pre_count_bb`.
+    // 1. Redirect `pre -> outer_hdr` to `pre -> pre_target`.
     match &mut f.blocks[pre_idx].term {
-        Terminator::Goto(t) if *t == outer_hdr => *t = pre_count_bb,
+        Terminator::Goto(t) if *t == outer_hdr => *t = pre_target,
         Terminator::Branch {
             then_bb, else_bb, ..
         } => {
             if *then_bb == outer_hdr {
-                *then_bb = pre_count_bb;
+                *then_bb = pre_target;
             }
             if *else_bb == outer_hdr {
-                *else_bb = pre_count_bb;
+                *else_bb = pre_target;
             }
         }
         _ => return false,
@@ -923,11 +930,13 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     if let Some(unbias_block) = extra_iter.next() {
         f.blocks.insert(outer_hdr_idx + 1, unbias_block);
     }
-    if let Some(zero_count_block) = extra_iter.next() {
+    if !count_proven_nonzero && let Some(zero_count_block) = extra_iter.next() {
         f.blocks.push(zero_count_block);
     }
     f.blocks.insert(outer_hdr_idx, pre_bias_block);
-    f.blocks.insert(outer_hdr_idx, pre_count_block);
+    if !count_proven_nonzero {
+        f.blocks.insert(outer_hdr_idx, pre_count_block);
+    }
     let mut drop_ids: HashSet<BlockId> = [copy.body, copy.exit].into_iter().collect();
     if extra_hdr_opt.is_some() {
         drop_ids.insert(copy.guard);

@@ -891,3 +891,140 @@ pub fn main() {
     assert_eq!(zero_w[80], 0x20);
     assert_eq!(zero_w[320], 0xFF);
 }
+
+#[test]
+fn issue733_early_nonzero_return_drops_inner_zero_guards_and_dead_ix_iy() {
+    // 1. Plain RAM vshift repro from #733
+    let src = r#"
+static mut BUF: [u8; 4096] = [0u8; 4096];
+
+#[inline(never)]
+fn base(col: u8, y: u8) -> u16 {
+    (y as u16) *% 80u16 +% (col as u16)
+}
+
+#[inline(never)]
+pub fn vshift(col: u8, y: u8, w: u8, h: u8, dir: i8) {
+    if w == 0u8 || h == 0u8 {
+        return;
+    }
+    let y0: u8 = if dir < 0i8 { y } else { y +% h -% 1u8 };
+    let mut d: u16 = base(col, y0);
+    let stride: u16 = if dir < 0i8 { 80u16 } else { 0u16 -% 80u16 };
+    let n: u16 = w as u16;
+    for _r in 1u8..h {
+        let s: u16 = d +% stride;
+        for i in 0u16..n {
+            BUF[d +% i] = BUF[s +% i];
+        }
+        d = s;
+    }
+    for i in 0u16..n {
+        BUF[d +% i] = 0xFFu8;
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    vshift(io_in(1u8), io_in(2u8), io_in(3u8), io_in(4u8), io_in(5u8) as i8);
+}
+"#;
+    let mut p = aun_front::compile_str(0, src).unwrap();
+    p.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let asm = &out.asm_listing;
+    let vshift_asm = asm
+        .split("vshift:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !vshift_asm.contains("push ix") && !vshift_asm.contains("push iy"),
+        "issue #733: vshift must not emit unused push ix/iy:\n{vshift_asm}"
+    );
+    // Only the two entry guards (`w == 0`, `h == 0`) should remain; both inner-loop
+    // zero-trip guards (`or a; jr z`) must be folded away using the dominating early return.
+    let or_jr_z_count = vshift_asm.matches("or a\n    jr z,").count();
+    assert_eq!(
+        or_jr_z_count, 2,
+        "issue #733: inner loops must reuse dominating w != 0 guard (got {or_jr_z_count}):\n{vshift_asm}"
+    );
+
+    // 2. Volatile ALU variant with dominating `if w == 0 || h == 0 { return; }` must skip
+    // emitting the duplicate `zero_count_bb` row loop.
+    let alu_src = r#"
+#[export_name = "_g_level"]
+static mut G_LEVEL: u8 = 0u8;
+
+target demo : z80 {
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0xF1, _g_level); }
+            VramAlu => { io_out(0xF1, 0x80); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable  => asm!("ei");
+    }
+}
+
+#[space(VramAlu)] volatile static mut GA: [u8; 16000] @ 0xC000;
+static mut G_D0: u16 = 0u16;
+static mut G_W: u8 = 0u8;
+static mut G_H: u8 = 0u8;
+static mut G_UP: u8 = 0u8;
+
+#[inline(never)]
+pub fn copy_rows_nz(d0: u16, w: u8, h: u8, up: bool) {
+    if w == 0u8 || h == 0u8 {
+        return;
+    }
+    let stride: u16 = if up { 80u16 } else { 0u16 -% 80u16 };
+    let mut d: u16 = d0;
+    with bank(VramAlu) {
+        for _r in 1u8..h {
+            let s: u16 = d +% stride;
+            let n: u16 = w as u16;
+            for i in 0u16..n {
+                GA[d +% i] = GA[s +% i];
+            }
+            d = s;
+        }
+        GA[d] = 0xFFu8;
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    copy_rows_nz(G_D0, G_W, G_H, G_UP != 0u8);
+}
+"#;
+    let p_alu = aun_front::compile_str(0, alu_src).unwrap();
+    let out_alu = aun_z80::compile_z80_with_options(
+        &p_alu,
+        &[],
+        CompileOptions {
+            ram_base: 0x6000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let alu_body = out_alu
+        .asm_listing
+        .split("copy_rows_nz:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:")
+        .next()
+        .unwrap();
+    assert!(
+        alu_body.contains("ldir") && alu_body.matches("djnz ").count() == 1,
+        "issue #733: dominating w != 0 must eliminate duplicate zero_count_bb row loop:\n{alu_body}"
+    );
+}

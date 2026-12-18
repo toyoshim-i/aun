@@ -1,0 +1,554 @@
+//! Dominating nonzero-guard propagation (`#733`).
+//!
+//! Loop rotation (`rotate_counted_loops`) and countdown conversion insert fresh
+//! pre-loop zero-trip guards (`if n == 0 { goto exit }`) after VRP has already
+//! run. When an earlier dominating check (e.g. `if w == 0 || h == 0 { return; }`)
+//! already proved the underlying immutable slot non-zero — including across
+//! single-assignment widening/narrowing copies like `let n: u16 = w as u16` —
+//! this pass folds the redundant zero-trip guards away and exposes
+//! [`is_slot_proven_nonzero_at`] for backend loop passes such as `nested_ldir`.
+
+use crate::cfg::Cfg;
+use crate::*;
+use std::collections::{HashMap, HashSet};
+
+/// Traces `slot` backwards through single-def immutable copies / integer casts
+/// (`slot = LoadLocal(src)` or `slot = Cast(LoadLocal(src))`) and returns all
+/// equivalent ancestor slots (including `slot` itself) whose non-zero-ness
+/// implies `slot != 0`.
+///
+/// A cast `from_ty -> to_ty` preserves non-zero-ness when `to_ty` is at least
+/// as wide as `from_ty` (widening / same-width cast), OR when `slot` is a
+/// narrowing of a value that itself was widened from `to_ty` (e.g. `u8 -> u16 -> u8`).
+fn collect_nonzero_equivalent_slots(func: &IrFunction, start_slot: SlotId) -> Vec<SlotId> {
+    let escaped = func.escaped_locals();
+    // Count writes per slot across the function.
+    let mut store_sites: HashMap<SlotId, Vec<(usize, usize, ValueId)>> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::StoreLocal { slot, val, .. } = inst {
+                store_sites.entry(*slot).or_default().push((bi, ii, *val));
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start_slot;
+    loop {
+        if !visited.insert(cur) {
+            break;
+        }
+        let is_param = (cur as usize) < func.param_count;
+        let writes = store_sites.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+        let immutable_after_def = !escaped.get(cur as usize).copied().unwrap_or(true)
+            && if is_param {
+                writes.is_empty()
+            } else {
+                writes.len() == 1
+            };
+        if immutable_after_def {
+            result.push(cur);
+        }
+        // Only follow a single-def non-parameter slot back to its source slot.
+        if is_param || writes.len() != 1 || escaped.get(cur as usize).copied().unwrap_or(true) {
+            break;
+        }
+        let (bi, ii, val) = writes[0];
+        let bb = &func.blocks[bi];
+        let Some(next_slot) = resolve_nonzero_preserving_source(func, bb, ii, val) else {
+            break;
+        };
+        cur = next_slot;
+    }
+    result
+}
+
+/// If `val` in `bb.insts[..limit]` is `LoadLocal(src)` or a non-zero-preserving
+/// `Cast(LoadLocal(src))`, returns `Some(src)`.
+///
+/// Widening / same-width integer casts always preserve non-zero-ness. Narrowing
+/// casts (e.g. `u16 -> u8` introduced by `narrow_u16_countup_ivs`) also preserve
+/// non-zero-ness when the input was itself widened from a type no wider than `to_ty`
+/// (either in the same block or via a single-def immutable slot like `let n: u16 = w as u16`).
+fn resolve_nonzero_preserving_source(
+    func: &IrFunction,
+    bb: &BasicBlock,
+    limit: usize,
+    val: ValueId,
+) -> Option<SlotId> {
+    let mut cur_val = val;
+    let mut cur_limit = limit;
+    let mut depth = 0usize;
+    while depth < 6 {
+        depth += 1;
+        let (def_idx, def) = bb.insts[..cur_limit]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, i)| i.dst() == Some(cur_val))?;
+        match def {
+            IrInst::LoadLocal { slot, .. } => {
+                // If this slot was just assigned in the same block (e.g. a countdown
+                // counter initialized from an immutable `w` or `n = w as u16` right
+                // before the zero-trip guard), forward through that store.
+                if let Some((st_idx, IrInst::StoreLocal { val: st_val, .. })) =
+                    bb.insts[..def_idx].iter().enumerate().rev().find(
+                        |(_, i)| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == *slot),
+                    )
+                {
+                    cur_val = *st_val;
+                    cur_limit = st_idx;
+                    continue;
+                }
+                return Some(*slot);
+            }
+            IrInst::Cast {
+                val: inner,
+                from_ty,
+                to_ty,
+                ..
+            } => {
+                if let (IrType::Int(f_int), IrType::Int(t_int)) = (from_ty, to_ty) {
+                    if t_int.byte_size() >= f_int.byte_size() {
+                        cur_val = *inner;
+                        cur_limit = def_idx;
+                        continue;
+                    }
+                    // Narrowing cast (e.g. u16 -> u8): check if `inner` was widened from
+                    // a type <= `t_int` in the same block or via a single-def slot.
+                    if let Some((in_idx, inner_def)) = bb.insts[..def_idx]
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, i)| i.dst() == Some(*inner))
+                    {
+                        match inner_def {
+                            IrInst::Cast {
+                                val: orig,
+                                from_ty: IrType::Int(o_int),
+                                ..
+                            } if o_int.byte_size() <= t_int.byte_size() => {
+                                cur_val = *orig;
+                                cur_limit = in_idx;
+                                continue;
+                            }
+                            IrInst::LoadLocal { slot: mid_slot, .. } => {
+                                if let Some(orig_slot) =
+                                    slot_widened_from_at_most(func, *mid_slot, t_int.byte_size())
+                                {
+                                    return Some(orig_slot);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `Some(orig_slot)` if `mid_slot` is a non-escaped single-def local whose
+/// sole assignment is a widening `Cast(LoadLocal(orig_slot), o_int -> _)` with
+/// `o_int.byte_size() <= max_bytes`.
+fn slot_widened_from_at_most(
+    func: &IrFunction,
+    mid_slot: SlotId,
+    max_bytes: u16,
+) -> Option<SlotId> {
+    if (mid_slot as usize) < func.param_count {
+        return None;
+    }
+    let escaped = func.escaped_locals();
+    if escaped.get(mid_slot as usize).copied().unwrap_or(true) {
+        return None;
+    }
+    let mut def_site: Option<(usize, usize, ValueId)> = None;
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if let IrInst::StoreLocal { slot, val, .. } = inst
+                && *slot == mid_slot
+            {
+                if def_site.is_some() {
+                    return None;
+                }
+                def_site = Some((bi, ii, *val));
+            }
+        }
+    }
+    let (bi, ii, val) = def_site?;
+    let b = &func.blocks[bi];
+    let def = b.insts[..ii].iter().rev().find(|i| i.dst() == Some(val))?;
+    if let IrInst::Cast {
+        val: inner,
+        from_ty: IrType::Int(o_int),
+        ..
+    } = def
+        && o_int.byte_size() <= max_bytes
+        && let Some(IrInst::LoadLocal { slot: orig, .. }) =
+            b.insts[..ii].iter().rev().find(|i| i.dst() == Some(*inner))
+    {
+        return Some(*orig);
+    }
+    None
+}
+
+/// Matches a zero-test condition `cond` in `bb`:
+/// returns `Some((slot, true_means_nonzero))` when `cond` is a comparison of
+/// an integer `LoadLocal(slot)` (optionally widened) against constant `0`.
+fn match_zero_cmp_in_bb(
+    func: &IrFunction,
+    bb: &BasicBlock,
+    cond: ValueId,
+) -> Option<(SlotId, bool)> {
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut slot_consts: HashMap<SlotId, i64> = HashMap::new();
+    let mut cmp_idx = None;
+    let mut cmp_info = None;
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        match inst {
+            IrInst::ConstInt { dst, val, .. } => {
+                consts.insert(*dst, *val);
+            }
+            IrInst::StoreLocal { slot, val, .. } => {
+                if let Some(&c) = consts.get(val) {
+                    slot_consts.insert(*slot, c);
+                } else {
+                    slot_consts.remove(slot);
+                }
+            }
+            IrInst::LoadLocal { dst, slot, .. } => {
+                if let Some(&c) = slot_consts.get(slot) {
+                    consts.insert(*dst, c);
+                }
+            }
+            IrInst::Cast { dst, val, .. } => {
+                if let Some(&c) = consts.get(val) {
+                    consts.insert(*dst, c);
+                }
+            }
+            IrInst::BinOp {
+                dst, op, lhs, rhs, ..
+            } if *dst == cond => {
+                cmp_idx = Some(ii);
+                cmp_info = Some((*op, *lhs, *rhs));
+            }
+            _ => {}
+        }
+    }
+    let (ii, (op, lhs, rhs)) = (cmp_idx?, cmp_info?);
+    let (val_op, true_means_nonzero, needs_unsigned) = if consts.get(&rhs) == Some(&0) {
+        match op {
+            IrBinOp::Ne => (lhs, true, false),
+            IrBinOp::Eq => (lhs, false, false),
+            IrBinOp::Gt => (lhs, true, true),
+            IrBinOp::Le => (lhs, false, true),
+            _ => return None,
+        }
+    } else if consts.get(&lhs) == Some(&0) {
+        match op {
+            IrBinOp::Ne => (rhs, true, false),
+            IrBinOp::Eq => (rhs, false, false),
+            IrBinOp::Lt => (rhs, true, true),
+            IrBinOp::Ge => (rhs, false, true),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let slot = resolve_nonzero_preserving_source(func, bb, ii, val_op)?;
+    if needs_unsigned {
+        let is_unsigned = matches!(
+            func.locals.get(slot as usize).map(|l| &l.ty),
+            Some(IrType::Int(i)) if !i.is_signed()
+        );
+        if !is_unsigned {
+            return None;
+        }
+    }
+    Some((slot, true_means_nonzero))
+}
+
+/// Returns `true` if `slot` is provably non-zero upon entering `target_bb`
+/// because a strictly dominating conditional branch already filtered out `0`
+/// on `slot` (or on an immutable source slot from which `slot` was copied/widened).
+pub fn is_slot_proven_nonzero_at(
+    func: &IrFunction,
+    cfg: &Cfg,
+    target_bb: BlockId,
+    slot: SlotId,
+) -> bool {
+    let equiv_slots = collect_nonzero_equivalent_slots(func, slot);
+    if equiv_slots.is_empty() {
+        return false;
+    }
+    let equiv_set: HashSet<SlotId> = equiv_slots.into_iter().collect();
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // Walk strict dominators of `target_bb`.
+    let mut cur = target_bb;
+    let mut seen = HashSet::new();
+    while let Some(dom) = cfg.idom(cur) {
+        if dom == cur || !seen.insert(dom) {
+            break;
+        }
+        if let Some(&dom_idx) = id_to_idx.get(&dom) {
+            let dom_bb = &func.blocks[dom_idx];
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = dom_bb.term
+                && let Some((tested_slot, true_means_nonzero)) =
+                    match_zero_cmp_in_bb(func, dom_bb, cond)
+                && equiv_set.contains(&tested_slot)
+            {
+                let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
+                let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
+                if nonzero_edge != zero_edge
+                    && cfg.dominates(nonzero_edge, target_bb)
+                    && cfg.preds(nonzero_edge) == [dom]
+                {
+                    return true;
+                }
+            }
+        }
+        cur = dom;
+    }
+    false
+}
+
+/// Folds `Branch` terminators that test `slot == 0` / `slot != 0` / `0 < slot`
+/// when a dominating branch already proved `slot` (or its immutable source) non-zero.
+pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut updates: Vec<(usize, BlockId)> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+            && let Some((mut slot, true_means_nonzero)) = match_zero_cmp_in_bb(func, bb, cond)
+        {
+            // If `bb` has a sole predecessor `pred` that initialized `slot` right before
+            // jumping to `bb` (e.g. a rotated loop preheader storing `cnt = w` then
+            // `goto guard_bb`), forward `slot` through that store.
+            let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot);
+            if !proven
+                && let [pred_id] = cfg.preds(bb.id)
+                && let Some(&pred_idx) = id_to_idx.get(pred_id)
+            {
+                let pred_bb = &func.blocks[pred_idx];
+                if let Some((st_idx, IrInst::StoreLocal { val: st_val, .. })) =
+                    pred_bb.insts.iter().enumerate().rev().find(
+                        |(_, i)| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot),
+                    )
+                    && let Some(src_slot) =
+                        resolve_nonzero_preserving_source(func, pred_bb, st_idx, *st_val)
+                {
+                    slot = src_slot;
+                    proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot);
+                }
+            }
+            if proven {
+                let target = if true_means_nonzero { then_bb } else { else_bb };
+                // Preserve the zero-trip guard block for self-looping volatile copy
+                // bodies so `lower_volatile_copies` + `optimize_nested_ldir_row_loop`
+                // can match the `guard -> body -> exit` pattern and then elide the
+                // guard itself via `is_slot_proven_nonzero_at`.
+                let target_is_volatile_loop = id_to_idx.get(&target).is_some_and(|&ti| {
+                    let tb = &func.blocks[ti];
+                    matches!(tb.term, Terminator::Branch { then_bb: loop_t, .. } if loop_t == tb.id)
+                        && tb
+                            .insts
+                            .iter()
+                            .any(|i| matches!(i, IrInst::LoadPtr { volatile: true, .. }))
+                });
+                if !target_is_volatile_loop {
+                    updates.push((bi, target));
+                }
+            }
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    for (bi, target) in updates {
+        func.blocks[bi].term = Terminator::Goto(target);
+    }
+    crate::opt::simplify_cfg(func);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_zero_trip_guard_dominated_by_early_return() {
+        // bb0: if w == 0 { goto bb1 } else { goto bb2 }
+        // bb1: return
+        // bb2: n = w as u16; if (n as u8) != 0 { goto bb3 } else { goto bb4 }
+        // bb3: return
+        // bb4: return
+        let mut f = IrFunction {
+            id: 0,
+            name: "f".to_string(),
+            is_pub: true,
+            inline_hint: InlineHint::default(),
+            is_hot: false,
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "w".to_string(),
+                    ty: IrType::Int(IntType::U8),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "n".to_string(),
+                    ty: IrType::Int(IntType::U16),
+                    mutable: false,
+                },
+            ],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: IrType::Int(IntType::U8),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Bool,
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 3,
+                            slot: 0,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::Cast {
+                            dst: 4,
+                            val: 3,
+                            from_ty: IrType::Int(IntType::U8),
+                            to_ty: IrType::Int(IntType::U16),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 4,
+                            ty: IrType::Int(IntType::U16),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 5,
+                            slot: 1,
+                            ty: IrType::Int(IntType::U16),
+                        },
+                        IrInst::Cast {
+                            dst: 6,
+                            val: 5,
+                            from_ty: IrType::Int(IntType::U16),
+                            to_ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::ConstInt {
+                            dst: 7,
+                            ty: IrType::Int(IntType::U8),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Bool,
+                            lhs: 6,
+                            rhs: 7,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 8,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 9,
+        };
+        assert!(fold_dominated_nonzero_guards(&mut f));
+        assert!(matches!(
+            f.blocks.iter().find(|b| b.id == 2).map(|b| &b.term),
+            Some(Terminator::Goto(3)) | Some(Terminator::Return(None))
+        ));
+    }
+}
