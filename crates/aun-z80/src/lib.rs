@@ -21,6 +21,7 @@ pub mod uchiguri;
 pub mod wcet;
 
 pub mod pipeline;
+mod pipeline_overlay;
 
 #[cfg(test)]
 mod tests;

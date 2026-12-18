@@ -267,46 +267,9 @@ pub fn collect_sdasz80_layout_equates(
     ))
 }
 
+use crate::pipeline_overlay;
 use crate::validate_fixed32_arithmetic;
 use mem_report::overlay_overflow_message;
-
-fn overlay_protected_smc_syms(
-    program: &IrProgram,
-    machine_id: u32,
-    state_id: u8,
-    stream: &lir::LirEmission,
-) -> HashSet<String> {
-    let mut protected = HashSet::new();
-    let Some(mdef) = program.machines.get(machine_id as usize) else {
-        return protected;
-    };
-    if !mdef.smc {
-        return protected;
-    }
-    let tbl_lbl = format!("{}_smc_tbl_s{}", mdef.name, state_id);
-    let blob_owns_table = stream
-        .lines()
-        .iter()
-        .any(|l| matches!(&l.item, lir::LirItem::Label(lbl) if lbl == &tbl_lbl));
-    if !blob_owns_table || state_id == mdef.initial_state {
-        if let Some(st) = mdef.states.get(state_id as usize) {
-            for &fid in st.methods.values().chain(st.on_exit.iter()) {
-                if let Some(f) = program.functions.get(fid as usize) {
-                    protected.insert(analysis::z80_sym(&f.name));
-                }
-            }
-        }
-        for ((mid, _), st_map) in &program.naked_state_methods {
-            if *mid == mdef.id
-                && let Some(&eid) = st_map.get(&state_id)
-                && let Some(ef) = program.externs.get(eid as usize)
-            {
-                protected.insert(analysis::z80_sym(&ef.name));
-            }
-        }
-    }
-    protected
-}
 
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
 pub fn compile_z80_sdasz80(
@@ -1255,6 +1218,21 @@ fn link_overlays(
             syms
         };
 
+        let remat_info = analysis.remat_info(program, layout);
+        let ovl_compile_env = pipeline_overlay::OverlayCompileEnv {
+            program,
+            analysis,
+            layout,
+            opts,
+            fn_private_ranges,
+            fn_sb_ranges,
+            no_bc_fns,
+            forbidden_calls,
+            external_asms,
+            implicit_global_externs,
+            remat_info: &remat_info,
+        };
+
         let probe_blob = |cur_plan: &overlay::OverlayPlan,
                           bi: usize,
                           origin: u16,
@@ -1307,86 +1285,20 @@ fn link_overlays(
                     }
                 }
             }
-            let _t_probe = aun_ir::timings::phase_detail("z80::probe_blob", || {
-                format!("blob#{} {}", blob.blob_id, blob.space_name)
-            });
-            let raw_ovl = codegen::emit_overlay_blob_z80_lir(
-                program,
-                analysis,
-                layout,
-                opts.clone(),
+            let compiled = pipeline_overlay::compile_overlay_blob(
+                &ovl_compile_env,
                 cur_plan,
                 blob,
                 origin,
                 &vis,
+                &effective_fn_alias,
+                "z80::probe_blob",
+                false,
             )?;
-            let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
-                raw_ovl,
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                Some(&analysis.remat_info(program, layout)),
-                program.opt_goal == aun_ir::OptGoal::Size,
-            );
-            let ovl_protected =
-                overlay_protected_smc_syms(program, blob.machine_id, blob.state_id, &ovl_opt_asm);
-            let ovl_opt_asm =
-                peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
-            let ovl_opt_asm =
-                peephole::fold_identical_isr_clones(ovl_opt_asm, program, layout, &ovl_protected);
-            let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
-            let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
-            let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
-            jumptable::compress_jump_tables_with_annots(
-                program,
-                &mut ovl_lir_items,
-                &jtbl_prefix,
-                reuse_dispatch,
-                Some(&mut ovl_lir_annots),
-            );
-            let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-            outliner::outline_lir_for_program(
-                program,
-                &mut ovl_lir_items,
-                forbidden_calls,
-                &out_prefix,
-                Some(&mut ovl_lir_annots),
-            );
-            superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
-            lir::relax_jp_to_jr(&mut ovl_lir_items);
-            let mut ovl_fn_aliases: HashMap<String, String> = HashMap::new();
-            for &fid in &blob.fn_ids {
-                let f = &program.functions[fid];
-                if !f.is_test
-                    && !f.blocks.is_empty()
-                    && let Some(alias) = effective_fn_alias(f)
-                {
-                    ovl_fn_aliases.insert(analysis::z80_sym(&f.name), alias);
-                }
-            }
-            let ovl_aliased_items = if ovl_fn_aliases.is_empty() {
-                ovl_lir_items
-            } else {
-                let mut out = Vec::with_capacity(ovl_lir_items.len() + ovl_fn_aliases.len());
-                for item in ovl_lir_items {
-                    if let lir::LirItem::Label(ref lbl) = item
-                        && let Some(alias) = ovl_fn_aliases.get(lbl)
-                    {
-                        out.push(lir::LirItem::Label(alias.clone()));
-                    }
-                    out.push(item);
-                }
-                out
-            };
-            let mut ovl_input = asm::AssemblyInput::new();
-            ovl_input.push_items(&ovl_aliased_items);
-            let mut external_text = String::new();
-            codegen::append_overlay_naked_asms(&mut external_text, program, cur_plan, blob);
-            codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
-            ovl_input.push_external_text(&external_text);
-            let ovl_assembled =
-                asm::assemble_input(&ovl_input, origin, 0xC000, implicit_global_externs)?;
-            Ok((ovl_assembled.bytes.len(), ovl_assembled.code_symbols))
+            Ok((
+                compiled.assembled.bytes.len(),
+                compiled.assembled.code_symbols,
+            ))
         };
 
         type MultiSpaceSpillResult = (
@@ -1691,416 +1603,410 @@ fn link_overlays(
             let mut resolved_overlay_syms: HashMap<String, u16> = HashMap::new();
             let mut resolved_blob_spans: Vec<(u16, u16)> = vec![(0, 0); plan.blobs.len()];
             let mut blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
-            let mut pass_overlays = Vec::with_capacity(plan.blobs.len());
+            let mut pass_overlays_slots: Vec<Option<OverlayOutput>> = vec![None; plan.blobs.len()];
+            let mut pass_report_entries: Vec<Option<OverlayBudgetEntry>> =
+                vec![None; plan.blobs.len()];
             let mut respill_triggered = false;
 
-            for (bi, blob) in plan.blobs.iter().enumerate() {
-                let mdef = &program.machines[blob.machine_id as usize];
-                let (sp_start, sp_end) = space_bounds(&blob.space_name);
+            let waves = pipeline_overlay::partition_overlay_waves(program, plan);
+            for wave in &waves {
+                let wave_span_ref = &resolved_blob_spans;
+                let wave_blob_syms_ref = &blob_syms;
+                let wave_prev_syms_ref = &prev_blob_syms;
+                let wave_res_syms_ref = &assembled.symbols;
+                let wave_plan_ref = &*plan;
 
-                let (origin, budget_end) = if let Some((s, e)) = blob.origin_hint {
-                    (s, e)
-                } else {
-                    let anc_same_space = mdef
-                        .ancestors(blob.state_id)
-                        .into_iter()
-                        .rev()
-                        .skip(1)
-                        .flat_map(|aid| plan.blobs_for_state(blob.machine_id, aid).iter().copied())
-                        .find(|&abi| plan.blobs[abi].space_name == blob.space_name);
-                    let origin = if let Some(abi) = anc_same_space {
-                        let (ao, al) = resolved_blob_spans[abi];
-                        ao.wrapping_add(align_up_usize(al as usize, ovl_align) as u16)
-                    } else if blob.space_name == primary_space_name {
-                        res_end
-                    } else {
-                        sp_start.max(
-                            space_global_hwm_for_state(
-                                &blob.space_name,
-                                blob.machine_id,
-                                blob.state_id,
-                            )
-                            .unwrap_or(sp_start),
-                        )
-                    };
+                let group_results = aun_ir::parallel::par_map_indexed(wave, |_, state_bis| {
+                    let mut local_syms: HashMap<usize, HashMap<String, u16>> = HashMap::new();
+                    let mut out = Vec::with_capacity(state_bis.len());
+                    for &bi in state_bis {
+                        let blob = &wave_plan_ref.blobs[bi];
+                        let mdef = &program.machines[blob.machine_id as usize];
+                        let (sp_start, sp_end) = space_bounds(&blob.space_name);
 
-                    let mut budget_end = sp_end;
-                    if layout.ram_base >= origin && layout.ram_base <= sp_end {
-                        budget_end = budget_end.min(layout.ram_base.saturating_sub(1));
-                    }
-                    if let Some(target) = &program.target {
-                        for st in &target.stacks {
-                            if (st.start as u16) >= origin && (st.start as u16) <= sp_end {
-                                budget_end = budget_end.min((st.start as u16).saturating_sub(1));
-                            }
-                        }
-                        for bg in &target.bank_groups {
-                            let is_bank_of_bg = bg.banks.iter().any(|b| b.name == blob.space_name);
-                            if !is_bank_of_bg && bg.start >= origin && bg.start <= sp_end {
-                                budget_end = budget_end.min(bg.start.saturating_sub(1));
-                            }
-                        }
-                    }
-                    (origin, budget_end)
-                };
-
-                // Build visible_syms = resident_symbols U all ancestor boundary blob symbols,
-                // excluding compiler-internal LIR labels (`__aun_out_*`, `__aun_jt_*`) while
-                // preserving `__aun_jtbl_dispatch` so overlays can share a single dispatcher.
-                let mut visible_syms: HashMap<String, u16> = assembled
-                    .symbols
-                    .iter()
-                    .filter(|(k, _)| !is_internal_lir_sym(k))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect();
-                let mut inherited_names: HashSet<String> = HashSet::new();
-                for aid in mdef.ancestors(blob.state_id) {
-                    for &abi in plan.blobs_for_state(blob.machine_id, aid) {
-                        if abi == bi {
-                            continue;
-                        }
-                        let src_map = if !blob_syms[abi].is_empty() {
-                            &blob_syms[abi]
+                        let (origin, budget_end) = if let Some((s, e)) = blob.origin_hint {
+                            (s, e)
                         } else {
-                            &prev_blob_syms[abi]
-                        };
-                        if !src_map.is_empty() {
-                            for (k, &v) in src_map {
-                                if !is_internal_lir_sym(k) {
-                                    visible_syms.insert(k.clone(), v);
-                                    inherited_names.insert(k.clone());
-                                }
-                            }
-                        } else if aid == blob.state_id {
-                            // First iteration forward reference to co-resident sibling segment:
-                            // inject 0xBEEF placeholders (resolved to concrete addresses on iter >= 1).
-                            for &fid in &plan.blobs[abi].fn_ids {
-                                let f = &program.functions[fid];
-                                let sym = analysis::z80_sym(&f.name);
-                                if has_ix_entry_label(fid) {
-                                    let ix_sym = format!("{sym}__ix");
-                                    visible_syms.insert(ix_sym.clone(), 0xBEEF);
-                                    inherited_names.insert(ix_sym);
-                                }
-                                visible_syms.insert(sym.clone(), 0xBEEF);
-                                inherited_names.insert(sym);
-                                if let Some(alias) = effective_fn_alias(f) {
-                                    visible_syms.insert(alias.clone(), 0xBEEF);
-                                    inherited_names.insert(alias);
-                                }
-                            }
-                            for &gid in &plan.blobs[abi].rom_global_ids {
-                                let gname = program.globals[gid].name.clone();
-                                visible_syms.insert(gname.clone(), 0xBEEF);
-                                inherited_names.insert(gname);
-                            }
-                            for &ext_idx in &plan.blobs[abi].ext_asm_indices {
-                                for sym in collect_ext_asm_syms(ext_idx) {
-                                    visible_syms.insert(sym.clone(), 0xBEEF);
-                                    inherited_names.insert(sym);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let _t_ovl = aun_ir::timings::phase_detail("z80::overlay_blob", || {
-                    format!("blob#{} {}", bi, blob.space_name)
-                });
-                let raw_ovl = codegen::emit_overlay_blob_z80_lir(
-                    program,
-                    analysis,
-                    layout,
-                    opts.clone(),
-                    plan,
-                    blob,
-                    origin,
-                    &visible_syms,
-                )?;
-                let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
-                    raw_ovl,
-                    fn_private_ranges,
-                    fn_sb_ranges,
-                    no_bc_fns,
-                    Some(&analysis.remat_info(program, layout)),
-                    program.opt_goal == aun_ir::OptGoal::Size,
-                );
-                let ovl_protected = overlay_protected_smc_syms(
-                    program,
-                    blob.machine_id,
-                    blob.state_id,
-                    &ovl_opt_asm,
-                );
-                let ovl_opt_asm =
-                    peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
-                let ovl_opt_asm = peephole::fold_identical_isr_clones(
-                    ovl_opt_asm,
-                    program,
-                    layout,
-                    &ovl_protected,
-                );
-                let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
-                let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
-                let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
-                jumptable::compress_jump_tables_with_annots(
-                    program,
-                    &mut ovl_lir_items,
-                    &jtbl_prefix,
-                    reuse_dispatch,
-                    Some(&mut ovl_lir_annots),
-                );
-                let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-                outliner::outline_lir_for_program(
-                    program,
-                    &mut ovl_lir_items,
-                    forbidden_calls,
-                    &out_prefix,
-                    Some(&mut ovl_lir_annots),
-                );
-                superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
-                lir::relax_jp_to_jr(&mut ovl_lir_items);
-                blob_lir.insert(bi, ovl_lir_items.clone());
-
-                let mut ovl_fn_aliases: HashMap<String, String> = HashMap::new();
-                for &fid in &blob.fn_ids {
-                    let f = &program.functions[fid];
-                    if !f.is_test
-                        && !f.blocks.is_empty()
-                        && let Some(alias) = effective_fn_alias(f)
-                    {
-                        ovl_fn_aliases.insert(analysis::z80_sym(&f.name), alias);
-                    }
-                }
-                let ovl_aliased_items = if ovl_fn_aliases.is_empty() {
-                    ovl_lir_items
-                } else {
-                    let mut out = Vec::with_capacity(ovl_lir_items.len() + ovl_fn_aliases.len());
-                    for item in ovl_lir_items {
-                        if let lir::LirItem::Label(ref lbl) = item
-                            && let Some(alias) = ovl_fn_aliases.get(lbl)
-                        {
-                            out.push(lir::LirItem::Label(alias.clone()));
-                        }
-                        out.push(item);
-                    }
-                    out
-                };
-
-                let mut ovl_input = asm::AssemblyInput::new();
-                ovl_input.push_items(&ovl_aliased_items);
-                let mut external_text = String::new();
-                codegen::append_overlay_naked_asms(&mut external_text, program, plan, blob);
-                codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
-                ovl_input.push_external_text(&external_text);
-                let ovl_asm = ovl_input.listing().to_string();
-                blob_lir.insert(bi, ovl_input.generated_items().to_vec());
-                blob_inputs.insert(bi, ovl_input.clone());
-
-                let ovl_assembled =
-                    asm::assemble_input(&ovl_input, origin, 0xC000, implicit_global_externs)?;
-                let size = ovl_assembled.bytes.len();
-                let aligned_size = align_up_usize(size, ovl_align);
-                let max_ovl_size = budget_end.saturating_sub(origin) as usize + 1;
-                let is_overflow = origin > budget_end || aligned_size > max_ovl_size;
-                let ovl_all_syms = mem_report::compute_region_top_symbols(
-                    origin,
-                    size,
-                    &ovl_assembled.code_symbols,
-                    fn_sym_names,
-                    rom_sym_names,
-                    &ovl_assembled.alignment_pads,
-                    usize::MAX,
-                );
-                let ovl_top_syms: Vec<SymbolSizeEntry> =
-                    ovl_all_syms.iter().take(5).cloned().collect();
-                if is_overflow {
-                    // If this is the primary blob of a multi-space state, Resident growth (or a
-                    // probe-vs-final size delta) may have shrunk the primary window since the last
-                    // spill pass. Re-run multi-space spilling with the current Resident window
-                    // before reporting E006 (#132).
-                    if has_multi_space
-                        && spill_retries < max_spill_retries
-                        && base_plan.as_ref().is_some_and(|bp| {
-                            bp.blobs_for_state(blob.machine_id, blob.state_id).len() >= 2
-                        })
-                        && plan.primary_blob_idx(blob.machine_id, blob.state_id) == Some(bi)
-                    {
-                        let state_key = (blob.machine_id, blob.state_id);
-                        let mut next_margins = extra_margins.clone();
-                        if last_spill_res_end == Some(res_end) {
-                            let base_max_p_raw = if origin > budget_end {
-                                0
-                            } else if ovl_align <= 1 {
-                                max_ovl_size
+                            let anc_same_space = mdef
+                                .ancestors(blob.state_id)
+                                .into_iter()
+                                .rev()
+                                .skip(1)
+                                .flat_map(|aid| {
+                                    wave_plan_ref
+                                        .blobs_for_state(blob.machine_id, aid)
+                                        .iter()
+                                        .copied()
+                                })
+                                .find(|&abi| {
+                                    wave_plan_ref.blobs[abi].space_name == blob.space_name
+                                });
+                            let origin = if let Some(abi) = anc_same_space {
+                                let (ao, al) = wave_span_ref[abi];
+                                ao.wrapping_add(align_up_usize(al as usize, ovl_align) as u16)
+                            } else if blob.space_name == primary_space_name {
+                                res_end
                             } else {
-                                let a = ovl_align as usize;
-                                (max_ovl_size / a) * a
+                                sp_start.max(
+                                    space_global_hwm_for_state(
+                                        &blob.space_name,
+                                        blob.machine_id,
+                                        blob.state_id,
+                                    )
+                                    .unwrap_or(sp_start),
+                                )
                             };
-                            let probed = last_probed_primary_sizes
-                                .get(&state_key)
-                                .copied()
-                                .unwrap_or(size);
-                            let target_raw = base_max_p_raw.min(probed.saturating_sub(1));
-                            let needed_margin = base_max_p_raw.saturating_sub(target_raw).max(1);
-                            let entry = next_margins.entry(state_key).or_insert(0);
-                            *entry = (*entry).max(needed_margin);
-                        }
-                        let (new_plan, new_probed_sizes, new_skipped_notes) =
-                            run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
-                        if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
-                            *plan = new_plan;
-                            extra_margins = next_margins;
-                            last_spill_res_end = Some(res_end);
-                            last_probed_primary_sizes = new_probed_sizes;
-                            skipped_spill_notes = new_skipped_notes;
-                            has_multi_space_state =
-                                plan.state_blob_indices.values().any(|v| v.len() > 1);
-                            prev_blob_syms = vec![HashMap::new(); plan.blobs.len()];
-                            blob_lir.clear();
-                            blob_inputs.clear();
-                            overlay_report_entries.clear();
-                            spill_retries += 1;
-                            iter = 0;
-                            respill_triggered = true;
-                            break;
-                        }
-                    }
-                    let mut base_err = overlay_overflow_message(
-                        &blob.state_name,
-                        blob.slot_name.as_deref().unwrap_or(&blob.space_name),
-                        origin,
-                        (size, aligned_size, ovl_align.into()),
-                        (max_ovl_size, budget_end),
-                    );
-                    if let Some(note) = skipped_spill_notes.get(&(blob.machine_id, blob.state_id)) {
-                        base_err.push_str("\nnote: ");
-                        base_err.push_str(note);
-                    }
-                    if has_multi_space && !opts.max_pack_effort {
-                        base_err.push_str("\nnote: try rebuilding with --pack-effort=max for exhaustive multi-space packing");
-                    }
-                    if !opts.allow_budget_overflow {
-                        let res_top = mem_report::compute_region_top_symbols(
-                            assembled.origin,
-                            assembled.bytes.len(),
-                            &assembled.code_symbols,
-                            fn_sym_names,
-                            rom_sym_names,
-                            &assembled.alignment_pads,
-                            5,
-                        );
-                        let res_sizes = mem_report::compute_symbol_size_map(
-                            assembled.origin,
-                            assembled.bytes.len(),
-                            &assembled.code_symbols,
-                            fn_sym_names,
-                            rom_sym_names,
-                            &assembled.alignment_pads,
-                        );
-                        let lca_promoted =
-                            mem_report::build_lca_promoted_resident(program, plan, &res_sizes, 3);
-                        let parent_info = blob.parent_state_id.and_then(|pid| {
-                            let pbi = plan.primary_blob_idx(blob.machine_id, pid)?;
-                            let (_, psize) = resolved_blob_spans[pbi];
-                            Some((mdef.states[pid as usize].name.as_str(), psize as usize))
-                        });
-                        let sp_span = program
-                            .target
-                            .as_ref()
-                            .and_then(|t| t.spaces.iter().find(|s| s.name == blob.space_name))
-                            .map(|s| (s.start as u16, s.end as u16));
-                        let summary = mem_report::format_overlay_overflow_summary(
-                            blob.slot_name.as_deref().unwrap_or(&blob.space_name),
-                            sp_span,
-                            assembled.bytes.len(),
-                            &res_top,
-                            parent_info,
-                            &blob.state_name,
-                            size,
-                            &ovl_top_syms,
-                            &lca_promoted,
-                        );
-                        return Err(format!("{base_err}\n{summary}"));
-                    }
-                }
-                let ovl_budget_entry = OverlayBudgetEntry {
-                    state_name: format!("{}::{}", mdef.name, blob.state_name),
-                    parent_state: blob
-                        .parent_state_id
-                        .map(|pid| format!("{}::{}", mdef.name, mdef.states[pid as usize].name)),
-                    space_name: blob
-                        .slot_name
-                        .clone()
-                        .unwrap_or_else(|| blob.space_name.clone()),
-                    origin,
-                    size,
-                    aligned_size,
-                    budget: max_ovl_size,
-                    limit: budget_end,
-                    overflow: is_overflow,
-                    top_symbols: ovl_top_syms,
-                    all_symbols: ovl_all_syms,
-                };
-                if bi < overlay_report_entries.len() {
-                    overlay_report_entries[bi] = ovl_budget_entry;
-                } else {
-                    overlay_report_entries.push(ovl_budget_entry);
-                }
 
-                resolved_blob_spans[bi] = (origin, size as u16);
-                let mut own_syms = HashMap::new();
-                for (k, &v) in &ovl_assembled.symbols {
-                    if !assembled.symbols.contains_key(k)
-                        && !inherited_names.contains(k)
-                        && !is_internal_lir_sym(k)
-                    {
-                        own_syms.insert(k.clone(), v);
-                        if k.contains("_smc_tbl_s") {
-                            resolved_overlay_syms.insert(k.clone(), v);
-                        }
-                    }
-                }
-                for &fid in &blob.fn_ids {
-                    let f = &program.functions[fid];
-                    let sym = analysis::z80_sym(&f.name);
-                    if let Some(&addr) = ovl_assembled.symbols.get(&sym) {
-                        resolved_overlay_syms.insert(sym.clone(), addr);
-                        own_syms.insert(sym, addr);
-                    }
-                }
-                blob_syms[bi] = own_syms.clone();
+                            let mut budget_end = sp_end;
+                            if layout.ram_base >= origin && layout.ram_base <= sp_end {
+                                budget_end = budget_end.min(layout.ram_base.saturating_sub(1));
+                            }
+                            if let Some(target) = &program.target {
+                                for st in &target.stacks {
+                                    if (st.start as u16) >= origin && (st.start as u16) <= sp_end {
+                                        budget_end =
+                                            budget_end.min((st.start as u16).saturating_sub(1));
+                                    }
+                                }
+                                for bg in &target.bank_groups {
+                                    let is_bank_of_bg =
+                                        bg.banks.iter().any(|b| b.name == blob.space_name);
+                                    if !is_bank_of_bg && bg.start >= origin && bg.start <= sp_end {
+                                        budget_end = budget_end.min(bg.start.saturating_sub(1));
+                                    }
+                                }
+                            }
+                            (origin, budget_end)
+                        };
 
-                let parent_state = blob
-                    .parent_state_id
-                    .map(|pid| format!("{}::{}", mdef.name, mdef.states[pid as usize].name));
-                let asm_files: Vec<String> = blob
-                    .ext_asm_indices
-                    .iter()
-                    .filter_map(|&ei| external_asms.get(ei).map(|e| e.name.clone()))
-                    .collect();
-                pass_overlays.push(OverlayOutput {
-                    id: blob.blob_id,
-                    slot_name: blob
-                        .slot_name
-                        .clone()
-                        .unwrap_or_else(|| blob.space_name.clone()),
-                    state_name: blob.state_name.clone(),
-                    parent_state,
-                    space_name: blob.space_name.clone(),
-                    space_id: blob.space_id,
-                    origin,
-                    budget_end,
-                    bin: ovl_assembled.bytes,
-                    aligned_size,
-                    asm_listing: ovl_asm,
-                    asm_files,
-                    symbols: own_syms,
+                        // Build visible_syms = resident_symbols U all ancestor boundary blob symbols,
+                        // excluding compiler-internal LIR labels (`__aun_out_*`, `__aun_jt_*`) while
+                        // preserving `__aun_jtbl_dispatch` so overlays can share a single dispatcher.
+                        let mut visible_syms: HashMap<String, u16> = wave_res_syms_ref
+                            .iter()
+                            .filter(|(k, _)| !is_internal_lir_sym(k))
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        let mut inherited_names: HashSet<String> = HashSet::new();
+                        for aid in mdef.ancestors(blob.state_id) {
+                            for &abi in wave_plan_ref.blobs_for_state(blob.machine_id, aid) {
+                                if abi == bi {
+                                    continue;
+                                }
+                                let src_map = if let Some(m) = local_syms.get(&abi) {
+                                    m
+                                } else if !wave_blob_syms_ref[abi].is_empty() {
+                                    &wave_blob_syms_ref[abi]
+                                } else {
+                                    &wave_prev_syms_ref[abi]
+                                };
+                                if !src_map.is_empty() {
+                                    for (k, &v) in src_map {
+                                        if !is_internal_lir_sym(k) {
+                                            visible_syms.insert(k.clone(), v);
+                                            inherited_names.insert(k.clone());
+                                        }
+                                    }
+                                } else if aid == blob.state_id {
+                                    // First iteration forward reference to co-resident sibling segment:
+                                    // inject 0xBEEF placeholders (resolved to concrete addresses on iter >= 1).
+                                    for &fid in &wave_plan_ref.blobs[abi].fn_ids {
+                                        let f = &program.functions[fid];
+                                        let sym = analysis::z80_sym(&f.name);
+                                        if has_ix_entry_label(fid) {
+                                            let ix_sym = format!("{sym}__ix");
+                                            visible_syms.insert(ix_sym.clone(), 0xBEEF);
+                                            inherited_names.insert(ix_sym);
+                                        }
+                                        visible_syms.insert(sym.clone(), 0xBEEF);
+                                        inherited_names.insert(sym);
+                                        if let Some(alias) = effective_fn_alias(f) {
+                                            visible_syms.insert(alias.clone(), 0xBEEF);
+                                            inherited_names.insert(alias);
+                                        }
+                                    }
+                                    for &gid in &wave_plan_ref.blobs[abi].rom_global_ids {
+                                        let gname = program.globals[gid].name.clone();
+                                        visible_syms.insert(gname.clone(), 0xBEEF);
+                                        inherited_names.insert(gname);
+                                    }
+                                    for &ext_idx in &wave_plan_ref.blobs[abi].ext_asm_indices {
+                                        for sym in collect_ext_asm_syms(ext_idx) {
+                                            visible_syms.insert(sym.clone(), 0xBEEF);
+                                            inherited_names.insert(sym);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let compiled = pipeline_overlay::compile_overlay_blob(
+                            &ovl_compile_env,
+                            wave_plan_ref,
+                            blob,
+                            origin,
+                            &visible_syms,
+                            &effective_fn_alias,
+                            "z80::overlay_blob",
+                            true,
+                        )?;
+
+                        if state_bis.len() > 1 {
+                            let mut own = HashMap::new();
+                            for (k, &v) in &compiled.assembled.symbols {
+                                if !wave_res_syms_ref.contains_key(k)
+                                    && !inherited_names.contains(k)
+                                    && !is_internal_lir_sym(k)
+                                {
+                                    own.insert(k.clone(), v);
+                                }
+                            }
+                            for &fid in &blob.fn_ids {
+                                let sym = analysis::z80_sym(&program.functions[fid].name);
+                                if let Some(&addr) = compiled.assembled.symbols.get(&sym) {
+                                    own.insert(sym, addr);
+                                }
+                            }
+                            local_syms.insert(bi, own);
+                        }
+
+                        out.push((bi, origin, budget_end, inherited_names, compiled));
+                    }
+                    Ok::<_, String>(out)
                 });
+
+                let mut wave_items = Vec::new();
+                for res in group_results {
+                    wave_items.extend(res?);
+                }
+                wave_items.sort_by_key(|(bi, _, _, _, _)| *bi);
+
+                for (bi, origin, budget_end, inherited_names, compiled) in wave_items {
+                    let blob = &plan.blobs[bi];
+                    let mdef = &program.machines[blob.machine_id as usize];
+                    let ovl_input = compiled.input;
+                    let ovl_asm = compiled.asm_listing;
+                    let ovl_assembled = compiled.assembled;
+                    blob_lir.insert(bi, ovl_input.generated_items().to_vec());
+                    blob_inputs.insert(bi, ovl_input);
+
+                    let size = ovl_assembled.bytes.len();
+                    let aligned_size = align_up_usize(size, ovl_align);
+                    let max_ovl_size = budget_end.saturating_sub(origin) as usize + 1;
+                    let is_overflow = origin > budget_end || aligned_size > max_ovl_size;
+                    let ovl_all_syms = mem_report::compute_region_top_symbols(
+                        origin,
+                        size,
+                        &ovl_assembled.code_symbols,
+                        fn_sym_names,
+                        rom_sym_names,
+                        &ovl_assembled.alignment_pads,
+                        usize::MAX,
+                    );
+                    let ovl_top_syms: Vec<SymbolSizeEntry> =
+                        ovl_all_syms.iter().take(5).cloned().collect();
+                    if is_overflow {
+                        // If this is the primary blob of a multi-space state, Resident growth (or a
+                        // probe-vs-final size delta) may have shrunk the primary window since the last
+                        // spill pass. Re-run multi-space spilling with the current Resident window
+                        // before reporting E006 (#132).
+                        if has_multi_space
+                            && spill_retries < max_spill_retries
+                            && base_plan.as_ref().is_some_and(|bp| {
+                                bp.blobs_for_state(blob.machine_id, blob.state_id).len() >= 2
+                            })
+                            && plan.primary_blob_idx(blob.machine_id, blob.state_id) == Some(bi)
+                        {
+                            let state_key = (blob.machine_id, blob.state_id);
+                            let mut next_margins = extra_margins.clone();
+                            if last_spill_res_end == Some(res_end) {
+                                let base_max_p_raw = if origin > budget_end {
+                                    0
+                                } else if ovl_align <= 1 {
+                                    max_ovl_size
+                                } else {
+                                    let a = ovl_align as usize;
+                                    (max_ovl_size / a) * a
+                                };
+                                let probed = last_probed_primary_sizes
+                                    .get(&state_key)
+                                    .copied()
+                                    .unwrap_or(size);
+                                let target_raw = base_max_p_raw.min(probed.saturating_sub(1));
+                                let needed_margin =
+                                    base_max_p_raw.saturating_sub(target_raw).max(1);
+                                let entry = next_margins.entry(state_key).or_insert(0);
+                                *entry = (*entry).max(needed_margin);
+                            }
+                            let (new_plan, new_probed_sizes, new_skipped_notes) =
+                                run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
+                            if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
+                                *plan = new_plan;
+                                extra_margins = next_margins;
+                                last_spill_res_end = Some(res_end);
+                                last_probed_primary_sizes = new_probed_sizes;
+                                skipped_spill_notes = new_skipped_notes;
+                                has_multi_space_state =
+                                    plan.state_blob_indices.values().any(|v| v.len() > 1);
+                                prev_blob_syms = vec![HashMap::new(); plan.blobs.len()];
+                                blob_lir.clear();
+                                blob_inputs.clear();
+                                overlay_report_entries.clear();
+                                spill_retries += 1;
+                                iter = 0;
+                                respill_triggered = true;
+                                break;
+                            }
+                        }
+                        let mut base_err = overlay_overflow_message(
+                            &blob.state_name,
+                            blob.slot_name.as_deref().unwrap_or(&blob.space_name),
+                            origin,
+                            (size, aligned_size, ovl_align.into()),
+                            (max_ovl_size, budget_end),
+                        );
+                        if let Some(note) =
+                            skipped_spill_notes.get(&(blob.machine_id, blob.state_id))
+                        {
+                            base_err.push_str("\nnote: ");
+                            base_err.push_str(note);
+                        }
+                        if has_multi_space && !opts.max_pack_effort {
+                            base_err.push_str("\nnote: try rebuilding with --pack-effort=max for exhaustive multi-space packing");
+                        }
+                        if !opts.allow_budget_overflow {
+                            let res_top = mem_report::compute_region_top_symbols(
+                                assembled.origin,
+                                assembled.bytes.len(),
+                                &assembled.code_symbols,
+                                fn_sym_names,
+                                rom_sym_names,
+                                &assembled.alignment_pads,
+                                5,
+                            );
+                            let res_sizes = mem_report::compute_symbol_size_map(
+                                assembled.origin,
+                                assembled.bytes.len(),
+                                &assembled.code_symbols,
+                                fn_sym_names,
+                                rom_sym_names,
+                                &assembled.alignment_pads,
+                            );
+                            let lca_promoted = mem_report::build_lca_promoted_resident(
+                                program, plan, &res_sizes, 3,
+                            );
+                            let parent_info = blob.parent_state_id.and_then(|pid| {
+                                let pbi = plan.primary_blob_idx(blob.machine_id, pid)?;
+                                let (_, psize) = resolved_blob_spans[pbi];
+                                Some((mdef.states[pid as usize].name.as_str(), psize as usize))
+                            });
+                            let sp_span = program
+                                .target
+                                .as_ref()
+                                .and_then(|t| t.spaces.iter().find(|s| s.name == blob.space_name))
+                                .map(|s| (s.start as u16, s.end as u16));
+                            let summary = mem_report::format_overlay_overflow_summary(
+                                blob.slot_name.as_deref().unwrap_or(&blob.space_name),
+                                sp_span,
+                                assembled.bytes.len(),
+                                &res_top,
+                                parent_info,
+                                &blob.state_name,
+                                size,
+                                &ovl_top_syms,
+                                &lca_promoted,
+                            );
+                            return Err(format!("{base_err}\n{summary}"));
+                        }
+                    }
+                    let ovl_budget_entry = OverlayBudgetEntry {
+                        state_name: format!("{}::{}", mdef.name, blob.state_name),
+                        parent_state: blob.parent_state_id.map(|pid| {
+                            format!("{}::{}", mdef.name, mdef.states[pid as usize].name)
+                        }),
+                        space_name: blob
+                            .slot_name
+                            .clone()
+                            .unwrap_or_else(|| blob.space_name.clone()),
+                        origin,
+                        size,
+                        aligned_size,
+                        budget: max_ovl_size,
+                        limit: budget_end,
+                        overflow: is_overflow,
+                        top_symbols: ovl_top_syms,
+                        all_symbols: ovl_all_syms,
+                    };
+                    pass_report_entries[bi] = Some(ovl_budget_entry);
+
+                    resolved_blob_spans[bi] = (origin, size as u16);
+                    let mut own_syms = HashMap::new();
+                    for (k, &v) in &ovl_assembled.symbols {
+                        if !assembled.symbols.contains_key(k)
+                            && !inherited_names.contains(k)
+                            && !is_internal_lir_sym(k)
+                        {
+                            own_syms.insert(k.clone(), v);
+                            if k.contains("_smc_tbl_s") {
+                                resolved_overlay_syms.insert(k.clone(), v);
+                            }
+                        }
+                    }
+                    for &fid in &blob.fn_ids {
+                        let f = &program.functions[fid];
+                        let sym = analysis::z80_sym(&f.name);
+                        if let Some(&addr) = ovl_assembled.symbols.get(&sym) {
+                            resolved_overlay_syms.insert(sym.clone(), addr);
+                            own_syms.insert(sym, addr);
+                        }
+                    }
+                    blob_syms[bi] = own_syms.clone();
+
+                    let parent_state = blob
+                        .parent_state_id
+                        .map(|pid| format!("{}::{}", mdef.name, mdef.states[pid as usize].name));
+                    let asm_files: Vec<String> = blob
+                        .ext_asm_indices
+                        .iter()
+                        .filter_map(|&ei| external_asms.get(ei).map(|e| e.name.clone()))
+                        .collect();
+                    pass_overlays_slots[bi] = Some(OverlayOutput {
+                        id: blob.blob_id,
+                        slot_name: blob
+                            .slot_name
+                            .clone()
+                            .unwrap_or_else(|| blob.space_name.clone()),
+                        state_name: blob.state_name.clone(),
+                        parent_state,
+                        space_name: blob.space_name.clone(),
+                        space_id: blob.space_id,
+                        origin,
+                        budget_end,
+                        bin: ovl_assembled.bytes,
+                        aligned_size,
+                        asm_listing: ovl_asm,
+                        asm_files,
+                        symbols: own_syms,
+                    });
+                }
+
+                if respill_triggered {
+                    break;
+                }
             }
 
             if respill_triggered {
                 continue;
             }
+
+            overlay_report_entries = pass_report_entries
+                .into_iter()
+                .map(|e| e.expect("every overlay blob produces a report entry"))
+                .collect();
+            let pass_overlays: Vec<OverlayOutput> = pass_overlays_slots
+                .into_iter()
+                .map(|o| o.expect("every overlay blob produces an output"))
+                .collect();
 
             let syms_converged = blob_syms == prev_blob_syms;
             prev_blob_syms = blob_syms;
