@@ -640,6 +640,44 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     }
 }
 
+pub(crate) fn collect_referenced_bb_labels<'a>(
+    chunk: &[&'a str],
+) -> std::collections::HashSet<&'a str> {
+    let mut referenced = std::collections::HashSet::new();
+    for &l in chunk {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.ends_with(':') {
+            continue;
+        }
+        for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if tok.contains("__bb") {
+                referenced.insert(tok);
+            }
+        }
+    }
+    referenced
+}
+
+pub(crate) fn is_arm_uncond_term(t: &str) -> bool {
+    t.starts_with("b ")
+        || t == "bx lr"
+        || (t.starts_with("pop {") && t.ends_with("pc}"))
+        || t.starts_with("tbb ")
+        || t.starts_with("tbh ")
+}
+
+/// Runs loop scheduling, dual-multiply fusion, and post-scheduling `[r9]` load CSE cleanup (#723).
+pub(crate) fn schedule_and_post_cleanup(asm: &str) -> String {
+    let scheduled = crate::schedule::schedule_cortex_m33_loops(asm);
+    let fused = crate::peephole_dsp::dual_mul::fuse(&scheduled);
+    let cse = crate::peephole_dsp::cse_frame_loads(&fused);
+    if cse != fused {
+        crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse)
+    } else {
+        cse
+    }
+}
+
 fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let n = lines.len();

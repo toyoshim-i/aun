@@ -653,8 +653,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         sat3
     };
     let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
-    let scheduled = crate::schedule::schedule_cortex_m33_loops(&post);
-    let scheduled = crate::peephole_dsp::dual_mul::fuse(&scheduled);
+    let scheduled = crate::peephole_post::schedule_and_post_cleanup(&post);
     crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&scheduled, &inline_asm_blocks)
 }
 
@@ -2444,10 +2443,8 @@ __spin_poll_2__bb4:\n\
             "issue #336: expected CFG DSE of reused [r9, #360] + ssat ..., asr #8:\n{opt}"
         );
         assert!(
-            !opt.contains("str r3, [r9, #184]")
-                && !opt.contains("ldr r0, [r9, #192]")
-                && opt.contains("str r0, [r9, #184]"),
-            "issue #337: expected dead str #184 dropped and #192->#184 copy coalesced:\n{opt}"
+            !opt.contains("[r9, #184]") && !opt.contains("[r9, #192]"),
+            "issue #337/#723: expected all #184/#192 frame spills & reloads eliminated:\n{opt}"
         );
         assert!(
             opt.contains("uxth r6, r6") && opt.contains("ubfx r7, r4, #0, #15"),

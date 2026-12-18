@@ -1599,8 +1599,10 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                 && !t.starts_with("movt r9,")
         });
 
+        let referenced_labels = crate::peephole_post::collect_referenced_bb_labels(chunk);
         let mut cache: [Option<(&str, &str, u32)>; 13] = [None; 13];
         let mut it_skip = 0usize;
+        let mut prev_was_uncond_term = true;
 
         for &line in chunk {
             let t = line.trim();
@@ -1610,12 +1612,20 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
                 continue;
             }
             if t.ends_with(':') || t.starts_with('.') {
-                cache = [None; 13];
+                let fallthrough_only = t.strip_suffix(':').is_some_and(|lbl| {
+                    lbl.contains("__bb")
+                        && !prev_was_uncond_term
+                        && !referenced_labels.contains(lbl)
+                });
+                if !fallthrough_only {
+                    cache = [None; 13];
+                }
                 it_skip = 0;
                 out.push_str(line);
                 out.push('\n');
                 continue;
             }
+            prev_was_uncond_term = crate::peephole_post::is_arm_uncond_term(t);
             if it_skip > 0 {
                 it_skip -= 1;
                 // Only invalidate the destination register of conditional ALU/mov ops inside IT

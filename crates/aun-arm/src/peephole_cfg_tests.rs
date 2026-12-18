@@ -772,3 +772,63 @@ osc_fm_w__out:
         "issue #715: duplicate ldr r4, [r9, #384] after str [r9, #440] should reuse r0:\n{out}"
     );
 }
+
+#[test]
+fn issue723_cse_frame_loads_across_fallthrough_only_bb_label_and_post_schedule() {
+    let asm = "\
+// fn osc_fm_w [r9_vals: 0..480]
+osc_fm_w:
+    push {r4, lr}
+    ldr r3, [r9, #400]
+    cmp r0, #0
+    blt osc_fm_w__bb20
+osc_fm_w__bb17:
+    ldr r1, [r9, #400]
+    add r0, r1, r3
+    b osc_fm_w__bb21
+osc_fm_w__bb20:
+    mov r3, #0
+osc_fm_w__bb21:
+    ldr r2, [r9, #400]
+    add r0, r0, r2
+    pop {r4, pc}
+";
+    let out = crate::peephole_dsp::cse_frame_loads(asm);
+    assert!(
+        out.contains("mov r1, r3"),
+        "issue #723: fallthrough-only __bb17 must preserve [r9, #400] cache in r3:\n{out}"
+    );
+    assert!(
+        out.contains("ldr r2, [r9, #400]"),
+        "issue #723: branch-referenced merge __bb21 must still reload [r9, #400]:\n{out}"
+    );
+
+    // Post-schedule cleanup: a hoisted reload of [r9, #384] while r0 still holds it becomes mov.
+    let sched_asm = "\
+// fn osc_fm_w_sched [r9_vals: 0..480]
+osc_fm_w_sched:
+    ldrsh r3, [r2, #0]
+    str r3, [r9, #384]
+    ldrsh r3, [r2, #2]
+    ldr r0, [r9, #384]
+    str r3, [r9, #440]
+    ldrsh r3, [r2, #4]
+    ldrsh r2, [r2, #6]
+    ldr r1, [r9, #440]
+    ldr r4, [r9, #384]
+    sub r1, r0, r1
+    sub r2, r2, r0
+    ldr r0, [r9, #440]
+    sub r4, r3, r4
+    bx lr
+";
+    let post = crate::peephole_post::schedule_and_post_cleanup(sched_asm);
+    assert!(
+        !post.contains("ldr r4, [r9, #384]"),
+        "issue #723: post-schedule CSE must turn duplicate ldr r4, [r9, #384] into mov r4, r0:\n{post}"
+    );
+    assert!(
+        post.contains("mov r4, r0"),
+        "issue #723: expected mov r4, r0 after post-schedule CSE:\n{post}"
+    );
+}
