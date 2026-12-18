@@ -1852,46 +1852,70 @@ fn merge_shared_tails(
             _ => unreachable!(),
         };
 
-        // (savings, victim run, keeper run, common instruction count)
-        let mut best: Option<(usize, usize, usize, usize)> = None;
-        for a in 0..runs.len() {
-            for b in (a + 1)..runs.len() {
-                if runs[a].segment != runs[b].segment {
-                    continue;
-                }
-                let (ra, rb) = (&runs[a].insts, &runs[b].insts);
-                let mut k = 0usize;
-                let mut bytes = 0usize;
-                while k < ra.len() && k < rb.len() {
-                    let ia = inst_at(ra[ra.len() - 1 - k]);
-                    if ia != inst_at(rb[rb.len() - 1 - k]) {
-                        break;
+        // Bucket tail runs by `(segment, last_inst, second_last_inst)` so only runs sharing at
+        // least 2 trailing instructions in the same segment are compared (O(R^2) -> O(R)),
+        // while preserving exact `(savings, earliest a, earliest b)` tie-breaking.
+        let mut buckets: HashMap<(usize, &LirInst, &LirInst), Vec<usize>> = HashMap::new();
+        for (ri, run) in runs.iter().enumerate() {
+            let len = run.insts.len();
+            let last = inst_at(run.insts[len - 1]);
+            let prev = inst_at(run.insts[len - 2]);
+            buckets
+                .entry((run.segment, last, prev))
+                .or_default()
+                .push(ri);
+        }
+
+        // (savings, earliest_a, earliest_b, victim run, keeper run, common instruction count)
+        let mut best: Option<(usize, usize, usize, usize, usize, usize)> = None;
+        for group in buckets.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for gi in 0..group.len() {
+                let a = group[gi];
+                let ra = &runs[a].insts;
+                for &b in &group[(gi + 1)..] {
+                    let rb = &runs[b].insts;
+                    let mut k = 0usize;
+                    let mut bytes = 0usize;
+                    while k < ra.len() && k < rb.len() {
+                        let ia = inst_at(ra[ra.len() - 1 - k]);
+                        if ia != inst_at(rb[rb.len() - 1 - k]) {
+                            break;
+                        }
+                        bytes += ia.byte_len();
+                        k += 1;
                     }
-                    bytes += ia.byte_len();
-                    k += 1;
-                }
-                if k < 2 || bytes < MIN_BYTES {
-                    continue;
-                }
-                let suffix_hot = |r: &[usize]| r[r.len() - k..].iter().any(|&i| hot.is_hot(i));
-                // A run that is shared in full is only reachable through its label: rewriting it
-                // would leave a `label: jp other` trampoline, so it can only be the keeper.
-                let (full_a, full_b) = (k == ra.len(), k == rb.len());
-                // Pick the copy to rewrite: never a hot one (loop span or loop-hot function).
-                let victim = match (suffix_hot(ra) || full_a, suffix_hot(rb) || full_b) {
-                    (true, true) => continue,
-                    (true, false) => b,
-                    (false, _) => a,
-                };
-                let keeper = if victim == a { b } else { a };
-                let savings = bytes - 3;
-                if best.is_none_or(|(s, ..)| savings > s) {
-                    best = Some((savings, victim, keeper, k));
+                    if k < 2 || bytes < MIN_BYTES {
+                        continue;
+                    }
+                    let suffix_hot = |r: &[usize]| r[r.len() - k..].iter().any(|&i| hot.is_hot(i));
+                    // A run that is shared in full is only reachable through its label: rewriting it
+                    // would leave a `label: jp other` trampoline, so it can only be the keeper.
+                    let (full_a, full_b) = (k == ra.len(), k == rb.len());
+                    // Pick the copy to rewrite: never a hot one (loop span or loop-hot function).
+                    let victim = match (suffix_hot(ra) || full_a, suffix_hot(rb) || full_b) {
+                        (true, true) => continue,
+                        (true, false) => b,
+                        (false, _) => a,
+                    };
+                    let keeper = if victim == a { b } else { a };
+                    let savings = bytes - 3;
+                    let better = match best {
+                        None => true,
+                        Some((bs, ba, bb, ..)) => {
+                            savings > bs || (savings == bs && (a, b) < (ba, bb))
+                        }
+                    };
+                    if better {
+                        best = Some((savings, a, b, victim, keeper, k));
+                    }
                 }
             }
         }
 
-        let Some((_, victim, keeper, k)) = best else {
+        let Some((_, _, _, victim, keeper, k)) = best else {
             break;
         };
         let v_insts = &runs[victim].insts;
