@@ -322,38 +322,61 @@ fn compile_files_with_options_map(
     if paths.len() == 1 {
         return compile_file_with_options_map(paths[0], include_cfg_test);
     }
+    // Phase 2: read, lex, and parse all top-level input files in parallel while keeping
+    // canonical file order for `source_map`, `cfg` propagation, and deterministic diagnostics.
+    type ParsedTopResult = Result<(String, ast::File), (String, Vec<Diagnostic>)>;
+    let parsed_top: Vec<ParsedTopResult> =
+        aun_ir::parallel::par_map_indexed(paths, |idx, &path| {
+            let src = std::fs::read_to_string(path).map_err(|e| {
+                (
+                    String::new(),
+                    vec![Diagnostic::error(
+                        format!("failed to read `{}`: {e}", path.display()),
+                        aun_ir::Span::default(),
+                    )],
+                )
+            })?;
+            let file_id = idx as u16;
+            let parsed = Parser::parse_str(file_id, &src).map_err(|diags| (src.clone(), diags))?;
+            Ok((src, parsed))
+        });
+
     let mut first_src = String::new();
-    let mut next_file_id = 1u16;
+    let mut next_file_id = paths.len() as u16;
     let mut source_map = SourceMap::default();
     let mut cfg = CfgContext {
         include_cfg_test,
         ..Default::default()
     };
     let mut units = Vec::with_capacity(paths.len());
-    for (idx, &path) in paths.iter().enumerate() {
-        let src = std::fs::read_to_string(path).map_err(|e| CompileError {
-            diagnostics: vec![Diagnostic::error(
-                format!("failed to read `{}`: {e}", path.display()),
-                aun_ir::Span::default(),
-            )],
-            source_map: source_map.clone(),
-        })?;
-        let file_id = if idx == 0 {
-            first_src = src.clone();
-            0
-        } else {
-            let fid = next_file_id;
-            next_file_id = next_file_id.wrapping_add(1);
-            fid
+    let empty_overrides = HashMap::new();
+    for (idx, (&path, res)) in paths.iter().zip(parsed_top).enumerate() {
+        let file_id = idx as u16;
+        let (src, parsed) = match res {
+            Ok(v) => v,
+            Err((err_src, diagnostics)) => {
+                if !err_src.is_empty() {
+                    source_map.set(file_id, path.to_string_lossy().into_owned(), &err_src);
+                }
+                return Err(CompileError {
+                    diagnostics,
+                    source_map,
+                });
+            }
         };
+        if idx == 0 {
+            first_src = src.clone();
+        }
+        source_map.set(file_id, path.to_string_lossy().into_owned(), &src);
+        cfg.update_from_items(&parsed.items);
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut stack = vec![canonical];
-        let file = load_and_expand_file(
-            file_id,
-            &src,
+        let expanded_items = expand_items(
+            parsed.items,
             path,
             true,
             &mut cfg,
+            &empty_overrides,
             &mut stack,
             &mut next_file_id,
             &mut source_map,
@@ -362,6 +385,11 @@ fn compile_files_with_options_map(
             diagnostics,
             source_map: source_map.clone(),
         })?;
+        let filtered = filter_cfg(expanded_items, &cfg).map_err(|diagnostics| CompileError {
+            diagnostics,
+            source_map: source_map.clone(),
+        })?;
+        let file = ast::File { items: filtered };
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
