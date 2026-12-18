@@ -1846,3 +1846,63 @@ fn issue773_inclusive_max_range_terminates_on_z80() {
         );
     }
 }
+
+/// Issue #775: IPRA / callee clobber summary must not let a caller keep `HL` live across a call
+/// to a callee whose final codegen/peephole uses `H` or `L` as a scratch register.
+#[test]
+fn issue775_caller_does_not_keep_hl_live_across_callee_using_l_scratch() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+        }
+
+        struct S { a: u8, b: u8, c: u8, d: u8 }
+        static mut G: S;
+
+        struct Op { x: u8, y: u8, n: u8, dst: u16 }
+
+        #[inline(never)]
+        #[export_name = "_init"]
+        pub fn init(n: u8 in A, xy: u16 in DE) {
+            G.a = (xy >> 8u16) as u8;
+            G.b = xy as u8;
+            G.c = n;
+            io_out(0xF3u8, 0u8);
+        }
+
+        #[inline(never)]
+        pub fn run(op: &Op) -> u16 {
+            init(op.n, ((op.x as u16) << 8u16) | (op.y as u16));
+            op.dst
+        }
+
+        static mut OP: Op = Op { x: 1u8, y: 2u8, n: 3u8, dst: 0x1234u16 };
+        static mut OUT: u16 = 0u16;
+
+        #[export_name("_main")]
+        pub fn main() {
+            OUT = run(&OP);
+        }
+    "#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #775");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .unwrap_or_else(|e| panic!("compile_z80 #775 ({goal:?}): {e}"));
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+        let sp_before = cpu.sp;
+        cpu.call(&mut hal, out.symbols["_main"], 0, 100_000);
+        assert_eq!(cpu.sp, sp_before, "issue #775 ({goal:?}) stack imbalance");
+        assert_eq!(
+            cpu.read16(out.symbols["OUT"]),
+            0x1234,
+            "issue #775 ({goal:?}): expected run(&OP) == 0x1234:\n{}",
+            out.asm_listing
+        );
+    }
+}

@@ -280,7 +280,7 @@ fn optimize_lines(
         let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
             format!("{} lines, {} fns", lines.len(), code_chunk_count)
         });
-        let mut out = optimize_chunk(
+        let stage1 = optimize_chunk_intra(
             lines.into(),
             fn_private_ranges,
             fn_sb_ranges,
@@ -289,6 +289,7 @@ fn optimize_lines(
             size_mode,
             None,
         );
+        let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
         for line in &mut out {
             line.strip_asm_begin_annotations();
         }
@@ -314,9 +315,8 @@ fn optimize_lines(
         .collect();
 
     let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
+    let empty_summaries = std::sync::Arc::new(hal_cleanups_ext::ModuleCalleeSummaries::default());
 
-    let hal_callee_summaries =
-        hal_cleanups_ext::compute_module_callee_summaries(&lines, fn_private_ranges);
     let mut units: Vec<aun_ir::lir_opt::FnUnit<LirLine>> = Vec::with_capacity(merged_spans.len());
     let mut cursor = 0usize;
     let mut iter_lines = lines.into_iter();
@@ -332,10 +332,18 @@ fn optimize_lines(
         }
     }
 
+    // Stage 1: per-function intra-procedural peepholes (parallel + disk-cached).
+    // Running all spill/HL/DE-introducing passes BEFORE computing `hal_callee_summaries` ensures
+    // callers never see stale pre-peephole clobber summaries (#775).
     let fn_cache_dir = aun_ir::disk_cache::active_cache_dir();
     let fn_cache_hits = std::sync::atomic::AtomicUsize::new(0);
     let fn_cache_misses = std::sync::atomic::AtomicUsize::new(0);
-    let mut out = aun_ir::lir_opt::run_parallel_fn_peephole("z80::peephole", units, |mut chunk| {
+    let mut stage1_units = units;
+    aun_ir::parallel::par_for_each_mut_vec(&mut stage1_units, |_, unit| {
+        if !unit.is_code {
+            return;
+        }
+        let mut chunk = std::mem::take(&mut unit.items);
         let cache_key = fn_cache_dir.as_ref().and_then(|_| {
             (chunk.len() >= 4).then(|| {
                 fn_cache::compute_z80_fn_key(
@@ -346,7 +354,7 @@ fn optimize_lines(
                     fn_sb_ranges,
                     no_bc_fns,
                     &multi_fn_ram_syms,
-                    &hal_callee_summaries,
+                    &empty_summaries,
                     &callee_dead_regs,
                     remat_info,
                 )
@@ -357,7 +365,8 @@ fn optimize_lines(
             && let Some(cached) = fn_cache::decode_lir_lines(&bytes)
         {
             fn_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return cached;
+            unit.items = cached;
+            return;
         }
         let prepended_equ = if let Some(ref eq) = uchiguri_equ
             && detect_uchiguri_base(&chunk).is_none()
@@ -367,20 +376,17 @@ fn optimize_lines(
         } else {
             false
         };
-        let mut opt =
-            hal_cleanups_ext::with_module_callee_summaries(hal_callee_summaries.clone(), || {
-                size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
-                    optimize_chunk(
-                        chunk.into(),
-                        fn_private_ranges,
-                        fn_sb_ranges,
-                        no_bc_fns,
-                        remat_info,
-                        size_mode,
-                        Some(&multi_fn_ram_syms),
-                    )
-                })
-            });
+        let mut opt = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
+            optimize_chunk_intra(
+                chunk.into(),
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                remat_info,
+                size_mode,
+                Some(&multi_fn_ram_syms),
+            )
+        });
         if prepended_equ
             && opt
                 .first()
@@ -393,7 +399,7 @@ fn optimize_lines(
             let _ = aun_ir::disk_cache::write_fn_bytes(dir, key, &encoded);
             fn_cache_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        opt
+        unit.items = opt;
     });
     if fn_cache_dir.is_some() {
         let h = fn_cache_hits.load(std::sync::atomic::Ordering::Relaxed);
@@ -402,13 +408,50 @@ fn optimize_lines(
             aun_ir::timings::note(|| format!("z80::peephole::fn_cache hits={h} misses={m}"));
         }
     }
+
+    // Recompute module callee summaries on the post-Stage-1 LIR so inter-procedural passes in
+    // Stage 2 see every scratch register (`H`/`L`/`D`/`E`/etc.) introduced by Stage 1 (#775).
+    let stage1_flat: Vec<LirLine> = stage1_units
+        .iter()
+        .flat_map(|u| u.items.iter().cloned())
+        .collect();
+    let hal_callee_summaries =
+        hal_cleanups_ext::compute_module_callee_summaries(&stage1_flat, fn_private_ranges);
+    drop(stage1_flat);
+
+    let mut out = aun_ir::lir_opt::run_parallel_fn_peephole(
+        "z80::peephole::inter",
+        stage1_units,
+        |mut chunk| {
+            let prepended_equ = if let Some(ref eq) = uchiguri_equ
+                && detect_uchiguri_base(&chunk).is_none()
+            {
+                chunk.insert(0, eq.clone());
+                true
+            } else {
+                false
+            };
+            let mut opt = hal_cleanups_ext::with_module_callee_summaries(
+                hal_callee_summaries.clone(),
+                || optimize_chunk_inter(chunk.into(), fn_private_ranges, no_bc_fns, size_mode),
+            );
+            if prepended_equ
+                && opt.first().is_some_and(
+                    |l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"),
+                )
+            {
+                opt.remove(0);
+            }
+            opt
+        },
+    );
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
     out
 }
 
-fn optimize_chunk(
+fn optimize_chunk_intra(
     mut lines: LineBuffer,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
@@ -578,15 +621,6 @@ fn optimize_chunk(
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
-    lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
-    lines = hal_cleanups::elide_redundant_reg_copies(&lines);
-    lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
-    lines = loop_hl::keep_djnz_acc_in_a(&lines);
-    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
-    lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
-    lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
-    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
-    lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
@@ -596,6 +630,24 @@ fn optimize_chunk(
     let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
+    lines.into_vec()
+}
+
+fn optimize_chunk_inter(
+    mut lines: LineBuffer,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+    size_mode: bool,
+) -> Vec<LirLine> {
+    lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+    lines = hal_cleanups::elide_redundant_reg_copies(&lines);
+    lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
+    lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
+    lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
+    lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
+    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
+    lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     lines.into_vec()
 }
 
