@@ -1215,6 +1215,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             crate::vrp::vrp_with_options(func, cfg.assertions_enabled, cfg.fold_narrow_mul_shr16);
         changed |= thread_phi_branches(func);
         changed |= fold_bool_select_diamonds(func);
+        changed |= simplify::fold_unsigned_abs_diff_bounds(func);
         changed |= narrow_index_addr_u8_casts(func);
         changed |= crate::gvn::gvn(func);
         changed |= forward_memory_loads(func, cfg.data_layout);

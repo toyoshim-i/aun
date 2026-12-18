@@ -207,3 +207,77 @@ fn z80_e2e_issue763_saturating_i16_to_u16_avoids_32bit_cmp() {
     assert_eq!(r16(4), (32767i16 >> 6) as u16);
     assert_eq!(r16(5), (32767i16 >> 6) as u16);
 }
+
+#[test]
+fn z80_e2e_issue764_fold_unsigned_abs_diff_bound_test() {
+    let src = r#"
+        static mut OUT: [u8; 8] @ 0xC000;
+
+        #[inline(never)]
+        pub fn near(x: u8) -> bool {
+            (if x >= 138u8 { x -% 138u8 } else { 138u8 -% x }) <= 24u8
+        }
+
+        #[inline(never)]
+        pub fn interval(x: u8) -> bool {
+            (x -% 114u8) <= 48u8
+        }
+
+        // Crosses 0 (10 - 20 < 0): must NOT naively fold to modular interval.
+        #[inline(never)]
+        pub fn near_lo_wrap(x: u8) -> bool {
+            (if x >= 10u8 { x -% 10u8 } else { 10u8 -% x }) <= 20u8
+        }
+
+        // Crosses 255 (250 + 10 > 255): must NOT naively fold to modular interval.
+        #[inline(never)]
+        pub fn near_hi_wrap(x: u8) -> bool {
+            (if x >= 250u8 { x -% 250u8 } else { 250u8 -% x }) <= 10u8
+        }
+
+        pub fn main() {
+            OUT[0] = near(113u8) as u8;
+            OUT[1] = near(114u8) as u8;
+            OUT[2] = near(162u8) as u8;
+            OUT[3] = near(163u8) as u8;
+            OUT[4] = near_lo_wrap(0u8) as u8;
+            OUT[5] = near_lo_wrap(255u8) as u8;
+            OUT[6] = near_hi_wrap(255u8) as u8;
+            OUT[7] = near_hi_wrap(0u8) as u8;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #764");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC100,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #764");
+
+    let near_bytes = fn_span_bytes(&out, "near");
+    let interval_bytes = fn_span_bytes(&out, "interval");
+    assert_eq!(
+        near_bytes, interval_bytes,
+        "issue #764: near ({near_bytes}B) must match interval ({interval_bytes}B, previously 18B):\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+
+    assert_eq!(cpu.ram[0xC000], 0); // 113 < 114
+    assert_eq!(cpu.ram[0xC001], 1); // 114 in [114, 162]
+    assert_eq!(cpu.ram[0xC002], 1); // 162 in [114, 162]
+    assert_eq!(cpu.ram[0xC003], 0); // 163 > 162
+    assert_eq!(cpu.ram[0xC004], 1); // |0 - 10| = 10 <= 20
+    assert_eq!(cpu.ram[0xC005], 0); // |255 - 10| = 245 > 20 (must NOT wrap!)
+    assert_eq!(cpu.ram[0xC006], 1); // |255 - 250| = 5 <= 10
+    assert_eq!(cpu.ram[0xC007], 0); // |0 - 250| = 250 > 10 (must NOT wrap!)
+}

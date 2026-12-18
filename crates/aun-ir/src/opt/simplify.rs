@@ -1684,3 +1684,338 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
     }
     any_changed
 }
+
+/// Folds bounded unsigned absolute-difference diamonds into a single shifted-range test (#764):
+/// `(if x >= C { x -% C } else { C -% x }) <= D` -> `(x -% (C - D)) <= (2 * D)`
+/// whenever `D <= C` and `C + D <= T::MAX` (so neither endpoint wraps across `0` or `T::MAX`).
+pub(super) fn fold_unsigned_abs_diff_bounds(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    loop {
+        let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
+        let mut pred_count: HashMap<BlockId, usize> = HashMap::new();
+        let mut use_count: HashMap<ValueId, usize> = HashMap::new();
+        let mut id_to_idx: HashMap<BlockId, usize> = HashMap::new();
+        for (idx, bb) in func.blocks.iter().enumerate() {
+            id_to_idx.insert(bb.id, idx);
+            for inst in &bb.insts {
+                if let IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(it),
+                    val,
+                } = inst
+                {
+                    const_ints.insert(*dst, (*it, *val));
+                }
+                inst.for_each_use(|v| *use_count.entry(v).or_insert(0) += 1);
+            }
+            match bb.term {
+                Terminator::Goto(t) => *pred_count.entry(t).or_insert(0) += 1,
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    *use_count.entry(cond).or_insert(0) += 1;
+                    *pred_count.entry(then_bb).or_insert(0) += 1;
+                    *pred_count.entry(else_bb).or_insert(0) += 1;
+                }
+                Terminator::Return(Some(v)) => *use_count.entry(v).or_insert(0) += 1,
+                _ => {}
+            }
+        }
+
+        struct AbsDiffMatch {
+            pi: usize,
+            mi: usize,
+            phi_idx: usize,
+            cmp_idx: usize,
+            it: IntType,
+            x_val: ValueId,
+            lo: i64,
+            span: i64,
+            is_le: bool,
+        }
+        let mut matched: Option<AbsDiffMatch> = None;
+
+        'outer: for (pi, pred_bb) in func.blocks.iter().enumerate() {
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = pred_bb.term
+            else {
+                continue;
+            };
+            if then_bb == else_bb
+                || pred_count.get(&then_bb).copied() != Some(1)
+                || pred_count.get(&else_bb).copied() != Some(1)
+            {
+                continue;
+            }
+            let (Some(&ti), Some(&ei)) = (id_to_idx.get(&then_bb), id_to_idx.get(&else_bb)) else {
+                continue;
+            };
+            let (&Terminator::Goto(m_t), &Terminator::Goto(m_e)) =
+                (&func.blocks[ti].term, &func.blocks[ei].term)
+            else {
+                continue;
+            };
+            if m_t != m_e || pred_count.get(&m_t).copied() != Some(2) {
+                continue;
+            }
+            let Some(&mi) = id_to_idx.get(&m_t) else {
+                continue;
+            };
+
+            // Match `cond = (x >= C | x > C | x <= C | x < C)` on an unsigned integer type.
+            let cond_match = pred_bb.insts.iter().find_map(|inst| {
+                let IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                else {
+                    return None;
+                };
+                if *dst != cond || it.is_signed() {
+                    return None;
+                }
+                if let Some(&(cit, c)) = const_ints.get(rhs)
+                    && cit == *it
+                {
+                    match op {
+                        IrBinOp::Ge | IrBinOp::Gt => Some((*it, *lhs, c, true)),
+                        IrBinOp::Lt | IrBinOp::Le => Some((*it, *lhs, c, false)),
+                        _ => None,
+                    }
+                } else if let Some(&(cit, c)) = const_ints.get(lhs)
+                    && cit == *it
+                {
+                    match op {
+                        IrBinOp::Le | IrBinOp::Lt => Some((*it, *rhs, c, true)),
+                        IrBinOp::Gt | IrBinOp::Ge => Some((*it, *rhs, c, false)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let Some((it, x_val, c_val, then_is_x_sub_c)) = cond_match else {
+                continue;
+            };
+
+            // Verify both arms contain only `ConstInt` + a single wrapping `Sub` (`x -% C` vs `C -% x`).
+            let check_arm = |bb: &BasicBlock, expect_x_sub_c: bool| -> Option<ValueId> {
+                let mut sub_dst = None;
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::ConstInt { .. } => {}
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(sit),
+                            lhs,
+                            rhs,
+                            ..
+                        } if *sit == it && sub_dst.is_none() => {
+                            let ok = if expect_x_sub_c {
+                                *lhs == x_val && const_ints.get(rhs).copied() == Some((it, c_val))
+                            } else {
+                                *rhs == x_val && const_ints.get(lhs).copied() == Some((it, c_val))
+                            };
+                            if !ok {
+                                return None;
+                            }
+                            sub_dst = Some(*dst);
+                        }
+                        _ => return None,
+                    }
+                }
+                sub_dst
+            };
+            let (Some(d_then), Some(d_else)) = (
+                check_arm(&func.blocks[ti], then_is_x_sub_c),
+                check_arm(&func.blocks[ei], !then_is_x_sub_c),
+            ) else {
+                continue;
+            };
+            if use_count.get(&d_then).copied() != Some(1)
+                || use_count.get(&d_else).copied() != Some(1)
+            {
+                continue;
+            }
+
+            // Merge block must have a single Phi merging `(then_bb, d_then)` and `(else_bb, d_else)`
+            // whose sole use is a constant bound comparison `abs_diff <= D` (or `<`, `>`, `>=`).
+            let merge_bb = &func.blocks[mi];
+            let phi_count = merge_bb
+                .insts
+                .iter()
+                .filter(|i| matches!(i, IrInst::Phi { .. }))
+                .count();
+            if phi_count != 1 {
+                continue;
+            }
+            let Some(phi_idx) = merge_bb
+                .insts
+                .iter()
+                .position(|i| matches!(i, IrInst::Phi { .. }))
+            else {
+                continue;
+            };
+            let IrInst::Phi {
+                dst: abs_val,
+                ty: IrType::Int(phi_it),
+                ref incoming,
+            } = merge_bb.insts[phi_idx]
+            else {
+                continue;
+            };
+            if phi_it != it
+                || use_count.get(&abs_val).copied() != Some(1)
+                || incoming.len() != 2
+                || !incoming.contains(&(then_bb, d_then))
+                || !incoming.contains(&(else_bb, d_else))
+            {
+                continue;
+            }
+
+            for (cmp_idx, inst) in merge_bb.insts.iter().enumerate() {
+                let IrInst::BinOp {
+                    op,
+                    ty: IrType::Int(cit),
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                else {
+                    continue;
+                };
+                if *cit != it {
+                    continue;
+                }
+                let bound_match = if *lhs == abs_val
+                    && let Some(&(dit, d)) = const_ints.get(rhs)
+                    && dit == it
+                {
+                    match op {
+                        IrBinOp::Le => Some((true, d)),
+                        IrBinOp::Lt if d > 0 => Some((true, d - 1)),
+                        IrBinOp::Gt => Some((false, d)),
+                        IrBinOp::Ge if d > 0 => Some((false, d - 1)),
+                        _ => None,
+                    }
+                } else if *rhs == abs_val
+                    && let Some(&(dit, d)) = const_ints.get(lhs)
+                    && dit == it
+                {
+                    match op {
+                        IrBinOp::Ge => Some((true, d)),
+                        IrBinOp::Gt if d > 0 => Some((true, d - 1)),
+                        IrBinOp::Lt => Some((false, d)),
+                        IrBinOp::Le if d > 0 => Some((false, d - 1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let Some((is_le, d_le)) = bound_match else {
+                    continue;
+                };
+                let c_u = u128::from(c_val as u64);
+                let d_u = u128::from(d_le as u64);
+                let max_u = u128::from(it.max_i64() as u64);
+                // Must prove both endpoints `[C - D, C + D]` stay inside `[0, T::MAX]`.
+                if d_u <= c_u && c_u + d_u <= max_u {
+                    let lo = (c_u - d_u) as i64;
+                    let span = (2 * d_u) as i64;
+                    matched = Some(AbsDiffMatch {
+                        pi,
+                        mi,
+                        phi_idx,
+                        cmp_idx,
+                        it,
+                        x_val,
+                        lo,
+                        span,
+                        is_le,
+                    });
+                    break 'outer;
+                }
+            }
+        }
+
+        let Some(AbsDiffMatch {
+            pi,
+            mi,
+            phi_idx,
+            cmp_idx,
+            it,
+            x_val,
+            lo,
+            span,
+            is_le,
+        }) = matched
+        else {
+            break;
+        };
+        let merge_id = func.blocks[mi].id;
+        func.blocks[pi].term = Terminator::Goto(merge_id);
+        let c_lo = func.next_val;
+        func.next_val += 1;
+        let c_span = func.next_val;
+        func.next_val += 1;
+        let shifted = func.next_val;
+        func.next_val += 1;
+        let cmp_dst = func.blocks[mi].insts[cmp_idx].dst().unwrap();
+        let site_id = match func.blocks[mi].insts[cmp_idx] {
+            IrInst::BinOp { site_id, .. } => site_id,
+            _ => 0,
+        };
+        let mut new_insts = Vec::with_capacity(func.blocks[mi].insts.len() + 2);
+        for (i, inst) in func.blocks[mi].insts.iter().enumerate() {
+            if i == phi_idx {
+                continue;
+            }
+            if i == cmp_idx {
+                new_insts.push(IrInst::ConstInt {
+                    dst: c_lo,
+                    ty: IrType::Int(it),
+                    val: lo,
+                });
+                new_insts.push(IrInst::ConstInt {
+                    dst: c_span,
+                    ty: IrType::Int(it),
+                    val: span,
+                });
+                new_insts.push(IrInst::BinOp {
+                    dst: shifted,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(it),
+                    lhs: x_val,
+                    rhs: c_lo,
+                    site_id,
+                });
+                new_insts.push(IrInst::BinOp {
+                    dst: cmp_dst,
+                    op: if is_le { IrBinOp::Le } else { IrBinOp::Gt },
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(it),
+                    lhs: shifted,
+                    rhs: c_span,
+                    site_id,
+                });
+            } else {
+                new_insts.push(inst.clone());
+            }
+        }
+        func.blocks[mi].insts = new_insts;
+        any_changed = true;
+    }
+    any_changed
+}
