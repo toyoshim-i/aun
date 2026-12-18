@@ -1786,6 +1786,7 @@ fn is_it_mnemonic(mnem: &str) -> bool {
 pub fn align_hot_loop_headers(
     src: &str,
     speed_fn_labels: &std::collections::HashSet<String>,
+    all_fn_labels: &std::collections::HashSet<String>,
 ) -> String {
     if speed_fn_labels.is_empty() {
         return src.to_string();
@@ -1814,8 +1815,13 @@ pub fn align_hot_loop_headers(
         }
         if let Some(lbl) = line.strip_suffix(':') {
             let lbl = lbl.trim();
-            if !lbl.contains("__") && !lbl.starts_with('.') {
-                cur_fn_is_speed = speed_fn_labels.contains(lbl);
+            // #744: Module-qualified function labels contain `__` (e.g. `__core__osc_fm_w_87`),
+            // so match against `speed_fn_labels` / `all_fn_labels` directly instead of `!contains("__")`.
+            if speed_fn_labels.contains(lbl) {
+                cur_fn_is_speed = true;
+            } else if all_fn_labels.contains(lbl) || (!lbl.contains("__") && !lbl.starts_with('.'))
+            {
+                cur_fn_is_speed = false;
             }
             if cur_fn_is_speed && it_rem == 0 {
                 label_info.insert(lbl, (idx, true));
@@ -1846,7 +1852,24 @@ pub fn align_hot_loop_headers(
                     .find(|l| !l.is_empty() && !l.ends_with(':'))
                     .is_some_and(|l| !l.starts_with('.'));
                 if is_code {
-                    hot_headers.insert(lbl_idx);
+                    // #744: If duplicate alias labels share this PC (e.g. `__bb1:` followed by
+                    // `__bb2:`), hoist `.balign 4` before the FIRST label in the contiguous run
+                    // so no NOP splits the alias labels and every alias is 4-byte aligned.
+                    let mut align_idx = lbl_idx;
+                    let mut scan = lbl_idx;
+                    while scan > 0 {
+                        scan -= 1;
+                        let prev = strip_comment(lines[scan]).trim();
+                        if prev.is_empty() {
+                            continue;
+                        }
+                        if prev.ends_with(':') {
+                            align_idx = scan;
+                        } else {
+                            break;
+                        }
+                    }
+                    hot_headers.insert(align_idx);
                 }
             }
         }
@@ -1994,7 +2017,9 @@ size_fn__bb1:
 "#;
         let mut speed_fns = std::collections::HashSet::new();
         speed_fns.insert("hot_fn".to_string());
-        let aligned = align_hot_loop_headers(src, &speed_fns);
+        let mut all_fns = speed_fns.clone();
+        all_fns.insert("size_fn".to_string());
+        let aligned = align_hot_loop_headers(src, &speed_fns, &all_fns);
         assert!(
             aligned.contains("    .balign 4\nhot_fn__bb1:"),
             "expected .balign 4 before hot loop header:\n{aligned}"
@@ -2014,6 +2039,85 @@ size_fn__bb1:
             u16::from_le_bytes([out.bin[2], out.bin[3]]),
             0xBF00,
             "expected 16-bit Thumb NOP (0xBF00) padding before hot loop header"
+        );
+    }
+
+    #[test]
+    fn issue744_aligns_module_qualified_speed_fns_and_duplicate_alias_headers() {
+        let src = r#".org 0x20000000
+size_helper:
+    movs r0, #0
+size_helper__bb1:
+    adds r0, r0, #1
+    cmp r0, #4
+    bne size_helper__bb1
+    bx lr
+__core__osc_fm_w_87:
+    movs r0, #0
+__core__osc_fm_w_87__bb1:
+__core__osc_fm_w_87__bb2:
+    adds r0, r0, #1
+    cmp r0, #16
+    bne __core__osc_fm_w_87__bb2
+    bx lr
+__rp2350b_sdm__modulate_ch_u16_153:
+    movs r0, #0
+__rp2350b_sdm__modulate_ch_u16_153__bb5:
+__rp2350b_sdm__modulate_ch_u16_153__bb6:
+    adds r0, r0, #1
+    cmp r0, #8
+    bne __rp2350b_sdm__modulate_ch_u16_153__bb5
+    bx lr
+__core__cold_helper_99:
+    movs r0, #0
+__core__cold_helper_99__bb1:
+    adds r0, r0, #1
+    cmp r0, #4
+    bne __core__cold_helper_99__bb1
+    bx lr
+"#;
+        let speed_fns: std::collections::HashSet<String> =
+            ["__core__osc_fm_w_87", "__rp2350b_sdm__modulate_ch_u16_153"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let all_fns: std::collections::HashSet<String> = [
+            "size_helper",
+            "__core__osc_fm_w_87",
+            "__rp2350b_sdm__modulate_ch_u16_153",
+            "__core__cold_helper_99",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let aligned = align_hot_loop_headers(src, &speed_fns, &all_fns);
+        assert!(
+            aligned.contains("    .balign 4\n__core__osc_fm_w_87__bb1:\n__core__osc_fm_w_87__bb2:"),
+            "expected .balign 4 before BOTH alias labels in __core__osc_fm_w_87:\n{aligned}"
+        );
+        assert!(
+            aligned.contains(
+                "    .balign 4\n__rp2350b_sdm__modulate_ch_u16_153__bb5:\n__rp2350b_sdm__modulate_ch_u16_153__bb6:"
+            ),
+            "expected .balign 4 before BOTH alias labels in __rp2350b_sdm__modulate_ch_u16_153:\n{aligned}"
+        );
+        assert!(
+            !aligned.contains("    .balign 4\n__core__cold_helper_99__bb1:"),
+            "size-mode module-qualified fn must not be padded:\n{aligned}"
+        );
+        let out = assemble_arm(&aligned, 0x2000_0000, 0x2000_FFFF, None, None).expect("asm");
+        for lbl in [
+            "__core__osc_fm_w_87__bb1",
+            "__core__osc_fm_w_87__bb2",
+            "__rp2350b_sdm__modulate_ch_u16_153__bb5",
+            "__rp2350b_sdm__modulate_ch_u16_153__bb6",
+        ] {
+            let addr = out.symbols[lbl];
+            assert_eq!(addr % 4, 0, "{lbl} must be 4-byte aligned (got {addr:#x})");
+        }
+        assert_eq!(
+            out.symbols["__core__osc_fm_w_87__bb1"],
+            out.symbols["__core__osc_fm_w_87__bb2"]
         );
     }
 }

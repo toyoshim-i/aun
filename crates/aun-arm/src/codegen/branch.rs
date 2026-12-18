@@ -128,4 +128,12 @@ impl Codegen<'_> {
             .map(|f| super::fn_label(self.program, f.id))
             .collect()
     }
+
+    pub(super) fn all_fn_labels(&self) -> std::collections::HashSet<String> {
+        self.program
+            .functions
+            .iter()
+            .map(|f| super::fn_label(self.program, f.id))
+            .collect()
+    }
 }
