@@ -13,7 +13,8 @@ use std::collections::HashMap;
 pub(crate) fn optimize_arm_loops(asm: &str) -> String {
     let s1 = fold_mov_before_adc_sbc(asm);
     let s2 = fold_sub_shr_shl_to_uxt(&s1);
-    hoist_loop_const_index_bias(&s2)
+    let s3 = hoist_loop_const_index_bias(&s2);
+    eliminate_redundant_mov_imm(&s3)
 }
 
 fn is_gpr(tok: &str) -> bool {
@@ -922,6 +923,222 @@ pub(crate) fn fold_in_place_sat_temp_cfg(lines: &mut [String], fn_start: usize, 
         }
         off += 1;
     }
+}
+
+fn parse_arm_u32_imm(tok: &str) -> Option<u32> {
+    let s = tok.trim().strip_prefix('#')?;
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Parses `mov rD, #imm`, `movs rD, #imm`, or `movw rD, #imm` -> `(sets_flags, dst, val)`.
+fn parse_mov_imm(line: &str) -> Option<(bool, &str, u32)> {
+    let t = line.trim();
+    let (sets_flags, rest) = if let Some(r) = t.strip_prefix("movs ") {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix("mov ") {
+        (false, r)
+    } else if let Some(r) = t.strip_prefix("movw ") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (dst, imm_tok) = rest.split_once(',')?;
+    let dst = dst.trim();
+    if !is_gpr(dst) {
+        return None;
+    }
+    let val = parse_arm_u32_imm(imm_tok)?;
+    Some((sets_flags, dst, val))
+}
+
+/// Returns `true` if NZCV flags set at `start - 1` are provably overwritten (or discarded at a
+/// call/return) before any flag-reading instruction within the same basic block (#774).
+fn flags_dead_after_in_bb(lines: &[String], in_asm: &[bool], start: usize) -> bool {
+    for k in start..lines.len() {
+        if in_asm[k] {
+            return false;
+        }
+        let t = lines[k].trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with("//") {
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            return false;
+        }
+        let mn = t.split_whitespace().next().unwrap_or("");
+        if matches!(
+            mn,
+            "cmp"
+                | "cmn"
+                | "tst"
+                | "teq"
+                | "adds"
+                | "subs"
+                | "rsbs"
+                | "ands"
+                | "orrs"
+                | "eors"
+                | "bics"
+                | "lsls"
+                | "lsrs"
+                | "asrs"
+                | "movs"
+                | "mvns"
+                | "muls"
+                | "negs"
+                | "bl"
+                | "blx"
+                | "bx"
+        ) {
+            return true;
+        }
+        if mn == "pop" && t.contains("pc") {
+            return true;
+        }
+        if matches!(
+            mn,
+            "str"
+                | "strb"
+                | "strh"
+                | "strd"
+                | "ldr"
+                | "ldrb"
+                | "ldrh"
+                | "ldrsb"
+                | "ldrsh"
+                | "ldrd"
+                | "mov"
+                | "movw"
+                | "movt"
+                | "mvn"
+                | "add"
+                | "sub"
+                | "rsb"
+                | "and"
+                | "orr"
+                | "eor"
+                | "bic"
+                | "lsl"
+                | "lsr"
+                | "asr"
+                | "mul"
+                | "mla"
+                | "mls"
+                | "smull"
+                | "umull"
+                | "smlal"
+                | "umlal"
+                | "smulwb"
+                | "smlawb"
+                | "smmul"
+                | "smmla"
+                | "ssat"
+                | "usat"
+                | "uxtb"
+                | "uxth"
+                | "sxtb"
+                | "sxth"
+                | "ubfx"
+                | "sbfx"
+                | "bfi"
+                | "rev"
+                | "rev16"
+                | "rbit"
+                | "clz"
+                | "sdiv"
+                | "udiv"
+                | "push"
+        ) {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Eliminates redundant `mov`/`movs`/`movw rD, #imm` within a basic block when `rD` already
+/// holds `#imm` (and, for `movs`, NZCV flags are dead before being overwritten) (#774).
+fn eliminate_redundant_mov_imm(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(ToOwned::to_owned).collect();
+    let in_asm = compute_inline_asm_mask(&lines);
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut known_imm: HashMap<&str, u32> = HashMap::new();
+
+    for i in 0..lines.len() {
+        let line = &lines[i];
+        let t = line.trim();
+        if in_asm[i] {
+            known_imm.clear();
+            out.push(line.clone());
+            continue;
+        }
+        if t.is_empty() || t.starts_with(';') || t.starts_with("//") {
+            out.push(line.clone());
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            known_imm.clear();
+            out.push(line.clone());
+            continue;
+        }
+        if let Some((sets_flags, dst, val)) = parse_mov_imm(t) {
+            if known_imm.get(dst) == Some(&val)
+                && (!sets_flags || flags_dead_after_in_bb(&lines, &in_asm, i + 1))
+            {
+                continue;
+            }
+            known_imm.insert(dst, val);
+            out.push(line.clone());
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("movt ")
+            && let Some((dst, imm_tok)) = rest.split_once(',')
+            && is_gpr(dst.trim())
+            && let Some(hi) = parse_arm_u32_imm(imm_tok)
+        {
+            let dst = dst.trim();
+            if let Some(cur) = known_imm.get_mut(dst) {
+                *cur = (*cur & 0xFFFF) | ((hi & 0xFFFF) << 16);
+            }
+            out.push(line.clone());
+            continue;
+        }
+        let Some((mn, rest)) = t.split_once(' ') else {
+            known_imm.clear();
+            out.push(line.clone());
+            continue;
+        };
+        if is_control_or_barrier(mn) || mn.starts_with("ldm") || mn.starts_with("stm") {
+            if mn != "push" {
+                known_imm.clear();
+            }
+            out.push(line.clone());
+            continue;
+        }
+        if mn == "ldrd" {
+            let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+            if ops.len() >= 2 {
+                known_imm.remove(ops[0]);
+                known_imm.remove(ops[1]);
+            }
+            if rest.contains("],") || rest.contains("]!") {
+                known_imm.retain(|&r, _| !mentions_reg(rest, r));
+            }
+        } else {
+            known_imm.retain(|&r, _| !inst_writes_reg(mn, rest, r));
+        }
+        out.push(line.clone());
+    }
+
+    let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
 }
 
 #[cfg(test)]

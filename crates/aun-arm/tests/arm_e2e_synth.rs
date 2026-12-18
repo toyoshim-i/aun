@@ -1075,3 +1075,77 @@ fn arm_e2e_issue776_fused_mac_shr_preserves_live_r12_self_ptr() {
     assert_eq!(vm.read32(0x2001_0200) as i32, ic1, "#776 ic1 mismatch");
     assert_eq!(vm.read32(0x2001_0204) as i32, ic2, "#776 ic2 mismatch");
 }
+
+/// Issue #774: consecutive zeroing stores must reuse `r0 = #0` instead of emitting a redundant
+/// `movs r0, #0` before every `str`/`strb`.
+#[test]
+fn arm_e2e_issue774_eliminates_redundant_movs_zero_before_consecutive_stores() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        static mut BUS_L: [i32; 8] @ 0x20010000;
+        static mut BUS_R: [i32; 8] @ 0x20010020;
+        static mut BUS_M: [i32; 8] @ 0x20010040;
+        static mut BUS_S: [i32; 8] @ 0x20010060;
+        static mut SUM: i32 @ 0x20010100;
+
+        #[hot]
+        #[inline(never)]
+        fn clear_buses() {
+            for i in 0u32..8u32 {
+                BUS_L[i] = 0i32;
+                BUS_R[i] = 0i32;
+                BUS_M[i] = 0i32;
+                BUS_S[i] = 0i32;
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..8u32 {
+                BUS_L[i] = 11i32;
+                BUS_R[i] = 22i32;
+                BUS_M[i] = 33i32;
+                BUS_S[i] = 44i32;
+            }
+            clear_buses();
+            let mut s: i32 = 0i32;
+            for i in 0u32..8u32 {
+                s = s +% BUS_L[i] +% BUS_R[i] +% BUS_M[i] +% BUS_S[i];
+            }
+            SUM = s;
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #774");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #774");
+    let fn_asm = out
+        .asm_listing
+        .split("// fn clear_buses")
+        .nth(1)
+        .expect("clear_buses")
+        .split("// fn ")
+        .next()
+        .unwrap();
+    let movs_zero = fn_asm
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t == "movs r0, #0" || t == "mov r0, #0"
+        })
+        .count();
+    assert!(
+        movs_zero <= 1,
+        "issue #774: expected at most 1 `movs r0, #0` in clear_buses, got {movs_zero}:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_0100) as i32, 0, "#774 bus clear mismatch");
+}
