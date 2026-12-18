@@ -279,12 +279,13 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
     for bb in &mut func.blocks {
         let mut new_insts: Option<Vec<IrInst>> = None;
         let mut bb_const_divs: HashMap<(IntType, ValueId, i64), ValueId> = HashMap::new();
-        let mut bb_shr: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut bb_shr: HashMap<ValueId, (ValueId, ValueId, IntType, u32)> = HashMap::new();
         let mut bb_shl: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
         let mut same_width_cast: HashMap<ValueId, ValueId> = HashMap::new();
         let orig_len = bb.insts.len();
         for idx in 0..orig_len {
             let mut pre_insert: Option<IrInst> = None;
+            let mut pre_insert2: Option<IrInst> = None;
             {
                 let inst = &mut bb.insts[idx];
                 let replacement = match inst {
@@ -486,14 +487,52 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     changed = true;
                 } else if let IrInst::Cast {
                     dst,
-                    from_ty: IrType::Int(from_it),
-                    to_ty: IrType::Int(to_it),
+                    from_ty,
+                    to_ty,
                     val,
                 } = inst
                 {
-                    if from_it.bit_width() == to_it.bit_width() {
-                        let root = same_width_cast.get(val).copied().unwrap_or(*val);
-                        same_width_cast.insert(*dst, root);
+                    if let (&IrType::Int(from_it), &IrType::Int(to_it)) = (&*from_ty, &*to_ty) {
+                        if from_it.bit_width() == to_it.bit_width() {
+                            let root = same_width_cast.get(val).copied().unwrap_or(*val);
+                            same_width_cast.insert(*dst, root);
+                        } else if to_it.bit_width() < from_it.bit_width()
+                            && let Some(&(_, v2_lhs, _, k2)) = bb_shr.get(val)
+                        {
+                            // #761: Combine mixed signed/unsigned constant right shifts when
+                            // narrowing truncation discards all fill bits (`k1 + k2 + W_out <= W`):
+                            // `(((y >> k1) as T2) >> k2) as T_out` -> `(y >> (k1 + k2)) as T_out`.
+                            let v1 = same_width_cast.get(&v2_lhs).copied().unwrap_or(v2_lhs);
+                            if let Some(&(_, y, y_it, k1)) = bb_shr.get(&v1)
+                                && y_it.bit_width() == from_it.bit_width()
+                                && k1 + k2 + u32::from(to_it.bit_width())
+                                    <= u32::from(from_it.bit_width())
+                            {
+                                let k_sum = i64::from(k1 + k2);
+                                let k_val = next_val;
+                                next_val += 1;
+                                let fused_val = next_val;
+                                next_val += 1;
+                                const_ints.insert(k_val, (y_it, k_sum));
+                                pre_insert = Some(IrInst::ConstInt {
+                                    dst: k_val,
+                                    ty: IrType::Int(y_it),
+                                    val: k_sum,
+                                });
+                                pre_insert2 = Some(IrInst::BinOp {
+                                    dst: fused_val,
+                                    op: IrBinOp::Shr,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Int(y_it),
+                                    lhs: y,
+                                    rhs: k_val,
+                                    site_id: 0,
+                                });
+                                *from_ty = IrType::Int(y_it);
+                                *val = fused_val;
+                                changed = true;
+                            }
+                        }
                     }
                 } else if let IrInst::BinOp {
                     dst,
@@ -581,7 +620,7 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     {
                         let base = same_width_cast.get(lhs).copied().unwrap_or(*lhs);
                         if *op == IrBinOp::Shr {
-                            bb_shr.insert(*dst, (base, k as u32));
+                            bb_shr.insert(*dst, (base, *lhs, *it, k as u32));
                         } else {
                             bb_shl.insert(*dst, (base, k as u32));
                         }
@@ -589,7 +628,7 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     if *op == IrBinOp::Sub
                         && *mode == ArithMode::Wrapping
                         && let Some(&(q_base, k_shl)) = bb_shl.get(rhs)
-                        && let Some(&(u_base, k_shr)) = bb_shr.get(&q_base)
+                        && let Some(&(u_base, _, _, k_shr)) = bb_shr.get(&q_base)
                         && k_shl == k_shr
                         && k_shl < u32::from(it.bit_width())
                         && same_width_cast.get(lhs).copied().unwrap_or(*lhs) == u_base
@@ -703,6 +742,9 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
             if let Some(pre) = pre_insert {
                 let vec = new_insts.get_or_insert_with(|| bb.insts[..idx].to_vec());
                 vec.push(pre);
+                if let Some(pre2) = pre_insert2 {
+                    vec.push(pre2);
+                }
                 vec.push(bb.insts[idx].clone());
             } else if let Some(ref mut vec) = new_insts {
                 vec.push(bb.insts[idx].clone());
