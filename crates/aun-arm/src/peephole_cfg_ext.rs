@@ -1763,14 +1763,252 @@ fn hoist_loop_movw_movt_cfg(lines: &mut [String], fn_start: usize, fn_end: usize
     }
 }
 
+/// Collapses adjacent intra-BB `mov rA, rB; mov rC, rA` copy chains (when `rA` is dead after
+/// `mov rC, rA`):
+/// - Ping-pong `mov r0, r3; mov r3, r0` -> both deleted!
+/// - Two-hop `mov r3, r4; mov r12, r3` -> `mov r12, r4`!
+///
+/// (#719)
+fn coalesce_mov_chains_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut it_rem = 0usize;
+    let mut off = 0usize;
+    while off < len {
+        let abs = fn_start + off;
+        if in_asm[abs] {
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        let t = lines[abs].trim();
+        if t.is_empty() || t.starts_with("//") {
+            off += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        if it_rem > 0 {
+            it_rem -= 1;
+            off += 1;
+            continue;
+        }
+        if let Some((mn, _)) = split_insn(t)
+            && mn.starts_with("it")
+            && mn.len() <= 5
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_rem = mn.len() - 1;
+            off += 1;
+            continue;
+        }
+        if let Some((ra, rb)) = parse_mov_rr(t)
+            && ra != rb
+            && reg_idx_0_12(ra).is_some()
+            && reg_idx_0_12(rb).is_some()
+            && let Some(n1) = next_insn_in_bb(lines, fn_start, off + 1, len)
+            && !in_asm[fn_start + n1]
+            && let Some((rc, ra2)) = parse_mov_rr(&lines[fn_start + n1])
+            && ra2 == ra
+            && reg_idx_0_12(rc).is_some()
+            && (live_after[n1] & reg_mask(ra)) == 0
+        {
+            if rc == rb {
+                lines[abs].clear();
+                lines[fn_start + n1].clear();
+            } else {
+                lines[abs] = format!("    mov {rc}, {rb}");
+                lines[fn_start + n1].clear();
+            }
+            off = n1 + 1;
+            continue;
+        }
+        off += 1;
+    }
+}
+
+/// Hoists a phi-join `mov rDst, rPhi` out of a join label `join:` onto its incoming edges when:
+/// - `join:` is entered by fallthrough from `mov rPhi, rSrc` plus one or more unconditional
+///   `b join` cold branches,
+/// - `rPhi` is dead immediately after `mov rDst, rPhi`.
+///
+/// This turns hot fallthrough `bhi cold; mov r3, r4; join: mov r12, r3` into
+/// `bhi cold; mov r12, r4; join:` (-1 hot instruction per join, #719).
+fn hoist_phi_join_mov_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 4 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    if in_asm[fn_start..fn_end].iter().any(|&x| x)
+        || (0..len).any(|o| {
+            let t = lines[fn_start + o].trim();
+            t.contains('\n') || split_insn(t).is_some_and(|(m, _)| matches!(m, "tbb" | "tbh"))
+        })
+    {
+        return;
+    }
+    let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    // Mark instructions inside `it*` blocks so we never touch predicated `mov` or `b`.
+    let mut in_it = vec![false; len];
+    let mut it_rem = 0usize;
+    for o in 0..len {
+        let t = lines[fn_start + o].trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            it_rem = 0;
+            continue;
+        }
+        if it_rem > 0 {
+            in_it[o] = true;
+            it_rem -= 1;
+            continue;
+        }
+        if let Some((mn, _)) = split_insn(t)
+            && mn.starts_with("it")
+            && mn.len() <= 5
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_rem = mn.len() - 1;
+        }
+    }
+
+    // Collect all branch sources per target label, recording whether every incoming branch is an
+    // unpredicated unconditional `b <lbl>`.
+    let mut uncond_b_srcs: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut has_other_ref: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for o in 0..len {
+        let t = lines[fn_start + o].trim();
+        let Some((mn, ops)) = split_insn(t) else {
+            continue;
+        };
+        if mn == "b" {
+            let tgt = ops.trim();
+            if in_it[o] {
+                has_other_ref.insert(tgt.to_string());
+            } else {
+                uncond_b_srcs.entry(tgt.to_string()).or_default().push(o);
+            }
+        } else if is_cond_branch_mn_ext(mn) {
+            let tgt = if matches!(mn, "cbz" | "cbnz") {
+                ops.split_once(',').map_or("", |(_, tg)| tg.trim())
+            } else {
+                ops.trim()
+            };
+            if !tgt.is_empty() {
+                has_other_ref.insert(tgt.to_string());
+            }
+        }
+    }
+
+    let prev_insn_in_bb = |lines: &[String], before: usize| -> Option<usize> {
+        let mut p = before;
+        while p > 0 {
+            p -= 1;
+            let t = lines[fn_start + p].trim();
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            if t.ends_with(':') || t.starts_with('.') {
+                return None;
+            }
+            return Some(p);
+        }
+        None
+    };
+
+    for l_off in 1..len {
+        let t = lines[fn_start + l_off].trim();
+        let Some(lbl) = t.strip_suffix(':') else {
+            continue;
+        };
+        if lbl.contains(' ') || has_other_ref.contains(lbl) {
+            continue;
+        }
+        let Some(br_srcs) = uncond_b_srcs.get(lbl) else {
+            continue;
+        };
+        if br_srcs.is_empty() {
+            continue;
+        }
+        // Require fallthrough predecessor ending with unpredicated `mov rPhi, rSrc`.
+        let Some(prev_off) = prev_insn_in_bb(lines, l_off) else {
+            continue;
+        };
+        if in_it[prev_off] {
+            continue;
+        }
+        // First instruction in `lbl:` must be unpredicated `mov rDst, rPhi` with `rPhi` dead after.
+        let Some(mov_off) = next_insn_in_bb(lines, fn_start, l_off + 1, len) else {
+            continue;
+        };
+        if in_it[mov_off] {
+            continue;
+        }
+        let Some((rdst, rphi)) = parse_mov_rr(&lines[fn_start + mov_off]) else {
+            continue;
+        };
+        if rdst == rphi || reg_idx_0_12(rdst).is_none() || reg_idx_0_12(rphi).is_none() {
+            continue;
+        }
+        if (live_after[mov_off] & reg_mask(rphi)) != 0 {
+            continue;
+        }
+        let Some((p_dst, p_src)) = parse_mov_rr(&lines[fn_start + prev_off]) else {
+            continue;
+        };
+        if p_dst != rphi || p_src == rphi || reg_idx_0_12(p_src).is_none() {
+            continue;
+        }
+        let (rdst, rphi, p_src) = (rdst.to_string(), rphi.to_string(), p_src.to_string());
+        // Rewrite fallthrough `mov rPhi, p_src` -> `mov rDst, p_src` (or clear if rDst == p_src).
+        if rdst == p_src {
+            lines[fn_start + prev_off].clear();
+        } else {
+            lines[fn_start + prev_off] = format!("    mov {rdst}, {p_src}");
+        }
+        // Update each cold `b lbl` edge to deliver the value in `rDst`.
+        for &br_off in br_srcs {
+            if let Some(bp) = prev_insn_in_bb(lines, br_off)
+                && !in_it[bp]
+                && let Some((bd, bs)) = parse_mov_rr(&lines[fn_start + bp])
+                && bd == rphi
+                && reg_idx_0_12(bs).is_some()
+            {
+                if rdst == bs {
+                    lines[fn_start + bp].clear();
+                } else {
+                    lines[fn_start + bp] = format!("    mov {rdst}, {bs}");
+                }
+            } else {
+                lines[fn_start + br_off] =
+                    format!("    mov {rdst}, {rphi}\n{}", lines[fn_start + br_off]);
+            }
+        }
+        lines[fn_start + mov_off].clear();
+    }
+}
+
 pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: usize) {
     fold_shift_into_sat_cfg(lines, fn_start, fn_end);
+    coalesce_mov_chains_cfg(lines, fn_start, fn_end);
     forward_mov_into_store_cfg(lines, fn_start, fn_end);
     coalesce_alu_mov_across_independent_cfg(lines, fn_start, fn_end);
     fold_add_imm_zero_mem_cfg(lines, fn_start, fn_end);
     cse_movw_movt_after_cfg(lines, fn_start, fn_end);
     hoist_loop_movw_movt_cfg(lines, fn_start, fn_end);
     lower_match_to_tbb_cfg(lines, fn_start, fn_end);
+    hoist_phi_join_mov_cfg(lines, fn_start, fn_end);
 }
 
 #[cfg(test)]
@@ -2187,6 +2425,53 @@ loop_hdr:
             out.matches("movw ").count(),
             1,
             "expected zero movw inside loop:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue719_eliminates_ping_pong_and_hoists_phi_join_mov_across_cold_branch() {
+        // Even sample: `bhi cold; mov r3, r4; join: mov r12, r3; strh r12, [r1, r6, lsl #1]`
+        // Odd sample (post-CSE): `mov r0, r3; mov r3, r0; join2: mov r12, r3; strh r12, [r1, r4, lsl #1]`
+        let asm = "\
+// fn output_mix_block [ret: none] [r9_vals: 0..0]
+output_mix_block:
+    add r3, r4, #24576
+    cmp r3, #49152
+    bhi cold_even
+    mov r3, r4
+join_even:
+    mov r12, r3
+    ldr r3, [r9, #208]
+    strh r12, [r3, r6, lsl #1]
+    orr r3, r0, r1, lsl #16
+    mov r0, r3
+    mov r3, r0
+    mov r12, r3
+    strh r12, [r1, r4, lsl #1]
+    bx lr
+cold_even:
+    movw r3, #0x7FFF
+    b join_even";
+        let out = run_ext(asm);
+        // Even sample: `mov r3, r4` + `join_even: mov r12, r3` hoisted to `mov r12, r4` before `join_even:`.
+        assert!(
+            out.contains(
+                "    bhi cold_even\n    mov r12, r4\njoin_even:\n    ldr r3, [r9, #208]\n    strh r12, [r3, r6, lsl #1]\n"
+            ),
+            "expected even-sample phi-join mov hoisted to mov r12, r4:\n{out}"
+        );
+        assert!(
+            out.contains("    mov r12, r3\n    b join_even"),
+            "expected cold branch to deliver value in r12:\n{out}"
+        );
+        // Odd sample: `mov r0, r3; mov r3, r0` eliminated completely, and `mov r12, r3` forwarded into `strh r3`.
+        assert!(
+            !out.contains("mov r0, r3") && !out.contains("mov r3, r0"),
+            "expected ping-pong mov r0, r3; mov r3, r0 eliminated:\n{out}"
+        );
+        assert!(
+            out.contains("    strh r3, [r1, r4, lsl #1]\n"),
+            "expected odd-sample store to use r3 directly:\n{out}"
         );
     }
 }
