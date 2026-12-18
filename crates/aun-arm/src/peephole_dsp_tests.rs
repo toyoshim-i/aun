@@ -59,3 +59,56 @@ __bb11:
         "issue #366: expected shifted usat fusion after #348 IT clamp:\n{out}"
     );
 }
+
+#[test]
+fn arm_per_function_disk_cache_reuses_unchanged_fns_and_matches_uncached() {
+    let make_asm = |c_imm: u32| {
+        format!(
+            "// fn fn_a\n\
+fn_a:\n\
+    movw r0, #100\n\
+    adds r0, r0, #1\n\
+    adds r0, r0, #2\n\
+    adds r0, r0, #3\n\
+    bx lr\n\
+// fn fn_b\n\
+fn_b:\n\
+    movw r0, #200\n\
+    adds r0, r0, #4\n\
+    adds r0, r0, #5\n\
+    adds r0, r0, #6\n\
+    bx lr\n\
+// fn fn_c\n\
+fn_c:\n\
+    movw r0, #{c_imm}\n\
+    adds r0, r0, #7\n\
+    adds r0, r0, #8\n\
+    adds r0, r0, #9\n\
+    bx lr\n"
+        )
+    };
+    let cache_dir =
+        std::env::temp_dir().join(format!("aun-arm-fn-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let asm1 = make_asm(300);
+    let _out1 = aun_ir::disk_cache::with_active_cache_dir(Some(cache_dir.clone()), || {
+        crate::peephole::peephole_arm(&asm1)
+    });
+    let stats1 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats1.fn_entries, 3);
+
+    // Edit ONLY fn_c -> fn_a and fn_b hit the disk cache; only 1 new fn entry is written.
+    let asm2 = make_asm(400);
+    let out2_cached = aun_ir::disk_cache::with_active_cache_dir(Some(cache_dir.clone()), || {
+        crate::peephole::peephole_arm(&asm2)
+    });
+    let stats2 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats2.fn_entries, 4);
+
+    let out2_uncached =
+        aun_ir::disk_cache::with_active_cache_dir(None, || crate::peephole::peephole_arm(&asm2));
+    assert_eq!(out2_cached, out2_uncached);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

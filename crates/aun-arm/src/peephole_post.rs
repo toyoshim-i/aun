@@ -1075,7 +1075,7 @@ pub(crate) fn run_peephole_arm_parallel(
     asm: &str,
     opt_chunk: impl Fn(&str) -> String + Sync,
 ) -> String {
-    aun_ir::lir_opt::run_parallel_text_peephole(
+    aun_ir::lir_opt::run_parallel_text_peephole_cached(
         "arm::peephole",
         asm,
         |line| line.trim_start().starts_with("// fn "),

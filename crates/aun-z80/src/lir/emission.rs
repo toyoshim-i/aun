@@ -186,6 +186,16 @@ impl LirLine {
         lines.into_iter().map(|line| line.spelling).collect()
     }
 
+    pub(crate) fn spelling(&self) -> &str {
+        &self.spelling
+    }
+
+    pub(crate) fn from_cached_spelling(spelling: String, inline_asm: bool) -> Self {
+        let mut line = Self::parse(spelling);
+        line.inline_asm = inline_asm;
+        line
+    }
+
     pub(crate) fn insert_label(&self, label: String) -> Self {
         Self {
             spelling: format!("{label}:"),

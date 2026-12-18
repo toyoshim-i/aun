@@ -195,6 +195,87 @@ pub fn run_parallel_text_peephole(
     out
 }
 
+/// Like [`run_parallel_text_peephole`], with content-addressed per-function disk caching
+/// when [`crate::disk_cache::active_cache_dir`] is active.
+///
+/// Only use when `opt_chunk` is a pure function of `(phase_name, chunk)` (no unhashed
+/// captured configuration flags).
+pub fn run_parallel_text_peephole_cached(
+    phase_name: &'static str,
+    asm: &str,
+    mut is_fn_boundary: impl FnMut(&str) -> bool,
+    opt_chunk: impl Fn(&str) -> String + Sync,
+) -> String {
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    let mut total_lines = 0usize;
+    let mut fn_count = 0usize;
+    for line in asm.split_inclusive('\n') {
+        total_lines += 1;
+        if is_fn_boundary(line) {
+            fn_count += 1;
+            if offset > start {
+                chunks.push(&asm[start..offset]);
+                start = offset;
+            }
+        }
+        offset += line.len();
+    }
+    if start < asm.len() {
+        chunks.push(&asm[start..]);
+    }
+    let cache_dir = crate::disk_cache::active_cache_dir();
+    let hits = std::sync::atomic::AtomicUsize::new(0);
+    let misses = std::sync::atomic::AtomicUsize::new(0);
+    let _t = crate::timings::phase_detail(phase_name, || {
+        format!("{total_lines} lines, {fn_count} fns")
+    });
+
+    let run_one = |chunk: &str| -> String {
+        if let Some(ref dir) = cache_dir
+            && chunk.len() >= 64
+        {
+            let mut h = crate::disk_cache::Sha256::new();
+            h.update_str("aun-fn-text-v1");
+            h.update_str(crate::disk_cache::compiler_fingerprint());
+            h.update_str(phase_name);
+            h.update_str(chunk);
+            let key = h.finalize_hex();
+            if let Some(bytes) = crate::disk_cache::read_fn_bytes(dir, &key)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return text;
+            }
+            let res = opt_chunk(chunk);
+            let _ = crate::disk_cache::write_fn_bytes(dir, &key, res.as_bytes());
+            misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return res;
+        }
+        opt_chunk(chunk)
+    };
+
+    let parts: Vec<String> = if chunks.len() <= 1 || crate::parallel::jobs() <= 1 {
+        chunks.iter().map(|&c| run_one(c)).collect()
+    } else {
+        crate::parallel::par_map_indexed(&chunks, |_, &chunk| run_one(chunk))
+    };
+    if cache_dir.is_some() {
+        let h = hits.load(std::sync::atomic::Ordering::Relaxed);
+        let m = misses.load(std::sync::atomic::Ordering::Relaxed);
+        if h + m > 0 {
+            crate::timings::note(|| format!("{phase_name}::fn_cache hits={h} misses={m}"));
+        }
+    }
+    let total_len: usize = parts.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total_len);
+    for p in parts {
+        out.push_str(&p);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,7 @@ mod buffer;
 use buffer::LineBuffer;
 
 mod cfg;
+mod fn_cache;
 mod global_reload;
 mod hal_cleanups;
 mod hal_cleanups_ext;
@@ -329,7 +330,33 @@ fn optimize_lines(
         }
     }
 
+    let fn_cache_dir = aun_ir::disk_cache::active_cache_dir();
+    let fn_cache_hits = std::sync::atomic::AtomicUsize::new(0);
+    let fn_cache_misses = std::sync::atomic::AtomicUsize::new(0);
     let mut out = aun_ir::lir_opt::run_parallel_fn_peephole("z80::peephole", units, |mut chunk| {
+        let cache_key = fn_cache_dir.as_ref().and_then(|_| {
+            (chunk.len() >= 4).then(|| {
+                fn_cache::compute_z80_fn_key(
+                    &chunk,
+                    uchiguri_equ.as_ref(),
+                    size_mode,
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
+                    &multi_fn_ram_syms,
+                    &hal_callee_summaries,
+                    &callee_dead_regs,
+                    remat_info,
+                )
+            })
+        });
+        if let (Some(dir), Some(key)) = (&fn_cache_dir, &cache_key)
+            && let Some(bytes) = aun_ir::disk_cache::read_fn_bytes(dir, key)
+            && let Some(cached) = fn_cache::decode_lir_lines(&bytes)
+        {
+            fn_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return cached;
+        }
         let prepended_equ = if let Some(ref eq) = uchiguri_equ
             && detect_uchiguri_base(&chunk).is_none()
         {
@@ -359,8 +386,20 @@ fn optimize_lines(
         {
             opt.remove(0);
         }
+        if let (Some(dir), Some(key)) = (&fn_cache_dir, &cache_key) {
+            let encoded = fn_cache::encode_lir_lines(&opt);
+            let _ = aun_ir::disk_cache::write_fn_bytes(dir, key, &encoded);
+            fn_cache_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         opt
     });
+    if fn_cache_dir.is_some() {
+        let h = fn_cache_hits.load(std::sync::atomic::Ordering::Relaxed);
+        let m = fn_cache_misses.load(std::sync::atomic::Ordering::Relaxed);
+        if h + m > 0 {
+            aun_ir::timings::note(|| format!("z80::peephole::fn_cache hits={h} misses={m}"));
+        }
+    }
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }

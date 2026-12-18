@@ -8,8 +8,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// Minimal FIPS 180-4 SHA-256 streaming hasher (zero external dependencies).
 #[derive(Clone)]
@@ -261,7 +261,26 @@ pub struct CacheStats {
     pub dir: PathBuf,
     pub build_entries: usize,
     pub blob_entries: usize,
+    pub fn_entries: usize,
     pub total_bytes: u64,
+}
+
+fn count_files_recursive(path: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                count = count.saturating_add(count_files_recursive(&p));
+            } else if meta.is_file() {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -286,6 +305,7 @@ fn dir_size_bytes(path: &Path) -> u64 {
 pub fn cache_stats(cache_dir: &Path) -> CacheStats {
     let builds_dir = cache_dir.join("builds");
     let blobs_dir = cache_dir.join("blobs");
+    let fns_dir = cache_dir.join("fns");
     let build_entries = fs::read_dir(&builds_dir)
         .map(|rd| {
             rd.flatten()
@@ -296,11 +316,15 @@ pub fn cache_stats(cache_dir: &Path) -> CacheStats {
     let blob_entries = fs::read_dir(&blobs_dir)
         .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
         .unwrap_or(0);
-    let total_bytes = dir_size_bytes(&builds_dir).saturating_add(dir_size_bytes(&blobs_dir));
+    let fn_entries = count_files_recursive(&fns_dir);
+    let total_bytes = dir_size_bytes(&builds_dir)
+        .saturating_add(dir_size_bytes(&blobs_dir))
+        .saturating_add(dir_size_bytes(&fns_dir));
     CacheStats {
         dir: cache_dir.to_path_buf(),
         build_entries,
         blob_entries,
+        fn_entries,
         total_bytes,
     }
 }
@@ -308,7 +332,7 @@ pub fn cache_stats(cache_dir: &Path) -> CacheStats {
 /// Explicitly deletes all cached entries under `cache_dir` (`aun cache clean`).
 pub fn cache_clean(cache_dir: &Path) -> Result<CacheStats, String> {
     let before = cache_stats(cache_dir);
-    for sub in ["builds", "blobs", "tmp"] {
+    for sub in ["builds", "blobs", "fns", "tmp"] {
         let p = cache_dir.join(sub);
         if p.exists() {
             fs::remove_dir_all(&p)
@@ -431,6 +455,68 @@ pub fn write_blob_bytes(cache_dir: &Path, key: &str, data: &[u8]) -> Result<(), 
         let _ = fs::remove_file(&tmp_path);
     }
     Ok(())
+}
+
+fn fn_entry_dir(cache_dir: &Path, key: &str) -> PathBuf {
+    let shard = if key.len() >= 2 { &key[..2] } else { "00" };
+    cache_dir.join("fns").join(shard)
+}
+
+/// Reads raw bytes for a per-function disk cache entry `<cache_dir>/fns/<k[0..2]>/<key>.bin`.
+pub fn read_fn_bytes(cache_dir: &Path, key: &str) -> Option<Vec<u8>> {
+    let path = fn_entry_dir(cache_dir, key).join(format!("{key}.bin"));
+    fs::read(path).ok()
+}
+
+/// Atomically writes raw bytes for a per-function disk cache entry
+/// `<cache_dir>/fns/<k[0..2]>/<key>.bin`.
+pub fn write_fn_bytes(cache_dir: &Path, key: &str, data: &[u8]) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let shard_dir = fn_entry_dir(cache_dir, key);
+    fs::create_dir_all(&shard_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", shard_dir.display()))?;
+    let final_path = shard_dir.join(format!("{key}.bin"));
+    if final_path.is_file() {
+        return Ok(());
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = shard_dir.join(format!(".tmp-{key}-{pid}-{seq}"));
+    fs::write(&tmp_path, data)
+        .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+fn active_cache_lock() -> &'static RwLock<Option<PathBuf>> {
+    static ACTIVE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(None))
+}
+
+/// Returns the active disk cache directory for the current build scope, if enabled.
+pub fn active_cache_dir() -> Option<PathBuf> {
+    active_cache_lock().read().ok()?.clone()
+}
+
+/// Runs `f` with `dir` installed as the process-wide active disk cache directory
+/// (visible to scoped parallel worker threads) and restores the previous value on exit.
+pub fn with_active_cache_dir<T>(dir: Option<PathBuf>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = active_cache_lock().write() {
+                *g = self.0.take();
+            }
+        }
+    }
+    let prev = active_cache_lock()
+        .write()
+        .ok()
+        .map(|mut g| std::mem::replace(&mut *g, dir));
+    let _guard = Guard(prev.flatten());
+    f()
 }
 
 #[cfg(test)]

@@ -1765,7 +1765,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         .and_then(|(cache_dir, _)| aun_ir::disk_cache::create_staging_dir(cache_dir).ok());
     let effective_out_dir: &Path = stage_dir.as_deref().unwrap_or(parsed.out_dir.as_path());
 
-    let exit_code = match target_arch {
+    let fn_cache_dir = if parsed.no_cache {
+        None
+    } else {
+        parsed
+            .cache_dir
+            .clone()
+            .or_else(aun_ir::disk_cache::default_cache_dir)
+    };
+    let exit_code = aun_ir::disk_cache::with_active_cache_dir(fn_cache_dir, || match target_arch {
         aun_ir::TargetArch::Mcs51 => build_mcs51(
             &program,
             &parsed.opts,
@@ -1875,7 +1883,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 )
             }
         }
-    };
+    });
 
     if let Some(stage) = stage_dir {
         if exit_code == ExitCode::SUCCESS

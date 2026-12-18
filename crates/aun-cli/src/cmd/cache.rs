@@ -91,15 +91,17 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
             println!("  compiler:    {fp_short}");
             println!("  builds (L1): {} entries", stats.build_entries);
             println!("  blobs  (L2): {} entries", stats.blob_entries);
+            println!("  fns    (L2): {} entries", stats.fn_entries);
             println!("  total:       {}", format_bytes(stats.total_bytes));
             ExitCode::SUCCESS
         }
         "clean" => match aun_ir::disk_cache::cache_clean(&dir) {
             Ok(removed) => {
                 println!(
-                    "aun cache clean: removed {} build entries and {} blob entries ({}) from {}",
+                    "aun cache clean: removed {} build entries, {} blob entries, and {} fn entries ({}) from {}",
                     removed.build_entries,
                     removed.blob_entries,
+                    removed.fn_entries,
                     format_bytes(removed.total_bytes),
                     removed.dir.display()
                 );
