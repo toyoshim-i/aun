@@ -1294,15 +1294,11 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     if !p.functions.iter().any(has_target) {
         return false;
     }
-    let ssa_fns: Vec<IrFunction> = p
-        .functions
-        .iter()
-        .map(|f| {
-            let mut c = f.clone();
-            crate::ssa::mem2reg(&mut c);
-            c
-        })
-        .collect();
+    let ssa_fns: Vec<IrFunction> = crate::parallel::par_map_indexed(&p.functions, |_, f| {
+        let mut c = f.clone();
+        crate::ssa::mem2reg(&mut c);
+        c
+    });
     let (globals, bit_globals, ptr_params) = if config.prove_private_globals {
         global_values(
             p,
@@ -1321,53 +1317,54 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
         &config.excluded_private_fns,
     );
     let empty_params: HashMap<u32, Set> = HashMap::new();
-    let mut changed = false;
-    let fn_count = p.functions.len();
-    for fi in 0..fn_count {
-        if !has_target(&p.functions[fi]) {
-            continue;
-        }
-        // SSA keeps refinements on a match scrutinee attached to all its uses,
-        // including copies introduced by earlier SSA destruction.
-        let mut candidate = p.functions[fi].clone();
-        crate::ssa::mem2reg(&mut candidate);
-        if candidate.blocks.is_empty() {
-            continue;
-        }
-        let entry_params = params.get(&candidate.id).unwrap_or(&empty_params);
-        // Only use proofs after convergence. A partial loop analysis is not sound.
-        let Some((_, outputs)) = analyze_function(
-            p,
-            &candidate,
-            &globals,
-            &bit_globals,
-            ptr_params.get(&candidate.id),
-            entry_params,
-        ) else {
-            continue;
-        };
-        let mut function_changed = false;
-        for b in &mut candidate.blocks {
-            if let Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } = b.term
-                && let Some(s) = outputs.get(&b.id).and_then(|env| env.get(&cond))
-                && s.len() == 1
-                && let Some(ConstVal::Bool(t)) = s.iter().next()
-            {
-                b.term = Terminator::Goto(if *t { then_bb } else { else_bb });
-                function_changed = true;
+    let updated: Vec<Option<IrFunction>> =
+        crate::parallel::par_map_indexed(&ssa_fns, |fi, ssa_f| {
+            if !has_target(&p.functions[fi]) || ssa_f.blocks.is_empty() {
+                return None;
             }
-        }
-        if function_changed {
-            crate::ssa::destruct_ssa_with_options(
-                &mut candidate,
-                config.rematerialize_local_loads,
-                config.demote_cross_block_ssa,
-            );
-            p.functions[fi] = candidate;
+            // SSA keeps refinements on a match scrutinee attached to all its uses,
+            // including copies introduced by earlier SSA destruction.
+            let mut candidate = ssa_f.clone();
+            let entry_params = params.get(&candidate.id).unwrap_or(&empty_params);
+            // Only use proofs after convergence. A partial loop analysis is not sound.
+            let (_, outputs) = analyze_function(
+                p,
+                &candidate,
+                &globals,
+                &bit_globals,
+                ptr_params.get(&candidate.id),
+                entry_params,
+            )?;
+            let mut function_changed = false;
+            for b in &mut candidate.blocks {
+                if let Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } = b.term
+                    && let Some(s) = outputs.get(&b.id).and_then(|env| env.get(&cond))
+                    && s.len() == 1
+                    && let Some(ConstVal::Bool(t)) = s.iter().next()
+                {
+                    b.term = Terminator::Goto(if *t { then_bb } else { else_bb });
+                    function_changed = true;
+                }
+            }
+            if function_changed {
+                crate::ssa::destruct_ssa_with_options(
+                    &mut candidate,
+                    config.rematerialize_local_loads,
+                    config.demote_cross_block_ssa,
+                );
+                Some(candidate)
+            } else {
+                None
+            }
+        });
+    let mut changed = false;
+    for (fi, maybe_fn) in updated.into_iter().enumerate() {
+        if let Some(f) = maybe_fn {
+            p.functions[fi] = f;
             changed = true;
         }
     }
