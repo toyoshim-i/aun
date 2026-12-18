@@ -394,9 +394,9 @@ where
 
     if !profile.has_hw_bcd && !profile.lower_bcd_before_opt {
         crate::bcd::lower_portable(&mut prog);
-        for func in &mut prog.functions {
+        crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
             crate::opt::run_cleanup_loop(func, &opt_config);
-        }
+        });
     }
 
     crate::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
@@ -435,7 +435,7 @@ where
     post_loop_hook(&mut prog);
 
     if opts.release && profile.schedule_scalar_temps {
-        for func in &mut prog.functions {
+        crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
             if arch == TargetArch::Arm {
                 crate::schedule::sink_product_chains(func);
                 crate::cubic::share_differences(func);
@@ -444,7 +444,7 @@ where
                 crate::schedule::fold_sign_decrements(func);
                 crate::schedule::sink_scalar_temps(func);
             }
-        }
+        });
     }
 
     if profile.uses_uchiguri_static_frames {
@@ -469,9 +469,9 @@ where
         if !crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None).is_empty()
             && crate::finite::fold_proven_branches(&mut prog, &opt_config)
         {
-            for func in &mut prog.functions {
+            crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
                 crate::opt::optimize_function_with_config(func, &opt_config);
-            }
+            });
             crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
         }
     }

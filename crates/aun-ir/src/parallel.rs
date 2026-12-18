@@ -132,6 +132,27 @@ where
         .collect()
 }
 
+/// Mutates each element of `items` in parallel with `f(index, &mut item)`, preserving canonical
+/// index order and bit-for-bit determinism.
+pub fn par_for_each_mut_vec<T, F>(items: &mut Vec<T>, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync,
+{
+    let n = items.len();
+    if n <= 1 || jobs() <= 1 {
+        for (i, item) in items.iter_mut().enumerate() {
+            f(i, item);
+        }
+        return;
+    }
+    let taken = std::mem::take(items);
+    *items = par_map_into(taken, |i, mut item| {
+        f(i, &mut item);
+        item
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

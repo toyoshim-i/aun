@@ -434,9 +434,9 @@ pub fn optimize_program_with_cost_model(
     // Elide redundant BCD operand snapshots before LICM + SSA destruction can hoist and
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
     elide_bcd_operand_snapshots(program);
-    for func in &mut program.functions {
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         optimize_function_with_config(func, cfg);
-    }
+    });
     fold_const_rom_loads(program, cfg);
     elide_bcd_operand_snapshots(program);
     optimize_bcd_chains(program);
@@ -449,25 +449,25 @@ pub fn optimize_program_with_cost_model(
         fold_const_rom_loads(program, cfg);
     }
     if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
-        for func in &mut program.functions {
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             run_cleanup_loop(func, cfg);
-        }
+        });
     }
     // Drop unreachable private functions before finite value-set analysis so dead callers'
     // stores do not pollute reachable globals' proven value sets (#708).
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
     if crate::finite::fold_proven_branches(program, cfg) {
-        for func in &mut program.functions {
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             run_cleanup_loop(func, cfg);
-        }
+        });
     }
     let fn_goals: Vec<crate::OptGoal> = program
         .functions
         .iter()
         .map(|f| program.fn_opt_goal(f.id))
         .collect();
-    for (func, goal) in program.functions.iter_mut().zip(fn_goals) {
-        if goal == crate::OptGoal::Speed {
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |idx, func| {
+        if fn_goals[idx] == crate::OptGoal::Speed {
             let mut changed = thread_correlated_branches(func);
             if !cfg.unroll_small_loops && !func.blocks.is_empty() {
                 let mut unswitch_done = std::collections::HashSet::new();
@@ -482,21 +482,21 @@ pub fn optimize_program_with_cost_model(
                 run_cleanup_loop(func, cfg);
             }
         }
-    }
+    });
     if cfg.rematerialize_local_loads
         && global_remat::rematerialize_unmodified_global_locals(program)
     {
-        for func in &mut program.functions {
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             run_cleanup_loop(func, cfg);
-        }
+        });
     }
     const_init_ldir::outline_const_static_init_tables(program);
     const_init_ldir::hoist_param_stores_to_local_structs(program);
     const_init_ldir::hoist_diamond_temp_slot_copies(program);
     if !cfg.demote_cross_block_ssa {
-        for func in &mut program.functions {
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             sink::sink_pure_defs(func, true);
-        }
+        });
     }
     bank::coalesce_bank_regions(program);
     crate::outline::outline_semantic_mir(program);
@@ -511,12 +511,19 @@ pub fn strip_disabled_asserts<F>(program: &mut IrProgram, cfg: &OptConfig, keep:
 where
     F: Fn(crate::AssertKind) -> bool,
 {
-    for func in &mut program.functions {
+    let keep_user = keep(crate::AssertKind::User);
+    let keep_range = keep(crate::AssertKind::Range);
+    let keep_bounds = keep(crate::AssertKind::Bounds);
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         let mut stripped = false;
         for bb in &mut func.blocks {
             let before = bb.insts.len();
             bb.insts.retain(|inst| match inst {
-                IrInst::Assert { kind, .. } => keep(*kind),
+                IrInst::Assert { kind, .. } => match kind {
+                    crate::AssertKind::User => keep_user,
+                    crate::AssertKind::Range => keep_range,
+                    crate::AssertKind::Bounds => keep_bounds,
+                },
                 _ => true,
             });
             if bb.insts.len() != before {
@@ -526,7 +533,7 @@ where
         if stripped {
             run_cleanup_loop(func, cfg);
         }
-    }
+    });
 }
 
 /// Optimizes a single `IrFunction` in-place until fixed point with Z80-default config.
