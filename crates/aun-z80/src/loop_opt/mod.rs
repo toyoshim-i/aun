@@ -23,9 +23,9 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
         .iter()
         .map(|e| e.ret.as_ref().map(|(ty, _)| ty.clone()))
         .collect();
-    for func in &mut program.functions {
+    aun_ir::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         if func.blocks.is_empty() {
-            continue;
+            return;
         }
         let coalesced_sib = coalesce_sibling_static_index_addrs_with_policy(func, 127, !is_release);
         let coalesced_off = coalesce_offset_index_addrs_with_policy(func, 127, is_release);
@@ -40,7 +40,7 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
         // Re-colocate `(Div, Rem)` pairs separated by `StoreLocal`/`LoadLocal` inserted
         // during slot promotion or cross-block rematerialization (#562).
         colocate_div_rem(func);
-    }
+    });
 }
 
 /// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-configured.

@@ -874,30 +874,35 @@ pub(crate) fn schedule_cortex_m33_loops(asm: &str) -> String {
         return String::new();
     }
 
-    // Partition by `// fn ` markers so label lookup stays function-local.
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    // Partition by `// fn ` markers so label lookup stays function-local and each function
+    // schedules independently in parallel.
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
     let mut fn_start = 0usize;
     let mut seen_fn = false;
 
     for (idx, line) in lines.iter().enumerate() {
         if line.starts_with("// fn ") {
-            if seen_fn {
-                out.extend(schedule_function_lines(&lines[fn_start..idx]));
-            } else {
-                for l in &lines[fn_start..idx] {
-                    out.push((*l).to_string());
-                }
+            if idx > fn_start {
+                spans.push((fn_start, idx, seen_fn));
             }
             fn_start = idx;
             seen_fn = true;
         }
     }
-    if seen_fn {
-        out.extend(schedule_function_lines(&lines[fn_start..]));
-    } else {
-        for l in &lines[fn_start..] {
-            out.push((*l).to_string());
+    if fn_start < lines.len() {
+        spans.push((fn_start, lines.len(), seen_fn));
+    }
+
+    let chunks = aun_ir::parallel::par_map_indexed(&spans, |_, &(s, e, is_fn)| {
+        if is_fn {
+            schedule_function_lines(&lines[s..e])
+        } else {
+            lines[s..e].iter().map(|l| (*l).to_string()).collect()
         }
+    });
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for chunk in chunks {
+        out.extend(chunk);
     }
 
     // Ensure any `.end_sram_code` / trailing newline matches input formatting.

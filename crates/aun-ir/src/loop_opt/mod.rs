@@ -183,10 +183,11 @@ pub fn optimize_mir_loops_with_policy(
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
+    let externs = &program.externs;
     let size_mode = program.opt_goal == OptGoal::Size;
-    for func in &mut program.functions {
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         if func.blocks.is_empty() {
-            continue;
+            return;
         }
         access_ref_locals_directly(func);
         thread_short_circuit_joins(func);
@@ -242,13 +243,7 @@ pub fn optimize_mir_loops_with_policy(
         }
         coalesce_phi_copies(func);
         if policy.schedule_loads {
-            schedule_loads_near_use_with_context(
-                func,
-                structs,
-                machines,
-                globals,
-                &program.externs,
-            );
+            schedule_loads_near_use_with_context(func, structs, machines, globals, externs);
             sink_join_copies_into_preds(func);
         }
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
@@ -259,6 +254,6 @@ pub fn optimize_mir_loops_with_policy(
             sink_pure_exprs_into_branches(func);
         }
         sink_branch_cmp_to_end(func);
-    }
+    });
     drop_unused_smc_self(program);
 }
