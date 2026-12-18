@@ -12,7 +12,8 @@ use std::collections::HashMap;
 
 pub(crate) fn optimize_arm_loops(asm: &str) -> String {
     let s1 = fold_mov_before_adc_sbc(asm);
-    hoist_loop_const_index_bias(&s1)
+    let s2 = fold_sub_shr_shl_to_uxt(&s1);
+    hoist_loop_const_index_bias(&s2)
 }
 
 fn is_gpr(tok: &str) -> bool {
@@ -209,6 +210,82 @@ fn fold_mov_before_adc_sbc(asm: &str) -> String {
     }
 
     let mut res = out.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+/// Folds `lsr|lsrs|asr|asrs rQ, rU, #16|#8; [0..=3 independent insts]; sub rDst, rU, rQ, lsl #16|#8`
+/// into `uxth rDst, rU` / `uxtb rDst, rU` (#759).
+/// Bit-exact for all signed and unsigned 32-bit values of `rU` and breaks the RAW dependency on `rQ`.
+fn fold_sub_shr_shl_to_uxt(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(ToOwned::to_owned).collect();
+    let in_asm = compute_inline_asm_mask(&lines);
+
+    for i in 0..lines.len() {
+        if in_asm[i] {
+            continue;
+        }
+        let t = lines[i].trim();
+        let Some((mn, rest)) = t.split_once(' ') else {
+            continue;
+        };
+        if !matches!(mn, "lsr" | "lsrs" | "asr" | "asrs") {
+            continue;
+        }
+        let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+        if ops.len() != 3 {
+            continue;
+        }
+        let (rq, ru, sh_s) = (ops[0], ops[1], ops[2]);
+        if !is_gpr(rq) || !is_gpr(ru) || rq == ru {
+            continue;
+        }
+        let uxt_mn = match sh_s {
+            "#16" => "uxth",
+            "#8" => "uxtb",
+            _ => continue,
+        };
+        let expected_sh = format!("lsl {sh_s}");
+        let rq_s = rq.to_string();
+        let ru_s = ru.to_string();
+
+        let max_k = (i + 5).min(lines.len());
+        for k in (i + 1)..max_k {
+            if in_asm[k] {
+                break;
+            }
+            let tk = lines[k].trim();
+            if tk.is_empty() || tk.ends_with(':') || tk.starts_with('.') || tk.starts_with(';') {
+                break;
+            }
+            let Some((mn_k, rest_k)) = tk.split_once(' ') else {
+                break;
+            };
+            if is_control_or_barrier(mn_k) {
+                break;
+            }
+            if mn_k == "sub" {
+                let kops: Vec<&str> = rest_k.split(',').map(str::trim).collect();
+                if kops.len() == 4
+                    && is_gpr(kops[0])
+                    && kops[1] == ru_s
+                    && kops[2] == rq_s
+                    && kops[3] == expected_sh
+                {
+                    let dst = kops[0].to_string();
+                    lines[k] = format!("    {uxt_mn} {dst}, {ru_s}");
+                    break;
+                }
+            }
+            if inst_writes_reg(mn_k, rest_k, &rq_s) || inst_writes_reg(mn_k, rest_k, &ru_s) {
+                break;
+            }
+        }
+    }
+
+    let mut res = lines.join("\n");
     if asm.ends_with('\n') {
         res.push('\n');
     }

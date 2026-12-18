@@ -158,3 +158,115 @@ fn arm_e2e_issue755_catmull_rom_bias_hoist_adc_and_unroll() {
         "Catmull-Rom VM output mismatch"
     );
 }
+
+const ISSUE759_SRC: &str = r#"
+    target repro : arm(cortex_m33) {
+        space XipFlash : code        @ 0x10000000..0x103FFFFF;
+        space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+        space SramData : ram         @ 0x20010000..0x2007FFFF;
+        space ScratchX : state_frame @ 0x20080000..0x200807FF;
+        stack Msp                    @ 0x20080800..0x20080FFF;
+    }
+
+    static mut IN_SAMPLES: [i16; 4] @ 0x20010000;
+    static mut OUT_SDM: [u16; 200] @ 0x20010100;
+    volatile static mut RES759: u32 @ 0x20010300;
+
+    #[inline(never)]
+    #[hot]
+    fn modulate_ch_u16_strided(
+        samples: &[i16; 4],
+        dst: &mut [u16; 200],
+        mut_err1: i32,
+        mut_err2: i32,
+    ) -> u32 {
+        let mut e1: i32 = mut_err1;
+        let mut e2: i32 = mut_err2;
+        let mut pos: u32 = 0u32;
+        for n in 0u32..4u32 {
+            let x: i32 = (62i32 << 16i32) +% ((samples[n] as i32) *% 122i32);
+            for _os in 0u32..25u32 {
+                let u: i32 = x +% (e1 << 1i32) -% e2;
+                let q: i32 = u >> 16i32;
+                dst[pos] = q as u16;
+                let err: i32 = u -% (q << 16i32);
+                e2 = e1;
+                e1 = err;
+                pos = pos +% 2u32;
+            }
+        }
+        pos +% (e1 as u32)
+    }
+
+    pub fn main() {
+        IN_SAMPLES[0u32] = 1000i16;
+        IN_SAMPLES[1u32] = -2000i16;
+        IN_SAMPLES[2u32] = 5000i16;
+        IN_SAMPLES[3u32] = -3000i16;
+        let r = modulate_ch_u16_strided(&IN_SAMPLES, &mut OUT_SDM, 0i32, 0i32);
+        let mut sum: u32 = r;
+        for i in 0u32..200u32 {
+            sum = sum +% (OUT_SDM[i] as u32);
+        }
+        RES759 = sum;
+    }
+"#;
+
+#[test]
+fn arm_e2e_issue759_sdm_full_unroll_25x_and_uxth() {
+    let prog = aun_front::compile_str(0, ISSUE759_SRC).expect("frontend #759");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #759");
+
+    let fn_asm = out
+        .asm_listing
+        .split("// fn modulate_ch_u16_strided ")
+        .nth(1)
+        .expect("modulate_ch_u16_strided label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+
+    // 1. Inner 25-iter loop in `#[hot]` must be fully unrolled (25 `strh` stores).
+    let strh_count = fn_asm.matches("strh ").count();
+    assert!(
+        strh_count >= 25,
+        "issue #759: expected 25x full unroll of #[hot] SDM inner loop (got {strh_count} strh):\n{fn_asm}"
+    );
+    // 2. `u -% (q << 16)` where `q = u >> 16` must fold to `uxth` with zero `lsl #16` subs.
+    assert!(
+        fn_asm.contains("uxth ") && !fn_asm.contains(", lsl #16"),
+        "issue #759: expected `u -% ((u >> 16) << 16)` folded to `uxth`:\n{fn_asm}"
+    );
+
+    // 3. Bit-exact ThumbVm execution.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+
+    let samples = [1000i16, -2000, 5000, -3000];
+    let mut dst = [0u16; 200];
+    let mut e1 = 0i32;
+    let mut e2 = 0i32;
+    let mut pos = 0usize;
+    for &s in &samples {
+        let x = (62i32 << 16).wrapping_add((s as i32).wrapping_mul(122));
+        for _ in 0..25 {
+            let u = x.wrapping_add(e1 << 1).wrapping_sub(e2);
+            let q = u >> 16;
+            dst[pos] = q as u16;
+            let err = u.wrapping_sub(q << 16);
+            e2 = e1;
+            e1 = err;
+            pos += 2;
+        }
+    }
+    let mut expected = (pos as u32).wrapping_add(e1 as u32);
+    for &v in &dst {
+        expected = expected.wrapping_add(v as u32);
+    }
+    assert_eq!(vm.read32(0x2001_0300), expected, "SDM #759 VM mismatch");
+}

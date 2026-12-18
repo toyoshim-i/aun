@@ -279,6 +279,9 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
     for bb in &mut func.blocks {
         let mut new_insts: Option<Vec<IrInst>> = None;
         let mut bb_const_divs: HashMap<(IntType, ValueId, i64), ValueId> = HashMap::new();
+        let mut bb_shr: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut bb_shl: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut same_width_cast: HashMap<ValueId, ValueId> = HashMap::new();
         let orig_len = bb.insts.len();
         for idx in 0..orig_len {
             let mut pre_insert: Option<IrInst> = None;
@@ -481,6 +484,17 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     }
                     *inst = new_inst;
                     changed = true;
+                } else if let IrInst::Cast {
+                    dst,
+                    from_ty: IrType::Int(from_it),
+                    to_ty: IrType::Int(to_it),
+                    val,
+                } = inst
+                {
+                    if from_it.bit_width() == to_it.bit_width() {
+                        let root = same_width_cast.get(val).copied().unwrap_or(*val);
+                        same_width_cast.insert(*dst, root);
+                    }
                 } else if let IrInst::BinOp {
                     dst,
                     op,
@@ -556,6 +570,42 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             *other = b;
                             changed = true;
                         }
+                    }
+                    // #759: Fold `u -% ((u >> k) << k)` -> `u & ((1 << k) - 1)` for any signed
+                    // or unsigned integer width (`1 <= k < bits(T)`). Bit-exact for all `u`
+                    // (including negative signed values) and lowers to 16-bit `uxth` for `k == 16`.
+                    if matches!(*op, IrBinOp::Shr | IrBinOp::Shl)
+                        && let Some(&(_, k)) = const_ints.get(rhs)
+                        && k > 0
+                        && k < i64::from(it.bit_width())
+                    {
+                        let base = same_width_cast.get(lhs).copied().unwrap_or(*lhs);
+                        if *op == IrBinOp::Shr {
+                            bb_shr.insert(*dst, (base, k as u32));
+                        } else {
+                            bb_shl.insert(*dst, (base, k as u32));
+                        }
+                    }
+                    if *op == IrBinOp::Sub
+                        && *mode == ArithMode::Wrapping
+                        && let Some(&(q_base, k_shl)) = bb_shl.get(rhs)
+                        && let Some(&(u_base, k_shr)) = bb_shr.get(&q_base)
+                        && k_shl == k_shr
+                        && k_shl < u32::from(it.bit_width())
+                        && same_width_cast.get(lhs).copied().unwrap_or(*lhs) == u_base
+                    {
+                        let mask = (1i64 << k_shl) - 1;
+                        let k_val = next_val;
+                        next_val += 1;
+                        const_ints.insert(k_val, (*it, mask));
+                        pre_insert = Some(IrInst::ConstInt {
+                            dst: k_val,
+                            ty: IrType::Int(*it),
+                            val: mask,
+                        });
+                        *op = IrBinOp::BitAnd;
+                        *rhs = k_val;
+                        changed = true;
                     }
                     // #538: On 32-bit+ targets with fast multiply, rewrite `x % C` into
                     // `x -% (q *% C)` when `q = x / C` was already computed in the same block.
