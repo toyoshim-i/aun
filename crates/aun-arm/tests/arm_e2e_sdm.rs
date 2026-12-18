@@ -1624,3 +1624,123 @@ fn arm_e2e_issue685_phi_slot_mul64_in_join_block() {
         out.asm_listing
     );
 }
+
+#[test]
+fn arm_e2e_issue737_const_div_rem_granlund_montgomery() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        volatile static mut IN_S: i32 @ 0x20010000;
+        volatile static mut IN_U: u32 @ 0x20010004;
+        volatile static mut OUT_S: [i32; 7] @ 0x20010010;
+        volatile static mut OUT_U: [u32; 6] @ 0x20010040;
+
+        #[inline(never)]
+        fn run_signed(x: i32) {
+            OUT_S[0] = x / 16129i32;
+            OUT_S[1] = x / 32512i32;
+            OUT_S[2] = x / 129032i32;
+            OUT_S[3] = x / 6i32;
+            OUT_S[4] = x / 7i32;
+            OUT_S[5] = x / -7i32;
+            OUT_S[6] = x % 16129i32;
+        }
+
+        #[inline(never)]
+        fn run_unsigned(x: u32) {
+            OUT_U[0] = x / 16129u32;
+            OUT_U[1] = x / 32512u32;
+            OUT_U[2] = x / 129032u32;
+            OUT_U[3] = x / 6u32;
+            OUT_U[4] = x / 7u32;
+            OUT_U[5] = x % 7u32;
+        }
+
+        pub fn main() {
+            run_signed(IN_S);
+            run_unsigned(IN_U);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #737");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #737 speed");
+
+    assert!(
+        !out.asm_listing.contains("sdiv ") && !out.asm_listing.contains("udiv "),
+        "issue #737: Speed mode must strength-reduce all constant divisors without sdiv/udiv:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("smmul ")
+            && out.asm_listing.contains("smmla ")
+            && out.asm_listing.contains("umull "),
+        "issue #737: expected smmul, smmla, and umull in Speed mode:\n{}",
+        out.asm_listing
+    );
+
+    let signed_inputs: [i32; 10] = [
+        0,
+        1,
+        -1,
+        16128,
+        16129,
+        -16129,
+        -16130,
+        129032 * 5 + 3,
+        i32::MAX,
+        i32::MIN,
+    ];
+    let unsigned_inputs: [u32; 10] = [
+        0,
+        1,
+        6,
+        7,
+        16128,
+        16129,
+        32512 * 3 + 5,
+        129032 * 5 + 3,
+        0x8000_0000,
+        u32::MAX,
+    ];
+    for (&s, &u) in signed_inputs.iter().zip(unsigned_inputs.iter()) {
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        vm.write32(0x2001_0000, s as u32);
+        vm.write32(0x2001_0004, u);
+        let stop = vm.run(200_000);
+        assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+        let exp_s = [
+            s / 16129,
+            s / 32512,
+            s / 129032,
+            s / 6,
+            s / 7,
+            s / -7,
+            s % 16129,
+        ];
+        for (i, &e) in exp_s.iter().enumerate() {
+            let got = vm.read32(0x2001_0010 + (i as u32) * 4) as i32;
+            assert_eq!(got, e, "signed case {i} mismatch for x={s}");
+        }
+        let exp_u = [u / 16129, u / 32512, u / 129032, u / 6, u / 7, u % 7];
+        for (i, &e) in exp_u.iter().enumerate() {
+            let got = vm.read32(0x2001_0040 + (i as u32) * 4);
+            assert_eq!(got, e, "unsigned case {i} mismatch for x={u}");
+        }
+    }
+
+    // Size mode must still use compact hardware sdiv/udiv.
+    let mut size_prog = aun_front::compile_str(0, src).expect("front #737 size");
+    size_prog.opt_goal = aun_ir::OptGoal::Size;
+    let out_size = compile_arm(&size_prog, CompileOptions::release()).expect("arm #737 size");
+    assert!(
+        out_size.asm_listing.contains("sdiv ") && out_size.asm_listing.contains("udiv "),
+        "issue #737: Size mode should retain hardware sdiv/udiv:\n{}",
+        out_size.asm_listing
+    );
+}
