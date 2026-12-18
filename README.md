@@ -39,7 +39,7 @@
 ## Documentation
 
 - [Design Specification](docs/design-spec.md) — Architectural decisions, overview, and roadmap
-- [Compiler Internals](docs/internals.md) — 5-layer compiler pipeline, MIR optimizer, *Uchiguri* RAM overlay, register promotion, peephole, and relocatable SDASZ80 emitter
+- [Compiler Internals](docs/internals.md) — 5-layer compiler pipeline, MIR optimizer, auto-clustering & parallel compilation, 2-level disk cache, *Uchiguri* RAM overlay, peephole, and linkers
 - [Language Reference](docs/language-reference.md) — Grammar, types, fixed-point, borrow rules, `Pool`/`Handle`, state machines, and FFI
 - [Idiomatic Aun & Practical Cookbook](docs/idiomatic-aun.md) — Patterns for hierarchical state machines, `#[swap_boundary]` / `on_swap` overlays, `Pool`/`Handle` data modeling, banking/ISRs, and C/ASM migration
 - [Target & Memory Specification](docs/target-and-memory.md) — Target DSL, CPU variants, *Uchiguri* static RAM overlay, bank/interrupt safety, and code overlays
