@@ -49,18 +49,88 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     optimize_z80_specific_mir(program, is_release);
 }
 
-/// Select LDIR after scheduling, leaving the existing zero-trip guard intact.
+/// Resolves a verified `(min, max)` range for `slot` from `local_ranges`, tracing through
+/// single-def `Cast(LoadLocal(src))` / `LoadLocal(src)` copies (e.g. `let n: u16 = w as u16;`).
+fn resolve_slot_range(
+    f: &IrFunction,
+    local_ranges: &std::collections::HashMap<(u32, SlotId), (i64, i64)>,
+    mut slot: SlotId,
+) -> Option<(i64, i64)> {
+    for _ in 0..4 {
+        if let Some(&r) = local_ranges.get(&(f.id, slot)) {
+            return Some(r);
+        }
+        let mut stores = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                IrInst::StoreLocal { slot: s, val, .. } if *s == slot => Some(*val),
+                _ => None,
+            });
+        let mut v = stores.next()?;
+        if stores.next().is_some() {
+            return None;
+        }
+        for _ in 0..4 {
+            let def = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.dst() == Some(v));
+            match def {
+                Some(IrInst::Cast { val, .. }) => v = *val,
+                Some(IrInst::LoadLocal { slot: src, .. }) => {
+                    slot = *src;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    local_ranges.get(&(f.id, slot)).copied()
+}
+
+pub(crate) fn ldi_run_template(count: u16) -> String {
+    let mut s = String::with_capacity(usize::from(count) * 4);
+    for i in 0..count {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.push_str("ldi");
+    }
+    s
+}
+
+/// Select LDIR / unrolled LDI after scheduling, leaving any needed zero-trip guard intact.
 pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
-    for f in &mut program.functions {
+    let local_ranges = program.local_ranges.clone();
+    let fn_goals: Vec<aun_ir::OptGoal> = program
+        .functions
+        .iter()
+        .map(|f| program.fn_opt_goal(f.id))
+        .collect();
+    for (fi, f) in program.functions.iter_mut().enumerate() {
+        let is_speed = fn_goals[fi] == aun_ir::OptGoal::Speed;
         if !f.blocks.iter().any(|b| {
             matches!(b.term, Terminator::Branch{then_bb,..} if then_bb == b.id)
-                && b.insts
-                    .iter()
-                    .any(|i| matches!(i, IrInst::LoadPtr { volatile: true, .. }))
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::LoadPtr {
+                            ty: IrType::Int(IntType::U8),
+                            ..
+                        }
+                    )
+                })
         }) {
             continue;
         }
         for copy in volatile_copies(f) {
+            let count_range = copy
+                .const_count
+                .map(|k| (i64::from(k), i64::from(k)))
+                .or_else(|| resolve_slot_range(f, &local_ranges, copy.count));
             let word = IrType::Int(IntType::U16);
             let u8_ty = IrType::Int(IntType::U8);
             let mut inputs = vec![];
@@ -87,48 +157,68 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 }
                 inputs.push((reg.to_string(), dst, word.clone()));
             }
-            let count_ty = f.locals[copy.count as usize].ty.clone();
-            if count_ty == u8_ty {
-                // Pass `u8` count directly in `C` with `B = 0` so Z80 codegen avoids
-                // widening through `HL` (which would clobber an entry `src` in `HL`, #678).
-                let c_val = f.next_val;
-                let z_val = f.next_val + 1;
-                f.next_val += 2;
-                body_insts.push(IrInst::LoadLocal {
-                    dst: c_val,
-                    slot: copy.count,
-                    ty: u8_ty.clone(),
-                });
-                body_insts.push(IrInst::ConstInt {
-                    dst: z_val,
-                    ty: u8_ty.clone(),
-                    val: 0,
-                });
-                inputs.push(("c".to_string(), c_val, u8_ty.clone()));
-                inputs.push(("b".to_string(), z_val, u8_ty.clone()));
-            } else {
-                let mut dst = f.next_val;
-                f.next_val += 1;
-                body_insts.push(IrInst::LoadLocal {
-                    dst,
-                    slot: copy.count,
-                    ty: count_ty.clone(),
-                });
-                if count_ty != word {
-                    let val = dst;
-                    dst = f.next_val;
+            let use_unrolled_ldi = copy
+                .const_count
+                .is_some_and(|k| (is_speed && k <= 16) || (!is_speed && k <= 2));
+            let template: String = if let Some(k) = copy.const_count {
+                if use_unrolled_ldi {
+                    ldi_run_template(k)
+                } else {
+                    let dst = f.next_val;
                     f.next_val += 1;
-                    body_insts.push(IrInst::Cast {
+                    body_insts.push(IrInst::ConstInt {
                         dst,
-                        val,
-                        from_ty: count_ty.clone(),
-                        to_ty: word.clone(),
+                        ty: word.clone(),
+                        val: i64::from(k),
                     });
+                    inputs.push(("bc".to_string(), dst, word.clone()));
+                    "ldir".into()
                 }
-                inputs.push(("bc".to_string(), dst, word.clone()));
-            }
+            } else {
+                let count_ty = f.locals[copy.count as usize].ty.clone();
+                if count_ty == u8_ty {
+                    // Pass `u8` count directly in `C` with `B = 0` so Z80 codegen avoids
+                    // widening through `HL` (which would clobber an entry `src` in `HL`, #678).
+                    let c_val = f.next_val;
+                    let z_val = f.next_val + 1;
+                    f.next_val += 2;
+                    body_insts.push(IrInst::LoadLocal {
+                        dst: c_val,
+                        slot: copy.count,
+                        ty: u8_ty.clone(),
+                    });
+                    body_insts.push(IrInst::ConstInt {
+                        dst: z_val,
+                        ty: u8_ty.clone(),
+                        val: 0,
+                    });
+                    inputs.push(("c".to_string(), c_val, u8_ty.clone()));
+                    inputs.push(("b".to_string(), z_val, u8_ty.clone()));
+                } else {
+                    let mut dst = f.next_val;
+                    f.next_val += 1;
+                    body_insts.push(IrInst::LoadLocal {
+                        dst,
+                        slot: copy.count,
+                        ty: count_ty.clone(),
+                    });
+                    if count_ty != word {
+                        let val = dst;
+                        dst = f.next_val;
+                        f.next_val += 1;
+                        body_insts.push(IrInst::Cast {
+                            dst,
+                            val,
+                            from_ty: count_ty.clone(),
+                            to_ty: word.clone(),
+                        });
+                    }
+                    inputs.push(("bc".to_string(), dst, word.clone()));
+                }
+                "ldir".into()
+            };
             body_insts.push(IrInst::InlineAsm {
-                template: "ldir".into(),
+                template,
                 inputs,
                 outputs: vec![],
                 dst: None,
@@ -196,7 +286,15 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     }
                 }
             }
-            nested_ldir::optimize_nested_ldir_row_loop(f, &copy);
+            let collapsed =
+                nested_ldir::optimize_nested_ldir_row_loop(f, &copy, is_speed, count_range);
+            if !collapsed
+                && count_range.is_some_and(|(lo, _)| lo >= 1)
+                && let Some(guard_bb) = f.blocks.iter_mut().find(|b| b.id == copy.guard)
+                && matches!(guard_bb.term, Terminator::Branch { then_bb, .. } if then_bb == copy.body)
+            {
+                guard_bb.term = Terminator::Goto(copy.body);
+            }
         }
     }
 }

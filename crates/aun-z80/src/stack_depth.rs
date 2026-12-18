@@ -1163,6 +1163,10 @@ impl<'a> StackDepths<'a> {
                         }
                         work.push((t, d, ret_state, code_regs.clone()));
                     }
+                    ControlFlow::Indirect { .. }
+                        if matches!(inst, LirInst::JpInd(Reg16::IY))
+                            && matches!(items.get(i + 1), Some(LirItem::Label(l)) if l.starts_with("__aun_ldi_run_")) =>
+                        {}
                     ControlFlow::Indirect { .. } => {
                         if d_rel != 0 {
                             note_unknown(format!("{entry} jumps indirectly with live stack data"));

@@ -382,9 +382,17 @@ fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
             }
         }
         let mut delete: HashSet<usize> = HashSet::new();
+        let is_pure_ldi_asm_line = |idx: usize| -> bool {
+            matches!(
+                &lines[idx].item,
+                LirItem::Inst(LirInst::Ldir)
+                    | LirItem::Region(
+                        crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd
+                    )
+            ) || matches!(&lines[idx].item, LirItem::Inst(LirInst::Raw(s)) if s.trim() == "ldi")
+        };
         let fn_has_unsafe_barrier = (start..end).any(|idx| {
-            lines[idx].is_barrier()
-                || lines[idx].inline_asm
+            ((lines[idx].is_barrier() || lines[idx].inline_asm) && !is_pure_ldi_asm_line(idx))
                 || matches!(
                     &kinds[idx],
                     RuleKind::Directive

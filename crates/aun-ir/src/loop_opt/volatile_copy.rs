@@ -10,6 +10,8 @@ pub struct VolatileCopy {
     pub src: SlotId,
     pub dst: SlotId,
     pub count: SlotId,
+    /// Present when the loop has a compile-time constant trip count (`1..=65535`, #743).
+    pub const_count: Option<u16>,
     /// Present when the loop uses an ascending `0..count` counter slot that
     /// becomes dead once lowered to `ldir` (#678).
     pub ascending_counter: Option<SlotId>,
@@ -52,30 +54,31 @@ fn recognize(
     if preds.next().is_some() {
         return None;
     }
-    let Terminator::Branch {
-        cond: check,
-        then_bb: yes,
-        else_bb: no,
-    } = guard.term
-    else {
-        return None;
+    let check = match guard.term {
+        Terminator::Branch {
+            cond: check,
+            then_bb: yes,
+            else_bb: no,
+        } if yes == bb.id && no == exit => Some(check),
+        Terminator::Goto(yes) if yes == bb.id => None,
+        _ => return None,
     };
-    if yes != bb.id || no != exit {
-        return None;
-    }
-    let (src, dst, counter, count, is_cursor, is_ascending) =
-        if let Some((src, dst, counter, count, asc)) = match_body(f, bb, guard, cond, check, cfg) {
-            (src, dst, counter, count, true, asc)
-        } else if let Some((src, dst, counter, count)) =
-            match_indexed_body(f, bb, guard, cond, check, cfg)
+    let (src, dst, counter, count, const_count, is_cursor, is_ascending) =
+        if let Some((src, dst, counter, count, const_count, asc)) =
+            match_body(f, bb, guard, cond, check, cfg)
         {
-            (src, dst, counter, count, false, true)
+            (src, dst, counter, count, const_count, true, asc)
+        } else if let Some(chk) = check
+            && let Some((src, dst, counter, count)) =
+                match_indexed_body(f, bb, guard, cond, chk, cfg)
+        {
+            (src, dst, counter, count, None, false, true)
         } else {
             return None;
         };
     if src == counter
         || dst == counter
-        || (is_cursor && (src == dst || count == src || count == dst))
+        || (is_cursor && (src == dst || (const_count.is_none() && (count == src || count == dst))))
         || [src, dst, counter, count]
             .iter()
             .any(|&s| escaped[s as usize])
@@ -118,6 +121,7 @@ fn recognize(
         src,
         dst,
         count,
+        const_count,
         ascending_counter: is_ascending.then_some(counter),
     })
 }
@@ -164,16 +168,20 @@ fn match_body(
     bb: &BasicBlock,
     guard: &BasicBlock,
     cond: ValueId,
-    check: ValueId,
+    check: Option<ValueId>,
     cfg: &cfg::Cfg,
-) -> Option<(SlotId, SlotId, SlotId, SlotId, bool)> {
+) -> Option<(SlotId, SlotId, SlotId, SlotId, Option<u16>, bool)> {
     use IrInst::*;
-    let constant = |v, n| {
+    let const_val_of = |v: ValueId| -> Option<i64> {
         f.blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, ConstInt { dst, val, .. } if *dst == v && *val == n))
+            .find_map(|i| match i {
+                ConstInt { dst, val, .. } if *dst == v => Some(*val),
+                _ => None,
+            })
     };
+    let constant = |v, n| const_val_of(v) == Some(n);
     let mut load_ptr: Option<(usize, ValueId, ValueId)> = None;
     let mut store_ptr: Option<(usize, ValueId, ValueId)> = None;
     let mut store_locals: Vec<(usize, SlotId, ValueId)> = Vec::new();
@@ -194,7 +202,7 @@ fn match_body(
                 dst,
                 addr,
                 ty: IrType::Int(IntType::U8),
-                volatile: true,
+                ..
             } => {
                 if load_ptr.is_some() {
                     return None;
@@ -205,7 +213,7 @@ fn match_body(
                 addr,
                 val,
                 ty: IrType::Int(IntType::U8),
-                volatile: true,
+                ..
             } => {
                 if store_ptr.is_some() {
                     return None;
@@ -326,58 +334,7 @@ fn match_body(
         return None;
     }
 
-    let guard_cmp_idx = guard.insts.iter().rposition(|i| i.dst() == Some(check))?;
-    let BinOp {
-        op: cmp,
-        lhs: g_l,
-        rhs: g_r,
-        ..
-    } = guard.insts[guard_cmp_idx]
-    else {
-        return None;
-    };
     let is_zero_val = |v: ValueId| constant(v, 0);
-    let start_load_idx = guard.insts[..guard_cmp_idx].iter().rposition(|i| {
-        matches!(
-            i,
-            LoadLocal { dst, slot, .. } if *dst == g_l && *slot == counter
-        )
-    });
-    let bound_inst = guard.insts[..guard_cmp_idx]
-        .iter()
-        .rev()
-        .find(|i| i.dst() == Some(g_r))?;
-    // The guard can run again in an outer loop. The induction variable
-    // must be initialized afresh, since the transfer removes its updates.
-    // The initialization may live earlier in `guard` itself (when CFG
-    // simplification merged the preheader into `guard`, #680) or in its
-    // unique predecessor block.
-    let init_search_end = start_load_idx.unwrap_or(guard_cmp_idx);
-    let init = if let Some(StoreLocal { val, .. }) = guard.insts[..init_search_end]
-        .iter()
-        .rev()
-        .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))
-    {
-        *val
-    } else {
-        if cfg.entry_block() == Some(guard.id) {
-            return None;
-        }
-        let [pre] = cfg.preds(guard.id) else {
-            return None;
-        };
-        let pre = f.blocks.iter().find(|b| b.id == *pre)?;
-        let StoreLocal { val, .. } = pre
-            .insts
-            .iter()
-            .rev()
-            .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))?
-        else {
-            return None;
-        };
-        *val
-    };
-
     let &(_, cond_inst) = def_map.get(&cond)?;
     let BinOp {
         op: body_op,
@@ -396,8 +353,57 @@ fn match_body(
         return None;
     }
 
-    let count =
-        match (op, cmp, bound_inst) {
+    let find_init = |search_end: usize| -> Option<ValueId> {
+        if let Some(StoreLocal { val, .. }) = guard.insts[..search_end]
+            .iter()
+            .rev()
+            .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))
+        {
+            Some(*val)
+        } else {
+            if cfg.entry_block() == Some(guard.id) {
+                return None;
+            }
+            let [pre] = cfg.preds(guard.id) else {
+                return None;
+            };
+            let pre = f.blocks.iter().find(|b| b.id == *pre)?;
+            let StoreLocal { val, .. } = pre
+                .insts
+                .iter()
+                .rev()
+                .find(|i| matches!(i, StoreLocal { slot, .. } if *slot == counter))?
+            else {
+                return None;
+            };
+            Some(*val)
+        }
+    };
+
+    let (count, const_count) = if let Some(check) = check {
+        let guard_cmp_idx = guard.insts.iter().rposition(|i| i.dst() == Some(check))?;
+        let BinOp {
+            op: cmp,
+            lhs: g_l,
+            rhs: g_r,
+            ..
+        } = guard.insts[guard_cmp_idx]
+        else {
+            return None;
+        };
+        let start_load_idx = guard.insts[..guard_cmp_idx].iter().rposition(|i| {
+            matches!(
+                i,
+                LoadLocal { dst, slot, .. } if *dst == g_l && *slot == counter
+            )
+        });
+        let bound_inst = guard.insts[..guard_cmp_idx]
+            .iter()
+            .rev()
+            .find(|i| i.dst() == Some(g_r))?;
+        let init = find_init(start_load_idx.unwrap_or(guard_cmp_idx))?;
+
+        let count = match (op, cmp, bound_inst) {
             (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. }) if start_load_idx.is_some() => {
                 if body_op != IrBinOp::Ne || !constant(body_r, 0) {
                     return None;
@@ -437,7 +443,38 @@ fn match_body(
             }
             _ => return None,
         };
-    Some((src, dst, counter, count, op == IrBinOp::Add))
+        (count, None)
+    } else {
+        // Unconditional entry (`Terminator::Goto(bb.id)`): constant trip count (e.g. `0..8`)
+        // or proven-nonzero runtime count (#743).
+        let init = find_init(guard.insts.len())?;
+        match op {
+            IrBinOp::Sub if body_op == IrBinOp::Ne && constant(body_r, 0) => {
+                if let Some(k) = const_val_of(init)
+                    && (1..=65535).contains(&k)
+                {
+                    (counter, Some(k as u16))
+                } else {
+                    (counter, None)
+                }
+            }
+            IrBinOp::Add if is_zero_val(init) && body_op == IrBinOp::Lt => {
+                if let Some(k) = const_val_of(body_r)
+                    && (1..=65535).contains(&k)
+                {
+                    (counter, Some(k as u16))
+                } else if let Some(&(_, LoadLocal { slot: count, .. })) = def_map.get(&body_r)
+                    && *count != counter
+                {
+                    (*count, None)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    };
+    Some((src, dst, counter, count, const_count, op == IrBinOp::Add))
 }
 
 /// Recognizes the indexed volatile-copy form (#678):
@@ -475,7 +512,7 @@ fn match_indexed_body(
                 dst,
                 addr,
                 ty: IrType::Int(IntType::U8),
-                volatile: true,
+                ..
             } => {
                 if load_ptr.is_some() {
                     return None;
@@ -486,7 +523,7 @@ fn match_indexed_body(
                 addr,
                 val,
                 ty: IrType::Int(IntType::U8),
-                volatile: true,
+                ..
             } => {
                 if store_ptr.is_some() {
                     return None;

@@ -1028,3 +1028,143 @@ pub fn main() {
         "issue #733: dominating w != 0 must eliminate duplicate zero_count_bb row loop:\n{alu_body}"
     );
 }
+
+#[test]
+fn issue743_plain_ram_byte_copy_ldir_and_speed_bounded_ldi_run() {
+    let src = r#"
+target pc88 : z80 {
+    space Rom @ 0x0000..0x7FFF;
+    space Ram @ 0xC000..0xEFFF;
+    stack Stack @ 0xF000..0xF0FF;
+}
+
+static mut BUF: [u8; 512] = [0u8; 512];
+volatile static mut IN_W: u8 @ 0xE800;
+volatile static mut IN_D0: u8 @ 0xE801;
+volatile static mut IN_H: u8 @ 0xE802;
+volatile static mut IN_D8: u8 @ 0xE803;
+
+#[inline(never)]
+pub fn shift_rows(d0: u16, w: u8 in 1..=8, h: u8) {
+    let mut d: u16 = d0;
+    let n: u16 = w as u16;
+    for _r in 1u8..h {
+        let s: u16 = d +% 80u16;
+        for i in 0u16..n {
+            BUF[d +% i] = BUF[s +% i];
+        }
+        d = s;
+    }
+}
+
+#[inline(never)]
+pub fn shift_rows8(d0: u16, h: u8) {
+    let mut d: u16 = d0;
+    for _r in 1u8..h {
+        let s: u16 = d +% 80u16;
+        for i in 0u16..8u16 {
+            BUF[d +% i] = BUF[s +% i];
+        }
+        d = s;
+    }
+}
+
+pub fn main() {
+    let w: u8 in 1..=8 = (IN_W & 7u8) +% 1u8;
+    shift_rows(IN_D0 as u16, w, IN_H);
+    shift_rows8(IN_D8 as u16, IN_H);
+}
+"#;
+    // 1. Size mode: plain RAM byte copies lower to `ldir` with zero IX/IY and no `or a; jr z`.
+    let mut prog_sz = aun_front::compile_str(0, src).expect("front #743 size");
+    prog_sz.opt_goal = aun_ir::OptGoal::Size;
+    let out_sz = aun_z80::compile_z80_with_options(&prog_sz, &[], CompileOptions::release())
+        .expect("z80 sz");
+    assert!(
+        out_sz.asm_listing.matches("ldir").count() == 2,
+        "issue #743 (size): expected 2 ldir instructions:\n{}",
+        out_sz.asm_listing
+    );
+    assert!(
+        !out_sz.asm_listing.contains("ix") && !out_sz.asm_listing.contains("iy"),
+        "issue #743 (size): must not use IX/IY for plain RAM ldir:\n{}",
+        out_sz.asm_listing
+    );
+    assert!(
+        out_sz.stack_analysis.max_stack_bytes.is_some(),
+        "issue #743 (size): stack bound must be proven: {:?}",
+        out_sz.stack_analysis.unknowns
+    );
+
+    // 2. Speed mode: constant 8 -> 8x ldi, bounded `u8 in 1..=8` -> preheader-hoisted `jp (iy)` + 8x ldi.
+    let mut prog_sp = aun_front::compile_str(0, src).expect("front #743 speed");
+    prog_sp.opt_goal = aun_ir::OptGoal::Speed;
+    let out_sp = aun_z80::compile_z80_with_options(&prog_sp, &[], CompileOptions::release())
+        .expect("z80 sp");
+    assert!(
+        out_sp.asm_listing.contains("jp (iy)")
+            && out_sp.asm_listing.contains("__aun_ldi_run_")
+            && out_sp.asm_listing.matches("    ldi\n").count() >= 16,
+        "issue #743 (speed): expected computed-entry ldi run and unrolled 8x ldi:\n{}",
+        out_sp.asm_listing
+    );
+    assert!(
+        out_sp.stack_analysis.max_stack_bytes.is_some(),
+        "issue #743 (speed): stack bound must be proven across __aun_ldi_run_ jp (iy): {:?}",
+        out_sp.stack_analysis.unknowns
+    );
+
+    // 3. Execute BOTH Size and Speed binaries in Z80 emulator and verify bit-exact shifted bytes!
+    for (label, out) in [("size", &out_sz), ("speed", &out_sp)] {
+        let buf_addr = out.symbols["BUF"] as usize;
+        for w in [1u8, 3, 5, 8] {
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            // Populate rows 0..3 at offsets 0, 80, 160 (for shift_rows) and 240, 320, 400 (for shift_rows8).
+            for row in 0..3usize {
+                for col in 0..10usize {
+                    cpu.ram[buf_addr + row * 80 + col] = ((row + 1) * 16 + col) as u8;
+                    cpu.ram[buf_addr + 240 + row * 80 + col] = ((row + 5) * 16 + col) as u8;
+                }
+            }
+            cpu.ram[0xE800] = w - 1;
+            cpu.ram[0xE801] = 0;
+            cpu.ram[0xE802] = 3;
+            cpu.ram[0xE803] = 240;
+            cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+
+            // Check shift_rows: rows 0..2 got rows 1..3 for cols 0..w; cols w..10 untouched.
+            for row in 0..2usize {
+                for col in 0..10usize {
+                    let expected = if col < w as usize {
+                        ((row + 2) * 16 + col) as u8
+                    } else {
+                        ((row + 1) * 16 + col) as u8
+                    };
+                    assert_eq!(
+                        cpu.ram[buf_addr + row * 80 + col],
+                        expected,
+                        "{label} shift_rows w={w} row={row} col={col} mismatch"
+                    );
+                }
+            }
+            // Check shift_rows8: rows 0..2 at +240 got rows 1..3 for cols 0..8; cols 8..10 untouched.
+            for row in 0..2usize {
+                for col in 0..10usize {
+                    let expected = if col < 8 {
+                        ((row + 6) * 16 + col) as u8
+                    } else {
+                        ((row + 5) * 16 + col) as u8
+                    };
+                    assert_eq!(
+                        cpu.ram[buf_addr + 240 + row * 80 + col],
+                        expected,
+                        "{label} shift_rows8 w={w} row={row} col={col} mismatch"
+                    );
+                }
+            }
+        }
+    }
+}

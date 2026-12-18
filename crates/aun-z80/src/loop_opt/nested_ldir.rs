@@ -83,7 +83,12 @@ fn slot_dead_after(
 
 /// Optimizes a single lowered `VolatileCopy` (`guard -> body(ldir) -> exit`) if it is the sole
 /// body of an enclosing row loop with a constant-stride cursor biased by a fixed array base.
-pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileCopy) -> bool {
+pub(super) fn optimize_nested_ldir_row_loop(
+    f: &mut IrFunction,
+    copy: &VolatileCopy,
+    is_speed: bool,
+    count_range: Option<(i64, i64)>,
+) -> bool {
     let cfg = Cfg::build(f);
     let escaped = f.escaped_locals();
 
@@ -152,18 +157,17 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         return false;
     }
 
-    // `copy.guard` must branch on `count != 0` to `copy.body` / `copy.exit`.
-    let Terminator::Branch {
-        cond: guard_cond,
-        then_bb: g_then,
-        else_bb: g_else,
-    } = f.blocks[guard_idx].term
-    else {
-        return false;
+    // `copy.guard` must branch on `count != 0` to `copy.body` / `copy.exit`, or jump
+    // unconditionally to `copy.body` when the count is statically nonzero (#743).
+    let guard_cond = match f.blocks[guard_idx].term {
+        Terminator::Branch {
+            cond: guard_cond,
+            then_bb: g_then,
+            else_bb: g_else,
+        } if g_then == copy.body && g_else == copy.exit => Some(guard_cond),
+        Terminator::Goto(t) if t == copy.body => None,
+        _ => return false,
     };
-    if g_then != copy.body || g_else != copy.exit {
-        return false;
-    }
 
     // Determine the loop-invariant count slot `eff_count_slot`: either `copy.count` itself (never
     // stored in `outer_body`), or `w_slot` when `copy.guard` copies `copy.count = LoadLocal(w_slot)`
@@ -207,60 +211,67 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
 
     let mut count_copy_slots: Vec<SlotId> = Vec::new();
     let mut cur_cnt = copy.count;
-    for _ in 0..4 {
-        if slot_invariant_in_outer(cur_cnt) {
-            break;
-        }
-        if escaped[cur_cnt as usize] {
-            return false;
-        }
-        let other_store = [copy.body, copy.exit].iter().any(|&bid| {
-            let bb = f.blocks.iter().find(|b| b.id == bid).unwrap();
-            bb.insts
+    if copy.const_count.is_some() {
+        count_copy_slots.push(copy.count);
+    } else {
+        for _ in 0..4 {
+            if slot_invariant_in_outer(cur_cnt) {
+                break;
+            }
+            if escaped[cur_cnt as usize] {
+                return false;
+            }
+            let other_store = [copy.body, copy.exit].iter().any(|&bid| {
+                let bb = f.blocks.iter().find(|b| b.id == bid).unwrap();
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == cur_cnt))
+            });
+            if other_store {
+                return false;
+            }
+            let g_stores: Vec<ValueId> = pre_ldir_insts
                 .iter()
-                .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == cur_cnt))
-        });
-        if other_store {
+                .filter_map(|i| match i {
+                    IrInst::StoreLocal { slot, val, .. } if *slot == cur_cnt => Some(*val),
+                    _ => None,
+                })
+                .collect();
+            if g_stores.len() != 1 {
+                return false;
+            }
+            let Some(IrInst::LoadLocal { slot: w_slot, .. }) = defs.get(&unwrap_cast(g_stores[0]))
+            else {
+                return false;
+            };
+            count_copy_slots.push(cur_cnt);
+            cur_cnt = *w_slot;
+        }
+        if !slot_invariant_in_outer(cur_cnt) {
             return false;
         }
-        let g_stores: Vec<ValueId> = pre_ldir_insts
-            .iter()
-            .filter_map(|i| match i {
-                IrInst::StoreLocal { slot, val, .. } if *slot == cur_cnt => Some(*val),
-                _ => None,
-            })
-            .collect();
-        if g_stores.len() != 1 {
-            return false;
-        }
-        let Some(IrInst::LoadLocal { slot: w_slot, .. }) = defs.get(&unwrap_cast(g_stores[0]))
-        else {
-            return false;
-        };
-        count_copy_slots.push(cur_cnt);
-        cur_cnt = *w_slot;
-    }
-    if !slot_invariant_in_outer(cur_cnt) {
-        return false;
     }
     let eff_count_slot = cur_cnt;
 
-    // Verify `guard_cond` is `LoadLocal(copy.count | count_copy_slots | eff_count_slot) != 0`.
+    // Verify `guard_cond` (when present) is `LoadLocal(copy.count | count_copy_slots | eff_count_slot) != 0`.
     let is_count_val = |v: ValueId| -> bool {
         let u = unwrap_cast(v);
         matches!(defs.get(&u), Some(IrInst::LoadLocal { slot, .. }) if *slot == copy.count || *slot == eff_count_slot || count_copy_slots.contains(slot))
     };
-    let guard_cond_ok = match defs.get(&guard_cond) {
-        Some(IrInst::BinOp {
-            op: IrBinOp::Ne,
-            lhs,
-            rhs,
-            ..
-        }) => {
-            (is_count_val(*lhs) && consts.get(rhs) == Some(&0))
-                || (is_count_val(*rhs) && consts.get(lhs) == Some(&0))
-        }
-        _ => false,
+    let guard_cond_ok = match guard_cond {
+        None => true,
+        Some(gc) => match defs.get(&gc) {
+            Some(IrInst::BinOp {
+                op: IrBinOp::Ne,
+                lhs,
+                rhs,
+                ..
+            }) => {
+                (is_count_val(*lhs) && consts.get(rhs) == Some(&0))
+                    || (is_count_val(*rhs) && consts.get(lhs) == Some(&0))
+            }
+            _ => false,
+        },
     };
     if !guard_cond_ok {
         return false;
@@ -629,8 +640,9 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     } else {
         d_slot
     };
-    let count_proven_nonzero =
-        aun_ir::loop_opt::is_slot_proven_nonzero_at(f, &cfg, pre_id, eff_count_slot);
+    let count_proven_nonzero = copy.const_count.is_some()
+        || count_range.is_some_and(|(lo, _)| lo >= 1)
+        || aun_ir::loop_opt::is_slot_proven_nonzero_at(f, &cfg, pre_id, eff_count_slot);
     let zero_exit_target = if d_live_after {
         zero_count_bb
     } else {
@@ -697,30 +709,75 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
     let pb_d = alloc();
     let pb_base = alloc();
     let pb_dp = alloc();
+    let use_const_ldi = copy
+        .const_count
+        .is_some_and(|k| (is_speed && k <= 16) || (!is_speed && k <= 2));
+    let bounded_ldi_max: Option<u16> = if copy.const_count.is_none()
+        && is_speed
+        && let Some((lo, hi)) = count_range
+        && lo >= 1
+        && (1..=16).contains(&hi)
+    {
+        Some(hi as u16)
+    } else {
+        None
+    };
+    let ldi_run_lbl = bounded_ldi_max.map(|_| format!("__aun_ldi_run_{}_{}", f.id, outer_hdr));
+
+    let mut pre_bias_insts = vec![
+        IrInst::LoadLocal {
+            dst: pb_d,
+            slot: d_slot,
+            ty: word.clone(),
+        },
+        emit_inv_base(&inv_base, pb_base, word.clone()),
+        IrInst::BinOp {
+            dst: pb_dp,
+            op: IrBinOp::Add,
+            mode: ArithMode::Wrapping,
+            ty: word.clone(),
+            lhs: pb_d,
+            rhs: pb_base,
+            site_id: 0,
+        },
+        IrInst::StoreLocal {
+            slot: dp_slot,
+            val: pb_dp,
+            ty: word.clone(),
+        },
+    ];
+    if let (Some(max_n), Some(run_lbl)) = (bounded_ldi_max, &ldi_run_lbl) {
+        // #743: Compute computed-entry `ldi` run address ONCE before the row loop:
+        // `iy = run_lbl + 2 * (max_n - count)`.
+        let mut c_val = alloc();
+        pre_bias_insts.push(IrInst::LoadLocal {
+            dst: c_val,
+            slot: eff_count_slot,
+            ty: count_ty.clone(),
+        });
+        if count_ty != u8_ty {
+            let narrowed = alloc();
+            pre_bias_insts.push(IrInst::Cast {
+                dst: narrowed,
+                val: c_val,
+                from_ty: count_ty.clone(),
+                to_ty: u8_ty.clone(),
+            });
+            c_val = narrowed;
+        }
+        pre_bias_insts.push(IrInst::InlineAsm {
+            template: format!(
+                "ld a, {max_n}\nsub c\nadd a, a\nld c, a\nld b, 0\nld iy, {run_lbl}\nadd iy, bc"
+            ),
+            inputs: vec![("c".to_string(), c_val, u8_ty.clone())],
+            outputs: vec![],
+            dst: None,
+            clobbers: Some(["af", "bc", "iy"].map(String::from).into()),
+        });
+    }
     let pre_bias_block = BasicBlock {
         id: pre_bias_bb,
-        insts: vec![
-            IrInst::LoadLocal {
-                dst: pb_d,
-                slot: d_slot,
-                ty: word.clone(),
-            },
-            emit_inv_base(&inv_base, pb_base, word.clone()),
-            IrInst::BinOp {
-                dst: pb_dp,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: word.clone(),
-                lhs: pb_d,
-                rhs: pb_base,
-                site_id: 0,
-            },
-            IrInst::StoreLocal {
-                slot: dp_slot,
-                val: pb_dp,
-                ty: word.clone(),
-            },
-        ],
+        insts: pre_bias_insts,
         term: Terminator::Goto(outer_hdr),
     };
 
@@ -770,7 +827,22 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         ("de".to_string(), lp_dst, word.clone()),
         ("hl".to_string(), lp_src, word.clone()),
     ];
-    if count_ty == u8_ty {
+    let template: String = if let Some(k) = copy.const_count {
+        if use_const_ldi {
+            super::ldi_run_template(k)
+        } else {
+            let c_val = alloc();
+            merged_insts.push(IrInst::ConstInt {
+                dst: c_val,
+                ty: word.clone(),
+                val: i64::from(k),
+            });
+            inputs.push(("bc".to_string(), c_val, word.clone()));
+            "ldir".into()
+        }
+    } else if let (Some(max_n), Some(run_lbl)) = (bounded_ldi_max, &ldi_run_lbl) {
+        format!("jp (iy)\n{run_lbl}:\n{}", super::ldi_run_template(max_n))
+    } else if count_ty == u8_ty {
         let c_val = alloc();
         let z_val = alloc();
         merged_insts.push(IrInst::LoadLocal {
@@ -785,6 +857,7 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
         });
         inputs.push(("c".to_string(), c_val, u8_ty.clone()));
         inputs.push(("b".to_string(), z_val, u8_ty));
+        "ldir".into()
     } else {
         let mut c_val = alloc();
         merged_insts.push(IrInst::LoadLocal {
@@ -803,9 +876,10 @@ pub(super) fn optimize_nested_ldir_row_loop(f: &mut IrFunction, copy: &VolatileC
             c_val = widened;
         }
         inputs.push(("bc".to_string(), c_val, word.clone()));
-    }
+        "ldir".into()
+    };
     merged_insts.push(IrInst::InlineAsm {
-        template: "ldir".into(),
+        template,
         inputs,
         outputs: vec![],
         dst: None,

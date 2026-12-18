@@ -292,20 +292,33 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                 pos += 2;
             }
             // Collect remaining BC setup (e.g. `ld b, 0x00` or `ld bc, (M_w)`) up to `ldir`
-            // (which may be wrapped in `Region(AsmBegin)` / `Region(AsmEnd)` markers).
+            // or an unrolled / computed-entry `ldi` run (wrapped in `AsmBegin`/`AsmEnd`).
+            let is_ldi_run_item = |item: &LirItem| -> bool {
+                match item {
+                    LirItem::Inst(LirInst::Ldir | LirInst::JpInd(Reg16::IY)) => true,
+                    LirItem::Inst(LirInst::Raw(s)) => s.trim() == "ldi",
+                    LirItem::Label(l) => l.starts_with("__aun_ldi_run_"),
+                    _ => false,
+                }
+            };
             let mut ldir_lines: Vec<LirLine> = Vec::new();
             let mut after_ldir_pos = None;
             while pos < body_idxs.len() {
                 let line = &lines[body_idxs[pos]];
                 if matches!(line.item, LirItem::Region(_))
-                    && pos + 2 < body_idxs.len()
-                    && matches!(lines[body_idxs[pos + 1]].item, LirItem::Inst(LirInst::Ldir))
-                    && matches!(lines[body_idxs[pos + 2]].item, LirItem::Region(_))
+                    && let Some(end_rel) = body_idxs[pos + 1..]
+                        .iter()
+                        .position(|&bi| matches!(lines[bi].item, LirItem::Region(_)))
+                    && end_rel >= 1
+                    && body_idxs[pos + 1..pos + 1 + end_rel]
+                        .iter()
+                        .all(|&bi| is_ldi_run_item(&lines[bi].item))
                 {
-                    ldir_lines.push(lines[body_idxs[pos]].clone());
-                    ldir_lines.push(lines[body_idxs[pos + 1]].clone());
-                    ldir_lines.push(lines[body_idxs[pos + 2]].clone());
-                    after_ldir_pos = Some(pos + 3);
+                    let end_p = pos + 1 + end_rel;
+                    for &bi in &body_idxs[pos..=end_p] {
+                        ldir_lines.push(lines[bi].clone());
+                    }
+                    after_ldir_pos = Some(end_p + 1);
                     break;
                 }
                 if matches!(line.item, LirItem::Inst(LirInst::Ldir)) {

@@ -1304,8 +1304,19 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_de_from(*dst_addr);
                 }
-                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
-                emit_inst!(self.asm, Ldir).unwrap();
+                let is_speed = self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed;
+                if (is_speed && *len <= 16) || (!is_speed && *len <= 2) {
+                    for _ in 0..*len {
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Inst(crate::lir::LirInst::Raw(
+                                "ldi".to_string(),
+                            )))
+                            .unwrap();
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
+                    emit_inst!(self.asm, Ldir).unwrap();
+                }
                 self.val_in_reg
                     .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
             }
