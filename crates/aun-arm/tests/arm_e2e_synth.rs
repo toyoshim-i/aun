@@ -419,3 +419,218 @@ fn arm_e2e_issue757_svf_hpf_uses_r12_smull_and_zero_r9_loop_spills() {
     }
     assert_eq!(vm.read32(0x2001_0100), expected, "SVF HPF #757 VM mismatch");
 }
+
+const ISSUE756_SRC: &str = r#"
+    target repro : arm(cortex_m33) {
+        space XipFlash : code        @ 0x10000000..0x103FFFFF;
+        space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+        space SramData : ram         @ 0x20010000..0x2007FFFF;
+        space ScratchX : state_frame @ 0x20080000..0x200807FF;
+        stack Msp                    @ 0x20080800..0x20080FFF;
+    }
+
+    static mut VOICE_OSC: [i16; 32] @ 0x20010000;
+    static mut BUS_L: [i32; 32] @ 0x20010100;
+    static mut BUS_R: [i32; 32] @ 0x20010180;
+    static mut BUS_S: [i32; 32] @ 0x20010200;
+    static mut RV_H: [i32; 128] @ 0x20010300;
+    volatile static mut RES756_A: u32 @ 0x20010500;
+    volatile static mut RES756_B: u32 @ 0x20010504;
+
+    #[inline(never)]
+    #[hot]
+    fn render_voice_mix_ramp(
+        gl_in: i32,
+        gr_in: i32,
+        gs_in: i32,
+        d_gl: i32,
+        d_gr: i32,
+        d_gs: i32,
+    ) {
+        let mut gl: i32 = gl_in;
+        let mut gr: i32 = gr_in;
+        let mut gs: i32 = gs_in;
+        for n in 0u32..32u32 {
+            let s: i32 = VOICE_OSC[n] as i32;
+            BUS_L[n] = BUS_L[n] +% ((s *% (gl >> 16i32)) >> 8i32);
+            BUS_R[n] = BUS_R[n] +% ((s *% (gr >> 16i32)) >> 8i32);
+            BUS_S[n] = BUS_S[n] +% ((s *% (gs >> 16i32)) >> 8i32);
+            gl = gl +% d_gl;
+            gr = gr +% d_gr;
+            gs = gs +% d_gs;
+        }
+    }
+
+    #[inline(never)]
+    fn rv_mix_hadamard() {
+        for k in 0u32..16u32 {
+            let h0: i32 = RV_H[k];
+            let h1: i32 = RV_H[k +% 16u32];
+            let h2: i32 = RV_H[k +% 32u32];
+            let h3: i32 = RV_H[k +% 48u32];
+            let h4: i32 = RV_H[k +% 64u32];
+            let h5: i32 = RV_H[k +% 80u32];
+            let h6: i32 = RV_H[k +% 96u32];
+            let h7: i32 = RV_H[k +% 112u32];
+
+            let t0: i32 = h0 +% h1;
+            let t1: i32 = h0 -% h1;
+            let t2: i32 = h2 +% h3;
+            let t3: i32 = h2 -% h3;
+            let t4: i32 = h4 +% h5;
+            let t5: i32 = h4 -% h5;
+            let t6: i32 = h6 +% h7;
+            let t7: i32 = h6 -% h7;
+
+            let u0: i32 = t0 +% t2;
+            let u2: i32 = t0 -% t2;
+            let u1: i32 = t1 +% t3;
+            let u3: i32 = t1 -% t3;
+            let u4: i32 = t4 +% t6;
+            let u6: i32 = t4 -% t6;
+            let u5: i32 = t5 +% t7;
+            let u7: i32 = t5 -% t7;
+
+            RV_H[k] = (u0 +% u4) >> 2i32;
+            RV_H[k +% 16u32] = (u1 +% u5) >> 2i32;
+            RV_H[k +% 32u32] = (u2 +% u6) >> 2i32;
+            RV_H[k +% 48u32] = (u3 +% u7) >> 2i32;
+            RV_H[k +% 64u32] = (u0 -% u4) >> 2i32;
+            RV_H[k +% 80u32] = (u1 -% u5) >> 2i32;
+            RV_H[k +% 96u32] = (u2 -% u6) >> 2i32;
+            RV_H[k +% 112u32] = (u3 -% u7) >> 2i32;
+        }
+    }
+
+    pub fn main() {
+        for i in 0u32..32u32 {
+            VOICE_OSC[i] = ((i as i32) *% 300i32 -% 4000i32) as i16;
+            BUS_L[i] = 0i32;
+            BUS_R[i] = 0i32;
+            BUS_S[i] = 0i32;
+        }
+        render_voice_mix_ramp(
+            0x0100_0000i32,
+            0x0080_0000i32,
+            0x0040_0000i32,
+            0x0001_0000i32,
+            0x0002_0000i32,
+            0x0000_8000i32,
+        );
+        let mut sum_a: u32 = 0u32;
+        for i in 0u32..32u32 {
+            sum_a = sum_a +% (BUS_L[i] as u32) +% (BUS_R[i] as u32) +% (BUS_S[i] as u32);
+        }
+        RES756_A = sum_a;
+
+        for i in 0u32..128u32 {
+            RV_H[i] = ((i as i32) +% 1i32) *% 100i32;
+        }
+        rv_mix_hadamard();
+        let mut sum_b: u32 = 0u32;
+        for i in 0u32..128u32 {
+            sum_b = sum_b +% (RV_H[i] as u32);
+        }
+        RES756_B = sum_b;
+    }
+"#;
+
+#[test]
+fn arm_e2e_issue756_mix_ramp_ptr_iv_and_hadamard_butterfly_spills() {
+    let prog = aun_front::compile_str(0, ISSUE756_SRC).expect("frontend #756");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #756");
+
+    let mix_asm = out
+        .asm_listing
+        .split("// fn render_voice_mix_ramp ")
+        .nth(1)
+        .expect("render_voice_mix_ramp label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+    // 1. VOICE_OSC[n] should be OSR'd after BUS_L/R/S cluster coalescing (no `lsl #1` index).
+    assert!(
+        !mix_asm.contains(", lsl #1]"),
+        "issue #756: expected VOICE_OSC[n] converted to pointer IV without `lsl #1`:\n{mix_asm}"
+    );
+
+    let rv_asm = out
+        .asm_listing
+        .split("// fn rv_mix_hadamard ")
+        .nth(1)
+        .expect("rv_mix_hadamard label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+    // 2. Hadamard 8-point butterfly keeps 2->1 butterfly ops (`t1 = h0-h1`, `t3 = h2-h3`,
+    //    `t5 = h4-h5`, `t7 = h6-h7`) in-place instead of sinking them (previously 31+ `[r9]` ops).
+    let r9_spills = rv_asm.matches("[r9, #").count();
+    assert!(
+        r9_spills <= 16,
+        "issue #756: expected <= 16 `[r9, #]` spills in Hadamard butterfly (got {r9_spills}):\n{rv_asm}"
+    );
+
+    // 3. Bit-exact execution on ThumbVm.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+
+    let mut gl = 0x0100_0000i32;
+    let mut gr = 0x0080_0000i32;
+    let mut gs = 0x0040_0000i32;
+    let (d_gl, d_gr, d_gs) = (0x0001_0000i32, 0x0002_0000i32, 0x0000_8000i32);
+    let mut sum_a = 0u32;
+    for i in 0..32i32 {
+        let s = (i.wrapping_mul(300).wrapping_sub(4000)) as i16 as i32;
+        let l = (s.wrapping_mul(gl >> 16)) >> 8;
+        let r = (s.wrapping_mul(gr >> 16)) >> 8;
+        let sn = (s.wrapping_mul(gs >> 16)) >> 8;
+        sum_a = sum_a
+            .wrapping_add(l as u32)
+            .wrapping_add(r as u32)
+            .wrapping_add(sn as u32);
+        gl = gl.wrapping_add(d_gl);
+        gr = gr.wrapping_add(d_gr);
+        gs = gs.wrapping_add(d_gs);
+    }
+    assert_eq!(vm.read32(0x2001_0500), sum_a, "mix_ramp #756 VM mismatch");
+
+    let mut rv = [0i32; 128];
+    for (i, slot) in rv.iter_mut().enumerate() {
+        *slot = ((i as i32) + 1).wrapping_mul(100);
+    }
+    for k in 0..16 {
+        let h = [
+            rv[k],
+            rv[k + 16],
+            rv[k + 32],
+            rv[k + 48],
+            rv[k + 64],
+            rv[k + 80],
+            rv[k + 96],
+            rv[k + 112],
+        ];
+        let (t0, t1) = (h[0].wrapping_add(h[1]), h[0].wrapping_sub(h[1]));
+        let (t2, t3) = (h[2].wrapping_add(h[3]), h[2].wrapping_sub(h[3]));
+        let (t4, t5) = (h[4].wrapping_add(h[5]), h[4].wrapping_sub(h[5]));
+        let (t6, t7) = (h[6].wrapping_add(h[7]), h[6].wrapping_sub(h[7]));
+        let (u0, u2) = (t0.wrapping_add(t2), t0.wrapping_sub(t2));
+        let (u1, u3) = (t1.wrapping_add(t3), t1.wrapping_sub(t3));
+        let (u4, u6) = (t4.wrapping_add(t6), t4.wrapping_sub(t6));
+        let (u5, u7) = (t5.wrapping_add(t7), t5.wrapping_sub(t7));
+        rv[k] = u0.wrapping_add(u4) >> 2;
+        rv[k + 16] = u1.wrapping_add(u5) >> 2;
+        rv[k + 32] = u2.wrapping_add(u6) >> 2;
+        rv[k + 48] = u3.wrapping_add(u7) >> 2;
+        rv[k + 64] = u0.wrapping_sub(u4) >> 2;
+        rv[k + 80] = u1.wrapping_sub(u5) >> 2;
+        rv[k + 96] = u2.wrapping_sub(u6) >> 2;
+        rv[k + 112] = u3.wrapping_sub(u7) >> 2;
+    }
+    let sum_b = rv.iter().fold(0u32, |acc, &v| acc.wrapping_add(v as u32));
+    assert_eq!(vm.read32(0x2001_0504), sum_b, "hadamard #756 VM mismatch");
+}

@@ -2434,12 +2434,7 @@ pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutpu
     sat::collapse_arm_sat_clamps(prog.as_program_mut());
     let mut layout = compute_layout(&prog)?;
     if opts.release
-        && aun_ir::cluster_osr::osr_adjacent_static_clusters(
-            prog.as_program_mut(),
-            &layout.ram_global_addrs(),
-            4095,
-            aun_ir::IntType::U32,
-        )
+        && reg::run_post_layout_arm_osr(prog.as_program_mut(), &layout.ram_global_addrs())
     {
         layout = compute_layout(&prog)?;
     }

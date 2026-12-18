@@ -2247,3 +2247,25 @@ pub(super) fn prepare_arm_mir(
     );
     aun_ir::pipeline::prepare(program, aun_ir::TargetArch::Arm, &prep)
 }
+
+/// Runs post-layout static cluster OSR and, when adjacent static arrays coalesce into a single
+/// pointer IV (freeing pointer-IV budget), re-runs loop index OSR so remaining arrays (such as
+/// `VOICE_OSC[n]` in `render_voice_mix_ramp`) also become post-increment pointer IVs (#756).
+pub(super) fn run_post_layout_arm_osr(
+    prog: &mut aun_ir::IrProgram,
+    ram_addrs: &HashMap<u32, u32>,
+) -> bool {
+    if !aun_ir::cluster_osr::osr_adjacent_static_clusters(
+        prog,
+        ram_addrs,
+        4095,
+        aun_ir::IntType::U32,
+    ) {
+        return false;
+    }
+    let globals = prog.globals.clone();
+    for f in &mut prog.functions {
+        aun_ir::loop_opt::reduce_loop_index_addrs_with_config(f, &globals, true, 4, 3, true);
+    }
+    true
+}

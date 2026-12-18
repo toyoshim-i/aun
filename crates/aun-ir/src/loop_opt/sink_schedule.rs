@@ -1233,10 +1233,20 @@ pub fn schedule_loads_near_use_with_context(
         s < escaped.len() && escaped[s]
     };
     let mut const_ones: Vec<ValueId> = Vec::new();
+    let mut const_vals: HashSet<ValueId> = HashSet::new();
     for blk in &func.blocks {
         for inst in &blk.insts {
-            if let IrInst::ConstInt { dst, val: 1, .. } = inst {
-                const_ones.push(*dst);
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_vals.insert(*dst);
+                    if *val == 1 {
+                        const_ones.push(*dst);
+                    }
+                }
+                IrInst::ConstBool { dst, .. } => {
+                    const_vals.insert(*dst);
+                }
+                _ => {}
             }
         }
     }
@@ -1313,6 +1323,31 @@ pub fn schedule_loads_near_use_with_context(
             let mut target_pos = limit;
             match kind {
                 MoveKind::Pure => {
+                    // #756: Do not sink a 2-operand `BinOp` whose two distinct non-constant
+                    // operands both have their last use at `ii` (e.g. Hadamard butterfly
+                    // `t1 = h0 - h1` right after `t0 = h0 + h1`). Evaluating it in place
+                    // reduces live values from 2 -> 1; sinking it keeps both inputs live across
+                    // intervening code and causes register spills.
+                    if let IrInst::BinOp { lhs, rhs, .. } = &insts[ii]
+                        && lhs != rhs
+                        && !const_vals.contains(lhs)
+                        && !const_vals.contains(rhs)
+                    {
+                        let term_uses = |v: ValueId| {
+                            matches!(
+                                func.blocks[bi].term,
+                                Terminator::Return(Some(tv)) | Terminator::Branch { cond: tv, .. }
+                                    if tv == v
+                            )
+                        };
+                        let lhs_used_after = term_uses(*lhs)
+                            || insts[ii + 1..].iter().any(|later| later.uses_val(*lhs));
+                        let rhs_used_after = term_uses(*rhs)
+                            || insts[ii + 1..].iter().any(|later| later.uses_val(*rhs));
+                        if !lhs_used_after && !rhs_used_after {
+                            target_pos = ii + 1;
+                        }
+                    }
                     // Preserve `x >> 1` before `x & 1` on the same `u8` operand so Z80's
                     // `srl a` carry-bit extraction (`fold_srl_bit0_extract`, #551) can reuse
                     // the bit shifted into CF instead of spilling `x` across `and 1`.
