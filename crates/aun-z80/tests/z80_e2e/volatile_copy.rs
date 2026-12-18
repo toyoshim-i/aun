@@ -1371,3 +1371,124 @@ pub fn main() {
         "issue #749: nop-only asm! must not spill `val` to __aun_ram:\n{opn_asm}"
     );
 }
+
+/// Issue #748: call-free leaf functions with free registers (`fetch_u8` and `clamp_i16` from the
+/// mdxnt driver) must keep their parameters in registers / stack rather than spilling to `__aun_ram`.
+#[test]
+fn issue748_leaf_fn_params_no_ram_spills() {
+    let src = r#"
+struct Ch {
+    flags: u8,
+    ptr: u16,
+    pad: u8,
+}
+
+static mut CHS: [Ch; 4] = [
+    Ch { flags: 0u8, ptr: 0u16, pad: 0u8 },
+    Ch { flags: 0u8, ptr: 0u16, pad: 0u8 },
+    Ch { flags: 0u8, ptr: 0u16, pad: 0u8 },
+    Ch { flags: 0u8, ptr: 0u16, pad: 0u8 },
+];
+
+const SONG: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8];
+
+static mut IN_CH: u8 = 0u8;
+static mut OUT_B0: u8 = 0u8;
+static mut OUT_B1: u8 = 0u8;
+static mut IN_V: i16 = 0i16;
+static mut IN_LO: i16 = -100i16;
+static mut IN_HI: i16 = 100i16;
+static mut OUT_C: i16 = 0i16;
+
+#[inline(never)]
+fn fetch_u8(song: &[u8], c: &mut Ch) -> u8 {
+    let p: u16 = c.ptr;
+    c.ptr = p +% 1u16;
+    song[p]
+}
+
+#[inline(never)]
+fn clamp_i16(v: i16, lo: i16, hi: i16) -> i16 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    let ch: u8 = IN_CH & 3u8;
+    OUT_B0 = fetch_u8(&SONG, &mut CHS[ch]);
+    OUT_B1 = fetch_u8(&SONG, &mut CHS[ch]);
+    OUT_C = clamp_i16(IN_V, IN_LO, IN_HI);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #748");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #748");
+    let asm = &out.asm_listing;
+
+    let fetch_asm = asm
+        .split("\nfetch_u8:\n")
+        .nth(1)
+        .expect("fetch_u8 label")
+        .split("\nclamp_i16:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !fetch_asm.contains("__aun_ram"),
+        "issue #748: fetch_u8 must not spill parameters to __aun_ram:\n{fetch_asm}"
+    );
+
+    let clamp_asm = asm
+        .split("\nclamp_i16:\n")
+        .nth(1)
+        .expect("clamp_i16 label")
+        .split("\n_main:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !clamp_asm.contains("__aun_ram"),
+        "issue #748: clamp_i16 must not spill parameters to __aun_ram:\n{clamp_asm}"
+    );
+
+    // Execute in Z80 emulator to verify fetch_u8 pointer RMW + clamp_i16 (including signed overflow)
+    // and balanced stack on every path.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+
+    let cases: &[(i16, i16, i16, i16)] = &[
+        (-200, -100, 100, -100),         // v < lo
+        (-100, -100, 100, -100),         // v == lo
+        (42, -100, 100, 42),             // lo < v < hi
+        (100, -100, 100, 100),           // v == hi
+        (250, -100, 100, 100),           // v > hi
+        (-30000, 10000, 20000, 10000),   // signed overflow on v - lo (v < lo)
+        (30000, -20000, -10000, -10000), // signed overflow on hi - v (v > hi)
+        (-32768, -32768, 32767, -32768),
+        (32767, -32768, 32767, 32767),
+    ];
+    for (idx, &(v, lo, hi, expected)) in cases.iter().enumerate() {
+        let ch = (idx % 4) as u8;
+        cpu.write8(out.symbols["IN_CH"], ch);
+        cpu.write16(out.symbols["IN_V"], v as u16);
+        cpu.write16(out.symbols["IN_LO"], lo as u16);
+        cpu.write16(out.symbols["IN_HI"], hi as u16);
+        let sp_before = cpu.sp;
+        cpu.call(&mut hal, out.symbols["_main"], 0, 100_000);
+        assert_eq!(cpu.sp, sp_before, "stack imbalance for case {idx}");
+        let got_c = cpu.read16(out.symbols["OUT_C"]) as i16;
+        assert_eq!(
+            got_c, expected,
+            "clamp_i16({v}, {lo}, {hi}) expected {expected}, got {got_c}"
+        );
+        // First time channel `ch` is visited, ptr advances 0 -> 1 -> 2 returning 0x11, 0x22.
+        if idx < 4 {
+            assert_eq!(cpu.read8(out.symbols["OUT_B0"]), 0x11);
+            assert_eq!(cpu.read8(out.symbols["OUT_B1"]), 0x22);
+        } else if idx < 8 {
+            assert_eq!(cpu.read8(out.symbols["OUT_B0"]), 0x33);
+            assert_eq!(cpu.read8(out.symbols["OUT_B1"]), 0x44);
+        }
+    }
+}

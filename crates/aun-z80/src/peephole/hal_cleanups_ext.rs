@@ -729,7 +729,11 @@ pub(super) fn is_dead_714(
     true
 }
 
-pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine], size_mode: bool) -> LineBuffer {
+pub(super) fn cleanup_hal_714_patterns(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+    size_mode: bool,
+) -> LineBuffer {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let module_summaries = MODULE_CALLEE_SUMMARIES.with(|c| c.borrow().clone());
@@ -1433,13 +1437,14 @@ pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine], size_mode: bool) -> Li
         &fn_no_hl_input,
         &fn_no_mem_write,
     );
-    super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
+    let out = super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
         &out,
         &fn_clobbers,
         &fn_kills_a,
         &fn_no_hl_input,
         &fn_no_mem_write,
-    )
+    );
+    super::hal_cleanups_742::eliminate_leaf_ram_word_spills(&out, no_bc_fns)
 }
 
 /// Issue #721: sinks a redundant `ld (M), hl` store after a zero-guarded `u16` decrement

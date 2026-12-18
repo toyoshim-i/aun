@@ -1150,3 +1150,773 @@ fn keep_one_outer_loop_idx_cursor(
     }
     out
 }
+
+/// #748: Eliminate unnecessary `__aun_ram` word spills in call-free leaf functions
+/// (such as `fetch_u8` and `clamp_i16`):
+/// 1. `promote_leaf_ram_word_spill_to_bc`: keep a private RAM word slot in `BC` when `BC` is
+///    unused after the entry store (even if `BC` was read/pushed before the store), folding
+///    `ld de, (M); add hl, de` into `add hl, bc`.
+/// 2. `fold_leaf_ptr_rmw_inc_without_reload`: eliminate `ld (M), hl; ...; ld hl, (M)` around
+///    an in-place 16-bit pointer read-modify-write (`ld e,(hl); inc hl; ld d,(hl); ex de,hl;
+///    [push hl;] inc/dec hl; ex de,hl; ld hl,(M); ld (hl),e; inc hl; ld (hl),d`), writing
+///    `ld (hl), d; dec hl; ld (hl), e` directly from `HL = M + 1`.
+/// 3. `promote_leaf_bc_param_spill_to_stack_and_bc`: in a call-free leaf function that spills
+///    entry `BC` to private RAM (`ld (M), bc; ld b, h; ld c, l`) and reloads `M` after copying
+///    `BC -> DE` at a join label, keep `BC` on the stack (`push bc` / `pop bc`) and use `DE`
+///    for the copied value instead of `__aun_ram`.
+pub(super) fn eliminate_leaf_ram_word_spills(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let out = promote_leaf_ram_word_spill_to_bc(lines, no_bc_fns);
+    let out = fold_leaf_ptr_rmw_inc_without_reload(&out);
+    promote_leaf_bc_param_spill_to_stack_and_bc(&out, no_bc_fns)
+}
+
+fn sym_overlaps_word(addr: &SymExpr, slot: &SymExpr) -> bool {
+    if addr == slot {
+        return true;
+    }
+    fn to_off(s: &SymExpr) -> Option<(&str, i32)> {
+        match s {
+            SymExpr::Sym(n) => Some((n.as_str(), 0)),
+            SymExpr::SymOffset(n, o) => Some((n.as_str(), i32::from(*o))),
+            _ => None,
+        }
+    }
+    if let (Some((n1, o1)), Some((n2, o2))) = (to_off(addr), to_off(slot)) {
+        return n1 == n2 && (o1 - o2).abs() <= 1;
+    }
+    false
+}
+
+fn line_touches_word_slot(line: &LirLine, slot: &SymExpr) -> bool {
+    match &line.item {
+        LirItem::Inst(
+            LirInst::Ld16Mem { addr, .. }
+            | LirInst::St16Mem { addr, .. }
+            | LirInst::LdMem8 { addr, .. }
+            | LirInst::StMem8 { addr, .. }
+            | LirInst::Ld16Imm { val: addr, .. },
+        ) => sym_overlaps_word(addr, slot),
+        _ => false,
+    }
+}
+
+fn is_call_free_leaf(lines: &[LirLine], start: usize, end: usize) -> bool {
+    for line in &lines[(start + 1)..end] {
+        if line.annotations.region.is_some() || matches!(rule_view(line), RuleKind::Directive) {
+            return false;
+        }
+        match &line.item {
+            LirItem::Inst(
+                LirInst::Call { .. } | LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn,
+            ) => return false,
+            LirItem::Inst(inst) if inst.effects().unknown => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn promote_leaf_ram_word_spill_to_bc(lines: &[LirLine], no_bc_fns: &HashSet<String>) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let bc_mask = RegSet::r16(Reg16::BC);
+    let de_mask = RegSet::r16(Reg16::DE);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (start, end) in fn_spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let fn_name = match &lines[start].item {
+            LirItem::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        if no_bc_fns.contains(fn_name) || !is_call_free_leaf(lines, start, end) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        // Find entry-block `ld (M), HL|DE` where `BC` is never touched after `store_idx`.
+        let mut candidate: Option<(usize, Reg16, SymExpr, Vec<usize>)> = None;
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+            match &line.item {
+                LirItem::Blank | LirItem::Comment(_) => {}
+                LirItem::Label(_) => break,
+                LirItem::Inst(LirInst::St16Mem { addr, src })
+                    if is_private_ram(addr) && matches!(src, Reg16::HL | Reg16::DE) =>
+                {
+                    let bc_unused_after = ((idx + 1)..end).all(|k| {
+                        let LirItem::Inst(inst) = &lines[k].item else {
+                            return true;
+                        };
+                        let eff = inst.effects();
+                        !eff.reads.intersects(bc_mask) && !eff.writes.intersects(bc_mask)
+                    });
+                    if !bc_unused_after {
+                        continue;
+                    }
+                    let has_back_branch = ((idx + 1)..end).any(|k| {
+                        matches!(
+                            &lines[k].item,
+                            LirItem::Inst(
+                                LirInst::Jp { target, .. }
+                                    | LirInst::Jr { target, .. }
+                                    | LirInst::Djnz(target)
+                            ) if label_pos.get(target.as_str()).is_some_and(|&tp| tp <= idx)
+                        )
+                    });
+                    if has_back_branch {
+                        continue;
+                    }
+                    let mut reads = Vec::new();
+                    let mut bad = false;
+                    for (k, lk) in lines.iter().enumerate().take(end).skip(start + 1) {
+                        if k == idx || !line_touches_word_slot(lk, addr) {
+                            continue;
+                        }
+                        if k > idx
+                            && matches!(
+                                &lk.item,
+                                LirItem::Inst(LirInst::Ld16Mem {
+                                    dst: Reg16::HL | Reg16::DE,
+                                    addr: a2
+                                }) if a2 == addr
+                            )
+                        {
+                            reads.push(k);
+                        } else {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if !bad && !reads.is_empty() {
+                        candidate = Some((idx, *src, addr.clone(), reads));
+                        break;
+                    }
+                }
+                LirItem::Inst(inst) if inst.effects().flow != ControlFlow::Next => break,
+                _ => {}
+            }
+        }
+
+        let Some((store_idx, src_rr, _, reads)) = candidate else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+
+        let read_set: HashSet<usize> = reads.into_iter().collect();
+        let next_inst = |mut i: usize| -> Option<usize> {
+            while i < end {
+                match &lines[i].item {
+                    LirItem::Blank | LirItem::Comment(_) => i += 1,
+                    LirItem::Inst(_) => return Some(i),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        let mut idx = start;
+        while idx < end {
+            if idx == store_idx {
+                let (hi, lo) = match src_rr {
+                    Reg16::HL => (Reg8::H, Reg8::L),
+                    Reg16::DE => (Reg8::D, Reg8::E),
+                    _ => unreachable!(),
+                };
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Reg(hi),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(lo),
+                }));
+                idx += 1;
+                continue;
+            }
+            if read_set.contains(&idx)
+                && let LirItem::Inst(LirInst::Ld16Mem { dst, .. }) = lines[idx].item
+            {
+                if dst == Reg16::DE
+                    && let Some(ni) = next_inst(idx + 1)
+                    && matches!(
+                        lines[ni].item,
+                        LirItem::Inst(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE
+                        })
+                    )
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        ni + 1,
+                        de_mask,
+                        FlagSet::NONE,
+                    )
+                {
+                    out.push(LirLine::from(LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::BC,
+                    }));
+                    idx = ni + 1;
+                    continue;
+                }
+                let (hi, lo) = match dst {
+                    Reg16::HL => (Reg8::H, Reg8::L),
+                    Reg16::DE => (Reg8::D, Reg8::E),
+                    _ => unreachable!(),
+                };
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: hi,
+                    src: Op8::Reg(Reg8::B),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: lo,
+                    src: Op8::Reg(Reg8::C),
+                }));
+                idx += 1;
+                continue;
+            }
+            out.push(lines[idx].clone());
+            idx += 1;
+        }
+    }
+
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
+}
+
+fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let hl_mask = RegSet::r16(Reg16::HL);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (start, end) in fn_spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let next_inst = |mut i: usize| -> Option<usize> {
+            while i < end {
+                if lines[i].annotations.region.is_some() {
+                    return None;
+                }
+                match &lines[i].item {
+                    LirItem::Blank | LirItem::Comment(_) => i += 1,
+                    LirItem::Inst(_) => return Some(i),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        // Match `ld (M), hl; ld e, (hl); inc hl; ld d, (hl); ex de, hl; [push hl;] (inc|dec hl)+;
+        //        ex de, hl; ld hl, (M); ld (hl), e; inc hl; ld (hl), d` (with HL dead after).
+        let mut matched: Option<(usize, usize, usize, usize, usize)> = None;
+        for i0 in (start + 1)..end {
+            let LirItem::Inst(LirInst::St16Mem {
+                addr: ref slot,
+                src: Reg16::HL,
+            }) = lines[i0].item
+            else {
+                continue;
+            };
+            if !is_private_ram(slot) {
+                continue;
+            }
+            let Some(i1) = next_inst(i0 + 1) else {
+                continue;
+            };
+            let Some(i2) = next_inst(i1 + 1) else {
+                continue;
+            };
+            let Some(i3) = next_inst(i2 + 1) else {
+                continue;
+            };
+            let Some(i4) = next_inst(i3 + 1) else {
+                continue;
+            };
+            let is_load_de = matches!(
+                lines[i1].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::E,
+                    src: Op8::HlInd
+                })
+            ) && matches!(
+                lines[i2].item,
+                LirItem::Inst(LirInst::Inc16(Reg16::HL))
+            ) && matches!(
+                lines[i3].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::D,
+                    src: Op8::HlInd
+                })
+            ) && matches!(lines[i4].item, LirItem::Inst(LirInst::ExDeHl));
+            if !is_load_de {
+                continue;
+            }
+            let Some(mut cur) = next_inst(i4 + 1) else {
+                continue;
+            };
+            if matches!(lines[cur].item, LirItem::Inst(LirInst::Push(Reg16::HL))) {
+                let Some(nx) = next_inst(cur + 1) else {
+                    continue;
+                };
+                cur = nx;
+            }
+            let mut inc_count = 0usize;
+            while matches!(
+                lines[cur].item,
+                LirItem::Inst(LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL))
+            ) {
+                inc_count += 1;
+                let Some(nx) = next_inst(cur + 1) else {
+                    break;
+                };
+                cur = nx;
+            }
+            if inc_count == 0 || !matches!(lines[cur].item, LirItem::Inst(LirInst::ExDeHl)) {
+                continue;
+            }
+            let Some(i_reload) = next_inst(cur + 1) else {
+                continue;
+            };
+            let Some(i_st_e) = next_inst(i_reload + 1) else {
+                continue;
+            };
+            let Some(i_inc) = next_inst(i_st_e + 1) else {
+                continue;
+            };
+            let Some(i_st_d) = next_inst(i_inc + 1) else {
+                continue;
+            };
+            let is_store_de =
+                matches!(
+                    &lines[i_reload].item,
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr
+                    }) if addr == slot
+                ) && matches!(
+                    lines[i_st_e].item,
+                    LirItem::Inst(LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::E)
+                    })
+                ) && matches!(lines[i_inc].item, LirItem::Inst(LirInst::Inc16(Reg16::HL)))
+                    && matches!(
+                        lines[i_st_d].item,
+                        LirItem::Inst(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::D)
+                        })
+                    );
+            if !is_store_de {
+                continue;
+            }
+            // Verify `slot` is touched nowhere else in the function and `HL` is dead after `i_st_d`.
+            let slot_only_here = ((start + 1)..end)
+                .all(|k| k == i0 || k == i_reload || !line_touches_word_slot(&lines[k], slot));
+            if slot_only_here
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    i_st_d + 1,
+                    hl_mask,
+                    FlagSet::NONE,
+                )
+            {
+                matched = Some((i0, i_reload, i_st_e, i_inc, i_st_d));
+                break;
+            }
+        }
+
+        let Some((i0, i_reload, i_st_e, i_inc, i_st_d)) = matched else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+            if idx == i0 || idx == i_reload {
+                continue;
+            } else if idx == i_st_e {
+                out.push(LirLine::from(LirInst::StHlInd8 {
+                    src: Op8::Reg(Reg8::D),
+                }));
+            } else if idx == i_inc {
+                out.push(LirLine::from(LirInst::Dec16(Reg16::HL)));
+            } else if idx == i_st_d {
+                out.push(LirLine::from(LirInst::StHlInd8 {
+                    src: Op8::Reg(Reg8::E),
+                }));
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
+}
+
+fn promote_leaf_bc_param_spill_to_stack_and_bc(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let bc_mask = RegSet::r16(Reg16::BC);
+    let de_mask = RegSet::r16(Reg16::DE);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (start, end) in fn_spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let fn_name = match &lines[start].item {
+            LirItem::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        if no_bc_fns.contains(fn_name) || !is_call_free_leaf(lines, start, end) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        // Require zero existing Push/Pop in the function so stack depth is identically 0.
+        let has_stack_op = ((start + 1)..end).any(|k| {
+            matches!(
+                lines[k].item,
+                LirItem::Inst(LirInst::Push(_) | LirInst::Pop(_))
+            )
+        });
+        if has_stack_op {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let next_inst = |mut i: usize| -> Option<usize> {
+            while i < end {
+                match &lines[i].item {
+                    LirItem::Blank | LirItem::Comment(_) => i += 1,
+                    LirItem::Inst(_) => return Some(i),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        // Entry block must start with `ld (M), bc` where `M` is private RAM.
+        let Some(entry_st) = next_inst(start + 1) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let LirItem::Inst(LirInst::St16Mem {
+            addr: ref slot,
+            src: Reg16::BC,
+        }) = lines[entry_st].item
+        else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if !is_private_ram(slot) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Collect all other touches of `slot` — all must be `ld hl, (slot)`.
+        let mut slot_reads: Vec<usize> = Vec::new();
+        let mut bad_slot = false;
+        for (k, lk) in lines.iter().enumerate().take(end).skip(start + 1) {
+            if k == entry_st || !line_touches_word_slot(lk, slot) {
+                continue;
+            }
+            if matches!(
+                &lk.item,
+                LirItem::Inst(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr
+                }) if addr == slot
+            ) {
+                slot_reads.push(k);
+            } else {
+                bad_slot = true;
+                break;
+            }
+        }
+        if bad_slot || slot_reads.is_empty() {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Find the first `slot_read` (`join_ld`) immediately followed by `ld d, b; ld e, c`
+        // (copying `BC` into `DE` so `BC` can be popped and restored to `M`).
+        let join_ld = slot_reads[0];
+        let Some(i_db) = next_inst(join_ld + 1) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let Some(i_ec) = next_inst(i_db + 1) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let is_copy_bc_to_de = matches!(
+            lines[i_db].item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Reg(Reg8::B)
+            })
+        ) && matches!(
+            lines[i_ec].item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::C)
+            })
+        );
+        if !is_copy_bc_to_de {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Build CFG reachability over basic-block start indices to classify `post_join`
+        // (reachable from `i_ec`) vs `pre_join` (reachable from `entry_st` without passing `join_ld`).
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut reachable_pre: HashSet<usize> = HashSet::new();
+        let mut work = vec![entry_st + 1];
+        let mut cfg_ok = true;
+        while let Some(mut cur) = work.pop() {
+            while cur < end {
+                if cur == join_ld || !reachable_pre.insert(cur) {
+                    break;
+                }
+                if let LirItem::Inst(inst) = &lines[cur].item {
+                    match inst {
+                        LirInst::Ret(None) => break,
+                        LirInst::Ret(Some(_)) => {
+                            cfg_ok = false;
+                            break;
+                        }
+                        LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                cfg_ok = false;
+                                break;
+                            };
+                            work.push(tp);
+                            break;
+                        }
+                        LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Djnz(target) => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                cfg_ok = false;
+                                break;
+                            };
+                            work.push(tp);
+                        }
+                        _ => {}
+                    }
+                }
+                cur += 1;
+            }
+        }
+        let mut reachable_post: HashSet<usize> = HashSet::new();
+        let mut work_post = vec![i_ec + 1];
+        while let Some(mut cur) = work_post.pop() {
+            while cur < end {
+                if !reachable_post.insert(cur) {
+                    break;
+                }
+                if cur == join_ld || cur <= entry_st {
+                    cfg_ok = false;
+                    break;
+                }
+                if let LirItem::Inst(inst) = &lines[cur].item {
+                    match inst {
+                        LirInst::Ret(None) => break,
+                        LirInst::Ret(Some(_)) => {
+                            cfg_ok = false;
+                            break;
+                        }
+                        LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                cfg_ok = false;
+                                break;
+                            };
+                            work_post.push(tp);
+                            break;
+                        }
+                        LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Djnz(target) => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                cfg_ok = false;
+                                break;
+                            };
+                            work_post.push(tp);
+                        }
+                        _ => {}
+                    }
+                }
+                cur += 1;
+            }
+        }
+
+        // Pre-join and post-join must be disjoint (so stack depth is unambiguous at every PC).
+        if !cfg_ok || reachable_pre.iter().any(|k| reachable_post.contains(k)) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        // Every other `slot_read` must be in `reachable_post`.
+        if !slot_reads[1..].iter().all(|k| reachable_post.contains(k)) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // In `reachable_post`: `DE` must not be written, `BC` must not be written, and any read
+        // of `BC` must be `ld h, b; ld l, c; ret` (rewritable to `ex de, hl; ret`).
+        let mut post_sorted: Vec<usize> = reachable_post.iter().copied().collect();
+        post_sorted.sort_unstable();
+        let mut bc_ret_rewrites: HashMap<usize, usize> = HashMap::new();
+        let mut post_ok = true;
+        for k in post_sorted {
+            if let LirItem::Inst(inst) = &lines[k].item {
+                let eff = inst.effects();
+                if eff.writes.intersects(de_mask | bc_mask) {
+                    post_ok = false;
+                    break;
+                }
+                if eff.reads.intersects(bc_mask) {
+                    if matches!(
+                        inst,
+                        LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::Reg(Reg8::B)
+                        }
+                    ) && let Some(k1) = next_inst(k + 1)
+                        && matches!(
+                            lines[k1].item,
+                            LirItem::Inst(LirInst::Ld8 {
+                                dst: Reg8::L,
+                                src: Op8::Reg(Reg8::C)
+                            })
+                        )
+                        && let Some(k2) = next_inst(k1 + 1)
+                        && matches!(lines[k2].item, LirItem::Inst(LirInst::Ret(None)))
+                    {
+                        bc_ret_rewrites.insert(k, k1);
+                    } else if bc_ret_rewrites.values().any(|&v| v == k) {
+                        // Second half (`ld l, c`) of a matched pair.
+                    } else {
+                        post_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !post_ok {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let extra_reads: HashSet<usize> = slot_reads[1..].iter().copied().collect();
+        let skip_lc: HashSet<usize> = bc_ret_rewrites.values().copied().collect();
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+            if idx == entry_st {
+                out.push(LirLine::from(LirInst::Push(Reg16::BC)));
+            } else if idx == join_ld {
+                // Defer `pop bc; ld h, b; ld l, c` until after `ld d, b; ld e, c`.
+                continue;
+            } else if idx == i_ec {
+                out.push(line.clone());
+                out.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }));
+            } else if extra_reads.contains(&idx) {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }));
+            } else if bc_ret_rewrites.contains_key(&idx) {
+                out.push(LirLine::from(LirInst::ExDeHl));
+            } else if skip_lc.contains(&idx) {
+                continue;
+            } else if reachable_pre.contains(&idx)
+                && matches!(line.item, LirItem::Inst(LirInst::Ret(None)))
+            {
+                out.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                out.push(line.clone());
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
+}
