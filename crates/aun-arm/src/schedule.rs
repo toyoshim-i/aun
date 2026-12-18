@@ -18,7 +18,6 @@
 //! strictly reduces simulated RP2350 execution cycles.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemClass {
@@ -61,10 +60,11 @@ fn parse_gp_reg(tok: &str) -> Option<u8> {
         "r6" => Some(6),
         "r7" => Some(7),
         "r8" => Some(8),
-        "r9" => Some(9),
-        "r10" => Some(10),
-        "r11" => Some(11),
-        "r12" => Some(12),
+        "r9" | "sb" => Some(9),
+        "r10" | "sl" => Some(10),
+        "r11" | "fp" => Some(11),
+        "r12" | "ip" => Some(12),
+        "r14" | "lr" => Some(14),
         _ => None,
     }
 }
@@ -176,12 +176,12 @@ fn parse_sched_insn(line: &str) -> Option<SchedInsn> {
         return None;
     }
 
-    // Reject anything mentioning `sp`, `lr`, `pc`, `r13`, `r14`, `r15`.
+    // Reject anything mentioning `sp`, `pc`, `r13`, `r15` (`lr`/`r14` is a GP reg inside straight-line BBs).
     for op in &ops {
         for word in op.split(|c: char| !c.is_ascii_alphanumeric()) {
             if matches!(
                 word.to_ascii_lowercase().as_str(),
-                "sp" | "lr" | "pc" | "r13" | "r14" | "r15"
+                "sp" | "pc" | "r13" | "r15"
             ) {
                 return None;
             }
@@ -753,6 +753,7 @@ fn schedule_region(insns: &[SchedInsn]) -> Option<Vec<usize>> {
     let mut scheduled = vec![false; n];
     let mut out = Vec::with_capacity(n);
     let mut cycle = 0u32;
+    let mut prev_was_mem = false;
 
     while out.len() < n {
         let mut avail: Vec<usize> = (0..n)
@@ -766,10 +767,12 @@ fn schedule_region(insns: &[SchedInsn]) -> Option<Vec<usize>> {
             .copied()
             .filter(|&i| ready_at[i] <= cycle)
             .collect();
+        let mem_bonus =
+            |i: usize| -> u8 { u8::from(prev_was_mem && !matches!(insns[i].mem, MemAccess::None)) };
         let chosen = if !stall_free.is_empty() {
             stall_free
                 .into_iter()
-                .max_by_key(|&i| (height[i], max_out_lat[i], Reverse(i)))
+                .max_by_key(|&i| (height[i], max_out_lat[i], mem_bonus(i), Reverse(i)))
                 .unwrap()
         } else {
             let min_ready = avail.iter().map(|&i| ready_at[i]).min().unwrap();
@@ -777,11 +780,12 @@ fn schedule_region(insns: &[SchedInsn]) -> Option<Vec<usize>> {
             avail.retain(|&i| ready_at[i] == min_ready);
             avail
                 .into_iter()
-                .max_by_key(|&i| (height[i], max_out_lat[i], Reverse(i)))
+                .max_by_key(|&i| (height[i], max_out_lat[i], mem_bonus(i), Reverse(i)))
                 .unwrap()
         };
 
         scheduled[chosen] = true;
+        prev_was_mem = !matches!(insns[chosen].mem, MemAccess::None);
         out.push(chosen);
         for &(j, lat) in &succs[chosen] {
             ready_at[j] = ready_at[j].max(cycle + u32::from(lat));
@@ -798,72 +802,8 @@ fn schedule_region(insns: &[SchedInsn]) -> Option<Vec<usize>> {
     }
 }
 
-/// Extracts the target label of a branch instruction (`b`, `beq`, `blo`, `cbz`, `cbnz`, etc.).
-fn branch_target(line: &str) -> Option<&str> {
-    let t = line.trim();
-    let (raw_mn, rest) = t.split_once(char::is_whitespace)?;
-    let mn = raw_mn
-        .split('.')
-        .next()
-        .unwrap_or(raw_mn)
-        .to_ascii_lowercase();
-    if matches!(mn.as_str(), "cbz" | "cbnz") {
-        let (_, tgt) = rest.split_once(',')?;
-        Some(tgt.trim())
-    } else if matches!(
-        mn.as_str(),
-        "b" | "beq"
-            | "bne"
-            | "bcs"
-            | "bhs"
-            | "bcc"
-            | "blo"
-            | "bmi"
-            | "bpl"
-            | "bvs"
-            | "bvc"
-            | "bhi"
-            | "bls"
-            | "bge"
-            | "blt"
-            | "bgt"
-            | "ble"
-    ) {
-        Some(rest.trim())
-    } else {
-        None
-    }
-}
-
-/// Computes the set of line indices inside `fn_lines` that fall within a backward-branch loop.
-fn find_loop_line_mask(fn_lines: &[&str]) -> Vec<bool> {
-    let mut label_pos: HashMap<&str, usize> = HashMap::new();
-    for (i, line) in fn_lines.iter().enumerate() {
-        let t = line.trim();
-        if let Some(lbl) = t.strip_suffix(':')
-            && !lbl.is_empty()
-            && !lbl.contains(char::is_whitespace)
-        {
-            label_pos.insert(lbl, i);
-        }
-    }
-    let mut in_loop = vec![false; fn_lines.len()];
-    for (i, line) in fn_lines.iter().enumerate() {
-        if let Some(tgt) = branch_target(line)
-            && let Some(&hdr) = label_pos.get(tgt)
-            && hdr < i
-        {
-            for flag in &mut in_loop[hdr..=i] {
-                *flag = true;
-            }
-        }
-    }
-    in_loop
-}
-
-/// Schedules straight-line regions within loop bodies of a single function.
+/// Schedules straight-line basic-block regions of a single function (#632, #726).
 fn schedule_function_lines(fn_lines: &[&str]) -> Vec<String> {
-    let in_loop = find_loop_line_mask(fn_lines);
     let mut out: Vec<String> = Vec::with_capacity(fn_lines.len());
     let mut i = 0usize;
     let mut skip_it = 0usize;
@@ -898,16 +838,10 @@ fn schedule_function_lines(fn_lines: &[&str]) -> Vec<String> {
             }
         }
 
-        if !in_loop[i] {
-            out.push(fn_lines[i].to_string());
-            i += 1;
-            continue;
-        }
-
-        // Collect a maximal straight-line schedulable region inside the loop.
+        // Collect a maximal straight-line schedulable region.
         let region_start = i;
         let mut parsed: Vec<SchedInsn> = Vec::new();
-        while i < fn_lines.len() && in_loop[i] {
+        while i < fn_lines.len() {
             if let Some(ins) = parse_sched_insn(fn_lines[i]) {
                 parsed.push(ins);
                 i += 1;
@@ -1200,6 +1134,48 @@ __adc_loop_0__bb1:
         assert!(
             adds_pos < adc_pos && adc_pos < subs_pos,
             "adds->adc->subs flag ordering must be preserved:\n{out_adc}"
+        );
+    }
+
+    #[test]
+    fn issue726_schedules_lr_address_use_and_straight_line_functions() {
+        // 1. `render_voice_mix_ramp` uses `lr` (`r14`) as a hoisted loop-invariant reg:
+        //    `add r5, r5, lr` must fill the address-use stall between `ldr r1` and `ldrsh r3, [r1, ...]`.
+        let lr_asm = "\
+// fn render_voice_mix_ramp [r9_vals: 0..320]
+render_voice_mix_ramp:
+    ldr r1, [r9, #268]
+    ldrsh r3, [r1, r8, lsl #1]
+    add r5, r5, lr
+    bx lr
+";
+        let out_lr = schedule_cortex_m33_loops(lr_asm);
+        let p_ldr1 = out_lr.find("ldr r1, [r9, #268]").unwrap();
+        let p_add = out_lr.find("add r5, r5, lr").unwrap();
+        let p_ldrsh = out_lr.find("ldrsh r3, [r1, r8, lsl #1]").unwrap();
+        assert!(
+            p_ldr1 < p_add && p_add < p_ldrsh,
+            "issue #726: add r5, r5, lr must fill ldr->ldrsh address-use stall:\n{out_lr}"
+        );
+
+        // 2. Non-loop straight-line function (e.g. `osc_fm_w` / `output_mix_block`):
+        //    independent ALU fills load-use delay slot even without a backward branch.
+        let straight_asm = "\
+// fn output_mix_block [r9_vals: 0..0]
+output_mix_block:
+    ldr r3, [r7, #128]
+    add r3, r3, r4
+    add r5, r5, #1
+    str r3, [r7, #128]
+    bx lr
+";
+        let out_st = schedule_cortex_m33_loops(straight_asm);
+        let p_ldr = out_st.find("ldr r3, [r7, #128]").unwrap();
+        let p_indep = out_st.find("add r5, r5, #1").unwrap();
+        let p_use = out_st.find("add r3, r3, r4").unwrap();
+        assert!(
+            p_ldr < p_indep && p_indep < p_use,
+            "issue #726: independent add r5, r5, #1 must fill load-use stall in non-loop BB:\n{out_st}"
         );
     }
 }
