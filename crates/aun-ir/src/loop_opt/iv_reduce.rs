@@ -1307,7 +1307,7 @@ pub fn reduce_loop_index_addrs_with_config(
         let mut end_ptr_elig_ivs: HashSet<SlotId> = HashSet::new();
         if pointer_bytes >= 4 && !has_inner_loop && !has_call {
             for g in &groups {
-                if g.step == 1
+                if g.step >= 1
                     && !iv_read_after_loop(g.iv_slot)
                     && iv_body_loads_only_osr(
                         func,
@@ -1745,7 +1745,7 @@ pub fn reduce_loop_index_addrs_with_config(
             // to `ptr < base + limit * elem_size` and drop `iv_slot`'s latch update so the IV
             // register (e.g. `r6`) is freed for loop-body values!
             if pointer_bytes >= 4
-                && g.step == 1
+                && g.step >= 1
                 && !dead_u8_ivs.contains(&g.iv_slot)
                 && end_ptr_elig_ivs.contains(&g.iv_slot)
                 && let Some(&hdr_idx) = bb_idx_map.get(&header)

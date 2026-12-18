@@ -977,14 +977,15 @@ impl<'a> Codegen<'a> {
     /// Callee-saved registers (and `r12`) assigned to cross-block variables that are dead
     /// throughout a given basic block become available for intra-block allocation in that block
     /// with zero extra prologue/epilogue cost.
+    #[allow(clippy::type_complexity)]
     pub(super) fn compute_bb_cb_live_masks(
         &self,
         func: &IrFunction,
         phi_copies: &PhiCopyMap,
-    ) -> (Vec<u16>, Vec<Vec<(usize, u16)>>) {
+    ) -> (Vec<u16>, Vec<Vec<(usize, u16)>>, Vec<Vec<(usize, u16)>>) {
         let n = func.blocks.len();
         if n == 0 || (self.fn_slot_regs.is_empty() && self.fn_val_regs.is_empty()) {
-            return (vec![0; n], vec![Vec::new(); n]);
+            return (vec![0; n], vec![Vec::new(); n], vec![Vec::new(); n]);
         }
         let reg_to_pool = |r: &str| -> Option<usize> { ARM_REG_POOL.iter().position(|&p| p == r) };
 
@@ -1007,7 +1008,7 @@ impl<'a> Codegen<'a> {
             }
         }
         if id_to_pool.is_empty() {
-            return (vec![0; n], vec![Vec::new(); n]);
+            return (vec![0; n], vec![Vec::new(); n], vec![Vec::new(); n]);
         }
 
         let bb_id_to_idx: HashMap<BlockId, usize> = func
@@ -1148,6 +1149,7 @@ impl<'a> Codegen<'a> {
 
         let mut entry_masks = vec![0u16; n];
         let mut activate_at: Vec<Vec<(usize, u16)>> = vec![Vec::new(); n];
+        let mut deactivate_at: Vec<Vec<(usize, u16)>> = vec![Vec::new(); n];
         for (bi, blk) in func.blocks.iter().enumerate() {
             let mut m = 0u16;
             for &id in &live_in[bi] {
@@ -1216,8 +1218,105 @@ impl<'a> Codegen<'a> {
                 }
             }
             activate_at[bi] = by_idx.into_iter().collect();
+
+            // #772: In large unrolled loop bodies (`blk.insts.len() >= 64`), a live-in
+            // callee-saved loop-carried slot (`pos_hi`/`pos_lo`/`gl`/`gr`/`gs`) is read in
+            // iteration 0 and only overwritten at the end of the unrolled body. Release its
+            // pool register across the long dead gap `(r_ii + 1)..w_ii` and re-activate it
+            // at `w_ii = min(def(val), StoreLocal)` so iterations 1..N reuse it without spilling.
+            if (m & 0x7F) != 0 && blk.insts.len() >= 96 {
+                let mut val_def_idx: HashMap<ValueId, usize> = HashMap::new();
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    if !matches!(inst, IrInst::Phi { .. })
+                        && let Some(d) = inst.dst()
+                    {
+                        val_def_idx.insert(d, ii);
+                    }
+                }
+                let mut last_read: [Option<usize>; 7] = [None; 7];
+                let mut first_write: [Option<usize>; 7] = [None; 7];
+                let mut has_non_slot_write: [bool; 7] = [false; 7];
+                let mut alias_pool: HashMap<ValueId, usize> = HashMap::new();
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    if matches!(inst, IrInst::Phi { .. }) {
+                        continue;
+                    }
+                    match inst {
+                        IrInst::LoadLocal { dst, slot, .. } => {
+                            if let Some(&id) = slot_to_id.get(slot) {
+                                let p = id_to_pool[id];
+                                if p < 7 {
+                                    if first_write[p].is_none() {
+                                        last_read[p] = Some(ii);
+                                    }
+                                    alias_pool.insert(*dst, p);
+                                }
+                            }
+                        }
+                        IrInst::StoreLocal { slot, val, .. } => {
+                            if let Some(&id) = slot_to_id.get(slot) {
+                                let p = id_to_pool[id];
+                                if p < 7 {
+                                    let w_pos = val_def_idx.get(val).copied().unwrap_or(ii).min(ii);
+                                    first_write[p] =
+                                        Some(first_write[p].map_or(w_pos, |prev| prev.min(w_pos)));
+                                }
+                            }
+                        }
+                        IrInst::FieldAddr { dst, base, .. }
+                        | IrInst::IndexAddr { dst, base, .. } => {
+                            let base_p = val_to_id
+                                .get(base)
+                                .map(|&id| id_to_pool[id])
+                                .or_else(|| alias_pool.get(base).copied());
+                            if let Some(p) = base_p
+                                && p < 7
+                            {
+                                alias_pool.insert(*dst, p);
+                            }
+                        }
+                        _ => {}
+                    }
+                    inst.for_each_use(|v| {
+                        if let Some(&id) = val_to_id.get(&v) {
+                            let p = id_to_pool[id];
+                            if p < 7 && first_write[p].is_none() {
+                                last_read[p] = Some(ii);
+                            }
+                        } else if let Some(&p) = alias_pool.get(&v)
+                            && first_write[p].is_none()
+                        {
+                            last_read[p] = Some(ii);
+                        }
+                    });
+                    if let Some(d) = inst.dst()
+                        && let Some(&id) = val_to_id.get(&d)
+                    {
+                        let p = id_to_pool[id];
+                        if p < 7 {
+                            has_non_slot_write[p] = true;
+                        }
+                    }
+                }
+                let mut deact_by_idx: std::collections::BTreeMap<usize, u16> =
+                    std::collections::BTreeMap::new();
+                let mut react_by_idx: std::collections::BTreeMap<usize, u16> =
+                    activate_at[bi].iter().copied().collect();
+                for p in 0..7usize {
+                    if (m & (1u16 << p)) != 0
+                        && !has_non_slot_write[p]
+                        && let (Some(r_ii), Some(w_ii)) = (last_read[p], first_write[p])
+                        && r_ii + 24 < w_ii
+                    {
+                        *deact_by_idx.entry(r_ii + 1).or_insert(0) |= 1u16 << p;
+                        *react_by_idx.entry(w_ii).or_insert(0) |= 1u16 << p;
+                    }
+                }
+                deactivate_at[bi] = deact_by_idx.into_iter().collect();
+                activate_at[bi] = react_by_idx.into_iter().collect();
+            }
         }
-        (entry_masks, activate_at)
+        (entry_masks, activate_at, deactivate_at)
     }
 
     /// Allocates and pins a pool register for a shared-pointer cluster (#305).

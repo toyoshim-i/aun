@@ -496,7 +496,10 @@ fn is_flag_neutral_mn(mn: &str) -> bool {
             | "strb"
             | "add"
             | "sub"
+            | "rsb"
             | "mov"
+            | "movw"
+            | "movt"
             | "lsl"
             | "lsr"
             | "asr"
@@ -504,6 +507,15 @@ fn is_flag_neutral_mn(mn: &str) -> bool {
             | "orr"
             | "eor"
             | "mul"
+            | "smulwb"
+            | "smlawb"
+            | "smull"
+            | "umull"
+            | "smlal"
+            | "umlal"
+            | "smmla"
+            | "ssat"
+            | "usat"
             | "sxth"
             | "uxth"
             | "sxtb"
@@ -715,7 +727,7 @@ fn collapse_it_add_with_carry_cfg(lines: &mut [String], fn_start: usize, fn_end:
         let off_last = j + 1 - fn_start;
         let dead_after =
             |r: &str| reg_bit(r).is_some_and(|b| live_after[off_last] & (1u16 << b) == 0);
-        if !dead_after(&rc) || (rt != rd && !dead_after(&rt)) {
+        if (rc != rd && !dead_after(&rc)) || (rt != rd && !dead_after(&rt)) {
             i += 1;
             continue;
         }
@@ -752,7 +764,7 @@ fn collapse_it_add_with_carry_cfg(lines: &mut [String], fn_start: usize, fn_end:
                     None => break,
                 }
             }
-            if matches!(mn, "cmp" | "cmn" | "tst" | "teq") {
+            if matches!(mn, "cmp" | "cmn" | "tst" | "teq" | "adds" | "subs" | "rsbs") {
                 flags_safe = true;
                 break;
             }

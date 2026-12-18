@@ -544,7 +544,9 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
                     continue;
                 }
 
-                // Collect candidate `(j, j+1)` pairs inside `(hdr + 1)..back`.
+                // Collect candidate `(sub_line, add_line)` pairs inside `(hdr + 1)..back`,
+                // allowing up to 4 independent intervening instructions (e.g. post-schedule
+                // `ldr`s in 4x-unrolled loops, #772).
                 struct MatchPair {
                     sub_line: usize,
                     add_line: usize,
@@ -565,16 +567,47 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
                     if r_tmp == r_idx {
                         continue;
                     }
-                    let Some((r_dst, r_base, r_tmp2, sh)) = parse_add_base_shifted(&lines[j + 1])
-                    else {
+                    let mut found_add: Option<(usize, &str, &str, u32)> = None;
+                    let max_k = (j + 6).min(back);
+                    for k in (j + 1)..max_k {
+                        if in_asm[k] {
+                            break;
+                        }
+                        let tk = lines[k].trim();
+                        if tk.is_empty() || tk.starts_with(';') {
+                            continue;
+                        }
+                        if tk.ends_with(':') || tk.starts_with('.') {
+                            break;
+                        }
+                        if let Some((r_dst, r_base, r_tmp2, sh)) = parse_add_base_shifted(tk)
+                            && r_tmp2 == r_tmp
+                        {
+                            found_add = Some((k, r_dst, r_base, sh));
+                            break;
+                        }
+                        let Some((mn_k, rest_k)) = tk.split_once(' ') else {
+                            break;
+                        };
+                        if is_control_or_barrier(mn_k)
+                            || mentions_reg(tk, r_tmp)
+                            || inst_writes_reg(mn_k, rest_k, r_idx)
+                        {
+                            break;
+                        }
+                    }
+                    let Some((add_k, r_dst, r_base, sh)) = found_add else {
                         continue;
                     };
-                    if r_tmp2 != r_tmp
-                        || r_base == "r9"
-                        || r_base == r_tmp
-                        || r_base == r_idx
-                        || r_dst == r_base
-                    {
+                    if r_base == "r9" || r_base == r_tmp || r_base == r_idx || r_dst == r_base {
+                        continue;
+                    }
+                    // Ensure `r_base` was not modified between `j` and `add_k`.
+                    if ((j + 1)..add_k).any(|m| {
+                        let tm = lines[m].trim();
+                        tm.split_once(' ')
+                            .is_some_and(|(mn_m, rest_m)| inst_writes_reg(mn_m, rest_m, r_base))
+                    }) {
                         continue;
                     }
                     let Some(byte_off) = imm.checked_shl(sh) else {
@@ -586,7 +619,7 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
                     if sets_flags && !are_flags_dead_after(&lines, j, back + 1) {
                         continue;
                     }
-                    if r_dst != r_tmp && !is_reg_dead_after(&lines, j + 1, r_tmp, r_dst) {
+                    if r_dst != r_tmp && !is_reg_dead_after(&lines, add_k, r_tmp, r_dst) {
                         continue;
                     }
                     by_base
@@ -594,7 +627,7 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
                         .or_default()
                         .push(MatchPair {
                             sub_line: j,
-                            add_line: j + 1,
+                            add_line: add_k,
                             is_sub,
                             byte_off,
                             dst: r_dst.to_string(),

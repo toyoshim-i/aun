@@ -844,8 +844,9 @@ impl<'a> Codegen<'a> {
         }
 
         self.fn_val_ext = self.compute_fn_val_ext(func);
-        let (mut bb_cb_live_masks, bb_activate_at) =
+        let (mut bb_cb_live_masks, bb_activate_at, bb_deactivate_at) =
             self.compute_bb_cb_live_masks(func, &phi_copies);
+        let orig_entry_masks = bb_cb_live_masks.clone();
         let fn_deferred_off_addrs =
             self.compute_fn_deferred_off_addrs(func, &must_be_in_ram, &mut bb_cb_live_masks);
 
@@ -1039,6 +1040,10 @@ impl<'a> Codegen<'a> {
                     prev_act_mask = 0;
                 }
                 self.reg.begin_inst(ii);
+                let dk = bb_cb_live_masks[bi] & !orig_entry_masks[bi];
+                if let Some(&(_, dm)) = bb_deactivate_at[bi].iter().find(|&&(di, _)| di == ii) {
+                    self.reg.cb_pool_mask &= !(dm & !dk);
+                }
                 while act_cursor < bb_act.len() && bb_act[act_cursor].0 <= ii {
                     let mask = bb_act[act_cursor].1;
                     act_cursor += 1;

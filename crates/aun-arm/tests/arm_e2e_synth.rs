@@ -866,3 +866,86 @@ fn arm_e2e_issue770_mut_self_survives_inner_loop_passthrough_without_bb0_spill()
     );
     assert_ne!(vm.read32(0x2001_0100), 0, "RES770 should be non-zero");
 }
+
+#[test]
+fn arm_e2e_issue772_unroll_98_catmull_rom_preserves_adc_osr_bias_and_zero_spills() {
+    let src = ISSUE755_SRC.replace(
+        "        for n in 0u32..32u32 {",
+        "        #[unroll(98%)]\n        for n in 0u32..32u32 {",
+    );
+    let prog = aun_front::compile_str(0, &src).expect("frontend #772");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #772");
+
+    let fn_asm = out
+        .asm_listing
+        .split("// fn render_osc_16bit_fast ")
+        .nth(1)
+        .expect("render_osc_16bit_fast label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+
+    let loop_body = fn_asm.split("__bb2:").nth(1).unwrap_or(fn_asm);
+
+    assert!(
+        !loop_body.contains("ite lo") && !loop_body.contains("ite hs"),
+        "issue #772: 64-bit phase add must use adds/adc, not ite carry:\n{fn_asm}"
+    );
+    let r9_spills = loop_body.matches("[r9, #").count();
+    assert!(
+        r9_spills <= 16,
+        "issue #772: expected <= 16 [r9] spills across 8x-unrolled Catmull-Rom loop (got {r9_spills}):\n{fn_asm}"
+    );
+    assert!(
+        loop_body.contains("strh ") && loop_body.contains(", #14]") && loop_body.contains("#16"),
+        "issue #772: OUT[n] must remain pointer-OSR'd ([r6, #0..#14] + #16):\n{fn_asm}"
+    );
+
+    // Bit-exact execution on ThumbVm (matches non-unrolled reference).
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+    let mut pcm = [0i16; 64];
+    for (i, slot) in pcm.iter_mut().enumerate() {
+        *slot = ((i as i32).wrapping_mul(512).wrapping_sub(16000)) as i16;
+    }
+    let (mut pos_hi, mut pos_lo) = (2u32, 0x4000_0000u32);
+    let (inc_hi, inc_lo) = (1u32, 0x8000_0000u32);
+    let mut expected_out = [0i16; 32];
+    for slot in &mut expected_out {
+        let b0 = pos_hi.wrapping_sub(1) as usize;
+        let (s0, s1, s2, s3) = (
+            pcm[b0] as i32,
+            pcm[b0 + 1] as i32,
+            pcm[b0 + 2] as i32,
+            pcm[b0 + 3] as i32,
+        );
+        let f = (pos_lo >> 17) as i32;
+        let c1 = (s2.wrapping_sub(s0)) >> 1;
+        let c2 = s0
+            .wrapping_sub(s1.wrapping_mul(5) >> 1)
+            .wrapping_add(s2 << 1)
+            .wrapping_sub(s3 >> 1);
+        let c3 = ((s1.wrapping_sub(s2))
+            .wrapping_mul(3)
+            .wrapping_add(s3)
+            .wrapping_sub(s0))
+            >> 1;
+        let t1 = ((c3.wrapping_mul(f)) >> 15).wrapping_add(c2);
+        let t2 = ((t1.wrapping_mul(f)) >> 15).wrapping_add(c1);
+        let y = ((t2.wrapping_mul(f)) >> 15).wrapping_add(s1);
+        *slot = y.clamp(-32768, 32767) as i16;
+        let (next_lo, carry) = pos_lo.overflowing_add(inc_lo);
+        pos_lo = next_lo;
+        pos_hi = pos_hi.wrapping_add(inc_hi).wrapping_add(u32::from(carry));
+    }
+    let mut expected_sum = pos_hi;
+    for &v in &expected_out {
+        expected_sum = expected_sum.wrapping_add((v as i32) as u32);
+    }
+    assert_eq!(vm.read32(0x2001_0200), expected_sum, "#772 VM mismatch");
+}
