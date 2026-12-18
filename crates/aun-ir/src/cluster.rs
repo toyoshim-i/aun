@@ -14,12 +14,115 @@
 
 use crate::call_graph::{AddrTakenTargets, build_call_graph, mark_reachable};
 use crate::{IrInst, IrProgram};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Default maximum number of functions packed into a single `Resident` cluster.
 pub const DEFAULT_MAX_CLUSTER_FNS: usize = 32;
 /// Default maximum total MIR instructions packed into a single `Resident` cluster.
 pub const DEFAULT_MAX_CLUSTER_INSTS: usize = 2048;
+/// Minimum function count for `ClusterOptMode::Auto` to activate cluster-local MIR passes.
+pub const AUTO_CLUSTER_OPT_MIN_FNS: usize = 32;
+
+/// Controls whether Phase 3 cluster-local parallel MIR optimization (e.g. cluster-local
+/// inlining before cross-cluster inlining) is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterOptMode {
+    /// Activate when the program has at least 2 clusters and >= `AUTO_CLUSTER_OPT_MIN_FNS` functions.
+    #[default]
+    Auto,
+    /// Always run cluster-local optimization (useful for testing and benchmarking).
+    On,
+    /// Disable cluster-local scoping and use the global whole-program priority queue.
+    Off,
+}
+
+// 0 = unset, 1 = Auto, 2 = On, 3 = Off.
+static GLOBAL_CLUSTER_OPT: AtomicU8 = AtomicU8::new(0);
+
+thread_local! {
+    static TLS_CLUSTER_OPT: Cell<u8> = const { Cell::new(0) };
+}
+
+fn encode_mode(mode: ClusterOptMode) -> u8 {
+    match mode {
+        ClusterOptMode::Auto => 1,
+        ClusterOptMode::On => 2,
+        ClusterOptMode::Off => 3,
+    }
+}
+
+fn decode_mode(raw: u8) -> Option<ClusterOptMode> {
+    match raw {
+        1 => Some(ClusterOptMode::Auto),
+        2 => Some(ClusterOptMode::On),
+        3 => Some(ClusterOptMode::Off),
+        _ => None,
+    }
+}
+
+/// Parses `--cluster-opt` / `AUN_CLUSTER_OPT` (`auto`, `on`, `off`).
+pub fn parse_cluster_opt_mode(val: &str) -> Result<ClusterOptMode, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ClusterOptMode::Auto),
+        "on" | "1" | "true" => Ok(ClusterOptMode::On),
+        "off" | "0" | "false" => Ok(ClusterOptMode::Off),
+        other => Err(format!(
+            "invalid `--cluster-opt` value `{other}` (expected `auto`, `on`, or `off`)"
+        )),
+    }
+}
+
+/// Sets the process-wide cluster optimization mode (from CLI `--cluster-opt`).
+pub fn set_cluster_opt_mode(mode: ClusterOptMode) {
+    GLOBAL_CLUSTER_OPT.store(encode_mode(mode), Ordering::Relaxed);
+}
+
+/// Returns the active cluster optimization mode for the current thread/process.
+/// Priority: thread-local override (`with_cluster_opt_mode`) > process-wide CLI override >
+/// `AUN_CLUSTER_OPT` environment variable > `ClusterOptMode::Auto`.
+pub fn active_cluster_opt_mode() -> ClusterOptMode {
+    if let Some(m) = TLS_CLUSTER_OPT.with(|c| decode_mode(c.get())) {
+        return m;
+    }
+    if let Some(m) = decode_mode(GLOBAL_CLUSTER_OPT.load(Ordering::Relaxed)) {
+        return m;
+    }
+    if let Ok(v) = std::env::var("AUN_CLUSTER_OPT")
+        && let Ok(m) = parse_cluster_opt_mode(&v)
+    {
+        return m;
+    }
+    ClusterOptMode::Auto
+}
+
+/// Runs `f` with a scoped thread-local [`ClusterOptMode`] override.
+pub fn with_cluster_opt_mode<R>(mode: ClusterOptMode, f: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TLS_CLUSTER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TLS_CLUSTER_OPT.with(|c| {
+        let old = c.get();
+        c.set(encode_mode(mode));
+        old
+    });
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Decides whether cluster-local MIR optimization should run for a program with
+/// `fn_count` functions partitioned into `cluster_count` clusters.
+pub fn should_use_cluster_opt(mode: ClusterOptMode, fn_count: usize, cluster_count: usize) -> bool {
+    match mode {
+        ClusterOptMode::On => cluster_count >= 1 && fn_count >= 2,
+        ClusterOptMode::Off => false,
+        ClusterOptMode::Auto => cluster_count >= 2 && fn_count >= AUTO_CLUSTER_OPT_MIN_FNS,
+    }
+}
 
 /// Category of an automatically discovered compilation/optimization cluster.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

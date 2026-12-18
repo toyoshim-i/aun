@@ -1303,6 +1303,7 @@ fn analyze_function(
 
 fn param_values(
     p: &IrProgram,
+    ssa_fns: &[IrFunction],
     globals: &HashMap<(u32, u16), Set>,
     bit_globals: &BitGlobals,
     ptr_params: &PtrParamMap,
@@ -1360,108 +1361,128 @@ fn param_values(
         return HashMap::new();
     }
 
-    let ssa_fns: Vec<IrFunction> = p
-        .functions
+    // Only analyze callers that actually contain at least one direct call to an eligible callee.
+    let callers_of_eligible: Vec<usize> = ssa_fns
         .iter()
-        .map(|f| {
-            let mut c = f.clone();
-            crate::ssa::mem2reg(&mut c);
-            c
+        .enumerate()
+        .filter_map(|(fi, caller)| {
+            let calls_eligible = caller.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i, IrInst::Call { func, .. } if eligible.contains(func)))
+            });
+            calls_eligible.then_some(fi)
         })
         .collect();
+    if callers_of_eligible.is_empty() {
+        return HashMap::new();
+    }
 
     let empty_params: HashMap<u32, Set> = HashMap::new();
     let mut current: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
     let max_iters = ssa_fns.len().clamp(1, 8);
 
     for _ in 0..max_iters {
-        // Map (callee_id, param_idx) -> Some(union) or None (proven unknown).
-        let mut observed: HashMap<(u32, usize), Option<Set>> = HashMap::new();
-        for caller in &ssa_fns {
-            let caller_params = current.get(&caller.id).unwrap_or(&empty_params);
-            let Some((inputs, _)) = analyze_function(
-                p,
-                caller,
-                globals,
-                bit_globals,
-                ptr_params.get(&caller.id),
-                caller_params,
-            ) else {
-                // Unconverged caller: conservatively mark all its callees' params unknown.
+        // Compute per-caller argument observations in parallel, then merge in canonical order.
+        type ParamObs = ((u32, usize), Option<Set>);
+        let per_caller_obs: Vec<Vec<ParamObs>> =
+            crate::parallel::par_map_indexed(&callers_of_eligible, |_, &fi| {
+                let caller = &ssa_fns[fi];
+                let caller_params = current.get(&caller.id).unwrap_or(&empty_params);
+                let mut local_obs: Vec<ParamObs> = Vec::new();
+                let Some((inputs, _)) = analyze_function(
+                    p,
+                    caller,
+                    globals,
+                    bit_globals,
+                    ptr_params.get(&caller.id),
+                    caller_params,
+                ) else {
+                    // Unconverged caller: conservatively mark all its callees' params unknown.
+                    for b in &caller.blocks {
+                        for i in &b.insts {
+                            if let IrInst::Call { func, args, .. } = i
+                                && eligible.contains(func)
+                            {
+                                for idx in 0..args.len() {
+                                    local_obs.push(((*func, idx), None));
+                                }
+                            }
+                        }
+                    }
+                    return local_obs;
+                };
+                let addrs = addresses_with_params(p, caller, ptr_params.get(&caller.id));
+                let defs: HashMap<_, _> = caller
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter_map(|i| i.dst().map(|v| (v, i.clone())))
+                    .collect();
                 for b in &caller.blocks {
+                    let Some(mut env) = inputs.get(&b.id).cloned() else {
+                        continue;
+                    };
                     for i in &b.insts {
                         if let IrInst::Call { func, args, .. } = i
                             && eligible.contains(func)
                         {
-                            for idx in 0..args.len() {
-                                observed.insert((*func, idx), None);
+                            let tys = &fn_param_tys[func];
+                            for (idx, arg) in args.iter().enumerate() {
+                                let arg_set = env.get(arg).filter(|s| {
+                                    tys.get(idx).is_some_and(|ty| {
+                                        s.iter().all(|v| matches_scalar_type(*v, ty))
+                                    })
+                                });
+                                local_obs.push(((*func, idx), arg_set.cloned()));
+                            }
+                        }
+                        if let IrInst::StoreLocal { slot, val, .. } = i {
+                            if let Some(s) = env.get(val).cloned() {
+                                env.insert(caller.next_val + slot, s);
+                            } else {
+                                env.remove(&(caller.next_val + slot));
+                            }
+                        }
+                        if let Some(dst) = i.dst() {
+                            if let Some(s) = eval(
+                                i,
+                                &env,
+                                globals,
+                                bit_globals,
+                                &addrs,
+                                &defs,
+                                &p.machines,
+                                caller.next_val,
+                            ) {
+                                env.insert(dst, s);
+                            } else {
+                                env.remove(&dst);
                             }
                         }
                     }
                 }
-                continue;
-            };
-            let addrs = addresses_with_params(p, caller, ptr_params.get(&caller.id));
-            let defs: HashMap<_, _> = caller
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .filter_map(|i| i.dst().map(|v| (v, i.clone())))
-                .collect();
-            for b in &caller.blocks {
-                let Some(mut env) = inputs.get(&b.id).cloned() else {
-                    continue;
-                };
-                for i in &b.insts {
-                    if let IrInst::Call { func, args, .. } = i
-                        && eligible.contains(func)
-                    {
-                        let tys = &fn_param_tys[func];
-                        for (idx, arg) in args.iter().enumerate() {
-                            let arg_set = env.get(arg).filter(|s| {
-                                tys.get(idx)
-                                    .is_some_and(|ty| s.iter().all(|v| matches_scalar_type(*v, ty)))
-                            });
-                            match observed.get_mut(&(*func, idx)) {
-                                Some(None) => {}
-                                Some(Some(existing)) => {
-                                    if let Some(vs) = arg_set {
-                                        existing.extend(vs.iter().copied());
-                                        if existing.len() > LIMIT {
-                                            observed.insert((*func, idx), None);
-                                        }
-                                    } else {
-                                        observed.insert((*func, idx), None);
-                                    }
-                                }
-                                None => {
-                                    observed.insert((*func, idx), arg_set.cloned());
-                                }
+                local_obs
+            });
+
+        // Map (callee_id, param_idx) -> Some(union) or None (proven unknown).
+        let mut observed: HashMap<(u32, usize), Option<Set>> = HashMap::new();
+        for obs_list in per_caller_obs {
+            for (key, arg_set) in obs_list {
+                match observed.get_mut(&key) {
+                    Some(None) => {}
+                    Some(Some(existing)) => {
+                        if let Some(vs) = arg_set {
+                            existing.extend(vs.iter().copied());
+                            if existing.len() > LIMIT {
+                                observed.insert(key, None);
                             }
+                        } else {
+                            observed.insert(key, None);
                         }
                     }
-                    if let IrInst::StoreLocal { slot, val, .. } = i {
-                        if let Some(s) = env.get(val).cloned() {
-                            env.insert(caller.next_val + slot, s);
-                        } else {
-                            env.remove(&(caller.next_val + slot));
-                        }
-                    }
-                    if let Some(dst) = i.dst() {
-                        if let Some(s) = eval(
-                            i,
-                            &env,
-                            globals,
-                            bit_globals,
-                            &addrs,
-                            &defs,
-                            &p.machines,
-                            caller.next_val,
-                        ) {
-                            env.insert(dst, s);
-                        } else {
-                            env.remove(&dst);
-                        }
+                    None => {
+                        observed.insert(key, arg_set);
                     }
                 }
             }
@@ -1514,6 +1535,7 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     };
     let params = param_values(
         p,
+        &ssa_fns,
         &globals,
         &bit_globals,
         &ptr_params,

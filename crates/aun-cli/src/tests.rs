@@ -1409,5 +1409,13 @@ fn level1_build_disk_cache_hit_invalidation_bisect_and_clean() {
     assert_eq!(cmd_cache(&clean_args), ExitCode::SUCCESS);
     assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 0);
 
+    // 7. `--cluster-opt=on` and `--cluster-opt=off` must produce distinct Level 1 cache keys
+    let out_cl_on = tmp.join("out_cl_on");
+    let out_cl_off = tmp.join("out_cl_off");
+    assert_eq!(run(&out_cl_on, &["--cluster-opt=on"]), ExitCode::SUCCESS);
+    assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 1);
+    assert_eq!(run(&out_cl_off, &["--cluster-opt=off"]), ExitCode::SUCCESS);
+    assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 2);
+
     let _ = fs::remove_dir_all(&tmp);
 }

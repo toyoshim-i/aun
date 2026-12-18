@@ -53,6 +53,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --memory-report=full             Include every symbol in the memory report\n  \
                --timings                        Print per-phase compilation timing breakdown\n  \
                -j, --jobs <N|auto>              Parallel worker count (default: auto)\n  \
+               --cluster-opt=<auto|on|off>      Cluster-local MIR optimization mode (default: auto)\n  \
                --no-cache                       Disable reading/writing the disk build cache\n  \
                --cache-dir <dir>                Override disk cache directory\n  \
                --message-format <fmt>           Diagnostic format: human, short, json\n  \

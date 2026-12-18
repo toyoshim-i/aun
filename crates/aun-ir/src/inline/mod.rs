@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 mod overlays;
 pub use overlays::overlay_owners;
+mod cluster_inline;
 mod repeated_readers;
 
 fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
@@ -1344,6 +1345,32 @@ pub fn inline_functions_with_cost_model(
     let mut remaining_dup_budget: usize = (initial_program_insts / 5).max(340);
     let mut any_changed = false;
     let mut inlined_callees: HashSet<u32> = HashSet::new();
+
+    // Phase 3 Stage A: Cluster-local parallel inlining when `--cluster-opt` is active.
+    let cluster_mode = crate::cluster::active_cluster_opt_mode();
+    if cluster_mode != crate::cluster::ClusterOptMode::Off && policy.max_inline_rounds > 0 {
+        let plan = crate::cluster::partition_program(program);
+        if crate::cluster::should_use_cluster_opt(
+            cluster_mode,
+            program.functions.len(),
+            plan.clusters.len(),
+        ) {
+            crate::timings::note(|| format!("ir::inline_cluster_local: {}", plan.summary_line()));
+            let (changed, spent) = cluster_inline::run_cluster_local_inlining(
+                program,
+                &plan,
+                cfg,
+                cost_model,
+                &addr_taken,
+                &machine_fns,
+                &isr_roots,
+                remaining_dup_budget,
+                &mut inlined_callees,
+            );
+            any_changed |= changed;
+            remaining_dup_budget = remaining_dup_budget.saturating_sub(spent);
+        }
+    }
 
     for _round in 0..policy.max_inline_rounds {
         let mut round_changed = false;

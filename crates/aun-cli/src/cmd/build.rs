@@ -41,6 +41,7 @@ struct BuildArgs {
     memory_report_full: bool,
     no_cache: bool,
     cache_dir: Option<PathBuf>,
+    cluster_opt: Option<aun_ir::cluster::ClusterOptMode>,
     opts: aun_z80::CompileOptions,
 }
 
@@ -124,6 +125,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut memory_report_full = false;
     let mut no_cache = false;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut cluster_opt: Option<aun_ir::cluster::ClusterOptMode> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -354,6 +356,15 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 aun_ir::parallel::set_jobs(n);
                 i += 1;
             }
+            "--cluster-opt" => {
+                let val = next_flag_val(args, &mut i, "`auto`, `on`, or `off`")?;
+                cluster_opt = Some(aun_ir::cluster::parse_cluster_opt_mode(val)?);
+            }
+            a if a.starts_with("--cluster-opt=") => {
+                let val = &a["--cluster-opt=".len()..];
+                cluster_opt = Some(aun_ir::cluster::parse_cluster_opt_mode(val)?);
+                i += 1;
+            }
             a if a.starts_with("--checks=") => {
                 explicit_checks = Some(a["--checks=".len()..].to_string());
                 i += 1;
@@ -452,6 +463,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
         memory_report_full,
         no_cache,
         cache_dir,
+        cluster_opt,
         opts,
     })
 }
@@ -1604,6 +1616,10 @@ fn compute_level1_build_key(
     h.update_str(parsed.entry_fn.as_deref().unwrap_or(""));
     h.update_bool(parsed.context_mode);
     h.update_str(parsed.sram_section.as_deref().unwrap_or(""));
+    let effective_cluster_opt = parsed
+        .cluster_opt
+        .unwrap_or_else(aun_ir::cluster::active_cluster_opt_mode);
+    h.update_str(&format!("{effective_cluster_opt:?}"));
 
     // CompileOptions
     let o = &parsed.opts;
@@ -1773,116 +1789,121 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             .clone()
             .or_else(aun_ir::disk_cache::default_cache_dir)
     };
-    let exit_code = aun_ir::disk_cache::with_active_cache_dir(fn_cache_dir, || match target_arch {
-        aun_ir::TargetArch::Mcs51 => build_mcs51(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Mos6502 => build_mos6502(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Wdc65816 => build_wdc65816(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Spc700 => build_spc700(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::M68k => build_m68k(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override.map(u32::from),
-            parsed.output_format,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::I8086 => build_i8086(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.code_origin_override,
-            parsed.output_format,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Arm => build_arm(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Aarch64 => build_aarch64(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.output_format,
-            parsed.context_mode,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Pi32v2 => build_pi32v2(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.output_format,
-            parsed.context_mode,
-            parsed.sram_section.as_deref(),
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Wasm32 => build_wasm(
-            &program,
-            &parsed.opts,
-            parsed.release,
-            parsed.output_format,
-            parsed.context_mode,
-            effective_out_dir,
-            stem,
-        ),
-        aun_ir::TargetArch::Z80 => {
-            if parsed.output_format == OutputFormat::Sdasz80 {
-                build_sdasz80(&program, &parsed.opts, effective_out_dir, stem)
-            } else {
-                let mut z80_opts = parsed.opts.clone();
-                z80_opts.disk_cache_dir = if parsed.no_cache {
-                    None
+    let effective_cluster_opt = parsed
+        .cluster_opt
+        .unwrap_or_else(aun_ir::cluster::active_cluster_opt_mode);
+    let exit_code = aun_ir::cluster::with_cluster_opt_mode(effective_cluster_opt, || {
+        aun_ir::disk_cache::with_active_cache_dir(fn_cache_dir, || match target_arch {
+            aun_ir::TargetArch::Mcs51 => build_mcs51(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Mos6502 => build_mos6502(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Wdc65816 => build_wdc65816(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Spc700 => build_spc700(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::M68k => build_m68k(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override.map(u32::from),
+                parsed.output_format,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::I8086 => build_i8086(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.code_origin_override,
+                parsed.output_format,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Arm => build_arm(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Aarch64 => build_aarch64(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.output_format,
+                parsed.context_mode,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Pi32v2 => build_pi32v2(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.output_format,
+                parsed.context_mode,
+                parsed.sram_section.as_deref(),
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Wasm32 => build_wasm(
+                &program,
+                &parsed.opts,
+                parsed.release,
+                parsed.output_format,
+                parsed.context_mode,
+                effective_out_dir,
+                stem,
+            ),
+            aun_ir::TargetArch::Z80 => {
+                if parsed.output_format == OutputFormat::Sdasz80 {
+                    build_sdasz80(&program, &parsed.opts, effective_out_dir, stem)
                 } else {
-                    parsed
-                        .cache_dir
-                        .clone()
-                        .or_else(aun_ir::disk_cache::default_cache_dir)
-                };
-                build_z80_bin(
-                    &src,
-                    &path,
-                    &mut program,
-                    &parsed,
-                    z80_opts,
-                    effective_out_dir,
-                    stem,
-                )
+                    let mut z80_opts = parsed.opts.clone();
+                    z80_opts.disk_cache_dir = if parsed.no_cache {
+                        None
+                    } else {
+                        parsed
+                            .cache_dir
+                            .clone()
+                            .or_else(aun_ir::disk_cache::default_cache_dir)
+                    };
+                    build_z80_bin(
+                        &src,
+                        &path,
+                        &mut program,
+                        &parsed,
+                        z80_opts,
+                        effective_out_dir,
+                        stem,
+                    )
+                }
             }
-        }
+        })
     });
 
     if let Some(stage) = stage_dir {
