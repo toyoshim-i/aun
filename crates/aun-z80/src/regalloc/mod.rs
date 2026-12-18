@@ -2340,6 +2340,22 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         } else if !func.is_pub && func.name.starts_with("__aun_bcd_digit_count_") {
             mask = mask.union(RegMask::BC);
         }
+        if fns[i].ix_local_slot.is_some() || fns[i].iy_stepped_slot.is_some() {
+            // Advancing an IX/IY stepped pointer by a stride > 2 emits `ld de, stride; add ix/iy, de`
+            // (and 3-cursor loop promotion repurposes DE for the 3rd cursor), so IPRA must treat DE
+            // as clobbered (#734).
+            let has_strided_step = func.blocks.iter().any(|bb| {
+                bb.insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::FieldAddr { byte_offset, .. } if *byte_offset > 2
+                    ) || matches!(inst, IrInst::BinOp { op: IrBinOp::Add | IrBinOp::Sub, ty, .. } if program.type_size(ty) == 2)
+                })
+            });
+            if has_strided_step {
+                mask = mask.union(RegMask::DE);
+            }
+        }
         clobbers[i] = mask;
 
         for bb in &func.blocks {

@@ -235,7 +235,138 @@ pub(super) fn cleanup_hal_leftovers(
     let lines = simplify_ex_de_hl_and_de_spill(&lines);
     let lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
     let lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
-    super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines)
+    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines);
+    reuse_known_zero_a_after_nz_branch(&lines)
+}
+
+/// After `or a` / `and a` followed by `jr/jp nz, L`, register `A` is provably `0x00` on
+/// the fallthrough path. Rewrites `ld (hl), 0x00` / `ld (ix+d), 0x00` / `ld (iy+d), 0x00`
+/// to store `a` directly and drops redundant `xor a` when flags are dead (#734).
+fn reuse_known_zero_a_after_nz_branch(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut cursor = 0usize;
+    let a_mask = RegSet::r8(Reg8::A);
+
+    for (start, end) in fn_spans {
+        while cursor < start {
+            out.push(lines[cursor].clone());
+            cursor += 1;
+        }
+        cursor = end;
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut delete: HashSet<usize> = HashSet::new();
+
+        for i in start..end {
+            let is_test_a = matches!(
+                &fn_lines[i - start].item,
+                LirItem::Inst(LirInst::Alu8 {
+                    op: AluOp8::Or | AluOp8::And,
+                    src: Op8::Reg(Reg8::A),
+                })
+            );
+            if !is_test_a || i + 1 >= end {
+                continue;
+            }
+            let is_nz_branch = matches!(
+                &fn_lines[i + 1 - start].item,
+                LirItem::Inst(
+                    LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        ..
+                    } | LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        ..
+                    }
+                )
+            );
+            if !is_nz_branch {
+                continue;
+            }
+            // Walk straight-line fallthrough while `A` remains 0x00.
+            let mut k = i + 2;
+            while k < end {
+                if lines[k].is_barrier() || lines[k].inline_asm {
+                    break;
+                }
+                match &fn_lines[k - start].item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        k += 1;
+                        continue;
+                    }
+                    LirItem::Inst(LirInst::StHlInd8 { src: Op8::Imm(0) }) => {
+                        fn_lines[k - start] = LirLine::from(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::A),
+                        });
+                        k += 1;
+                        continue;
+                    }
+                    LirItem::Inst(LirInst::LdInd8 {
+                        reg,
+                        disp,
+                        src: Op8::Imm(0),
+                    }) => {
+                        fn_lines[k - start] = LirLine::from(LirInst::LdInd8 {
+                            reg: *reg,
+                            disp: *disp,
+                            src: Op8::Reg(Reg8::A),
+                        });
+                        k += 1;
+                        continue;
+                    }
+                    LirItem::Inst(LirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        src: Op8::Reg(Reg8::A),
+                    }) => {
+                        if is_dead_at(
+                            lines,
+                            &kinds,
+                            end,
+                            &label_pos,
+                            k + 1,
+                            RegSet::NONE,
+                            FlagSet::ALL,
+                        ) {
+                            delete.insert(k);
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.writes.intersects(a_mask)
+                        {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        for (offset, line) in fn_lines.into_iter().enumerate() {
+            if !delete.contains(&(start + offset)) {
+                out.push(line);
+            }
+        }
+    }
+    while cursor < lines.len() {
+        out.push(lines[cursor].clone());
+        cursor += 1;
+    }
+    out
 }
 
 fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
@@ -1582,10 +1713,24 @@ pub(super) fn promote_three_cursor_strided_loop(
             IndexReg::IY => Reg16::IY,
         };
 
-        // Verify DE is untouched in the loop except `add strided_reg, de`.
+        // Also allow `ld de, <stride>` immediately before `add strided_reg, de` inside the loop
+        // when it was not hoisted to the preheader (#734).
+        let in_loop_de_init: Option<(usize, SymExpr)> = if strided_step_pos > hdr + 1
+            && let LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val,
+            }) = &lines[strided_step_pos - 1].item
+        {
+            Some((strided_step_pos - 1, val.clone()))
+        } else {
+            None
+        };
+        let in_loop_de_pos = in_loop_de_init.as_ref().map(|(p, _)| *p);
+
+        // Verify DE is untouched in the loop except `add strided_reg, de` (and optional `ld de, stride`).
         let de_mask = RegSet::r16(Reg16::DE);
         let de_only_at_add = ((hdr + 1)..=djnz_pos).all(|idx| {
-            if idx == strided_step_pos {
+            if idx == strided_step_pos || Some(idx) == in_loop_de_pos {
                 return true;
             }
             if let LirItem::Inst(inst) = &lines[idx].item {
@@ -1670,12 +1815,19 @@ pub(super) fn promote_three_cursor_strided_loop(
             }
         }
         let (
-            Some((de_pos, stride_val)),
             Some(s_init_pos),
             Some(u_init_pos),
             Some((sp_hl_pos, sp_st_pos, spill_init_val, spill_sym)),
-        ) = (de_init_pos, strided_init_pos, unit_init_pos, spill_init)
+        ) = (strided_init_pos, unit_init_pos, spill_init)
         else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let Some((de_pos, stride_val, de_in_preheader)) = (match (de_init_pos, in_loop_de_init) {
+            (Some((p, v)), _) => Some((p, v, true)),
+            (None, Some((_, v))) => Some((sp_hl_pos, v, false)),
+            (None, None) => None,
+        }) else {
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
@@ -1684,7 +1836,7 @@ pub(super) fn promote_three_cursor_strided_loop(
             ((from + 1)..hdr).any(|idx| {
                 if idx == sp_hl_pos
                     || idx == sp_st_pos
-                    || idx == de_pos
+                    || (de_in_preheader && idx == de_pos)
                     || idx == s_init_pos
                     || idx == u_init_pos
                 {
@@ -1867,7 +2019,7 @@ pub(super) fn promote_three_cursor_strided_loop(
 
         // Emit transformed function!
         for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
-            if idx == sp_hl_pos || idx == sp_st_pos {
+            if Some(idx) == in_loop_de_pos {
                 continue;
             }
             if idx == de_pos {
@@ -1875,6 +2027,9 @@ pub(super) fn promote_three_cursor_strided_loop(
                     dst: Reg16::DE,
                     val: spill_init_val.clone(),
                 }));
+                continue;
+            }
+            if idx == sp_hl_pos || idx == sp_st_pos {
                 continue;
             }
             if idx == s_init_pos {
@@ -1896,16 +2051,24 @@ pub(super) fn promote_three_cursor_strided_loop(
                 continue;
             }
             if idx == strided_step_pos {
-                out.push(LirLine::from(LirInst::Push(Reg16::BC)));
-                out.push(LirLine::from(LirInst::Ld16Imm {
-                    dst: Reg16::BC,
-                    val: stride_val.clone(),
-                }));
-                out.push(LirLine::from(LirInst::Add16 {
-                    dst: Reg16::IX,
-                    src: Reg16::BC,
-                }));
-                out.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                if let SymExpr::Addr(s) = stride_val
+                    && (1..=3).contains(&s)
+                {
+                    for _ in 0..s {
+                        out.push(LirLine::from(LirInst::Inc16(Reg16::IX)));
+                    }
+                } else {
+                    out.push(LirLine::from(LirInst::Push(Reg16::BC)));
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::BC,
+                        val: stride_val.clone(),
+                    }));
+                    out.push(LirLine::from(LirInst::Add16 {
+                        dst: Reg16::IX,
+                        src: Reg16::BC,
+                    }));
+                    out.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                }
                 continue;
             }
             if let Some(action) = spill_actions.get(&idx) {

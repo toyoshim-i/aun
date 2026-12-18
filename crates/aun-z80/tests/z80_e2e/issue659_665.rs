@@ -2419,3 +2419,49 @@ pub fn main() {
         );
     }
 }
+
+#[test]
+fn issue734_three_cursor_whole_fn_loop_uses_ix_hl_de_and_known_zero_a() {
+    let src = r#"
+pub struct Ball { active: bool, x: u16 }
+static mut BALLS: [Ball; 3] = [Ball { active: false, x: 0u16 }; 3];
+static mut TMR: [u8; 3] = [0u8; 3];
+static mut FLAGS: [u8; 3] = [0u8; 3];
+
+#[inline(never)]
+pub fn tick() {
+    for i in 0u8..3u8 {
+        if BALLS[i].active {
+            TMR[i] = TMR[i] -| 1u8;
+        } else {
+            TMR[i] = 0u8;
+            FLAGS[i] = 0u8;
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    tick();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    let tick_asm = out
+        .asm_listing
+        .split("\ntick:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !tick_asm.contains("iy") && !tick_asm.contains("(__aun_ram"),
+        "issue #734: tick must keep all 3 cursors in IX/HL/DE with no IY or RAM spill:\n{tick_asm}"
+    );
+    assert!(
+        tick_asm.contains("ld (hl), a\n    ld (de), a"),
+        "issue #734: else branch must reuse known-zero A for both stores:\n{tick_asm}"
+    );
+}
