@@ -45,6 +45,7 @@ struct Codegen<'a> {
     layout: &'a Layout65816,
     asm: String,
     lbl_counter: u32,
+    lbl_scope: Option<u32>,
     used_helpers: BTreeSet<&'static str>,
     fn_consts: HashMap<ValueId, (u64, u16)>,
 }
@@ -55,11 +56,16 @@ impl<'a> Codegen<'a> {
         layout: &'a Layout65816,
         _opts: &'a CompileOptions,
     ) -> Self {
+        Self::new_raw(program.as_program(), layout, None)
+    }
+
+    fn new_raw(program: &'a IrProgram, layout: &'a Layout65816, lbl_scope: Option<u32>) -> Self {
         Self {
-            program: program.as_program(),
+            program,
             layout,
             asm: String::new(),
             lbl_counter: 0,
+            lbl_scope,
             used_helpers: BTreeSet::new(),
             fn_consts: HashMap::new(),
         }
@@ -68,7 +74,10 @@ impl<'a> Codegen<'a> {
     fn fresh_lbl(&mut self, prefix: &str) -> String {
         let id = self.lbl_counter;
         self.lbl_counter += 1;
-        format!("__{prefix}_{id}")
+        match self.lbl_scope {
+            Some(fid) => format!("__{prefix}_f{fid}_{id}"),
+            None => format!("__{prefix}_{id}"),
+        }
     }
 
     fn val_addr(&self, fid: u32, v: ValueId) -> u16 {
@@ -189,11 +198,24 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "__aun_halt:");
         let _ = writeln!(self.asm, "    jmp __aun_halt");
 
-        for fid in 0..self.program.functions.len() {
-            if self.program.functions[fid].blocks.is_empty() {
-                continue;
-            }
-            self.emit_function(fid as u32)?;
+        let fids: Vec<u32> = (0..self.program.functions.len())
+            .filter(|&fid| !self.program.functions[fid].blocks.is_empty())
+            .map(|fid| fid as u32)
+            .collect();
+        let _t_cg =
+            aun_ir::timings::phase_detail("wdc65816::codegen", || format!("{} fns", fids.len()));
+        let program = self.program;
+        let layout = self.layout;
+        let parts: Vec<Result<(String, BTreeSet<&'static str>), String>> =
+            aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
+                let mut local = Codegen::new_raw(program, layout, Some(fid));
+                local.emit_function(fid)?;
+                Ok((local.asm, local.used_helpers))
+            });
+        for part in parts {
+            let (fn_asm, helpers) = part?;
+            self.asm.push_str(&fn_asm);
+            self.used_helpers.extend(helpers);
         }
 
         self.emit_isr_wrapper("__aun_nmi", self.layout.nmi_fn);

@@ -37,6 +37,7 @@ struct Codegen<'a> {
     layout: &'a LayoutI8086,
     asm: String,
     lbl_counter: u32,
+    lbl_scope: Option<u32>,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
     cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
     cur_saved_bp: bool,
@@ -48,11 +49,16 @@ impl<'a> Codegen<'a> {
         layout: &'a LayoutI8086,
         _opts: &'a CompileOptions,
     ) -> Self {
+        Self::new_raw(program.as_program(), layout, None)
+    }
+
+    fn new_raw(program: &'a IrProgram, layout: &'a LayoutI8086, lbl_scope: Option<u32>) -> Self {
         Self {
-            program: program.as_program(),
+            program,
             layout,
             asm: String::new(),
             lbl_counter: 0,
+            lbl_scope,
             fn_consts: std::collections::HashMap::new(),
             cur_slot_regs: std::collections::HashMap::new(),
             cur_saved_bp: false,
@@ -62,7 +68,10 @@ impl<'a> Codegen<'a> {
     fn fresh_lbl(&mut self, prefix: &str) -> String {
         let id = self.lbl_counter;
         self.lbl_counter += 1;
-        format!("__{prefix}_{id}")
+        match self.lbl_scope {
+            Some(fid) => format!("__{prefix}_f{fid}_{id}"),
+            None => format!("__{prefix}_{id}"),
+        }
     }
 
     fn val_addr(&self, fid: u32, v: ValueId) -> u16 {
@@ -1365,8 +1374,20 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<I8086Output,
 
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_startup();
-    for fid in 0..prog.functions.len() as u32 {
-        cg.emit_function(fid)?;
+    let fids: Vec<u32> = (0..prog.functions.len() as u32).collect();
+    {
+        let _t_cg =
+            aun_ir::timings::phase_detail("i8086::codegen", || format!("{} fns", fids.len()));
+        let prog_ref = prog.as_program();
+        let parts: Vec<Result<String, String>> =
+            aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
+                let mut local = Codegen::new_raw(prog_ref, &layout, Some(fid));
+                local.emit_function(fid)?;
+                Ok(local.asm)
+            });
+        for part in parts {
+            cg.asm.push_str(&part?);
+        }
     }
     cg.emit_rodata();
 
