@@ -375,11 +375,13 @@ pub enum Stmt {
         cond: Expr,
         body: Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     },
     Loop {
         body: Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     },
     For {
@@ -389,6 +391,7 @@ pub enum Stmt {
         inclusive: bool,
         body: Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     },
     /// Bounded numeric digit traversal, snapshotting and validating once.
@@ -399,6 +402,7 @@ pub enum Stmt {
         padded: bool,
         body: Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     },
     /// `for h in pool.iter_handles()` / `for item in pool.iter_mut()`.
@@ -408,6 +412,7 @@ pub enum Stmt {
         by_ref: bool,
         body: Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     },
 }

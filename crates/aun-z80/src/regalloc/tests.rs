@@ -12,6 +12,7 @@ fn multi_local_coloring_shares_non_overlapping_c_and_splits_overlapping_bc() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![
             LocalSlot {
@@ -115,6 +116,7 @@ fn ipra_clobber_masks_distinguish_clean_and_clobbering_callees() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -154,6 +156,7 @@ fn ipra_clobber_masks_distinguish_clean_and_clobbering_callees() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -236,6 +239,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -320,6 +324,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -382,6 +387,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -465,6 +471,7 @@ fn allocates_b_outside_fixed_clobber_point_and_rejects_spanning_or_aliasing_b() 
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             // slot 0 (x: i16, param in HL): triggers `i16 >> 9` at pos 4 (clobbers B at pos 4)
@@ -596,6 +603,7 @@ fn allocates_b_outside_fixed_clobber_point_and_rejects_spanning_or_aliasing_b() 
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -709,6 +717,7 @@ fn ipra_zero_c_clobbers_allocates_c_across_b_clobbering_extern_calls() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,

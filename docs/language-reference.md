@@ -481,6 +481,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[fixed_mul(Type)]` | `extern "asm" fn` | Binds fixed-point `*` / `*%` for `Type` (e.g. `q8_8`, `q10_6`, or `fixed<i16, 8>`) to the declared external assembly routine (preserving its register ABI, `clobbers`, and rounding) |
 | `#[fixed_rounding(trunc\|floor)]` | `mod` / `fn` | Selects signed fixed-point multiplication rounding: `floor` (default, arithmetic shift toward −∞) or `trunc` (truncate magnitude toward zero) |
 | `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
+| `#[unroll(P%)]` | `while` / `loop` / `for` | Sets a local loop-unrolling efficiency target (`P` in `0..=100`): `0%` disables unrolling, `100%` requests full unrolling, and `1%..=99%` chooses the smallest exact divisor achieving at least `P%` useful work (`B / (B + J/U)`). Overrides file-level `size`/`speed` defaults locally |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
 | `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |
 | `#[interrupt(SourceName)]` / `#[interrupt(SourceName, using(RegSet))]` | `fn` | Marks an ISR bound to an `interrupt_controller` source; optional `using(RegSet)` selects a hardware register set on targets that support banked ISR register files (e.g. `using(bank1)`..`using(bank3)` on MCS-51) |

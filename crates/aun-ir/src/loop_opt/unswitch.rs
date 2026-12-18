@@ -707,6 +707,9 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
         if let Some(&h) = func.branch_hints.get(&old) {
             func.branch_hints.insert(new, h);
         }
+        if let Some(&pct) = func.unroll_hints.get(&old) {
+            func.unroll_hints.insert(new, pct);
+        }
     }
 
     if !cand.conjunctive {
@@ -1004,6 +1007,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: true,
             branch_hints: HashMap::from([(0, BranchHint::Likely)]),
+            unroll_hints: Default::default(),
             param_count: 3,
             locals: vec![
                 LocalSlot {
@@ -1243,6 +1247,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: true,
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {

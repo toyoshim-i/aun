@@ -1313,6 +1313,11 @@ fn inline_one_call_site(
             caller.branch_hints.entry(new_bb).or_insert(hint);
         }
     }
+    for (&old_bb, &pct) in &callee.unroll_hints {
+        if let Some(&new_bb) = bb_map.get(&old_bb) {
+            caller.unroll_hints.entry(new_bb).or_insert(pct);
+        }
+    }
     added_bb_ids
 }
 

@@ -12,6 +12,7 @@ fn sibling_functions_share_static_ram() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![LocalSlot {
             id: 0,
             name: "x".into(),
@@ -44,6 +45,7 @@ fn sibling_functions_share_static_ram() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![LocalSlot {
             id: 0,
             name: "y".into(),
@@ -76,6 +78,7 @@ fn sibling_functions_share_static_ram() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![LocalSlot {
             id: 0,
             name: "z".into(),
@@ -146,6 +149,7 @@ fn caller_and_callee_scratch_do_not_overlap() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Int(IntType::U8),
         is_test: false,
@@ -196,6 +200,7 @@ fn caller_and_callee_scratch_do_not_overlap() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,
@@ -241,6 +246,7 @@ fn rejects_non_reentrant_recursion() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,
@@ -300,6 +306,7 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![
             LocalSlot {
                 id: 0,
@@ -426,6 +433,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -475,6 +483,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -548,6 +557,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -647,6 +657,7 @@ fn multi_priority_isrs_get_disjoint_ram_and_additive_stack() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,

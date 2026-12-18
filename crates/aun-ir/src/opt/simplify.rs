@@ -1081,6 +1081,13 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
         for (target, bound) in updated_bounds {
             func.loop_bounds.entry(target).or_insert(bound);
         }
+        let updated_unroll: Vec<(BlockId, u8)> = empty_goto
+            .keys()
+            .filter_map(|&b| func.unroll_hints.remove(&b).map(|pct| (resolve(b), pct)))
+            .collect();
+        for (target, pct) in updated_unroll {
+            func.unroll_hints.entry(target).or_insert(pct);
+        }
     }
 
     // 3. Remove unreachable blocks (BFS from entry)
@@ -1153,6 +1160,9 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
                 func.blocks[src_idx].term = target_bb.term;
                 if let Some(bound) = func.loop_bounds.remove(&target) {
                     func.loop_bounds.entry(src_id).or_insert(bound);
+                }
+                if let Some(pct) = func.unroll_hints.remove(&target) {
+                    func.unroll_hints.entry(src_id).or_insert(pct);
                 }
                 if let Some(hint) = func.branch_hints.remove(&target) {
                     func.branch_hints.insert(src_id, hint);

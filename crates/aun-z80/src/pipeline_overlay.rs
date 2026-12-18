@@ -382,6 +382,9 @@ fn compute_blob_disk_key(
         let sorted_hints: BTreeMap<u32, aun_ir::BranchHint> =
             f.branch_hints.iter().map(|(&k, &v)| (k, v)).collect();
         h.update_str(&format!("{sorted_hints:?}"));
+        let sorted_unroll: BTreeMap<u32, u8> =
+            f.unroll_hints.iter().map(|(&k, &v)| (k, v)).collect();
+        h.update_str(&format!("{sorted_unroll:?}"));
         h.update_str(&format!("{:?}", f.blocks));
         h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
         h.update_bool(env.program.fixed_abi_fns.contains(&f.id));

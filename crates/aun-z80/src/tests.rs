@@ -29,6 +29,7 @@ fn compile_and_link_with_external_sdasz80_ffi() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,
@@ -121,6 +122,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![
             LocalSlot {
                 id: 0,
@@ -186,6 +188,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,

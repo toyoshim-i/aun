@@ -512,6 +512,7 @@ mod tests {
             inline_hint: InlineHint::Auto,
             is_hot: false,
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
                 LocalSlot {

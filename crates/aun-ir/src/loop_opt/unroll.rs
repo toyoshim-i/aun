@@ -14,9 +14,66 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Unrolls eligible small constant-trip inner loops in SSA form.
+/// Selects the smallest exact divisor `U | trip_n` achieving at least `target_pct`% useful work
+/// (`B / (B + J / U) >= target_pct / 100`), subject to `total_body_insts * U <= max_expanded_insts`
+/// and `body_blocks * U <= max_expanded_blocks`.
+#[allow(clippy::too_many_arguments)]
+fn select_unroll_factor_for_efficiency(
+    trip_n: usize,
+    body_work: usize,
+    total_body_insts: usize,
+    body_blocks: usize,
+    target_pct: u8,
+    max_expanded_insts: usize,
+    max_expanded_blocks: usize,
+    allow_full: bool,
+) -> usize {
+    if target_pct == 0 || trip_n <= 1 || total_body_insts == 0 {
+        return 1;
+    }
+    const LOOP_CTRL_OVERHEAD: usize = 4; // cmp + taken branch + IV step
+    let b = body_work.max(1);
+    let mut best_fit: usize = 1;
+    let mut chosen: Option<usize> = None;
+
+    for u in 1..=trip_n {
+        if !trip_n.is_multiple_of(u) {
+            continue;
+        }
+        if u == trip_n && !allow_full {
+            continue;
+        }
+        if u > 1
+            && (total_body_insts.saturating_mul(u) > max_expanded_insts
+                || body_blocks.saturating_mul(u) > max_expanded_blocks)
+        {
+            break;
+        }
+        best_fit = u;
+        if target_pct < 100 {
+            let p = usize::from(target_pct);
+            let lhs = b.saturating_mul(u).saturating_mul(100 - p);
+            let rhs = p.saturating_mul(LOOP_CTRL_OVERHEAD);
+            if lhs >= rhs {
+                chosen = Some(u);
+                break;
+            }
+        }
+    }
+
+    chosen.unwrap_or(best_fit)
+}
+
+/// Unrolls eligible small constant-trip inner loops in SSA form (automatic + explicit hints).
 /// Returns `true` if any loop was unrolled.
 pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
+    unroll_small_constant_loops_with_mode(func, true)
+}
+
+/// Unrolls constant-trip inner loops in SSA form.
+/// When `allow_auto` is `false` (e.g. `size` mode), only loops carrying an explicit
+/// `#[unroll(P%)]` hint (`P > 0`) are unrolled.
+pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
     for (i, bb) in func.blocks.iter().enumerate() {
@@ -58,6 +115,13 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         let header_id = nl.header;
         let latch_id = nl.latch;
         if header_id == latch_id {
+            continue;
+        }
+        let explicit_hint = func.unroll_hints.get(&header_id).copied();
+        if explicit_hint == Some(0) {
+            continue;
+        }
+        if !allow_auto && explicit_hint.is_none() {
             continue;
         }
         // Only innermost loops (no nested loop header inside `nl.body \ {header}`).
@@ -233,6 +297,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         // Inspect all body blocks: no calls/asm/traps, count insts, detect `iv_phi + 1`,
         // local array indexing, and IV-dependent branches (which fold statically upon unroll, #523).
         let mut total_body_insts = 0usize;
+        let mut body_work_insts = 0usize;
         let mut body_defs: HashSet<ValueId> = HashSet::new();
         let mut iv_derived: HashSet<ValueId> = HashSet::from([iv_phi]);
         let mut iv_step_ok = false;
@@ -243,6 +308,11 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             let b_idx = id_to_idx[&bid];
             total_body_insts += func.blocks[b_idx].insts.len();
             for inst in &func.blocks[b_idx].insts {
+                if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                    && inst.dst() != Some(iv_back)
+                {
+                    body_work_insts += 1;
+                }
                 match inst {
                     IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
@@ -327,10 +397,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         if !full_local_or_iv_branch && nl.body.len() > 8 {
             continue;
         }
-        let max_body_insts = if indexes_local_array && branches_on_iv && trip_n <= 8 {
+        let max_body_insts = if explicit_hint.is_some() {
+            256
+        } else if indexes_local_array && branches_on_iv && trip_n <= 8 {
             192
         } else if full_local_or_iv_branch {
             128
+        } else if func.is_hot {
+            96
         } else {
             48
         };
@@ -369,8 +443,13 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 
         // Preserve pure byte fill/copy loops (`for i in 0..N { dst[i] = v; }` / `dst[i] = src[i]`)
         // for post-SSA `lower_memset_memcpy`, which lowers them to word-stride `MemSet`/`MemCopy`
-        // rather than repeated byte stores (#535).
-        if !full_local_or_iv_branch && trip_n >= 8 && body_ids.len() == 1 && phis.len() == 1 {
+        // rather than repeated byte stores (#535), unless the user explicitly requested unrolling.
+        if explicit_hint.is_none()
+            && !full_local_or_iv_branch
+            && trip_n >= 8
+            && body_ids.len() == 1
+            && phis.len() == 1
+        {
             let b_insts = &func.blocks[id_to_idx[&body_ids[0]]].insts;
             let mut n_byte_stores = 0usize;
             let mut n_byte_loads = 0usize;
@@ -408,10 +487,42 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let factor: usize = if full_local_or_iv_branch && total_body_insts <= max_body_insts {
+        let factor: usize = if let Some(target_pct) = explicit_hint {
+            let f = select_unroll_factor_for_efficiency(
+                trip_n as usize,
+                body_work_insts,
+                total_body_insts,
+                body_ids.len(),
+                target_pct,
+                2048,
+                64,
+                !cond_used_elsewhere,
+            );
+            if f <= 1 {
+                continue;
+            }
+            f
+        } else if full_local_or_iv_branch && total_body_insts <= max_body_insts {
             // Full unroll of tiny 2..=8 local-array / IV-branching loops folds static IV branches
             // and unlocks whole-function SROA (#300, #302, #332, #523).
             trip_n as usize
+        } else if func.is_hot {
+            // Automatic efficiency-based unrolling for `#[hot]` loops in `speed` mode:
+            // target 95% useful work (`B / (B + J/U) >= 0.95`) within a 512-inst safety cap.
+            let f = select_unroll_factor_for_efficiency(
+                trip_n as usize,
+                body_work_insts,
+                total_body_insts,
+                body_ids.len(),
+                95,
+                512,
+                32,
+                !cond_used_elsewhere,
+            );
+            if f <= 1 {
+                continue;
+            }
+            f
         } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 32 {
             5
         } else if trip_n % 4 == 0 && trip_n >= 8 && total_body_insts <= 20 {
@@ -647,6 +758,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             }
         }
 
+        func.unroll_hints.remove(&header_id);
         unrolled_any = true;
         // Re-running on a second loop in the same function would see stale `id_to_idx` after
         // `func.blocks.extend`; break so the caller's outer loop / next pass handles any others.
@@ -667,7 +779,11 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 ///
 /// Overflow-free for all `u8`/`u16`/`u32`/`i32` values (including `0`, `1`, `MAX`, and `< 0`).
 pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
-    if !func.is_hot {
+    unroll_hot_runtime_loops_2x_with_mode(func, true)
+}
+
+pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
+    if !((allow_auto && func.is_hot) || func.unroll_hints.values().any(|&p| p > 0)) {
         return false;
     }
     let cfg = Cfg::build(func);
@@ -695,6 +811,13 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
         }
         let header_id = nl.header;
         let latch_id = nl.latch;
+        let explicit_hint = func.unroll_hints.get(&header_id).copied();
+        if explicit_hint == Some(0) {
+            continue;
+        }
+        if !((allow_auto && func.is_hot) || explicit_hint.is_some_and(|p| p > 0)) {
+            continue;
+        }
         if header_id == latch_id
             || nl
                 .body
@@ -1260,6 +1383,7 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
         func.blocks.extend(epi_blocks);
         func.blocks.push(epi_merge_bb);
         func.next_val = next_val;
+        func.unroll_hints.remove(&header_id);
         return true;
     }
 
@@ -1303,6 +1427,7 @@ mod tests {
             cycle_budget: None,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             blocks: vec![
                 BasicBlock {
                     id: 0,
@@ -1392,5 +1517,174 @@ mod tests {
             .expect("unrolled SSA must verify");
         // Must not re-unroll a second time (step is now +2, not +1).
         assert!(!unroll_hot_runtime_loops_2x(&mut f));
+    }
+
+    #[test]
+    fn efficiency_unroll_factor_selects_expected_divisors_and_caps() {
+        // 0% suppresses unrolling.
+        assert_eq!(
+            select_unroll_factor_for_efficiency(25, 8, 10, 1, 0, 512, 32, true),
+            1
+        );
+        // 95% on tiny 25-iter SDM loop (B=8, J=4): U=5 gives 40/40.8? No, 8/(8+4/5)=90.9% < 95%,
+        // so selects full unroll U=25 (10*25=250 <= 512).
+        assert_eq!(
+            select_unroll_factor_for_efficiency(25, 8, 10, 1, 95, 512, 32, true),
+            25
+        );
+        // 95% on 32-iter DSP loop (B=26, J=4): U=2 gives 26/28=92.9%, U=4 gives 26/27=96.3% >= 95%.
+        assert_eq!(
+            select_unroll_factor_for_efficiency(32, 26, 38, 1, 95, 512, 32, true),
+            4
+        );
+        // 100% requests full unroll within cap.
+        assert_eq!(
+            select_unroll_factor_for_efficiency(25, 8, 10, 1, 100, 2048, 64, true),
+            25
+        );
+        // Large body already >= 95% efficient (B=80, J=4 -> 80/84=95.2%) needs no unrolling.
+        assert_eq!(
+            select_unroll_factor_for_efficiency(32, 80, 90, 1, 95, 512, 32, true),
+            1
+        );
+    }
+
+    #[test]
+    fn unroll_hint_overrides_size_mode_and_zero_suppresses_hot() {
+        let u32t = IrType::Int(IntType::U32);
+        let make_const_loop = |trip_n: i64, is_hot: bool, hint: Option<u8>| {
+            let mut unroll_hints = HashMap::new();
+            if let Some(p) = hint {
+                unroll_hints.insert(1, p);
+            }
+            IrFunction {
+                id: 0,
+                name: "f".into(),
+                is_pub: true,
+                inline_hint: crate::InlineHint::default(),
+                is_hot,
+                param_count: 0,
+                locals: vec![],
+                ret_ty: u32t.clone(),
+                is_test: false,
+                expected_panic: None,
+                is_reentrant: false,
+                interrupt_source: None,
+                isr_using: None,
+                requires_banks: vec![],
+                requires_di: false,
+                overlay_state: None,
+                owner_state: None,
+                mock_target: None,
+                export_name: None,
+                cycle_budget: None,
+                loop_bounds: HashMap::new(),
+                branch_hints: HashMap::new(),
+                unroll_hints,
+                blocks: vec![
+                    BasicBlock {
+                        id: 0,
+                        insts: vec![
+                            IrInst::ConstInt {
+                                dst: 1,
+                                val: 0,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::ConstInt {
+                                dst: 2,
+                                val: 1,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::ConstInt {
+                                dst: 3,
+                                val: trip_n,
+                                ty: u32t.clone(),
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 1,
+                        insts: vec![
+                            IrInst::Phi {
+                                dst: 4,
+                                ty: u32t.clone(),
+                                incoming: vec![(0, 1), (2, 7)],
+                            },
+                            IrInst::Phi {
+                                dst: 5,
+                                ty: u32t.clone(),
+                                incoming: vec![(0, 1), (2, 8)],
+                            },
+                            IrInst::BinOp {
+                                dst: 6,
+                                op: IrBinOp::Lt,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 4,
+                                rhs: 3,
+                                site_id: 0,
+                            },
+                        ],
+                        term: Terminator::Branch {
+                            cond: 6,
+                            then_bb: 2,
+                            else_bb: 3,
+                        },
+                    },
+                    BasicBlock {
+                        id: 2,
+                        insts: vec![
+                            IrInst::BinOp {
+                                dst: 8,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 5,
+                                rhs: 4,
+                                site_id: 0,
+                            },
+                            IrInst::BinOp {
+                                dst: 7,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 4,
+                                rhs: 2,
+                                site_id: 0,
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 3,
+                        insts: vec![],
+                        term: Terminator::Return(Some(5)),
+                    },
+                ],
+                next_val: 9,
+            }
+        };
+
+        // 1. `#[unroll(0%)]` suppresses unrolling even on a `#[hot]` loop in speed mode.
+        let mut f_zero = make_const_loop(25, true, Some(0));
+        assert!(!unroll_small_constant_loops_with_mode(&mut f_zero, true));
+
+        // 2. In `size` mode (`allow_auto = false`), unhinted loop is untouched,
+        //    while `#[unroll(100%)]` fully unrolls it.
+        let mut f_size_no_hint = make_const_loop(25, true, None);
+        assert!(!unroll_small_constant_loops_with_mode(
+            &mut f_size_no_hint,
+            false
+        ));
+        let mut f_size_100 = make_const_loop(25, false, Some(100));
+        assert!(unroll_small_constant_loops_with_mode(
+            &mut f_size_100,
+            false
+        ));
+        // Header now jumps directly into the fully-unrolled body (`Goto(2)`).
+        assert!(matches!(f_size_100.blocks[1].term, Terminator::Goto(2)));
+        crate::verify::verify_function(&crate::IrProgram::default(), &f_size_100)
+            .expect("fully unrolled SSA must verify");
     }
 }

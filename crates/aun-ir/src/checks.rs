@@ -347,6 +347,10 @@ pub fn lower_arithmetic_checks(program: &mut IrProgram) {
             .into_iter()
             .filter_map(|(id, bound)| ids.get(&id).map(|&i| (i, bound)))
             .collect();
+        f.unroll_hints = std::mem::take(&mut f.unroll_hints)
+            .into_iter()
+            .filter_map(|(id, pct)| ids.get(&id).map(|&i| (i, pct)))
+            .collect();
         let original = f.blocks.clone();
         for bb in &mut f.blocks {
             bb.insts.clear();

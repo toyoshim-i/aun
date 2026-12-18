@@ -132,3 +132,56 @@ fn parses_budget_suffix_and_loop_max_iters() {
         }
     ));
 }
+
+#[test]
+fn parses_loop_unroll_percentage_hints_and_rejects_invalid() {
+    let src = r#"
+        fn ok() {
+            #[unroll(100%)]
+            for i in 0u32..25u32 {}
+            #[unroll(95%)]
+            #[max_iters(32)]
+            for j in 0u32..32u32 {}
+            #[unroll(0%)]
+            while false {}
+        }
+    "#;
+    let file = Parser::parse_str(0, src).expect("parse should succeed");
+    let Item::Fn(f) = &file.items[0] else {
+        panic!()
+    };
+    assert!(matches!(
+        f.body.stmts[0],
+        Stmt::For {
+            unroll_pct: Some(100),
+            ..
+        }
+    ));
+    assert!(matches!(
+        f.body.stmts[1],
+        Stmt::For {
+            max_iters: Some(32),
+            unroll_pct: Some(95),
+            ..
+        }
+    ));
+    assert!(matches!(
+        f.body.stmts[2],
+        Stmt::While {
+            unroll_pct: Some(0),
+            ..
+        }
+    ));
+
+    for bad in [
+        "fn f() { #[unroll(101%)] for i in 0u32..4u32 {} }",
+        "fn f() { #[unroll(50)] for i in 0u32..4u32 {} }",
+        "fn f() { #[unroll(-5%)] for i in 0u32..4u32 {} }",
+        "fn f() { #[unroll()] for i in 0u32..4u32 {} }",
+    ] {
+        assert!(
+            Parser::parse_str(0, bad).is_err(),
+            "expected parse error for `{bad}`"
+        );
+    }
+}

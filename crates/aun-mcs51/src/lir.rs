@@ -1898,6 +1898,7 @@ main:
             cycle_budget: None,
             loop_bounds: std::collections::HashMap::new(),
             branch_hints: std::collections::HashMap::new(),
+            unroll_hints: Default::default(),
             blocks: vec![aun_ir::BasicBlock::default()],
             next_val: 0,
         });

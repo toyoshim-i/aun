@@ -1361,6 +1361,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             locals: vec![
                 LocalSlot {
                     id: 0,
@@ -1531,6 +1532,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             locals: vec![LocalSlot {
                 id: 0,
                 name: "acc".into(),
@@ -1666,6 +1668,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             locals: vec![],
             ret_ty: IrType::Unit,
             is_test: false,
@@ -1696,6 +1699,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             locals: vec![
                 LocalSlot {
                     id: 0,

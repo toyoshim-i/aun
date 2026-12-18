@@ -1118,6 +1118,7 @@ mod uchiguri_tests {
                 cycle_budget: None,
                 loop_bounds: std::collections::HashMap::new(),
                 branch_hints: std::collections::HashMap::new(),
+                unroll_hints: Default::default(),
                 blocks: vec![crate::BasicBlock::default()],
                 next_val: 0,
             });
@@ -1245,6 +1246,7 @@ mod uchiguri_tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Unit,

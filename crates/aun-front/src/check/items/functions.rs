@@ -1067,6 +1067,7 @@ impl Checker {
             inline_hint,
             is_hot: seen_hot,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: locals.len(),
             locals,
             ret_ty: mir_ret_ty,

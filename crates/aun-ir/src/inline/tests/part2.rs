@@ -884,6 +884,7 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -935,6 +936,7 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
             inline_hint: InlineHint::Auto,
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {
@@ -1151,6 +1153,7 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1197,6 +1200,7 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1429,6 +1433,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -1464,6 +1469,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,

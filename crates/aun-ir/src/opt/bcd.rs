@@ -1367,6 +1367,7 @@ mod tests {
             cycle_budget: None,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             blocks: Vec::new(),
             next_val: 0,
         }
@@ -1403,6 +1404,7 @@ mod tests {
             cycle_budget: None,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             blocks,
             next_val,
         }

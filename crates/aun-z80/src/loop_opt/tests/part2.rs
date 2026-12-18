@@ -519,6 +519,7 @@ fn make_test_fn(
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count,
         locals,
         ret_ty,

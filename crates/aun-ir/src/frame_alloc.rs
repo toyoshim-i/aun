@@ -457,6 +457,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count,
             locals,
             ret_ty: IrType::Int(IntType::U32),

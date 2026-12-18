@@ -924,6 +924,7 @@ mod tests {
             mock_target: None,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
         });
         prog.naked_bodies.insert(
             0,

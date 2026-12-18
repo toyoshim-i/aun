@@ -2204,6 +2204,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: true,
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,

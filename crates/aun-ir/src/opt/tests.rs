@@ -12,6 +12,7 @@ fn mir_opt_folds_constants_forwards_locals_and_simplifies_cfg() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![LocalSlot {
             id: 0,
             name: "x".into(),
@@ -106,6 +107,7 @@ fn mir_opt_forwards_tail_returns_and_drops_dead_stores_before_return() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         locals: vec![
             LocalSlot {
                 id: 0,
@@ -235,6 +237,7 @@ fn canonicalizes_const_lhs_binops_and_preserves_non_commutative() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -352,6 +355,7 @@ fn strength_reduces_unsigned_pow2_mul_div_rem() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -472,6 +476,7 @@ fn inverts_not_cmp_and_branch_not_and_global_local_dse() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -638,6 +643,7 @@ fn forwards_global_memory_loads_and_preserves_const_mmio() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: u8t.clone(),
@@ -750,6 +756,7 @@ fn optimize_program_runs_ssa_sccp_gvn_and_rematerializes_params() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -909,6 +916,7 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1061,6 +1069,7 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -1189,6 +1198,7 @@ fn narrows_16bit_bitwise_and_wrapping_arith_before_u8_cast() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -1283,6 +1293,7 @@ fn eliminates_unreachable_private_functions_even_when_uninlined() {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: u8t.clone(),
@@ -1384,6 +1395,7 @@ fn eliminates_test_roots_and_test_only_helpers_in_nontest_builds() {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: u8t.clone(),
@@ -1478,6 +1490,7 @@ fn whole_program_bin_dce_eliminates_unused_pub_fn_and_globals_and_remaps() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: u8t.clone(),
@@ -1625,6 +1638,7 @@ fn threads_bool_phi_directly_into_predecessor_branches() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1768,6 +1782,7 @@ fn packs_multiple_bool_flag_locals_into_one_byte() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![
             LocalSlot {
@@ -1857,6 +1872,7 @@ fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -2038,6 +2054,7 @@ fn issue245_adce_eliminates_dead_loop_local_cycle() {
         inline_hint: InlineHint::Auto,
         is_hot: false,
         branch_hints: HashMap::new(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![
             LocalSlot {

@@ -477,6 +477,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             locals: vec![],
             ret_ty: IrType::Unit,
             is_test: false,

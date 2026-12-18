@@ -1158,6 +1158,7 @@ mod tests {
             export_name: None,
             cycle_budget: None,
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             param_count: 1,
             ret_ty: u32t.clone(),
             locals: vec![
@@ -1356,6 +1357,7 @@ mod tests {
                 export_name: None,
                 cycle_budget: None,
                 branch_hints: HashMap::new(),
+                unroll_hints: Default::default(),
                 param_count: 1,
                 ret_ty: u32t.clone(),
                 locals: vec![

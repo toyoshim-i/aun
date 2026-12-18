@@ -2085,6 +2085,7 @@ mod dead_iv_tests {
             inline_hint: InlineHint::Auto,
             is_hot: false,
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             locals: vec![LocalSlot {
                 id: 0,
                 name: "pos0".into(),
@@ -2236,6 +2237,7 @@ mod dead_iv_tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,

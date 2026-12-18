@@ -195,6 +195,8 @@ impl Parser {
                             }
                             TokenKind::Eq => arg.push('='),
                             TokenKind::Comma => arg.push(','),
+                            TokenKind::Percent => arg.push('%'),
+                            TokenKind::Minus => arg.push('-'),
                             _ => {}
                         }
                     }

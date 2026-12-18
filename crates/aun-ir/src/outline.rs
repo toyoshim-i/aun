@@ -911,6 +911,7 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
             inline_hint: InlineHint::Never,
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: key.param_tys.len(),
             locals,
             ret_ty: key.ret_ty.clone(),
@@ -988,6 +989,7 @@ mod tests {
                 inline_hint: InlineHint::Auto,
                 is_hot: false,
                 branch_hints: Default::default(),
+                unroll_hints: Default::default(),
                 param_count: 2,
                 locals: vec![
                     LocalSlot {

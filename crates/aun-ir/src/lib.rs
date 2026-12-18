@@ -1379,6 +1379,10 @@ pub struct IrFunction {
     pub cycle_budget: Option<(Option<String>, u32)>,
     pub loop_bounds: HashMap<BlockId, u32>,
     pub branch_hints: HashMap<BlockId, BranchHint>,
+    /// Optional per-loop target efficiency percentage from `#[unroll(P%)]` (`0..=100`).
+    /// `0` suppresses unrolling; `100` requests full unrolling; `1..=99` selects the smallest
+    /// exact divisor achieving at least `P%` useful work (`B / (B + J/U) >= P/100`).
+    pub unroll_hints: HashMap<BlockId, u8>,
     pub blocks: Vec<BasicBlock>,
     pub next_val: ValueId,
 }

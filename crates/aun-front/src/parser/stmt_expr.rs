@@ -1,8 +1,9 @@
 use super::*;
 
 impl Parser {
-    fn parse_loop_max_iters(&mut self, attrs: &[Attr]) -> Option<u32> {
+    fn parse_loop_attrs(&mut self, attrs: &[Attr]) -> (Option<u32>, Option<u8>) {
         let mut max_iters = None;
+        let mut unroll_pct = None;
         for attr in attrs {
             if attr.name == "max_iters" {
                 if attr.args.len() != 1 {
@@ -24,6 +25,26 @@ impl Parser {
                         ));
                     }
                 }
+            } else if attr.name == "unroll" {
+                if attr.args.len() != 1 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "`#[unroll(P%)]` expects a single integer percentage `0%..=100%`",
+                        attr.span,
+                    ));
+                    continue;
+                }
+                let raw = &attr.args[0];
+                match raw.strip_suffix('%').and_then(|s| s.parse::<u8>().ok()) {
+                    Some(p) if p <= 100 => unroll_pct = Some(p),
+                    _ => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "invalid unroll target `{raw}` in `#[unroll(...)]`; expected an integer percentage `0%..=100%`"
+                            ),
+                            attr.span,
+                        ));
+                    }
+                }
             } else {
                 self.diagnostics.push(Diagnostic::error(
                     format!("unsupported statement attribute `#[{}]`", attr.name),
@@ -31,7 +52,7 @@ impl Parser {
                 ));
             }
         }
-        max_iters
+        (max_iters, unroll_pct)
     }
 
     fn parse_let_space(&mut self, attrs: &[Attr]) -> Option<String> {
@@ -82,10 +103,10 @@ impl Parser {
             } else {
                 None
             };
-            let max_iters = if !stmt_attrs.is_empty() && is_loop {
-                self.parse_loop_max_iters(&stmt_attrs)
+            let (max_iters, unroll_pct) = if !stmt_attrs.is_empty() && is_loop {
+                self.parse_loop_attrs(&stmt_attrs)
             } else {
-                None
+                (None, None)
             };
             match self.peek_kind() {
                 TokenKind::Let => {
@@ -139,6 +160,7 @@ impl Parser {
                         cond,
                         body,
                         max_iters,
+                        unroll_pct,
                         span,
                     });
                 }
@@ -149,6 +171,7 @@ impl Parser {
                     stmts.push(Stmt::Loop {
                         body,
                         max_iters,
+                        unroll_pct,
                         span,
                     });
                 }
@@ -181,6 +204,7 @@ impl Parser {
                             padded,
                             body,
                             max_iters,
+                            unroll_pct,
                             span,
                         });
                         continue;
@@ -204,6 +228,7 @@ impl Parser {
                             by_ref,
                             body,
                             max_iters,
+                            unroll_pct,
                             span,
                         });
                         continue;
@@ -224,6 +249,7 @@ impl Parser {
                         inclusive,
                         body,
                         max_iters,
+                        unroll_pct,
                         span,
                     });
                 }

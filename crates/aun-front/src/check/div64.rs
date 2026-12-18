@@ -33,6 +33,7 @@ impl Div64Builder {
                 inline_hint: InlineHint::Auto,
                 is_hot: false,
                 branch_hints: Default::default(),
+                unroll_hints: Default::default(),
                 param_count: params.len(),
                 locals,
                 ret_ty,

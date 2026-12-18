@@ -1210,6 +1210,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -1361,6 +1362,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -1482,6 +1484,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {
@@ -1617,6 +1620,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,

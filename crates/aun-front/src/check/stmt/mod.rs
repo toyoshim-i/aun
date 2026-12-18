@@ -1336,11 +1336,15 @@ impl<'a> FnLowerer<'a> {
                 cond,
                 body,
                 max_iters,
+                unroll_pct,
                 span,
             } => {
                 let cond_bb = self.new_block();
                 if let Some(n) = max_iters {
                     self.func_mut().loop_bounds.insert(cond_bb, *n);
+                }
+                if let Some(pct) = unroll_pct {
+                    self.func_mut().unroll_hints.insert(cond_bb, *pct);
                 }
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
@@ -1365,11 +1369,17 @@ impl<'a> FnLowerer<'a> {
                 self.cur_bb = exit_bb;
             }
             Stmt::Loop {
-                body, max_iters, ..
+                body,
+                max_iters,
+                unroll_pct,
+                ..
             } => {
                 let body_bb = self.new_block();
                 if let Some(n) = max_iters {
                     self.func_mut().loop_bounds.insert(body_bb, *n);
+                }
+                if let Some(pct) = unroll_pct {
+                    self.func_mut().unroll_hints.insert(body_bb, *pct);
                 }
                 let exit_bb = self.new_block();
                 self.set_term(Terminator::Goto(body_bb));
@@ -1389,6 +1399,7 @@ impl<'a> FnLowerer<'a> {
                 inclusive,
                 body,
                 max_iters,
+                unroll_pct,
                 span,
             } => {
                 let Some((sval, sty)) = self.lower_expr(start, None) else {
@@ -1437,6 +1448,9 @@ impl<'a> FnLowerer<'a> {
                 });
                 if let Some(n) = bound_opt {
                     self.func_mut().loop_bounds.insert(cond_bb, n);
+                }
+                if let Some(pct) = unroll_pct {
+                    self.func_mut().unroll_hints.insert(cond_bb, *pct);
                 }
                 let body_bb = self.new_block();
                 let step_bb = self.new_block();
@@ -1548,22 +1562,33 @@ impl<'a> FnLowerer<'a> {
                 padded,
                 body,
                 max_iters,
+                unroll_pct,
                 span,
-            } => self.lower_for_bcd(var, value, (*msd, *padded), body, *max_iters, *span),
+            } => self.lower_for_bcd(
+                var,
+                value,
+                (*msd, *padded),
+                body,
+                *max_iters,
+                *unroll_pct,
+                *span,
+            ),
             Stmt::ForPool {
                 var,
                 pool,
                 by_ref,
                 body,
                 max_iters,
+                unroll_pct,
                 span,
-            } => self.lower_for_pool(var, pool, *by_ref, body, *max_iters, *span),
+            } => self.lower_for_pool(var, pool, *by_ref, body, *max_iters, *unroll_pct, *span),
         }
     }
 
     /// Walks the live slots of a pool in ascending order by testing the alive bitmap
     /// that follows the element storage. Liveness is read when a slot is reached, so
     /// the body may free (or allocate) slots.
+    #[allow(clippy::too_many_arguments)]
     fn lower_for_pool(
         &mut self,
         var: &str,
@@ -1571,6 +1596,7 @@ impl<'a> FnLowerer<'a> {
         by_ref: bool,
         body: &Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     ) {
         let method = if by_ref { "iter_mut" } else { "iter_handles" };
@@ -1660,6 +1686,9 @@ impl<'a> FnLowerer<'a> {
         self.func_mut()
             .loop_bounds
             .insert(cond_bb, max_iters.unwrap_or(u32::from(capacity)));
+        if let Some(pct) = unroll_pct {
+            self.func_mut().unroll_hints.insert(cond_bb, pct);
+        }
         let test_bb = self.new_block();
         let body_bb = self.new_block();
         let step_bb = self.new_block();

@@ -1237,10 +1237,15 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             break;
         }
     }
-    if cfg.unroll_small_loops {
+    if cfg.unroll_small_loops || !func.unroll_hints.is_empty() {
         for _ in 0..8 {
-            let changed = crate::loop_opt::unroll_small_constant_loops(func)
-                || crate::loop_opt::unroll_hot_runtime_loops_2x(func);
+            let changed = crate::loop_opt::unroll_small_constant_loops_with_mode(
+                func,
+                cfg.unroll_small_loops,
+            ) || crate::loop_opt::unroll_hot_runtime_loops_2x_with_mode(
+                func,
+                cfg.unroll_small_loops,
+            );
             if !changed {
                 break;
             }

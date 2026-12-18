@@ -14,6 +14,7 @@ fn colocates_u32_rem_and_div_across_intervening_store_ptr() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -161,6 +162,7 @@ fn osr_replaces_grouped_loop_index_addr_with_strided_ptr() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -370,6 +372,7 @@ fn rotate_and_convert_counted_loop_to_countdown() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -573,6 +576,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -731,6 +735,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -887,6 +892,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -1044,6 +1050,7 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -1242,6 +1249,7 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
         inline_hint: Default::default(),
         is_hot: false,
         branch_hints: Default::default(),
+        unroll_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: IrType::Unit,

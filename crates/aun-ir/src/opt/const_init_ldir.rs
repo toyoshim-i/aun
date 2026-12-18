@@ -841,6 +841,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 0,
             locals: Vec::new(),
             ret_ty: IrType::Unit,
@@ -887,6 +888,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 0,
             locals: Vec::new(),
             ret_ty: IrType::Unit,
@@ -917,6 +919,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
                 LocalSlot {
@@ -1005,6 +1008,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
                 LocalSlot {
@@ -1196,6 +1200,7 @@ mod tests {
             inline_hint: Default::default(),
             is_hot: false,
             branch_hints: Default::default(),
+            unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {

@@ -960,6 +960,7 @@ impl FnLowerer<'_> {
     fn bcd_store(&mut self, slot: SlotId, val: ValueId, ty: IrType) {
         self.emit(IrInst::StoreLocal { slot, val, ty });
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_for_bcd(
         &mut self,
         var: &str,
@@ -967,6 +968,7 @@ impl FnLowerer<'_> {
         (msd, padded): (bool, bool),
         body: &Block,
         max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
         span: Span,
     ) {
         // When traversing a read-only BCD place (`G_SCORE`, local `bcd<N>`, or `&bcd<N>`) whose
@@ -1134,6 +1136,9 @@ impl FnLowerer<'_> {
         self.func_mut()
             .loop_bounds
             .insert(cond_bb, max_iters.unwrap_or(u32::from(digits)));
+        if let Some(pct) = unroll_pct {
+            self.func_mut().unroll_hints.insert(cond_bb, pct);
+        }
         self.set_term(Terminator::Goto(cond_bb));
         self.cur_bb = cond_bb;
         let cur_idx = self.emit_load_u8(idx_slot);

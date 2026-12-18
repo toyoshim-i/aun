@@ -1416,6 +1416,7 @@ fn issue564_skips_outlining_in_speed_budget_and_bcd_runtime_fns() {
             cycle_budget: budget,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             blocks: Vec::new(),
             next_val: 0,
         }
@@ -1708,6 +1709,7 @@ hot_callee:
         cycle_budget: None,
         loop_bounds: HashMap::new(),
         branch_hints: HashMap::new(),
+        unroll_hints: Default::default(),
         blocks: Vec::new(),
         next_val: 0,
     });

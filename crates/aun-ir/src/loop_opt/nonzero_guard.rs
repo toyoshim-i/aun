@@ -446,6 +446,7 @@ mod tests {
             cycle_budget: None,
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
             blocks: vec![
                 BasicBlock {
                     id: 0,
