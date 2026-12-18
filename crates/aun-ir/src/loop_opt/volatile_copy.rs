@@ -12,6 +12,8 @@ pub struct VolatileCopy {
     pub count: SlotId,
     /// Present when the loop has a compile-time constant trip count (`1..=65535`, #743).
     pub const_count: Option<u16>,
+    /// True when either the load or store in the loop is `volatile` (#743/#422).
+    pub is_volatile: bool,
     /// Present when the loop uses an ascending `0..count` counter slot that
     /// becomes dead once lowered to `ldir` (#678).
     pub ascending_counter: Option<SlotId>,
@@ -114,6 +116,12 @@ fn recognize(
             return None;
         }
     }
+    let is_volatile = bb.insts.iter().any(|i| {
+        matches!(
+            i,
+            IrInst::LoadPtr { volatile: true, .. } | IrInst::StorePtr { volatile: true, .. }
+        )
+    });
     Some(VolatileCopy {
         body: bb.id,
         guard: guard.id,
@@ -122,6 +130,7 @@ fn recognize(
         dst,
         count,
         const_count,
+        is_volatile,
         ascending_counter: is_ascending.then_some(counter),
     })
 }

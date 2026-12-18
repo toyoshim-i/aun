@@ -2241,9 +2241,10 @@ pub fn main() {
         !fade.contains("ld a, c\n        push af"),
         "issue #714 A4: fade_in should not push/pop C around `call scale`:\n{fade}"
     );
-    // C2: `(trk << 8) | sec` loads directly into DE (`ld e, 1(ix)`) without `ld h, d; ex de, hl`.
+    // C1/C2/C3: `(trk << 8) | sec` loads directly into DE via sequential HL walk (no IX, no `ex de, hl`).
     assert!(
-        ld.contains("ld e, 1(ix)") && !ld.contains("ex de, hl"),
+        (ld.contains("ld e, 1(ix)") || (ld.contains("ld d, (hl)") && ld.contains("ld e, (hl)")))
+            && !ld.contains("ex de, hl"),
         "issue #714 C2: load should build DE directly without ex de, hl:\n{ld}"
     );
     // C4: `dst` stays in HL (`ld (hl), a; inc hl`), dropping `push iy`/`pop iy`.

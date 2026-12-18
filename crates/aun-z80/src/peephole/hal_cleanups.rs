@@ -230,12 +230,13 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
 pub(super) fn cleanup_hal_leftovers(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    size_mode: bool,
 ) -> LineBuffer {
     let lines = strip_dead_ix_iy_saves(lines);
     let lines = simplify_ex_de_hl_and_de_spill(&lines);
     let lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
     let lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
-    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines);
+    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines, size_mode);
     reuse_known_zero_a_after_nz_branch(&lines)
 }
 

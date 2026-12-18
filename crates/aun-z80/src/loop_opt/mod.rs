@@ -127,6 +127,38 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             continue;
         }
         for copy in volatile_copies(f) {
+            // Preserve the zero-spill `pair_copy` + `size_peep_ext` lowering for standalone
+            // (non-nested) non-volatile runtime-count leaf copy loops like `hud_put_str` (#422).
+            let in_outer_loop = {
+                let mut seen = std::collections::HashSet::new();
+                let mut stack = vec![copy.exit];
+                let mut found = false;
+                while let Some(bid) = stack.pop() {
+                    if bid == copy.guard {
+                        found = true;
+                        break;
+                    }
+                    if !seen.insert(bid) {
+                        continue;
+                    }
+                    if let Some(b) = f.blocks.iter().find(|b| b.id == bid) {
+                        match b.term {
+                            Terminator::Goto(t) => stack.push(t),
+                            Terminator::Branch {
+                                then_bb, else_bb, ..
+                            } => {
+                                stack.push(then_bb);
+                                stack.push(else_bb);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                found
+            };
+            if !copy.is_volatile && copy.const_count.is_none() && !in_outer_loop {
+                continue;
+            }
             let count_range = copy
                 .const_count
                 .map(|k| (i64::from(k), i64::from(k)))

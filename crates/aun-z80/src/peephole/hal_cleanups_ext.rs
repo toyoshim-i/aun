@@ -15,7 +15,8 @@ use super::hal_cleanups::{is_private_ram, rewrite_inst_unit_to_hl};
 use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
+    AluOp8, Cond, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, MemoryAddress,
+    MemoryKind, Op8, Reg8, Reg16, RegSet,
 };
 
 /// Whole-module callee clobber, register-preservation, and entry-`A`-kill summaries
@@ -26,6 +27,10 @@ pub(super) struct ModuleCalleeSummaries {
     pub fn_kills_a: HashSet<String>,
     /// Registers preserved (neither read, written, nor live-out on `ret`) by local leaf callees.
     pub fn_preserves_regs: HashMap<String, RegSet>,
+    /// Local functions that provably never read `H` or `L` as an entry input (#742 C4/C1).
+    pub fn_no_hl_input: HashSet<String>,
+    /// Local functions that transitively perform zero non-stack memory writes (#742 A3/A1).
+    pub fn_no_mem_write: HashSet<String>,
 }
 
 thread_local! {
@@ -43,7 +48,10 @@ pub(super) fn module_callee_preserves_reg(target: &str, reg: Reg16) -> bool {
     })
 }
 
-pub(super) fn compute_module_callee_summaries(lines: &[LirLine]) -> Arc<ModuleCalleeSummaries> {
+pub(super) fn compute_module_callee_summaries(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> Arc<ModuleCalleeSummaries> {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans)
@@ -114,10 +122,20 @@ pub(super) fn compute_module_callee_summaries(lines: &[LirLine]) -> Arc<ModuleCa
             fn_preserves_regs.insert(name.clone(), preserved);
         }
     }
+    let fn_no_hl_input = compute_fn_no_hl_input(lines, &fn_spans)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let fn_no_mem_write = compute_fn_no_mem_write(lines, &kinds, &fn_spans, fn_private_ranges)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     Arc::new(ModuleCalleeSummaries {
         fn_clobbers,
         fn_kills_a,
         fn_preserves_regs,
+        fn_no_hl_input,
+        fn_no_mem_write,
     })
 }
 
@@ -136,7 +154,7 @@ pub(super) fn with_module_callee_summaries<R>(
     f()
 }
 
-fn all_gpr_mask() -> RegSet {
+pub(super) fn all_gpr_mask() -> RegSet {
     RegSet::r8(Reg8::A)
         | RegSet::r16(Reg16::BC)
         | RegSet::r16(Reg16::DE)
@@ -303,12 +321,291 @@ fn compute_fn_kills_a_on_entry<'a>(
     kills
 }
 
+/// Returns the set of local functions whose entry block provably never reads `H` or `L` as an
+/// input (either both `H` and `L` are overwritten before any read, or the function returns
+/// without reading `H`/`L` or taking any branch/call/asm) (#742).
+fn compute_fn_no_hl_input<'a>(
+    lines: &'a [LirLine],
+    fn_spans: &[(usize, usize)],
+) -> HashSet<&'a str> {
+    let h_mask = RegSet::r8(Reg8::H);
+    let l_mask = RegSet::r8(Reg8::L);
+    let mut no_hl = HashSet::new();
+    for &(s, e) in fn_spans {
+        let LirItem::Label(name) = &lines[s].item else {
+            continue;
+        };
+        let mut killed_h = false;
+        let mut killed_l = false;
+        let mut entry_resolved = false;
+        for line in &lines[(s + 1)..e] {
+            if matches!(line.annotations.region, Some(LirRegion::AsmBegin)) {
+                break;
+            }
+            match &line.item {
+                LirItem::Blank
+                | LirItem::Comment(_)
+                | LirItem::Label(_)
+                | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => continue,
+                LirItem::Inst(inst) => {
+                    if matches!(inst, LirInst::Ret(None)) {
+                        no_hl.insert(name.as_str());
+                        entry_resolved = true;
+                        break;
+                    }
+                    if let LirInst::Call { cond: None, target } = inst
+                        && let Some((reads, writes)) = known_runtime_call_abi(target)
+                    {
+                        if (!killed_h && reads.intersects(h_mask))
+                            || (!killed_l && reads.intersects(l_mask))
+                        {
+                            break;
+                        }
+                        if writes.intersects(h_mask) {
+                            killed_h = true;
+                        }
+                        if writes.intersects(l_mask) {
+                            killed_l = true;
+                        }
+                        if killed_h && killed_l {
+                            no_hl.insert(name.as_str());
+                            entry_resolved = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        inst,
+                        LirInst::Call { .. }
+                            | LirInst::Jp { .. }
+                            | LirInst::Jr { .. }
+                            | LirInst::Djnz(_)
+                            | LirInst::JpInd(_)
+                            | LirInst::Ret(_)
+                            | LirInst::Reti
+                            | LirInst::Retn
+                    ) {
+                        break;
+                    }
+                    let eff = inst.effects();
+                    if eff.unknown {
+                        break;
+                    }
+                    if (!killed_h && eff.reads.intersects(h_mask))
+                        || (!killed_l && eff.reads.intersects(l_mask))
+                    {
+                        break;
+                    }
+                    if eff.writes.intersects(h_mask) {
+                        killed_h = true;
+                    }
+                    if eff.writes.intersects(l_mask) {
+                        killed_l = true;
+                    }
+                    if killed_h && killed_l {
+                        no_hl.insert(name.as_str());
+                        entry_resolved = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        // Fallback: if the entire function body never reads `H` or `L` (and has no unknown
+        // calls/asm), it cannot take `HL` as an input parameter even if it contains branches.
+        if !entry_resolved {
+            let mut never_reads_hl = true;
+            for line in &lines[(s + 1)..e] {
+                if matches!(line.annotations.region, Some(LirRegion::AsmBegin)) {
+                    never_reads_hl = false;
+                    break;
+                }
+                match &line.item {
+                    LirItem::Blank
+                    | LirItem::Comment(_)
+                    | LirItem::Label(_)
+                    | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => {}
+                    LirItem::Inst(LirInst::Call { target, .. }) => {
+                        if let Some((reads, _)) = known_runtime_call_abi(target) {
+                            if reads.intersects(h_mask | l_mask) {
+                                never_reads_hl = false;
+                                break;
+                            }
+                        } else {
+                            never_reads_hl = false;
+                            break;
+                        }
+                    }
+                    LirItem::Inst(LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn) => {
+                        never_reads_hl = false;
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if eff.unknown || eff.reads.intersects(h_mask | l_mask) {
+                            never_reads_hl = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        never_reads_hl = false;
+                        break;
+                    }
+                }
+            }
+            if never_reads_hl {
+                no_hl.insert(name.as_str());
+            }
+        }
+    }
+    no_hl
+}
+
+/// Returns the set of local functions that transitively perform zero caller-visible (non-stack,
+/// non-own-private-spill) memory writes (e.g. `scale`, `wait_vsync_now`, `__aun_mul8`) (#742).
+fn compute_fn_no_mem_write<'a>(
+    lines: &'a [LirLine],
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> HashSet<&'a str> {
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let mut fn_names: Vec<Option<&'a str>> = Vec::with_capacity(fn_spans.len());
+    let mut writes_mem: Vec<bool> = Vec::with_capacity(fn_spans.len());
+    let mut callees: Vec<Vec<&'a str>> = Vec::with_capacity(fn_spans.len());
+    let mut name_to_idx: HashMap<&'a str, usize> = HashMap::new();
+
+    for (fi, &(s, e)) in fn_spans.iter().enumerate() {
+        let name = match &lines[s].item {
+            LirItem::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
+        };
+        if let Some(n) = name {
+            name_to_idx.insert(n, fi);
+        }
+        fn_names.push(name);
+        let own_priv = name.and_then(|n| fn_private_ranges.get(n).map(Vec::as_slice));
+        let is_own_priv = |addr: &crate::lir::SymExpr| -> bool {
+            let Some(ranges) = own_priv else {
+                return false;
+            };
+            let abs = match addr {
+                crate::lir::SymExpr::Sym(s) if s == "__aun_ram" => Some(uchiguri_base),
+                crate::lir::SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
+                    Some(uchiguri_base.wrapping_add(*off as u16))
+                }
+                _ => None,
+            };
+            abs.is_some_and(|a| ranges.iter().any(|&(lo, hi)| a >= lo && a < hi))
+        };
+
+        let mut local_labels: HashSet<&'a str> = HashSet::new();
+        for l in &lines[s..e] {
+            if let LirItem::Label(lbl) = &l.item {
+                local_labels.insert(lbl.as_str());
+            }
+        }
+
+        let mut w = false;
+        let mut calls: Vec<&'a str> = Vec::new();
+        let mut in_asm = false;
+        for idx in s..e {
+            if let Some(reg) = lines[idx].annotations.region {
+                match reg {
+                    LirRegion::AsmBegin => {
+                        in_asm = true;
+                        w = true;
+                    }
+                    LirRegion::AsmEnd => in_asm = false,
+                    _ => {}
+                }
+            }
+            if in_asm {
+                continue;
+            }
+            if let LirItem::Inst(inst) = &lines[idx].item {
+                match inst {
+                    LirInst::Call { target, .. } => {
+                        if known_runtime_call_abi(target).is_none() {
+                            calls.push(target.as_str());
+                        }
+                    }
+                    LirInst::Jp { target, .. } if !local_labels.contains(target.as_str()) => {
+                        if known_runtime_call_abi(target).is_none() {
+                            calls.push(target.as_str());
+                        }
+                    }
+                    LirInst::JpInd(_) => w = true,
+                    _ => {
+                        let eff = inst.effects();
+                        if eff.unknown {
+                            w = true;
+                        }
+                        for mem in eff.memory.into_iter().flatten() {
+                            let is_write =
+                                matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite);
+                            let is_stack = matches!(
+                                mem.address,
+                                MemoryAddress::Indirect {
+                                    base: Reg16::SP,
+                                    ..
+                                }
+                            );
+                            let is_own_spill = matches!(
+                                mem.address,
+                                MemoryAddress::Fixed(addr) if is_own_priv(addr)
+                            );
+                            if is_write && !is_stack && !is_own_spill {
+                                w = true;
+                            }
+                        }
+                    }
+                }
+            } else if matches!(kinds[idx], RuleKind::Directive) {
+                w = true;
+            }
+        }
+        writes_mem.push(w);
+        callees.push(calls);
+    }
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for fi in 0..fn_spans.len() {
+            if writes_mem[fi] {
+                continue;
+            }
+            for &tgt in &callees[fi] {
+                let callee_writes = name_to_idx.get(tgt).is_none_or(|&ti| writes_mem[ti]);
+                if callee_writes {
+                    writes_mem[fi] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut clean = HashSet::new();
+    for (fi, name) in fn_names.into_iter().enumerate() {
+        if let Some(n) = name
+            && !writes_mem[fi]
+        {
+            clean.insert(n);
+        }
+    }
+    clean
+}
+
 /// Local CFG deadness check for #714 Sub-passes 1 & 2, aware that:
 /// - Unconditional `call` ignores flags and kills `A` when the callee kills `A` on entry.
 /// - `djnz` reads/writes only `B` (never flags or `A`).
 /// - Unannotated `ret` in Aun Z80 ABI can return `A`/`DE`/`HL` (never `B`/`C` or flags).
 #[allow(clippy::too_many_arguments)]
-fn is_dead_714(
+pub(super) fn is_dead_714(
     lines: &[LirLine],
     end: usize,
     label_pos: &HashMap<&str, usize>,
@@ -432,18 +729,27 @@ fn is_dead_714(
     true
 }
 
-pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
+pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine], size_mode: bool) -> LineBuffer {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let module_summaries = MODULE_CALLEE_SUMMARIES.with(|c| c.borrow().clone());
     let mut fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans);
     let mut fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans);
+    let mut fn_no_hl_input = compute_fn_no_hl_input(lines, &fn_spans);
+    let empty_priv: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+    let mut fn_no_mem_write = compute_fn_no_mem_write(lines, &kinds, &fn_spans, &empty_priv);
     if let Some(ref ms) = module_summaries {
         for (k, &v) in &ms.fn_clobbers {
             fn_clobbers.entry(k.as_str()).or_insert(v);
         }
         for k in &ms.fn_kills_a {
             fn_kills_a.insert(k.as_str());
+        }
+        for k in &ms.fn_no_hl_input {
+            fn_no_hl_input.insert(k.as_str());
+        }
+        for k in &ms.fn_no_mem_write {
+            fn_no_mem_write.insert(k.as_str());
         }
     }
     let all_regs = all_gpr_mask();
@@ -987,6 +1293,7 @@ pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
                 }
             }
             let mut rewrites: Vec<(usize, LirInst)> = Vec::new();
+            let mut clobbering_calls: HashSet<usize> = HashSet::new();
             let mut has_call = false;
             if can_demote {
                 for idx in (p_iy + 1)..end {
@@ -1004,15 +1311,21 @@ pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
                                 can_demote = false;
                                 break;
                             }
-                            LirInst::Call { target, .. } => {
+                            LirInst::Call { cond, target } => {
                                 has_call = true;
                                 let c = known_runtime_call_abi(target)
                                     .map(|(_, cl)| cl)
                                     .or_else(|| fn_clobbers.get(target.as_str()).copied())
                                     .unwrap_or(all_regs);
                                 if c.intersects(hl_mask) {
-                                    can_demote = false;
-                                    break;
+                                    // #742 C4: wrap HL-clobbering calls that do not take HL as
+                                    // input with `push hl; call; pop hl` when strictly smaller.
+                                    if cond.is_none() && fn_no_hl_input.contains(target.as_str()) {
+                                        clobbering_calls.insert(idx);
+                                    } else {
+                                        can_demote = false;
+                                        break;
+                                    }
                                 }
                             }
                             LirInst::Jp { target, .. }
@@ -1042,29 +1355,59 @@ pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
                     }
                 }
             }
-            if can_demote && has_call && !rewrites.is_empty() {
+            let has_external_label = (start..end).any(|idx| {
+                matches!(&fn_lines[idx - start].item, LirItem::Label(lbl)
+                    if idx > start
+                        && external_targets
+                            .get(lbl.as_str())
+                            .is_some_and(|&owner| owner != fi))
+            });
+            let can_strip_iy_save =
+                !has_external_label && push_iy_positions.len() == 1 && !pop_iy_positions.is_empty();
+            let wrap_profitable = if clobbering_calls.is_empty() {
+                true
+            } else if !can_strip_iy_save {
+                false
+            } else {
+                let rewrite_savings: usize = rewrites
+                    .iter()
+                    .map(|(_, rw)| match rw {
+                        LirInst::Inc16(_) | LirInst::Dec16(_) => 1,
+                        _ => 2,
+                    })
+                    .sum();
+                let total_savings = 3 + 2 + 2 * pop_iy_positions.len() + rewrite_savings;
+                total_savings > 2 * clobbering_calls.len()
+            };
+            let mut wrapped_calls: HashSet<usize> = HashSet::new();
+            if can_demote && has_call && !rewrites.is_empty() && wrap_profitable {
                 delete.insert(p_hl);
                 delete.insert(p_iy);
                 for (idx, rw) in rewrites {
                     fn_lines[idx - start] = LirLine::from(rw);
                 }
-                let has_external_label = (start..end).any(|idx| {
-                    matches!(&fn_lines[idx - start].item, LirItem::Label(lbl)
-                        if idx > start
-                            && external_targets
-                                .get(lbl.as_str())
-                                .is_some_and(|&owner| owner != fi))
-                });
-                if !has_external_label
-                    && push_iy_positions.len() == 1
-                    && !pop_iy_positions.is_empty()
-                {
+                wrapped_calls = clobbering_calls;
+                if can_strip_iy_save {
                     delete.insert(push_iy_positions[0]);
                     for p in pop_iy_positions {
                         delete.insert(p);
                     }
                 }
             }
+
+            for (offset, line) in fn_lines.into_iter().enumerate() {
+                let abs = start + offset;
+                if !delete.contains(&abs) {
+                    if wrapped_calls.contains(&abs) {
+                        out.push(LirLine::from(LirInst::Push(Reg16::HL)));
+                        out.push(line);
+                        out.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+                    } else {
+                        out.push(line);
+                    }
+                }
+            }
+            continue;
         }
 
         for (offset, line) in fn_lines.into_iter().enumerate() {
@@ -1077,7 +1420,26 @@ pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
         out.push(lines[cursor].clone());
         cursor += 1;
     }
-    out
+    let out = super::hal_cleanups_742::demote_sequential_ix_reads_to_hl(
+        &out,
+        size_mode,
+        &fn_clobbers,
+        &fn_no_hl_input,
+    );
+    let out = super::hal_cleanups_742::hoist_invariant_ram_byte_in_call_loop(
+        &out,
+        &fn_clobbers,
+        &fn_kills_a,
+        &fn_no_hl_input,
+        &fn_no_mem_write,
+    );
+    super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
+        &out,
+        &fn_clobbers,
+        &fn_kills_a,
+        &fn_no_hl_input,
+        &fn_no_mem_write,
+    )
 }
 
 /// Issue #721: sinks a redundant `ld (M), hl` store after a zero-guarded `u16` decrement

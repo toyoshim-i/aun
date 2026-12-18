@@ -16,6 +16,7 @@ mod cfg;
 mod fn_cache;
 mod global_reload;
 mod hal_cleanups;
+mod hal_cleanups_742;
 mod hal_cleanups_ext;
 mod isr_dedup;
 pub(crate) use isr_dedup::fold_identical_isr_clones;
@@ -314,7 +315,8 @@ fn optimize_lines(
 
     let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
 
-    let hal_callee_summaries = hal_cleanups_ext::compute_module_callee_summaries(&lines);
+    let hal_callee_summaries =
+        hal_cleanups_ext::compute_module_callee_summaries(&lines, fn_private_ranges);
     let mut units: Vec<aun_ir::lir_opt::FnUnit<LirLine>> = Vec::with_capacity(merged_spans.len());
     let mut cursor = 0usize;
     let mut iter_lines = lines.into_iter();
@@ -583,7 +585,7 @@ fn optimize_chunk(
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
     lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
-    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges);
+    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, size_mode);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);

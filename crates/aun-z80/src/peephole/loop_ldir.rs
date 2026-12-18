@@ -459,11 +459,103 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             applied = true;
         }
 
+        // #742/#733: Fold `ld de, X; or a; sbc hl, de; L: ld de, X; add hl, de`
+        // (post-loop unbias immediately followed by a join label that re-adds the same base)
+        // into `jr L_biased; L: ld de, X; add hl, de; L_biased:`.
+        if applied {
+            fn_lines = skip_redundant_unbias_before_rebias_label(fn_lines);
+        }
+
         for line in fn_lines {
             out.push(line);
         }
     }
 
+    out
+}
+
+fn skip_redundant_unbias_before_rebias_label(fn_lines: Vec<LirLine>) -> Vec<LirLine> {
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
+    let mut fn_label_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, kind) in fn_kinds.iter().enumerate() {
+        if let RuleKind::Label(lbl) = kind {
+            fn_label_pos.insert(lbl.as_str(), idx);
+        }
+    }
+    let next_non_empty = |mut i: usize| -> Option<usize> {
+        while i < fn_lines.len() {
+            match &fn_lines[i].item {
+                LirItem::Blank | LirItem::Comment(_) => i += 1,
+                _ => return Some(i),
+            }
+        }
+        None
+    };
+
+    let mut out = Vec::with_capacity(fn_lines.len() + 2);
+    let mut i = 0usize;
+    while i < fn_lines.len() {
+        if let LirItem::Inst(LirInst::Ld16Imm {
+            dst: Reg16::DE,
+            val: sym1,
+        }) = &fn_lines[i].item
+            && let Some(i1) = next_non_empty(i + 1)
+            && matches!(
+                &fn_lines[i1].item,
+                LirItem::Inst(LirInst::Alu8 {
+                    op: crate::lir::AluOp8::Or,
+                    src: Op8::Reg(Reg8::A),
+                })
+            )
+            && let Some(i2) = next_non_empty(i1 + 1)
+            && matches!(
+                &fn_lines[i2].item,
+                LirItem::Inst(LirInst::SbcHl { src: Reg16::DE })
+            )
+            && let Some(i3) = next_non_empty(i2 + 1)
+            && let LirItem::Label(lbl) = &fn_lines[i3].item
+            && let Some(i4) = next_non_empty(i3 + 1)
+            && let LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: sym2,
+            }) = &fn_lines[i4].item
+            && sym1 == sym2
+            && let Some(i5) = next_non_empty(i4 + 1)
+            && matches!(
+                &fn_lines[i5].item,
+                LirItem::Inst(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::DE
+                })
+            )
+            && is_dead_at(
+                &fn_lines,
+                &fn_kinds,
+                fn_lines.len(),
+                &fn_label_pos,
+                i5 + 1,
+                RegSet::r16(Reg16::DE),
+                FlagSet::ALL,
+            )
+        {
+            let biased_lbl = format!("{lbl}_biased");
+            out.push(LirLine::from(LirInst::Jr {
+                cond: None,
+                target: biased_lbl.clone(),
+            }));
+            for line in &fn_lines[i3..=i5] {
+                out.push(line.clone());
+            }
+            out.push(LirLine::from_cached_spelling(
+                format!("{biased_lbl}:"),
+                false,
+            ));
+            i = i5 + 1;
+            continue;
+        }
+        out.push(fn_lines[i].clone());
+        i += 1;
+    }
     out
 }
 

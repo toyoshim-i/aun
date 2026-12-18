@@ -1168,3 +1168,157 @@ pub fn main() {
         }
     }
 }
+
+/// Issue #742: #732 / #733 leftovers in default `--release` mode:
+/// - `fade_in` A1: keeps `pal_rb`/`pal_g` in `IX`/`IY` via `push`/`pop` around the inner loop
+///   instead of spilling to `__aun_ram` and reloading via `ld hl, (..); push hl; pop ix/iy`.
+/// - `fade_in` A3: hoists `step` into `L` before the inner loop (`ld e, l`, zero `__aun_ram`
+///   reads inside the inner loop).
+/// - `load` C1/C3/C4: sequential `HL` struct walk (zero `IX`, single `nsec` load) and `push hl;
+///   call stream_get; pop hl; ld (hl), a; inc hl` (zero `IY`) even when `stream_get` clobbers HL.
+#[test]
+fn issue742_hal_leftovers_fade_in_load_and_vshift() {
+    let src = r#"
+volatile static mut G_TICKS: u16 = 0u16;
+static mut PAL_RB: [u8; 8] = [0x3Fu8, 0x15u8, 0x2Au8, 0x07u8, 0x38u8, 0x12u8, 0x24u8, 0x36u8];
+static mut PAL_G: [u8; 8] = [0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8];
+pub struct Op { trk: u8, sec: u8, nsec: u8, dst: u16 }
+static mut OP: Op = Op { trk: 1u8, sec: 2u8, nsec: 2u8, dst: 0xD800u16 };
+static mut SEC: [u8; 256] = [0u8; 256];
+static mut IDX: u8 = 0u8;
+
+#[inline(never)]
+pub fn wait_vsync_now() {
+    let _p: u8 = G_TICKS as u8;
+}
+
+#[inline(never)]
+fn scale(c: u8, step: u8) -> u8 {
+    ((c *% step) +% 4u8) >> 3u8
+}
+
+#[inline(never)]
+pub fn fade_in(pal_rb: &[u8; 8], pal_g: &[u8; 8]) {
+    for step in 1u8..9u8 {
+        wait_vsync_now();
+        for i in 0u8..8u8 {
+            let port: u8 = 0x54u8 +% i;
+            let rb: u8 = pal_rb[i];
+            let b_c: u8 = scale(rb & 0x07u8, step);
+            let r_c: u8 = scale((rb >> 3u8) & 0x07u8, step);
+            io_out(port, (r_c << 3u8) | b_c);
+            io_out(port, scale(pal_g[i] & 0x07u8, step) | 0x40u8);
+        }
+    }
+}
+
+volatile static mut INIT_N: u8 @ 0xE800u16;
+volatile static mut INIT_TS: u8 @ 0xE801u16;
+volatile static mut RUN_FADE: u8 @ 0xE802u16;
+
+#[inline(never)]
+fn stream_init(n: u8 in A, ts: u16 in DE) {
+    INIT_N = n;
+    INIT_TS = ts as u8;
+}
+
+#[inline(never)]
+fn stream_get() -> u8 in A {
+    let i: u8 = IDX;
+    IDX = i +% 1u8;
+    SEC[i]
+}
+
+#[inline(never)]
+pub fn load(op: &Op) {
+    stream_init(op.nsec, ((op.trk as u16) << 8u16) | (op.sec as u16));
+    let mut dst: u16 = op.dst;
+    for _s in 0u8..op.nsec {
+        let mut c: u8 = 0u8;
+        loop {
+            unsafe { mem_write_u8(dst, stream_get()); }
+            dst = dst +% 1u16;
+            c = c +% 1u8;
+            if c == 0u8 { break; }
+        }
+    }
+}
+
+#[export_name("_main")]
+pub fn main() {
+    for i in 0u16..256u16 {
+        SEC[i] = (i as u8) ^ 0xA5u8;
+    }
+    if RUN_FADE != 0u8 {
+        fade_in(&PAL_RB, &PAL_G);
+    }
+    load(&OP);
+}
+"#;
+
+    let prog = aun_front::compile_str(0, src).expect("front #742");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #742");
+    let asm = &out.asm_listing;
+
+    let fade_asm = asm
+        .split("\nfade_in:\n")
+        .nth(1)
+        .expect("fade_in label")
+        .split("\nstream_init:\n")
+        .next()
+        .unwrap();
+    // A1: pal_rb / pal_g stay in IX / IY via push/pop around inner loop (no `ld hl, (__aun_ram` reload).
+    assert!(
+        !fade_asm.contains("ld hl, (__aun_ram"),
+        "issue #742 A1: fade_in should not reload pal_rb/pal_g from __aun_ram:\n{fade_asm}"
+    );
+    // A3: step hoisted into a register before the inner loop (zero __aun_ram reads in inner loop).
+    let fade_inner = fade_asm
+        .split("fade_in_bb6:\n")
+        .nth(1)
+        .expect("fade_in_bb6")
+        .split("jr c, fade_in_bb6")
+        .next()
+        .unwrap();
+    assert!(
+        !fade_inner.contains("__aun_ram"),
+        "issue #742 A3: fade_in inner loop must not reload step from __aun_ram:\n{fade_asm}"
+    );
+
+    let load_asm = asm
+        .split("\nload:\n")
+        .nth(1)
+        .expect("load label")
+        .split("\n__aun_")
+        .next()
+        .unwrap();
+    // C1/C3/C4: pure HL walk (zero IX, zero IY) with `push hl; call stream_get; pop hl; ld (hl), a`.
+    assert!(
+        !load_asm.contains("ix") && !load_asm.contains("iy"),
+        "issue #742 C1/C4: load must not use IX or IY:\n{load_asm}"
+    );
+    assert!(
+        load_asm.contains("push hl\n    call stream_get\n    pop hl\n    ld (hl), a"),
+        "issue #742 C4: load should wrap HL-clobbering stream_get with push/pop hl:\n{load_asm}"
+    );
+
+    // Execute in Z80 emulator and verify balanced stack + 512-byte copy to 0xD800..0xDA00.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+    cpu.ram[0xE802] = 0;
+    cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+    assert_eq!(cpu.ram[0xE800], 2, "stream_init nsec");
+    assert_eq!(cpu.ram[0xE801], 2, "stream_init sec");
+    // Verify 512 bytes copied to 0xD800..0xDA00.
+    for i in 0..512usize {
+        assert_eq!(
+            cpu.ram[0xD800 + i],
+            ((i & 0xFF) as u8) ^ 0xA5,
+            "load byte {i} mismatch"
+        );
+    }
+}

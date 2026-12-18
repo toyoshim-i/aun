@@ -1472,7 +1472,7 @@ pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                 continue;
             }
 
-            // Form 1: `ld a, (hl); inc/dec a; ld (hl), a` -> `inc/dec (hl)`
+            // Form 1: `ld a, (hl); inc/dec a; ld (hl), a` -> `inc/dec (hl)` (plus `ld a, (hl)` if A is live).
             if matches!(
                 inst_of(&lines[i]),
                 Some(LirInst::Ld8 {
@@ -1492,7 +1492,8 @@ pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                         src: Op8::Reg(Reg8::A)
                     })
                 )
-                && is_dead_at(
+            {
+                let a_dead = is_dead_at(
                     lines,
                     &kinds,
                     fn_e,
@@ -1500,13 +1501,18 @@ pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                     i2 + 1,
                     RegSet::r8(Reg8::A),
                     FlagSet::NONE,
-                )
-            {
+                );
                 out.push(LirLine::from(if is_inc {
                     LirInst::Inc8(Op8::HlInd)
                 } else {
                     LirInst::Dec8(Op8::HlInd)
                 }));
+                if !a_dead {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::HlInd,
+                    }));
+                }
                 changed = true;
                 i = i2 + 1;
                 continue;

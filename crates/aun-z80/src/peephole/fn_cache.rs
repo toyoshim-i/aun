@@ -163,6 +163,8 @@ pub(super) fn compute_z80_fn_key(
         let clob = hal_callee_summaries.fn_clobbers.get(*tok);
         let kills_a = hal_callee_summaries.fn_kills_a.contains(*tok);
         let pres = hal_callee_summaries.fn_preserves_regs.get(*tok);
+        let no_hl = hal_callee_summaries.fn_no_hl_input.contains(*tok);
+        let no_mw = hal_callee_summaries.fn_no_mem_write.contains(*tok);
         let dead = callee_dead_regs.get(*tok);
         let ri_rom = remat_info.is_some_and(|ri| ri.rom_const_syms.contains(*tok));
         let ri_vol = remat_info.is_some_and(|ri| ri.volatile_or_irq_syms.contains(*tok));
@@ -171,6 +173,8 @@ pub(super) fn compute_z80_fn_key(
             || clob.is_some()
             || kills_a
             || pres.is_some()
+            || no_hl
+            || no_mw
             || dead.is_some()
             || ri_rom
             || ri_vol
@@ -183,6 +187,8 @@ pub(super) fn compute_z80_fn_key(
             h.update_bool(kills_a);
             h.update_u16(pres.map_or(0, |r| r.bits()));
             h.update_bool(pres.is_some());
+            h.update_bool(no_hl);
+            h.update_bool(no_mw);
             h.update(&[dead.copied().unwrap_or(0), u8::from(dead.is_some())]);
             h.update_bool(ri_rom);
             h.update_bool(ri_vol);
