@@ -1545,6 +1545,62 @@ impl<'a> EmitCtx<'a> {
                     self.emit_bitpack_action(*dst, action);
                     return Ok(());
                 }
+                if let Some(&(a_val, b_val)) = self.fused_u8_avg.get(dst) {
+                    // Widened u8 floor average `(((a as u16) +% (b as u16)) >> 1u16) as u8`
+                    // -> `add a, b; rra` (Carry holds the 9th bit of `a + b`, #762).
+                    if let (Some(&ca), Some(&cb)) =
+                        (self.const_vals.get(&a_val), self.const_vals.get(&b_val))
+                    {
+                        let avg = (((ca as u8 as u16) + (cb as u8 as u16)) >> 1) as u8;
+                        if avg == 0 {
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&avg)).unwrap();
+                        }
+                    } else if let Some(&cb) = self.const_vals.get(&b_val) {
+                        self.emit_load_a_from(a_val);
+                        let c = cb as u8;
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&c)).unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    } else if let Some(&ca) = self.const_vals.get(&a_val) {
+                        self.emit_load_a_from(b_val);
+                        let c = ca as u8;
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&c)).unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    } else if let Some(&reg) = self.val_in_reg.get(&b_val)
+                        && reg.byte_size() == 1
+                    {
+                        let r = reg.reg8_name();
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    } else if let Some(&reg) = self.val_in_reg.get(&a_val)
+                        && reg.byte_size() == 1
+                    {
+                        let r = reg.reg8_name();
+                        self.emit_load_a_from(b_val);
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    } else if let Some(&(rdisp, _)) = self.ix_val_loads.get(&b_val) {
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(
+                            self.asm,
+                            Add,
+                            b::r8(Reg8::A),
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                        )
+                        .unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    } else {
+                        self.emit_load_a_from(b_val);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Rra).unwrap();
+                    }
+                    self.emit_store_dst_a(*dst);
+                    return Ok(());
+                }
                 if let Some(&(src_v, shift_k, signed)) = self.fused_shr_u8.get(dst) {
                     // Fused `(x >> k) as u8` / `q10_6::int() as u8` without high-byte sign
                     // extension or 16-bit spill (#558).

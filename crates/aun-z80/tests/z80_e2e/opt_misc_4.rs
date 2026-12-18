@@ -96,3 +96,55 @@ fn z80_e2e_issue761_mixed_sign_right_shift_fusion_on_truncation() {
     assert_eq!(w0, (((-1i16) >> 6) as u16) >> 1);
     assert_eq!(w1, ((0x7F80i16 >> 6) as u16) >> 1);
 }
+
+#[test]
+fn z80_e2e_issue762_widened_u8_floor_average_uses_carry() {
+    let src = r#"
+        static mut OUT: [u8; 6] @ 0xC000;
+
+        #[inline(never)]
+        pub fn mean(a: u8, b: u8) -> u8 {
+            (((a as u16) +% (b as u16)) >> 1u16) as u8
+        }
+
+        pub fn main() {
+            OUT[0] = mean(255u8, 255u8);
+            OUT[1] = mean(0u8, 1u8);
+            OUT[2] = mean(255u8, 0u8);
+            OUT[3] = mean(128u8, 128u8);
+            OUT[4] = mean(100u8, 200u8);
+            OUT[5] = mean(0u8, 0u8);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #762");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC100,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #762");
+
+    let mean_bytes = fn_span_bytes(&out, "mean");
+    assert!(
+        mean_bytes <= 4,
+        "issue #762: expected mean(a, b) <= 4B (`add a, e; rra; ret` = 3B, got {mean_bytes}B):\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+
+    assert_eq!(cpu.ram[0xC000], 255);
+    assert_eq!(cpu.ram[0xC001], 0);
+    assert_eq!(cpu.ram[0xC002], 127);
+    assert_eq!(cpu.ram[0xC003], 128);
+    assert_eq!(cpu.ram[0xC004], 150);
+    assert_eq!(cpu.ram[0xC005], 0);
+}

@@ -1277,14 +1277,52 @@ pub(super) fn emit_function(
     // - `k in 9..=11` or `15`: high-byte extraction + 8-bit shift (`sra`/`srl` or `add a,a; sbc a,a`)
     let mut fused_shr_u8: HashMap<ValueId, (ValueId, u8, bool)> = HashMap::new();
     let mut fused_hi8_u8: HashMap<ValueId, ValueId> = HashMap::new();
+    // Pre-collect same-block widened u8 floor average `(((a as u16) +% (b as u16)) >> 1u16) as u8`
+    // -> `add a, b; rra` (preserving the 9th bit in Carry, #762).
+    let mut fused_u8_avg: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
         let mut blk_shr_k: HashMap<ValueId, (usize, ValueId, u8, bool)> = HashMap::new();
         let mut blk_shr8: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
+        let mut blk_u8_to_u16: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
+        let mut blk_u16_add: HashMap<ValueId, (usize, usize, usize, ValueId, ValueId)> =
+            HashMap::new();
+        let mut blk_u16_shr1: HashMap<ValueId, (usize, usize, usize, usize, ValueId, ValueId)> =
+            HashMap::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
             if fused_skip_insts.contains(&(bi, ii)) {
                 continue;
             }
             match inst {
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                } => {
+                    blk_u8_to_u16.insert(*dst, (ii, *val));
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U16),
+                    lhs,
+                    rhs,
+                    ..
+                } if count_val_uses(func, *dst) == 1 => {
+                    if let (Some(&(ia, a)), Some(&(ib, b))) =
+                        (blk_u8_to_u16.get(lhs), blk_u8_to_u16.get(rhs))
+                    {
+                        let uses_ok = if lhs == rhs {
+                            count_val_uses(func, *lhs) == 2
+                        } else {
+                            count_val_uses(func, *lhs) == 1 && count_val_uses(func, *rhs) == 1
+                        };
+                        if uses_ok {
+                            blk_u16_add.insert(*dst, (ia, ib, ii, a, b));
+                        }
+                    }
+                }
                 IrInst::FixedInt {
                     dst,
                     val,
@@ -1305,7 +1343,12 @@ pub(super) fn emit_function(
                     && count_val_uses(func, *dst) == 1 =>
                 {
                     if let Some(&k) = fn_consts.get(rhs) {
-                        if k == 8 {
+                        if k == 1
+                            && *ty == IrType::Int(IntType::U16)
+                            && let Some(&(ia, ib, add_ii, a, b)) = blk_u16_add.get(lhs)
+                        {
+                            blk_u16_shr1.insert(*dst, (ia, ib, add_ii, ii, a, b));
+                        } else if k == 8 {
                             blk_shr8.insert(*dst, (ii, *lhs));
                         } else if matches!(k, 4..=7 | 9..=11 | 15) {
                             blk_shr_k.insert(*dst, (ii, *lhs, k as u8, is_signed_ty(ty)));
@@ -1321,9 +1364,36 @@ pub(super) fn emit_function(
                     && program.type_size(to_ty) == 1
                     && *to_ty != IrType::Bool =>
                 {
-                    // Allow only folded constants / skipped insts between shift and cast so
-                    // `src_v`'s colored scratch slot cannot be overwritten.
-                    if let Some(&(sh_ii, src_v, k, signed)) = blk_shr_k.get(val)
+                    if *from_ty == IrType::Int(IntType::U16)
+                        && *to_ty == IrType::Int(IntType::U8)
+                        && let Some(&(ia, ib, add_ii, sh_ii, a, b)) = blk_u16_shr1.get(val)
+                        && {
+                            let start = ia.min(ib);
+                            bb.insts[start + 1..ii]
+                                .iter()
+                                .enumerate()
+                                .all(|(off, mid)| {
+                                    let mid_ii = start + 1 + off;
+                                    mid_ii == ia
+                                        || mid_ii == ib
+                                        || mid_ii == add_ii
+                                        || mid_ii == sh_ii
+                                        || fused_skip_insts.contains(&(bi, mid_ii))
+                                        || matches!(
+                                            mid,
+                                            IrInst::ConstInt { .. }
+                                                | IrInst::ConstBool { .. }
+                                                | IrInst::LoadLocal { .. }
+                                        )
+                                })
+                        }
+                    {
+                        fused_skip_insts.insert((bi, ia));
+                        fused_skip_insts.insert((bi, ib));
+                        fused_skip_insts.insert((bi, add_ii));
+                        fused_skip_insts.insert((bi, sh_ii));
+                        fused_u8_avg.insert(*dst, (a, b));
+                    } else if let Some(&(sh_ii, src_v, k, signed)) = blk_shr_k.get(val)
                         && only_folded_consts_between(
                             program,
                             func,
@@ -2072,6 +2142,7 @@ pub(super) fn emit_function(
         fused_index_u8_cast: &fused_index_u8_cast,
         fused_xor_shift: &fused_xor_shift,
         fused_shr_u8: &fused_shr_u8,
+        fused_u8_avg: &fused_u8_avg,
         truthy_only_bools: &truthy_only_bools,
         fused_hi8_u8: &fused_hi8_u8,
         fused_u8_shl16: &fused_u8_shl16,
