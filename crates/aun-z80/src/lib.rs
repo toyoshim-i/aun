@@ -27,8 +27,8 @@ mod pipeline_overlay;
 mod tests;
 
 pub use mem_report::{
-    MemoryReport, OptGoalCandidate, OverlayBudgetEntry, SymbolSizeEntry, format_memory_report,
-    format_memory_report_full,
+    MemoryReport, OptGoalCandidate, OverlayBudgetEntry, OverlaySpillDecision, SymbolSizeEntry,
+    format_memory_report, format_memory_report_full,
 };
 pub use overlay::ExternalAsm;
 use std::collections::HashMap;
@@ -97,6 +97,9 @@ pub struct CompileOptions {
     /// Allow exhaustive multi-space spill retries after failed placement probes.
     pub max_pack_effort: bool,
     pub overlay_load_align: u16,
+    /// Optional minimum free bytes required in each primary overlay window after
+    /// `overlay_load_align` rounding (#766). `0` preserves default greedy packing.
+    pub overlay_main_reserve: usize,
     pub relocatable_ram: bool,
     pub symbol_prefix: Option<String>,
     /// When `true`, records code/overlay/RAM/stack budget overflows into
@@ -131,6 +134,7 @@ impl CompileOptions {
             auto_ram_base: false,
             max_pack_effort: false,
             overlay_load_align: 1,
+            overlay_main_reserve: 0,
             relocatable_ram: false,
             symbol_prefix: None,
             allow_budget_overflow: false,
@@ -153,6 +157,7 @@ impl CompileOptions {
             auto_ram_base: false,
             max_pack_effort: false,
             overlay_load_align: 1,
+            overlay_main_reserve: 0,
             relocatable_ram: false,
             symbol_prefix: None,
             allow_budget_overflow: false,

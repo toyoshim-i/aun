@@ -942,7 +942,7 @@ pub fn compile_z80_with_external_asms(
         layout_warnings,
     };
 
-    verify_pinned_entry(program, external_asms, &assembled)?;
+    pipeline_overlay::verify_pinned_entry(program, external_asms, &assembled)?;
 
     let mut linked_img = aun_link::LinkedImage::new(aun_link::Arch::Z80);
     linked_img.entry = Some(assembled.origin as u32);
@@ -1308,6 +1308,7 @@ fn link_overlays(
             overlay::OverlayPlan,
             HashMap<(u32, u8), usize>,
             HashMap<(u32, u8), String>,
+            HashMap<(u32, u8), Vec<mem_report::OverlaySpillDecision>>,
         );
         let run_multi_space_spill = |cur_res_end: u16,
                                      cur_res_syms: &HashMap<String, u16>,
@@ -1320,6 +1321,8 @@ fn link_overlays(
             let mut probe_spans: Vec<(u16, u16)> = vec![(0, 0); cur_plan.blobs.len()];
             let mut probed_primary_sizes: HashMap<(u32, u8), usize> = HashMap::new();
             let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
+            let mut spill_decisions_map: HashMap<(u32, u8), Vec<mem_report::OverlaySpillDecision>> =
+                HashMap::new();
             let multi_states: Vec<(u32, u8)> = {
                 let mut keys: Vec<(u32, u8)> = Vec::new();
                 for blob in &cur_plan.blobs {
@@ -1372,11 +1375,18 @@ fn link_overlays(
                 } else {
                     p_end.saturating_sub(p_orig) as usize + 1
                 };
-                let base_max_p_raw = if ovl_align <= 1 {
+                let unreserved_max_p_raw = if ovl_align <= 1 {
                     p_budget
                 } else {
                     let a = ovl_align as usize;
                     (p_budget / a) * a
+                };
+                let effective_p_budget = p_budget.saturating_sub(opts.overlay_main_reserve);
+                let base_max_p_raw = if ovl_align <= 1 {
+                    effective_p_budget
+                } else {
+                    let a = ovl_align as usize;
+                    (effective_p_budget / a) * a
                 };
                 let margin = extra_margins.get(&(mid, sid)).copied().unwrap_or(0);
                 let max_p_raw = base_max_p_raw.saturating_sub(margin);
@@ -1469,9 +1479,15 @@ fn link_overlays(
                     // refinement passes. Successful placements remain unlimited.
                     let mut failures = 0;
                     let mut skipped_note: Option<String> = None;
+                    let mut state_decisions: Vec<mem_report::OverlaySpillDecision> = Vec::new();
+                    let p_space_label = cur_plan.blobs[primary_bi]
+                        .slot_name
+                        .clone()
+                        .unwrap_or_else(|| cur_plan.blobs[primary_bi].space_name.clone());
                     let mut try_spill_one = |plan: &mut overlay::OverlayPlan,
                                              sec_budgets: &mut Vec<(usize, u16, usize, usize)>,
                                              cand_used: &mut [bool],
+                                             cur_est: usize,
                                              overflow: usize|
                      -> Result<Option<usize>, String> {
                         let sec_avail: usize = sec_budgets
@@ -1524,6 +1540,39 @@ fn link_overlays(
                                 if align_up_usize(actual_sec_size, ovl_align) <= lim {
                                     slot.2 = actual_sec_size;
                                     cand_used[ci] = true;
+                                    let (kind, symbol) = match item {
+                                        SpillItem::Fn(fid) => {
+                                            ("fn", analysis::z80_sym(&program.functions[fid].name))
+                                        }
+                                        SpillItem::Rom(gid) => {
+                                            ("rodata", program.globals[gid].name.clone())
+                                        }
+                                    };
+                                    let dst_space = plan.blobs[sbi]
+                                        .slot_name
+                                        .clone()
+                                        .unwrap_or_else(|| plan.blobs[sbi].space_name.clone());
+                                    let reason = if p_orig > p_end {
+                                        "primary window exhausted".to_string()
+                                    } else if cur_est > unreserved_max_p_raw {
+                                        format!(
+                                            "primary overflow (needed {} B)",
+                                            cur_est.saturating_sub(unreserved_max_p_raw)
+                                        )
+                                    } else {
+                                        format!(
+                                            "main reserve {} B (needed {} B)",
+                                            opts.overlay_main_reserve, overflow
+                                        )
+                                    };
+                                    state_decisions.push(mem_report::OverlaySpillDecision {
+                                        symbol,
+                                        kind,
+                                        bytes: sz,
+                                        source: p_space_label.clone(),
+                                        destination: dst_space,
+                                        reason,
+                                    });
                                     return Ok(Some(sz));
                                 }
                                 // Real assembled secondary blob (including SMC tables / outliner glue)
@@ -1546,6 +1595,7 @@ fn link_overlays(
                             &mut cur_plan,
                             &mut sec_budgets,
                             &mut cand_used,
+                            est_p,
                             overflow,
                         )?
                         else {
@@ -1571,8 +1621,14 @@ fn link_overlays(
                         } else {
                             cur_p_size.saturating_sub(max_p_raw)
                         };
-                        if try_spill_one(&mut cur_plan, &mut sec_budgets, &mut cand_used, overflow)?
-                            .is_none()
+                        if try_spill_one(
+                            &mut cur_plan,
+                            &mut sec_budgets,
+                            &mut cand_used,
+                            cur_p_size,
+                            overflow,
+                        )?
+                        .is_none()
                         {
                             break;
                         }
@@ -1586,26 +1642,37 @@ fn link_overlays(
                     if let Some(note) = skipped_note {
                         skipped_spill_notes.insert((mid, sid), note);
                     }
+                    if !state_decisions.is_empty() {
+                        spill_decisions_map.insert((mid, sid), state_decisions);
+                    }
                 }
                 probe_spans[primary_bi] = (p_orig, cur_p_size as u16);
                 probed_primary_sizes.insert((mid, sid), cur_p_size);
             }
 
             cur_plan.prune_empty_secondary_blobs();
-            Ok((cur_plan, probed_primary_sizes, skipped_spill_notes))
+            Ok((
+                cur_plan,
+                probed_primary_sizes,
+                skipped_spill_notes,
+                spill_decisions_map,
+            ))
         };
 
         let mut extra_margins: HashMap<(u32, u8), usize> = HashMap::new();
         let mut last_spill_res_end: Option<u16> = None;
         let mut last_probed_primary_sizes: HashMap<(u32, u8), usize> = HashMap::new();
         let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
+        let mut spill_decisions_map: HashMap<(u32, u8), Vec<mem_report::OverlaySpillDecision>> =
+            HashMap::new();
         if has_multi_space {
-            let (spilled_plan, probed_sizes, skipped_notes) =
+            let (spilled_plan, probed_sizes, skipped_notes, decisions) =
                 run_multi_space_spill(res_end, &assembled.symbols, &extra_margins)?;
             *plan = spilled_plan;
             last_spill_res_end = Some(res_end);
             last_probed_primary_sizes = probed_sizes;
             skipped_spill_notes = skipped_notes;
+            spill_decisions_map = decisions;
         }
 
         let max_iters = 4;
@@ -1809,6 +1876,19 @@ fn link_overlays(
                     let aligned_size = align_up_usize(size, ovl_align);
                     let max_ovl_size = budget_end.saturating_sub(origin) as usize + 1;
                     let is_overflow = origin > budget_end || aligned_size > max_ovl_size;
+                    let is_primary =
+                        plan.primary_blob_idx(blob.machine_id, blob.state_id) == Some(bi);
+                    let free_after_round = if origin > budget_end {
+                        0
+                    } else {
+                        max_ovl_size.saturating_sub(aligned_size)
+                    };
+                    let reserve_shortfall =
+                        if is_primary && !is_overflow && opts.overlay_main_reserve > 0 {
+                            opts.overlay_main_reserve.saturating_sub(free_after_round)
+                        } else {
+                            0
+                        };
                     let ovl_all_syms = mem_report::compute_region_top_symbols(
                         origin,
                         size,
@@ -1820,28 +1900,30 @@ fn link_overlays(
                     );
                     let ovl_top_syms: Vec<SymbolSizeEntry> =
                         ovl_all_syms.iter().take(5).cloned().collect();
-                    if is_overflow {
+                    if is_overflow || reserve_shortfall > 0 {
                         // If this is the primary blob of a multi-space state, Resident growth (or a
                         // probe-vs-final size delta) may have shrunk the primary window since the last
                         // spill pass. Re-run multi-space spilling with the current Resident window
-                        // before reporting E006 (#132).
+                        // before reporting overflow or reserve shortfall (#132, #766).
                         if has_multi_space
                             && spill_retries < max_spill_retries
                             && base_plan.as_ref().is_some_and(|bp| {
                                 bp.blobs_for_state(blob.machine_id, blob.state_id).len() >= 2
                             })
-                            && plan.primary_blob_idx(blob.machine_id, blob.state_id) == Some(bi)
+                            && is_primary
                         {
                             let state_key = (blob.machine_id, blob.state_id);
                             let mut next_margins = extra_margins.clone();
                             if last_spill_res_end == Some(res_end) {
+                                let eff_budget =
+                                    max_ovl_size.saturating_sub(opts.overlay_main_reserve);
                                 let base_max_p_raw = if origin > budget_end {
                                     0
                                 } else if ovl_align <= 1 {
-                                    max_ovl_size
+                                    eff_budget
                                 } else {
                                     let a = ovl_align as usize;
-                                    (max_ovl_size / a) * a
+                                    (eff_budget / a) * a
                                 };
                                 let probed = last_probed_primary_sizes
                                     .get(&state_key)
@@ -1853,7 +1935,7 @@ fn link_overlays(
                                 let entry = next_margins.entry(state_key).or_insert(0);
                                 *entry = (*entry).max(needed_margin);
                             }
-                            let (new_plan, new_probed_sizes, new_skipped_notes) =
+                            let (new_plan, new_probed_sizes, new_skipped_notes, new_decisions) =
                                 run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
                             if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
                                 *plan = new_plan;
@@ -1861,6 +1943,7 @@ fn link_overlays(
                                 last_spill_res_end = Some(res_end);
                                 last_probed_primary_sizes = new_probed_sizes;
                                 skipped_spill_notes = new_skipped_notes;
+                                spill_decisions_map = new_decisions;
                                 has_multi_space_state =
                                     plan.state_blob_indices.values().any(|v| v.len() > 1);
                                 prev_blob_syms = vec![HashMap::new(); plan.blobs.len()];
@@ -1873,6 +1956,8 @@ fn link_overlays(
                                 break;
                             }
                         }
+                    }
+                    if is_overflow {
                         let mut base_err = overlay_overflow_message(
                             &blob.state_name,
                             blob.slot_name.as_deref().unwrap_or(&blob.space_name),
@@ -1933,6 +2018,16 @@ fn link_overlays(
                             );
                             return Err(format!("{base_err}\n{summary}"));
                         }
+                    } else if reserve_shortfall > 0 && !opts.allow_budget_overflow {
+                        return Err(mem_report::format_overlay_reserve_error(
+                            &blob.state_name,
+                            blob.slot_name.as_deref().unwrap_or(&blob.space_name),
+                            size,
+                            aligned_size,
+                            ovl_align as usize,
+                            max_ovl_size,
+                            opts.overlay_main_reserve,
+                        ));
                     }
                     let ovl_budget_entry = OverlayBudgetEntry {
                         state_name: format!("{}::{}", mdef.name, blob.state_name),
@@ -1946,9 +2041,19 @@ fn link_overlays(
                         origin,
                         size,
                         aligned_size,
+                        load_align: ovl_align as usize,
                         budget: max_ovl_size,
                         limit: budget_end,
                         overflow: is_overflow,
+                        reserve_shortfall,
+                        spill_decisions: if is_primary {
+                            spill_decisions_map
+                                .get(&(blob.machine_id, blob.state_id))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        },
                         top_symbols: ovl_top_syms,
                         all_symbols: ovl_all_syms,
                     };
@@ -2213,6 +2318,16 @@ fn verify_memory_budgets(
                     (oe.size, oe.aligned_size, ovl_align.into()),
                     (oe.budget, oe.limit),
                 ));
+            } else if oe.reserve_shortfall > 0 {
+                budget_errors.push(mem_report::format_overlay_reserve_error(
+                    &oe.state_name,
+                    &oe.space_name,
+                    oe.size,
+                    oe.aligned_size,
+                    oe.load_align,
+                    oe.budget,
+                    opts.overlay_main_reserve,
+                ));
             }
         }
     }
@@ -2354,53 +2469,4 @@ fn verify_memory_budgets(
     }
 
     Ok((final_ram_end, ram_bytes))
-}
-
-fn verify_pinned_entry(
-    program: &IrProgram,
-    external_asms: &[ExternalAsm],
-    assembled: &asm::AsmOutput,
-) -> Result<(), String> {
-    if let Some(entry_fid) = program.entry_fn
-        && !external_asms.iter().any(|a| a.is_startup)
-        && let Some(entry_func) = program.functions.iter().find(|f| f.id == entry_fid)
-    {
-        let entry_sym = analysis::z80_sym(&entry_func.name);
-        match assembled.symbols.get(&entry_sym).copied() {
-            Some(addr) if addr == assembled.origin => {}
-            Some(addr) => {
-                return Err(format!(
-                    "pinned entry function `{}` resolved at 0x{addr:04X}, expected code_origin 0x{:04X}",
-                    entry_func.name, assembled.origin
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "pinned entry function `{}` missing from assembled binary symbols",
-                    entry_func.name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod overlay_overflow_message_tests {
-    use super::overlay_overflow_message;
-
-    #[test]
-    fn shows_the_aligned_size_that_exceeds_the_budget() {
-        let msg =
-            overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
-        assert_eq!(
-            msg,
-            "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
-        );
-        let exact = overlay_overflow_message("S", "MainRam", 0x8000, (300, 300, 1), (200, 0x80C7));
-        assert_eq!(
-            exact,
-            "overlay `S` exceeds `MainRam` budget (0x8000, 300 > 200 bytes, limit 0x80C7)"
-        );
-    }
 }

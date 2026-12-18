@@ -59,6 +59,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_origin = None;
                     let mut ignored_ram = None;
                     let mut ignored_ovl_align = None;
+                    let mut ignored_ovl_reserve = None;
                     let mut ignored_prefix = None;
                     let mut ignored_entry_fn = None;
                     let mut ignored_opt = OptTomlConfig::default();
@@ -72,6 +73,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                         &mut ignored_origin,
                         &mut ignored_ram,
                         &mut ignored_ovl_align,
+                        &mut ignored_ovl_reserve,
                         &mut ignored_prefix,
                         &mut ignored_entry_fn,
                         &mut ignored_opt,

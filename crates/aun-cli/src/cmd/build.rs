@@ -107,6 +107,8 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut code_origin_override: Option<u16> = None;
     let mut ram_base_override: Option<RamBaseConfig> = None;
     let mut overlay_align_override: Option<u16> = None;
+    let mut cli_overlay_main_reserve: Option<usize> = None;
+    let mut toml_overlay_main_reserve: Option<usize> = None;
     let mut cli_symbol_prefix: Option<String> = None;
     let mut toml_symbol_prefix: Option<String> = None;
     let mut cli_entry_fn: Option<String> = None;
@@ -259,6 +261,21 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 max_pack_effort = arg == "--pack-effort=max";
                 i += 1;
             }
+            "--overlay-main-reserve" => {
+                let raw = next_flag_val(args, &mut i, "a byte count")?;
+                let parsed = parse_u16_addr(raw).map(usize::from).ok_or_else(|| {
+                    format!("invalid `--overlay-main-reserve` value `{raw}` (expected byte count)")
+                })?;
+                cli_overlay_main_reserve = Some(parsed);
+            }
+            a if a.starts_with("--overlay-main-reserve=") => {
+                let raw = &a["--overlay-main-reserve=".len()..];
+                let parsed = parse_u16_addr(raw).map(usize::from).ok_or_else(|| {
+                    format!("invalid `--overlay-main-reserve` value `{raw}` (expected byte count)")
+                })?;
+                cli_overlay_main_reserve = Some(parsed);
+                i += 1;
+            }
             "--release" => {
                 release = true;
                 i += 1;
@@ -395,6 +412,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                             &mut code_origin_override,
                             &mut ram_base_override,
                             &mut overlay_align_override,
+                            &mut toml_overlay_main_reserve,
                             &mut toml_symbol_prefix,
                             &mut toml_entry_fn,
                             &mut toml_opt_cfg,
@@ -427,6 +445,9 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     }
     if let Some(align) = overlay_align_override {
         opts.overlay_load_align = align;
+    }
+    if let Some(reserve) = cli_overlay_main_reserve.or(toml_overlay_main_reserve) {
+        opts.overlay_main_reserve = reserve;
     }
     opts.symbol_prefix = cli_symbol_prefix
         .or(toml_symbol_prefix)
@@ -1635,6 +1656,7 @@ fn compute_level1_build_key(
     h.update_bool(o.auto_ram_base);
     h.update_bool(o.max_pack_effort);
     h.update_u16(o.overlay_load_align);
+    h.update_u64(o.overlay_main_reserve as u64);
     h.update_bool(o.relocatable_ram);
     h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
     h.update_bool(o.allow_budget_overflow);

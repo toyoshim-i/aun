@@ -44,6 +44,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --code-origin <addr>             Override binary code origin address\n  \
                --ram-base <addr|auto>           Override RAM base address (or auto)\n  \
                --overlay-load-align <bytes>     Align overlay load addresses to <bytes>\n  \
+               --overlay-main-reserve <bytes>   Reserve at least <bytes> free in primary overlay after rounding\n  \
                --pack-effort=<fast|max>         Overlay/code packing search effort\n  \
                --symbol-prefix <prefix>         Prefix exported symbols with <prefix>\n  \
                --entry-fn <name>                Pin entry function <name> at code origin\n  \

@@ -29,6 +29,17 @@ pub struct OptGoalCandidate {
     pub fn_count: usize,
 }
 
+/// One overlay placement/spill decision recorded during multi-space packing (#766).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlaySpillDecision {
+    pub symbol: String,
+    pub kind: &'static str,
+    pub bytes: usize,
+    pub source: String,
+    pub destination: String,
+    pub reason: String,
+}
+
 /// Budget & top-symbol summary for one overlay blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayBudgetEntry {
@@ -38,9 +49,12 @@ pub struct OverlayBudgetEntry {
     pub origin: u16,
     pub size: usize,
     pub aligned_size: usize,
+    pub load_align: usize,
     pub budget: usize,
     pub limit: u16,
     pub overflow: bool,
+    pub reserve_shortfall: usize,
+    pub spill_decisions: Vec<OverlaySpillDecision>,
     pub top_symbols: Vec<SymbolSizeEntry>,
     pub all_symbols: Vec<SymbolSizeEntry>,
 }
@@ -552,6 +566,26 @@ pub(crate) fn format_skipped_spill_note(sec_spaces: &[(&str, usize)], overflow: 
 }
 
 /// Formats the `--memory-report` output for CLI display (top symbols per region).
+/// Formats a diagnostic when `--overlay-main-reserve` cannot be satisfied without
+/// an actual overlay window overflow (#766).
+pub fn format_overlay_reserve_error(
+    state_name: &str,
+    space_name: &str,
+    size: usize,
+    aligned_size: usize,
+    load_align: usize,
+    budget: usize,
+    reserve: usize,
+) -> String {
+    let free = budget.saturating_sub(aligned_size);
+    let short = reserve.saturating_sub(free);
+    format!(
+        "overlay main headroom reserve unsatisfied for state `{state_name}` in `{space_name}`: \
+         {free} B free after {load_align} B rounding (payload {size} B, rounded load {aligned_size} B / budget {budget} B), \
+         below requested --overlay-main-reserve {reserve} B (short by {short} B)"
+    )
+}
+
 pub fn format_memory_report(report: &MemoryReport) -> String {
     format_memory_report_full(report, false)
 }
@@ -594,28 +628,61 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
     if !report.overlays.is_empty() {
         let _ = writeln!(out, "Overlays ({}):", report.overlays.len());
         for ovl in &report.overlays {
+            let free = ovl.budget.saturating_sub(ovl.aligned_size);
             let status = if ovl.overflow {
                 format!("OVER by {} B", ovl.aligned_size.saturating_sub(ovl.budget))
+            } else if ovl.reserve_shortfall > 0 {
+                format!(
+                    "{} B free, RESERVE SHORT by {} B",
+                    free, ovl.reserve_shortfall
+                )
             } else {
-                format!("{} B free", ovl.budget.saturating_sub(ovl.aligned_size))
+                format!("{free} B free")
             };
             let parent_note = ovl
                 .parent_state
                 .as_deref()
                 .map(|p| format!(" (parent: {p})"))
                 .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "  {}{} in `{}` @ 0x{:04X}..0x{:04X}: {} B / {} B [{}]",
-                ovl.state_name,
-                parent_note,
-                ovl.space_name,
-                ovl.origin,
-                ovl.limit,
-                ovl.size,
-                ovl.budget,
-                status
-            );
+            if full {
+                let _ = writeln!(
+                    out,
+                    "  {}{} in `{}` @ 0x{:04X}..0x{:04X}: payload {} B, rounded load {} B (align {} B) / {} B [{} after rounding]",
+                    ovl.state_name,
+                    parent_note,
+                    ovl.space_name,
+                    ovl.origin,
+                    ovl.limit,
+                    ovl.size,
+                    ovl.aligned_size,
+                    ovl.load_align.max(1),
+                    ovl.budget,
+                    status
+                );
+                if !ovl.spill_decisions.is_empty() {
+                    let _ = writeln!(out, "    Spill decisions ({}):", ovl.spill_decisions.len());
+                    for d in &ovl.spill_decisions {
+                        let _ = writeln!(
+                            out,
+                            "      [{:<6}] {} ({} B): {} -> {} -- {}",
+                            d.kind, d.symbol, d.bytes, d.source, d.destination, d.reason
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {}{} in `{}` @ 0x{:04X}..0x{:04X}: {} B / {} B [{}]",
+                    ovl.state_name,
+                    parent_note,
+                    ovl.space_name,
+                    ovl.origin,
+                    ovl.limit,
+                    ovl.size,
+                    ovl.budget,
+                    status
+                );
+            }
             let ovl_list: &[SymbolSizeEntry] = if full && !ovl.all_symbols.is_empty() {
                 &ovl.all_symbols
             } else {
@@ -1147,5 +1214,170 @@ mod tests {
         assert!(!by_name.contains_key("s5b_step_projectiles_idx2_0"));
         assert!(!by_name.contains_key("main_clamp16_done_1"));
         assert!(!by_name.contains_key("main_custom_future_tag_7"));
+    }
+
+    #[test]
+    fn issue766_overlay_full_report_spill_decisions_and_main_reserve() {
+        let src = r#"
+            target pc88sr : z80 {
+                space MainRam     @ 0x0100..0x05FF;
+                space HighMainRam @ 0xD000..0xD3FF;
+                stack MainStack   @ 0x05C0..0x05FF;
+
+                on_swap(ops: &const [LoadOp]) => dummy_swap(ops);
+            }
+
+            fn dummy_swap(_ops: &const [LoadOp]) {}
+
+            const TBL_A: [u8; 300] = [0x11u8; 300];
+            const TBL_B: [u8; 220] = [0x22u8; 220];
+
+            #[dispatch(patchable)]
+            machine Game {
+                state Title { c: u8 };
+                #[swap_boundary(MainRam, HighMainRam)]
+                state Stage1 { hp: u8 };
+
+                transitions {
+                    Title -> Stage1;
+                    Stage1 -> Title;
+                }
+
+                on Title {
+                    fn tick(&mut self) -> u8 { self.c }
+                }
+
+                on Stage1 {
+                    fn tick(&mut self) -> u8 {
+                        TBL_A[self.hp as u16] +% TBL_B[self.hp as u16]
+                    }
+                }
+            }
+
+            pub fn main() -> u8 {
+                let mut g: Game = Game::new();
+                g.goto(Stage1 { hp: 1u8 });
+                g.tick()
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front #766");
+
+        // 1. Default (`overlay_main_reserve = 0`, 256-byte sectors): fits in MainRam without
+        //    spilling to HighMainRam.
+        let mut opts = CompileOptions::release();
+        opts.ram_base = 0xC000;
+        opts.overlay_load_align = 256;
+        let base = compile_z80_with_options(&prog, &[], opts.clone()).expect("default #766");
+        let base_main = base
+            .memory_report
+            .overlays
+            .iter()
+            .find(|o| o.state_name == "Game::Stage1" && o.space_name == "MainRam")
+            .expect("base Stage1 MainRam");
+        assert!(
+            !base
+                .memory_report
+                .overlays
+                .iter()
+                .any(|o| o.state_name == "Game::Stage1" && o.space_name == "HighMainRam"),
+            "default reserve=0 should keep Stage1 in MainRam"
+        );
+        let base_free = base_main.budget.saturating_sub(base_main.aligned_size);
+
+        // 2. Request a Main reserve larger than `base_free` by 1 sector (256 B) so one table
+        //    spills to HighMainRam, dropping MainRam's rounded load size by at least 256 B.
+        let requested_reserve = base_free + 128;
+        let mut res_opts = opts.clone();
+        res_opts.overlay_main_reserve = requested_reserve;
+        let reserved =
+            compile_z80_with_options(&prog, &[], res_opts).expect("reserved #766 should succeed");
+        let res_main = reserved
+            .memory_report
+            .overlays
+            .iter()
+            .find(|o| o.state_name == "Game::Stage1" && o.space_name == "MainRam")
+            .expect("reserved Stage1 MainRam");
+        let res_high = reserved
+            .memory_report
+            .overlays
+            .iter()
+            .find(|o| o.state_name == "Game::Stage1" && o.space_name == "HighMainRam")
+            .expect("reserved Stage1 HighMainRam");
+        assert!(
+            res_main.aligned_size <= base_main.aligned_size - 256,
+            "expected MainRam rounded load to shrink by >= 1 sector (256 B): base={}, reserved={}",
+            base_main.aligned_size,
+            res_main.aligned_size
+        );
+        assert!(
+            res_main.budget.saturating_sub(res_main.aligned_size) >= requested_reserve,
+            "MainRam free after rounding must satisfy requested reserve"
+        );
+        assert!(res_high.size > 0);
+        assert!(
+            !res_main.spill_decisions.is_empty(),
+            "expected recorded spill decisions on MainRam"
+        );
+
+        let full_rep = format_memory_report_full(&reserved.memory_report, true);
+        assert!(
+            full_rep.contains("payload ")
+                && full_rep.contains("rounded load ")
+                && full_rep.contains("align 256 B")
+                && full_rep.contains("free after rounding")
+                && full_rep.contains("Spill decisions (")
+                && full_rep.contains("MainRam -> HighMainRam")
+                && full_rep.contains(&format!("main reserve {requested_reserve} B")),
+            "issue #766: --memory-report=full missing placement details:\n{full_rep}"
+        );
+
+        // 3. Unsatisfiable reserve must be diagnosed separately from actual E006 overflow.
+        let mut bad_opts = opts.clone();
+        bad_opts.overlay_main_reserve = base_main.budget + 256;
+        let err = compile_z80_with_options(&prog, &[], bad_opts.clone())
+            .expect_err("unsatisfiable reserve should fail");
+        assert!(
+            err.contains("overlay main headroom reserve unsatisfied")
+                && !err.contains("exceeds `MainRam` budget"),
+            "issue #766: reserve failure must be distinct from overflow:\n{err}"
+        );
+
+        bad_opts.allow_budget_overflow = true;
+        let bad_rep = compile_z80_with_options(&prog, &[], bad_opts)
+            .expect("allow_budget_overflow should still produce report");
+        assert!(
+            bad_rep
+                .memory_report
+                .budget_errors
+                .iter()
+                .any(|e| e.contains("overlay main headroom reserve unsatisfied")),
+            "expected reserve diagnostic in budget_errors: {:?}",
+            bad_rep.memory_report.budget_errors
+        );
+        let bad_full = format_memory_report_full(&bad_rep.memory_report, true);
+        assert!(
+            bad_full.contains("RESERVE SHORT by "),
+            "expected RESERVE SHORT marker in full report:\n{bad_full}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlay_overflow_message_tests {
+    use super::overlay_overflow_message;
+
+    #[test]
+    fn shows_the_aligned_size_that_exceeds_the_budget() {
+        let msg =
+            overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
+        assert_eq!(
+            msg,
+            "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
+        );
+        let exact = overlay_overflow_message("S", "MainRam", 0x8000, (300, 300, 1), (200, 0x80C7));
+        assert_eq!(
+            exact,
+            "overlay `S` exceeds `MainRam` budget (0x8000, 300 > 200 bytes, limit 0x80C7)"
+        );
     }
 }

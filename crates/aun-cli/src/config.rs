@@ -289,6 +289,7 @@ pub(crate) fn parse_aun_toml(
     code_origin: &mut Option<u16>,
     ram_base: &mut Option<RamBaseConfig>,
     overlay_load_align: &mut Option<u16>,
+    overlay_main_reserve: &mut Option<usize>,
     symbol_prefix: &mut Option<String>,
     entry_fn: &mut Option<String>,
     opt_cfg: &mut OptTomlConfig,
@@ -497,6 +498,15 @@ pub(crate) fn parse_aun_toml(
                         )
                     })?;
                     *overlay_load_align = Some(parsed);
+                }
+                "overlay_main_reserve" => {
+                    let parsed = parse_u16_addr(val).map(usize::from).ok_or_else(|| {
+                        format!(
+                            "invalid `overlay_main_reserve` in `{}`: `{val}` (expected byte count)",
+                            manifest_path.display()
+                        )
+                    })?;
+                    *overlay_main_reserve = Some(parsed);
                 }
                 "symbol_prefix" => {
                     let parsed = extract_toml_string(val).ok_or_else(|| {

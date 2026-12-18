@@ -908,6 +908,35 @@ pub(crate) fn partition_overlay_waves(
     partition_hsm_depth_waves(program, plan)
 }
 
+pub(crate) fn verify_pinned_entry(
+    program: &IrProgram,
+    external_asms: &[ExternalAsm],
+    assembled: &asm::AsmOutput,
+) -> Result<(), String> {
+    if let Some(entry_fid) = program.entry_fn
+        && !external_asms.iter().any(|a| a.is_startup)
+        && let Some(entry_func) = program.functions.iter().find(|f| f.id == entry_fid)
+    {
+        let entry_sym = analysis::z80_sym(&entry_func.name);
+        match assembled.symbols.get(&entry_sym).copied() {
+            Some(addr) if addr == assembled.origin => {}
+            Some(addr) => {
+                return Err(format!(
+                    "pinned entry function `{}` resolved at 0x{addr:04X}, expected code_origin 0x{:04X}",
+                    entry_func.name, assembled.origin
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "pinned entry function `{}` missing from assembled binary symbols",
+                    entry_func.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
