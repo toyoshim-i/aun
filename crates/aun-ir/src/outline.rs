@@ -566,6 +566,215 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
     (hot_fn, loop_blocks)
 }
 
+type FnCandidateMap = HashMap<CanonKey, (usize, usize, Vec<Occurrence>)>;
+
+fn collect_fn_candidates(
+    program: &IrProgram,
+    fid: usize,
+    has_overlays: bool,
+    is_hot_fn: bool,
+    loop_bbs: &HashSet<BlockId>,
+) -> FnCandidateMap {
+    let mut candidates: FnCandidateMap = HashMap::new();
+    let func = &program.functions[fid];
+    if func.blocks.is_empty()
+        || func.is_test
+        || func.mock_target.is_some()
+        || func.inline_hint == InlineHint::Always
+        || func.name.starts_with("__aun_mir_out_")
+        || is_hot_fn
+    {
+        return candidates;
+    }
+    let val_tys = collect_value_types(program, func);
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut use_buf = Vec::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+            inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
+        }
+        use_buf.clear();
+        collect_term_uses(&bb.term, &mut use_buf);
+        for &v in &use_buf {
+            *total_uses.entry(v).or_insert(0) += 1;
+        }
+    }
+
+    let scope_fn = if has_overlays { Some(fid) } else { None };
+    let banks = func.requires_banks.clone();
+    let requires_di = func.requires_di;
+
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        if loop_bbs.contains(&bb.id) || bb.insts.len() < MIN_SLICE_LEN {
+            continue;
+        }
+        let blen = bb.insts.len();
+        let max_w = MAX_SLICE_LEN.min(blen);
+
+        for w in MIN_SLICE_LEN..=max_w {
+            for start in 0..=(blen - w) {
+                let end = start + w;
+                let slice = &bb.insts[start..end];
+                if !slice.iter().all(is_outlinable_inst) {
+                    continue;
+                }
+                let empty_refs: HashSet<ValueId> = HashSet::new();
+                let est_bytes: usize = slice
+                    .iter()
+                    .map(|i| est_inst_bytes(i, &const_ints, false, &empty_refs))
+                    .sum();
+                if est_bytes < MIN_BODY_BYTES {
+                    continue;
+                }
+
+                // Collect defs and internal uses inside `slice`.
+                let mut defs_in_slice: HashSet<ValueId> = HashSet::new();
+                let mut slice_use_counts: HashMap<ValueId, usize> = HashMap::new();
+                let mut live_ins: Vec<ValueId> = Vec::new();
+                let mut live_in_set: HashSet<ValueId> = HashSet::new();
+                let mut ok = true;
+
+                for inst in slice {
+                    use_buf.clear();
+                    inst.for_each_use(|v| use_buf.push(v));
+                    for &v in &use_buf {
+                        *slice_use_counts.entry(v).or_insert(0) += 1;
+                        if !defs_in_slice.contains(&v) && live_in_set.insert(v) {
+                            live_ins.push(v);
+                            if live_ins.len() > MAX_PARAMS {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    if let Some(d) = inst_dst(inst) {
+                        defs_in_slice.insert(d);
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Check parameter types (must fit in scalar Z80 registers).
+                let mut param_tys = Vec::with_capacity(live_ins.len());
+                for &v in &live_ins {
+                    let Some(ty) = val_tys.get(&v) else {
+                        ok = false;
+                        break;
+                    };
+                    if !is_scalar_reg_ty(ty) {
+                        ok = false;
+                        break;
+                    }
+                    param_tys.push(ty.clone());
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Find live-outs: values defined in `slice` with total uses > uses inside `slice`.
+                let mut live_outs: Vec<ValueId> = Vec::new();
+                for inst in slice {
+                    if let Some(d) = inst_dst(inst) {
+                        let total = total_uses.get(&d).copied().unwrap_or(0);
+                        let inside = slice_use_counts.get(&d).copied().unwrap_or(0);
+                        if total > inside {
+                            live_outs.push(d);
+                            if live_outs.len() > 1 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                let (live_out, ret_ty) = if let Some(&lo) = live_outs.first() {
+                    let Some(ty) = val_tys.get(&lo) else {
+                        continue;
+                    };
+                    if !is_scalar_reg_ty(ty) {
+                        continue;
+                    }
+                    (Some(lo), ty.clone())
+                } else {
+                    (None, IrType::Unit)
+                };
+
+                // Build alpha-normalized value map.
+                let mut vmap: HashMap<ValueId, u32> = HashMap::new();
+                let mut next_cid = 0u32;
+                for &v in &live_ins {
+                    vmap.insert(v, next_cid);
+                    next_cid += 1;
+                }
+                let mut canon_insts = Vec::with_capacity(w);
+                for inst in slice {
+                    let Some(ci) = canon_inst(inst, &vmap) else {
+                        ok = false;
+                        break;
+                    };
+                    canon_insts.push(ci);
+                    if let Some(d) = inst_dst(inst) {
+                        vmap.insert(d, next_cid);
+                        next_cid += 1;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let ret_idx = live_out.map(|lo| vmap[&lo]);
+
+                let ref_param_vals: HashSet<ValueId> = live_ins
+                    .iter()
+                    .zip(param_tys.iter())
+                    .filter_map(|(&v, ty)| matches!(ty, IrType::Ref { .. }).then_some(v))
+                    .collect();
+                let helper_body_bytes: usize = slice
+                    .iter()
+                    .map(|i| est_inst_bytes(i, &const_ints, true, &ref_param_vals))
+                    .sum();
+
+                let key = CanonKey {
+                    banks: banks.clone(),
+                    requires_di,
+                    scope_fn,
+                    param_tys,
+                    ret_ty,
+                    ret_idx,
+                    insts: canon_insts,
+                };
+                let entry = candidates
+                    .entry(key)
+                    .or_insert_with(|| (est_bytes, helper_body_bytes, Vec::new()));
+                let overlaps_last = entry.2.last().is_some_and(|prev| {
+                    prev.fn_idx == fid && prev.bb_idx == bb_idx && prev.end > start
+                });
+                if !overlaps_last {
+                    entry.2.push(Occurrence {
+                        fn_idx: fid,
+                        bb_idx,
+                        start,
+                        end,
+                        live_ins,
+                        live_out,
+                    });
+                }
+            }
+        }
+    }
+    candidates
+}
+
 /// Outlines recurring cold semantic MIR slices into private helper functions.
 /// Returns the number of helpers created.
 pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
@@ -575,210 +784,26 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
             .any(|s| s.swap_boundary || s.overlay_slot.is_some())
     });
 
+    let orig_fn_count = program.functions.len();
+    // Outlining only rewrites cold, non-loop basic blocks into calls to new `__aun_mir_out_*`
+    // helpers (which are never scanned), so hotness and loop-block sets for `0..orig_fn_count`
+    // remain invariant across iterations.
+    let (hot_fn, loop_blocks) = compute_hotness(program);
+    let mut per_fn_candidates: Vec<FnCandidateMap> =
+        crate::parallel::par_map_indexed(&program.functions[..orig_fn_count], |fid, _| {
+            collect_fn_candidates(program, fid, has_overlays, hot_fn[fid], &loop_blocks[fid])
+        });
+
     let mut helper_count = 0usize;
     for _ in 0..MAX_HELPERS {
-        let (hot_fn, loop_blocks) = compute_hotness(program);
-        let orig_fn_count = program.functions.len();
-
-        // Map canonical key -> (inline_bytes, helper_body_bytes, non-overlapping occurrences).
-        let mut candidates: HashMap<CanonKey, (usize, usize, Vec<Occurrence>)> = HashMap::new();
-
-        for fid in 0..orig_fn_count {
-            let func = &program.functions[fid];
-            if func.blocks.is_empty()
-                || func.is_test
-                || func.mock_target.is_some()
-                || func.inline_hint == InlineHint::Always
-                || func.name.starts_with("__aun_mir_out_")
-                || hot_fn[fid]
-            {
-                continue;
-            }
-            let val_tys = collect_value_types(program, func);
-            let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
-            let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-            let mut use_buf = Vec::new();
-            for bb in &func.blocks {
-                for inst in &bb.insts {
-                    if let IrInst::ConstInt { dst, val, .. } = inst {
-                        const_ints.insert(*dst, *val);
-                    }
-                    inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
-                }
-                use_buf.clear();
-                collect_term_uses(&bb.term, &mut use_buf);
-                for &v in &use_buf {
-                    *total_uses.entry(v).or_insert(0) += 1;
-                }
-            }
-
-            let scope_fn = if has_overlays { Some(fid) } else { None };
-            let banks = func.requires_banks.clone();
-            let requires_di = func.requires_di;
-
-            for (bb_idx, bb) in func.blocks.iter().enumerate() {
-                if loop_blocks[fid].contains(&bb.id) || bb.insts.len() < MIN_SLICE_LEN {
-                    continue;
-                }
-                let blen = bb.insts.len();
-                let max_w = MAX_SLICE_LEN.min(blen);
-
-                for w in MIN_SLICE_LEN..=max_w {
-                    for start in 0..=(blen - w) {
-                        let end = start + w;
-                        let slice = &bb.insts[start..end];
-                        if !slice.iter().all(is_outlinable_inst) {
-                            continue;
-                        }
-                        let empty_refs: HashSet<ValueId> = HashSet::new();
-                        let est_bytes: usize = slice
-                            .iter()
-                            .map(|i| est_inst_bytes(i, &const_ints, false, &empty_refs))
-                            .sum();
-                        if est_bytes < MIN_BODY_BYTES {
-                            continue;
-                        }
-
-                        // Collect defs and internal uses inside `slice`.
-                        let mut defs_in_slice: HashSet<ValueId> = HashSet::new();
-                        let mut slice_use_counts: HashMap<ValueId, usize> = HashMap::new();
-                        let mut live_ins: Vec<ValueId> = Vec::new();
-                        let mut live_in_set: HashSet<ValueId> = HashSet::new();
-                        let mut ok = true;
-
-                        for inst in slice {
-                            use_buf.clear();
-                            inst.for_each_use(|v| use_buf.push(v));
-                            for &v in &use_buf {
-                                *slice_use_counts.entry(v).or_insert(0) += 1;
-                                if !defs_in_slice.contains(&v) && live_in_set.insert(v) {
-                                    live_ins.push(v);
-                                    if live_ins.len() > MAX_PARAMS {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !ok {
-                                break;
-                            }
-                            if let Some(d) = inst_dst(inst) {
-                                defs_in_slice.insert(d);
-                            }
-                        }
-                        if !ok {
-                            continue;
-                        }
-
-                        // Check parameter types (must fit in scalar Z80 registers).
-                        let mut param_tys = Vec::with_capacity(live_ins.len());
-                        for &v in &live_ins {
-                            let Some(ty) = val_tys.get(&v) else {
-                                ok = false;
-                                break;
-                            };
-                            if !is_scalar_reg_ty(ty) {
-                                ok = false;
-                                break;
-                            }
-                            param_tys.push(ty.clone());
-                        }
-                        if !ok {
-                            continue;
-                        }
-
-                        // Find live-outs: values defined in `slice` with total uses > uses inside `slice`.
-                        let mut live_outs: Vec<ValueId> = Vec::new();
-                        for inst in slice {
-                            if let Some(d) = inst_dst(inst) {
-                                let total = total_uses.get(&d).copied().unwrap_or(0);
-                                let inside = slice_use_counts.get(&d).copied().unwrap_or(0);
-                                if total > inside {
-                                    live_outs.push(d);
-                                    if live_outs.len() > 1 {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !ok {
-                            continue;
-                        }
-
-                        let (live_out, ret_ty) = if let Some(&lo) = live_outs.first() {
-                            let Some(ty) = val_tys.get(&lo) else {
-                                continue;
-                            };
-                            if !is_scalar_reg_ty(ty) {
-                                continue;
-                            }
-                            (Some(lo), ty.clone())
-                        } else {
-                            (None, IrType::Unit)
-                        };
-
-                        // Build alpha-normalized value map.
-                        let mut vmap: HashMap<ValueId, u32> = HashMap::new();
-                        let mut next_cid = 0u32;
-                        for &v in &live_ins {
-                            vmap.insert(v, next_cid);
-                            next_cid += 1;
-                        }
-                        let mut canon_insts = Vec::with_capacity(w);
-                        for inst in slice {
-                            let Some(ci) = canon_inst(inst, &vmap) else {
-                                ok = false;
-                                break;
-                            };
-                            canon_insts.push(ci);
-                            if let Some(d) = inst_dst(inst) {
-                                vmap.insert(d, next_cid);
-                                next_cid += 1;
-                            }
-                        }
-                        if !ok {
-                            continue;
-                        }
-                        let ret_idx = live_out.map(|lo| vmap[&lo]);
-
-                        let ref_param_vals: HashSet<ValueId> = live_ins
-                            .iter()
-                            .zip(param_tys.iter())
-                            .filter_map(|(&v, ty)| matches!(ty, IrType::Ref { .. }).then_some(v))
-                            .collect();
-                        let helper_body_bytes: usize = slice
-                            .iter()
-                            .map(|i| est_inst_bytes(i, &const_ints, true, &ref_param_vals))
-                            .sum();
-
-                        let key = CanonKey {
-                            banks: banks.clone(),
-                            requires_di,
-                            scope_fn,
-                            param_tys,
-                            ret_ty,
-                            ret_idx,
-                            insts: canon_insts,
-                        };
-                        let entry = candidates
-                            .entry(key)
-                            .or_insert_with(|| (est_bytes, helper_body_bytes, Vec::new()));
-                        let overlaps_last = entry.2.last().is_some_and(|prev| {
-                            prev.fn_idx == fid && prev.bb_idx == bb_idx && prev.end > start
-                        });
-                        if !overlaps_last {
-                            entry.2.push(Occurrence {
-                                fn_idx: fid,
-                                bb_idx,
-                                start,
-                                end,
-                                live_ins,
-                                live_out,
-                            });
-                        }
-                    }
-                }
+        // Merge per-function candidate maps in canonical `0..orig_fn_count` order.
+        let mut candidates: FnCandidateMap = HashMap::new();
+        for fn_cands in &per_fn_candidates {
+            for (key, (est_bytes, helper_body_bytes, occs)) in fn_cands {
+                let entry = candidates
+                    .entry(key.clone())
+                    .or_insert_with(|| (*est_bytes, *helper_body_bytes, Vec::new()));
+                entry.2.extend(occs.iter().cloned());
             }
         }
 
@@ -913,7 +938,11 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
 
         // Replace occurrences in reverse order per `(fn_idx, bb_idx)` so indices stay valid.
         let mut by_block: BTreeMap<(usize, usize), Vec<Occurrence>> = BTreeMap::new();
+        let mut touched_fns: Vec<usize> = Vec::new();
         for occ in occs {
+            if !touched_fns.contains(&occ.fn_idx) {
+                touched_fns.push(occ.fn_idx);
+            }
             by_block
                 .entry((occ.fn_idx, occ.bb_idx))
                 .or_default()
@@ -930,6 +959,14 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                 };
                 bb.insts.splice(occ.start..occ.end, std::iter::once(call));
             }
+        }
+        // Only rescan the functions that were modified by this outlining step.
+        let rescanned: Vec<FnCandidateMap> =
+            crate::parallel::par_map_indexed(&touched_fns, |_, &fid| {
+                collect_fn_candidates(program, fid, has_overlays, hot_fn[fid], &loop_blocks[fid])
+            });
+        for (fid, cands) in touched_fns.into_iter().zip(rescanned) {
+            per_fn_candidates[fid] = cands;
         }
     }
 
