@@ -634,3 +634,108 @@ fn arm_e2e_issue756_mix_ramp_ptr_iv_and_hadamard_butterfly_spills() {
     let sum_b = rv.iter().fold(0u32, |acc, &v| acc.wrapping_add(v as u32));
     assert_eq!(vm.read32(0x2001_0504), sum_b, "hadamard #756 VM mismatch");
 }
+
+const ISSUE767_SRC: &str = r#"
+    target repro : arm(cortex_m33) {
+        space XipFlash : code        @ 0x10000000..0x103FFFFF;
+        space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+        space SramData : ram         @ 0x20010000..0x2007FFFF;
+        space ScratchX : state_frame @ 0x20080000..0x200807FF;
+        stack Msp                    @ 0x20080800..0x20080FFF;
+    }
+
+    static PANL: [i32; 16] = [
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+    ];
+    static PANR: [i32; 16] = [
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+        46341i32, 46341i32, 46341i32, 46341i32,
+    ];
+    static mut V_TGT_GL: [i32; 16] @ 0x20010000;
+    static mut V_TGT_GR: [i32; 16] @ 0x20010040;
+    static mut V_TGT_GS: [i32; 16] @ 0x20010080;
+    volatile static mut RES767_L: i32 @ 0x20010100;
+    volatile static mut RES767_R: i32 @ 0x20010104;
+    volatile static mut RES767_S: i32 @ 0x20010108;
+
+    #[inline(always)]
+    fn mul_shr16_i32(a: i32, b: i32) -> i32 {
+        (((a as fixed<i32, 16>) *% (b as fixed<i32, 16>)) as i32)
+    }
+
+    #[inline(never)]
+    fn recalc_voice_gain(
+        v: u8,
+        pi: u8,
+        gain_in: i32,
+        satt: i32,
+        k0: i32,
+        k1: i32,
+        k2: i32,
+        k3: i32,
+        k4: i32,
+        k5: i32,
+        k6: i32,
+        k7: i32,
+    ) -> i32 {
+        let mut gain: i32 = gain_in;
+        if satt < 100i32 {
+            gain = gain +% 1i32;
+        }
+        let vi: u8 = v & 15u8;
+        let p: u8 = pi & 15u8;
+        V_TGT_GL[vi] = mul_shr16_i32(gain, PANL[p]);
+        V_TGT_GR[vi] = mul_shr16_i32(gain, PANR[p]);
+        V_TGT_GS[vi] = if satt >= 4096i32 {
+            0i32
+        } else {
+            let sg: i32 = 32768i32 -% (satt << 3i32);
+            mul_shr16_i32(gain, sg)
+        };
+        gain +% k0 +% k1 +% k2 +% k3 +% k4 +% k5 +% k6 +% k7
+    }
+
+    fn main() {
+        let _ = recalc_voice_gain(
+            0u8, 3u8, 19793i32, 512i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32,
+        );
+        RES767_L = V_TGT_GL[0];
+        RES767_R = V_TGT_GR[0];
+        RES767_S = V_TGT_GS[0];
+        loop {}
+    }
+"#;
+
+#[test]
+fn arm_e2e_issue767_smull_does_not_clobber_live_r12_operand() {
+    let prog = aun_front::compile_str(0, ISSUE767_SRC).expect("frontend #767");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #767");
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+
+    let gain = 19793i64;
+    let pan = 46341i64;
+    let sg = (32768i32 - (512i32 << 3)) as i64;
+    let expected_l = ((gain * pan) >> 16) as i32;
+    let expected_r = ((gain * pan) >> 16) as i32;
+    let expected_s = ((gain * sg) >> 16) as i32;
+
+    assert_eq!(vm.read32(0x2001_0100) as i32, expected_l, "V_TGT_GL #767");
+    assert_eq!(
+        vm.read32(0x2001_0104) as i32,
+        expected_r,
+        "V_TGT_GR #767 (must match V_TGT_GL, not clobbered r12)"
+    );
+    assert_eq!(vm.read32(0x2001_0108) as i32, expected_s, "V_TGT_GS #767");
+}

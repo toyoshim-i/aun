@@ -312,16 +312,27 @@ impl<'a> Codegen<'a> {
                         return;
                     } else {
                         // 32-bit fixed-point: 64-bit product shifted right by `frac_bits`.
-                        // Prefer `(r12, r0)` over `(r0, r1)` when `r12` is free so `r1` stays
-                        // untouched in call-free loops and `hoist_loop_r9_loads_cfg` can pin
-                        // loop-invariant bounds/coefficients in `r1` (#757).
+                        // Prefer `(r12, r0)` over `(r0, r1)` when `r12` is completely unused
+                        // in this BB (no cross-block var, no pinned cluster, no live intra-block
+                        // value) so `r1` stays untouched in call-free loops and
+                        // `hoist_loop_r9_loads_cfg` can pin loop-invariant bounds/coefficients
+                        // in `r1` (#757, #767).
                         let use_r12 = self.reg.reg_owner[ARM_R12_IDX].is_none()
+                            && (self.reg.cb_pool_mask & (1 << ARM_R12_IDX)) == 0
+                            && (self.reg.cluster_pin_mask & (1 << ARM_R12_IDX)) == 0
+                            && (self.reg.inst_read_mask & (1 << ARM_R12_IDX)) == 0
                             && !(signed && op == IrBinOp::MulFixedTrunc);
                         let mul_mn = if signed { "smull" } else { "umull" };
                         let hi_sh = 32u8.saturating_sub(frac_bits);
                         if use_r12 {
+                            // Reserve r12 in `inst_read_mask` while loading operands so
+                            // `try_cache_ram_load` cannot cache `lhs`/`rhs` into `r12`
+                            // right before `smull`/`umull r12, r0` clobbers it (#767).
+                            self.reg.inst_read_mask |= 1 << ARM_R12_IDX;
                             let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
                             let rr = self.read_val_reg("r12", fid, rhs, sz, signed);
+                            debug_assert_ne!(lr, "r12");
+                            self.r12_global_base = None;
                             let _ = writeln!(self.asm, "    {mul_mn} r12, r0, {lr}, {rr}");
                             let _ = writeln!(self.asm, "    lsr r12, r12, #{frac_bits}");
                             if hi_sh > 0 {
