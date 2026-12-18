@@ -119,4 +119,13 @@ impl Codegen<'_> {
             _ => unreachable!(),
         }
     }
+
+    pub(super) fn speed_fn_labels(&self) -> std::collections::HashSet<String> {
+        self.program
+            .functions
+            .iter()
+            .filter(|f| self.program.fn_opt_goal(f.id) == aun_ir::OptGoal::Speed)
+            .map(|f| super::fn_label(self.program, f.id))
+            .collect()
+    }
 }

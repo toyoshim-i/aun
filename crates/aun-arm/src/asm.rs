@@ -1510,6 +1510,48 @@ pub fn assemble_arm_with_sram_limits(
                         }
                     }
                 }
+                ".balign" => {
+                    let ops = split_operands(tail);
+                    let a = ops
+                        .first()
+                        .and_then(|s| eval_expr_opt(s, pc, &syms))
+                        .unwrap_or(4) as u32;
+                    let fill_byte = ops
+                        .get(1)
+                        .and_then(|s| eval_expr_opt(s, pc, &syms))
+                        .map(|v| v as u8);
+                    let a = a.max(1);
+                    let rem = pc % a;
+                    if rem != 0 {
+                        let mut pad = a - rem;
+                        if let Some(b) = fill_byte {
+                            for _ in 0..pad {
+                                if pass2 {
+                                    cur_bytes.push(b);
+                                }
+                                pc += 1;
+                            }
+                        } else {
+                            // Code alignment (#736): pad even gaps with 16-bit Thumb NOP (0xBF00)
+                            // so fall-through does not execute 0x0000 (`movs r0, r0`, which
+                            // clobbers NZCV flags).
+                            while pad >= 2 {
+                                if pass2 {
+                                    cur_bytes.extend_from_slice(&0xBF00u16.to_le_bytes());
+                                }
+                                pc += 2;
+                                pad -= 2;
+                            }
+                            while pad > 0 {
+                                if pass2 {
+                                    cur_bytes.push(0);
+                                }
+                                pc += 1;
+                                pad -= 1;
+                            }
+                        }
+                    }
+                }
                 ".byte" => {
                     for op in split_operands(tail) {
                         let v = if pass2 {
@@ -1716,6 +1758,120 @@ pub fn assemble_arm_with_sram_limits(
     })
 }
 
+fn is_thumb_branch_mnemonic(mnem: &str) -> Option<bool> {
+    // Returns `Some(is_cbz)` for branch mnemonics that target a label.
+    let base = mnem
+        .strip_suffix(".n")
+        .or_else(|| mnem.strip_suffix(".w"))
+        .unwrap_or(mnem);
+    match base {
+        "cbz" | "cbnz" => Some(true),
+        "b" | "beq" | "bne" | "bcs" | "bhs" | "bcc" | "blo" | "bmi" | "bpl" | "bvs" | "bvc"
+        | "bhi" | "bls" | "bge" | "blt" | "bgt" | "ble" => Some(false),
+        _ => None,
+    }
+}
+
+fn is_it_mnemonic(mnem: &str) -> bool {
+    let b = mnem.as_bytes();
+    (2..=5).contains(&b.len())
+        && b[0] == b'i'
+        && b[1] == b't'
+        && b[2..].iter().all(|&c| c == b't' || c == b'e')
+}
+
+/// Inserts `    .balign 4` before hot loop headers (labels targeted by a backward
+/// branch within a `Speed`-optimized function) to avoid Cortex-M33 unaligned
+/// 32-bit Thumb-2 instruction fetch penalties (#736).
+pub fn align_hot_loop_headers(
+    src: &str,
+    speed_fn_labels: &std::collections::HashSet<String>,
+) -> String {
+    if speed_fn_labels.is_empty() {
+        return src.to_string();
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut label_info: HashMap<&str, (usize, bool)> = HashMap::new();
+    let mut hot_headers: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut cur_fn_is_speed = false;
+    let mut it_rem = 0usize;
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(".section") {
+            let sec = rest.trim();
+            if sec.starts_with(".rodata") || sec.starts_with(".data") || sec.starts_with(".bss") {
+                cur_fn_is_speed = false;
+            }
+            it_rem = 0;
+            continue;
+        }
+        if line.starts_with('.') {
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':') {
+            let lbl = lbl.trim();
+            if !lbl.contains("__") && !lbl.starts_with('.') {
+                cur_fn_is_speed = speed_fn_labels.contains(lbl);
+            }
+            if cur_fn_is_speed && it_rem == 0 {
+                label_info.insert(lbl, (idx, true));
+            }
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
+        let mnem = parts.next().unwrap_or("").to_ascii_lowercase();
+        let tail = parts.next().unwrap_or("").trim();
+        if is_it_mnemonic(&mnem) {
+            it_rem = mnem.len() - 1;
+            continue;
+        }
+        it_rem = it_rem.saturating_sub(1);
+        if cur_fn_is_speed && let Some(is_cbz) = is_thumb_branch_mnemonic(&mnem) {
+            let target = if is_cbz {
+                tail.rsplit(',').next().unwrap_or("").trim()
+            } else {
+                tail
+            };
+            if let Some(&(lbl_idx, true)) = label_info.get(target)
+                && lbl_idx < idx
+            {
+                // Verify the first statement after `lbl_idx` is executable code, not data.
+                let is_code = lines[lbl_idx + 1..]
+                    .iter()
+                    .map(|l| strip_comment(l).trim())
+                    .find(|l| !l.is_empty() && !l.ends_with(':'))
+                    .is_some_and(|l| !l.starts_with('.'));
+                if is_code {
+                    hot_headers.insert(lbl_idx);
+                }
+            }
+        }
+    }
+
+    if hot_headers.is_empty() {
+        return src.to_string();
+    }
+
+    let mut out = String::with_capacity(src.len() + hot_headers.len() * 16);
+    let mut prev_non_empty = "";
+    for (idx, line) in lines.iter().enumerate() {
+        if hot_headers.contains(&idx) && !prev_non_empty.starts_with(".balign") {
+            out.push_str("    .balign 4\n");
+        }
+        out.push_str(line);
+        out.push('\n');
+        let trimmed = strip_comment(line).trim();
+        if !trimmed.is_empty() {
+            prev_non_empty = trimmed;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,5 +1972,48 @@ mod tests {
             .expect("backward BNE at disp=-284 must stay wide");
         // 120 * 2B (narrowed B) + 70 * 4B (movw) + 4B (wide BNE) + 2B (adds) + 2B (narrow BNE) + 2B (bx lr)
         assert_eq!(out.bin.len(), 120 * 2 + 70 * 4 + 4 + 2 + 2 + 2);
+    }
+
+    #[test]
+    fn issue736_balign4_pads_with_thumb_nop_and_aligns_hot_loop_headers() {
+        let src = r#".org 0x10000000
+hot_fn:
+    movs r0, #0
+hot_fn__bb1:
+    adds r0, r0, #1
+    cmp r0, #10
+    bne hot_fn__bb1
+    bx lr
+size_fn:
+    movs r0, #0
+size_fn__bb1:
+    adds r0, r0, #1
+    cmp r0, #10
+    bne size_fn__bb1
+    bx lr
+"#;
+        let mut speed_fns = std::collections::HashSet::new();
+        speed_fns.insert("hot_fn".to_string());
+        let aligned = align_hot_loop_headers(src, &speed_fns);
+        assert!(
+            aligned.contains("    .balign 4\nhot_fn__bb1:"),
+            "expected .balign 4 before hot loop header:\n{aligned}"
+        );
+        assert!(
+            !aligned.contains("    .balign 4\nsize_fn__bb1:"),
+            "size-optimized function loop header should not be padded:\n{aligned}"
+        );
+        let out = assemble_arm(&aligned, 0x1000_0000, 0x1000_FFFF, None, None).expect("asm");
+        let hdr = out.symbols["hot_fn__bb1"];
+        assert_eq!(
+            hdr, 0x1000_0004,
+            "hot_fn__bb1 must be 4-byte aligned: {hdr:#x}"
+        );
+        // `movs r0, #0` is 2 bytes at offset 0 -> `.balign 4` inserts a 2-byte Thumb NOP (0xBF00).
+        assert_eq!(
+            u16::from_le_bytes([out.bin[2], out.bin[3]]),
+            0xBF00,
+            "expected 16-bit Thumb NOP (0xBF00) padding before hot loop header"
+        );
     }
 }

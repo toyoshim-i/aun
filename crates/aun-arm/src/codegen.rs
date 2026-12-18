@@ -2445,6 +2445,7 @@ pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutpu
     let mut cg = Codegen::new(&prog, &layout);
     cg.emit_program()?;
     let asm_listing = crate::peephole::peephole_arm(&cg.asm);
+    let asm_listing = crate::asm::align_hot_loop_headers(&asm_listing, &cg.speed_fn_labels());
 
     let uf2_cfg = if opts.emit_uf2 {
         Some(opts.uf2_config.unwrap_or(aun_link::Uf2Config::RP2350_ARM_S))
