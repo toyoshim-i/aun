@@ -653,7 +653,8 @@ fn peephole_arm_chunk(asm: &str) -> String {
     };
     let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
     let scheduled = crate::peephole_post::schedule_and_post_cleanup(&post);
-    crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&scheduled, &inline_asm_blocks)
+    let looped = crate::peephole_loop::optimize_arm_loops(&scheduled);
+    crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&looped, &inline_asm_blocks)
 }
 
 pub(crate) fn invert_cond(cc: &str) -> Option<&'static str> {

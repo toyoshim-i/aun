@@ -23,6 +23,7 @@ mod peephole;
 mod peephole_cfg;
 mod peephole_cfg_ext;
 mod peephole_dsp;
+mod peephole_loop;
 mod peephole_post;
 mod schedule;
 

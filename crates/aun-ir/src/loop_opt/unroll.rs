@@ -308,8 +308,15 @@ pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: 
             let b_idx = id_to_idx[&bid];
             total_body_insts += func.blocks[b_idx].insts.len();
             for inst in &func.blocks[b_idx].insts {
-                if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
-                    && inst.dst() != Some(iv_back)
+                if !matches!(
+                    inst,
+                    IrInst::ConstInt { .. }
+                        | IrInst::ConstBool { .. }
+                        | IrInst::Cast { .. }
+                        | IrInst::AddrGlobal { .. }
+                        | IrInst::AddrLocal { .. }
+                        | IrInst::FieldAddr { .. }
+                ) && inst.dst() != Some(iv_back)
                 {
                     body_work_insts += 1;
                 }
@@ -394,7 +401,8 @@ pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: 
         let full_local_or_iv_branch = trip_n <= 8
             && !cond_used_elsewhere
             && (indexes_local_array || (func.is_hot && branches_on_iv));
-        if !full_local_or_iv_branch && nl.body.len() > 8 {
+        if !full_local_or_iv_branch && !func.is_hot && explicit_hint.is_none() && nl.body.len() > 8
+        {
             continue;
         }
         let max_body_insts = if explicit_hint.is_some() {
