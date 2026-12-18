@@ -445,6 +445,7 @@ where
         crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
             if arch == TargetArch::Arm {
                 crate::schedule::sink_product_chains(func);
+                crate::schedule::hoist_butterfly_pairs(func);
                 crate::cubic::share_differences(func);
             } else {
                 crate::loop_shadow::split(func);

@@ -566,8 +566,8 @@ fn arm_e2e_issue756_mix_ramp_ptr_iv_and_hadamard_butterfly_spills() {
     //    `t5 = h4-h5`, `t7 = h6-h7`) in-place instead of sinking them (previously 31+ `[r9]` ops).
     let r9_spills = rv_asm.matches("[r9, #").count();
     assert!(
-        r9_spills <= 16,
-        "issue #756: expected <= 16 `[r9, #]` spills in Hadamard butterfly (got {r9_spills}):\n{rv_asm}"
+        r9_spills <= 10,
+        "issue #756/#768: expected <= 10 `[r9, #]` spills in Hadamard butterfly (got {r9_spills}):\n{rv_asm}"
     );
 
     // 3. Bit-exact execution on ThumbVm.

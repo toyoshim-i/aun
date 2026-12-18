@@ -390,3 +390,107 @@ fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>, extended:
         }
     }
 }
+
+/// #768: Hoists 32-bit wrapping `Add`/`Sub` butterfly pairs (`a +% b`, `a -% b`) up to right
+/// after `max(def_pos(a), def_pos(b))` when `a` and `b` have no other uses in the block.
+/// Multi-stage butterflies (e.g. 8-point Hadamard in `rv_mix`) collapse `(h0,h1)->(t0,t1)`,
+/// `(h2,h3)->(t2,t3)`, `(t0..t3)->(u0..u3)` before `h4..h7` are loaded, slashing peak pressure.
+/// Commits only when the full hoist strictly improves `(peak, area)`.
+pub(crate) fn hoist_butterfly_pairs(func: &mut IrFunction) {
+    let mut use_blocks: HashMap<ValueId, HashSet<usize>> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                use_blocks.entry(v).or_default().insert(bi);
+            });
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            use_blocks.entry(v).or_default().insert(bi);
+        }
+    }
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let mut live_out: HashSet<_> = use_blocks
+            .iter()
+            .filter(|(_, blocks)| blocks.iter().any(|&b| b != bi))
+            .map(|(&v, _)| v)
+            .collect();
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            live_out.insert(v);
+        }
+        hoist_butterfly_pairs_for_pressure(&mut bb.insts, &live_out);
+    }
+}
+
+fn hoist_butterfly_pairs_for_pressure(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
+    if insts.len() < 8 {
+        return;
+    }
+    let init_score = pressure(insts, live_out);
+    if init_score.0 <= 7 {
+        return;
+    }
+    let mut cand = insts.clone();
+    let mut moved_any = false;
+    for _ in 0..16 {
+        let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
+        let mut use_count: HashMap<ValueId, usize> = HashMap::new();
+        for (i, inst) in cand.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_pos.insert(d, i);
+            }
+            inst.for_each_use(|v| {
+                *use_count.entry(v).or_insert(0) += 1;
+            });
+        }
+        let mut pair_ops: HashMap<(ValueId, ValueId), Vec<usize>> = HashMap::new();
+        for (i, inst) in cand.iter().enumerate() {
+            if let IrInst::BinOp {
+                op: IrBinOp::Add | IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                ..
+            } = inst
+                && it.byte_size() == 4
+                && lhs != rhs
+                && !live_out.contains(lhs)
+                && !live_out.contains(rhs)
+                && def_pos.contains_key(lhs)
+                && def_pos.contains_key(rhs)
+            {
+                let key = ((*lhs).min(*rhs), (*lhs).max(*rhs));
+                pair_ops.entry(key).or_default().push(i);
+            }
+        }
+        let mut best_move: Option<(usize, usize, usize)> = None; // (target, i1, i2)
+        for ((a, b), idxs) in pair_ops {
+            if idxs.len() != 2 {
+                continue;
+            }
+            if use_count.get(&a).copied().unwrap_or(0) != 2
+                || use_count.get(&b).copied().unwrap_or(0) != 2
+            {
+                continue;
+            }
+            let (i1, i2) = (idxs[0], idxs[1]);
+            let target = def_pos[&a].max(def_pos[&b]) + 1;
+            if (target < i1 || (target == i1 && i2 > i1 + 1))
+                && best_move.is_none_or(|(bt, bi1, _)| (target, i1) < (bt, bi1))
+            {
+                best_move = Some((target, i1, i2));
+            }
+        }
+        let Some((target, i1, i2)) = best_move else {
+            break;
+        };
+        let inst2 = cand.remove(i2);
+        let inst1 = cand.remove(i1);
+        cand.insert(target, inst1);
+        cand.insert(target + 1, inst2);
+        moved_any = true;
+    }
+    if moved_any && pressure(&cand, live_out) < init_score {
+        *insts = cand;
+    }
+}

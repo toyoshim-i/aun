@@ -1323,10 +1323,11 @@ pub fn schedule_loads_near_use_with_context(
             let mut target_pos = limit;
             match kind {
                 MoveKind::Pure => {
-                    // #756: On 32-bit values (e.g. ARM Hadamard butterfly `t1 = h0 - h1` right
-                    // after `t0 = h0 + h1`), do not sink a 2-operand `BinOp` whose two distinct
-                    // non-constant operands both have their last use at `ii`. Evaluating it in
-                    // place reduces live values from 2 -> 1 instead of keeping both inputs live.
+                    // #756 / #768: On 32-bit values (e.g. ARM Hadamard butterfly `t0 = h0 + h1;
+                    // t1 = h0 - h1`), do not sink a 2-operand `BinOp` past the last use of its
+                    // two distinct non-constant operands when both operands die strictly before
+                    // `limit`. Evaluating both `t0` and `t1` while `h0, h1` are live kills both
+                    // raw inputs immediately instead of carrying `h0..h7` across the whole block.
                     if let IrInst::BinOp {
                         ty: IrType::Int(it),
                         lhs,
@@ -1345,12 +1346,19 @@ pub fn schedule_loads_near_use_with_context(
                                     if tv == v
                             )
                         };
-                        let lhs_used_after = term_uses(*lhs)
-                            || insts[ii + 1..].iter().any(|later| later.uses_val(*lhs));
-                        let rhs_used_after = term_uses(*rhs)
-                            || insts[ii + 1..].iter().any(|later| later.uses_val(*rhs));
-                        if !lhs_used_after && !rhs_used_after {
-                            target_pos = ii + 1;
+                        if !term_uses(*lhs) && !term_uses(*rhs) {
+                            let last_pair_use = (ii + 1..insts.len())
+                                .rev()
+                                .find(|&j| insts[j].uses_val(*lhs) || insts[j].uses_val(*rhs));
+                            match last_pair_use {
+                                None => target_pos = ii + 1,
+                                Some(last_j) if last_j < limit => {
+                                    // Keep `t0 = h0 + h1` right before its butterfly partner
+                                    // `t1 = h0 - h1` so `h0, h1` die at `last_j`.
+                                    target_pos = target_pos.min(last_j);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     // Preserve `x >> 1` before `x & 1` on the same `u8` operand so Z80's
