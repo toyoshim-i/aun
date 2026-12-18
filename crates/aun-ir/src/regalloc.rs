@@ -530,6 +530,81 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         }
     }
 
+    // #760: Credit scalar `FieldAddr(ref_param, 0..=4095)` accesses (which fold onto
+    // `[rSelf, #imm]` when excluded from `val_sizes`) back to the underlying read-only
+    // `&T`/`&mut T` parameter value, and track heavily-used base-pointer parameters so
+    // `&mut self` outranks short-lived temporaries for a callee-saved register.
+    let mut written_param_slots: HashSet<usize> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::StoreLocal { slot, .. } = inst
+                && (*slot as usize) < func.param_count
+            {
+                written_param_slots.insert(*slot as usize);
+            }
+        }
+    }
+    let mut ref_param_vals: HashSet<ValueId> = HashSet::new();
+    let mut folded_field_to_ref_param: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                let s = *slot as usize;
+                if s < func.param_count
+                    && !written_param_slots.contains(&s)
+                    && matches!(func.locals[s].ty, IrType::Ref { .. })
+                {
+                    ref_param_vals.insert(*dst);
+                }
+            }
+        }
+    }
+    if !ref_param_vals.is_empty() {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } = inst
+                    && *byte_offset <= 4095
+                    && ref_param_vals.contains(base)
+                    && !val_sizes.contains_key(dst)
+                {
+                    folded_field_to_ref_param.insert(*dst, *base);
+                }
+            }
+        }
+    }
+    let mut ref_param_uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut ref_param_use_bbs: HashMap<ValueId, HashSet<BlockId>> = HashMap::new();
+    if !ref_param_vals.is_empty() {
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let w = bb_weight[bi];
+            let d = loop_depth[bi];
+            for inst in &bb.insts {
+                if matches!(inst, IrInst::Phi { .. }) {
+                    continue;
+                }
+                inst.for_each_use(|v| {
+                    if ref_param_vals.contains(&v) {
+                        *ref_param_uses.entry(v).or_insert(0) += 1;
+                        ref_param_use_bbs.entry(v).or_default().insert(bb.id);
+                    } else if let Some(&base) = folded_field_to_ref_param.get(&v) {
+                        *val_weight.entry(base).or_insert(0) += w;
+                        let entry = val_max_use_depth.entry(base).or_insert(0);
+                        *entry = (*entry).max(d);
+                        if val_def_bb.get(&base).copied() != Some(bb.id) {
+                            val_is_cross_block.insert(base);
+                        }
+                        *ref_param_uses.entry(base).or_insert(0) += 1;
+                        ref_param_use_bbs.entry(base).or_default().insert(bb.id);
+                    }
+                });
+            }
+        }
+    }
+
     // 4. Build candidate list:
     //    - Non-escaped scalar local slots with cross-block or loop or >= 2 accesses.
     //    - Cross-block scalar SSA values (including Phi results and incoming values).
@@ -587,9 +662,17 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         // deprioritize them so inner-loop accumulators keep callee-saved registers (#275).
         let is_cold_addr_global =
             addr_global_vals.contains(&v) && val_max_use_depth.get(&v).copied().unwrap_or(0) == 0;
+        let is_hot_ref_param = ref_param_uses.get(&v).copied().unwrap_or(0) >= 6
+            && ref_param_use_bbs.get(&v).map_or(0, HashSet::len) >= 3;
         let id = objs.len();
         objs.push(RegObj::Val(v));
-        obj_weight.push(if is_cold_addr_global { 1 } else { w });
+        obj_weight.push(if is_cold_addr_global {
+            1
+        } else if is_hot_ref_param {
+            w.saturating_mul(4)
+        } else {
+            w
+        });
         val_to_obj.insert(v, id);
     }
 

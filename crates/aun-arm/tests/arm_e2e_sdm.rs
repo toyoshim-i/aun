@@ -2082,3 +2082,126 @@ fn arm_e2e_issue753_spilled_mut_self_short_circuit_fallthrough_preserves_r1() {
     // Voice 0 triggers update_portamento: 2 + 5 + 100 + 0 = 107; Voice 1 does not.
     assert_eq!(vm.read32(0x2001_1000), 107, "OUT_PORTA mismatch");
 }
+
+#[test]
+fn arm_e2e_issue760_large_mut_self_method_pins_self_in_callee_saved_reg() {
+    // #760: In a large `&mut self` method with many competing cross-block temporaries and a
+    // call (mirroring `VoiceCtrl::update_control`), `&mut self` with 10+ field accesses across
+    // multiple blocks must outrank short-lived temps and stay pinned in a callee-saved register
+    // (`mov r4..r11, r0`) instead of taking `r12` and immediately spilling to `[r9]`.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        struct VoiceCtrl {
+            active: u8,
+            gate: u8,
+            pend_on: bool,
+            mode: u8,
+            phase: u32,
+            inc: u32,
+            env: u32,
+            env_rate: u32,
+            lfo: u32,
+            lfo_rate: u32,
+            p_n: u32,
+            p_total: u32,
+            pg: i32,
+            pitch: u16,
+            prev_pitch: u16,
+            cutoff: u32,
+        }
+
+        static mut VOICE_CTRL: [VoiceCtrl; 4] @ 0x20010000;
+        volatile static mut IN0: u32 @ 0x20011000;
+        volatile static mut OUT_SUM: u32 @ 0x20011004;
+
+        impl VoiceCtrl {
+            #[inline(never)]
+            fn helper(&mut self, v: u8) {
+                self.cutoff = self.cutoff +% (v as u32);
+            }
+
+            #[inline(never)]
+            fn update_control(&mut self, v: u8) {
+                let t0: u32 = IN0 +% 1u32;
+                let t1: u32 = IN0 +% 2u32;
+                let t2: u32 = IN0 +% 3u32;
+                let t3: u32 = IN0 +% 4u32;
+                let t4: u32 = IN0 +% 5u32;
+                let t5: u32 = IN0 +% 6u32;
+                let t6: u32 = IN0 +% 7u32;
+                let t7: u32 = IN0 +% 8u32;
+                if self.active == 0u8 {
+                    OUT_SUM = t0 +% t1 +% t2 +% t3 +% t4 +% t5 +% t6 +% t7;
+                    return;
+                }
+                self.phase = self.phase +% self.inc;
+                if self.gate != 0u8 {
+                    self.env = self.env +% self.env_rate;
+                } else if self.env > self.env_rate {
+                    self.env = self.env -% self.env_rate;
+                } else {
+                    self.env = 0u32;
+                    self.active = 0u8;
+                }
+                self.lfo = self.lfo +% self.lfo_rate;
+                if self.pitch != self.prev_pitch || self.pend_on || self.p_n < self.p_total {
+                    self.helper(v);
+                }
+                OUT_SUM = t0 +% t1 +% t2 +% t3 +% t4 +% t5 +% t6 +% t7
+                    +% self.phase +% self.env +% self.lfo +% self.cutoff;
+            }
+        }
+
+        pub fn main() {
+            IN0 = 1u32;
+            VOICE_CTRL[0u8].active = 1u8;
+            VOICE_CTRL[0u8].gate = 1u8;
+            VOICE_CTRL[0u8].phase = 10u32;
+            VOICE_CTRL[0u8].inc = 5u32;
+            VOICE_CTRL[0u8].env = 20u32;
+            VOICE_CTRL[0u8].env_rate = 3u32;
+            VOICE_CTRL[0u8].lfo = 7u32;
+            VOICE_CTRL[0u8].lfo_rate = 2u32;
+            VOICE_CTRL[0u8].p_n = 1u32;
+            VOICE_CTRL[0u8].p_total = 4u32;
+            VOICE_CTRL[0u8].cutoff = 50u32;
+            VOICE_CTRL[0u8].update_control(3u8);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #760");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #760");
+    let update_asm = out
+        .asm_listing
+        .split("__VoiceCtrl__update_control_1:\n")
+        .nth(1)
+        .expect("update_control label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+    // Prologue must pin `r0` (`&mut self`) into a callee-saved register (`r4..r8, r10, r11`),
+    // NOT `mov r12, r0` or `str r0, [r9, ...]`.
+    let prologue = update_asm
+        .split("__VoiceCtrl__update_control_1__bb0:\n")
+        .next()
+        .unwrap();
+    let pinned_callee_saved = ["r4", "r5", "r6", "r7", "r8", "r10", "r11"]
+        .iter()
+        .any(|r| prologue.contains(&format!("    mov {r}, r0\n")));
+    assert!(
+        pinned_callee_saved,
+        "issue #760: &mut self must be pinned in a callee-saved reg in prologue:\n{update_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // t0..t7 = 2+3+4+5+6+7+8+9 = 44; phase=15, env=23, lfo=9, cutoff=53 -> 144.
+    assert_eq!(vm.read32(0x2001_1004), 144, "OUT_SUM mismatch");
+}
