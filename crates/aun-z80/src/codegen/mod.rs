@@ -1696,61 +1696,23 @@ pub fn emit_z80_lir_with_overlays(
 /// at `origin` against `visible_syms` (`resident_symbols ∪ ancestor_blob_symbols`).
 /// External `.s` blocks owned by the blob should be appended via `append_overlay_external_asms`
 /// after running peephole and LIR optimization passes on the Aun-generated assembly.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_overlay_blob_z80_asm(
+/// Emits address-independent overlay blob LIR (fixed RAM equates + functions + ROM globals + SMC tables),
+/// omitting link `origin` and external `visible_syms` equates so synthesis can be cached across probe & emit.
+pub fn emit_overlay_blob_body_z80_lir(
     program: &IrProgram,
     analysis: &ProgramAnalysis,
     layout: &RamLayout,
     opts: CompileOptions,
     plan: &OverlayPlan,
     blob: &LoadOpSpec,
-    origin: u16,
-    visible_syms: &HashMap<String, u16>,
-) -> Result<String, String> {
-    emit_overlay_blob_z80_lir(
-        program,
-        analysis,
-        layout,
-        opts,
-        plan,
-        blob,
-        origin,
-        visible_syms,
-    )
-    .map(LirEmission::into_text)
-}
-
-/// Emits typed instructions and metadata directly; text APIs are listing adapters.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_overlay_blob_z80_lir(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    opts: CompileOptions,
-    plan: &OverlayPlan,
-    blob: &LoadOpSpec,
-    origin: u16,
-    visible_syms: &HashMap<String, u16>,
+    available_runtime_helpers: &BTreeSet<String>,
 ) -> Result<LirEmission, String> {
     let mut asm = LirEmission::new();
-    asm.emit_item(crate::lir::LirItem::Comment(format!(
-        "; Overlay blob #{} ({}) in space `{}` linked at 0x{:04X}",
-        blob.blob_id, blob.state_name, blob.space_name, origin
-    )))
-    .unwrap();
-    asm.emit_item(crate::lir::LirItem::Org(b::number(b::arg(&origin))))
-        .unwrap();
-
     asm.emit_item(crate::lir::LirItem::Equ(
         "__aun_ram".to_string(),
         b::number(b::arg(&layout.ram_base)),
     ))
     .unwrap();
-    let global_names: HashSet<&str> = layout
-        .global_entries
-        .iter()
-        .map(|g| g.name.as_str())
-        .collect();
     for g in &layout.global_entries {
         asm.emit_item(crate::lir::LirItem::Equ(
             g.name.to_string(),
@@ -1758,45 +1720,7 @@ pub fn emit_overlay_blob_z80_lir(
         ))
         .unwrap();
     }
-
-    // Collect local definitions belonging to this blob so we never duplicate them as `.equ`
-    let mut blob_local_defs: HashSet<String> = HashSet::new();
-    for &fid in &blob.fn_ids {
-        blob_local_defs.insert(z80_sym(&program.functions[fid].name));
-    }
     let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
-    if is_primary_blob {
-        for (&eid, body) in &program.naked_bodies {
-            let ef = &program.externs[eid as usize];
-            if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
-                let sym = body
-                    .export_name
-                    .clone()
-                    .unwrap_or_else(|| z80_sym(&ef.name));
-                blob_local_defs.insert(sym);
-            }
-        }
-    }
-    for &gid in &blob.rom_global_ids {
-        blob_local_defs.insert(program.globals[gid].name.clone());
-    }
-
-    let mut sorted_syms: Vec<(&String, &u16)> = visible_syms
-        .iter()
-        .filter(|(k, _)| {
-            k.as_str() != "__aun_ram"
-                && !global_names.contains(k.as_str())
-                && !blob_local_defs.contains(k.as_str())
-        })
-        .collect();
-    sorted_syms.sort_by_key(|(k, _)| k.as_str());
-    for (name, addr) in sorted_syms {
-        asm.emit_item(crate::lir::LirItem::Equ(
-            name.to_string(),
-            b::number(b::arg(&addr)),
-        ))
-        .unwrap();
-    }
 
     let mut runtime_needs = RuntimeNeeds::default();
     let empty_muls = BTreeSet::new();
@@ -1897,87 +1821,92 @@ pub fn emit_overlay_blob_z80_lir(
         }
     }
 
-    if runtime_needs.jp_iy && !visible_syms.contains_key("__aun_jp_iy") {
+    if runtime_needs.jp_iy && !available_runtime_helpers.contains("__aun_jp_iy") {
         runtime::emit_indirect_jump(&mut asm, program, Reg16::IY);
     }
-    if runtime_needs.jp_hl && !visible_syms.contains_key("__aun_jp_hl") {
+    if runtime_needs.jp_hl && !available_runtime_helpers.contains("__aun_jp_hl") {
         runtime::emit_indirect_jump(&mut asm, program, Reg16::HL);
     }
-    if runtime_needs.cmp_s16 && !visible_syms.contains_key("__aun_cmp_s16") {
+    if runtime_needs.cmp_s16 && !available_runtime_helpers.contains("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
     }
-    if runtime_needs.memzero8 && !visible_syms.contains_key("__aun_memzero8") {
+    if runtime_needs.memzero8 && !available_runtime_helpers.contains("__aun_memzero8") {
         runtime::emit_memzero_helper(&mut asm, true);
-    } else if runtime_needs.memzero && !visible_syms.contains_key("__aun_memzero") {
+    } else if runtime_needs.memzero && !available_runtime_helpers.contains("__aun_memzero") {
         runtime::emit_memzero_helper(&mut asm, false);
     }
-    if runtime_needs.mul8 && !visible_syms.contains_key("__aun_mul8") {
+    if runtime_needs.mul8 && !available_runtime_helpers.contains("__aun_mul8") {
         runtime::emit_mul8_helper(&mut asm);
     }
-    if runtime_needs.mul16 && !visible_syms.contains_key("__aun_mul16") {
+    if runtime_needs.mul16 && !available_runtime_helpers.contains("__aun_mul16") {
         runtime::emit_mul16_helper(&mut asm);
     }
-    if runtime_needs.mul32 && !visible_syms.contains_key("__aun_mul32") {
+    if runtime_needs.mul32 && !available_runtime_helpers.contains("__aun_mul32") {
         runtime::emit_mul32_helper(&mut asm);
     }
     if (runtime_needs.mulu16_32 || runtime_needs.muls16_32)
-        && !visible_syms.contains_key("__aun_mulu16_32")
+        && !available_runtime_helpers.contains("__aun_mulu16_32")
     {
         runtime::emit_mulu16_32_helper(&mut asm);
     }
-    if runtime_needs.muls16_32 && !visible_syms.contains_key("__aun_muls16_32") {
+    if runtime_needs.muls16_32 && !available_runtime_helpers.contains("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
     }
-    if runtime_needs.mulfix16 && !visible_syms.contains_key("__aun_mulfix_s16") {
+    if runtime_needs.mulfix16 && !available_runtime_helpers.contains("__aun_mulfix_s16") {
         runtime::emit_mulfix16_helper(&mut asm);
     }
-    if runtime_needs.mulfix16_trunc && !visible_syms.contains_key("__aun_mulfix_s16_trunc") {
+    if runtime_needs.mulfix16_trunc && !available_runtime_helpers.contains("__aun_mulfix_s16_trunc")
+    {
         runtime::emit_mulfix16_trunc_helper(&mut asm);
     }
     bcd::emit_bcd_from_int_helpers(
         &mut asm,
         &runtime_needs.bcd_from_int,
-        |name| visible_syms.contains_key(name),
+        |name| available_runtime_helpers.contains(name),
         program.opt_goal == aun_ir::OptGoal::Size,
     );
-    if runtime_needs.umulsat && !visible_syms.contains_key("__aun_umulsat16") {
+    if runtime_needs.umulsat && !available_runtime_helpers.contains("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }
-    if runtime_needs.smulsat && !visible_syms.contains_key("__aun_smulsat16") {
+    if runtime_needs.smulsat && !available_runtime_helpers.contains("__aun_smulsat16") {
         runtime::emit_smulsat_helper(&mut asm);
     }
     if (runtime_needs.umulsat32 || runtime_needs.smulsat32)
-        && !visible_syms.contains_key("__aun_umulsat32")
+        && !available_runtime_helpers.contains("__aun_umulsat32")
     {
         runtime::emit_umulsat32_helper(&mut asm);
     }
-    if runtime_needs.smulsat32 && !visible_syms.contains_key("__aun_smulsat32") {
+    if runtime_needs.smulsat32 && !available_runtime_helpers.contains("__aun_smulsat32") {
         runtime::emit_smulsat32_helper(&mut asm);
     }
-    if runtime_needs.udiv32_8 && !visible_syms.contains_key("__aun_udivrem32_8") {
+    if runtime_needs.udiv32_8 && !available_runtime_helpers.contains("__aun_udivrem32_8") {
         runtime::emit_udiv32_8_helper(&mut asm);
     }
-    if (runtime_needs.udiv32 || runtime_needs.sdiv32) && !visible_syms.contains_key("__aun_udiv32")
+    if (runtime_needs.udiv32 || runtime_needs.sdiv32)
+        && !available_runtime_helpers.contains("__aun_udiv32")
     {
         runtime::emit_udiv32_helper(&mut asm);
     }
-    if runtime_needs.sdiv32 && !visible_syms.contains_key("__aun_sdiv32") {
+    if runtime_needs.sdiv32 && !available_runtime_helpers.contains("__aun_sdiv32") {
         runtime::emit_sdiv32_helper(&mut asm);
     }
-    if (runtime_needs.udiv16 || runtime_needs.sdiv16) && !visible_syms.contains_key("__aun_udiv16")
+    if (runtime_needs.udiv16 || runtime_needs.sdiv16)
+        && !available_runtime_helpers.contains("__aun_udiv16")
     {
         runtime::emit_udiv16_helper(&mut asm);
     }
-    if runtime_needs.sdiv16 && !visible_syms.contains_key("__aun_sdiv16") {
+    if runtime_needs.sdiv16 && !available_runtime_helpers.contains("__aun_sdiv16") {
         runtime::emit_sdiv16_helper(&mut asm);
     }
-    if (runtime_needs.udiv8 || runtime_needs.sdiv8) && !visible_syms.contains_key("__aun_udiv8") {
+    if (runtime_needs.udiv8 || runtime_needs.sdiv8)
+        && !available_runtime_helpers.contains("__aun_udiv8")
+    {
         runtime::emit_udiv8_helper(&mut asm);
     }
-    if runtime_needs.sdiv8 && !visible_syms.contains_key("__aun_sdiv8") {
+    if runtime_needs.sdiv8 && !available_runtime_helpers.contains("__aun_sdiv8") {
         runtime::emit_sdiv8_helper(&mut asm);
     }
-    if runtime_needs.panic_stub && !visible_syms.contains_key("__aun_panic") {
+    if runtime_needs.panic_stub && !available_runtime_helpers.contains("__aun_panic") {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_panic".to_string()))
             .unwrap();

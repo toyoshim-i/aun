@@ -31,26 +31,62 @@ fn dead_reg_mask_bit(reg: &str) -> u8 {
     }
 }
 
+fn extract_label_name(line: &str) -> Option<&str> {
+    let code = line.split(';').next().unwrap_or(line).trim();
+    let lbl = code.strip_suffix(':')?;
+    if !lbl.is_empty() && !lbl.contains(char::is_whitespace) && !lbl.starts_with('.') {
+        Some(lbl)
+    } else {
+        None
+    }
+}
+
+fn extract_call_target(line: &str) -> Option<&str> {
+    let code = line.split(';').next().unwrap_or(line).trim();
+    let (mn, rest) = code.split_once(' ')?;
+    if mn != "call" {
+        return None;
+    }
+    let op = rest.trim();
+    if op.is_empty() || op.contains(',') {
+        return None;
+    }
+    Some(op)
+}
+
 pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<String, u8>> {
     let raw: Vec<String> = LirLine::into_legacy_lines(lines.to_vec());
+    let view = aun_ir::lir_opt::IndexedView::build(
+        &raw,
+        |l| extract_label_name(l),
+        |l| extract_call_target(l),
+    );
     let mut map: HashMap<String, u8> = HashMap::new();
     for (idx, line) in raw.iter().enumerate() {
-        let code = line.split(';').next().unwrap_or(line).trim();
-        if let Some(lbl) = code.strip_suffix(':')
-            && !lbl.is_empty()
-            && !lbl.contains(char::is_whitespace)
-            && !lbl.starts_with('.')
-        {
-            let mut mask = 0u8;
-            for reg in ["a", "b", "c", "d", "e", "h", "l"] {
-                let mut visited = std::collections::HashSet::new();
-                if is_reg8_dead_forward_rec(&raw, idx + 1, reg, 1, &mut visited, true, true) {
-                    mask |= dead_reg_mask_bit(reg);
-                }
+        let Some(lbl) = extract_label_name(line) else {
+            continue;
+        };
+        if !view.called_targets.contains(lbl) {
+            continue;
+        }
+        let mut mask = 0u8;
+        for reg in ["a", "b", "c", "d", "e", "h", "l"] {
+            let mut visited = std::collections::HashSet::new();
+            if is_reg8_dead_forward_rec(
+                &raw,
+                Some(&view.labels),
+                idx + 1,
+                reg,
+                1,
+                &mut visited,
+                true,
+                true,
+            ) {
+                mask |= dead_reg_mask_bit(reg);
             }
-            if mask != 0 {
-                map.insert(lbl.to_string(), mask);
-            }
+        }
+        if mask != 0 {
+            map.insert(lbl.to_string(), mask);
         }
     }
     Arc::new(map)
@@ -312,14 +348,42 @@ fn pair_for_reg(r: &str) -> &'static str {
 /// definitely overwritten before any read starting at `start_idx`.
 pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, true, false)
+    if lines.len() > 64 {
+        let idx = aun_ir::lir_opt::LabelIndex::build(lines, |l| extract_label_name(l));
+        is_reg8_dead_forward_rec(
+            lines,
+            Some(&idx),
+            start_idx,
+            reg,
+            0,
+            &mut visited,
+            true,
+            false,
+        )
+    } else {
+        is_reg8_dead_forward_rec(lines, None, start_idx, reg, 0, &mut visited, true, false)
+    }
 }
 
 /// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
 /// elimination in functions with IPRA or inline-asm blocks).
 fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, false, false)
+    if lines.len() > 64 {
+        let idx = aun_ir::lir_opt::LabelIndex::build(lines, |l| extract_label_name(l));
+        is_reg8_dead_forward_rec(
+            lines,
+            Some(&idx),
+            start_idx,
+            reg,
+            0,
+            &mut visited,
+            false,
+            false,
+        )
+    } else {
+        is_reg8_dead_forward_rec(lines, None, start_idx, reg, 0, &mut visited, false, false)
+    }
 }
 
 fn reg8_bit(reg: &str) -> Option<crate::lir::RegSet> {
@@ -448,8 +512,10 @@ fn match_caller_save_pair_span(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_reg8_dead_forward_rec(
     lines: &[String],
+    label_index: Option<&aun_ir::lir_opt::LabelIndex<'_>>,
     start_idx: usize,
     reg: &str,
     callee_depth: u8,
@@ -457,6 +523,12 @@ fn is_reg8_dead_forward_rec(
     allow_unannotated_bc_ret: bool,
     in_callee: bool,
 ) -> bool {
+    let lookup_label = |tgt: &str| -> Option<usize> {
+        match label_index {
+            Some(idx) => idx.get(tgt),
+            None => find_label_idx(lines, tgt),
+        }
+    };
     if callee_depth > 4 {
         return false;
     }
@@ -620,14 +692,14 @@ fn is_reg8_dead_forward_rec(
                     }
                     continue 'work;
                 }
-                if let Some(ti) = find_label_idx(lines, tgt) {
+                if let Some(ti) = lookup_label(tgt) {
                     j = ti + 1;
                     continue;
                 }
                 return false;
             }
             if let Some((_, _, tgt)) = parse_cond_jump(t) {
-                let Some(ti) = find_label_idx(lines, tgt) else {
+                let Some(ti) = lookup_label(tgt) else {
                     return false;
                 };
                 work.push(ti + 1);
@@ -637,7 +709,7 @@ fn is_reg8_dead_forward_rec(
             if let Some((mn, rest)) = t.split_once(' ') {
                 let op = rest.trim();
                 if mn == "djnz" && reg != "b" {
-                    let Some(ti) = find_label_idx(lines, op) else {
+                    let Some(ti) = lookup_label(op) else {
                         return false;
                     };
                     work.push(ti + 1);
@@ -666,10 +738,11 @@ fn is_reg8_dead_forward_rec(
                         // Callee does not read `reg`. Whether it clobbers or preserves `reg` (IPRA),
                         // `reg` is dead here if either the local callee overwrites it or it is dead
                         // after the call (#395).
-                        if find_label_idx(lines, op).is_some_and(|ti| {
+                        if lookup_label(op).is_some_and(|ti| {
                             let mut callee_visited = std::collections::HashSet::new();
                             is_reg8_dead_forward_rec(
                                 lines,
+                                label_index,
                                 ti + 1,
                                 reg,
                                 callee_depth + 1,
@@ -706,10 +779,11 @@ fn is_reg8_dead_forward_rec(
                                 .is_some_and(|mask| (mask & bit) != 0)
                         });
                     if dead_in_summary
-                        || find_label_idx(lines, op).is_some_and(|ti| {
+                        || lookup_label(op).is_some_and(|ti| {
                             let mut callee_visited = std::collections::HashSet::new();
                             is_reg8_dead_forward_rec(
                                 lines,
+                                label_index,
                                 ti + 1,
                                 reg,
                                 callee_depth + 1,

@@ -5,14 +5,49 @@
 //! outlined, and assembled in parallel across worker threads while preserving
 //! bit-for-bit deterministic output in canonical blob index order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+fn collect_runtime_helpers(syms: &HashMap<String, u16>) -> BTreeSet<String> {
+    syms.keys()
+        .filter(|k| k.starts_with("__aun_"))
+        .cloned()
+        .collect()
+}
+
+fn synth_extra_flags(
+    available_runtime_helpers: &BTreeSet<String>,
+    reuse_dispatch: bool,
+    size_mode: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h ^= u64::from(reuse_dispatch) | (u64::from(size_mode) << 1);
+    h = h.wrapping_mul(0x100000001b3);
+    for name in available_runtime_helpers {
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+use aun_ir::blob_synth::{BlobContentKey, BlobSynthCache, partition_hsm_depth_waves};
 use aun_ir::{IrFunction, IrProgram};
 
 use crate::{
     CompileOptions, ExternalAsm, analysis, asm, codegen, jumptable, lir, outliner, overlay,
     peephole, superopt, uchiguri,
 };
+
+/// Address-independent synthesized LIR for a single overlay blob, cached across
+/// size probes (`probe_blob`) and final emission (`overlay_blob`).
+pub(crate) struct SynthesizedOverlayBlob {
+    pub items: Vec<lir::LirItem>,
+    pub external_text: String,
+    pub blob_local_defs: HashSet<String>,
+}
 
 /// Read-only compilation environment shared across parallel overlay blob workers.
 pub(crate) struct OverlayCompileEnv<'a> {
@@ -27,6 +62,7 @@ pub(crate) struct OverlayCompileEnv<'a> {
     pub external_asms: &'a [ExternalAsm],
     pub implicit_global_externs: &'a HashSet<String>,
     pub remat_info: &'a analysis::RematProgramInfo,
+    pub synth_cache: &'a BlobSynthCache<SynthesizedOverlayBlob>,
 }
 
 /// Output of compiling and assembling a single overlay blob.
@@ -74,30 +110,70 @@ pub(crate) fn overlay_protected_smc_syms(
     protected
 }
 
-/// Compiles, optimizes, outlines, and assembles a single overlay blob at `origin`.
+/// Pre-synthesizes a set of overlay blobs in parallel into `env.synth_cache` (Stage 1 only,
+/// address-independent), so subsequent `probe_blob` and final `overlay_blob` passes hit the
+/// cache and only run lightweight Stage 2 assembly.
+pub(crate) fn prewarm_overlay_blobs(
+    env: &OverlayCompileEnv<'_>,
+    plan: &overlay::OverlayPlan,
+    blob_indices: &[usize],
+    res_syms: &HashMap<String, u16>,
+    effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
+) -> Result<(), String> {
+    if blob_indices.len() <= 1 {
+        return Ok(());
+    }
+    let _t = aun_ir::timings::phase_detail("z80::prewarm_blobs", || {
+        format!("{} blobs", blob_indices.len())
+    });
+    let available_runtime_helpers = collect_runtime_helpers(res_syms);
+    let reuse_dispatch = res_syms.contains_key("__aun_jtbl_dispatch");
+    let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
+    let extra_flags = synth_extra_flags(&available_runtime_helpers, reuse_dispatch, size_mode);
+    let results: Vec<Result<(), String>> =
+        aun_ir::parallel::par_map_indexed(blob_indices, |_, &bi| {
+            let blob = &plan.blobs[bi];
+            let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
+            let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
+            env.synth_cache.get_or_synthesize(key, |_| {
+                synthesize_overlay_blob_stage1(
+                    env,
+                    plan,
+                    blob,
+                    is_primary_blob,
+                    &available_runtime_helpers,
+                    reuse_dispatch,
+                    size_mode,
+                    effective_fn_alias,
+                )
+            })?;
+            Ok(())
+        });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_overlay_blob(
+fn synthesize_overlay_blob_stage1(
     env: &OverlayCompileEnv<'_>,
     plan: &overlay::OverlayPlan,
     blob: &overlay::LoadOpSpec,
-    origin: u16,
-    visible_syms: &HashMap<String, u16>,
+    is_primary_blob: bool,
+    available_runtime_helpers: &BTreeSet<String>,
+    reuse_dispatch: bool,
+    size_mode: bool,
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
-    timing_phase: &'static str,
-    build_listing: bool,
-) -> Result<CompiledOverlayBlob, String> {
-    let _t_ovl = aun_ir::timings::phase_detail(timing_phase, || {
-        format!("blob#{} {}", blob.blob_id, blob.space_name)
-    });
-    let raw_ovl = codegen::emit_overlay_blob_z80_lir(
+) -> Result<SynthesizedOverlayBlob, String> {
+    let raw_ovl = codegen::emit_overlay_blob_body_z80_lir(
         env.program,
         env.analysis,
         env.layout,
         env.opts.clone(),
         plan,
         blob,
-        origin,
-        visible_syms,
+        available_runtime_helpers,
     )?;
     let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
         raw_ovl,
@@ -105,7 +181,7 @@ pub(crate) fn compile_overlay_blob(
         env.fn_sb_ranges,
         env.no_bc_fns,
         Some(env.remat_info),
-        env.program.opt_goal == aun_ir::OptGoal::Size,
+        size_mode,
     );
     let ovl_protected =
         overlay_protected_smc_syms(env.program, blob.machine_id, blob.state_id, &ovl_opt_asm);
@@ -115,7 +191,6 @@ pub(crate) fn compile_overlay_blob(
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
     let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
     let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
-    let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
     jumptable::compress_jump_tables_with_annots(
         env.program,
         &mut ovl_lir_items,
@@ -144,7 +219,7 @@ pub(crate) fn compile_overlay_blob(
             ovl_fn_aliases.insert(analysis::z80_sym(&f.name), alias);
         }
     }
-    let ovl_aliased_items = if ovl_fn_aliases.is_empty() {
+    let items = if ovl_fn_aliases.is_empty() {
         ovl_lir_items
     } else {
         let mut out = Vec::with_capacity(ovl_lir_items.len() + ovl_fn_aliases.len());
@@ -159,12 +234,108 @@ pub(crate) fn compile_overlay_blob(
         out
     };
 
-    let mut ovl_input = asm::AssemblyInput::new();
-    ovl_input.push_items(&ovl_aliased_items);
+    let mut blob_local_defs: HashSet<String> = HashSet::new();
+    for &fid in &blob.fn_ids {
+        blob_local_defs.insert(analysis::z80_sym(&env.program.functions[fid].name));
+    }
+    if is_primary_blob {
+        for (&eid, body) in &env.program.naked_bodies {
+            let ef = &env.program.externs[eid as usize];
+            if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
+                let sym = body
+                    .export_name
+                    .clone()
+                    .unwrap_or_else(|| analysis::z80_sym(&ef.name));
+                blob_local_defs.insert(sym);
+            }
+        }
+    }
+    for &gid in &blob.rom_global_ids {
+        blob_local_defs.insert(env.program.globals[gid].name.clone());
+    }
+
     let mut external_text = String::new();
     codegen::append_overlay_naked_asms(&mut external_text, env.program, plan, blob);
     codegen::append_overlay_external_asms(&mut external_text, blob, env.external_asms);
-    ovl_input.push_external_text(&external_text);
+
+    Ok(SynthesizedOverlayBlob {
+        items,
+        external_text,
+        blob_local_defs,
+    })
+}
+
+/// Compiles, optimizes, outlines, and assembles a single overlay blob at `origin`.
+///
+/// Address-independent LIR synthesis (codegen -> peephole -> jumptable -> outliner ->
+/// superopt -> JP->JR relaxation) is cached in `env.synth_cache` keyed by [`BlobContentKey`]
+/// so unchanged blobs probed during multi-space spill refinement are never re-peepholed
+/// during final emission.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_overlay_blob(
+    env: &OverlayCompileEnv<'_>,
+    plan: &overlay::OverlayPlan,
+    blob: &overlay::LoadOpSpec,
+    origin: u16,
+    visible_syms: &HashMap<String, u16>,
+    effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
+    timing_phase: &'static str,
+    build_listing: bool,
+) -> Result<CompiledOverlayBlob, String> {
+    let _t_ovl = aun_ir::timings::phase_detail(timing_phase, || {
+        format!("blob#{} {}", blob.blob_id, blob.space_name)
+    });
+    let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
+    let available_runtime_helpers = collect_runtime_helpers(visible_syms);
+    let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
+    let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
+    let extra_flags = synth_extra_flags(&available_runtime_helpers, reuse_dispatch, size_mode);
+    let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
+
+    let synth = env.synth_cache.get_or_synthesize(key, |_| {
+        synthesize_overlay_blob_stage1(
+            env,
+            plan,
+            blob,
+            is_primary_blob,
+            &available_runtime_helpers,
+            reuse_dispatch,
+            size_mode,
+            effective_fn_alias,
+        )
+    })?;
+
+    // Stage 2: Lightweight address-dependent header + assembly at `origin`.
+    let global_names: HashSet<&str> = env
+        .layout
+        .global_entries
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
+    let mut sorted_syms: Vec<(&String, &u16)> = visible_syms
+        .iter()
+        .filter(|(k, _)| {
+            k.as_str() != "__aun_ram"
+                && !global_names.contains(k.as_str())
+                && !synth.lir.blob_local_defs.contains(k.as_str())
+        })
+        .collect();
+    sorted_syms.sort_by_key(|(k, _)| k.as_str());
+
+    let mut header_items: Vec<lir::LirItem> = Vec::with_capacity(2 + sorted_syms.len());
+    header_items.push(lir::LirItem::Comment(format!(
+        "; Overlay blob #{} ({}) in space `{}` linked at 0x{:04X}",
+        blob.blob_id, blob.state_name, blob.space_name, origin
+    )));
+    header_items.push(lir::LirItem::Org(origin));
+    for (name, &addr) in sorted_syms {
+        header_items.push(lir::LirItem::Equ(name.clone(), addr));
+    }
+
+    let mut ovl_input = asm::AssemblyInput::new();
+    ovl_input.push_items(&header_items);
+    ovl_input.push_items(&synth.lir.items);
+    ovl_input.push_external_text(&synth.lir.external_text);
     let asm_listing = if build_listing {
         ovl_input.listing().to_string()
     } else {
@@ -179,35 +350,13 @@ pub(crate) fn compile_overlay_blob(
     })
 }
 
-/// Partitions `0..plan.blobs.len()` into HSM ancestor-depth waves.
-///
-/// Each wave contains groups of blob indices keyed by `(machine_id, state_id)` in
-/// canonical order. Distinct groups within a wave belong to different states at the
-/// same HSM depth, so they have no ancestor/descendant dependencies and can compile
-/// in parallel; segments within a single multi-space state group run sequentially in
-/// ascending `bi` order so sibling segments observe earlier segment symbols.
+/// Partitions `0..plan.blobs.len()` into HSM ancestor-depth waves via the shared
+/// `aun_ir::blob_synth::partition_hsm_depth_waves` scheduler.
 pub(crate) fn partition_overlay_waves(
     program: &IrProgram,
     plan: &overlay::OverlayPlan,
 ) -> Vec<Vec<Vec<usize>>> {
-    type StateGroup = ((u32, u8), Vec<usize>);
-    let mut by_depth: BTreeMap<usize, Vec<StateGroup>> = BTreeMap::new();
-    for (bi, blob) in plan.blobs.iter().enumerate() {
-        let depth = program.machines[blob.machine_id as usize]
-            .ancestors(blob.state_id)
-            .len();
-        let state_key = (blob.machine_id, blob.state_id);
-        let groups = by_depth.entry(depth).or_default();
-        if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == state_key) {
-            indices.push(bi);
-        } else {
-            groups.push((state_key, vec![bi]));
-        }
-    }
-    by_depth
-        .into_values()
-        .map(|groups| groups.into_iter().map(|(_, indices)| indices).collect())
-        .collect()
+    partition_hsm_depth_waves(program, plan)
 }
 
 #[cfg(test)]

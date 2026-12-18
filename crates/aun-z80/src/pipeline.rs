@@ -1219,6 +1219,7 @@ fn link_overlays(
         };
 
         let remat_info = analysis.remat_info(program, layout);
+        let blob_synth_cache = aun_ir::blob_synth::BlobSynthCache::new();
         let ovl_compile_env = pipeline_overlay::OverlayCompileEnv {
             program,
             analysis,
@@ -1231,6 +1232,7 @@ fn link_overlays(
             external_asms,
             implicit_global_externs,
             remat_info: &remat_info,
+            synth_cache: &blob_synth_cache,
         };
 
         let probe_blob = |cur_plan: &overlay::OverlayPlan,
@@ -1327,6 +1329,18 @@ fn link_overlays(
                 }
                 keys
             };
+
+            let primary_bis: Vec<usize> = multi_states
+                .iter()
+                .map(|&(mid, sid)| cur_plan.blobs_for_state(mid, sid)[0])
+                .collect();
+            pipeline_overlay::prewarm_overlay_blobs(
+                &ovl_compile_env,
+                &cur_plan,
+                &primary_bis,
+                cur_res_syms,
+                &effective_fn_alias,
+            )?;
 
             for (mid, sid) in multi_states {
                 let state_blobs: Vec<usize> = cur_plan.blobs_for_state(mid, sid).to_vec();
@@ -2032,6 +2046,10 @@ fn link_overlays(
             res_end = new_res_end;
             iter += 1;
         }
+        let (cache_hits, cache_misses) = blob_synth_cache.stats();
+        aun_ir::timings::note(|| {
+            format!("z80::blob_synth_cache hits={cache_hits} misses={cache_misses}")
+        });
     }
 
     Ok(OverlayLinkResult {

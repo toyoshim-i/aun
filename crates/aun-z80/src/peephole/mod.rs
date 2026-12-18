@@ -231,12 +231,8 @@ fn optimize_lines(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
 ) -> Vec<LirLine> {
-    let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
-        format!("{} lines, {} fns", lines.len(), fn_private_ranges.len())
-    });
-
     // Partition into independent per-function chunks so each function converges in its own
-    // fixed-point loop and runs in parallel across worker threads.
+    // fixed-point loop and runs in parallel via `aun_ir::lir_opt::run_parallel_fn_peephole`.
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let raw_spans = index_copy::collect_fn_spans(&lines, &kinds);
     let mut merged_spans: Vec<(usize, usize, bool, Option<&str>)> =
@@ -279,6 +275,9 @@ fn optimize_lines(
 
     let code_chunk_count = merged_spans.iter().filter(|c| c.2).count();
     if code_chunk_count <= 1 {
+        let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
+            format!("{} lines, {} fns", lines.len(), code_chunk_count)
+        });
         let mut out = optimize_chunk(
             lines.into(),
             fn_private_ranges,
@@ -314,7 +313,7 @@ fn optimize_lines(
 
     let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
 
-    let mut owned_chunks: Vec<(Vec<LirLine>, bool)> = Vec::with_capacity(merged_spans.len());
+    let mut units: Vec<aun_ir::lir_opt::FnUnit<LirLine>> = Vec::with_capacity(merged_spans.len());
     let mut cursor = 0usize;
     let mut iter_lines = lines.into_iter();
     for (s, e, has_code, _) in merged_spans {
@@ -322,50 +321,44 @@ fn optimize_lines(
         let len = e - s;
         let chunk: Vec<LirLine> = iter_lines.by_ref().take(len).collect();
         cursor = e;
-        owned_chunks.push((chunk, has_code));
+        if has_code {
+            units.push(aun_ir::lir_opt::FnUnit::code(chunk));
+        } else {
+            units.push(aun_ir::lir_opt::FnUnit::non_code(chunk));
+        }
     }
 
-    let optimized_chunks =
-        aun_ir::parallel::par_map_into(owned_chunks, |_, (mut chunk, has_code)| {
-            if !has_code {
-                return chunk;
-            }
-            let prepended_equ = if let Some(ref eq) = uchiguri_equ
-                && detect_uchiguri_base(&chunk).is_none()
-            {
-                chunk.insert(0, eq.clone());
-                true
-            } else {
-                false
-            };
-            let mut out = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
-                optimize_chunk(
-                    chunk.into(),
-                    fn_private_ranges,
-                    fn_sb_ranges,
-                    no_bc_fns,
-                    remat_info,
-                    size_mode,
-                    Some(&multi_fn_ram_syms),
-                )
-            });
-            if prepended_equ
-                && out.first().is_some_and(
-                    |l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"),
-                )
-            {
-                out.remove(0);
-            }
-            out
+    let mut out = aun_ir::lir_opt::run_parallel_fn_peephole("z80::peephole", units, |mut chunk| {
+        let prepended_equ = if let Some(ref eq) = uchiguri_equ
+            && detect_uchiguri_base(&chunk).is_none()
+        {
+            chunk.insert(0, eq.clone());
+            true
+        } else {
+            false
+        };
+        let mut opt = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
+            optimize_chunk(
+                chunk.into(),
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                remat_info,
+                size_mode,
+                Some(&multi_fn_ram_syms),
+            )
         });
-
-    let total_len: usize = optimized_chunks.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(total_len);
-    for mut chunk in optimized_chunks {
-        for line in &mut chunk {
-            line.strip_asm_begin_annotations();
+        if prepended_equ
+            && opt
+                .first()
+                .is_some_and(|l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"))
+        {
+            opt.remove(0);
         }
-        out.append(&mut chunk);
+        opt
+    });
+    for line in &mut out {
+        line.strip_asm_begin_annotations();
     }
     out
 }
