@@ -1,5 +1,5 @@
 mod call;
-mod control;
+pub(super) mod control;
 mod method_call;
 mod struct_init;
 

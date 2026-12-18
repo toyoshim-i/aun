@@ -132,16 +132,27 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 self.cur_bb = then_bb;
-                let then_val = self.lower_block(then_block, expected);
+                let mut then_val = self.lower_block(then_block, expected);
                 let then_end_bb = self.cur_bb;
                 let then_falls_through = !self.is_terminated();
+                if then_falls_through
+                    && let Some(exp) = expected
+                    && let Some((v, t)) = then_val.clone()
+                    && let Some(coerced) = self.coerce_value(v, t, exp, then_block.span)
+                {
+                    then_val = Some(coerced);
+                }
                 let then_range = then_val.as_ref().and_then(|(v, t)| self.val_range(*v, t));
                 self.narrowed_locals = saved_narrow.clone();
 
-                let res_ty = then_val
-                    .as_ref()
-                    .map(|(_, t)| t.clone())
-                    .unwrap_or(IrType::Unit);
+                let res_ty = if then_falls_through {
+                    then_val
+                        .as_ref()
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or(IrType::Unit)
+                } else {
+                    expected.cloned().unwrap_or(IrType::Unit)
+                };
                 let res_slot = if res_ty != IrType::Unit && else_branch.is_some() {
                     Some(self.alloc_local("__if_tmp".into(), res_ty.clone(), true))
                 } else {
@@ -171,9 +182,20 @@ impl<'a> FnLowerer<'a> {
                     self.narrowed_locals.insert(slot, refined);
                 }
                 self.cur_bb = else_bb;
-                let else_val = else_branch
+                let mut else_val = else_branch
                     .as_ref()
                     .and_then(|eb| self.lower_expr(eb, Some(&res_ty)));
+                if !self.is_terminated()
+                    && let Some((v, t)) = else_val.clone()
+                    && let Some(coerced) = self.coerce_value(
+                        v,
+                        t,
+                        &res_ty,
+                        else_branch.as_ref().map_or(expr.span, |e| e.span),
+                    )
+                {
+                    else_val = Some(coerced);
+                }
                 let else_range = else_val.as_ref().and_then(|(v, t)| self.val_range(*v, t));
                 self.narrowed_locals = saved_narrow;
                 if let Some((_, ty)) = &else_val
@@ -182,7 +204,11 @@ impl<'a> FnLowerer<'a> {
                     && *ty != IrType::Never
                 {
                     self.checker.error(
-                        format!("if branches have incompatible types: `{res_ty:?}` vs `{ty:?}`"),
+                        format!(
+                            "if branches have incompatible types: `{}` vs `{}`",
+                            fmt_ir_type(&res_ty),
+                            fmt_ir_type(ty)
+                        ),
                         expr.span,
                     );
                 }
@@ -873,5 +899,45 @@ impl<'a> FnLowerer<'a> {
             }
             _ => unreachable!("unexpected expr kind in lower_control_expr"),
         }
+    }
+}
+
+pub(in crate::check) fn fmt_ir_type(ty: &IrType) -> String {
+    match ty {
+        IrType::Int(it) => format!("{it:?}").to_ascii_lowercase(),
+        IrType::Bool => "bool".to_string(),
+        IrType::Unit => "()".to_string(),
+        IrType::Never => "!".to_string(),
+        IrType::Array { elem, len } => format!("[{}; {len}]", fmt_ir_type(elem)),
+        IrType::Ref {
+            mutable: true,
+            inner,
+        } => format!("&mut {}", fmt_ir_type(inner)),
+        IrType::Ref {
+            mutable: false,
+            inner,
+        } => format!("&{}", fmt_ir_type(inner)),
+        IrType::VolatileRef {
+            mutable: true,
+            inner,
+        } => {
+            format!("&volatile mut {}", fmt_ir_type(inner))
+        }
+        IrType::VolatileRef {
+            mutable: false,
+            inner,
+        } => {
+            format!("&volatile {}", fmt_ir_type(inner))
+        }
+        IrType::Slice {
+            mutable: true,
+            elem,
+        } => format!("&mut [{}]", fmt_ir_type(elem)),
+        IrType::Slice {
+            mutable: false,
+            elem,
+        } => format!("&[{}]", fmt_ir_type(elem)),
+        IrType::ConstSlice(elem) => format!("&const [{}]", fmt_ir_type(elem)),
+        other => format!("{other:?}"),
     }
 }

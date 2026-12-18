@@ -388,8 +388,14 @@ impl FnLowerer<'_> {
                 self.match_views.insert(slot, (mid, sid));
                 self.match_ctx = Some((mid, sid, slot, mutable));
             }
-            let arm_value = self.lower_expr(arm, result_ty.as_ref());
+            let mut arm_value = self.lower_expr(arm, result_ty.as_ref());
             if !self.is_terminated() {
+                if let Some(exp) = &result_ty
+                    && let Some((v, t)) = arm_value.clone()
+                    && let Some(coerced) = self.coerce_value(v, t, exp, arm.span)
+                {
+                    arm_value = Some(coerced);
+                }
                 let actual = arm_value
                     .as_ref()
                     .map(|(_, t)| t.clone())
@@ -397,7 +403,11 @@ impl FnLowerer<'_> {
                 if let Some(expected) = &result_ty {
                     if expected != &actual {
                         self.checker.error(
-                            format!("match arm type mismatch: `{actual:?}` vs `{expected:?}`"),
+                            format!(
+                                "match arm type mismatch: `{}` vs `{}`",
+                                crate::check::expr::control::fmt_ir_type(&actual),
+                                crate::check::expr::control::fmt_ir_type(expected)
+                            ),
                             arm.span,
                         );
                     }

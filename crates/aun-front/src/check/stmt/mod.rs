@@ -987,10 +987,16 @@ impl<'a> FnLowerer<'a> {
                     };
                     let rhs_res = self.lower_expr(value, Some(&v.ty));
                     self.expected_range = prev_exp_range;
-                    let Some((rhs_val, rhs_ty)) = rhs_res else {
+                    let Some((raw_rhs, rhs_ty)) = rhs_res else {
                         return;
                     };
-                    if rhs_ty != v.ty && rhs_ty != IrType::Never {
+                    let rhs_val = if rhs_ty == IrType::Never {
+                        raw_rhs
+                    } else if let Some((cval, _)) =
+                        self.coerce_value(raw_rhs, rhs_ty.clone(), &v.ty, *span)
+                    {
+                        cval
+                    } else {
                         self.checker.error(
                             format!(
                                 "type mismatch in assignment: expected `{:?}`, found `{rhs_ty:?}`",
@@ -999,7 +1005,7 @@ impl<'a> FnLowerer<'a> {
                             *span,
                         );
                         return;
-                    }
+                    };
                     let final_val = if *op == AssignOp::Assign {
                         rhs_val
                     } else {

@@ -379,3 +379,47 @@ fn issue703_private_struct_array_bits_enum_drops_invalid_enum_trap() {
     });
     assert!(!traps, "step kept InvalidEnum trap:\n{f:#?}");
 }
+
+#[test]
+fn issue739_if_and_match_arms_coerce_array_refs_to_expected_slice() {
+    let src = r#"
+        const A: [u8; 16] = [1u8; 16];
+        const B: [u8; 4] = [2u8; 4];
+        const C: [u8; 8] = [3u8; 8];
+        static mut CUR: &const [u8] = &A;
+
+        pub fn main() {
+            CUR = if io_in(1u8) == 0u8 { &A } else { &B };
+            let s: &const [u8] = if io_in(2u8) == 0u8 { &A } else { &B };
+            let m: &const [u8] = match io_in(3u8) {
+                0u8 => &A,
+                1u8 => &B,
+                _ => &C,
+            };
+            io_out(4u8, s[0u16] +% m[0u16] +% CUR[0u16]);
+        }
+    "#;
+    let p = crate::compile_str(0, src)
+        .expect("issue #739: if/match array refs must coerce to &const [u8]");
+    aun_ir::verify::verify_program(&p).expect("issue #739 IR must verify");
+
+    // Without an expected slice type, incompatible array-ref lengths still error with readable syntax.
+    let bad = r#"
+        const A: [u8; 16] = [0u8; 16];
+        const B: [u8; 4] = [0u8; 4];
+        pub fn main() {
+            let x = if io_in(1u8) == 0u8 { &A } else { &B };
+            io_out(2u8, x[0u16]);
+        }
+    "#;
+    let err = crate::compile_str(0, bad).unwrap_err();
+    let msg = err
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        msg.contains("&[u8; 16]") && msg.contains("&[u8; 4]"),
+        "expected readable type formatting in error, got: {msg}"
+    );
+}
