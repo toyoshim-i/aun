@@ -1845,13 +1845,27 @@ pub fn align_hot_loop_headers(
             if let Some(&(lbl_idx, true)) = label_info.get(target)
                 && lbl_idx < idx
             {
-                // Verify the first statement after `lbl_idx` is executable code, not data.
-                let is_code = lines[lbl_idx + 1..]
+                // #746: Only emit `.balign 4` when the first executable instruction at the
+                // header is 32-bit (4 bytes). A 16-bit Thumb instruction at `mod 4 == 2` has
+                // zero fetch penalty on Cortex-M33, so padding it with a `nop` only adds
+                // fall-through latency.
+                let first_stmt = lines[lbl_idx + 1..]
                     .iter()
                     .map(|l| strip_comment(l).trim())
-                    .find(|l| !l.is_empty() && !l.ends_with(':'))
-                    .is_some_and(|l| !l.starts_with('.'));
-                if is_code {
+                    .find(|l| !l.is_empty() && !l.ends_with(':'));
+                let is_32bit_code = first_stmt.is_some_and(|stmt| {
+                    if stmt.starts_with('.') {
+                        return false;
+                    }
+                    let mut p = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+                    let m = p.next().unwrap_or("");
+                    let t = p.next().unwrap_or("").trim();
+                    let ops = split_operands(t);
+                    let empty_syms = HashMap::new();
+                    encode_inst(m, &ops, 0, &empty_syms, false, false)
+                        .is_ok_and(|bytes| bytes.len() >= 4)
+                });
+                if is_32bit_code {
                     // #744: If duplicate alias labels share this PC (e.g. `__bb1:` followed by
                     // `__bb2:`), hoist `.balign 4` before the FIRST label in the contiguous run
                     // so no NOP splits the alias labels and every alias is 4-byte aligned.
@@ -1869,7 +1883,43 @@ pub fn align_hot_loop_headers(
                             break;
                         }
                     }
-                    hot_headers.insert(align_idx);
+                    // #746: Never insert a `.balign 4` `nop` on a loop-exit fallthrough
+                    // immediately following a backward conditional branch (e.g. a tight
+                    // spin-loop exit like `bne wait_m2` falling through into bus handling).
+                    let is_loop_exit_fallthrough = (0..align_idx)
+                        .rev()
+                        .find_map(|pidx| {
+                            let s = strip_comment(lines[pidx]).trim();
+                            if s.is_empty() || s.ends_with(':') || s.starts_with('.') {
+                                None
+                            } else {
+                                Some((pidx, s))
+                            }
+                        })
+                        .is_some_and(|(pidx, prev_stmt)| {
+                            let mut pp = prev_stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+                            let pm = pp.next().unwrap_or("").to_ascii_lowercase();
+                            let pt = pp.next().unwrap_or("").trim();
+                            let pbase = pm
+                                .strip_suffix(".n")
+                                .or_else(|| pm.strip_suffix(".w"))
+                                .unwrap_or(&pm);
+                            if pbase == "b" {
+                                return false;
+                            }
+                            let Some(prev_is_cbz) = is_thumb_branch_mnemonic(&pm) else {
+                                return false;
+                            };
+                            let ptgt = if prev_is_cbz {
+                                pt.rsplit(',').next().unwrap_or("").trim()
+                            } else {
+                                pt
+                            };
+                            label_info.get(ptgt).is_some_and(|&(t_idx, _)| t_idx < pidx)
+                        });
+                    if !is_loop_exit_fallthrough {
+                        hot_headers.insert(align_idx);
+                    }
                 }
             }
         }
@@ -2003,14 +2053,14 @@ mod tests {
 hot_fn:
     movs r0, #0
 hot_fn__bb1:
-    adds r0, r0, #1
+    add.w r0, r0, #1
     cmp r0, #10
     bne hot_fn__bb1
     bx lr
 size_fn:
     movs r0, #0
 size_fn__bb1:
-    adds r0, r0, #1
+    add.w r0, r0, #1
     cmp r0, #10
     bne size_fn__bb1
     bx lr
@@ -2056,7 +2106,7 @@ __core__osc_fm_w_87:
     movs r0, #0
 __core__osc_fm_w_87__bb1:
 __core__osc_fm_w_87__bb2:
-    adds r0, r0, #1
+    add.w r0, r0, #1
     cmp r0, #16
     bne __core__osc_fm_w_87__bb2
     bx lr
@@ -2064,14 +2114,14 @@ __rp2350b_sdm__modulate_ch_u16_153:
     movs r0, #0
 __rp2350b_sdm__modulate_ch_u16_153__bb5:
 __rp2350b_sdm__modulate_ch_u16_153__bb6:
-    adds r0, r0, #1
+    add.w r0, r0, #1
     cmp r0, #8
     bne __rp2350b_sdm__modulate_ch_u16_153__bb5
     bx lr
 __core__cold_helper_99:
     movs r0, #0
 __core__cold_helper_99__bb1:
-    adds r0, r0, #1
+    add.w r0, r0, #1
     cmp r0, #4
     bne __core__cold_helper_99__bb1
     bx lr
@@ -2118,6 +2168,61 @@ __core__cold_helper_99__bb1:
         assert_eq!(
             out.symbols["__core__osc_fm_w_87__bb1"],
             out.symbols["__core__osc_fm_w_87__bb2"]
+        );
+    }
+
+    #[test]
+    fn issue746_skips_balign4_for_16bit_headers_and_loop_exit_fallthroughs() {
+        let src = r#".org 0x200818c0
+__rp2350b_fc_bus__core1_bus_loop_202:
+    movs r0, #0
+__rp2350b_fc_bus__core1_bus_loop_202__bb1:
+    ldr.w r12, [r4]
+    tst.w r12, #256
+    bne __rp2350b_fc_bus__core1_bus_loop_202__bb1
+__rp2350b_fc_bus__core1_bus_loop_202__bb2:
+    ldr r6, [r4, #28]
+    str r3, [r4, #16]
+__rp2350b_fc_bus__core1_bus_loop_202__bb3:
+    cmp r5, #0
+    bne __rp2350b_fc_bus__core1_bus_loop_202__bb3
+    b __rp2350b_fc_bus__core1_bus_loop_202__bb2
+__rp2350b_fc_bus__core1_bus_loop_202__bb4:
+    ldr.w r12, [r4]
+    tst.w r12, #256
+    bne __rp2350b_fc_bus__core1_bus_loop_202__bb4
+__rp2350b_fc_bus__core1_bus_loop_202__bb5:
+    ldr.w r6, [r4, #28]
+    b __rp2350b_fc_bus__core1_bus_loop_202__bb5
+"#;
+        let speed_fns: std::collections::HashSet<String> =
+            ["__rp2350b_fc_bus__core1_bus_loop_202".to_string()]
+                .into_iter()
+                .collect();
+        let aligned = align_hot_loop_headers(src, &speed_fns, &speed_fns);
+        // 32-bit spin-loop header __bb1 IS aligned.
+        assert!(
+            aligned.contains("    .balign 4\n__rp2350b_fc_bus__core1_bus_loop_202__bb1:"),
+            "expected .balign 4 on 32-bit spin-loop header __bb1:\n{aligned}"
+        );
+        // 16-bit headers (__bb2 `ldr r6, [r4, #28]`, __bb3 `cmp r5, #0`) must NOT get .balign 4.
+        assert!(
+            !aligned.contains("    .balign 4\n__rp2350b_fc_bus__core1_bus_loop_202__bb2:"),
+            "must not emit .balign 4 before 16-bit header / loop-exit fallthrough __bb2:\n{aligned}"
+        );
+        assert!(
+            !aligned.contains("    .balign 4\n__rp2350b_fc_bus__core1_bus_loop_202__bb3:"),
+            "must not emit .balign 4 before 16-bit header __bb3:\n{aligned}"
+        );
+        // Even a 32-bit header (__bb5) immediately on a spin-loop exit fallthrough must NOT get .balign 4.
+        assert!(
+            !aligned.contains("    .balign 4\n__rp2350b_fc_bus__core1_bus_loop_202__bb5:"),
+            "must not emit .balign 4 on loop-exit fallthrough __bb5:\n{aligned}"
+        );
+        let out = assemble_arm(&aligned, 0x2008_18c0, 0x2008_FFFF, None, None).expect("asm");
+        assert_eq!(
+            out.symbols["__rp2350b_fc_bus__core1_bus_loop_202__bb1"] % 4,
+            0
         );
     }
 }
