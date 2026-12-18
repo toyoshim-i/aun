@@ -2214,7 +2214,7 @@ fn rp2350_e2e_issues333_to_339_arm_p1_wave() {
         }
 
         static mut ARR: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
-        static mut FSTAT: u32 = 0u32;
+        pub static mut FSTAT: u32 = 0u32;
         static mut OUT: [u32; 3] @ 0x20012800;
 
         #[inline(never)]

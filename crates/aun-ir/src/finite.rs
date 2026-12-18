@@ -1504,7 +1504,12 @@ fn param_values(
 }
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
-    let has_target = |f: &IrFunction| {
+    let has_branch = |f: &IrFunction| {
+        f.blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::Branch { .. }))
+    };
+    let has_enum_or_state = |f: &IrFunction| {
         f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
                 i,
@@ -1515,7 +1520,18 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
             )
         })
     };
-    if !p.functions.iter().any(has_target) {
+    let has_private_global_addr = |f: &IrFunction| {
+        config.prove_private_globals
+            && f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, IrInst::AddrGlobal { .. }))
+    };
+    if !p
+        .functions
+        .iter()
+        .any(|f| has_enum_or_state(f) || (has_branch(f) && has_private_global_addr(f)))
+    {
         return false;
     }
     let ssa_fns: Vec<IrFunction> = crate::parallel::par_map_indexed(&p.functions, |_, f| {
@@ -1541,6 +1557,18 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
         &ptr_params,
         &config.excluded_private_fns,
     );
+    let proven_global_ids: HashSet<u32> = globals
+        .keys()
+        .map(|&(g, _)| g)
+        .chain(bit_globals.keys().map(|&(g, _, _)| g))
+        .collect();
+    let has_target = |f: &IrFunction| {
+        has_enum_or_state(f)
+            || (has_branch(f)
+                && f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    matches!(i, IrInst::AddrGlobal { global, .. } if proven_global_ids.contains(global))
+                }))
+    };
     let empty_params: HashMap<u32, Set> = HashMap::new();
     let updated: Vec<Option<IrFunction>> =
         crate::parallel::par_map_indexed(&ssa_fns, |fi, ssa_f| {

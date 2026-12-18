@@ -1563,3 +1563,73 @@ pub fn main() {
         );
     }
 }
+
+/// Issue #754: a wildcard `_ => {}` arm on a private enum global must still trigger
+/// finite-value dead-arm pruning (identical to naming the remaining variant explicitly).
+#[test]
+fn issue754_wildcard_match_on_private_enum_global_prunes_dead_arms() {
+    let make_src = |noop_arm: &str| {
+        format!(
+            r#"
+enum PendingCmd : u8 {{ None, Stop, Play }}
+static mut S_BGM_CMD: PendingCmd = PendingCmd::None;
+static mut S_SE_CMD: PendingCmd = PendingCmd::None;
+static mut S_PENDING: bool = false;
+static mut OUT: [u8; 8] = [0u8; 8];
+
+#[inline(never)]
+fn heavy(k: u8) {{
+    for i in 0u8..8u8 {{
+        OUT[i] = OUT[i] +% k;
+        io_out(0x44u8, OUT[i]);
+    }}
+}}
+
+#[inline(never)]
+fn apply() {{
+    S_PENDING = false;
+    match S_BGM_CMD {{
+        PendingCmd::Stop => {{ S_BGM_CMD = PendingCmd::None; heavy(1u8); heavy(2u8); }}
+        PendingCmd::Play => {{ S_BGM_CMD = PendingCmd::None; heavy(3u8); heavy(4u8); heavy(5u8); }}
+        {noop_arm} => {{}}
+    }}
+    match S_SE_CMD {{
+        PendingCmd::Stop => {{ S_SE_CMD = PendingCmd::None; heavy(6u8); }}
+        PendingCmd::Play => {{ S_SE_CMD = PendingCmd::None; heavy(7u8); }}
+        {noop_arm} => {{}}
+    }}
+}}
+
+pub fn play_bgm() {{ S_BGM_CMD = PendingCmd::Play; S_PENDING = true; }}
+pub fn play_se() {{ S_SE_CMD = PendingCmd::Play; S_PENDING = true; }}
+
+#[export_name("_main")]
+pub fn main() {{
+    play_se();
+    loop {{ apply(); }}
+}}
+"#
+        )
+    };
+
+    let p_explicit = aun_front::compile_str(0, &make_src("PendingCmd::None")).unwrap();
+    let out_explicit =
+        aun_z80::compile_z80_with_options(&p_explicit, &[], CompileOptions::release()).unwrap();
+
+    let p_wild = aun_front::compile_str(0, &make_src("_")).unwrap();
+    let out_wild =
+        aun_z80::compile_z80_with_options(&p_wild, &[], CompileOptions::release()).unwrap();
+
+    assert_eq!(
+        out_wild.asm_listing.matches("call heavy").count(),
+        out_explicit.asm_listing.matches("call heavy").count(),
+        "issue #754: wildcard `_ => {{}}` must prune the same unreachable arms as explicit variant:\nwild:\n{}\nexplicit:\n{}",
+        out_wild.asm_listing,
+        out_explicit.asm_listing
+    );
+    assert_eq!(
+        out_wild.resident_bin.len(),
+        out_explicit.resident_bin.len(),
+        "issue #754: wildcard `_ => {{}}` binary size must match explicit variant"
+    );
+}
