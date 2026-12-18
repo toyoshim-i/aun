@@ -2341,3 +2341,111 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
     assert_eq!(cpu.a, 0, "issue #609 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn issue738_mdxnt_bits_enum_match_and_noreturn_panic_stack_depth() {
+    // 1. Mirrors mdxnt_drv.aun (#738): `#[bits]` enum inside a struct array with u16 fields,
+    //    nested `[u8; 4]` arrays, `#[isr_entry]`, constant-index `&mut S_CH[6]`, `if/else`
+    //    enum assignment, and a local `let ch: &Ch = &S_CH[idx];` binding.
+    let src = r#"
+        target pc88 : z80 {
+            space Rom @ 0x0000..0x7FFF;
+            space Ram @ 0xC000..0xEFFF;
+            stack Stack @ 0xF000..0xF0FF;
+        }
+        enum EnvPhase: u8 { Off = 0u8, Atk = 1u8, Dec = 2u8, Sus = 3u8, Rel = 4u8 }
+        #[bits]
+        struct ChFlags {
+            env_phase: EnvPhase,
+            active: bool,
+        }
+        struct Ch {
+            flags: ChFlags,
+            ptr: u16,
+            tl: [u8; 4],
+            lvl: u8,
+        }
+        static mut S_CH: [Ch; 8];
+
+        #[inline(never)]
+        fn read_ptr(c: &Ch) -> u16 { c.ptr }
+
+        #[inline(never)]
+        fn ch_reset(c: &mut Ch, off: u16) {
+            c.flags = ChFlags { active: off != 0u16, env_phase: EnvPhase::Off };
+            c.ptr = off;
+            for i in 0u8..4u8 { c.tl[i] = 0u8; }
+        }
+
+        #[inline(never)]
+        fn step_env(c: &mut Ch, cond: bool) {
+            let phase: EnvPhase = c.flags.env_phase;
+            match phase {
+                EnvPhase::Off => {}
+                EnvPhase::Atk => {
+                    c.flags.env_phase = if cond { EnvPhase::Dec } else { EnvPhase::Sus };
+                }
+                EnvPhase::Dec => { c.flags.env_phase = EnvPhase::Sus; }
+                EnvPhase::Sus => { c.flags.env_phase = EnvPhase::Rel; }
+                EnvPhase::Rel => { c.flags.env_phase = EnvPhase::Off; }
+            }
+        }
+
+        #[isr_entry]
+        pub fn isr_tb() {
+            let idx: u8 = io_in(1u8) & 7u8;
+            let ch: &Ch = &S_CH[idx];
+            io_out(2u8, read_ptr(ch) as u8);
+            step_env(&mut S_CH[idx], io_in(3u8) != 0u8);
+        }
+
+        pub fn main() {
+            ch_reset(&mut S_CH[6], 0x1234u16);
+            S_CH[6].flags.env_phase = EnvPhase::Atk;
+            let i: u8 = io_in(4u8) & 7u8;
+            ch_reset(&mut S_CH[i], 0u16);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #738");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #738");
+    assert!(
+        !out.asm_listing.contains("__aun_panic"),
+        "issue #738: exhaustive bits-enum match in struct array must not keep __aun_panic:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "issue #738: stack analysis must resolve a finite bound: {:?}",
+        out.stack_analysis.unknowns
+    );
+
+    // 2. Even when a legitimate `__aun_panic` site remains and a custom `__aun_panic` handler
+    //    pops/adjusts the return address (looking like inline-arg skipping), stack analysis
+    //    must treat `__aun_panic` as noreturn instead of giving up on the enclosing function.
+    let src_panic = r#"
+        target pc88 : z80 {
+            space Rom @ 0x0000..0x7FFF;
+            space Ram @ 0xC000..0xEFFF;
+            stack Stack @ 0xF000..0xF0FF;
+        }
+        pub fn main() {
+            let x: u8 = io_in(1u8);
+            assert!(x < 10u8);
+            io_out(2u8, x);
+        }
+    "#;
+    let prog_p = aun_front::compile_str(0, src_panic).expect("front #738 panic");
+    let handler = "__aun_panic:\n    pop hl\n    ld de, 5\n    add hl, de\n    jp (hl)\n";
+    let out_p = aun_z80::compile_z80_with_options(&prog_p, &[handler], CompileOptions::debug())
+        .expect("z80 #738 panic");
+    assert!(
+        !out_p
+            .stack_analysis
+            .unknowns
+            .iter()
+            .any(|u| u.reason.contains("inline argument")),
+        "issue #738: __aun_panic must be treated as noreturn by stack analysis, got: {:?}",
+        out_p.stack_analysis.unknowns
+    );
+}

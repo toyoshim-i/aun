@@ -60,7 +60,10 @@ fn eval(
                 .collect();
             (!set.is_empty() && set.len() <= LIMIT).then_some(set)
         }
-        IrInst::LoadLocal { slot, .. } => env.get(&(next + slot)).cloned(),
+        IrInst::LoadLocal { slot, ty, .. } => env.get(&(next + slot)).cloned().or_else(|| {
+            matches!(ty, IrType::Bool)
+                .then(|| Set::from([ConstVal::Bool(false), ConstVal::Bool(true)]))
+        }),
         IrInst::Phi { dst, .. } => env.get(dst).cloned(),
         IrInst::LoadPtr {
             addr,
@@ -81,6 +84,43 @@ fn eval(
             .iter()
             .map(|v| sccp::eval_cast(from_ty, to_ty, *v))
             .collect(),
+        IrInst::Select {
+            cond,
+            true_val,
+            false_val,
+            ..
+        } => {
+            if let Some(cs) = env.get(cond)
+                && cs.len() == 1
+                && let Some(ConstVal::Bool(b)) = cs.iter().next()
+            {
+                return env.get(if *b { true_val } else { false_val }).cloned();
+            }
+            let a = env.get(true_val)?;
+            let b = env.get(false_val)?;
+            let mut u = a.clone();
+            u.extend(b.iter().copied());
+            (u.len() <= LIMIT).then_some(u)
+        }
+        IrInst::UnOp {
+            op: crate::IrUnOp::Not,
+            val,
+            ..
+        } => {
+            if let Some(s) = env.get(val) {
+                let mut out = Set::new();
+                for v in s {
+                    if let ConstVal::Bool(b) = v {
+                        out.insert(ConstVal::Bool(!b));
+                    } else {
+                        return None;
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            } else {
+                Some(Set::from([ConstVal::Bool(false), ConstVal::Bool(true)]))
+            }
+        }
         IrInst::BinOp {
             op,
             mode,
@@ -100,6 +140,14 @@ fn eval(
                             .map(move |y| sccp::eval_binop(*op, *mode, ty, *x, *y))
                     })
                     .collect();
+            }
+            // Any boolean-producing BinOp (e.g. `off != 0` packed into a `#[bits]` struct
+            // literal alongside an enum field) always yields `{false, true}` (#738).
+            if matches!(
+                op,
+                IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+            ) {
+                return Some(Set::from([ConstVal::Bool(false), ConstVal::Bool(true)]));
             }
             // Bitfield extraction from a private `u8` global whose full byte exceeded `LIMIT`:
             // `(LoadPtr(addr) >> shift) & mask` or `(LoadPtr(addr) & mask) >> shift` or `LoadPtr(addr) & mask`.
@@ -224,8 +272,17 @@ fn addresses_with_params(
     f: &IrFunction,
     ptr_params: Option<&HashMap<u32, (u32, u16)>>,
 ) -> HashMap<ValueId, (u32, u16)> {
+    addresses_and_slots_with_params(p, f, ptr_params).0
+}
+
+fn addresses_and_slots_with_params(
+    p: &IrProgram,
+    f: &IrFunction,
+    ptr_params: Option<&HashMap<u32, (u32, u16)>>,
+) -> (HashMap<ValueId, (u32, u16)>, HashSet<u32>) {
     let mut map: HashMap<ValueId, (u32, u16)> = HashMap::new();
     let mut addr_local_slot: HashMap<ValueId, u32> = HashMap::new();
+    let mut addr_escaped_slots: HashSet<u32> = HashSet::new();
     let mut written_slots: HashSet<u32> = HashSet::new();
     for b in &f.blocks {
         for i in &b.insts {
@@ -248,12 +305,14 @@ fn addresses_with_params(
                     && !matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
                 {
                     written_slots.insert(slot);
+                    addr_escaped_slots.insert(slot);
                 }
             });
             if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term
                 && let Some(&slot) = addr_local_slot.get(&v)
             {
                 written_slots.insert(slot);
+                addr_escaped_slots.insert(slot);
             }
         }
     }
@@ -300,8 +359,19 @@ fn addresses_with_params(
                         byte_offset,
                     } if !map.contains_key(dst) => {
                         if let Some(&(g, off)) = map.get(base)
-                            && let Some(new_off) = off.checked_add(*byte_offset)
+                            && let Some(mut new_off) = off.checked_add(*byte_offset)
                         {
+                            // Top-level array globals track element-relative offsets `0..stride`
+                            // so constant-index accesses (`S_CH[6].flags`, `&mut S_CH[6]`) map
+                            // to the same element-relative key as dynamic `S_CH[i]` (#738).
+                            if let Some(global) = p.globals.get(g as usize)
+                                && let IrType::Array { elem, .. } = &global.ty
+                            {
+                                let stride = p.type_size(elem);
+                                if stride > 0 {
+                                    new_off %= stride;
+                                }
+                            }
                             map.insert(*dst, (g, new_off));
                             changed = true;
                         }
@@ -336,11 +406,64 @@ fn addresses_with_params(
                 }
             }
         }
+        // Propagate pointer copies stored into non-escaped local slots
+        // (e.g. `let ch: &MdxntCh = &S_CH[owner_idx];` not promoted by mem2reg, #738).
+        let mut slot_vals: HashMap<u32, Option<(u32, u16)>> = HashMap::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let IrInst::StoreLocal { slot, val, .. } = i
+                    && (*slot as usize) >= f.param_count
+                    && !addr_escaped_slots.contains(slot)
+                {
+                    let v = map.get(val).copied();
+                    match slot_vals.get_mut(slot) {
+                        Some(None) => {}
+                        Some(Some(prev)) => {
+                            if v != Some(*prev) {
+                                slot_vals.insert(*slot, None);
+                            }
+                        }
+                        None => {
+                            slot_vals.insert(*slot, v);
+                        }
+                    }
+                }
+            }
+        }
+        for b in &f.blocks {
+            for i in &b.insts {
+                match i {
+                    IrInst::LoadLocal { dst, slot, .. } if !map.contains_key(dst) => {
+                        if let Some(Some(g_off)) = slot_vals.get(slot) {
+                            map.insert(*dst, *g_off);
+                            changed = true;
+                        }
+                    }
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        volatile: false,
+                        ..
+                    } if !map.contains_key(dst) => {
+                        if let Some(&slot) = addr_local_slot.get(addr)
+                            && let Some(Some(g_off)) = slot_vals.get(&slot)
+                        {
+                            map.insert(*dst, *g_off);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if !changed {
-            break;
+            let tracked_slots: HashSet<u32> = slot_vals
+                .into_iter()
+                .filter_map(|(s, v)| v.map(|_| s))
+                .collect();
+            return (map, tracked_slots);
         }
     }
-    map
 }
 
 fn eligible_private_fns(p: &IrProgram, excluded_fns: &[u32]) -> HashSet<u32> {
@@ -489,6 +612,11 @@ fn register_scalar_fields(
 ) {
     match ty {
         IrType::Int(it) | IrType::Enum { repr: it, .. } => {
+            // Always record the field's scalar type so typed non-volatile stores to
+            // multi-byte sibling fields (e.g. `c.ptr = off` in a struct with a `u8`
+            // enum field) do not look like type-punned writes that invalidate the
+            // whole global when `has_isr` is true (#738).
+            field_tys.insert((g, base_off), *it);
             // Multi-byte accesses may tear across an interrupt; single-byte
             // accesses are atomic on our 8-bit targets and ISR stores are included
             // in the function scan below.
@@ -511,7 +639,6 @@ fn register_scalar_fields(
             }
             if !set.is_empty() {
                 sets.insert((g, base_off), set);
-                field_tys.insert((g, base_off), *it);
             }
         }
         IrType::Struct(sid) => {
@@ -560,6 +687,34 @@ fn register_scalar_fields(
                 register_scalar_fields(
                     p, g, global, elem, 0, stride, *len, has_isr, sets, field_tys,
                 );
+            }
+        }
+        IrType::Array { elem, len } if *len > 0 && *len <= 64 => {
+            // Nested array field inside a struct (e.g. `MdxntCh.fm_tl: [u8; 4]`): register each
+            // element offset in `field_tys` so typed stores to nested array elements do not
+            // invalidate sibling fields of the enclosing struct (#738).
+            let stride = p.type_size(elem);
+            if stride > 0 {
+                for k in 0..*len {
+                    if let Some(off) = u16::try_from(k)
+                        .ok()
+                        .and_then(|ku| ku.checked_mul(stride))
+                        .and_then(|d| base_off.checked_add(d))
+                    {
+                        register_scalar_fields(
+                            p,
+                            g,
+                            global,
+                            elem,
+                            off,
+                            elem_stride,
+                            count,
+                            has_isr,
+                            sets,
+                            field_tys,
+                        );
+                    }
+                }
             }
         }
         _ => {}
@@ -734,7 +889,8 @@ fn global_values(
 
     let empty_bits = BitGlobals::new();
     for f in ssa_fns {
-        let addrs = addresses_with_params(p, f, ptr_params.get(&f.id));
+        let (addrs, tracked_local_slots) =
+            addresses_and_slots_with_params(p, f, ptr_params.get(&f.id));
         let defs: HashMap<_, _> = f
             .blocks
             .iter()
@@ -742,8 +898,54 @@ fn global_values(
             .filter_map(|i| i.dst().map(|v| (v, i.clone())))
             .collect();
         let mut env = Env::new();
-        // Constants and pure expressions only: do not use assumed global
-        // invariants to prove the stores which establish those invariants.
+        // Constants and pure expressions only (including Phi/Select joins such as
+        // `if cond { EnvPhase::Dec } else { EnvPhase::Sus }` #738): do not use assumed
+        // global invariants to prove the stores which establish those invariants.
+        for _ in 0..4 {
+            let mut env_changed = false;
+            for b in &f.blocks {
+                for i in &b.insts {
+                    if let IrInst::Phi { dst, incoming, .. } = i {
+                        let mut union = Set::new();
+                        let mut all_known = !incoming.is_empty();
+                        for &(_, iv) in incoming {
+                            if let Some(s) = env.get(&iv) {
+                                union.extend(s.iter().copied());
+                                if union.len() > LIMIT {
+                                    all_known = false;
+                                    break;
+                                }
+                            } else {
+                                all_known = false;
+                                break;
+                            }
+                        }
+                        if all_known && env.get(dst) != Some(&union) {
+                            env.insert(*dst, union);
+                            env_changed = true;
+                        }
+                    } else if let Some(dst) = i.dst()
+                        && let Some(s) = eval(
+                            i,
+                            &env,
+                            &HashMap::new(),
+                            &empty_bits,
+                            &addrs,
+                            &defs,
+                            &p.machines,
+                            f.next_val,
+                        )
+                        && env.get(&dst) != Some(&s)
+                    {
+                        env.insert(dst, s);
+                        env_changed = true;
+                    }
+                }
+            }
+            if !env_changed {
+                break;
+            }
+        }
         for b in &f.blocks {
             for i in &b.insts {
                 if let IrInst::InlineAsm { template, .. } = i {
@@ -863,6 +1065,7 @@ fn global_values(
                     if let Some(&(g, _)) = addrs.get(&v) {
                         let allowed = matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
                             || matches!(i, IrInst::StorePtr { addr, val, volatile: false, .. } if *addr == v && *val != v)
+                            || matches!(i, IrInst::StoreLocal { slot, val, .. } if *val == v && tracked_local_slots.contains(slot))
                             || matches!(i, IrInst::FieldAddr { base, .. } if *base == v)
                             || matches!(i, IrInst::IndexAddr { base, .. } if *base == v)
                             || matches!(i, IrInst::Phi { dst, .. } if addrs.contains_key(dst))

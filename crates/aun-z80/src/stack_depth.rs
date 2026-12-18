@@ -1021,7 +1021,10 @@ impl<'a> StackDepths<'a> {
                                 ));
                             }
                         }
-                        if !conditional && callee.exits.is_empty() && !callee.escapes.is_empty() {
+                        // #738: `__aun_panic` (and any callee with no returning exit) is
+                        // noreturn — do not attempt to match inline-arg return offsets or
+                        // continue past an unconditional call to it.
+                        if !conditional && (target == "__aun_panic" || callee.exits.is_empty()) {
                             break;
                         }
                         // #505 / #506: how the callee returns (dropped stack arguments and
