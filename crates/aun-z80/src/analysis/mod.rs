@@ -7,6 +7,7 @@ mod byte_copy;
 mod globals;
 mod ix;
 mod iy;
+mod remat_info;
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ pub(crate) use byte_copy::*;
 pub(crate) use globals::*;
 use ix::*;
 use iy::*;
+pub(crate) use remat_info::*;
 
 use crate::regalloc::{self, FnRegAlloc, RegLoc, RegMask};
 use aun_ir::*;

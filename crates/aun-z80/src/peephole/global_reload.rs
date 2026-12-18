@@ -1643,6 +1643,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     RematU8Src::Static(_) => false,
                 };
 
+                let ix_base = fn_name.and_then(|f| remat_info.and_then(|ri| ri.fn_ix_bases.get(f)));
                 let inst_invalidates = |k: usize| -> bool {
                     if protected[k - start] {
                         return true;
@@ -1672,7 +1673,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                             return true;
                         };
                         return match &src {
-                            RematU8Src::Indexed(idx_reg, _) => {
+                            RematU8Src::Indexed(idx_reg, disp) => {
                                 let clob_idx = match idx_reg {
                                     IndexReg::IX => sum.clobbers_ix,
                                     IndexReg::IY => sum.clobbers_iy,
@@ -1683,9 +1684,40 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                 if is_rom_indexed {
                                     return false;
                                 }
-                                sum.may_write_any
-                                    || !sum.fixed_ranges.is_empty()
-                                    || !sum.written_syms.is_empty()
+                                if sum.may_write_any {
+                                    return true;
+                                }
+                                // Check field-level pointer-parameter writes (#724).
+                                if !sum.param_writes.is_empty() {
+                                    if *idx_reg != IndexReg::IX || *disp < 0 {
+                                        return true;
+                                    }
+                                    if ix_base.is_some_and(|ib| {
+                                        ib.shifted_ix_callees.contains(target.as_str())
+                                    }) {
+                                        return true;
+                                    }
+                                    let d = *disp as u16;
+                                    if sum
+                                        .param_writes
+                                        .iter()
+                                        .any(|&(_, ws, we)| d >= ws && d < we)
+                                    {
+                                        return true;
+                                    }
+                                }
+                                if sum.fixed_ranges.is_empty() && sum.written_syms.is_empty() {
+                                    return false;
+                                }
+                                if *idx_reg == IndexReg::IX
+                                    && !ix_loads_ram
+                                    && let Some(ib) = ix_base
+                                    && ib.known_targets
+                                {
+                                    return sum
+                                        .may_write_any_range(&ib.target_ranges, &ib.target_syms);
+                                }
+                                true
                             }
                             RematU8Src::Static(src_sym) => match src_sym {
                                 SymExpr::Addr(a) => sum.may_write_addr(*a),
@@ -1731,7 +1763,24 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                                     sb_range,
                                                     priv_ranges,
                                                     allow_priv,
-                                                )
+                                                ) || (*idx_reg == IndexReg::IX
+                                                    && !ix_loads_ram
+                                                    && ix_base.is_some_and(|ib| {
+                                                        ib.known_targets
+                                                            && !ib.target_ranges.iter().any(
+                                                                |&(ts, te)| {
+                                                                    let sz = match mem.size {
+                                                                        MemorySize::Bytes(b) => {
+                                                                            u32::from(b)
+                                                                        }
+                                                                        _ => 2,
+                                                                    };
+                                                                    let ws = u32::from(a);
+                                                                    let we = ws.saturating_add(sz);
+                                                                    ws < te && ts < we
+                                                                },
+                                                            )
+                                                    }))
                                             })
                                         }
                                         _ => false,
@@ -2239,5 +2288,107 @@ render_boss_anim:
             Some(&info_vol),
         );
         assert!(!changed_vol);
+    }
+
+    #[test]
+    fn issue724_rematerializes_ix_mut_struct_fields_across_disjoint_callees() {
+        let src = r#"
+struct S5bProj { kind: u8, st: u8, tmr: u8, rally: u8, sx: u8, sy: u8, vx: i8, vy: i8 }
+struct Pin { cnt: u8, t: u8 }
+struct St { proj: [S5bProj; 6], anim_tick: u8, pin: [Pin; 2] }
+static mut S5B_STATE: St = St {
+    proj: [S5bProj { kind: 0u8, st: 0u8, tmr: 0u8, rally: 0u8, sx: 0u8, sy: 0u8, vx: 0i8, vy: 0i8 }; 6],
+    anim_tick: 0u8, pin: [Pin { cnt: 0u8, t: 0u8 }; 2] };
+static mut SINK: u16 = 0u16;
+
+#[inline(never)] fn sfx_play(v: u8) { SINK = SINK +% (v as u16); }
+#[inline(never)] fn steer_vx(p: &mut S5bProj) -> u16 { p.vx = 1i8; SINK }
+#[inline(never)] fn write_st(p: &mut S5bProj) -> bool { p.st = 2u8; SINK > 3u16 }
+#[inline(never)] fn apply_pin(side: u8 in 0..=1, c: u8) { S5B_STATE.pin[side].cnt = c; }
+
+#[inline(never)]
+fn step_proj_remat(p: &mut S5bProj) -> u8 {
+    let st: u8 = p.st;
+    let sx: u8 = p.sx;
+    let mut acc: u8 = 0u8;
+    if st == 1u8 {
+        let _ = steer_vx(p);
+        sfx_play(sx);
+        acc = st +% sx;
+        if write_st(p) {
+            sfx_play(1u8);
+        }
+    } else {
+        apply_pin(0u8, sx);
+        sfx_play(st);
+        acc = st ^ sx;
+    }
+    acc
+}
+
+#[inline(never)]
+fn step_proj_clobbered(p: &mut S5bProj) -> u8 {
+    let st: u8 = p.st;
+    let _ = write_st(p);
+    sfx_play(st);
+    st
+}
+
+pub fn main() -> u8 {
+    let mut r: u8 = 0u8;
+    for pi in 0u8..6u8 {
+        let p: &mut S5bProj = &mut S5B_STATE.proj[pi];
+        r = r +% step_proj_remat(p);
+        r = r ^ step_proj_clobbered(p);
+    }
+    r
+}
+"#;
+        let mut program = aun_front::compile_str(0, src).expect("front compile should succeed");
+        program.opt_goal = aun_ir::OptGoal::Size;
+        let out = crate::compile_z80_with_options(&program, &[], crate::CompileOptions::release())
+            .expect("z80 compile should succeed");
+
+        let extract_fn = |name: &str| -> String {
+            let mut body = String::new();
+            let mut in_fn = false;
+            for line in out.asm_listing.lines() {
+                let t = line.trim();
+                if t == format!("{name}:") {
+                    in_fn = true;
+                } else if in_fn
+                    && t.ends_with(':')
+                    && !t.starts_with('.')
+                    && !t.starts_with("__")
+                    && !t.starts_with(&format!("{name}_"))
+                {
+                    break;
+                }
+                if in_fn {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+            body
+        };
+
+        let remat_asm = extract_fn("step_proj_remat");
+        assert!(
+            !remat_asm.contains("__aun_ram"),
+            "issue #724: st (1(ix)) and sx (4(ix)) should rematerialize from (ix+d) without __aun_ram spills:\n{remat_asm}"
+        );
+
+        // Soundness: `step_proj_clobbered` calls `write_st(p)` BEFORE using `st`, so `st` MUST be
+        // preserved across `write_st` (either spilled to `__aun_ram` or pushed on stack, never
+        // reloaded from `1(ix)` after `call write_st`).
+        let clob_asm = extract_fn("step_proj_clobbered");
+        let after_write_st = clob_asm
+            .split("call write_st")
+            .nth(1)
+            .expect("step_proj_clobbered must call write_st");
+        assert!(
+            !after_write_st.contains("1(ix)"),
+            "issue #724 soundness: must NOT reload 1(ix) after write_st(p) mutates p.st:\n{clob_asm}"
+        );
     }
 }
