@@ -8,8 +8,33 @@
 //! large function alongside many small helpers) balance across workers, while collecting outputs
 //! into their canonical index order to guarantee bit-for-bit determinism.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+thread_local! {
+    /// True while executing inside a scoped parallel worker thread, preventing nested
+    /// `par_map_*` calls from oversubscribing CPU cores.
+    static IN_PARALLEL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn in_parallel_worker() -> bool {
+    IN_PARALLEL_WORKER.with(Cell::get)
+}
+
+struct WorkerGuard;
+impl WorkerGuard {
+    fn enter() -> Self {
+        IN_PARALLEL_WORKER.with(|c| c.set(true));
+        Self
+    }
+}
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        IN_PARALLEL_WORKER.with(|c| c.set(false));
+    }
+}
 
 /// Explicit `--jobs` override (`0` means unset).
 static FORCE_JOBS: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +106,7 @@ where
 {
     let n = items.len();
     let workers = jobs().min(n);
-    if n <= 1 || workers <= 1 {
+    if n <= 1 || workers <= 1 || in_parallel_worker() {
         return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
     }
 
@@ -94,6 +119,7 @@ where
             let slots = &slots;
             let f = &f;
             s.spawn(move || {
+                let _guard = WorkerGuard::enter();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -121,7 +147,7 @@ where
 {
     let n = items.len();
     let workers = jobs().min(n);
-    if n <= 1 || workers <= 1 {
+    if n <= 1 || workers <= 1 || in_parallel_worker() {
         return items
             .into_iter()
             .enumerate()
@@ -140,6 +166,7 @@ where
             let out_slots = &out_slots;
             let f = &f;
             s.spawn(move || {
+                let _guard = WorkerGuard::enter();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     if i >= n {

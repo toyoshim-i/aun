@@ -13,6 +13,7 @@ mod bcd;
 mod binop;
 pub(crate) mod func;
 mod inst;
+mod par_emit;
 mod runtime;
 
 use crate::CompileOptions;
@@ -1340,16 +1341,17 @@ pub fn emit_z80_lir_with_overlays(
         func::emit_function(&env, entry_func, &mut runtime_needs, &mut asm)?;
     }
 
-    for func in &program.functions {
-        if func.is_test
-            || plan.is_fn_in_overlay(func.id as usize)
-            || func.blocks.is_empty()
-            || program.entry_fn == Some(func.id)
-        {
-            continue;
-        }
-        func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
-    }
+    let res_funcs: Vec<&aun_ir::IrFunction> = program
+        .functions
+        .iter()
+        .filter(|func| {
+            !(func.is_test
+                || plan.is_fn_in_overlay(func.id as usize)
+                || func.blocks.is_empty()
+                || program.entry_fn == Some(func.id))
+        })
+        .collect();
+    par_emit::emit_functions_parallel(&env, &res_funcs, &mut runtime_needs, &mut asm)?;
 
     // Emit only tiny SMC forwarding-stub `#[naked]` methods into LIR so
     // `collapse_smc_forwarding_stubs` can fold them; all other `#[naked]` bodies
@@ -1816,12 +1818,13 @@ pub fn emit_overlay_blob_z80_lir(
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
     };
-    for &fid in &blob.fn_ids {
-        let func = &program.functions[fid];
-        if !func.is_test && !func.blocks.is_empty() {
-            func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
-        }
-    }
+    let blob_funcs: Vec<&aun_ir::IrFunction> = blob
+        .fn_ids
+        .iter()
+        .map(|&fid| &program.functions[fid])
+        .filter(|func| !func.is_test && !func.blocks.is_empty())
+        .collect();
+    par_emit::emit_functions_parallel(&env, &blob_funcs, &mut runtime_needs, &mut asm)?;
     if is_primary_blob {
         let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
             .naked_bodies
@@ -2130,9 +2133,7 @@ pub fn emit_overlay_z80_lir(
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
     };
-    for func in ovl_fns {
-        func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
-    }
+    par_emit::emit_functions_parallel(&env, &ovl_fns, &mut runtime_needs, &mut asm)?;
     if runtime_needs.jp_iy && !resident_symbols.contains_key("__aun_jp_iy") {
         runtime::emit_indirect_jump(&mut asm, program, Reg16::IY);
     }
