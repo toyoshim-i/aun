@@ -1323,12 +1323,17 @@ pub fn schedule_loads_near_use_with_context(
             let mut target_pos = limit;
             match kind {
                 MoveKind::Pure => {
-                    // #756: Do not sink a 2-operand `BinOp` whose two distinct non-constant
-                    // operands both have their last use at `ii` (e.g. Hadamard butterfly
-                    // `t1 = h0 - h1` right after `t0 = h0 + h1`). Evaluating it in place
-                    // reduces live values from 2 -> 1; sinking it keeps both inputs live across
-                    // intervening code and causes register spills.
-                    if let IrInst::BinOp { lhs, rhs, .. } = &insts[ii]
+                    // #756: On 32-bit values (e.g. ARM Hadamard butterfly `t1 = h0 - h1` right
+                    // after `t0 = h0 + h1`), do not sink a 2-operand `BinOp` whose two distinct
+                    // non-constant operands both have their last use at `ii`. Evaluating it in
+                    // place reduces live values from 2 -> 1 instead of keeping both inputs live.
+                    if let IrInst::BinOp {
+                        ty: IrType::Int(it),
+                        lhs,
+                        rhs,
+                        ..
+                    } = &insts[ii]
+                        && it.byte_size() >= 4
                         && lhs != rhs
                         && !const_vals.contains(lhs)
                         && !const_vals.contains(rhs)

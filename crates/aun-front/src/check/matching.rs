@@ -126,6 +126,10 @@ impl FnLowerer<'_> {
             );
             return None;
         }
+        if matches!(ty, IrType::Enum { .. }) {
+            let fn_id = self.checker.program.functions[self.fn_idx].id;
+            self.checker.program.enum_match_fns.insert(fn_id);
+        }
         let mut cases = Vec::new();
         let mut covered = HashSet::new();
         let mut wildcard = false;
