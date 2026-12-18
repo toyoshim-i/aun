@@ -281,3 +281,102 @@ fn z80_e2e_issue764_fold_unsigned_abs_diff_bound_test() {
     assert_eq!(cpu.ram[0xC006], 1); // |255 - 250| = 5 <= 10
     assert_eq!(cpu.ram[0xC007], 0); // |0 - 250| = 250 > 10 (must NOT wrap!)
 }
+
+#[test]
+fn z80_e2e_issue765_prunes_unreachable_patchable_hsm_methods() {
+    let make_src = |debug_flag: bool| {
+        format!(
+            r#"
+        const DEBUG: bool = {debug_flag};
+        static mut OUT: [u8; 4] @ 0xC000;
+
+        #[dispatch(patchable)]
+        #[strict_transitions]
+        machine Game {{
+            state S1;
+            state S2;
+            transitions {{
+                S1 -> S2;
+                S2 -> S1;
+            }}
+            on S1 {{
+                fn tick(&mut self) -> u8 {{ 10u8 }}
+                fn debug_draw(&mut self) -> u8 {{ 91u8 }}
+                fn flip(&mut self) {{ goto S2; }}
+            }}
+            on S2 {{
+                fn tick(&mut self) -> u8 {{ 20u8 }}
+                fn debug_draw(&mut self) -> u8 {{ 92u8 }}
+                fn flip(&mut self) {{ goto S1; }}
+            }}
+            initial S1;
+        }}
+
+        static mut G: Game = Game::new();
+
+        pub fn main() {{
+            OUT[0] = G.tick();
+            if DEBUG {{
+                OUT[1] = G.debug_draw();
+            }}
+            G.flip();
+            OUT[2] = G.tick();
+            if DEBUG {{
+                OUT[3] = G.debug_draw();
+            }}
+        }}
+    "#
+        )
+    };
+
+    // 1. DEBUG = false: `debug_draw` dispatch stub and both state implementations must be pruned!
+    let prog_off = aun_front::compile_str(0, &make_src(false)).expect("front #765 off");
+    let out_off = aun_z80::compile_z80_with_options(
+        &prog_off,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC100,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #765 off");
+    assert!(
+        !out_off.asm_listing.contains("debug_draw"),
+        "issue #765: unreachable patchable method `debug_draw` must be pruned when DEBUG=false:\n{}",
+        out_off.asm_listing
+    );
+    assert!(
+        out_off.asm_listing.contains("Game_disp_tick"),
+        "issue #765: live method `tick` must remain:\n{}",
+        out_off.asm_listing
+    );
+
+    // 2. DEBUG = true: `debug_draw` dispatch works across S1 -> S2 on Z80 VM!
+    let prog_on = aun_front::compile_str(0, &make_src(true)).expect("front #765 on");
+    let out_on = aun_z80::compile_z80_with_options(
+        &prog_on,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC100,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #765 on");
+    assert!(
+        out_on.asm_listing.contains("Game_disp_debug_draw"),
+        "issue #765: `debug_draw` must be present when DEBUG=true:\n{}",
+        out_on.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_on.code_origin as usize..out_on.code_origin as usize + out_on.resident_bin.len()]
+        .copy_from_slice(&out_on.resident_bin);
+    cpu.call(&mut hal, out_on.symbols["__aun_start"], 0, 200_000);
+    assert_eq!(cpu.ram[0xC000], 10);
+    assert_eq!(cpu.ram[0xC001], 91);
+    assert_eq!(cpu.ram[0xC002], 20);
+    assert_eq!(cpu.ram[0xC003], 92);
+}

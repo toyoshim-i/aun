@@ -139,6 +139,29 @@ pub fn eliminate_unreachable_functions_with_options(
             }
         }
     }
+    let prune_dead_machine_methods = !keep_test_roots
+        && program
+            .functions
+            .iter()
+            .any(|f| f.name == "main" || program.entry_fn == Some(f.id));
+    let mut live_dispatch_methods: HashSet<(u32, String)> = HashSet::new();
+    let mark_dispatch_method = |program: &IrProgram,
+                                mid: u32,
+                                mname: &str,
+                                live_dispatch: &mut HashSet<(u32, String)>,
+                                reachable: &mut [bool],
+                                work: &mut VecDeque<usize>| {
+        if live_dispatch.insert((mid, mname.to_string()))
+            && let Some(m) = program.machines.iter().find(|m| m.id == mid)
+        {
+            for st in &m.states {
+                if let Some(&fid) = st.methods.get(mname) {
+                    mark(fid as usize, reachable, work);
+                }
+            }
+        }
+    };
+
     for m in &program.machines {
         for st in &m.states {
             if let Some(fid) = st.on_enter {
@@ -147,8 +170,22 @@ pub fn eliminate_unreachable_functions_with_options(
             if let Some(fid) = st.on_exit {
                 mark(fid as usize, &mut reachable, &mut work);
             }
-            for &fid in st.methods.values() {
-                mark(fid as usize, &mut reachable, &mut work);
+            for (mname, &fid) in &st.methods {
+                let keep_root = !prune_dead_machine_methods
+                    || program
+                        .functions
+                        .get(fid as usize)
+                        .is_some_and(|f| f.is_pub || f.export_name.is_some());
+                if keep_root {
+                    mark_dispatch_method(
+                        program,
+                        m.id,
+                        mname,
+                        &mut live_dispatch_methods,
+                        &mut reachable,
+                        &mut work,
+                    );
+                }
             }
         }
     }
@@ -158,6 +195,24 @@ pub fn eliminate_unreachable_functions_with_options(
             for (fi, f) in program.functions.iter().enumerate() {
                 if asm_sym_matches(sym, &f.name, f.export_name.as_deref(), None) {
                     mark(fi, &mut reachable, &mut work);
+                }
+            }
+            for m in &program.machines {
+                let m_prefix = m.name.replace("::", "__");
+                for st in &m.states {
+                    for mname in st.methods.keys() {
+                        let disp_sym = format!("{m_prefix}_disp_{mname}");
+                        if asm_sym_matches(sym, &disp_sym, None, None) {
+                            mark_dispatch_method(
+                                program,
+                                m.id,
+                                mname,
+                                &mut live_dispatch_methods,
+                                &mut reachable,
+                                &mut work,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -180,11 +235,58 @@ pub fn eliminate_unreachable_functions_with_options(
                     } => {
                         mark(*func as usize, &mut reachable, &mut work);
                     }
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        mark_dispatch_method(
+                            program,
+                            *machine_id,
+                            method,
+                            &mut live_dispatch_methods,
+                            &mut reachable,
+                            &mut work,
+                        );
+                    }
+                    IrInst::ExternCall { extern_fn, .. } => {
+                        if let Some(ef) = program.externs.get(*extern_fn as usize) {
+                            for m in &program.machines {
+                                let prefix = format!("{}_disp_", m.name.replace("::", "__"));
+                                if let Some(mname) = ef.name.strip_prefix(&prefix) {
+                                    mark_dispatch_method(
+                                        program,
+                                        m.id,
+                                        mname,
+                                        &mut live_dispatch_methods,
+                                        &mut reachable,
+                                        &mut work,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     IrInst::InlineAsm { template, .. } => {
                         for_each_asm_sym(template, |sym| {
                             for (tfi, tf) in program.functions.iter().enumerate() {
                                 if asm_sym_matches(sym, &tf.name, tf.export_name.as_deref(), None) {
                                     mark(tfi, &mut reachable, &mut work);
+                                }
+                            }
+                            for m in &program.machines {
+                                let m_prefix = m.name.replace("::", "__");
+                                for st in &m.states {
+                                    for mname in st.methods.keys() {
+                                        let disp_sym = format!("{m_prefix}_disp_{mname}");
+                                        if asm_sym_matches(sym, &disp_sym, None, None) {
+                                            mark_dispatch_method(
+                                                program,
+                                                m.id,
+                                                mname,
+                                                &mut live_dispatch_methods,
+                                                &mut reachable,
+                                                &mut work,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -196,6 +298,19 @@ pub fn eliminate_unreachable_functions_with_options(
     }
 
     let mut changed = false;
+    if prune_dead_machine_methods {
+        for m in &mut program.machines {
+            let mid = m.id;
+            for st in &mut m.states {
+                let before = st.methods.len();
+                st.methods
+                    .retain(|mname, _| live_dispatch_methods.contains(&(mid, mname.clone())));
+                if st.methods.len() != before {
+                    changed = true;
+                }
+            }
+        }
+    }
     for (i, f) in program.functions.iter_mut().enumerate() {
         if !reachable[i] && !f.blocks.is_empty() {
             f.blocks.clear();
@@ -289,7 +404,27 @@ pub fn eliminate_dead_whole_program_bin(
             }
         }
     }
+    let mut live_dispatch_methods: HashSet<(u32, String)> = HashSet::new();
+    let mark_dispatch_method = |program: &IrProgram,
+                                mid: u32,
+                                mname: &str,
+                                live_dispatch: &mut HashSet<(u32, String)>,
+                                reachable: &mut [bool],
+                                work: &mut VecDeque<usize>| {
+        if live_dispatch.insert((mid, mname.to_string()))
+            && let Some(m) = program.machines.iter().find(|m| m.id == mid)
+        {
+            for st in &m.states {
+                if let Some(&fid) = st.methods.get(mname) {
+                    mark(fid as usize, reachable, work);
+                }
+            }
+        }
+    };
+
     for m in &program.machines {
+        let m_prefix = m.name.replace("::", "__");
+        let mut all_methods: HashSet<&str> = HashSet::new();
         for st in &m.states {
             if let Some(fid) = st.on_enter {
                 mark(fid as usize, &mut reachable, &mut work);
@@ -297,8 +432,37 @@ pub fn eliminate_dead_whole_program_bin(
             if let Some(fid) = st.on_exit {
                 mark(fid as usize, &mut reachable, &mut work);
             }
-            for &fid in st.methods.values() {
-                mark(fid as usize, &mut reachable, &mut work);
+            for (mname, &fid) in &st.methods {
+                all_methods.insert(mname.as_str());
+                // Preserve any method whose state implementation is externally exported or
+                // referenced by external assembly (#765).
+                if let Some(f) = program.functions.get(fid as usize)
+                    && (f.export_name.is_some()
+                        || sym_referenced(&f.name, f.export_name.as_deref()))
+                {
+                    mark_dispatch_method(
+                        program,
+                        m.id,
+                        mname,
+                        &mut live_dispatch_methods,
+                        &mut reachable,
+                        &mut work,
+                    );
+                }
+            }
+        }
+        // Preserve any dispatch stub `{M}_disp_{method}` referenced by external assembly.
+        for mname in all_methods {
+            let disp_sym = format!("{m_prefix}_disp_{mname}");
+            if sym_referenced(&disp_sym, None) {
+                mark_dispatch_method(
+                    program,
+                    m.id,
+                    mname,
+                    &mut live_dispatch_methods,
+                    &mut reachable,
+                    &mut work,
+                );
             }
         }
     }
@@ -311,6 +475,24 @@ pub fn eliminate_dead_whole_program_bin(
                     && asm_sym_matches(sym, &f.name, f.export_name.as_deref(), symbol_prefix)
                 {
                     mark(fi, &mut reachable, &mut work);
+                }
+            }
+            for m in &program.machines {
+                let m_prefix = m.name.replace("::", "__");
+                for st in &m.states {
+                    for mname in st.methods.keys() {
+                        let disp_sym = format!("{m_prefix}_disp_{mname}");
+                        if asm_sym_matches(sym, &disp_sym, None, symbol_prefix) {
+                            mark_dispatch_method(
+                                program,
+                                m.id,
+                                mname,
+                                &mut live_dispatch_methods,
+                                &mut reachable,
+                                &mut work,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -334,6 +516,35 @@ pub fn eliminate_dead_whole_program_bin(
                     } => {
                         mark(*func as usize, &mut reachable, &mut work);
                     }
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        mark_dispatch_method(
+                            program,
+                            *machine_id,
+                            method,
+                            &mut live_dispatch_methods,
+                            &mut reachable,
+                            &mut work,
+                        );
+                    }
+                    IrInst::ExternCall { extern_fn, .. } => {
+                        if let Some(ef) = program.externs.get(*extern_fn as usize) {
+                            for m in &program.machines {
+                                let prefix = format!("{}_disp_", m.name.replace("::", "__"));
+                                if let Some(mname) = ef.name.strip_prefix(&prefix) {
+                                    mark_dispatch_method(
+                                        program,
+                                        m.id,
+                                        mname,
+                                        &mut live_dispatch_methods,
+                                        &mut reachable,
+                                        &mut work,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     IrInst::InlineAsm { template, .. } => {
                         for_each_asm_sym(template, |sym| {
                             for (tfi, tf) in program.functions.iter().enumerate() {
@@ -349,11 +560,39 @@ pub fn eliminate_dead_whole_program_bin(
                                     mark(tfi, &mut reachable, &mut work);
                                 }
                             }
+                            for m in &program.machines {
+                                let m_prefix = m.name.replace("::", "__");
+                                for st in &m.states {
+                                    for mname in st.methods.keys() {
+                                        let disp_sym = format!("{m_prefix}_disp_{mname}");
+                                        if asm_sym_matches(sym, &disp_sym, None, symbol_prefix) {
+                                            mark_dispatch_method(
+                                                program,
+                                                m.id,
+                                                mname,
+                                                &mut live_dispatch_methods,
+                                                &mut reachable,
+                                                &mut work,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         });
                     }
                     _ => {}
                 }
             }
+        }
+    }
+
+    // Prune unreachable machine dispatch methods from every state so backends omit their
+    // patch stubs, jump-table entries, and dead state overrides (#765).
+    for m in &mut program.machines {
+        let mid = m.id;
+        for st in &mut m.states {
+            st.methods
+                .retain(|mname, _| live_dispatch_methods.contains(&(mid, mname.clone())));
         }
     }
 
