@@ -1321,3 +1321,93 @@ pub fn main() {{
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn level1_build_disk_cache_hit_invalidation_bisect_and_clean() {
+    use crate::cmd::cache::cmd_cache;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "aun_cli_l1_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache_dir = tmp.join("cache");
+    let out1 = tmp.join("out1");
+    let out2 = tmp.join("out2");
+    let out3 = tmp.join("out3");
+    let out4 = tmp.join("out4");
+    let out_nocache = tmp.join("out_nocache");
+    fs::create_dir_all(&tmp).unwrap();
+
+    let src_path = tmp.join("game.aun");
+    let src_v1 = "pub fn main() -> u8 {\n    let mut a: u8 = 10;\n    a = a +| 5;\n    a\n}\n";
+    let src_v2 = "pub fn main() -> u8 {\n    let mut a: u8 = 20;\n    a = a +| 7;\n    a\n}\n";
+    fs::write(&src_path, src_v1).unwrap();
+
+    let run = |out: &Path, extra: &[&str]| {
+        let mut args: Vec<String> = vec![
+            src_path.to_str().unwrap().to_string(),
+            "-o".to_string(),
+            out.to_str().unwrap().to_string(),
+            "--cache-dir".to_string(),
+            cache_dir.to_str().unwrap().to_string(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        cmd_build(&args)
+    };
+
+    // 1. Cold build (miss -> store)
+    assert_eq!(run(&out1, &[]), ExitCode::SUCCESS);
+    let stats1 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats1.build_entries, 1);
+    let bin1 = fs::read(out1.join("game.bin")).unwrap();
+    let sym1 = fs::read(out1.join("game.sym")).unwrap();
+
+    // 2. Warm rebuild to a fresh out_dir (HIT, bit-identical)
+    assert_eq!(run(&out2, &[]), ExitCode::SUCCESS);
+    let stats2 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats2.build_entries, 1);
+    assert_eq!(fs::read(out2.join("game.bin")).unwrap(), bin1);
+    assert_eq!(fs::read(out2.join("game.sym")).unwrap(), sym1);
+
+    // 3. Edit source -> miss -> second cache entry stored, different binary
+    fs::write(&src_path, src_v2).unwrap();
+    assert_eq!(run(&out3, &[]), ExitCode::SUCCESS);
+    let stats3 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats3.build_entries, 2);
+    let bin3 = fs::read(out3.join("game.bin")).unwrap();
+    assert_ne!(bin3, bin1);
+
+    // 4. Git-bisect round-trip back to v1 -> HIT without creating a 3rd entry
+    fs::write(&src_path, src_v1).unwrap();
+    assert_eq!(run(&out4, &[]), ExitCode::SUCCESS);
+    let stats4 = aun_ir::disk_cache::cache_stats(&cache_dir);
+    assert_eq!(stats4.build_entries, 2);
+    assert_eq!(fs::read(out4.join("game.bin")).unwrap(), bin1);
+
+    // 5. `--no-cache` bypasses cache without touching entry count
+    assert_eq!(run(&out_nocache, &["--no-cache"]), ExitCode::SUCCESS);
+    assert_eq!(fs::read(out_nocache.join("game.bin")).unwrap(), bin1);
+    assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 2);
+
+    // 6. `aun cache status` and `aun cache clean`
+    let status_args = vec![
+        "status".to_string(),
+        "--cache-dir".to_string(),
+        cache_dir.to_str().unwrap().to_string(),
+    ];
+    assert_eq!(cmd_cache(&status_args), ExitCode::SUCCESS);
+
+    let clean_args = vec![
+        "clean".to_string(),
+        "--cache-dir".to_string(),
+        cache_dir.to_str().unwrap().to_string(),
+    ];
+    assert_eq!(cmd_cache(&clean_args), ExitCode::SUCCESS);
+    assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -17,7 +17,8 @@ fn print_usage() {
     eprintln!(
         "aun {} — Aun language compiler and Z80 toolchain\n\n\
          Usage:\n  \
-           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80|md|com|darwin-s|elf-s] [--context] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--pack-effort=fast|max] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
+           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80|md|com|darwin-s|elf-s] [--context] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--pack-effort=fast|max] [--symbol-prefix <prefix>] [--no-cache] [--cache-dir <dir>] <file.aun|file.s|aun.toml> ...\n  \
+           aun cache [status|clean] [--cache-dir <dir>]         (inspect or clear the disk cache)\n  \
            aun test [--strict-externs] [--trace] [--message-format human|short|json] <file.aun|aun.toml> ...\n  \
            aun inspect [--release] [--tstates <fn>] [--message-format human|short|json] <file.aun>\n  \
            aun guide [topic] [--agent|--terminal|--json]       (list or read built-in guides)\n  \
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("build") => cmd::build::cmd_build(&args[1..]),
+        Some("cache") => cmd::cache::cmd_cache(&args[1..]),
         Some("test") => cmd::test::cmd_test(&args[1..]),
         Some("inspect") => cmd::inspect::cmd_inspect(&args[1..]),
         Some("guide") => cmd::cmd_guide(&args[1..]),

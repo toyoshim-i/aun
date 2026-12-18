@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod cluster_osr;
 pub mod cost_model;
 mod cubic;
+pub mod disk_cache;
 pub mod finite;
 
 pub use cost_model::{DefaultCostModel, TargetCostModel};

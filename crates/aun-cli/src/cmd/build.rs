@@ -39,6 +39,8 @@ struct BuildArgs {
     sram_section: Option<String>,
     memory_report: bool,
     memory_report_full: bool,
+    no_cache: bool,
+    cache_dir: Option<PathBuf>,
     opts: aun_z80::CompileOptions,
 }
 
@@ -120,6 +122,8 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut sram_section: Option<String> = None;
     let mut memory_report = false;
     let mut memory_report_full = false;
+    let mut no_cache = false;
+    let mut cache_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -310,6 +314,25 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 aun_ir::timings::enable();
                 i += 1;
             }
+            "--no-cache" => {
+                no_cache = true;
+                i += 1;
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_flag_val(
+                    args,
+                    &mut i,
+                    "a directory argument",
+                )?));
+            }
+            a if a.starts_with("--cache-dir=") => {
+                let dir = &a["--cache-dir=".len()..];
+                if dir.is_empty() {
+                    return Err("`--cache-dir=` requires a directory argument".to_string());
+                }
+                cache_dir = Some(PathBuf::from(dir));
+                i += 1;
+            }
             "--jobs" | "-j" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -427,6 +450,8 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
         sram_section,
         memory_report,
         memory_report_full,
+        no_cache,
+        cache_dir,
         opts,
     })
 }
@@ -1430,6 +1455,7 @@ fn build_z80_bin(
     program: &mut aun_ir::IrProgram,
     parsed: &BuildArgs,
     mut opts: aun_z80::CompileOptions,
+    out_dir: &Path,
     stem: &str,
 ) -> ExitCode {
     let ext_asms = match load_and_prune_external_asms(
@@ -1469,16 +1495,16 @@ fn build_z80_bin(
         }
     }
 
-    if let Err(e) = ensure_out_dir(&parsed.out_dir) {
+    if let Err(e) = ensure_out_dir(out_dir) {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
 
-    let bin_path = parsed.out_dir.join(format!("{stem}.bin"));
-    let elf_path = parsed.out_dir.join(format!("{stem}.elf"));
-    let asm_path = parsed.out_dir.join(format!("{stem}.asm"));
-    let sym_path = parsed.out_dir.join(format!("{stem}.sym"));
-    let manifest_path = parsed.out_dir.join(format!("{stem}.manifest.json"));
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let manifest_path = out_dir.join(format!("{stem}.manifest.json"));
 
     let sym_content = format_sym_file(path, src, program, &out);
     let manifest_content = format_manifest_json(path, src, program, &out);
@@ -1497,8 +1523,8 @@ fn build_z80_bin(
     }
     for ovl in &out.overlays {
         let ovl_stem = overlay_file_stem(ovl, &out.overlays);
-        let ovl_bin = parsed.out_dir.join(format!("{ovl_stem}.bin"));
-        let ovl_asm = parsed.out_dir.join(format!("{ovl_stem}.asm"));
+        let ovl_bin = out_dir.join(format!("{ovl_stem}.bin"));
+        let ovl_asm = out_dir.join(format!("{ovl_stem}.asm"));
         if let Err(e) = write_output_file(&ovl_bin, &ovl.bin)
             .and_then(|()| write_output_file(&ovl_asm, ovl.asm_listing.as_bytes()))
         {
@@ -1506,16 +1532,16 @@ fn build_z80_bin(
             return ExitCode::FAILURE;
         }
     }
-    let inc_path = if !out.asm_layout_equates.is_empty() {
-        let p = parsed.out_dir.join(format!("{stem}.layout.inc"));
+    let has_inc = if !out.asm_layout_equates.is_empty() {
+        let p = out_dir.join(format!("{stem}.layout.inc"));
         if let Err(e) = write_output_file(&p, format_layout_inc(&out.asm_layout_equates).as_bytes())
         {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
-        Some(p)
+        true
     } else {
-        None
+        false
     };
 
     println!(
@@ -1526,14 +1552,137 @@ fn build_z80_bin(
         out.stack_analysis,
         out.overlays.len()
     );
-    println!("  bin:      {}", bin_path.display());
-    println!("  asm:      {}", asm_path.display());
-    println!("  sym:      {}", sym_path.display());
-    println!("  manifest: {}", manifest_path.display());
-    if let Some(p) = inc_path {
-        println!("  inc:      {}", p.display());
+    println!(
+        "  bin:      {}",
+        parsed.out_dir.join(format!("{stem}.bin")).display()
+    );
+    println!(
+        "  asm:      {}",
+        parsed.out_dir.join(format!("{stem}.asm")).display()
+    );
+    println!(
+        "  sym:      {}",
+        parsed.out_dir.join(format!("{stem}.sym")).display()
+    );
+    println!(
+        "  manifest: {}",
+        parsed
+            .out_dir
+            .join(format!("{stem}.manifest.json"))
+            .display()
+    );
+    if has_inc {
+        println!(
+            "  inc:      {}",
+            parsed.out_dir.join(format!("{stem}.layout.inc")).display()
+        );
     }
     ExitCode::SUCCESS
+}
+
+fn compute_level1_build_key(
+    src: &str,
+    path: &str,
+    stem: &str,
+    target_arch: aun_ir::TargetArch,
+    program: &aun_ir::IrProgram,
+    parsed: &BuildArgs,
+) -> Option<String> {
+    let mut h = aun_ir::disk_cache::Sha256::new();
+    h.update_str("aun-build-cache-v1");
+    h.update_str(aun_ir::disk_cache::compiler_fingerprint());
+    h.update_str(stem);
+    h.update_str(path);
+    h.update_str(src);
+    h.update_str(&format!("{target_arch:?}"));
+    h.update_bool(parsed.release);
+    h.update_str(&format!("{:?}", parsed.output_format));
+    h.update_bool(parsed.code_origin_override.is_some());
+    if let Some(v) = parsed.code_origin_override {
+        h.update_u16(v);
+    }
+    h.update_str(parsed.entry_fn.as_deref().unwrap_or(""));
+    h.update_bool(parsed.context_mode);
+    h.update_str(parsed.sram_section.as_deref().unwrap_or(""));
+
+    // CompileOptions
+    let o = &parsed.opts;
+    h.update_bool(o.release);
+    h.update_bool(o.check_bounds);
+    h.update_bool(o.check_transitions);
+    h.update_bool(o.check_overflow);
+    h.update_bool(o.check_bank);
+    h.update_bool(o.check_asserts);
+    h.update_bool(o.check_range);
+    h.update_u16(o.code_origin);
+    h.update_u16(o.ram_base);
+    h.update_bool(o.auto_ram_base);
+    h.update_bool(o.max_pack_effort);
+    h.update_u16(o.overlay_load_align);
+    h.update_bool(o.relocatable_ram);
+    h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
+    h.update_bool(o.allow_budget_overflow);
+    h.update_u64(o.stack_contract.noreturn_switches.len() as u64);
+    for s in &o.stack_contract.noreturn_switches {
+        h.update_str(s);
+    }
+    h.update_u64(o.stack_contract.extern_bytes.len() as u64);
+    for (k, v) in &o.stack_contract.extern_bytes {
+        h.update_str(k);
+        h.update_u16(*v);
+    }
+    h.update_u64(o.stack_contract.indirect_max_bytes.len() as u64);
+    for (k, v) in &o.stack_contract.indirect_max_bytes {
+        h.update_str(k);
+        h.update_u16(*v);
+    }
+    h.update_u64(o.stack_contract.indirect_targets.len() as u64);
+    for (k, targets) in &o.stack_contract.indirect_targets {
+        h.update_str(k);
+        h.update_u64(targets.len() as u64);
+        for t in targets {
+            h.update_str(t);
+        }
+    }
+
+    // Opt goals
+    h.update_str(&format!("{:?}", program.opt_goal));
+    let mut fn_goals: Vec<(u32, aun_ir::OptGoal)> =
+        program.fn_opt_goals.iter().map(|(&k, &v)| (k, v)).collect();
+    fn_goals.sort_unstable_by_key(|(k, _)| *k);
+    h.update_u64(fn_goals.len() as u64);
+    for (fn_id, goal) in fn_goals {
+        h.update_u32(fn_id);
+        h.update_str(&format!("{goal:?}"));
+    }
+
+    // All compiled .aun source files
+    h.update_u64(program.source_files.len() as u64);
+    for sf in &program.source_files {
+        h.update_str(sf);
+        let bytes = fs::read(sf).ok()?;
+        h.update_len_prefixed(&bytes);
+    }
+
+    // Global initializers (captures include_bytes! / include_str! assets)
+    h.update_u64(program.globals.len() as u64);
+    for g in &program.globals {
+        h.update_str(&g.name);
+        h.update_bool(g.in_rom);
+        h.update_len_prefixed(&g.init);
+    }
+
+    // External assembly inputs (expanded with -I include resolution)
+    h.update_u64(parsed.asm_paths.len() as u64);
+    for spec in &parsed.asm_paths {
+        h.update_str(&spec.path);
+        h.update_str(spec.owner_state.as_deref().unwrap_or(""));
+        h.update_bool(spec.is_startup);
+        let expanded = load_external_asm(Path::new(&spec.path), &parsed.asm_include_dirs).ok()?;
+        h.update_str(&expanded);
+    }
+
+    Some(h.finalize_hex())
 }
 
 pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
@@ -1580,13 +1729,49 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
-    match target_arch {
+
+    let active_cache_dir = if parsed.no_cache || parsed.memory_report || parsed.memory_report_full {
+        None
+    } else {
+        parsed
+            .cache_dir
+            .clone()
+            .or_else(aun_ir::disk_cache::default_cache_dir)
+    };
+    let build_cache_key = active_cache_dir
+        .as_ref()
+        .and_then(|_| compute_level1_build_key(&src, &path, stem, target_arch, &program, &parsed));
+
+    if let (Some(cache_dir), Some(key)) = (&active_cache_dir, &build_cache_key)
+        && let Ok(Some(file_count)) =
+            aun_ir::disk_cache::restore_build_entry(cache_dir, key, &parsed.out_dir)
+    {
+        aun_ir::timings::note(|| {
+            format!(
+                "build_cache: HIT ({}, {file_count} files)",
+                &key[..key.len().min(12)]
+            )
+        });
+        println!(
+            "aun build: cached ({file_count} files restored to {})",
+            parsed.out_dir.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let stage_dir = active_cache_dir
+        .as_ref()
+        .zip(build_cache_key.as_ref())
+        .and_then(|(cache_dir, _)| aun_ir::disk_cache::create_staging_dir(cache_dir).ok());
+    let effective_out_dir: &Path = stage_dir.as_deref().unwrap_or(parsed.out_dir.as_path());
+
+    let exit_code = match target_arch {
         aun_ir::TargetArch::Mcs51 => build_mcs51(
             &program,
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Mos6502 => build_mos6502(
@@ -1594,7 +1779,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Wdc65816 => build_wdc65816(
@@ -1602,7 +1787,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Spc700 => build_spc700(
@@ -1610,7 +1795,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::M68k => build_m68k(
@@ -1619,7 +1804,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.code_origin_override.map(u32::from),
             parsed.output_format,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::I8086 => build_i8086(
@@ -1628,14 +1813,14 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.code_origin_override,
             parsed.output_format,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Arm => build_arm(
             &program,
             &parsed.opts,
             parsed.release,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Aarch64 => build_aarch64(
@@ -1644,7 +1829,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.output_format,
             parsed.context_mode,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Pi32v2 => build_pi32v2(
@@ -1654,7 +1839,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.output_format,
             parsed.context_mode,
             parsed.sram_section.as_deref(),
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Wasm32 => build_wasm(
@@ -1663,21 +1848,42 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.output_format,
             parsed.context_mode,
-            &parsed.out_dir,
+            effective_out_dir,
             stem,
         ),
         aun_ir::TargetArch::Z80 => {
             if parsed.output_format == OutputFormat::Sdasz80 {
-                return build_sdasz80(&program, &parsed.opts, &parsed.out_dir, stem);
+                build_sdasz80(&program, &parsed.opts, effective_out_dir, stem)
+            } else {
+                build_z80_bin(
+                    &src,
+                    &path,
+                    &mut program,
+                    &parsed,
+                    parsed.opts.clone(),
+                    effective_out_dir,
+                    stem,
+                )
             }
-            build_z80_bin(
-                &src,
-                &path,
-                &mut program,
-                &parsed,
-                parsed.opts.clone(),
-                stem,
-            )
+        }
+    };
+
+    if let Some(stage) = stage_dir {
+        if exit_code == ExitCode::SUCCESS
+            && let (Some(cache_dir), Some(key)) = (&active_cache_dir, &build_cache_key)
+        {
+            if let Err(e) =
+                aun_ir::disk_cache::store_build_entry(cache_dir, key, &stage, &parsed.out_dir)
+            {
+                let _ = fs::remove_dir_all(&stage);
+                eprintln!("error: failed to finalize build cache entry: {e}");
+                return ExitCode::FAILURE;
+            }
+            aun_ir::timings::note(|| format!("build_cache: STORE ({})", &key[..key.len().min(12)]));
+        } else {
+            let _ = fs::remove_dir_all(&stage);
         }
     }
+
+    exit_code
 }
