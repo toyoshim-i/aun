@@ -15,6 +15,7 @@ pub(crate) mod func;
 mod inst;
 mod par_emit;
 mod runtime;
+pub(crate) use runtime::owned_smc_table_states;
 
 use crate::CompileOptions;
 pub use crate::analysis::z80_sym;

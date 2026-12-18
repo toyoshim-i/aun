@@ -16,11 +16,18 @@ fn collect_runtime_helpers(syms: &HashMap<String, u16>) -> BTreeSet<String> {
 
 fn synth_extra_flags(
     available_runtime_helpers: &BTreeSet<String>,
+    owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     h ^= u64::from(reuse_dispatch) | (u64::from(size_mode) << 1);
+    h = h.wrapping_mul(0x100000001b3);
+    for &st in owned_smc_states {
+        h ^= u64::from(st);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xfe;
     h = h.wrapping_mul(0x100000001b3);
     for name in available_runtime_helpers {
         for &b in name.as_bytes() {
@@ -129,11 +136,17 @@ pub(crate) fn prewarm_overlay_blobs(
     let available_runtime_helpers = collect_runtime_helpers(res_syms);
     let reuse_dispatch = res_syms.contains_key("__aun_jtbl_dispatch");
     let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
-    let extra_flags = synth_extra_flags(&available_runtime_helpers, reuse_dispatch, size_mode);
     let results: Vec<Result<(), String>> =
         aun_ir::parallel::par_map_indexed(blob_indices, |_, &bi| {
             let blob = &plan.blobs[bi];
             let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
+            let owned_smc_states = codegen::owned_smc_table_states(env.program, plan, blob);
+            let extra_flags = synth_extra_flags(
+                &available_runtime_helpers,
+                &owned_smc_states,
+                reuse_dispatch,
+                size_mode,
+            );
             let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
             env.synth_cache.get_or_synthesize(key, |_| {
                 synthesize_overlay_blob_stage1(
@@ -142,6 +155,7 @@ pub(crate) fn prewarm_overlay_blobs(
                     blob,
                     is_primary_blob,
                     &available_runtime_helpers,
+                    &owned_smc_states,
                     reuse_dispatch,
                     size_mode,
                     effective_fn_alias,
@@ -162,6 +176,7 @@ fn synthesize_overlay_blob_stage1(
     blob: &overlay::LoadOpSpec,
     is_primary_blob: bool,
     available_runtime_helpers: &BTreeSet<String>,
+    owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
@@ -253,6 +268,11 @@ fn synthesize_overlay_blob_stage1(
     for &gid in &blob.rom_global_ids {
         blob_local_defs.insert(env.program.globals[gid].name.clone());
     }
+    if let Some(mdef) = env.program.machines.get(blob.machine_id as usize) {
+        for &to_state in owned_smc_states {
+            blob_local_defs.insert(format!("{}_smc_tbl_s{}", mdef.name, to_state));
+        }
+    }
 
     let mut external_text = String::new();
     codegen::append_overlay_naked_asms(&mut external_text, env.program, plan, blob);
@@ -287,9 +307,15 @@ pub(crate) fn compile_overlay_blob(
     });
     let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
     let available_runtime_helpers = collect_runtime_helpers(visible_syms);
+    let owned_smc_states = codegen::owned_smc_table_states(env.program, plan, blob);
     let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
     let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
-    let extra_flags = synth_extra_flags(&available_runtime_helpers, reuse_dispatch, size_mode);
+    let extra_flags = synth_extra_flags(
+        &available_runtime_helpers,
+        &owned_smc_states,
+        reuse_dispatch,
+        size_mode,
+    );
     let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
 
     let synth = env.synth_cache.get_or_synthesize(key, |_| {
@@ -299,6 +325,7 @@ pub(crate) fn compile_overlay_blob(
             blob,
             is_primary_blob,
             &available_runtime_helpers,
+            &owned_smc_states,
             reuse_dispatch,
             size_mode,
             effective_fn_alias,
@@ -510,5 +537,88 @@ pub fn main() -> u8 {
             assert_eq!(o1.asm_listing, o4.asm_listing);
             assert_eq!(o1.symbols, o4.symbols);
         }
+    }
+
+    #[test]
+    fn issue731_multi_space_pruned_state_emits_smc_table_in_primary_blob() {
+        // Reproduce #731: a `#[dispatch(patchable)]` machine has a multi-space overlay
+        // slot (`spaces: [MainRam, HighRam]`) so spill probing initially creates two blobs
+        // for each state (with the secondary blob owning `Game_smc_tbl_sN`), then prunes
+        // the empty secondary blob when the state fits in MainRam. The final primary blob
+        // must NOT reuse the cached table-less probe blob and must emit `Game_smc_tbl_sN`.
+        let src = r#"
+target pc88sr : z80 {
+    space MainRam     @ 0x0100..0x7FFF;
+    space HighMainRam @ 0x8000..0xBFFF;
+    stack MainStack   @ 0xDE00..0xDFFF;
+    on_swap(ops: &const [LoadOp]) => my_swap(ops);
+}
+
+static mut LAST_OPS: u8 = 0u8;
+
+fn my_swap(ops: &const [LoadOp]) {
+    LAST_OPS = ops.len() as u8;
+}
+
+#[dispatch(patchable)]
+machine Game {
+    #[swap_boundary(MainRam, HighMainRam)]
+    state StateA { a: u8 };
+    #[swap_boundary(MainRam, HighMainRam)]
+    state StateB { b: u8 };
+
+    transitions {
+        StateA -> StateB;
+        StateB -> StateA;
+    }
+
+    on StateA {
+        fn step(&mut self, x: u8) -> u8 {
+            let v: u8 = x +% self.a;
+            goto StateB { b: v };
+            v
+        }
+        fn render(&mut self, x: u8) -> u8 {
+            x ^ self.a
+        }
+        fn aux(&mut self, x: u8) -> u8 {
+            x +% 3u8
+        }
+    }
+    on StateB {
+        fn step(&mut self, x: u8) -> u8 {
+            let v: u8 = x +% self.b;
+            goto StateA { a: v };
+            v
+        }
+        fn render(&mut self, x: u8) -> u8 {
+            x ^ self.b
+        }
+        fn aux(&mut self, x: u8) -> u8 {
+            x +% 5u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let mut g: Game = Game::new();
+    let v1: u8 = g.step(1u8) +% g.render(2u8) +% g.aux(3u8);
+    let v2: u8 = g.step(v1) +% g.render(v1) +% g.aux(v1);
+    g.step(v2)
+}
+"#;
+        let program = aun_front::compile_str(0, src).expect("front compile should succeed");
+        let mut opts = CompileOptions::release();
+        opts.code_origin = 0x0100;
+        opts.ram_base = 0xC000;
+        let out = compile_z80_with_options(&program, &[], opts).expect(
+            "issue #731: pruned multi-space state must emit its SMC table and link cleanly",
+        );
+        assert!(
+            out.overlays
+                .iter()
+                .any(|o| o.symbols.keys().any(|k| k.starts_with("Game_smc_tbl_s"))),
+            "expected at least one overlay blob to define a Game_smc_tbl_s* table"
+        );
     }
 }

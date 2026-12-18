@@ -4,6 +4,7 @@ mod smc_swap;
 
 pub(super) use div::*;
 pub(super) use mul::*;
+pub(crate) use smc_swap::owned_smc_table_states;
 pub(super) use smc_swap::*;
 
 use crate::lir::builder as b;

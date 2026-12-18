@@ -35,6 +35,32 @@ pub(in crate::codegen) fn smc_bind_label(mdef: &MachineDef) -> String {
     format!("__aun_smc_bind_{}", mdef.name)
 }
 
+pub(crate) fn owned_smc_table_states(
+    program: &IrProgram,
+    plan: &crate::overlay::OverlayPlan,
+    blob: &crate::overlay::LoadOpSpec,
+) -> Vec<u8> {
+    let Some(mdef) = program.machines.get(blob.machine_id as usize) else {
+        return Vec::new();
+    };
+    let methods = smc_methods(program, mdef);
+    let has_boundaries = plan
+        .machine_has_boundaries
+        .get(blob.machine_id as usize)
+        .copied()
+        .unwrap_or(false);
+    if !smc_uses_table_binder(mdef, methods.len(), has_boundaries) {
+        return Vec::new();
+    }
+    smc_target_states(program, blob.machine_id)
+        .into_iter()
+        .filter(|&to_state| {
+            smc_table_owner_blob(program, plan, blob.machine_id, to_state)
+                == Some(blob.blob_id as usize)
+        })
+        .collect()
+}
+
 pub(in crate::codegen) fn smc_table_owner_blob(
     program: &IrProgram,
     plan: &crate::overlay::OverlayPlan,
