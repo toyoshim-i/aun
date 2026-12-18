@@ -17,7 +17,6 @@
 
 pub mod asm;
 pub mod codegen;
-mod const_div;
 pub mod layout;
 mod overlay;
 mod peephole;

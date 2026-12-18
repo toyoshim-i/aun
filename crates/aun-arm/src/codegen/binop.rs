@@ -358,25 +358,15 @@ impl<'a> Codegen<'a> {
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 // Hardware SDIV/UDIV + MLS for remainder on Cortex-M33; 64-by-32 helper for 32-bit fixed Div.
+                // #745: Cortex-M33 hardware sdiv/udiv early-terminates in ~4-6 cyc (1 insn, 0 extra
+                // scratch regs) on small/medium quotients, beating unhoisted Granlund–Montgomery
+                // multiply (6-7 insns, ~7-8 cyc) by ~570-610 cyc/block on real Pico 2 hardware DWT.
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
                 let div_mn = if signed { "sdiv" } else { "udiv" };
-                if frac_bits == 0
-                    && sz <= 4
-                    && self.program.fn_opt_goal(fid) == aun_ir::OptGoal::Speed
-                    && let Some(d_raw) = self.const_val_ext(rhs, sz, signed)
-                    && if signed {
-                        let ad = (d_raw as i32).unsigned_abs();
-                        ad >= 3 && !ad.is_power_of_two()
-                    } else {
-                        d_raw >= 3 && !d_raw.is_power_of_two()
-                    }
-                    && self.try_emit_const_div_rem(fid, dst, op, lhs, sz, signed, d_raw)
-                {
-                    // #737, #741: Handled by Granlund–Montgomery strength reduction.
-                } else if op == IrBinOp::Div && frac_bits == 0 {
+                if op == IrBinOp::Div && frac_bits == 0 {
                     let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
                     let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
@@ -778,147 +768,6 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn pick_unpinned_scratch(&self, avoid: &[&str]) -> &'static str {
         self.try_pick_unpinned_scratch(avoid).unwrap_or("r0")
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_emit_const_div_rem(
-        &mut self,
-        fid: u32,
-        dst: ValueId,
-        op: IrBinOp,
-        lhs: ValueId,
-        sz: u16,
-        signed: bool,
-        d_raw: u32,
-    ) -> bool {
-        // #737, #741: Strength-reduce constant-divisor integer Div/Rem to Granlund–Montgomery
-        // reciprocal multiply while respecting `cluster_pin_mask` and `r0_r1_intra_avail`.
-        let lr_hint = self.pick_unpinned_scratch(&[]);
-        // Check scratch register availability BEFORE emitting any instructions so we can
-        // cleanly fall back to hardware sdiv/udiv if all scratch registers are cluster-pinned.
-        let need_two_scratch = !signed || op == IrBinOp::Rem;
-        let lr_existing = self
-            .reg
-            .val_to_reg
-            .get(&lhs)
-            .map(|c| ARM_REG_POOL[c.reg_idx as usize]);
-        let est_lr = lr_existing.unwrap_or(lr_hint);
-        let Some(s1_cand) = self.try_pick_unpinned_scratch(&[est_lr]) else {
-            return false;
-        };
-        if need_two_scratch && self.try_pick_unpinned_scratch(&[est_lr, s1_cand]).is_none() {
-            return false;
-        }
-
-        let lr = self.read_val_reg(lr_hint, fid, lhs, sz, signed);
-        let Some(s1_pick) = self.try_pick_unpinned_scratch(&[lr]) else {
-            return false;
-        };
-        if need_two_scratch && self.try_pick_unpinned_scratch(&[lr, s1_pick]).is_none() {
-            return false;
-        }
-        let ext = if sz >= 4 {
-            ValExt::Full
-        } else {
-            ValExt::Unknown
-        };
-
-        if signed {
-            let d = d_raw as i32;
-            let (m, shift) = crate::const_div::magic_signed_32(d);
-            let m_reg = self.prepare_scratch_reg(fid, s1_pick);
-            self.emit_mov32(m_reg, m as u32);
-            if d > 0 && m < 0 {
-                let _ = writeln!(self.asm, "    smmla {m_reg}, {lr}, {m_reg}, {lr}");
-            } else if d < 0 && m > 0 {
-                let _ = writeln!(self.asm, "    smmul {m_reg}, {lr}, {m_reg}");
-                let _ = writeln!(self.asm, "    sub {m_reg}, {m_reg}, {lr}");
-            } else {
-                let _ = writeln!(self.asm, "    smmul {m_reg}, {lr}, {m_reg}");
-            }
-            if shift > 0 {
-                let _ = writeln!(self.asm, "    asr {m_reg}, {m_reg}, #{shift}");
-            }
-            if op == IrBinOp::Div {
-                let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                let _ = writeln!(self.asm, "    add {}, {m_reg}, {m_reg}, lsr #31", dst_t.reg);
-                self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-            } else {
-                let _ = writeln!(self.asm, "    add {m_reg}, {m_reg}, {m_reg}, lsr #31");
-                let d_pick = self
-                    .try_pick_unpinned_scratch(&[lr, m_reg])
-                    .expect("verified two unpinned scratch regs");
-                let d_reg = self.prepare_scratch_reg(fid, d_pick);
-                self.emit_mov32(d_reg, d as u32);
-                let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                let _ = writeln!(self.asm, "    mls {}, {m_reg}, {d_reg}, {lr}", dst_t.reg);
-                self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-            }
-        } else {
-            let (m, add_ind, shift) = crate::const_div::magic_unsigned_32(d_raw);
-            let hi_reg = self.prepare_scratch_reg(fid, s1_pick);
-            let lo_pick = self
-                .try_pick_unpinned_scratch(&[lr, hi_reg])
-                .expect("verified two unpinned scratch regs");
-            let lo_reg = self.prepare_scratch_reg(fid, lo_pick);
-            self.emit_mov32(hi_reg, m);
-            let _ = writeln!(self.asm, "    umull {lo_reg}, {hi_reg}, {lr}, {hi_reg}");
-            if !add_ind {
-                if op == IrBinOp::Div {
-                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                    if shift > 0 {
-                        let _ = writeln!(self.asm, "    lsr {}, {hi_reg}, #{shift}", dst_t.reg);
-                    } else if dst_t.reg != hi_reg {
-                        let _ = writeln!(self.asm, "    mov {}, {hi_reg}", dst_t.reg);
-                    }
-                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                } else {
-                    if shift > 0 {
-                        let _ = writeln!(self.asm, "    lsr {hi_reg}, {hi_reg}, #{shift}");
-                    }
-                    self.emit_mov32(lo_reg, d_raw);
-                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                    let _ = writeln!(self.asm, "    mls {}, {hi_reg}, {lo_reg}, {lr}", dst_t.reg);
-                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                }
-            } else {
-                let _ = writeln!(self.asm, "    sub {lo_reg}, {lr}, {hi_reg}");
-                if shift == 1 {
-                    if op == IrBinOp::Div {
-                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                        let _ = writeln!(
-                            self.asm,
-                            "    add {}, {hi_reg}, {lo_reg}, lsr #1",
-                            dst_t.reg
-                        );
-                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                    } else {
-                        let _ = writeln!(self.asm, "    add {hi_reg}, {hi_reg}, {lo_reg}, lsr #1");
-                        self.emit_mov32(lo_reg, d_raw);
-                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                        let _ =
-                            writeln!(self.asm, "    mls {}, {hi_reg}, {lo_reg}, {lr}", dst_t.reg);
-                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                    }
-                } else {
-                    let _ = writeln!(self.asm, "    add {hi_reg}, {hi_reg}, {lo_reg}, lsr #1");
-                    if op == IrBinOp::Div {
-                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                        let _ =
-                            writeln!(self.asm, "    lsr {}, {hi_reg}, #{}", dst_t.reg, shift - 1);
-                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                    } else {
-                        let _ = writeln!(self.asm, "    lsr {hi_reg}, {hi_reg}, #{}", shift - 1);
-                        self.emit_mov32(lo_reg, d_raw);
-                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                        let _ =
-                            writeln!(self.asm, "    mls {}, {hi_reg}, {lo_reg}, {lr}", dst_t.reg);
-                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                    }
-                }
-            }
-        }
-        true
     }
 
     pub(super) fn emit_select(

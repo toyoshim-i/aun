@@ -1626,7 +1626,7 @@ fn arm_e2e_issue685_phi_slot_mul64_in_join_block() {
 }
 
 #[test]
-fn arm_e2e_issue737_const_div_rem_granlund_montgomery() {
+fn arm_e2e_issue745_const_div_rem_uses_hw_sdiv_udiv() {
     let src = r#"
         target pico2 : arm(cortex_m33) {
             space XipFlash @ 0x10000000..0x103FFFFF;
@@ -1666,19 +1666,20 @@ fn arm_e2e_issue737_const_div_rem_granlund_montgomery() {
             run_unsigned(IN_U);
         }
     "#;
-    let prog = aun_front::compile_str(0, src).expect("front #737");
-    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #737 speed");
+    let prog = aun_front::compile_str(0, src).expect("front #745");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #745 speed");
 
+    // #745: Cortex-M33 uses hardware sdiv/udiv (early termination) instead of unhoisted GM multiply.
     assert!(
-        !out.asm_listing.contains("sdiv ") && !out.asm_listing.contains("udiv "),
-        "issue #737: Speed mode must strength-reduce all constant divisors without sdiv/udiv:\n{}",
+        out.asm_listing.contains("sdiv ") && out.asm_listing.contains("udiv "),
+        "issue #745: Cortex-M33 Speed mode should use hardware sdiv/udiv:\n{}",
         out.asm_listing
     );
     assert!(
-        out.asm_listing.contains("smmul ")
-            && out.asm_listing.contains("smmla ")
-            && out.asm_listing.contains("umull "),
-        "issue #737: expected smmul, smmla, and umull in Speed mode:\n{}",
+        !out.asm_listing.contains("smmul ")
+            && !out.asm_listing.contains("smmla ")
+            && !out.asm_listing.contains("umull "),
+        "issue #745: Cortex-M33 should not emit unhoisted GM multiply sequences:\n{}",
         out.asm_listing
     );
 
@@ -1790,8 +1791,8 @@ fn arm_e2e_issue741_const_udiv_preserves_cluster_pinned_base_reg() {
     let prog = aun_front::compile_str(0, src).expect("front #741");
     let out = compile_arm(&prog, CompileOptions::release()).expect("arm #741");
     assert!(
-        !out.asm_listing.contains("udiv "),
-        "issue #741: expected Granlund-Montgomery lowering for / 16129u32:\n{}",
+        out.asm_listing.contains("udiv "),
+        "issue #745/#741: expected hardware udiv for / 16129u32:\n{}",
         out.asm_listing
     );
     let mut vm = ThumbVm::new();
