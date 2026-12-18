@@ -302,7 +302,13 @@ impl Codegen<'_> {
         self.reg.flush_pending_frees();
         let saved_r12 = self.reg.r12_intra_avail;
         let saved_r01 = self.reg.r0_r1_intra_avail;
-        if saved_r12 {
+        // Only use `r12` as `RdLo` when `r12` is NOT reserved for a cross-block variable
+        // (such as `&mut self` in `fn_slot_regs`) or pinned in this BB; otherwise use `r1`
+        // so live `r12` is never clobbered across the loop (#776).
+        let use_r12 = saved_r12
+            && (self.reg.cb_pool_mask & (1 << ARM_R12_IDX)) == 0
+            && (self.reg.cluster_pin_mask & (1 << ARM_R12_IDX)) == 0;
+        if use_r12 {
             self.evict_reg_if_live(fid, ARM_R12_IDX, None);
         }
         if saved_r01 {
@@ -359,11 +365,20 @@ impl Codegen<'_> {
         } else {
             ("umull", "umlal")
         };
+        let lo_reg = if use_r12 && ra2 != "r12" && rb2 != "r12" {
+            "r12"
+        } else {
+            "r1"
+        };
+        debug_assert_ne!(ra2, lo_reg);
+        debug_assert_ne!(rb2, lo_reg);
+        debug_assert_ne!(ra2, "r0");
+        debug_assert_ne!(rb2, "r0");
         let hi_sh = 32 - mac.k;
-        let _ = writeln!(self.asm, "    {mul_mn} r12, r0, {ra1}, {rb1}");
-        let _ = writeln!(self.asm, "    {mla_mn} r12, r0, {ra2}, {rb2}");
-        let _ = writeln!(self.asm, "    lsr r12, r12, #{}", mac.k);
-        let _ = writeln!(self.asm, "    orr r0, r12, r0, lsl #{hi_sh}");
+        let _ = writeln!(self.asm, "    {mul_mn} {lo_reg}, r0, {ra1}, {rb1}");
+        let _ = writeln!(self.asm, "    {mla_mn} {lo_reg}, r0, {ra2}, {rb2}");
+        let _ = writeln!(self.asm, "    lsr {lo_reg}, {lo_reg}, #{}", mac.k);
+        let _ = writeln!(self.asm, "    orr r0, {lo_reg}, r0, lsl #{hi_sh}");
 
         let dst_t = self.alloc_dst_reg(*dst_v, 4, "r0");
         if dst_t.reg != "r0" {

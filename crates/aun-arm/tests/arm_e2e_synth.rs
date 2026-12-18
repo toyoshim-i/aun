@@ -949,3 +949,129 @@ fn arm_e2e_issue772_unroll_98_catmull_rom_preserves_adc_osr_bias_and_zero_spills
     }
     assert_eq!(vm.read32(0x2001_0200), expected_sum, "#772 VM mismatch");
 }
+
+/// Issue #776: fused 64-bit MAC (`smull`/`smlal`) lowering must NOT clobber `r12` when `r12`
+/// holds a cross-block variable (such as `&mut self` pinned across a filter loop).
+#[test]
+fn arm_e2e_issue776_fused_mac_shr_preserves_live_r12_self_ptr() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20010000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+
+        struct Svf {
+            pad0: [i32; 9],
+            ic1: i32,
+            ic2: i32,
+            a1: i32,
+            a2: i32,
+            a3: i32,
+        }
+
+        static mut STATE: Svf @ 0x20010000;
+        static mut BUF: [i16; 32] @ 0x20010100;
+        static mut OUT_IC1: i32 @ 0x20010200;
+        static mut OUT_IC2: i32 @ 0x20010204;
+
+        #[inline(always)]
+        fn mac_shr28(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r12, r0, r0, r1\nsmlal r12, r0, r2, r3\nlsr r12, r12, #28\norr r0, r12, r0, lsl #4",
+                    in("r0") a1,
+                    in("r1") b1,
+                    in("r2") a2,
+                    in("r3") b2,
+                    out("r0") res,
+                    clobbers(r0, r1, r2, r3, r12)
+                );
+            }
+            res
+        }
+
+        #[inline(always)]
+        fn mac_shr28_r1(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r1, r0, r0, r1\nsmlal r1, r0, r2, r3\nlsr r1, r1, #28\norr r0, r1, r0, lsl #4",
+                    in("r0") a1,
+                    in("r1") b1,
+                    in("r2") a2,
+                    in("r3") b2,
+                    out("r0") res,
+                    clobbers(r0, r1, r2, r3)
+                );
+            }
+            res
+        }
+
+        #[hot]
+        #[inline(never)]
+        fn render_svf(s: &mut Svf, buf: &mut [i16; 32], len: u32) {
+            let mut ic1: i32 = s.ic1;
+            let mut ic2: i32 = s.ic2;
+            let a1: i32 = s.a1;
+            let a2: i32 = s.a2;
+            let a3: i32 = s.a3;
+            for n in 0u32..len {
+                let x: i32 = (buf[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_r1(a1, ic1, a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_r1(a2, ic1, a3, v3);
+                ic1 = (v1 *% 2i32) -% ic1;
+                ic2 = (v2 *% 2i32) -% ic2;
+                buf[n] = (v2 >> 8i32) as| i16;
+            }
+            s.ic1 = ic1;
+            s.ic2 = ic2;
+        }
+
+        pub fn main() {
+            STATE.ic1 = 1000i32;
+            STATE.ic2 = -500i32;
+            STATE.a1 = 200_000_000i32;
+            STATE.a2 = 50_000_000i32;
+            STATE.a3 = 12_000_000i32;
+            for i in 0u32..8u32 {
+                BUF[i] = ((i as i32) *% 1000i32 -% 3000i32) as i16;
+            }
+            render_svf(&mut STATE, &mut BUF, 8u32);
+            OUT_IC1 = STATE.ic1;
+            OUT_IC2 = STATE.ic2;
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #776");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #776");
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "issue #776: VM must complete without faulting on corrupted r12 (got {stop:?}):\n{}",
+        out.asm_listing
+    );
+
+    let mut ic1 = 1000i32;
+    let mut ic2 = -500i32;
+    let (a1, a2, a3) = (200_000_000i32, 50_000_000i32, 12_000_000i32);
+    for n in 0..8i32 {
+        let sample = n * 1000 - 3000;
+        let x = sample << 8;
+        let v3 = x.wrapping_sub(ic2);
+        let v1 = ((i64::from(a1) * i64::from(ic1) + i64::from(a2) * i64::from(v3)) >> 28) as i32;
+        let v2 = ic2.wrapping_add(
+            ((i64::from(a2) * i64::from(ic1) + i64::from(a3) * i64::from(v3)) >> 28) as i32,
+        );
+        ic1 = v1.wrapping_mul(2).wrapping_sub(ic1);
+        ic2 = v2.wrapping_mul(2).wrapping_sub(ic2);
+    }
+    assert_eq!(vm.read32(0x2001_0200) as i32, ic1, "#776 ic1 mismatch");
+    assert_eq!(vm.read32(0x2001_0204) as i32, ic2, "#776 ic2 mismatch");
+}
