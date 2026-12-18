@@ -1,0 +1,160 @@
+//! Deterministic, zero-dependency scoped parallel helpers backed by `std::thread::scope`.
+//!
+//! Concurrency defaults to `std::thread::available_parallelism()` and can be overridden via
+//! `--jobs N` (`-j N`) or the `AUN_JOBS` environment variable (set to `1` for serial execution
+//! and CI determinism checks).
+//!
+//! Every helper uses a dynamic `AtomicUsize` work-stealing cursor so uneven items (such as one
+//! large function alongside many small helpers) balance across workers, while collecting outputs
+//! into their canonical index order to guarantee bit-for-bit determinism.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Explicit `--jobs` override (`0` means unset).
+static FORCE_JOBS: AtomicUsize = AtomicUsize::new(0);
+static ENV_OR_DEFAULT_JOBS: OnceLock<usize> = OnceLock::new();
+
+/// Explicitly sets the worker thread count for the current process (`--jobs N`).
+/// Clamped to at least `1`.
+pub fn set_jobs(n: usize) {
+    FORCE_JOBS.store(n.max(1), Ordering::Relaxed);
+}
+
+/// Returns the active worker thread count (`>= 1`).
+#[inline]
+pub fn jobs() -> usize {
+    let forced = FORCE_JOBS.load(Ordering::Relaxed);
+    if forced > 0 {
+        return forced;
+    }
+    *ENV_OR_DEFAULT_JOBS.get_or_init(|| {
+        if let Ok(v) = std::env::var("AUN_JOBS")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            return parsed.max(1);
+        }
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+/// Maps `items` in parallel with `f(index, &item)`, returning results in canonical index order.
+pub fn par_map_indexed<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    let n = items.len();
+    let workers = jobs().min(n);
+    if n <= 1 || workers <= 1 {
+        return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let next_idx = &next_idx;
+            let slots = &slots;
+            let f = &f;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let val = f(i, &items[i]);
+                    *slots[i].lock().unwrap() = Some(val);
+                }
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("worker populated slot"))
+        .collect()
+}
+
+/// Consumes `items` in parallel with `f(index, item)`, returning results in canonical index order.
+pub fn par_map_into<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(usize, T) -> R + Sync,
+{
+    let n = items.len();
+    let workers = jobs().min(n);
+    if n <= 1 || workers <= 1 {
+        return items
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| f(i, x))
+            .collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let in_slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
+    let out_slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let next_idx = &next_idx;
+            let in_slots = &in_slots;
+            let out_slots = &out_slots;
+            let f = &f;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let item = in_slots[i]
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unique index taken once");
+                    let val = f(i, item);
+                    *out_slots[i].lock().unwrap() = Some(val);
+                }
+            });
+        }
+    });
+
+    out_slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("worker populated slot"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_map_indexed_and_into_are_deterministic_across_worker_counts() {
+        let input: Vec<u32> = (0..64).collect();
+        let prev = FORCE_JOBS.load(Ordering::Relaxed);
+
+        set_jobs(1);
+        let serial_ref = par_map_indexed(&input, |i, &x| (i as u32) * 100 + x * x);
+        let serial_into = par_map_into(input.clone(), |i, x| (i as u32) * 100 + x * x);
+
+        set_jobs(4);
+        let par_ref = par_map_indexed(&input, |i, &x| (i as u32) * 100 + x * x);
+        let par_into = par_map_into(input, |i, x| (i as u32) * 100 + x * x);
+
+        FORCE_JOBS.store(prev, Ordering::Relaxed);
+
+        assert_eq!(serial_ref, par_ref);
+        assert_eq!(serial_into, par_into);
+        assert_eq!(serial_ref, serial_into);
+        assert!(par_map_indexed::<u32, u32, _>(&[], |_, &x| x).is_empty());
+        assert_eq!(par_map_into(vec![42u32], |i, x| (i, x)), vec![(0, 42)]);
+    }
+}

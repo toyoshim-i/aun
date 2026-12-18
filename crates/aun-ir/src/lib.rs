@@ -22,6 +22,7 @@ pub mod opt;
 pub mod osr;
 pub mod outline;
 pub mod overlay;
+pub mod parallel;
 pub mod pipeline;
 pub mod regalloc;
 pub mod saturating;

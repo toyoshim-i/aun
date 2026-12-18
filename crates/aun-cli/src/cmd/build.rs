@@ -310,6 +310,29 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 aun_ir::timings::enable();
                 i += 1;
             }
+            "--jobs" | "-j" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("`--jobs` requires a positive integer".to_string());
+                };
+                let n: usize = val
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid `--jobs` value `{val}` (expected >= 1)"))?;
+                aun_ir::parallel::set_jobs(n);
+                i += 1;
+            }
+            a if a.starts_with("--jobs=") => {
+                let val = &a["--jobs=".len()..];
+                let n: usize = val
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid `--jobs` value `{val}` (expected >= 1)"))?;
+                aun_ir::parallel::set_jobs(n);
+                i += 1;
+            }
             a if a.starts_with("--checks=") => {
                 explicit_checks = Some(a["--checks=".len()..].to_string());
                 i += 1;
