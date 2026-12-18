@@ -6,7 +6,15 @@ use std::collections::{HashMap, HashSet};
 /// references bound exclusively to static addresses (e.g. `let ids: &[u8; 4] = &G.hand_id;`)
 /// into direct `LoadLocal`/`StoreLocal` instructions so `mem2reg` and local forwarding
 /// fold every use to a compile-time fixed address without disturbing runtime IX alias slots.
-pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bool {
+///
+/// When `promote_ref_params` is `true` (32/64-bit register-rich targets such as ARM), also
+/// converts non-escaping read-only `AddrLocal(param_slot)` + `LoadPtr` on `&T`/`&mut T`
+/// parameters (e.g. `&mut self`) into direct `LoadLocal(param_slot)` so the parameter stays
+/// in a callee-saved register instead of spilling to its static param slot (#750).
+pub(super) fn lower_non_escaping_scalar_addr_locals(
+    func: &mut IrFunction,
+    promote_ref_params: bool,
+) -> bool {
     // First collect ValueIds known to be compile-time static addresses.
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
     let mut static_addrs: HashSet<ValueId> = HashSet::new();
@@ -104,13 +112,16 @@ pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bo
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrInst::AddrLocal { dst, slot } = inst
-                && (*slot as usize) >= func.param_count
-                && has_static_store.contains(slot)
-                && !non_static_slot.contains(slot)
                 && let Some(local) = func.locals.get(*slot as usize)
                 && matches!(local.ty, IrType::Ref { .. })
             {
-                addr_defs.insert(*dst, (*slot, local.ty.clone()));
+                let is_static_non_param = (*slot as usize) >= func.param_count
+                    && has_static_store.contains(slot)
+                    && !non_static_slot.contains(slot);
+                let is_ref_param = promote_ref_params && (*slot as usize) < func.param_count;
+                if is_static_non_param || is_ref_param {
+                    addr_defs.insert(*dst, (*slot, local.ty.clone()));
+                }
             }
         }
     }
@@ -119,7 +130,7 @@ pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bo
     }
 
     // Disqualify any AddrLocal value that is used as anything other than a non-volatile
-    // LoadPtr (or static-address StorePtr) matching the local's exact type.
+    // LoadPtr (or static-address StorePtr for non-param locals) matching the local's exact type.
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
@@ -142,8 +153,10 @@ pub(super) fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bo
                     volatile: false,
                 } => {
                     addr_defs.remove(val);
-                    if let Some((_, lty)) = addr_defs.get(addr)
-                        && (ty != lty || !static_addrs.contains(val))
+                    if let Some((slot, lty)) = addr_defs.get(addr)
+                        && ((*slot as usize) < func.param_count
+                            || ty != lty
+                            || !static_addrs.contains(val))
                     {
                         addr_defs.remove(addr);
                     }
@@ -1165,7 +1178,7 @@ mod tests {
             ],
             next_val: 14,
         };
-        assert!(lower_non_escaping_scalar_addr_locals(&mut func));
+        assert!(lower_non_escaping_scalar_addr_locals(&mut func, false));
         assert!(
             !func
                 .blocks

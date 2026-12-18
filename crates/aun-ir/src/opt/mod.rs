@@ -567,7 +567,9 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
     let mut any_sroa = false;
     for _ in 0..8 {
         let mut changed = false;
-        changed |= lower_non_escaping_scalar_addr_locals(func);
+        let promote_ref_params =
+            cfg.data_layout.pointer_bytes >= 4 && !cfg.rematerialize_local_loads;
+        changed |= lower_non_escaping_scalar_addr_locals(func, promote_ref_params);
         let did_sroa = sroa::sroa_local_arrays(func);
         any_sroa |= did_sroa;
         changed |= did_sroa;

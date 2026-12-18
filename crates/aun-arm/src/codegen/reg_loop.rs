@@ -13,12 +13,12 @@
 
 use super::le16::CoalescedLe16;
 use super::reg::{
-    ARM_R0_IDX, ARM_R1_IDX, ARM_R2_IDX, ARM_R3_IDX, ARM_R12_IDX, ARM_REG_POOL, BlockRegState,
-    SharedPtrBase, SharedPtrPlan,
+    ARM_CALLEE_SAVED_COUNT, ARM_R0_IDX, ARM_R1_IDX, ARM_R2_IDX, ARM_R3_IDX, ARM_R12_IDX,
+    ARM_REG_POOL, BlockRegState, SharedPtrBase, SharedPtrPlan,
 };
 use super::sat::SatClampEmit;
 use super::{Codegen, PhiCopyMap, ValueId};
-use crate::layout::type_size;
+use crate::layout::{GlobalLoc, type_size};
 use aun_ir::{BasicBlock, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator};
 use std::collections::{HashMap, HashSet};
 
@@ -689,10 +689,32 @@ impl<'a> Codegen<'a> {
         }
         entry_ram_globals.sort_unstable();
 
-        // Determine which entry-block RAM globals are used strictly as scalar LoadPtr/StorePtr
-        // address operands across the whole function.
-        let mut scalar_addr_only: HashSet<ValueId> =
-            entry_ram_globals.iter().map(|&(_, v, _)| v).collect();
+        // Also collect scalar-only `FieldAddr(base, 0..=4095)` instructions so derived struct
+        // field pointers fold onto `[rBase, #off]` via `compute_fn_deferred_off_addrs` instead
+        // of stealing callee-saved registers or spilling to `[r9]` (#750).
+        let mut field_cands: Vec<(ValueId, ValueId)> = Vec::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                if let IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } = inst
+                    && *byte_offset <= 4095
+                    && fn_val_sizes.contains_key(dst)
+                {
+                    field_cands.push((*base, *dst));
+                }
+            }
+        }
+
+        // Determine which entry-block RAM globals and FieldAddrs are used strictly as scalar
+        // LoadPtr/StorePtr address operands across the whole function.
+        let mut scalar_addr_only: HashSet<ValueId> = entry_ram_globals
+            .iter()
+            .map(|&(_, v, _)| v)
+            .chain(field_cands.iter().map(|&(_, d)| d))
+            .collect();
         if !scalar_addr_only.is_empty() {
             for blk in &func.blocks {
                 for inst in &blk.insts {
@@ -745,6 +767,16 @@ impl<'a> Codegen<'a> {
                 clusters.push((vid, Vec::new()));
             }
         }
+        // Group scalar-only `FieldAddr(base, 0..=4095)` followers by `base` (#750).
+        let mut field_by_base: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for (base, dst) in field_cands {
+            if scalar_addr_only.contains(&dst) {
+                field_by_base.entry(base).or_default().push(dst);
+            }
+        }
+        for (base, followers) in field_by_base {
+            clusters.push((base, followers));
+        }
 
         let mut pruned_sizes = fn_val_sizes.clone();
         let mut has_excluded = false;
@@ -767,10 +799,36 @@ impl<'a> Codegen<'a> {
         }
 
         // Verify every cluster whose followers were excluded got a unique-owner color for its
-        // anchor (matching `compute_fn_deferred_off_addrs`'s unique-owner requirement). If any
-        // anchor missed, restore its followers and re-allocate once.
+        // anchor (matching `compute_fn_deferred_off_addrs`'s unique-owner requirement). A
+        // `LoadLocal(s)` sharing its color with read-only slot `s` (e.g. `&mut self`) is a
+        // single logical owner, not two (#750). If any anchor missed, restore its followers and
+        // re-allocate once.
+        let mut written_slots: HashSet<SlotId> = HashSet::new();
+        let mut load_of_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::StoreLocal { slot, .. } => {
+                        written_slots.insert(*slot);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        load_of_slot.insert(*dst, *slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut color_owners: HashMap<u8, usize> = HashMap::new();
-        for &c in alloc.slot_regs.values().chain(alloc.val_regs.values()) {
+        for &c in alloc.slot_regs.values() {
+            *color_owners.entry(c).or_default() += 1;
+        }
+        for (&vid, &c) in &alloc.val_regs {
+            if let Some(&slot) = load_of_slot.get(&vid)
+                && !written_slots.contains(&slot)
+                && alloc.slot_regs.get(&slot) == Some(&c)
+            {
+                continue;
+            }
             *color_owners.entry(c).or_default() += 1;
         }
         let mut restored_any = false;
@@ -802,5 +860,277 @@ impl<'a> Codegen<'a> {
             callee_saved_regs,
             caller_saved_regs,
         )
+    }
+
+    /// Cross-block immediate-offset address folding (#314):
+    /// Folds `Add(base, imm)`, `FieldAddr(base, imm)`, constant `IndexAddr`, or nearby
+    /// `AddrGlobal(Ram)` whose base address is already resident in a unique callee-saved
+    /// register (`fn_val_regs`) and whose every use across the function is a scalar
+    /// `LoadPtr`/`StorePtr` into direct `[r_base, #imm]` addressing (0 <= imm <= 4095),
+    /// eliminating `[r9]` spills and reloads of derived MMIO/static addresses.
+    pub(super) fn compute_fn_deferred_off_addrs(
+        &self,
+        func: &IrFunction,
+        must_be_in_ram: &HashSet<ValueId>,
+        bb_cb_live_masks: &mut [u16],
+    ) -> HashMap<ValueId, (ValueId, u32)> {
+        let mut out: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        if self.fn_val_regs.is_empty() {
+            return out;
+        }
+
+        // Count how many cross-block vals/slots share each physical register.
+        // Only fold onto a base register with a unique owner so it is never clobbered.
+        // A `LoadLocal(s)` sharing its register with a read-only slot `s` (e.g. `&mut self`)
+        // is the same logical owner, not a conflict (#750).
+        let mut written_slots: HashSet<SlotId> = HashSet::new();
+        let mut load_of_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::StoreLocal { slot, .. } => {
+                        written_slots.insert(*slot);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        load_of_slot.insert(*dst, *slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut reg_owners: HashMap<&'static str, usize> = HashMap::new();
+        for &r in self.fn_slot_regs.values() {
+            *reg_owners.entry(r).or_default() += 1;
+        }
+        for (&vid, &r) in &self.fn_val_regs {
+            if let Some(&slot) = load_of_slot.get(&vid)
+                && !written_slots.contains(&slot)
+                && self.fn_slot_regs.get(&slot) == Some(&r)
+            {
+                continue;
+            }
+            *reg_owners.entry(r).or_default() += 1;
+        }
+        let is_unique_base_reg = |v: ValueId| -> Option<(&'static str, usize)> {
+            let &r = self.fn_val_regs.get(&v)?;
+            if reg_owners.get(r).copied() != Some(1) {
+                return None;
+            }
+            let pool_idx = ARM_REG_POOL.iter().position(|&p| p == r)?;
+            Some((r, pool_idx))
+        };
+
+        // Collect unique-owner callee-saved RAM `AddrGlobal` values defined in entry block `bb0`
+        // along with their instruction index in `bb0` (so uses in `bb0` before `base_idx` never
+        // fold onto an uninitialized base register, #670).
+        let mut reg_ram_globals: Vec<(ValueId, u32, usize, usize)> = Vec::new();
+        let mut min_bb0_use: HashMap<ValueId, usize> = HashMap::new();
+        if let Some(entry_blk) = func.blocks.first() {
+            for (ii, inst) in entry_blk.insts.iter().enumerate() {
+                if let IrInst::AddrGlobal { dst, global } = inst
+                    && let Some((_, pool_idx)) = is_unique_base_reg(*dst)
+                    && pool_idx < ARM_CALLEE_SAVED_COUNT
+                    && let Some(&GlobalLoc::Ram(addr)) =
+                        self.layout.global_locs.get(&(*global as usize))
+                {
+                    reg_ram_globals.push((*dst, addr, pool_idx, ii));
+                }
+                inst.for_each_use(|u| {
+                    min_bb0_use.entry(u).or_insert(ii);
+                });
+            }
+        }
+
+        // Candidate derived addresses: `dst -> (base_val, offset, base_pool_idx)`.
+        let mut cands: HashMap<ValueId, (ValueId, u32, usize)> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                let Some(dst) = inst.dst() else { continue };
+                if self.fn_val_regs.contains_key(&dst) || must_be_in_ram.contains(&dst) {
+                    continue;
+                }
+                let matched: Option<(ValueId, u32, usize)> = match inst {
+                    IrInst::FieldAddr {
+                        base, byte_offset, ..
+                    } if *byte_offset <= 4095 => is_unique_base_reg(*base)
+                        .map(|(_, pidx)| (*base, u32::from(*byte_offset), pidx)),
+                    IrInst::IndexAddr {
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } => is_unique_base_reg(*base).and_then(|(_, pidx)| {
+                        self.fn_consts
+                            .get(index)
+                            .and_then(|&(k, _)| k.checked_mul(u32::from(*elem_size)))
+                            .filter(|&off| off <= 4095)
+                            .map(|off| (*base, off, pidx))
+                    }),
+                    IrInst::BinOp {
+                        op: IrBinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if let Some(&(off, _)) = self.fn_consts.get(rhs)
+                            && off <= 4095
+                            && let Some((_, pidx)) = is_unique_base_reg(*lhs)
+                        {
+                            Some((*lhs, off, pidx))
+                        } else if let Some(&(off, _)) = self.fn_consts.get(lhs)
+                            && off <= 4095
+                            && let Some((_, pidx)) = is_unique_base_reg(*rhs)
+                        {
+                            Some((*rhs, off, pidx))
+                        } else {
+                            None
+                        }
+                    }
+                    IrInst::AddrGlobal { global, .. } => {
+                        let first_bb0_use = min_bb0_use.get(&dst).copied();
+                        self.layout.global_locs.get(&(*global as usize)).and_then(
+                            |loc| match *loc {
+                                GlobalLoc::Ram(addr) => reg_ram_globals.iter().find_map(
+                                    |&(base_v, base_addr, pidx, base_idx)| {
+                                        if first_bb0_use.is_some_and(|u| u <= base_idx) {
+                                            return None;
+                                        }
+                                        addr.checked_sub(base_addr)
+                                            .filter(|&off| off <= 4095)
+                                            .map(|off| (base_v, off, pidx))
+                                    },
+                                ),
+                                GlobalLoc::Rom(_) => None,
+                            },
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(m) = matched {
+                    cands.insert(dst, m);
+                }
+            }
+        }
+        if cands.is_empty() {
+            return out;
+        }
+
+        // Verify every use of each candidate across the entire function is a scalar LoadPtr/StorePtr
+        // address operand, and record which BBs use each candidate so we keep `base_pool_idx` live.
+        let mut bad: HashSet<ValueId> = HashSet::new();
+        let mut use_bbs: HashMap<ValueId, Vec<usize>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::LoadPtr { addr, ty, .. }
+                        if cands.contains_key(addr)
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_bbs.entry(*addr).or_default().push(bi);
+                    }
+                    IrInst::StorePtr { addr, val, ty, .. }
+                        if cands.contains_key(addr)
+                            && *val != *addr
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_bbs.entry(*addr).or_default().push(bi);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if cands.contains_key(&u) {
+                                bad.insert(u);
+                            }
+                        });
+                    }
+                }
+            }
+            match blk.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if cands.contains_key(&v) {
+                        bad.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build CFG predecessors so deferred bases only mark `bb_cb_live_masks` on blocks
+        // reachable backward from `use_bbs` to `base`'s defining block (#346), leaving
+        // unused callee-saved registers free for intra-block allocation in other blocks.
+        let n_bbs = func.blocks.len();
+        let id_to_idx: HashMap<u32, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            match blk.term {
+                Terminator::Goto(t) => {
+                    if let Some(&ti) = id_to_idx.get(&t) {
+                        preds[ti].push(bi);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = id_to_idx.get(&then_bb) {
+                        preds[ti].push(bi);
+                    }
+                    if else_bb != then_bb
+                        && let Some(&ei) = id_to_idx.get(&else_bb)
+                    {
+                        preds[ei].push(bi);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut val_def_bb: HashMap<ValueId, usize> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                if let Some(d) = inst.dst() {
+                    val_def_bb.insert(d, bi);
+                }
+            }
+        }
+
+        for (dst, (base, off, base_pidx)) in cands {
+            if bad.contains(&dst) {
+                continue;
+            }
+            let Some(bbs) = use_bbs.get(&dst) else {
+                continue;
+            };
+            if bbs.is_empty() {
+                continue;
+            }
+            let def_bb = val_def_bb.get(&base).copied();
+            let mut visited = vec![false; n_bbs];
+            let mut stack: Vec<usize> = Vec::new();
+            for &ub in bbs {
+                if !visited[ub] {
+                    visited[ub] = true;
+                    bb_cb_live_masks[ub] |= 1u16 << base_pidx;
+                    if def_bb != Some(ub) {
+                        stack.push(ub);
+                    }
+                }
+            }
+            while let Some(b) = stack.pop() {
+                for &p in &preds[b] {
+                    if !visited[p] {
+                        visited[p] = true;
+                        bb_cb_live_masks[p] |= 1u16 << base_pidx;
+                        if def_bb != Some(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            out.insert(dst, (base, off));
+        }
+        out
     }
 }

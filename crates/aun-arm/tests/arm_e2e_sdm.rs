@@ -1813,3 +1813,137 @@ fn arm_e2e_issue741_const_udiv_preserves_cluster_pinned_base_reg() {
         "scaled_velocity result mismatch"
     );
 }
+
+#[test]
+fn arm_e2e_issue750_751_mut_self_reg_pinning_and_pow2_stride() {
+    // #750: `&mut self` must stay in a callee-saved register (`mov rX, r0`) without storing to
+    // its static param slot and reloading via movw/movt/ldr, and derived `self.field` addresses
+    // must fold directly into `[rSelf, #imm]` without spilling to `[r9]`.
+    // #751: Indexing a 64-byte power-of-2 struct array (`VOICE_CTRL[v]`) must emit a single
+    // shifted-add (`add ..., lsl #6`) instead of `movs #64; mul; adds`.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        struct VoiceCtrl {
+            active: u8,
+            note: u8,
+            vel: u8,
+            gate: u8,
+            phase: u32,
+            inc: u32,
+            env: u32,
+            env_rate: u32,
+            lfo_phase: u32,
+            lfo_depth: u32,
+            cutoff: u32,
+            pad0: u32,
+            pad1: u32,
+            pad2: u32,
+            pad3: u32,
+            pad4: u32,
+            pad5: u32,
+            pad6: u32,
+            pad7: u32,
+        }
+
+        static mut VOICE_CTRL: [VoiceCtrl; 16] @ 0x20010000;
+        volatile static mut OUT_SUM: u32 @ 0x20011000;
+
+        impl VoiceCtrl {
+            #[inline(never)]
+            fn update_control(&mut self, v: u8) {
+                if self.active == 0u8 {
+                    return;
+                }
+                self.phase = self.phase +% self.inc;
+                if self.gate != 0u8 {
+                    self.env = self.env +% self.env_rate;
+                } else if self.env > self.env_rate {
+                    self.env = self.env -% self.env_rate;
+                } else {
+                    self.env = 0u32;
+                    self.active = 0u8;
+                }
+                self.lfo_phase = self.lfo_phase +% self.lfo_depth;
+                self.cutoff = self.cutoff +% (v as u32);
+                OUT_SUM = OUT_SUM +% self.phase +% self.env +% self.cutoff +% self.lfo_phase;
+            }
+        }
+
+        pub fn main() {
+            OUT_SUM = 0u32;
+            VOICE_CTRL[3u8].active = 1u8;
+            VOICE_CTRL[3u8].gate = 1u8;
+            VOICE_CTRL[3u8].phase = 10u32;
+            VOICE_CTRL[3u8].inc = 5u32;
+            VOICE_CTRL[3u8].env = 100u32;
+            VOICE_CTRL[3u8].env_rate = 20u32;
+            VOICE_CTRL[3u8].lfo_phase = 7u32;
+            VOICE_CTRL[3u8].lfo_depth = 3u32;
+            VOICE_CTRL[3u8].cutoff = 50u32;
+
+            VOICE_CTRL[11u8].active = 1u8;
+            VOICE_CTRL[11u8].gate = 0u8;
+            VOICE_CTRL[11u8].phase = 1u32;
+            VOICE_CTRL[11u8].inc = 2u32;
+            VOICE_CTRL[11u8].env = 30u32;
+            VOICE_CTRL[11u8].env_rate = 10u32;
+            VOICE_CTRL[11u8].lfo_phase = 4u32;
+            VOICE_CTRL[11u8].lfo_depth = 6u32;
+            VOICE_CTRL[11u8].cutoff = 9u32;
+
+            for v in 0u8..16u8 {
+                VOICE_CTRL[v].update_control(v);
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #750/#751");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #750/#751");
+    let asm = &out.asm_listing;
+
+    // #750: `update_control` must not spill `&mut self` or derived field addresses to `[r9]`.
+    let update_asm = asm
+        .split("__VoiceCtrl__update_control_0:\n")
+        .nth(1)
+        .expect("update_control label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+    assert!(
+        !update_asm.contains("[r9"),
+        "issue #750: update_control must not spill &mut self or field pointers to [r9]:\n{update_asm}"
+    );
+    assert!(
+        update_asm.contains("    mov r4, r0\n") || update_asm.contains("    mov r5, r0\n"),
+        "issue #750: update_control should keep &mut self in a callee-saved reg:\n{update_asm}"
+    );
+
+    // #751: `main` must index 64B `VOICE_CTRL[v]` via shifted-add `lsl #6`, with zero `mul`.
+    let main_asm = asm.split("__main_1:\n").nth(1).expect("main label");
+    assert!(
+        main_asm.contains("lsl #6"),
+        "issue #751: expected `add ..., lsl #6` for 64B struct array stride:\n{main_asm}"
+    );
+    assert!(
+        !main_asm.contains("    mul "),
+        "issue #751: power-of-2 struct stride must not emit `mul`:\n{main_asm}"
+    );
+
+    // Execute in ThumbVm and verify exact output.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM halted unexpectedly: {stop:?}\n{asm}"
+    );
+    // Voice 3: phase=15, env=120, cutoff=53, lfo=10 -> 198
+    // Voice 11: phase=3, env=20, cutoff=20, lfo=10 -> 53
+    // Total = 251
+    assert_eq!(vm.read32(0x2001_1000), 198 + 53, "OUT_SUM mismatch");
+}
