@@ -203,7 +203,25 @@ pub fn run_parallel_text_peephole(
 pub fn run_parallel_text_peephole_cached(
     phase_name: &'static str,
     asm: &str,
+    is_fn_boundary: impl FnMut(&str) -> bool,
+    opt_chunk: impl Fn(&str) -> String + Sync,
+) -> String {
+    run_parallel_text_peephole_cached_with_key(
+        phase_name,
+        asm,
+        is_fn_boundary,
+        |_, _| {},
+        opt_chunk,
+    )
+}
+
+/// Like [`run_parallel_text_peephole_cached`], allowing the caller to mix per-chunk
+/// external metadata (e.g. `fn_ssa_offs` in `aun-pi32v2`) into each chunk's SHA-256 key.
+pub fn run_parallel_text_peephole_cached_with_key(
+    phase_name: &'static str,
+    asm: &str,
     mut is_fn_boundary: impl FnMut(&str) -> bool,
+    extra_key: impl Fn(&str, &mut crate::disk_cache::Sha256) + Sync,
     opt_chunk: impl Fn(&str) -> String + Sync,
 ) -> String {
     let mut chunks: Vec<&str> = Vec::new();
@@ -240,6 +258,7 @@ pub fn run_parallel_text_peephole_cached(
             h.update_str("aun-fn-text-v1");
             h.update_str(crate::disk_cache::compiler_fingerprint());
             h.update_str(phase_name);
+            extra_key(chunk, &mut h);
             h.update_str(chunk);
             let key = h.finalize_hex();
             if let Some(bytes) = crate::disk_cache::read_fn_bytes(dir, &key)
