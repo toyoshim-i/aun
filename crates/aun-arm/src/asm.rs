@@ -1273,13 +1273,21 @@ pub fn assemble_arm_with_sram_limits(
     uf2_cfg: Option<aun_link::Uf2Config>,
 ) -> Result<ArmAssembled, String> {
     let mut syms: HashMap<String, u32> = HashMap::new();
+    let mut prev_branch_pcs: HashMap<usize, u32> = HashMap::new();
     let mut narrow_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut frozen_wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut segments: Vec<Segment> = Vec::new();
     let mut sram_code_bytes = 0u32;
 
-    // Layout & 16-bit branch relaxation loop (#725), followed by a final emission pass.
+    // Layout & 16-bit branch relaxation loop (#725, #728), followed by a final emission pass.
+    // Narrowing decisions always use `(prev_branch_pcs[lineno], syms[target])` from the SAME
+    // previous layout pass so shrinking earlier instructions cannot skew backward displacements.
+    // Any narrowed branch that later exceeds range (e.g. due to `.align`) is permanently moved
+    // to `frozen_wide`, guaranteeing monotone convergence without oscillation.
+    const MAX_LAYOUT_ITERS: usize = 32;
     let mut pass2 = false;
-    for iter in 0..8 {
+    let mut fallback_wide = false;
+    for iter in 0..(MAX_LAYOUT_ITERS + 3) {
         if pass2 {
             segments.clear();
         }
@@ -1288,6 +1296,12 @@ pub fn assemble_arm_with_sram_limits(
         } else {
             HashMap::with_capacity(syms.len())
         };
+        let mut next_branch_pcs: HashMap<usize, u32> = if pass2 {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(prev_branch_pcs.len())
+        };
+        let mut branches_changed = false;
         let mut pc = xip_origin;
         let mut cur_vma = xip_origin;
         let mut cur_lma = xip_origin;
@@ -1559,29 +1573,37 @@ pub fn assemble_arm_with_sram_limits(
                     {
                         it_rem = head_lo.len() - 1;
                     }
-                    if !pass2 && iter > 0 && !in_it && !head_lo.ends_with(".w") {
+                    if !pass2 && !in_it && !head_lo.ends_with(".w") {
                         let up = head_lo.to_ascii_uppercase();
-                        if up == "B" {
-                            if let Some(target) =
-                                ops.first().and_then(|o| eval_expr_opt(o, pc, &syms))
+                        let is_uncond_b = up == "B";
+                        let is_cond_b =
+                            !is_uncond_b && up.strip_prefix('B').and_then(cond_code).is_some();
+                        if is_uncond_b || is_cond_b {
+                            next_branch_pcs.insert(lineno, pc);
+                            if iter > 0
+                                && !fallback_wide
+                                && let Some(&prev_pc) = prev_branch_pcs.get(&lineno)
+                                && let Some(target) =
+                                    ops.first().and_then(|o| eval_expr_opt(o, prev_pc, &syms))
                             {
-                                let d = target - (pc as i64 + 4);
-                                if (d & 1) == 0 && (-2044..=2042).contains(&d) {
+                                let d = target - (prev_pc as i64 + 4);
+                                let (tight_lo, tight_hi, hard_lo, hard_hi) = if is_uncond_b {
+                                    (-2044, 2042, -2048, 2046)
+                                } else {
+                                    (-252, 250, -256, 254)
+                                };
+                                let in_hard = (d & 1) == 0 && (hard_lo..=hard_hi).contains(&d);
+                                let in_tight = (d & 1) == 0 && (tight_lo..=tight_hi).contains(&d);
+                                if narrow_branches.contains(&lineno) {
+                                    if !in_hard {
+                                        narrow_branches.remove(&lineno);
+                                        frozen_wide.insert(lineno);
+                                        branches_changed = true;
+                                    }
+                                } else if !frozen_wide.contains(&lineno) && in_tight {
                                     narrow_branches.insert(lineno);
-                                } else if !(-2048..=2046).contains(&d) {
-                                    narrow_branches.remove(&lineno);
+                                    branches_changed = true;
                                 }
-                            }
-                        } else if let Some(cc_str) = up.strip_prefix('B')
-                            && cond_code(cc_str).is_some()
-                            && let Some(target) =
-                                ops.first().and_then(|o| eval_expr_opt(o, pc, &syms))
-                        {
-                            let d = target - (pc as i64 + 4);
-                            if (d & 1) == 0 && (-252..=250).contains(&d) {
-                                narrow_branches.insert(lineno);
-                            } else if !(-256..=254).contains(&d) {
-                                narrow_branches.remove(&lineno);
                             }
                         }
                     }
@@ -1612,9 +1634,19 @@ pub fn assemble_arm_with_sram_limits(
         if pass2 {
             break;
         }
-        let converged = iter > 0 && next_syms == syms;
+        let converged = iter > 0
+            && !branches_changed
+            && next_syms == syms
+            && next_branch_pcs == prev_branch_pcs;
         syms = next_syms;
-        if converged || iter == 6 {
+        prev_branch_pcs = next_branch_pcs;
+        if converged {
+            pass2 = true;
+        } else if iter == MAX_LAYOUT_ITERS {
+            // Safety fallback: never emit with unconverged narrow branches.
+            narrow_branches.clear();
+            fallback_wide = true;
+        } else if fallback_wide {
             pass2 = true;
         }
     }
@@ -1759,5 +1791,30 @@ mod tests {
         assert_eq!(out.bin[4], 2);
         assert_eq!(out.bin[6], 2);
         assert!(out.bin[5] > 2);
+    }
+
+    #[test]
+    fn issue728_backward_bne_out_of_narrow_range_stays_wide_after_earlier_shrinkage() {
+        // Reproduce #728: many earlier short branches shrink from 4B -> 2B on iter 1,
+        // shifting PC down by > 200 bytes. A subsequent backward `bne` with true
+        // displacement -284 (outside T16 [-256, +254]) must stay 32-bit BNE.W and
+        // never be falsely narrowed using stale `syms`.
+        let mut src = String::from(".org 0x10000000\nentry:\n");
+        for i in 0..120 {
+            src.push_str(&format!("    b s{i}\ns{i}:\n"));
+        }
+        src.push_str("loop_hdr:\n");
+        // 70 x 4-byte instructions = 280 bytes -> backward BNE disp = -(280 + 4) = -284
+        for _ in 0..70 {
+            src.push_str("    movw r8, #1234\n");
+        }
+        src.push_str("    bne loop_hdr\n");
+        // Also check a truly short backward BNE still narrows to 2 bytes.
+        src.push_str("short_hdr:\n    adds r0, r0, #1\n    bne short_hdr\n    bx lr\n");
+
+        let out = assemble_arm(&src, 0x1000_0000, 0x1000_FFFF, None, None)
+            .expect("backward BNE at disp=-284 must stay wide");
+        // 120 * 2B (narrowed B) + 70 * 4B (movw) + 4B (wide BNE) + 2B (adds) + 2B (narrow BNE) + 2B (bx lr)
+        assert_eq!(out.bin.len(), 120 * 2 + 70 * 4 + 4 + 2 + 2 + 2);
     }
 }
