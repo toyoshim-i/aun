@@ -1506,7 +1506,11 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                     !is_cond_branch_mn(m) && !matches!(m, "b" | "bx" | "pop" | "push")
                 })
             });
-        let dsp = single_bb && body.iter().any(|l| l.trim().starts_with("smlawb "));
+        let dsp = single_bb
+            && body.iter().any(|l| {
+                let t = l.trim();
+                t.starts_with("smlawb ") || t.starts_with("smull ") || t.starts_with("smlal ")
+            });
         let allow_extra = single_bb && (dsp || rotated);
         if rotated && !single_bb {
             continue;
@@ -1529,9 +1533,13 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                     free_cs.push(r);
                 }
             }
-            // lr is available for every disjoint single-BB call-free loop when saved on entry
-            // and restored via pop pc (#652).
-            if fn_r14_ok && r14_loops.iter().all(|&(a, b)| latch_off < a || h_off > b) {
+            // lr is available as a last-resort register (after r1..r12 so smull/smlal operands
+            // prefer non-lr regs) for every disjoint single-BB call-free loop when saved on
+            // entry and restored via `pop {..., pc}` (#652, #757).
+            if fn_r14_ok
+                && ((loop_touched | live_before[h_off]) & reg_mask("r14")) == 0
+                && r14_loops.iter().all(|&(a, b)| latch_off < a || h_off > b)
+            {
                 free_cs.push("r14");
             }
         }

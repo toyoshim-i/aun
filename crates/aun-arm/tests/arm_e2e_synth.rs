@@ -270,3 +270,152 @@ fn arm_e2e_issue759_sdm_full_unroll_25x_and_uxth() {
     }
     assert_eq!(vm.read32(0x2001_0300), expected, "SDM #759 VM mismatch");
 }
+
+const ISSUE757_SRC: &str = r#"
+    target repro : arm(cortex_m33) {
+        space XipFlash : code        @ 0x10000000..0x103FFFFF;
+        space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+        space SramData : ram         @ 0x20010000..0x2007FFFF;
+        space ScratchX : state_frame @ 0x20080000..0x200807FF;
+        stack Msp                    @ 0x20080800..0x20080FFF;
+    }
+
+    type Q28 = fixed<i32, 28>;
+
+    static mut VOICE_OSC: [i16; 32] @ 0x20010000;
+    static mut V_IC1: [i32; 4] @ 0x20010040;
+    static mut V_IC2: [i32; 4] @ 0x20010050;
+    static mut V_A1: [i32; 4] @ 0x20010060;
+    static mut V_A2: [i32; 4] @ 0x20010070;
+    static mut V_A3: [i32; 4] @ 0x20010080;
+    static mut V_K: [i32; 4] @ 0x20010090;
+    volatile static mut RES757: u32 @ 0x20010100;
+
+    #[inline(always)]
+    fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+        let mut res: i32 = 0i32;
+        unsafe {
+            asm!(
+                "smull r12, r0, r0, r1\nsmlal r12, r0, r2, r3\nlsr r12, r12, #28\nlsl r0, r0, #4\norr r0, r0, r12",
+                in("r0") a1,
+                in("r1") b1,
+                in("r2") a2,
+                in("r3") b2,
+                out("r0") res,
+                clobbers(r0, r1, r2, r3, r12)
+            );
+        }
+        res
+    }
+
+    #[inline(never)]
+    #[hot]
+    fn render_voice_svf_hpf(v: u8) {
+        let mut ic1: i32 = V_IC1[v as u32];
+        let mut ic2: i32 = V_IC2[v as u32];
+        let a1: i32 = V_A1[v as u32];
+        let a2: i32 = V_A2[v as u32];
+        let a3: i32 = V_A3[v as u32];
+        let svf_k: Q28 = Q28::from_raw(V_K[v as u32]);
+        for n in 0u32..32u32 {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(a1, ic1, a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(a2, ic1, a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            let hp: i32 = x -% (svf_k *% Q28::from_raw(v1)).raw() -% v2;
+            VOICE_OSC[n] = (hp >> 8i32) as| i16;
+        }
+        V_IC1[v as u32] = ic1;
+        V_IC2[v as u32] = ic2;
+    }
+
+    pub fn main() {
+        for i in 0u32..32u32 {
+            VOICE_OSC[i] = ((i as i32) *% 700i32 -% 10000i32) as i16;
+        }
+        V_IC1[0u32] = 0i32;
+        V_IC2[0u32] = 0i32;
+        V_A1[0u32] = 214748364i32;
+        V_A2[0u32] = 42949673i32;
+        V_A3[0u32] = 10737418i32;
+        V_K[0u32] = 134217728i32;
+        render_voice_svf_hpf(0u8);
+        let mut sum: u32 = (V_IC1[0u32] +% V_IC2[0u32]) as u32;
+        for i in 0u32..32u32 {
+            sum = sum +% ((VOICE_OSC[i] as i32) as u32);
+        }
+        RES757 = sum;
+    }
+"#;
+
+#[test]
+fn arm_e2e_issue757_svf_hpf_uses_r12_smull_and_zero_r9_loop_spills() {
+    let prog = aun_front::compile_str(0, ISSUE757_SRC).expect("frontend #757");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #757");
+
+    let fn_asm = out
+        .asm_listing
+        .split("// fn render_voice_svf_hpf ")
+        .nth(1)
+        .expect("render_voice_svf_hpf label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+
+    // 1. 32-bit fixed multiply must use `smull r12, r0, ...` instead of `smull r0, r1, ...`
+    //    so `r1` stays free for loop-invariant pinning in `hoist_loop_r9_loads_cfg`.
+    assert!(
+        !fn_asm.contains("smull r0, r1,") && fn_asm.contains("smull r12, r0,"),
+        "issue #757: expected `smull r12, r0, ...` instead of `smull r0, r1, ...`:\n{fn_asm}"
+    );
+    // 2. Loop end bound stays in a register (no `[r9, #` reload right before `cmp`).
+    assert!(
+        !fn_asm.contains("[r9, #")
+            || !fn_asm.lines().collect::<Vec<_>>().windows(2).any(|w| {
+                w[0].contains("ldr ") && w[0].contains("[r9, #") && w[1].trim().starts_with("cmp ")
+            }),
+        "issue #757: loop end bound must not reload from [r9] before cmp:\n{fn_asm}"
+    );
+
+    // 3. Bit-exact execution on ThumbVm.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+
+    let mac28 = |a1: i32, b1: i32, a2: i32, b2: i32| -> i32 {
+        let acc = (i64::from(a1) * i64::from(b1)).wrapping_add(i64::from(a2) * i64::from(b2));
+        (acc >> 28) as i32
+    };
+    let q28_mul = |a: i32, b: i32| -> i32 { ((i64::from(a) * i64::from(b)) >> 28) as i32 };
+    let mut osc = [0i16; 32];
+    for (i, slot) in osc.iter_mut().enumerate() {
+        *slot = ((i as i32).wrapping_mul(700).wrapping_sub(10000)) as i16;
+    }
+    let (a1, a2, a3, svf_k) = (214748364i32, 42949673i32, 10737418i32, 134217728i32);
+    let (mut ic1, mut ic2) = (0i32, 0i32);
+    for slot in &mut osc {
+        let x = (*slot as i32) << 8;
+        let v3 = x.wrapping_sub(ic2);
+        let v1 = mac28(a1, ic1, a2, v3);
+        let v2 = ic2.wrapping_add(mac28(a2, ic1, a3, v3));
+        ic1 = (v1.wrapping_mul(2))
+            .wrapping_sub(ic1)
+            .clamp(-1073741824, 1073741823);
+        ic2 = (v2.wrapping_mul(2))
+            .wrapping_sub(ic2)
+            .clamp(-1073741824, 1073741823);
+        let hp = x.wrapping_sub(q28_mul(svf_k, v1)).wrapping_sub(v2);
+        *slot = (hp >> 8).clamp(-32768, 32767) as i16;
+    }
+    let mut expected = ic1.wrapping_add(ic2) as u32;
+    for &v in &osc {
+        expected = expected.wrapping_add((v as i32) as u32);
+    }
+    assert_eq!(vm.read32(0x2001_0100), expected, "SVF HPF #757 VM mismatch");
+}

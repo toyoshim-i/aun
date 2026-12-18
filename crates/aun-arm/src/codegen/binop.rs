@@ -311,47 +311,64 @@ impl<'a> Codegen<'a> {
                         self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
                         return;
                     } else {
-                        // 32-bit fixed-point: 64-bit product in (r1:r0), shift right by frac_bits.
-                        // Read operands directly from regs (`smull r0, r1, r6, r3`, #376).
-                        let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
-                        let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                        // 32-bit fixed-point: 64-bit product shifted right by `frac_bits`.
+                        // Prefer `(r12, r0)` over `(r0, r1)` when `r12` is free so `r1` stays
+                        // untouched in call-free loops and `hoist_loop_r9_loads_cfg` can pin
+                        // loop-invariant bounds/coefficients in `r1` (#757).
+                        let use_r12 = self.reg.reg_owner[ARM_R12_IDX].is_none()
+                            && !(signed && op == IrBinOp::MulFixedTrunc);
                         let mul_mn = if signed { "smull" } else { "umull" };
-                        let _ = writeln!(self.asm, "    {mul_mn} r0, r1, {lr}, {rr}");
                         let hi_sh = 32u8.saturating_sub(frac_bits);
-                        if signed && op == IrBinOp::MulFixedTrunc {
-                            let pos_lbl = self.fresh_lbl("fx32_trunc_pos");
-                            let neg_dn = self.fresh_lbl("fx32_trunc_ndn");
-                            let done_lbl = self.fresh_lbl("fx32_trunc_dn");
-                            let _ = writeln!(self.asm, "    cmp r1, #0");
-                            let _ = writeln!(self.asm, "    bge {pos_lbl}");
-                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
-                            let _ = writeln!(self.asm, "    mvn r1, r1");
-                            let _ = writeln!(self.asm, "    cmp r0, #0");
-                            let _ = writeln!(self.asm, "    bne {neg_dn}");
-                            let _ = writeln!(self.asm, "    add r1, r1, #1");
-                            let _ = writeln!(self.asm, "{neg_dn}:");
-                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        if use_r12 {
+                            let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                            let rr = self.read_val_reg("r12", fid, rhs, sz, signed);
+                            let _ = writeln!(self.asm, "    {mul_mn} r12, r0, {lr}, {rr}");
+                            let _ = writeln!(self.asm, "    lsr r12, r12, #{frac_bits}");
                             if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
+                                let _ = writeln!(self.asm, "    orr r0, r12, r0, lsl #{hi_sh}");
                             } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
+                                let _ = writeln!(self.asm, "    orr r0, r12, r0");
                             }
-                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
-                            let _ = writeln!(self.asm, "    b {done_lbl}");
-                            let _ = writeln!(self.asm, "{pos_lbl}:");
-                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                            if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
-                            } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
-                            }
-                            let _ = writeln!(self.asm, "{done_lbl}:");
                         } else {
-                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                            if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
+                            // Read operands directly from regs (`smull r0, r1, r6, r3`, #376).
+                            let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                            let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                            let _ = writeln!(self.asm, "    {mul_mn} r0, r1, {lr}, {rr}");
+                            if signed && op == IrBinOp::MulFixedTrunc {
+                                let pos_lbl = self.fresh_lbl("fx32_trunc_pos");
+                                let neg_dn = self.fresh_lbl("fx32_trunc_ndn");
+                                let done_lbl = self.fresh_lbl("fx32_trunc_dn");
+                                let _ = writeln!(self.asm, "    cmp r1, #0");
+                                let _ = writeln!(self.asm, "    bge {pos_lbl}");
+                                let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                                let _ = writeln!(self.asm, "    mvn r1, r1");
+                                let _ = writeln!(self.asm, "    cmp r0, #0");
+                                let _ = writeln!(self.asm, "    bne {neg_dn}");
+                                let _ = writeln!(self.asm, "    add r1, r1, #1");
+                                let _ = writeln!(self.asm, "{neg_dn}:");
+                                let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                                if hi_sh > 0 {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
+                                } else {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1");
+                                }
+                                let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                                let _ = writeln!(self.asm, "    b {done_lbl}");
+                                let _ = writeln!(self.asm, "{pos_lbl}:");
+                                let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                                if hi_sh > 0 {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
+                                } else {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1");
+                                }
+                                let _ = writeln!(self.asm, "{done_lbl}:");
                             } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
+                                let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                                if hi_sh > 0 {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
+                                } else {
+                                    let _ = writeln!(self.asm, "    orr r0, r0, r1");
+                                }
                             }
                         }
                     }
