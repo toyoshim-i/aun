@@ -2205,3 +2205,112 @@ fn arm_e2e_issue760_large_mut_self_method_pins_self_in_callee_saved_reg() {
     // t0..t7 = 2+3+4+5+6+7+8+9 = 44; phase=15, env=23, lfo=9, cutoff=53 -> 144.
     assert_eq!(vm.read32(0x2001_1004), 144, "OUT_SUM mismatch");
 }
+
+#[test]
+fn arm_e2e_issue758_fixed_u32_32_umul_hi_and_newton_raphson_div_pow56() {
+    // #758: `fixed<u32, 32>` (UQ0.32) lowers `*%` directly to a single 1-cycle `umull`
+    // returning the high 32 bits of the 32x32->64 unsigned product, enabling pure-Aun
+    // Newton-Raphson `(1 << 56) / d` with 1 `udiv`.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        volatile static mut IN_D: u32 @ 0x20010000;
+        volatile static mut OUT_Q: u32 @ 0x20010004;
+        volatile static mut OUT_HI: u32 @ 0x20010008;
+
+        type Uq32 = fixed<u32, 32>;
+        type Uq31 = fixed<u32, 31>;
+
+        #[inline(always)]
+        fn umul_hi(a: u32, b: u32) -> u32 {
+            (Uq32::from_raw(a) *% Uq32::from_raw(b)).raw()
+        }
+
+        #[inline(never)]
+        fn div_pow56_u32(d: u32) -> u32 {
+            let dh: u32 = (d >> 13u32) +% 1u32;
+            let q0: u32 = 0x8000_0000u32 / dh;
+            // rem44 = (1 << 44) - d * q0 (fits in u32)
+            let prod0_lo: u32 = d *% q0;
+            let prod0_hi: u32 = umul_hi(d, q0);
+            let borrow0: u32 = if prod0_lo != 0u32 { 1u32 } else { 0u32 };
+            let rem_hi: u32 = 0x1000u32 -% prod0_hi -% borrow0;
+            let rem_lo: u32 = 0u32 -% prod0_lo;
+            // rem44 >> 1 fits in u32: (rem_hi << 31) | (rem_lo >> 1)
+            let rem_half: u32 = (rem_hi << 31u32) | (rem_lo >> 1u32);
+            let dq: u32 = (Uq31::from_raw(rem_half) *% Uq31::from_raw(q0)).raw();
+            let mut q: u32 = (q0 << 12u32) +% dq;
+            // Exact <= 1-step correction: if (1 << 56) - d * q >= d { q += 1; }
+            let p_lo: u32 = d *% q;
+            let p_hi: u32 = umul_hi(d, q);
+            let b1: u32 = if p_lo != 0u32 { 1u32 } else { 0u32 };
+            let r_hi: u32 = 0x0100_0000u32 -% p_hi -% b1;
+            let r_lo: u32 = 0u32 -% p_lo;
+            if r_hi != 0u32 || r_lo >= d {
+                q = q +% 1u32;
+            }
+            q
+        }
+
+        pub fn main() {
+            let d: u32 = IN_D;
+            OUT_HI = umul_hi(0xFFFF_FFFFu32, 0xFFFF_FFFFu32);
+            OUT_Q = div_pow56_u32(d);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #758");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #758");
+    let div_asm = out
+        .asm_listing
+        .split("// fn div_pow56_u32 ")
+        .nth(1)
+        .expect("div_pow56_u32 label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+    assert!(
+        div_asm.contains("umull "),
+        "issue #758: fixed<u32, 32> multiply must lower to single `umull`:\n{div_asm}"
+    );
+    assert_eq!(
+        div_asm.matches("udiv ").count(),
+        1,
+        "issue #758: Newton-Raphson div_pow56_u32 should use exactly 1 udiv:\n{div_asm}"
+    );
+
+    let cases: [u32; 7] = [
+        1u32 << 28,
+        (1u32 << 28) + 1,
+        0x1234_5678,
+        0x4000_0000,
+        0x8000_0001,
+        0xDEAD_BEEF,
+        0xFFFF_FFFF,
+    ];
+    for d in cases {
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        vm.write32(0x2001_0000, d);
+        let stop = vm.run(200_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "d={d:#x}: {stop:?}"
+        );
+        assert_eq!(
+            vm.read32(0x2001_0008),
+            0xFFFF_FFFE,
+            "umul_hi(u32::MAX, u32::MAX) mismatch"
+        );
+        let expected = ((1u128 << 56) / u128::from(d)) as u32;
+        assert_eq!(
+            vm.read32(0x2001_0004),
+            expected,
+            "div_pow56_u32({d:#x}) mismatch"
+        );
+    }
+}

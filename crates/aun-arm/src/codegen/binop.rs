@@ -299,6 +299,17 @@ impl<'a> Codegen<'a> {
                             let sh = if signed { "asr" } else { "lsr" };
                             let _ = writeln!(self.asm, "    {sh} r0, r0, #{frac_bits}");
                         }
+                    } else if !signed && frac_bits == 32 {
+                        // UQ0.32 (`fixed<u32, 32>`): 32x32->64 unsigned multiply returning the
+                        // high 32 bits directly in a single 1-cycle `umull` (#758).
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, false);
+                        let rr = self.read_val_reg("r1", fid, rhs, sz, false);
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        let dr = dst_t.reg;
+                        let scratch = if dr == "r0" { "r1" } else { "r0" };
+                        let _ = writeln!(self.asm, "    umull {scratch}, {dr}, {lr}, {rr}");
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+                        return;
                     } else {
                         // 32-bit fixed-point: 64-bit product in (r1:r0), shift right by frac_bits.
                         // Read operands directly from regs (`smull r0, r1, r6, r3`, #376).

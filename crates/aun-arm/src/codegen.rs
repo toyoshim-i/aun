@@ -1699,7 +1699,9 @@ impl<'a> Codegen<'a> {
                 let vr = self.read_val_reg("r0", fid, *val, v_sz, base.is_signed());
                 let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
                 let dr = dst_t.reg;
-                if *frac_bits > 0 {
+                if *frac_bits >= 32 {
+                    self.emit_mov32(dr, 0);
+                } else if *frac_bits > 0 {
                     let _ = writeln!(self.asm, "    lsl {dr}, {vr}, #{frac_bits}");
                 } else if dr != vr {
                     let _ = writeln!(self.asm, "    mov {dr}, {vr}");

@@ -54,7 +54,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 **Strict width rule**: No implicit integer promotion or narrowing. Binary operators require both operands to have the exact same type. Explicit casts use `expr as Type`.
 
 ### 2.2 Fixed-Point Types
-- `fixed<Base, FracBits>` where `Base` is a signed or unsigned integer type (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`) and `0 < FracBits < bits(Base)`.
+- `fixed<Base, FracBits>` where `Base` is a signed or unsigned integer type (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`), with `0 < FracBits < bits(Base)` for signed `Base` and `0 < FracBits <= bits(Base)` for unsigned `Base` (e.g. `fixed<u32, 32>` is UQ0.32 in `[0, 1)`, whose `*` / `*%` returns the high 32 bits of the 32×32→64 unsigned product).
 - Standard aliases:
   - `q8_8 = fixed<i16, 8>` (range `[-128.0, 127.99609375]`, step `1/256`)
   - `q10_6 = fixed<i16, 6>` (range `[-512.0, 511.984375]`, step `1/64`)

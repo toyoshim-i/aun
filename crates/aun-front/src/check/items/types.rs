@@ -222,11 +222,15 @@ impl Checker {
                 let base_ty = self.resolve_type(base, span, false);
                 match base_ty {
                     IrType::Int(it) => {
-                        if *frac_bits == 0 || *frac_bits >= it.bit_width() {
+                        let max_frac = if it.is_signed() {
+                            it.bit_width() - 1
+                        } else {
+                            it.bit_width()
+                        };
+                        if *frac_bits == 0 || *frac_bits > max_frac {
                             self.error(
                                 format!(
-                                    "invalid fractional bits `{frac_bits}` for `{it}` (must be 1..{})",
-                                    it.bit_width()
+                                    "invalid fractional bits `{frac_bits}` for `{it}` (must be 1..={max_frac})"
                                 ),
                                 span,
                             );
