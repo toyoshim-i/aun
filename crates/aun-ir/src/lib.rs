@@ -1,6 +1,7 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
 pub mod bcd;
+pub mod blob_synth;
 pub mod call_graph;
 pub mod cfg;
 pub mod checks;
@@ -17,6 +18,7 @@ pub mod inline;
 pub mod known_bits;
 pub mod le16;
 pub mod licm;
+pub mod lir_opt;
 pub mod loop_opt;
 mod loop_shadow;
 pub mod opt;
