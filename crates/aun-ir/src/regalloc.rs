@@ -545,6 +545,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         }
     }
     let mut ref_param_vals: HashSet<ValueId> = HashSet::new();
+    let mut ref_param_val_to_slot: HashMap<ValueId, usize> = HashMap::new();
     let mut folded_field_to_ref_param: HashMap<ValueId, ValueId> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -555,6 +556,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
                     && matches!(func.locals[s].ty, IrType::Ref { .. })
                 {
                     ref_param_vals.insert(*dst);
+                    ref_param_val_to_slot.insert(*dst, s);
                 }
             }
         }
@@ -662,19 +664,32 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         // deprioritize them so inner-loop accumulators keep callee-saved registers (#275).
         let is_cold_addr_global =
             addr_global_vals.contains(&v) && val_max_use_depth.get(&v).copied().unwrap_or(0) == 0;
-        let is_hot_ref_param = ref_param_uses.get(&v).copied().unwrap_or(0) >= 6
-            && ref_param_use_bbs.get(&v).map_or(0, HashSet::len) >= 3;
+        let rp_uses = ref_param_uses.get(&v).copied().unwrap_or(0);
+        let is_hot_ref_param =
+            rp_uses >= 6 && ref_param_use_bbs.get(&v).map_or(0, HashSet::len) >= 3;
         let id = objs.len();
         objs.push(RegObj::Val(v));
         obj_weight.push(if is_cold_addr_global {
             1
         } else if is_hot_ref_param {
-            w.saturating_mul(4)
+            w.max((rp_uses as u64).saturating_mul(100))
+                .saturating_mul(8)
         } else {
             w
         });
         val_to_obj.insert(v, id);
     }
+    let hot_ref_param_objs: HashSet<usize> = ref_param_vals
+        .iter()
+        .filter_map(|v| {
+            let rp_uses = ref_param_uses.get(v).copied().unwrap_or(0);
+            if rp_uses >= 6 && ref_param_use_bbs.get(v).map_or(0, HashSet::len) >= 3 {
+                val_to_obj.get(v).copied()
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let n_objs = objs.len();
     if n_objs == 0 {
@@ -686,6 +701,14 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     let mut phi_edge_uses: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     let mut phi_defs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
     let mut coalesce_hints: Vec<Vec<usize>> = vec![Vec::new(); n_objs];
+    for (&v, &s) in &ref_param_val_to_slot {
+        if let (Some(&vo), Some(Some(so))) = (val_to_obj.get(&v), slot_to_obj.get(s))
+            && vo != *so
+        {
+            coalesce_hints[vo].push(*so);
+            coalesce_hints[*so].push(vo);
+        }
+    }
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         for inst in &bb.insts {
@@ -1024,6 +1047,9 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         let hot_loop_bw = 500u64.saturating_mul(10u64.pow((d - 1).min(4)));
         let bb_high_pressure = val_insts >= 12 && bw >= hot_loop_bw;
         live_in[bi].for_each_set(|o| {
+            if hot_ref_param_objs.contains(&o) {
+                return;
+            }
             if live_out[bi].contains(o) && !bb_use[bi].contains(o) && !bb_def[bi].contains(o) {
                 if not_unlikely && max_use_loop_depth[o] < d {
                     skip_cold_passthrough[o] = true;
@@ -1098,7 +1124,10 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         loop_touched.for_each_set(|_| touched_count += 1);
         let mut passthroughs: Vec<usize> = Vec::new();
         live_in[h_bi].for_each_set(|o| {
-            if !loop_touched.contains(o) && max_use_loop_depth[o] <= h_depth {
+            if !loop_touched.contains(o)
+                && max_use_loop_depth[o] <= h_depth
+                && !hot_ref_param_objs.contains(&o)
+            {
                 passthroughs.push(o);
             }
         });
@@ -1201,8 +1230,11 @@ pub fn allocate_cross_block_regs_with_caller_saved(
             let mut ro_1use: Vec<usize> = inv_uses
                 .into_iter()
                 .filter_map(|(o, cnt)| {
-                    (cnt == 1 && !inv_written.contains(&o) && !skip_cold_passthrough[o])
-                        .then_some(o)
+                    (cnt == 1
+                        && !inv_written.contains(&o)
+                        && !skip_cold_passthrough[o]
+                        && !hot_ref_param_objs.contains(&o))
+                    .then_some(o)
                 })
                 .collect();
             ro_1use.sort_by_key(|&o| (obj_weight[o], o));

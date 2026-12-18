@@ -739,3 +739,130 @@ fn arm_e2e_issue767_smull_does_not_clobber_live_r12_operand() {
     );
     assert_eq!(vm.read32(0x2001_0108) as i32, expected_s, "V_TGT_GS #767");
 }
+
+const ISSUE770_SRC: &str = r#"
+    target repro : arm(cortex_m33) {
+        space XipFlash : code        @ 0x10000000..0x103FFFFF;
+        space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+        space SramData : ram         @ 0x20010000..0x2007FFFF;
+        space ScratchX : state_frame @ 0x20080000..0x200807FF;
+        stack Msp                    @ 0x20080800..0x20080FFF;
+    }
+
+    struct VoiceCtrl {
+        mode: u8,
+        flags: u8,
+        pan: u8,
+        pad: u8,
+        gain: i32,
+        env: i32,
+        lfo: i32,
+        cutoff: i32,
+        res: i32,
+        pitch: i32,
+        acc: i32,
+    }
+
+    static mut VOICE: VoiceCtrl @ 0x20010000;
+    static mut WORK: [i32; 16] @ 0x20010040;
+    volatile static mut RES770: i32 @ 0x20010100;
+
+    #[inline(never)]
+    fn ext_helper(x: i32) -> i32 {
+        (x +% 17i32) ^ 0x55i32
+    }
+
+    impl VoiceCtrl {
+        #[inline(never)]
+        fn update_control(&mut self, v: u8) -> i32 {
+            // Inner loop that does NOT touch `self` (would previously set
+            // `skip_cold_passthrough[self] = true` and spill `self` in bb0).
+            let mut sum: i32 = 0i32;
+            let mut a: i32 = 1i32;
+            let mut b: i32 = 2i32;
+            let mut c: i32 = 3i32;
+            let mut d: i32 = 4i32;
+            let mut i: u32 = 0u32;
+            while i < 16u32 {
+                let w: i32 = WORK[i];
+                a = a +% w;
+                b = b +% (w >> 1i32);
+                c = c ^ w;
+                d = d -% (w >> 2i32);
+                sum = sum +% a +% b +% c +% d;
+                i = i +% 1u32;
+            }
+            if self.mode == 1u8 {
+                self.gain = self.gain +% sum;
+                self.env = self.env +% (v as i32);
+            } else {
+                self.gain = self.gain -% sum;
+            }
+            let h: i32 = ext_helper(self.gain);
+            if self.flags != 0u8 {
+                self.lfo = self.lfo +% h;
+                self.cutoff = self.cutoff +% self.lfo;
+            } else {
+                self.res = self.res +% h;
+            }
+            if self.pan > 64u8 {
+                self.pitch = self.pitch +% self.cutoff;
+            } else {
+                self.pitch = self.pitch -% self.res;
+            }
+            self.acc = self.gain +% self.env +% self.lfo +% self.cutoff +% self.res +% self.pitch;
+            self.acc
+        }
+    }
+
+    fn main() {
+        let mut i: u32 = 0u32;
+        while i < 16u32 {
+            WORK[i] = ((i as i32) +% 1i32) *% 10i32;
+            i = i +% 1u32;
+        }
+        VOICE.mode = 1u8;
+        VOICE.flags = 1u8;
+        VOICE.pan = 80u8;
+        VOICE.gain = 100i32;
+        VOICE.env = 20i32;
+        VOICE.lfo = 5i32;
+        VOICE.cutoff = 50i32;
+        VOICE.res = 10i32;
+        VOICE.pitch = 7i32;
+        RES770 = VOICE.update_control(3u8);
+        loop {}
+    }
+"#;
+
+#[test]
+fn arm_e2e_issue770_mut_self_survives_inner_loop_passthrough_without_bb0_spill() {
+    let prog = aun_front::compile_str(0, ISSUE770_SRC).expect("frontend #770");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #770");
+
+    let fn_asm = out
+        .asm_listing
+        .split("// fn VoiceCtrl::update_control ")
+        .nth(1)
+        .expect("VoiceCtrl::update_control label")
+        .split("\n.align 2\n")
+        .next()
+        .unwrap();
+
+    // `self` (r0) must be saved directly into a callee-saved register (r4..r8/r10/r11),
+    // not `mov r12, r0` followed by spilling `r12` in bb0.
+    let prologue_and_bb0: String = fn_asm.lines().take(12).collect::<Vec<_>>().join("\n");
+    assert!(
+        !prologue_and_bb0.contains("mov r12, r0"),
+        "issue #770: `&mut self` should coalesce into a callee-saved reg, not `mov r12, r0`:\n{fn_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "VM failed: {stop:?}"
+    );
+    assert_ne!(vm.read32(0x2001_0100), 0, "RES770 should be non-zero");
+}
