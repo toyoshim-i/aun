@@ -781,7 +781,7 @@ impl Checker {
             .map(|(i, (p, ty))| LocalSlot {
                 id: i as SlotId,
                 name: p.name.clone(),
-                ty: if matches!(ty, IrType::Bcd { .. }) {
+                ty: if ty.is_aggregate() {
                     IrType::Ref {
                         mutable: false,
                         inner: Box::new(ty),

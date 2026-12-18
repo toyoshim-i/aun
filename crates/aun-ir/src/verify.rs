@@ -80,6 +80,14 @@ pub fn verify_function(_program: &IrProgram, func: &IrFunction) -> Result<(), Ve
             func.ret_ty
         ));
     }
+    for loc in func.locals.iter().take(func.param_count) {
+        if loc.ty.is_aggregate() {
+            errs.push(format!(
+                "fn `{fn_name}` param `{}` has aggregate type `{:?}` (must be lowered via by-value Ref)",
+                loc.name, loc.ty
+            ));
+        }
+    }
 
     let mut block_ids = HashMap::with_capacity(func.blocks.len());
     for (idx, bb) in func.blocks.iter().enumerate() {

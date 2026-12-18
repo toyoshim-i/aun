@@ -1492,3 +1492,74 @@ pub fn main() {
         }
     }
 }
+
+/// Issue #752: passing plain and `#[bits]` structs by value (both inline literals and `let`
+/// bindings) must initialize and transmit the struct value properly in both debug and `--release`
+/// Z80 codegen.
+#[test]
+fn issue752_by_value_struct_and_bits_inline_literal_args() {
+    let src = r#"
+#[bits]
+struct StepFlags {
+    is_fm: bool,
+    is_se: bool,
+    can_out: bool,
+}
+
+struct Plain {
+    v: u8,
+}
+
+static mut OUT_BITS: u8 = 0u8;
+static mut OUT_PLAIN: u8 = 0u8;
+
+#[inline(never)]
+fn consume(f: StepFlags) -> u8 {
+    let mut r: u8 = 0u8;
+    if f.is_fm { r = r | 1u8; }
+    if f.is_se { r = r | 2u8; }
+    if f.can_out { r = r | 4u8; }
+    r
+}
+
+#[inline(never)]
+fn take_plain(p: Plain) -> u8 {
+    p.v
+}
+
+#[export_name("_main")]
+pub fn main() {
+    let a: u8 = consume(StepFlags { is_fm: true, is_se: false, can_out: true });
+    let f: StepFlags = StepFlags { is_fm: false, is_se: true, can_out: true };
+    let b: u8 = consume(f);
+    OUT_BITS = (a << 4u8) | b;
+    OUT_PLAIN = take_plain(Plain { v: 42u8 });
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #752");
+    for (mode, opts) in [
+        ("debug", CompileOptions::default()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("compile_z80 #752 ({mode}): {e}"));
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+        cpu.call(&mut hal, out.symbols["_main"], 0, 100_000);
+        assert_eq!(
+            cpu.read8(out.symbols["OUT_BITS"]),
+            0x56,
+            "issue #752 ({mode}): expected inline StepFlags=0x5 and let StepFlags=0x6:\n{}",
+            out.asm_listing
+        );
+        assert_eq!(
+            cpu.read8(out.symbols["OUT_PLAIN"]),
+            42,
+            "issue #752 ({mode}): expected inline Plain.v == 42:\n{}",
+            out.asm_listing
+        );
+    }
+}

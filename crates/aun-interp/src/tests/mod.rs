@@ -1923,3 +1923,76 @@ fn saturating_mir_lowering_matches_interpreter_semantics_all_widths() {
         );
     }
 }
+
+#[test]
+fn issue752_by_value_struct_and_bits_params_preserve_values() {
+    let src = r#"
+        struct Plain { v: u8 }
+
+        #[bits]
+        struct Bits { a: bool, b: bool, c: bool }
+
+        struct Pair { x: u16, y: u8 }
+
+        static mut G_PAIR: Pair = Pair { x: 0x1234u16, y: 0x56u8 };
+
+        #[inline(never)]
+        fn take_plain(p: Plain) -> u8 { p.v }
+
+        #[inline(never)]
+        fn take_bits(f: Bits) -> u8 {
+            let mut r: u8 = 0u8;
+            if f.a { r = r | 1u8; }
+            if f.b { r = r | 2u8; }
+            if f.c { r = r | 4u8; }
+            r
+        }
+
+        #[inline(never)]
+        fn make_bits() -> Bits {
+            Bits { a: true, b: false, c: true }
+        }
+
+        #[inline(never)]
+        fn take_pair_and_mutate_global(p: Pair) -> u16 {
+            G_PAIR.x = 0x9999u16;
+            G_PAIR.y = 0xFFu8;
+            p.x +% (p.y as u16)
+        }
+
+        #[test]
+        fn verify_by_value_structs() {
+            let p: Plain = Plain { v: 42u8 };
+            assert!(take_plain(p) == 42u8);
+            assert!(take_plain(Plain { v: 99u8 }) == 99u8);
+
+            let f: Bits = Bits { a: false, b: true, c: true };
+            assert!(take_bits(f) == 6u8);
+            assert!(take_bits(Bits { a: true, b: false, c: true }) == 5u8);
+            assert!(take_bits(make_bits()) == 5u8);
+
+            G_PAIR = Pair { x: 0x1234u16, y: 0x56u8 };
+            assert!(take_pair_and_mutate_global(G_PAIR) == 0x1234u16 +% 0x56u16);
+            assert!(G_PAIR.x == 0x9999u16);
+        }
+    "#;
+    let base = aun_front::compile_str(0, src).expect("front #752");
+    aun_ir::verify::verify_program(&base).expect("verify #752");
+    for optimize in [false, true] {
+        let mut p = base.clone();
+        if optimize {
+            let mut cfg = aun_ir::opt::OptConfig::for_target(p.target.as_ref());
+            cfg.keep_test_roots = true;
+            aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+            aun_ir::verify::verify_program(&p).expect("verify opt #752");
+        }
+        let mut interp = Interpreter::new();
+        let outcomes = interp.run_tests(&p);
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].1, TestOutcome::Passed),
+            "optimize={optimize}: {:?}",
+            outcomes[0].1
+        );
+    }
+}

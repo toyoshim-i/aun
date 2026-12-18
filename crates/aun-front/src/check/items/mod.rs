@@ -2119,8 +2119,21 @@ impl Checker {
                         let mut sig_params = Vec::new();
                         for p in &ef.params {
                             let pty = self.resolve_type(&p.ty, p.span, true);
-                            if matches!(pty, IrType::Bcd { .. }) {
-                                self.error("extern asm BCD parameters require a reference", p.span);
+                            if pty.is_aggregate() {
+                                if matches!(pty, IrType::Bcd { .. }) {
+                                    self.error(
+                                        "extern asm BCD parameters require a reference",
+                                        p.span,
+                                    );
+                                } else {
+                                    self.error(
+                                        format!(
+                                            "`extern \"asm\"` function `{}` cannot take aggregate type `{pty:?}` by value (pass a `&` / `&mut` reference instead)",
+                                            ef.name
+                                        ),
+                                        p.span,
+                                    );
+                                }
                             }
                             sig_params.push(pty.clone());
                             params.push((p.name.clone(), pty, p.reg.clone()));

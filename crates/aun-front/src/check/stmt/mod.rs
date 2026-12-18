@@ -358,11 +358,13 @@ impl<'a> FnLowerer<'a> {
                 self.rdepth_active = Some((gid, max_depth, Some(entered_slot)));
             }
         }
-        // BCD values use the aggregate ABI but parameters retain value semantics.
+        // Aggregate values (structs, arrays, BCD) use the pointer ABI at the IR boundary
+        // while retaining strict by-value semantics inside the callee (#752).
         for p in &f.params {
             let ty = self.checker.resolve_type(&p.ty, p.span, true);
-            if matches!(ty, IrType::Bcd { .. }) {
-                let old = self.scopes[0][&p.name].slot;
+            if ty.is_aggregate()
+                && let Some(old) = self.scopes[0].get(&p.name).map(|v| v.slot)
+            {
                 let src = self.fresh_val();
                 self.emit(IrInst::LoadLocal {
                     dst: src,
@@ -373,7 +375,7 @@ impl<'a> FnLowerer<'a> {
                     },
                 });
                 let slot =
-                    self.alloc_local_slot(format!("__bcd_param_{}", p.name), ty.clone(), false);
+                    self.alloc_local_slot(format!("__byval_param_{}", p.name), ty.clone(), false);
                 let dst = self.fresh_val();
                 self.emit(IrInst::AddrLocal { dst, slot });
                 self.emit_aggregate_copy_to_addr(dst, src, &ty);
