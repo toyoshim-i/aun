@@ -1424,17 +1424,52 @@ impl<'a> FnLowerer<'a> {
                     val: sval,
                     ty: sty.clone(),
                 });
+
+                let const_end_val = self.checker.eval_const_expr(end, &ety);
+                let int_ty = match sty {
+                    IrType::Int(it) => Some(it),
+                    _ => None,
+                };
+                // Lower `start..=const_end` with `const_end < T::MAX` as canonical exclusive
+                // `start..(const_end + 1)` so all MIR loop passes (unroll, countdown, OSR,
+                // volatile copy) see the standard form. Only when `end` can reach `T::MAX`
+                // (constant `T::MAX` or runtime expression) use a rotated post-test latch
+                // (`entry: start <= end; latch: cur < end` / unsigned `next != 0`) so
+                // incrementing past `T::MAX` never wraps into an infinite loop (#773).
+                let use_rotated_inclusive = *inclusive
+                    && !matches!(
+                        (const_end_val, int_ty),
+                        (Some(ev), Some(it)) if ev < IntRange::full(it).max
+                    );
+                let is_unsigned_max_end = use_rotated_inclusive
+                    && matches!(
+                        (const_end_val, int_ty),
+                        (Some(ev), Some(it @ (IntType::U8 | IntType::U16 | IntType::U32)))
+                            if ev == IntRange::full(it).max
+                    );
+
+                let end_store_val = if *inclusive && !use_rotated_inclusive {
+                    let ev = const_end_val.unwrap();
+                    let excl_v = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: excl_v,
+                        ty: sty.clone(),
+                        val: ev + 1,
+                    });
+                    excl_v
+                } else {
+                    eval
+                };
                 let end_slot = self.alloc_local(format!("__end_{var}"), sty.clone(), false);
                 self.emit(IrInst::StoreLocal {
                     slot: end_slot,
-                    val: eval,
+                    val: end_store_val,
                     ty: sty.clone(),
                 });
 
-                let cond_bb = self.new_block();
                 let bound_opt = (*max_iters).or_else(|| {
                     let s_val = self.checker.eval_const_expr(start, &sty)?;
-                    let e_val = self.checker.eval_const_expr(end, &ety)?;
+                    let e_val = const_end_val?;
                     let trips: i128 = if *inclusive {
                         (e_val as i128) - (s_val as i128) + 1
                     } else {
@@ -1446,46 +1481,73 @@ impl<'a> FnLowerer<'a> {
                         u32::try_from(trips).ok()
                     }
                 });
-                if let Some(n) = bound_opt {
-                    self.func_mut().loop_bounds.insert(cond_bb, n);
-                }
-                if let Some(pct) = unroll_pct {
-                    self.func_mut().unroll_hints.insert(cond_bb, *pct);
-                }
+                let site_id = self.checker.program.intern_site(*span);
+
+                let cond_bb = if use_rotated_inclusive {
+                    None
+                } else {
+                    Some(self.new_block())
+                };
                 let body_bb = self.new_block();
                 let step_bb = self.new_block();
                 let exit_bb = self.new_block();
-                self.set_term(Terminator::Goto(cond_bb));
 
-                self.cur_bb = cond_bb;
-                let cur_v = self.fresh_val();
-                self.emit(IrInst::LoadLocal {
-                    dst: cur_v,
-                    slot: idx_slot,
-                    ty: sty.clone(),
-                });
-                let end_v = self.fresh_val();
-                self.emit(IrInst::LoadLocal {
-                    dst: end_v,
-                    slot: end_slot,
-                    ty: sty.clone(),
-                });
-                let cmp = self.fresh_val();
-                let site_id = self.checker.program.intern_site(*span);
-                self.emit(IrInst::BinOp {
-                    dst: cmp,
-                    op: if *inclusive { IrBinOp::Le } else { IrBinOp::Lt },
-                    mode: ArithMode::Checked,
-                    ty: sty.clone(),
-                    lhs: cur_v,
-                    rhs: end_v,
-                    site_id,
-                });
-                self.set_term(Terminator::Branch {
-                    cond: cmp,
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
-                });
+                let header_bb = cond_bb.unwrap_or(body_bb);
+                if let Some(n) = bound_opt {
+                    self.func_mut().loop_bounds.insert(header_bb, n);
+                }
+                if let Some(pct) = unroll_pct {
+                    self.func_mut().unroll_hints.insert(header_bb, *pct);
+                }
+
+                if let Some(cbb) = cond_bb {
+                    self.set_term(Terminator::Goto(cbb));
+
+                    self.cur_bb = cbb;
+                    let cur_v = self.fresh_val();
+                    self.emit(IrInst::LoadLocal {
+                        dst: cur_v,
+                        slot: idx_slot,
+                        ty: sty.clone(),
+                    });
+                    let end_v = self.fresh_val();
+                    self.emit(IrInst::LoadLocal {
+                        dst: end_v,
+                        slot: end_slot,
+                        ty: sty.clone(),
+                    });
+                    let cmp = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: cmp,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Checked,
+                        ty: sty.clone(),
+                        lhs: cur_v,
+                        rhs: end_v,
+                        site_id,
+                    });
+                    self.set_term(Terminator::Branch {
+                        cond: cmp,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+                } else {
+                    let init_ok = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: init_ok,
+                        op: IrBinOp::Le,
+                        mode: ArithMode::Checked,
+                        ty: sty.clone(),
+                        lhs: sval,
+                        rhs: eval,
+                        site_id,
+                    });
+                    self.set_term(Terminator::Branch {
+                        cond: init_ok,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+                }
 
                 self.cur_bb = body_bb;
                 let saved_narrow = self.narrowed_locals.clone();
@@ -1502,7 +1564,7 @@ impl<'a> FnLowerer<'a> {
                     if let Some(s_val) = self.checker.eval_const_expr(start, &sty) {
                         lo = lo.max(s_val);
                     }
-                    if let Some(e_val) = self.checker.eval_const_expr(end, &ety) {
+                    if let Some(e_val) = const_end_val {
                         let e_hi = if *inclusive {
                             e_val
                         } else {
@@ -1548,9 +1610,55 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::StoreLocal {
                     slot: idx_slot,
                     val: next,
-                    ty: sty,
+                    ty: sty.clone(),
                 });
-                self.set_term(Terminator::Goto(cond_bb));
+                if let Some(cbb) = cond_bb {
+                    self.set_term(Terminator::Goto(cbb));
+                } else if is_unsigned_max_end {
+                    let zero = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: zero,
+                        ty: sty.clone(),
+                        val: 0,
+                    });
+                    let cont = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: cont,
+                        op: IrBinOp::Ne,
+                        mode: ArithMode::Checked,
+                        ty: sty,
+                        lhs: next,
+                        rhs: zero,
+                        site_id,
+                    });
+                    self.set_term(Terminator::Branch {
+                        cond: cont,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+                } else {
+                    let end2 = self.fresh_val();
+                    self.emit(IrInst::LoadLocal {
+                        dst: end2,
+                        slot: end_slot,
+                        ty: sty.clone(),
+                    });
+                    let cont = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: cont,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Checked,
+                        ty: sty,
+                        lhs: cur2,
+                        rhs: end2,
+                        site_id,
+                    });
+                    self.set_term(Terminator::Branch {
+                        cond: cont,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+                }
 
                 self.scopes.pop();
                 self.cur_bb = exit_bb;

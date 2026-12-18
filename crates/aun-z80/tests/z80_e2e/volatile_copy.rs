@@ -1754,3 +1754,95 @@ fn issue771_runtime_stride_vshift_u8_and_u16_ldi_run_and_zero_guard() {
         }
     }
 }
+
+/// Issue #773: inclusive `for` ranges ending at the type's maximum (`0u8..=255u8`, `-128i8..=127i8`,
+/// runtime `a..=b` with `b == 255u8`) must terminate after the exact trip count instead of wrapping
+/// into an infinite loop, and must not cause enclosing loops to be treated as unreachable.
+#[test]
+fn issue773_inclusive_max_range_terminates_on_z80() {
+    let src = r#"
+        static mut BUF: [u8; 256];
+        static mut COUNT: u16;
+        static mut SIGNED_COUNT: u16;
+        static mut RT_COUNT: u16;
+
+        #[inline(never)]
+        pub fn fill() {
+            for i in 0u8..=255u8 {
+                BUF[i] = i;
+                COUNT = COUNT +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn count_signed() {
+            for _i in (-127i8 -% 1i8)..=127i8 {
+                SIGNED_COUNT = SIGNED_COUNT +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn count_rt(lo: u8, hi: u8) -> u16 {
+            let mut n: u16 = 0u16;
+            for _i in lo..=hi {
+                n = n +% 1u16;
+            }
+            n
+        }
+
+        #[export_name("_main")]
+        pub fn main() {
+            COUNT = 0u16;
+            SIGNED_COUNT = 0u16;
+            for _outer in 0u8..2u8 {
+                fill();
+            }
+            count_signed();
+            RT_COUNT = count_rt(250u8, 255u8) +% count_rt(255u8, 255u8) +% count_rt(10u8, 5u8);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #773");
+    for (mode, opts) in [
+        ("debug", CompileOptions::default()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("compile_z80 #773 ({mode}): {e}"));
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+        let sp_before = cpu.sp;
+        cpu.call(&mut hal, out.symbols["_main"], 0, 200_000);
+        assert_eq!(cpu.sp, sp_before, "issue #773 ({mode}) stack imbalance");
+        assert_eq!(
+            cpu.read16(out.symbols["COUNT"]),
+            512,
+            "issue #773 ({mode}): 2 * 256 iterations expected:\n{}",
+            out.asm_listing
+        );
+        assert_eq!(
+            cpu.read8(out.symbols["BUF"]),
+            0,
+            "issue #773 ({mode}): BUF[0]"
+        );
+        assert_eq!(
+            cpu.read8(out.symbols["BUF"] + 255),
+            255,
+            "issue #773 ({mode}): BUF[255]"
+        );
+        assert_eq!(
+            cpu.read16(out.symbols["SIGNED_COUNT"]),
+            256,
+            "issue #773 ({mode}): -128i8..=127i8 expected 256:\n{}",
+            out.asm_listing
+        );
+        assert_eq!(
+            cpu.read16(out.symbols["RT_COUNT"]),
+            7,
+            "issue #773 ({mode}): runtime 6 + 1 + 0 expected 7:\n{}",
+            out.asm_listing
+        );
+    }
+}

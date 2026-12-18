@@ -1996,3 +1996,94 @@ fn issue752_by_value_struct_and_bits_params_preserve_values() {
         );
     }
 }
+
+#[test]
+fn issue773_inclusive_range_ending_at_type_max_terminates() {
+    let src = r#"
+        static mut BUF: [u8; 256];
+        static mut COUNT: u16;
+
+        #[inline(never)]
+        fn fill_u8_full() {
+            for i in 0u8..=255u8 {
+                BUF[i] = i;
+                COUNT = COUNT +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        fn count_runtime_u8(lo: u8, hi: u8) -> u16 {
+            let mut n: u16 = 0u16;
+            for _i in lo..=hi {
+                n = n +% 1u16;
+            }
+            n
+        }
+
+        #[inline(never)]
+        fn count_i8_full() -> u16 {
+            let mut n: u16 = 0u16;
+            let mut sum: i16 = 0i16;
+            for i in (-127i8 -% 1i8)..=127i8 {
+                n = n +% 1u16;
+                sum = sum +% (i as i16);
+            }
+            assert!(sum == -128i16);
+            n
+        }
+
+        #[inline(never)]
+        fn count_u16_tail() -> u16 {
+            let mut n: u16 = 0u16;
+            for _i in 65530u16..=65535u16 {
+                n = n +% 1u16;
+            }
+            n
+        }
+
+        #[test]
+        fn inclusive_max_ranges() {
+            COUNT = 0u16;
+            fill_u8_full();
+            assert!(COUNT == 256u16);
+            assert!(BUF[0] == 0u8 && BUF[127] == 127u8 && BUF[255] == 255u8);
+
+            assert!(count_runtime_u8(0u8, 255u8) == 256u16);
+            assert!(count_runtime_u8(255u8, 255u8) == 1u16);
+            assert!(count_runtime_u8(250u8, 255u8) == 6u16);
+            assert!(count_runtime_u8(10u8, 5u8) == 0u16);
+
+            assert!(count_i8_full() == 256u16);
+            assert!(count_u16_tail() == 6u16);
+
+            // continue / break inside 0u8..=255u8
+            let mut evens: u16 = 0u16;
+            for i in 0u8..=255u8 {
+                if (i & 1u8) != 0u8 {
+                    continue;
+                }
+                evens = evens +% 1u16;
+            }
+            assert!(evens == 128u16);
+        }
+    "#;
+    let base = aun_front::compile_str(0, src).expect("front #773");
+    aun_ir::verify::verify_program(&base).expect("verify #773");
+    for optimize in [false, true] {
+        let mut p = base.clone();
+        if optimize {
+            let mut cfg = aun_ir::opt::OptConfig::for_target(p.target.as_ref());
+            cfg.keep_test_roots = true;
+            aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+            aun_ir::verify::verify_program(&p).expect("verify opt #773");
+        }
+        let mut interp = Interpreter::new();
+        let outcomes = interp.run_tests(&p);
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].1, TestOutcome::Passed),
+            "optimize={optimize}: {:?}",
+            outcomes[0].1
+        );
+    }
+}
