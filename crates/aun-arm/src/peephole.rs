@@ -2294,7 +2294,7 @@ __f__bb12:\n\
     pop {r4, pc}\n";
         let opt = peephole_arm(asm);
         assert!(
-            opt.contains("ssat r4, #31, r3"),
+            opt.contains("ssat r4, #31, r3") || opt.contains("ssat r4, #31, r4"),
             "issue #302: expected ssat #31 collapse across str/ldr reload:\n{opt}"
         );
         assert!(

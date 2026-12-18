@@ -748,3 +748,213 @@ render__bb2:
         );
     }
 }
+
+/// #769: Fold a short-lived scratch ALU op feeding `ssat`/`usat` in place into `rDst`
+/// (e.g. `rsb r2, r4, r3, lsl #1; smlal ...; ssat r4, #31, r2` -> `rsb r4, r4, r3, lsl #1;
+/// smlal ...; ssat r4, #31, r4`) whenever `rTmp` is dead after `ssat`/`usat` and neither
+/// `rTmp` nor `rDst` is touched in between. Freeing `r2` lets `hoist_loop_r9_loads_cfg`
+/// hoist loop-invariant `[r9, #off]` loads (such as `svf_k` in `render_voice_svf` HPF).
+pub(crate) fn fold_in_place_sat_temp_cfg(lines: &mut [String], fn_start: usize, fn_end: usize) {
+    let len = fn_end - fn_start;
+    if len < 2 {
+        return;
+    }
+    let has_sat = lines[fn_start..fn_end].iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("ssat ") || t.starts_with("usat ")
+    });
+    if !has_sat {
+        return;
+    }
+    let (_, live_after) = crate::peephole_cfg::compute_fn_liveness(lines, fn_start, fn_end);
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    let mut it_rem = 0usize;
+    let mut off = 0usize;
+    while off < len {
+        if in_asm[fn_start + off] {
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        let t = lines[fn_start + off].trim().to_string();
+        if t.is_empty() || t.starts_with("//") || t.ends_with(':') || t.starts_with('.') {
+            if t.ends_with(':') {
+                it_rem = 0;
+            }
+            off += 1;
+            continue;
+        }
+        if let Some((mn, _)) = crate::peephole_cfg::split_insn(&t) {
+            if mn.starts_with("it") {
+                it_rem = mn.len().saturating_sub(1);
+                off += 1;
+                continue;
+            }
+            if it_rem > 0 {
+                it_rem -= 1;
+                off += 1;
+                continue;
+            }
+        }
+        let Some((mn, ops)) = crate::peephole_cfg::split_insn(&t) else {
+            off += 1;
+            continue;
+        };
+        if !matches!(
+            mn,
+            "rsb" | "add" | "sub" | "lsl" | "asr" | "lsr" | "orr" | "and" | "eor"
+        ) {
+            off += 1;
+            continue;
+        }
+        let Some((r_tmp_raw, rest_raw)) = ops.split_once(',') else {
+            off += 1;
+            continue;
+        };
+        let r_tmp = r_tmp_raw.trim();
+        let rest = rest_raw.trim();
+        if !matches!(r_tmp, "r0" | "r1" | "r2" | "r3" | "r12") {
+            off += 1;
+            continue;
+        }
+        let tmp_m = crate::peephole_cfg::reg_mask(r_tmp);
+        let (u_def, d_def) = crate::peephole_cfg::insn_use_def(&t, false);
+        if d_def != tmp_m || (u_def & tmp_m) != 0 {
+            off += 1;
+            continue;
+        }
+
+        let mut mid_touched = 0u16;
+        let mut matched: Option<(usize, String, String, String, String)> = None;
+        let scan_end = (off + 7).min(len);
+        for use_off in (off + 1)..scan_end {
+            if in_asm[fn_start + use_off] {
+                break;
+            }
+            let ut = lines[fn_start + use_off].trim();
+            if ut.is_empty() || ut.starts_with("//") {
+                continue;
+            }
+            if ut.ends_with(':') || ut.starts_with('.') {
+                break;
+            }
+            let Some((umn, uops)) = crate::peephole_cfg::split_insn(ut) else {
+                break;
+            };
+            if umn.starts_with('b')
+                || umn.starts_with("it")
+                || matches!(umn, "cbz" | "cbnz" | "bl" | "blx" | "tbb" | "tbh")
+            {
+                break;
+            }
+            if matches!(umn, "ssat" | "usat") {
+                let parts: Vec<&str> = uops.split(',').map(str::trim).collect();
+                if parts.len() >= 3 && parts[2] == r_tmp {
+                    let r_dst = parts[0];
+                    let dst_m = crate::peephole_cfg::reg_mask(r_dst);
+                    if dst_m != 0
+                        && r_dst != r_tmp
+                        && (mid_touched & dst_m) == 0
+                        && (live_after[use_off] & tmp_m) == 0
+                    {
+                        let tail = if parts.len() > 3 {
+                            format!(", {}", parts[3..].join(", "))
+                        } else {
+                            String::new()
+                        };
+                        matched = Some((
+                            use_off,
+                            umn.to_string(),
+                            r_dst.to_string(),
+                            parts[1].to_string(),
+                            tail,
+                        ));
+                    }
+                    break;
+                }
+            }
+            let (u, d) = crate::peephole_cfg::insn_use_def(ut, false);
+            if ((u | d) & tmp_m) != 0 {
+                break;
+            }
+            mid_touched |= u | d;
+        }
+
+        if let Some((use_off, sat_mn, r_dst, sat_bits, sat_tail)) = matched {
+            lines[fn_start + off] = format!("    {mn} {r_dst}, {rest}");
+            lines[fn_start + use_off] =
+                format!("    {sat_mn} {r_dst}, {sat_bits}, {r_dst}{sat_tail}");
+            off = use_off + 1;
+            continue;
+        }
+        off += 1;
+    }
+}
+
+#[cfg(test)]
+mod sat_temp_tests {
+    use super::fold_in_place_sat_temp_cfg;
+
+    #[test]
+    fn issue769_folds_rsb_ssat_in_place_and_frees_r2_for_svf_k_hoist() {
+        let asm = "\
+__svf_hpf:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__svf_hpf__bb0:
+    cmp r7, r1
+    bhs __svf_hpf__bb4
+__svf_hpf__bb39:
+    ldrsh r3, [r7, #0]
+    smull r12, r0, r11, r4
+    lsl r8, r3, #8
+    sub r10, r8, r5
+    smlal r12, r0, r6, r10
+    lsr r12, r12, #28
+    orr r3, r12, r0, lsl #4
+    smull r12, r0, r6, r4
+    rsb r2, r4, r3, lsl #1
+    smlal r12, r0, r14, r10
+    ssat r4, #31, r2
+    lsr r12, r12, #28
+    orr r10, r12, r0, lsl #4
+    ldr r0, [r9, #356]
+    add r10, r5, r10
+    smull r12, r0, r0, r3
+    lsr r12, r12, #28
+    orr r0, r12, r0, lsl #4
+    sub r8, r8, r0
+    sub r8, r8, r10
+    ssat r8, #16, r8, asr #8
+    strh r8, [r7], #2
+    rsb r5, r5, r10, lsl #1
+    ssat r5, #31, r5
+    cmp r7, r1
+    blo __svf_hpf__bb39
+__svf_hpf__bb4:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let mut lines: Vec<String> = asm.lines().map(String::from).collect();
+        let end = lines.len();
+        fold_in_place_sat_temp_cfg(&mut lines, 0, end);
+        let folded = lines.join("\n");
+        assert!(
+            folded.contains("rsb r4, r4, r3, lsl #1")
+                && folded.contains("ssat r4, #31, r4")
+                && !folded.contains("r2"),
+            "issue #769: expected rsb/ssat folded in place into r4 freeing r2:\n{folded}"
+        );
+
+        let full = crate::peephole_cfg::run_cfg_post_opts(asm);
+        let loop_body = full
+            .split("__svf_hpf__bb39:")
+            .nth(1)
+            .expect("bb39")
+            .split("__svf_hpf__bb4:")
+            .next()
+            .unwrap();
+        assert!(
+            !loop_body.contains("[r9, #356]"),
+            "issue #769: svf_k ([r9, #356]) must be hoisted out of bb39 into r2:\n{full}"
+        );
+    }
+}

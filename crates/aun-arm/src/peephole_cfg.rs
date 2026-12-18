@@ -441,6 +441,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         collapse_it_add_with_carry_cfg(&mut chunk, 0, end);
         retarget_clobbering_spill_def_cfg(&mut chunk, 0, end);
         demote_short_loop_cs_temps_cfg(&mut chunk, 0, end);
+        crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut chunk, 0, end);
         hoist_loop_r9_loads_cfg(&mut chunk, 0, end, false);
 
         // Re-split in case loop hoisting prepended `ldr` lines before headers.
@@ -460,8 +461,10 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
         let end = flat.len();
         if flat.iter().any(|l| l.trim().starts_with("smlawb ")) {
             demote_short_loop_cs_temps_cfg(&mut flat, 0, end);
+            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, end);
             hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
         } else if flat.iter().any(|l| l.contains("[r9,")) {
+            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, end);
             hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
         }
         crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, 0, end);
