@@ -313,6 +313,7 @@ fn optimize_lines(
 
     let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
 
+    let hal_callee_summaries = hal_cleanups_ext::compute_module_callee_summaries(&lines);
     let mut units: Vec<aun_ir::lir_opt::FnUnit<LirLine>> = Vec::with_capacity(merged_spans.len());
     let mut cursor = 0usize;
     let mut iter_lines = lines.into_iter();
@@ -337,17 +338,20 @@ fn optimize_lines(
         } else {
             false
         };
-        let mut opt = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
-            optimize_chunk(
-                chunk.into(),
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                remat_info,
-                size_mode,
-                Some(&multi_fn_ram_syms),
-            )
-        });
+        let mut opt =
+            hal_cleanups_ext::with_module_callee_summaries(hal_callee_summaries.clone(), || {
+                size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
+                    optimize_chunk(
+                        chunk.into(),
+                        fn_private_ranges,
+                        fn_sb_ranges,
+                        no_bc_fns,
+                        remat_info,
+                        size_mode,
+                        Some(&multi_fn_ram_syms),
+                    )
+                })
+            });
         if prepended_equ
             && opt
                 .first()

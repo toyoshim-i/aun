@@ -452,6 +452,13 @@ fn live_annotation(line: &str) -> Option<&str> {
     Some(rest.split_whitespace().next().unwrap_or(""))
 }
 
+fn uses_annotation(line: &str) -> Option<&str> {
+    let (_, comment) = line.split_once(';')?;
+    let idx = comment.find("@uses=")?;
+    let rest = &comment[idx + 6..];
+    Some(rest.split_whitespace().next().unwrap_or(""))
+}
+
 fn is_blank_or_comment(line: &str) -> bool {
     strip_comment(line).is_empty()
 }
@@ -657,6 +664,11 @@ fn reg_dead_dfs(
                 }
                 return false;
             }
+            if let Some(uses) = uses_annotation(raw)
+                && live_set_contains_reg(uses, reg)
+            {
+                return false;
+            }
             if let Some(live) = live_annotation(raw) {
                 return !live_set_contains_reg(live, reg);
             }
@@ -684,6 +696,11 @@ fn reg_dead_dfs(
                 if let Some(&tp) = label_pos.get(tgt) {
                     k = tp + 1;
                     continue;
+                }
+                if let Some(uses) = uses_annotation(raw)
+                    && live_set_contains_reg(uses, reg)
+                {
+                    return false;
                 }
                 if let Some(live) = live_annotation(raw) {
                     return !live_set_contains_reg(live, reg);

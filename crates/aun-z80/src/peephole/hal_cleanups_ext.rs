@@ -6,7 +6,9 @@
 //! 5. Demote `push hl; pop iy` cursor (`ld 0(iy), r` / `ld r, 0(iy)` / `inc/dec iy`) to `HL` when
 //!    `HL` is unused and preserved by all callees in the tail region, and drop unused `push/pop iy`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::buffer::LineBuffer;
 use super::hal_cleanups::{is_private_ram, rewrite_inst_unit_to_hl};
@@ -15,6 +17,124 @@ use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
 };
+
+/// Whole-module callee clobber, register-preservation, and entry-`A`-kill summaries
+/// precomputed before per-function parallel peephole splits the LIR stream (#732).
+#[derive(Debug, Default)]
+pub(super) struct ModuleCalleeSummaries {
+    pub fn_clobbers: HashMap<String, RegSet>,
+    pub fn_kills_a: HashSet<String>,
+    /// Registers preserved (neither read, written, nor live-out on `ret`) by local leaf callees.
+    pub fn_preserves_regs: HashMap<String, RegSet>,
+}
+
+thread_local! {
+    static MODULE_CALLEE_SUMMARIES: RefCell<Option<Arc<ModuleCalleeSummaries>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) fn module_callee_preserves_reg(target: &str, reg: Reg16) -> bool {
+    let mask = RegSet::r16(reg);
+    MODULE_CALLEE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ms| ms.fn_preserves_regs.get(target))
+            .is_some_and(|p| p.contains(mask))
+    })
+}
+
+pub(super) fn compute_module_callee_summaries(lines: &[LirLine]) -> Arc<ModuleCalleeSummaries> {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut fn_preserves_regs: HashMap<String, RegSet> = HashMap::new();
+    let check_regs = [Reg16::HL, Reg16::IX, Reg16::IY];
+    for &(fs, fe) in &fn_spans {
+        let LirItem::Label(name) = &lines[fs].item else {
+            continue;
+        };
+        let mut preserved = RegSet::NONE;
+        for reg in check_regs {
+            let mask = RegSet::r16(reg);
+            let mut ok = true;
+            for idx in (fs + 1)..fe {
+                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                    ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment | RuleKind::Label(_) => continue,
+                    RuleKind::Directive => {
+                        ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        if matches!(inst, LirInst::Ret(_)) {
+                            if reg == Reg16::HL
+                                && lines[idx].annotations.live.as_ref().is_none_or(|l| {
+                                    l.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
+                                })
+                            {
+                                ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            inst,
+                            LirInst::Call { .. }
+                                | LirInst::JpInd(_)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                preserved |= mask;
+            }
+        }
+        if preserved != RegSet::NONE {
+            fn_preserves_regs.insert(name.clone(), preserved);
+        }
+    }
+    Arc::new(ModuleCalleeSummaries {
+        fn_clobbers,
+        fn_kills_a,
+        fn_preserves_regs,
+    })
+}
+
+pub(super) fn with_module_callee_summaries<R>(
+    summaries: Arc<ModuleCalleeSummaries>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<Arc<ModuleCalleeSummaries>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MODULE_CALLEE_SUMMARIES.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = MODULE_CALLEE_SUMMARIES.with(|c| c.borrow_mut().replace(summaries));
+    let _guard = Reset(prev);
+    f()
+}
 
 fn all_gpr_mask() -> RegSet {
     RegSet::r8(Reg8::A)
@@ -147,6 +267,7 @@ fn compute_fn_kills_a_on_entry<'a>(
             match &line.item {
                 LirItem::Blank
                 | LirItem::Comment(_)
+                | LirItem::Label(_)
                 | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => continue,
                 LirItem::Inst(inst) => {
                     if matches!(
@@ -314,8 +435,17 @@ fn is_dead_714(
 pub(super) fn cleanup_hal_714_patterns(lines: &[LirLine]) -> LineBuffer {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
-    let fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans);
-    let fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans);
+    let module_summaries = MODULE_CALLEE_SUMMARIES.with(|c| c.borrow().clone());
+    let mut fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans);
+    let mut fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans);
+    if let Some(ref ms) = module_summaries {
+        for (k, &v) in &ms.fn_clobbers {
+            fn_clobbers.entry(k.as_str()).or_insert(v);
+        }
+        for k in &ms.fn_kills_a {
+            fn_kills_a.insert(k.as_str());
+        }
+    }
     let all_regs = all_gpr_mask();
 
     let mut external_targets: HashMap<&str, usize> = HashMap::new();

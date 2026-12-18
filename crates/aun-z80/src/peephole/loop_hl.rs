@@ -951,7 +951,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
     let callee_preserves_reg =
         |target: &str, reg: Reg16| -> bool {
             let Some(&(fs, fe)) = fn_span_map.get(target) else {
-                return false;
+                return super::hal_cleanups_ext::module_callee_preserves_reg(target, reg);
             };
             let mask = RegSet::r16(reg);
             for idx in (fs + 1)..fe {

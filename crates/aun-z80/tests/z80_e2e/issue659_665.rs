@@ -2262,6 +2262,46 @@ pub fn main() {
         !pad.contains("ld b, h"),
         "issue #714 B2: read_pad should not copy H through B before testing:\n{pad}"
     );
+
+    // #732: verify the exact same optimizations hold under `--format bin` (`compile_z80_with_options`)
+    // where per-function parallel peephole splits functions into separate chunks.
+    let bin_out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let bin_asm = &bin_out.asm_listing;
+    let bin_fade = bin_asm
+        .split("\nfade_in:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !bin_fade.contains("ld a, c\n    ld (__aun_ram"),
+        "issue #732 A4 (bin): fade_in must not spill port C across `call scale`:\n{bin_fade}"
+    );
+    let bin_load = bin_asm
+        .split("\nload:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        bin_load.contains("ld (hl), a") && !bin_load.contains("iy"),
+        "issue #732 C4 (bin): load must keep dst in HL across stream_get without IY:\n{bin_load}"
+    );
+    let bin_ld_inner = &bin_load[bin_load.find("load_bb5:").expect("load_bb5")..];
+    assert!(
+        bin_ld_inner.contains("inc c\n    jr nz, load_bb5") && !bin_ld_inner.contains("ld a, c"),
+        "issue #732 C5 (bin): load must branch directly on `inc c` Z flag:\n{bin_load}"
+    );
 }
 
 #[test]

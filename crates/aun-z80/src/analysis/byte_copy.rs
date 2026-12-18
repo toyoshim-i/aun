@@ -151,7 +151,8 @@ pub(crate) fn can_alias_reg_load(
                         }
                     })
             }
-            IrInst::PortOut { val, port } => reg_sz == 1 && *val == dst && *port != dst,
+            IrInst::PortOut { val, port } => reg_sz == 1 && (*val == dst || *port == dst),
+            IrInst::PortIn { port, .. } => reg_sz == 1 && *port == dst,
             IrInst::BinOp {
                 op, ty, lhs, rhs, ..
             } => {
@@ -229,7 +230,15 @@ pub(crate) fn can_alias_reg_load(
             const_ints.insert(*cd, *val);
             continue;
         }
-        if regalloc::inst_internal_clobber_mask(program, inst, &const_ints).intersects(reg.mask()) {
+        let self_port_c_use = reg == RegLoc::C
+            && matches!(
+                inst,
+                IrInst::PortOut { port, .. } | IrInst::PortIn { port, .. } if *port == dst
+            );
+        if !self_port_c_use
+            && regalloc::inst_internal_clobber_mask(program, inst, &const_ints)
+                .intersects(reg.mask())
+        {
             return false;
         }
         match inst {
