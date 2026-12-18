@@ -832,3 +832,43 @@ osc_fm_w_sched:
         "issue #723: expected mov r4, r0 after post-schedule CSE:\n{post}"
     );
 }
+
+#[test]
+fn issue727_fuses_interleaved_smulwb_add_into_smlawb_and_guards_soundness() {
+    let asm = "\
+// fn render_voice_mix_ramp [r9_vals: 0..64]
+render_voice_mix_ramp:
+    ldr r2, [r4, #128]
+    add r6, r6, r1
+    asr r10, r6, #5
+    smulwb r12, r10, r3
+    asr r10, r7, #5
+    add r2, r2, r12
+    str r2, [r4, #128]
+    bx lr
+";
+    let out = crate::peephole_post::fuse_interleaved_smul_add(asm);
+    assert!(
+        out.contains("smlawb r2, r10, r3, r2\n    asr r10, r7, #5\n"),
+        "issue #727: expected smlawb placed at smulwb site before asr r10, r7, #5:\n{out}"
+    );
+    assert!(
+        !out.contains("smulwb"),
+        "issue #727: smulwb should be eliminated:\n{out}"
+    );
+
+    // Soundness: if intervening instruction both clobbers rn (r10) AND reads rd (r2), MUST NOT fuse!
+    let unsafe_asm = "\
+// fn unsafe_interleave [r9_vals: 0..0]
+unsafe_interleave:
+    smulwb r12, r10, r3
+    add r10, r2, #1
+    add r2, r2, r12
+    bx lr
+";
+    let out_unsafe = crate::peephole_post::fuse_interleaved_smul_add(unsafe_asm);
+    assert!(
+        out_unsafe.contains("smulwb r12, r10, r3"),
+        "issue #727 soundness: must NOT fuse when intervening insn reads rd and writes rn:\n{out_unsafe}"
+    );
+}

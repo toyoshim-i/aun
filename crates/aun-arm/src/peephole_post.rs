@@ -631,6 +631,7 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     let pass3 = fold_add_imm_base_zero_mem(&pass2);
     let pass4 = promote_bb_local_frame_spills(&pass3);
     let pass5 = crate::peephole_cfg::run_cfg_post_opts(&pass4);
+    let pass5 = fuse_interleaved_smul_add(&pass5);
     if pass5 != pass4 {
         let pass6 = crate::peephole_dsp::cse_frame_loads(&pass5);
         let pass7 = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&pass6);
@@ -638,6 +639,234 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     } else {
         pass5
     }
+}
+
+/// Fuses `smulwb`/`smulwt`/`smmul` + `add` into `smlawb`/`smlawt`/`smmla` even when
+/// independent instructions (such as `asr r10, r7, #5` in `render_voice_mix_ramp`, #727)
+/// are interleaved between them.
+pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
+    fn rbit(tok: &str) -> Option<u16> {
+        let idx = match tok.trim() {
+            "r0" => 0,
+            "r1" => 1,
+            "r2" => 2,
+            "r3" => 3,
+            "r4" => 4,
+            "r5" => 5,
+            "r6" => 6,
+            "r7" => 7,
+            "r8" => 8,
+            "r9" => 9,
+            "r10" | "sl" => 10,
+            "r11" | "fp" => 11,
+            "r12" | "ip" => 12,
+            _ => return None,
+        };
+        Some(1u16 << idx)
+    }
+
+    fn parse_3reg_strict<'a>(
+        line: &'a str,
+        expected_mn: &str,
+    ) -> Option<(&'a str, &'a str, &'a str)> {
+        let t = line.trim();
+        let (mn, rest) = t.split_once(' ')?;
+        if mn != expected_mn {
+            return None;
+        }
+        let mut it = rest.split(',');
+        let r0 = it.next()?.trim();
+        let r1 = it.next()?.trim();
+        let r2 = it.next()?.trim();
+        if it.next().is_some() {
+            return None;
+        }
+        if rbit(r0).is_none() || rbit(r1).is_none() || rbit(r2).is_none() {
+            return None;
+        }
+        Some((r0, r1, r2))
+    }
+
+    fn simple_arm_rw(t: &str) -> Option<(u16, u16)> {
+        let (mn, rest) = t.split_once(' ')?;
+        let mut all_mask = 0u16;
+        for tok in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if let Some(b) = rbit(tok) {
+                all_mask |= b;
+            }
+        }
+        let first_reg = rest.split(',').next().and_then(rbit);
+        match mn {
+            "cmp" | "cmn" | "tst" | "teq" => Some((all_mask, 0)),
+            "str" | "strb" | "strh" => {
+                let mut writes = 0u16;
+                if (rest.contains("],") || rest.contains("]!"))
+                    && let Some((_, addr)) = rest.split_once(',')
+                    && let Some(br) = addr
+                        .trim()
+                        .strip_prefix('[')
+                        .and_then(|s| s.split([',', ']']).next())
+                    && let Some(b) = rbit(br)
+                {
+                    writes |= b;
+                }
+                Some((all_mask, writes))
+            }
+            "movt" => {
+                let d = first_reg?;
+                Some((all_mask | d, d))
+            }
+            "mov" | "movs" | "movw" | "mvn" | "add" | "adds" | "sub" | "subs" | "rsb" | "rsbs"
+            | "and" | "ands" | "orr" | "orrs" | "eor" | "eors" | "bic" | "bics" | "lsl" | "lsr"
+            | "asr" | "ror" | "mul" | "mla" | "mls" | "sdiv" | "udiv" | "smulwb" | "smulwt"
+            | "smlawb" | "smlawt" | "smmul" | "smmla" | "smulbb" | "smulbt" | "smultb"
+            | "smultt" | "smlabb" | "smlabt" | "smlatb" | "smlatt" | "pkhbt" | "pkhtb" | "ssat"
+            | "usat" | "ubfx" | "sbfx" | "uxtb" | "uxth" | "sxtb" | "sxth" | "rev" | "rev16"
+            | "rbit" | "clz" | "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
+                let d = first_reg?;
+                let (_, rhs) = rest.split_once(',')?;
+                let mut reads = 0u16;
+                for tok in rhs.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if let Some(b) = rbit(tok) {
+                        reads |= b;
+                    }
+                }
+                let mut writes = d;
+                if mn.starts_with("ldr")
+                    && (rhs.contains("],") || rhs.contains("]!"))
+                    && let Some(br) = rhs
+                        .trim()
+                        .strip_prefix('[')
+                        .and_then(|s| s.split([',', ']']).next())
+                    && let Some(b) = rbit(br)
+                {
+                    writes |= b;
+                }
+                Some((reads, writes))
+            }
+            _ => None,
+        }
+    }
+
+    let mut lines: Vec<String> = asm.lines().map(String::from).collect();
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
+    let n = lines.len();
+    let mut deleted = vec![false; n];
+    let mut it_skip = 0usize;
+    let mut changed = false;
+
+    for i in 0..n {
+        if deleted[i] || in_asm[i] {
+            continue;
+        }
+        let ti = lines[i].trim().to_string();
+        if ti.is_empty() || ti.starts_with("//") || ti.starts_with('@') || ti.starts_with(';') {
+            continue;
+        }
+        if ti.ends_with(':') || ti.starts_with('.') {
+            it_skip = 0;
+            continue;
+        }
+        if it_skip > 0 {
+            it_skip -= 1;
+            continue;
+        }
+        if let Some(mn) = ti.split_whitespace().next()
+            && mn.starts_with("it")
+            && mn.len() <= 4
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_skip = mn.len() - 1;
+            continue;
+        }
+
+        let Some((fused_mn, rt, rn, rm)) = parse_3reg_strict(&ti, "smulwb")
+            .map(|(d, a, b)| ("smlawb", d, a, b))
+            .or_else(|| parse_3reg_strict(&ti, "smulwt").map(|(d, a, b)| ("smlawt", d, a, b)))
+            .or_else(|| parse_3reg_strict(&ti, "smmul").map(|(d, a, b)| ("smmla", d, a, b)))
+        else {
+            continue;
+        };
+        let (rt_b, rn_b, rm_b) = (rbit(rt).unwrap(), rbit(rn).unwrap(), rbit(rm).unwrap());
+        let (rt_s, rn_s, rm_s) = (rt.to_string(), rn.to_string(), rm.to_string());
+
+        let mut mid_reads = 0u16;
+        let mut mid_writes = 0u16;
+        let mut mid_count = 0usize;
+        for j in (i + 1)..n {
+            if deleted[j] {
+                continue;
+            }
+            if in_asm[j] {
+                break;
+            }
+            let tj = lines[j].trim();
+            if tj.is_empty() || tj.starts_with("//") || tj.starts_with('@') || tj.starts_with(';') {
+                continue;
+            }
+            if tj.ends_with(':') || tj.starts_with('.') {
+                break;
+            }
+            if let Some(mn) = tj.split_whitespace().next()
+                && mn.starts_with("it")
+                && mn.len() <= 4
+                && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+            {
+                break;
+            }
+            if let Some((rd, a0, a1)) = parse_3reg_strict(tj, "add") {
+                let ra_opt = if a1 == rt_s && a0 != rt_s {
+                    Some(a0)
+                } else if a0 == rt_s && a1 != rt_s {
+                    Some(a1)
+                } else {
+                    None
+                };
+                if let Some(ra) = ra_opt
+                    && crate::peephole_dsp::is_reg_dead_after(&lines, j, &rt_s, rd)
+                {
+                    let rd_b = rbit(rd).unwrap();
+                    let ra_b = rbit(ra).unwrap();
+                    let fused_line = format!("    {fused_mn} {rd}, {rn_s}, {rm_s}, {ra}");
+                    if (mid_writes & ra_b) == 0 && ((mid_reads | mid_writes) & rd_b) == 0 {
+                        lines[i] = fused_line;
+                        deleted[j] = true;
+                        changed = true;
+                        break;
+                    } else if (mid_writes & (rn_b | rm_b)) == 0 {
+                        deleted[i] = true;
+                        lines[j] = fused_line;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            let Some((r, w)) = simple_arm_rw(tj) else {
+                break;
+            };
+            if ((r | w) & rt_b) != 0 {
+                break;
+            }
+            mid_reads |= r;
+            mid_writes |= w;
+            mid_count += 1;
+            if mid_count >= 6 {
+                break;
+            }
+        }
+    }
+
+    if !changed {
+        return asm.to_string();
+    }
+    let mut out = String::with_capacity(asm.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if !deleted[idx] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 pub(crate) fn collect_referenced_bb_labels<'a>(
@@ -666,10 +895,11 @@ pub(crate) fn is_arm_uncond_term(t: &str) -> bool {
         || t.starts_with("tbh ")
 }
 
-/// Runs loop scheduling, dual-multiply fusion, and post-scheduling `[r9]` load CSE cleanup (#723).
+/// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #727).
 pub(crate) fn schedule_and_post_cleanup(asm: &str) -> String {
     let scheduled = crate::schedule::schedule_cortex_m33_loops(asm);
     let fused = crate::peephole_dsp::dual_mul::fuse(&scheduled);
+    let fused = fuse_interleaved_smul_add(&fused);
     let cse = crate::peephole_dsp::cse_frame_loads(&fused);
     if cse != fused {
         crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse)
