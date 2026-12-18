@@ -105,6 +105,9 @@ pub struct CompileOptions {
     /// Explicit stack-depth contracts for out-of-image targets, startups, and
     /// indirect dispatch sites (e.g. from `aun.toml [stack.*]`).
     pub stack_contract: stack_depth::StackContract,
+    /// Optional Level 2 disk cache directory for persisting address-independent
+    /// Stage 1 overlay blob LIR across compiler invocations.
+    pub disk_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for CompileOptions {
@@ -132,6 +135,7 @@ impl CompileOptions {
             symbol_prefix: None,
             allow_budget_overflow: false,
             stack_contract: stack_depth::StackContract::default(),
+            disk_cache_dir: None,
         }
     }
 
@@ -153,6 +157,7 @@ impl CompileOptions {
             symbol_prefix: None,
             allow_budget_overflow: false,
             stack_contract: stack_depth::StackContract::default(),
+            disk_cache_dir: None,
         }
     }
 }

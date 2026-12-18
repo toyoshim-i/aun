@@ -1219,7 +1219,8 @@ fn link_overlays(
         };
 
         let remat_info = analysis.remat_info(program, layout);
-        let blob_synth_cache = aun_ir::blob_synth::BlobSynthCache::new();
+        let blob_synth_cache =
+            aun_ir::blob_synth::BlobSynthCache::with_disk_dir(opts.disk_cache_dir.clone());
         let ovl_compile_env = pipeline_overlay::OverlayCompileEnv {
             program,
             analysis,
@@ -2047,8 +2048,11 @@ fn link_overlays(
             iter += 1;
         }
         let (cache_hits, cache_misses) = blob_synth_cache.stats();
+        let disk_hits = blob_synth_cache.disk_hits();
         aun_ir::timings::note(|| {
-            format!("z80::blob_synth_cache hits={cache_hits} misses={cache_misses}")
+            format!(
+                "z80::blob_synth_cache hits={cache_hits} disk_hits={disk_hits} misses={cache_misses}"
+            )
         });
     }
 

@@ -49,11 +49,498 @@ use crate::{
 };
 
 /// Address-independent synthesized LIR for a single overlay blob, cached across
-/// size probes (`probe_blob`) and final emission (`overlay_blob`).
+/// size probes (`probe_blob`) and final emission (`overlay_blob`), and optionally
+/// persisted to the Level 2 disk cache (`<cache_dir>/blobs/`).
 pub(crate) struct SynthesizedOverlayBlob {
     pub items: Vec<lir::LirItem>,
     pub external_text: String,
     pub blob_local_defs: HashSet<String>,
+}
+
+const BLOB_CODEC_MAGIC: &[u8; 8] = b"AUNBLOB1";
+
+fn push_len_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn read_len_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    if buf.len().saturating_sub(*pos) < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().ok()?) as usize;
+    *pos += 4;
+    if buf.len().saturating_sub(*pos) < len {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[*pos..*pos + len]).ok()?;
+    *pos += len;
+    Some(s)
+}
+
+fn encode_synth_blob(blob: &SynthesizedOverlayBlob) -> Vec<u8> {
+    let lir_text = lir::format_zilog_lir(&blob.items);
+    let mut defs: Vec<&str> = blob.blob_local_defs.iter().map(String::as_str).collect();
+    defs.sort_unstable();
+    let mut out = Vec::with_capacity(16 + lir_text.len() + blob.external_text.len());
+    out.extend_from_slice(BLOB_CODEC_MAGIC);
+    push_len_str(&mut out, &lir_text);
+    push_len_str(&mut out, &blob.external_text);
+    out.extend_from_slice(&(defs.len() as u32).to_le_bytes());
+    for d in defs {
+        push_len_str(&mut out, d);
+    }
+    out
+}
+
+fn decode_synth_blob(bytes: &[u8]) -> Option<SynthesizedOverlayBlob> {
+    if bytes.len() < BLOB_CODEC_MAGIC.len() || &bytes[..8] != BLOB_CODEC_MAGIC {
+        return None;
+    }
+    let mut pos = 8;
+    let lir_text = read_len_str(bytes, &mut pos)?;
+    let external_text = read_len_str(bytes, &mut pos)?.to_string();
+    if bytes.len().saturating_sub(pos) < 4 {
+        return None;
+    }
+    let def_count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+    pos += 4;
+    let mut blob_local_defs = HashSet::with_capacity(def_count);
+    for _ in 0..def_count {
+        blob_local_defs.insert(read_len_str(bytes, &mut pos)?.to_string());
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    let items = lir::parse_zilog_to_lir(lir_text);
+    Some(SynthesizedOverlayBlob {
+        items,
+        external_text,
+        blob_local_defs,
+    })
+}
+
+fn hash_fn_analysis(h: &mut aun_ir::disk_cache::Sha256, fa: &analysis::FnAnalysis) {
+    use std::collections::BTreeMap;
+    h.update_str(&format!(
+        "{}{}{}{}{}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}{}{}{}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}",
+        fa.is_leaf,
+        fa.is_loop_hot,
+        fa.has_inline_asm,
+        fa.uses_reg_param1,
+        fa.uses_reg_param2,
+        fa.extra_reg_params,
+        fa.ix_param_slot,
+        fa.ix_local_slot,
+        fa.ix_extra_local_slots,
+        fa.ix_static_elem,
+        fa.ix_inner_region,
+        fa.ix_loop_lockstep,
+        fa.ix_in_reg,
+        fa.has_ix_static_fast_entry,
+        fa.ix_static_only_fast,
+        fa.save_ix,
+        fa.iy_param_slot,
+        fa.iy_local_slot,
+        fa.iy_stepped_slot,
+        fa.iy_extra_stepped_slots,
+        fa.iy_fn_ptr,
+        fa.escaped_locals,
+        fa.fused_cmp_dsts,
+        fa.byte_copy_loops,
+        fa.is_abs_i16_leaf,
+    ));
+    let m1: BTreeMap<_, _> = fa.ix_param_alias_slots.iter().collect();
+    let m2: BTreeMap<_, _> = fa.ix_local_alias_slots.iter().collect();
+    let m3: BTreeMap<_, _> = fa.ix_local_entry_addrs.iter().collect();
+    let s1: BTreeSet<_> = fa.ix_static_fast_calls.iter().collect();
+    let m4: BTreeMap<_, _> = fa.iy_bb_ptrs.iter().collect();
+    let m5: BTreeMap<_, _> = fa.iy_param_alias_slots.iter().collect();
+    let m6: BTreeMap<_, _> = fa.reg_alloc.slot_regs.iter().collect();
+    let m7: BTreeMap<_, _> = fa.reg_alloc.call_live_masks.iter().collect();
+    let m8: BTreeMap<_, _> = fa.val_sizes.iter().collect();
+    let m9: BTreeMap<_, _> = fa.direct_reg_dsts.iter().collect();
+    let m10: BTreeMap<_, _> = fa.remat_global_slots.iter().collect();
+    let m11: BTreeMap<_, _> = fa.remat_global_vals.iter().collect();
+    let s2: BTreeSet<_> = fa.remat_dead_loads.iter().collect();
+    let m12: BTreeMap<_, _> = fa.entry_direct_params.iter().collect();
+    h.update_str(&format!(
+        "{m1:?}{m2:?}{m3:?}{s1:?}{m4:?}{m5:?}{m6:?}{m7:?}{m8:?}{m9:?}{m10:?}{m11:?}{s2:?}{m12:?}"
+    ));
+}
+
+fn hash_fn_write_summary(h: &mut aun_ir::disk_cache::Sha256, w: &analysis::FnWriteSummary) {
+    let syms: BTreeSet<&str> = w.written_syms.iter().map(String::as_str).collect();
+    h.update_str(&format!(
+        "{}{:?}{syms:?}{:?}{}{}",
+        w.may_write_any, w.fixed_ranges, w.param_writes, w.clobbers_ix, w.clobbers_iy
+    ));
+}
+
+fn hash_fn_ix_base_info(h: &mut aun_ir::disk_cache::Sha256, ix: &analysis::FnIxBaseInfo) {
+    let tsyms: BTreeSet<&str> = ix.target_syms.iter().map(String::as_str).collect();
+    let shifted: BTreeSet<&str> = ix.shifted_ix_callees.iter().map(String::as_str).collect();
+    h.update_str(&format!(
+        "{:?}{tsyms:?}{}{shifted:?}",
+        ix.target_ranges, ix.known_targets
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_blob_disk_key(
+    env: &OverlayCompileEnv<'_>,
+    blob: &overlay::LoadOpSpec,
+    content_key: &BlobContentKey,
+    available_runtime_helpers: &BTreeSet<String>,
+    owned_smc_states: &[u8],
+    reuse_dispatch: bool,
+    size_mode: bool,
+    effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
+) -> Option<String> {
+    if !env.synth_cache.has_disk_dir() {
+        return None;
+    }
+    use aun_ir::disk_cache::Sha256;
+    use std::collections::BTreeMap;
+
+    let mut h = Sha256::new();
+    h.update_str("z80-blob-stage1-v1");
+    h.update_str(aun_ir::disk_cache::compiler_fingerprint());
+
+    // 1. BlobContentKey & Stage 1 flags
+    h.update(&[content_key.blob_id]);
+    h.update_u32(content_key.machine_id);
+    h.update(&[content_key.state_id]);
+    h.update_str(&content_key.space_name);
+    h.update_bool(content_key.is_primary);
+    h.update_u64(content_key.extra_flags);
+    h.update_bool(reuse_dispatch);
+    h.update_bool(size_mode);
+    h.update_u64(owned_smc_states.len() as u64);
+    h.update(owned_smc_states);
+    h.update_u64(available_runtime_helpers.len() as u64);
+    for helper in available_runtime_helpers {
+        h.update_str(helper);
+    }
+
+    // 2. CompileOptions affecting Stage 1 LIR
+    let o = env.opts;
+    h.update_bool(o.release);
+    h.update_bool(o.check_bounds);
+    h.update_bool(o.check_transitions);
+    h.update_bool(o.check_overflow);
+    h.update_bool(o.check_bank);
+    h.update_bool(o.check_asserts);
+    h.update_bool(o.check_range);
+    h.update_u16(o.code_origin);
+    h.update_u16(o.ram_base);
+    h.update_bool(o.auto_ram_base);
+    h.update_bool(o.max_pack_effort);
+    h.update_u16(o.overlay_load_align);
+    h.update_bool(o.relocatable_ram);
+    h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
+
+    // 3. Target, type definitions, externs, fn_ptr_sigs, opt_goal
+    h.update_str(&format!("{:?}", env.program.target));
+    h.update_str(&format!("{:?}", env.program.structs));
+    h.update_str(&format!("{:?}", env.program.enums));
+    h.update_str(&format!("{:?}", env.program.fn_ptr_sigs));
+    h.update_str(&format!("{:?}", env.program.opt_goal));
+    h.update_u64(env.program.externs.len() as u64);
+    for ef in &env.program.externs {
+        h.update_str(&ef.name);
+        h.update_str(&format!(
+            "{:?}{:?}{:?}{}{:?}{:?}{}{:?}",
+            ef.params,
+            ef.ret,
+            ef.clobbers,
+            ef.requires_di,
+            ef.requires_banks,
+            ef.fixed_addr,
+            ef.no_callback,
+            ef.owner_state
+        ));
+    }
+
+    // 4. Machines metadata (deterministic: sort state methods by name)
+    h.update_u64(env.program.machines.len() as u64);
+    for m in &env.program.machines {
+        h.update_u32(m.id);
+        h.update_str(&m.name);
+        h.update_bool(m.smc);
+        h.update(&[m.initial_state]);
+        h.update_u64(m.states.len() as u64);
+        for st in &m.states {
+            h.update(&[st.id]);
+            h.update_str(&st.name);
+            h.update_str(&format!(
+                "{:?}{:?}{:?}{:?}{}",
+                st.parent, st.on_enter, st.on_exit, st.fields, st.swap_boundary
+            ));
+            let sorted_methods: BTreeMap<&str, u32> =
+                st.methods.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            for (mname, fid) in sorted_methods {
+                h.update_str(mname);
+                h.update_u32(fid);
+            }
+        }
+    }
+    let mut smc_dropped: Vec<(u32, &str)> = env
+        .analysis
+        .smc_self_dropped
+        .iter()
+        .map(|(m, s)| (*m, s.as_str()))
+        .collect();
+    smc_dropped.sort_unstable();
+    for (m, s) in smc_dropped {
+        h.update_u32(m);
+        h.update_str(s);
+    }
+
+    // 5. Collect functions referenced by this blob (own functions + direct callees + machine methods)
+    let mut referenced_fns: BTreeSet<usize> = BTreeSet::new();
+    for &fid in &blob.fn_ids {
+        referenced_fns.insert(fid);
+        if let Some(f) = env.program.functions.get(fid) {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        aun_ir::IrInst::Call { func, .. } => {
+                            referenced_fns.insert(*func as usize);
+                        }
+                        aun_ir::IrInst::AddrFn {
+                            target: aun_ir::IrFnTarget::Fn(cid),
+                            ..
+                        } => {
+                            referenced_fns.insert(*cid as usize);
+                        }
+                        aun_ir::IrInst::StateDispatch { machine_id, .. }
+                        | aun_ir::IrInst::StateTransition { machine_id, .. } => {
+                            if let Some(m) = env.program.machines.get(*machine_id as usize) {
+                                for st in &m.states {
+                                    referenced_fns
+                                        .extend(st.methods.values().map(|&id| id as usize));
+                                    if let Some(id) = st.on_enter {
+                                        referenced_fns.insert(id as usize);
+                                    }
+                                    if let Some(id) = st.on_exit {
+                                        referenced_fns.insert(id as usize);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = env.program.machines.get(blob.machine_id as usize) {
+        for &st_id in owned_smc_states {
+            if let Some(st) = m.states.get(st_id as usize) {
+                referenced_fns.extend(st.methods.values().map(|&id| id as usize));
+                if let Some(id) = st.on_exit {
+                    referenced_fns.insert(id as usize);
+                }
+            }
+        }
+    }
+
+    // 6. Full IR + RAM layout + aliases for functions owned by this blob
+    // (Hash loop_bounds and branch_hints via BTreeMap for cross-process determinism.)
+    h.update_u64(blob.fn_ids.len() as u64);
+    for &fid in &blob.fn_ids {
+        let f = &env.program.functions[fid];
+        h.update_u32(f.id);
+        h.update_str(&f.name);
+        h.update_str(&format!(
+            "{}{:?}{}{}{:?}{:?}{}{:?}{}{:?}{:?}{:?}{}{:?}{:?}{:?}{:?}{:?}{}",
+            f.is_pub,
+            f.inline_hint,
+            f.is_hot,
+            f.param_count,
+            f.locals,
+            f.ret_ty,
+            f.is_test,
+            f.expected_panic,
+            f.is_reentrant,
+            f.interrupt_source,
+            f.isr_using,
+            f.requires_banks,
+            f.requires_di,
+            f.overlay_state,
+            f.owner_state,
+            f.mock_target,
+            f.export_name,
+            f.cycle_budget,
+            f.next_val
+        ));
+        let sorted_loops: BTreeMap<u32, u32> =
+            f.loop_bounds.iter().map(|(&k, &v)| (k, v)).collect();
+        h.update_str(&format!("{sorted_loops:?}"));
+        let sorted_hints: BTreeMap<u32, aun_ir::BranchHint> =
+            f.branch_hints.iter().map(|(&k, &v)| (k, v)).collect();
+        h.update_str(&format!("{sorted_hints:?}"));
+        h.update_str(&format!("{:?}", f.blocks));
+        h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
+        h.update_bool(env.program.fixed_abi_fns.contains(&f.id));
+        h.update_str(&format!(
+            "{:?}",
+            env.program.fixed_abi_stack_params.get(&f.id)
+        ));
+        h.update_str(effective_fn_alias(f).as_deref().unwrap_or(""));
+        h.update_str(&format!("{:?}", env.layout.fn_scratch_bases.get(&f.id)));
+        h.update_str(&format!("{:?}", env.layout.fn_sb_scratch_ranges.get(&f.id)));
+        h.update_str(&format!(
+            "{:?}",
+            env.layout.fn_outer_ix_spill_addrs.get(&f.id)
+        ));
+        h.update_str(&format!("{:?}", env.layout.fn_val_offsets.get(&f.id)));
+        for slot_id in 0..f.locals.len() {
+            let key = (f.id, slot_id as u32);
+            if let Some(&addr) = env.layout.slot_addrs.get(&key) {
+                h.update_u32(slot_id as u32);
+                h.update_u16(addr);
+            }
+            if let Some(sp) = env.program.local_spaces.get(&key) {
+                h.update_str(sp);
+            }
+            if let Some(&(lo, hi)) = env.program.local_ranges.get(&key) {
+                h.update_u64(lo as u64);
+                h.update_u64(hi as u64);
+            }
+        }
+    }
+
+    // 7. Signatures, WPO-ABI, clobbers, and peephole summaries for referenced functions
+    h.update_u64(referenced_fns.len() as u64);
+    for &fid in &referenced_fns {
+        if let Some(f) = env.program.functions.get(fid) {
+            let sym = analysis::z80_sym(&f.name);
+            h.update_u32(f.id);
+            h.update_str(&f.name);
+            h.update_str(&format!(
+                "{}{:?}{:?}{:?}",
+                f.param_count,
+                &f.locals[..f.param_count.min(f.locals.len())],
+                f.ret_ty,
+                f.export_name
+            ));
+            if let Some(fa) = env.analysis.fns.get(fid) {
+                hash_fn_analysis(&mut h, fa);
+            }
+            if let Some(clob) = env.analysis.fn_clobbers.get(fid) {
+                h.update_str(&format!("{clob:?}"));
+            }
+            if let Some(ranges) = env.fn_private_ranges.get(&sym) {
+                h.update_str(&format!("{ranges:?}"));
+            }
+            if let Some(sb) = env.fn_sb_ranges.get(&sym) {
+                h.update_u16(sb.0);
+                h.update_u16(sb.1);
+            }
+            h.update_bool(env.no_bc_fns.contains(&sym));
+            h.update_bool(env.forbidden_calls.contains(&sym));
+            if let Some(w) = env.remat_info.fn_writes.get(&sym) {
+                hash_fn_write_summary(&mut h, w);
+            }
+            if let Some(ix) = env.remat_info.fn_ix_bases.get(&sym) {
+                hash_fn_ix_base_info(&mut h, ix);
+            }
+            h.update_bool(env.remat_info.rom_ix_fns.contains(&sym));
+        }
+    }
+
+    // 8. Relevant globals (resident + this state's ancestor chain + blob's ROM globals)
+    let ancestor_states: BTreeSet<u8> = env
+        .program
+        .machines
+        .get(blob.machine_id as usize)
+        .map(|m| {
+            let mut s: BTreeSet<u8> = m.ancestors(blob.state_id).into_iter().collect();
+            s.insert(blob.state_id);
+            s
+        })
+        .unwrap_or_default();
+    let blob_rom_set: BTreeSet<usize> = blob.rom_global_ids.iter().copied().collect();
+    h.update_u16(env.layout.ram_base);
+    h.update_str(&format!("{:?}", env.layout.machine_stage_addr));
+    for (gid, g) in env.program.globals.iter().enumerate() {
+        let relevant = match g.owner_state {
+            None => true,
+            Some((mid, st)) => mid != blob.machine_id || ancestor_states.contains(&st),
+        } || blob_rom_set.contains(&gid);
+        if !relevant {
+            continue;
+        }
+        h.update_u32(gid as u32);
+        h.update_str(&g.name);
+        h.update_str(&format!(
+            "{:?}{}{}{}{:?}{}{}{:?}{:?}{}",
+            g.ty,
+            g.mutable,
+            g.in_rom,
+            g.volatile,
+            g.fixed_addr,
+            g.align,
+            g.soa,
+            g.space,
+            g.owner_state,
+            g.zero_on_enter
+        ));
+        if let Some(&addr) = env.layout.global_addrs.get(&(gid as u32)) {
+            h.update_u16(addr);
+        }
+        if blob_rom_set.contains(&gid) || g.in_rom {
+            h.update_len_prefixed(&g.init);
+        }
+    }
+
+    // 9. Volatile/ROM remat sets
+    h.update_str(&format!("{:?}", env.remat_info.volatile_or_irq_ranges));
+    let mut rom_syms: Vec<&str> = env
+        .remat_info
+        .rom_const_syms
+        .iter()
+        .map(String::as_str)
+        .collect();
+    rom_syms.sort_unstable();
+    for s in rom_syms {
+        h.update_str(s);
+    }
+    let mut vol_syms: Vec<&str> = env
+        .remat_info
+        .volatile_or_irq_syms
+        .iter()
+        .map(String::as_str)
+        .collect();
+    vol_syms.sort_unstable();
+    for s in vol_syms {
+        h.update_str(s);
+    }
+
+    // 10. Naked bodies & external asms owned by this blob
+    if content_key.is_primary {
+        let mut naked_ids: Vec<u32> = env.program.naked_bodies.keys().copied().collect();
+        naked_ids.sort_unstable();
+        for eid in naked_ids {
+            let ef = &env.program.externs[eid as usize];
+            if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
+                let body = &env.program.naked_bodies[&eid];
+                h.update_u32(eid);
+                h.update_str(&format!("{body:?}"));
+            }
+        }
+    }
+    for &idx in &blob.ext_asm_indices {
+        let ext = &env.external_asms[idx];
+        h.update_str(&ext.name);
+        h.update_str(&ext.source);
+        h.update_bool(ext.is_startup);
+    }
+
+    Some(h.finalize_hex())
 }
 
 /// Read-only compilation environment shared across parallel overlay blob workers.
@@ -148,19 +635,35 @@ pub(crate) fn prewarm_overlay_blobs(
                 size_mode,
             );
             let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
-            env.synth_cache.get_or_synthesize(key, |_| {
-                synthesize_overlay_blob_stage1(
-                    env,
-                    plan,
-                    blob,
-                    is_primary_blob,
-                    &available_runtime_helpers,
-                    &owned_smc_states,
-                    reuse_dispatch,
-                    size_mode,
-                    effective_fn_alias,
-                )
-            })?;
+            let disk_key = compute_blob_disk_key(
+                env,
+                blob,
+                &key,
+                &available_runtime_helpers,
+                &owned_smc_states,
+                reuse_dispatch,
+                size_mode,
+                effective_fn_alias,
+            );
+            env.synth_cache.get_or_synthesize_with_disk(
+                key,
+                disk_key.as_deref(),
+                encode_synth_blob,
+                decode_synth_blob,
+                |_| {
+                    synthesize_overlay_blob_stage1(
+                        env,
+                        plan,
+                        blob,
+                        is_primary_blob,
+                        &available_runtime_helpers,
+                        &owned_smc_states,
+                        reuse_dispatch,
+                        size_mode,
+                        effective_fn_alias,
+                    )
+                },
+            )?;
             Ok(())
         });
     for res in results {
@@ -317,20 +820,36 @@ pub(crate) fn compile_overlay_blob(
         size_mode,
     );
     let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
+    let disk_key = compute_blob_disk_key(
+        env,
+        blob,
+        &key,
+        &available_runtime_helpers,
+        &owned_smc_states,
+        reuse_dispatch,
+        size_mode,
+        effective_fn_alias,
+    );
 
-    let synth = env.synth_cache.get_or_synthesize(key, |_| {
-        synthesize_overlay_blob_stage1(
-            env,
-            plan,
-            blob,
-            is_primary_blob,
-            &available_runtime_helpers,
-            &owned_smc_states,
-            reuse_dispatch,
-            size_mode,
-            effective_fn_alias,
-        )
-    })?;
+    let synth = env.synth_cache.get_or_synthesize_with_disk(
+        key,
+        disk_key.as_deref(),
+        encode_synth_blob,
+        decode_synth_blob,
+        |_| {
+            synthesize_overlay_blob_stage1(
+                env,
+                plan,
+                blob,
+                is_primary_blob,
+                &available_runtime_helpers,
+                &owned_smc_states,
+                reuse_dispatch,
+                size_mode,
+                effective_fn_alias,
+            )
+        },
+    )?;
 
     // Stage 2: Lightweight address-dependent header + assembly at `origin`.
     let global_names: HashSet<&str> = env
@@ -620,5 +1139,116 @@ pub fn main() -> u8 {
                 .any(|o| o.symbols.keys().any(|k| k.starts_with("Game_smc_tbl_s"))),
             "expected at least one overlay blob to define a Game_smc_tbl_s* table"
         );
+    }
+
+    #[test]
+    fn level2_blob_disk_cache_reuses_unchanged_overlay_on_partial_edit() {
+        let mk_src = |stage2_add: u8| {
+            format!(
+                r#"
+target TestZ80 : z80 {{
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xDE00..0xDFFF;
+    on_swap(ops: &const [LoadOp]) => noop_swap(ops);
+}}
+
+fn noop_swap(_ops: &const [LoadOp]) {{}}
+
+machine Game {{
+    #[swap_boundary]
+    state Title {{ cursor: u8 }};
+
+    #[swap_boundary]
+    state Stage1 {{ hp: u8 }};
+
+    #[swap_boundary]
+    state Stage2 {{ boss: u8 }};
+
+    transitions {{
+        Title -> Stage1;
+        Stage1 -> Stage2;
+    }}
+
+    on Title {{
+        fn tick(&mut self, x: u8) -> u8 {{
+            self.cursor = self.cursor +% x +% 1;
+            if self.cursor > 5 {{
+                goto Stage1 {{ hp: 10 }};
+            }}
+            self.cursor
+        }}
+    }}
+
+    on Stage1 {{
+        fn tick(&mut self, x: u8) -> u8 {{
+            self.hp = self.hp +% x +% 3;
+            if self.hp > 20 {{
+                goto Stage2 {{ boss: 99 }};
+            }}
+            self.hp
+        }}
+    }}
+
+    on Stage2 {{
+        fn tick(&mut self, x: u8) -> u8 {{
+            self.boss = self.boss +% x +% {stage2_add};
+            self.boss
+        }}
+    }}
+}}
+
+pub fn main() -> u8 {{
+    let mut g: Game = Game::new();
+    let a: u8 = g.tick(2);
+    g.tick(a)
+}}
+"#
+            )
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aun_z80_l2_blob_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1. Cold build populates Level 2 blob cache (3 overlays: Title, Stage1, Stage2)
+        let prog1 = aun_front::compile_str(0, &mk_src(7)).expect("v1 front");
+        let mut opts1 = CompileOptions::release();
+        opts1.disk_cache_dir = Some(tmp.clone());
+        let out1 = compile_z80_with_options(&prog1, &[], opts1).expect("v1 z80");
+        assert_eq!(out1.overlays.len(), 3);
+        let stats1 = aun_ir::disk_cache::cache_stats(&tmp);
+        assert_eq!(stats1.blob_entries, 3);
+
+        // 2. Edit ONLY Stage2 -> Title and Stage1 must reuse disk blobs; only 1 new blob written (total = 4)
+        let prog2 = aun_front::compile_str(0, &mk_src(19)).expect("v2 front");
+        let mut opts2_cached = CompileOptions::release();
+        opts2_cached.disk_cache_dir = Some(tmp.clone());
+        let out2_cached = compile_z80_with_options(&prog2, &[], opts2_cached).expect("v2 cached");
+        let stats2 = aun_ir::disk_cache::cache_stats(&tmp);
+        assert_eq!(
+            stats2.blob_entries, 4,
+            "expected Title and Stage1 to hit Level 2 disk cache and only Stage2 to add a 4th blob"
+        );
+
+        // 3. Bit-identical output vs uncached compile of v2
+        let opts2_uncached = CompileOptions::release();
+        let out2_uncached =
+            compile_z80_with_options(&prog2, &[], opts2_uncached).expect("v2 uncached");
+        assert_eq!(out2_cached.resident_bin, out2_uncached.resident_bin);
+        assert_eq!(out2_cached.overlays.len(), out2_uncached.overlays.len());
+        for (a, b) in out2_cached
+            .overlays
+            .iter()
+            .zip(out2_uncached.overlays.iter())
+        {
+            assert_eq!(a.bin, b.bin, "overlay {} bin mismatch", a.state_name);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

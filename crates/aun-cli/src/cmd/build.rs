@@ -1855,12 +1855,21 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             if parsed.output_format == OutputFormat::Sdasz80 {
                 build_sdasz80(&program, &parsed.opts, effective_out_dir, stem)
             } else {
+                let mut z80_opts = parsed.opts.clone();
+                z80_opts.disk_cache_dir = if parsed.no_cache {
+                    None
+                } else {
+                    parsed
+                        .cache_dir
+                        .clone()
+                        .or_else(aun_ir::disk_cache::default_cache_dir)
+                };
                 build_z80_bin(
                     &src,
                     &path,
                     &mut program,
                     &parsed,
-                    parsed.opts.clone(),
+                    z80_opts,
                     effective_out_dir,
                     stem,
                 )
