@@ -48,8 +48,8 @@ pub struct InlinePolicy {
 impl InlinePolicy {
     pub const fn default_8bit() -> Self {
         Self {
-            max_single_caller_insts: 64,
-            max_hot_single_caller_insts: 140,
+            max_single_caller_insts: 128,
+            max_hot_single_caller_insts: 256,
             max_tiny_leaf_insts: 6,
             max_hot_leaf_helper_insts: 72,
             max_hot_nonleaf_helper_insts: 36,

@@ -2301,3 +2301,81 @@ pub fn main() {
         "issue #721: saturated u16 -| 1 should skip store on zero path and fold to `ret z`:\n{body}"
     );
 }
+
+#[test]
+fn issue722_single_call_site_mut_helper_is_inlined_in_size_and_speed() {
+    let src = r#"
+struct Ball { active: bool, x: i16, y: i16, vx: i16, held: u8 }
+struct Ride { step: u8, spd: u8, mask: u8 }
+static mut BALLS: [Ball; 3] = [Ball { active: false, x: 0i16, y: 0i16, vx: 0i16, held: 0u8 }; 3];
+static mut RIDE: [Ride; 3] = [Ride { step: 0u8, spd: 0u8, mask: 0u8 }; 3];
+static mut RID: [u8; 3] = [0u8; 3];
+static mut CD: [u8; 3] = [0u8; 3];
+const TX: [i16; 32] = [0i16; 32];
+const TY: [i16; 32] = [0i16; 32];
+const NODE: [u8; 32] = [0u8; 32];
+
+#[inline(never)]
+fn ext(a: u8, d: i8) { CD[0] = a +% (d as u8); }
+#[inline(never)]
+fn mul(a: i16, b: i16) -> i16 { a +% b }
+
+fn ride(b: &mut Ball, rr: &mut Ride, bi: u8 in 0..=2, rid: u8) {
+    let base: u8 = if rid == 2u8 { 16u8 } else { 0u8 };
+    let ns: u8 = rr.step +| rr.spd;
+    let mut nx: i16 = 0i16;
+    let mut ny: i16 = 0i16;
+    if ns >= 240u8 {
+        RID[bi] = 0u8;
+        CD[bi] = 14u8;
+        b.held = 0u8;
+        nx = TX[base +% 15u8];
+        ny = TY[base +% 15u8];
+        b.vx = if rid == 1u8 { 422i16 } else { -422i16 };
+    } else {
+        rr.step = ns;
+        let idx: u8 = base +% (ns >> 4u8);
+        let f: i16 = ((ns & 0x0Fu8) as i16) << 4i16;
+        nx = TX[idx] +% mul(TX[idx +% 1u8] -% TX[idx], f);
+        ny = TY[idx] +% mul(TY[idx +% 1u8] -% TY[idx], f);
+        let node: u8 = NODE[idx];
+        if node < 5u8 {
+            let nbit: u8 = 1u8 << node;
+            if (rr.mask & nbit) == 0u8 {
+                rr.mask = rr.mask | nbit;
+                ext(node, if rid == 1u8 { -1i8 } else { 1i8 });
+            }
+        }
+    }
+    b.x = nx;
+    b.y = ny;
+}
+
+pub fn main() {
+    for bi in 0u8..3u8 {
+        let rid: u8 = RID[bi];
+        if rid == 0u8 { continue; }
+        let b: &mut Ball = &mut BALLS[bi];
+        if !b.active { RID[bi] = 0u8; continue; }
+        ride(b, &mut RIDE[bi], bi, rid);
+    }
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        prog.opt_goal = goal;
+        let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+            "issue722",
+            &prog,
+            CompileOptions {
+                ram_base: 0xC000,
+                ..CompileOptions::release()
+            },
+        )
+        .unwrap();
+        assert!(
+            !asm.contains("call ride") && !asm.contains("\nride:\n"),
+            "issue #722 ({goal:?}): single-call-site `&mut` helper `ride` should be inlined:\n{asm}"
+        );
+    }
+}
