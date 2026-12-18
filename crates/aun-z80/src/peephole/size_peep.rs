@@ -4,8 +4,72 @@
 //!   materialization (`xor a; jr done; diff: ld a, 1; done: or a; jr nz, tgt`) when the
 //!   result is immediately consumed by a zero/non-zero branch.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::buffer::LineBuffer;
 use crate::lir::LirLine;
+
+thread_local! {
+    /// Precomputed per-callee entry dead-register bitmasks (`a=1, b=2, c=4, d=8, e=16, h=32, l=64`)
+    /// so per-function parallel peephole chunks preserve `#340.2` cross-function dead-reg checks.
+    static CALLEE_ENTRY_DEAD_REGS: RefCell<Option<Arc<HashMap<String, u8>>>> =
+        const { RefCell::new(None) };
+}
+
+fn dead_reg_mask_bit(reg: &str) -> u8 {
+    match reg {
+        "a" => 1 << 0,
+        "b" => 1 << 1,
+        "c" => 1 << 2,
+        "d" => 1 << 3,
+        "e" => 1 << 4,
+        "h" => 1 << 5,
+        "l" => 1 << 6,
+        _ => 0,
+    }
+}
+
+pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<String, u8>> {
+    let raw: Vec<String> = LirLine::into_legacy_lines(lines.to_vec());
+    let mut map: HashMap<String, u8> = HashMap::new();
+    for (idx, line) in raw.iter().enumerate() {
+        let code = line.split(';').next().unwrap_or(line).trim();
+        if let Some(lbl) = code.strip_suffix(':')
+            && !lbl.is_empty()
+            && !lbl.contains(char::is_whitespace)
+            && !lbl.starts_with('.')
+        {
+            let mut mask = 0u8;
+            for reg in ["a", "b", "c", "d", "e", "h", "l"] {
+                let mut visited = std::collections::HashSet::new();
+                if is_reg8_dead_forward_rec(&raw, idx + 1, reg, 1, &mut visited, true, true) {
+                    mask |= dead_reg_mask_bit(reg);
+                }
+            }
+            if mask != 0 {
+                map.insert(lbl.to_string(), mask);
+            }
+        }
+    }
+    Arc::new(map)
+}
+
+pub(super) fn with_callee_entry_dead_regs<R>(
+    map: Arc<HashMap<String, u8>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<Arc<HashMap<String, u8>>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CALLEE_ENTRY_DEAD_REGS.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = CALLEE_ENTRY_DEAD_REGS.with(|c| c.borrow_mut().replace(map));
+    let _guard = Guard(prev);
+    f()
+}
 
 pub(super) fn is_trimmed_inst(line: &str, expected: &str) -> bool {
     line.split(';')
@@ -633,18 +697,28 @@ fn is_reg8_dead_forward_rec(
                     }
                     // Local module callee (#340.2): if the callee immediately overwrites `reg`
                     // before reading it, `reg` is dead at the call site.
-                    if find_label_idx(lines, op).is_some_and(|ti| {
-                        let mut callee_visited = std::collections::HashSet::new();
-                        is_reg8_dead_forward_rec(
-                            lines,
-                            ti + 1,
-                            reg,
-                            callee_depth + 1,
-                            &mut callee_visited,
-                            allow_unannotated_bc_ret,
-                            true,
-                        )
-                    }) {
+                    let bit = dead_reg_mask_bit(reg);
+                    let dead_in_summary = bit != 0
+                        && CALLEE_ENTRY_DEAD_REGS.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .and_then(|m| m.get(op).copied())
+                                .is_some_and(|mask| (mask & bit) != 0)
+                        });
+                    if dead_in_summary
+                        || find_label_idx(lines, op).is_some_and(|ti| {
+                            let mut callee_visited = std::collections::HashSet::new();
+                            is_reg8_dead_forward_rec(
+                                lines,
+                                ti + 1,
+                                reg,
+                                callee_depth + 1,
+                                &mut callee_visited,
+                                allow_unannotated_bc_ret,
+                                true,
+                            )
+                        })
+                    {
                         continue 'work;
                     }
                     return false;

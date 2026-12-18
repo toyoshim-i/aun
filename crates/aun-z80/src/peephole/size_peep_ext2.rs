@@ -20,9 +20,12 @@ fn mark_deleted(slot: &mut String) {
 }
 
 /// Applies all #459 and #460 Z80 size peepholes to a Z80 `LineBuffer`.
-pub(super) fn optimize_z80_size_peepholes_ext2(buf: &LineBuffer) -> (LineBuffer, bool) {
+pub(super) fn optimize_z80_size_peepholes_ext2(
+    buf: &LineBuffer,
+    multi_fn_ram_syms: Option<&HashSet<String>>,
+) -> (LineBuffer, bool) {
     let mut lines: Vec<String> = LirLine::into_legacy_lines(buf.iter().cloned().collect());
-    let any_changed = optimize_lines(&mut lines);
+    let any_changed = optimize_lines(&mut lines, multi_fn_ram_syms);
     if !any_changed {
         return (LineBuffer::from(buf.to_vec()), false);
     }
@@ -233,13 +236,13 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
     (LineBuffer::from(lines), any_changed)
 }
 
-fn optimize_lines(lines: &mut Vec<String>) -> bool {
+fn optimize_lines(lines: &mut Vec<String>, multi_fn_ram_syms: Option<&HashSet<String>>) -> bool {
     let mut any_changed = false;
 
     if fold_consecutive_add_a_imm(lines) {
         any_changed = true;
     }
-    if fold_loop_counter_spill(lines) {
+    if fold_loop_counter_spill(lines, multi_fn_ram_syms) {
         any_changed = true;
     }
     if fold_hl_bc_hl_roundtrip(lines) {
@@ -907,7 +910,10 @@ fn fold_consecutive_add_a_imm(lines: &mut Vec<String>) -> bool {
 // -> (inc r | dec r); ld a, r; ...; ld a, r
 // ---------------------------------------------------------------------------
 
-fn fold_loop_counter_spill(lines: &mut Vec<String>) -> bool {
+fn fold_loop_counter_spill(
+    lines: &mut Vec<String>,
+    multi_fn_ram_syms: Option<&HashSet<String>>,
+) -> bool {
     let label_pos = build_label_map(lines);
     // Count how many times each `(__aun_ram + N)` appears across the entire listing.
     let mut ram_refs: HashMap<String, usize> = HashMap::new();
@@ -958,8 +964,11 @@ fn fold_loop_counter_spill(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        // Only safe if `slot` is referenced exactly twice (this store + the matching reload).
-        if ram_refs.get(&slot).copied().unwrap_or(0) != 2 {
+        // Only safe if `slot` is referenced exactly twice (this store + the matching reload)
+        // and not shared with any other function in the module.
+        if ram_refs.get(&slot).copied().unwrap_or(0) != 2
+            || multi_fn_ram_syms.is_some_and(|s| s.contains(&slot))
+        {
             i += 1;
             continue;
         }
@@ -2009,7 +2018,7 @@ mod tests {
 
     fn optimize_str(asm: &str) -> (String, bool) {
         let mut lines: Vec<String> = asm.lines().map(String::from).collect();
-        let changed = optimize_lines(&mut lines);
+        let changed = optimize_lines(&mut lines, None);
         let changed_final = fold_adjacent_hl_sym_addr(&mut lines);
         (lines.join("\n"), changed || changed_final)
     }

@@ -195,6 +195,34 @@ pub(crate) fn optimize_lir_full_with_goal(
     ))
 }
 
+fn is_uncond_term_line(line: &LirLine) -> bool {
+    matches!(
+        &line.item,
+        LirItem::Inst(
+            LirInst::Ret(None)
+                | LirInst::Reti
+                | LirInst::Retn
+                | LirInst::Jp { cond: None, .. }
+                | LirInst::Jr { cond: None, .. }
+                | LirInst::JpInd(_)
+        )
+    )
+}
+
+fn collect_ram_keys_in_chunk(lines: &[LirLine]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for line in lines {
+        let raw: &str = line;
+        let code = raw.split(';').next().unwrap_or(raw);
+        if let Some(idx) = code.find("(__aun_ram")
+            && let Some(end) = code[idx..].find(')')
+        {
+            keys.insert(code[idx + 1..idx + end].trim().to_string());
+        }
+    }
+    keys
+}
+
 fn optimize_lines(
     lines: Vec<LirLine>,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
@@ -206,7 +234,151 @@ fn optimize_lines(
     let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
         format!("{} lines, {} fns", lines.len(), fn_private_ranges.len())
     });
-    let mut lines: LineBuffer = lines.into();
+
+    // Partition into independent per-function chunks so each function converges in its own
+    // fixed-point loop and runs in parallel across worker threads.
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let raw_spans = index_copy::collect_fn_spans(&lines, &kinds);
+    let mut merged_spans: Vec<(usize, usize, bool, Option<&str>)> =
+        Vec::with_capacity(raw_spans.len());
+    for (s, e) in raw_spans {
+        let has_code = lines[s..e]
+            .iter()
+            .any(|l| matches!(l.item, LirItem::Inst(_)));
+        let starts_with_data_words = lines[s..e]
+            .first()
+            .is_some_and(|l| matches!(l.item, LirItem::DataWords(_)));
+        let first_lbl = match &kinds[s] {
+            RuleKind::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
+        };
+        if let Some(prev) = merged_spans.last_mut()
+            && prev.2
+        {
+            if starts_with_data_words || first_lbl.is_some_and(|lbl| is_intra_fn_label(lbl, prev.3))
+            {
+                // Keep inline `.dw` jump tables and trailing intra-function labels attached to
+                // the preceding function chunk so `optimize_cfg` sees all intra-fn references.
+                prev.1 = e;
+                continue;
+            }
+            if has_code {
+                let prev_ends_uncond = lines[prev.0..prev.1]
+                    .iter()
+                    .rev()
+                    .find(|l| matches!(l.item, LirItem::Inst(_)))
+                    .is_some_and(is_uncond_term_line);
+                if !prev_ends_uncond {
+                    prev.1 = e;
+                    continue;
+                }
+            }
+        }
+        merged_spans.push((s, e, has_code, first_lbl));
+    }
+
+    let code_chunk_count = merged_spans.iter().filter(|c| c.2).count();
+    if code_chunk_count <= 1 {
+        let mut out = optimize_chunk(
+            lines.into(),
+            fn_private_ranges,
+            fn_sb_ranges,
+            no_bc_fns,
+            remat_info,
+            size_mode,
+            None,
+        );
+        for line in &mut out {
+            line.strip_asm_begin_annotations();
+        }
+        return out;
+    }
+
+    let uchiguri_equ: Option<LirLine> = lines
+        .iter()
+        .find(|l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"))
+        .cloned();
+
+    // Identify `(__aun_ram ...)` slots referenced in >= 2 distinct chunks so `fold_loop_counter_spill`
+    // never treats a cross-function global as a private loop counter spill.
+    let mut key_chunk_counts: HashMap<String, usize> = HashMap::new();
+    for &(s, e, _, _) in &merged_spans {
+        for key in collect_ram_keys_in_chunk(&lines[s..e]) {
+            *key_chunk_counts.entry(key).or_default() += 1;
+        }
+    }
+    let multi_fn_ram_syms: HashSet<String> = key_chunk_counts
+        .into_iter()
+        .filter_map(|(k, c)| (c >= 2).then_some(k))
+        .collect();
+
+    let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
+
+    let mut owned_chunks: Vec<(Vec<LirLine>, bool)> = Vec::with_capacity(merged_spans.len());
+    let mut cursor = 0usize;
+    let mut iter_lines = lines.into_iter();
+    for (s, e, has_code, _) in merged_spans {
+        debug_assert_eq!(cursor, s);
+        let len = e - s;
+        let chunk: Vec<LirLine> = iter_lines.by_ref().take(len).collect();
+        cursor = e;
+        owned_chunks.push((chunk, has_code));
+    }
+
+    let optimized_chunks =
+        aun_ir::parallel::par_map_into(owned_chunks, |_, (mut chunk, has_code)| {
+            if !has_code {
+                return chunk;
+            }
+            let prepended_equ = if let Some(ref eq) = uchiguri_equ
+                && detect_uchiguri_base(&chunk).is_none()
+            {
+                chunk.insert(0, eq.clone());
+                true
+            } else {
+                false
+            };
+            let mut out = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
+                optimize_chunk(
+                    chunk.into(),
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
+                    remat_info,
+                    size_mode,
+                    Some(&multi_fn_ram_syms),
+                )
+            });
+            if prepended_equ
+                && out.first().is_some_and(
+                    |l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"),
+                )
+            {
+                out.remove(0);
+            }
+            out
+        });
+
+    let total_len: usize = optimized_chunks.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for mut chunk in optimized_chunks {
+        for line in &mut chunk {
+            line.strip_asm_begin_annotations();
+        }
+        out.append(&mut chunk);
+    }
+    out
+}
+
+fn optimize_chunk(
+    mut lines: LineBuffer,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
+    multi_fn_ram_syms: Option<&HashSet<String>>,
+) -> Vec<LirLine> {
     let mut converged = false;
     let mut iters = 0usize;
     for _ in 0..24 {
@@ -303,7 +475,8 @@ fn optimize_lines(
         let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3d);
         let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
         let (next4c, changed4c) = size_peep_ext::optimize_z80_size_peepholes_ext(&next4b);
-        let (next4d, changed4d) = size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c);
+        let (next4d, changed4d) =
+            size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c, multi_fn_ram_syms);
         let (next4d2, changed4d2) = size_peep_ext2::coalesce_pop_push_pairs(&next4d);
         let (next4e, changed4e) = optimize_pair_copies(&next4d2);
         let next4e = if changed2c || changed4b || changed4c || changed4d {
@@ -385,11 +558,7 @@ fn optimize_lines(
     let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
-    let mut out = lines.into_vec();
-    for line in &mut out {
-        line.strip_asm_begin_annotations();
-    }
-    out
+    lines.into_vec()
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {
