@@ -131,7 +131,7 @@ fn recognize(
         count,
         const_count,
         is_volatile,
-        ascending_counter: is_ascending.then_some(counter),
+        ascending_counter: (is_ascending || counter != count).then_some(counter),
     })
 }
 
@@ -413,11 +413,24 @@ fn match_body(
         let init = find_init(start_load_idx.unwrap_or(guard_cmp_idx))?;
 
         let count = match (op, cmp, bound_inst) {
-            (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. }) if start_load_idx.is_some() => {
+            (IrBinOp::Sub, IrBinOp::Ne, ConstInt { val: 0, .. })
+                if start_load_idx.is_some() || g_l == init =>
+            {
                 if body_op != IrBinOp::Ne || !constant(body_r, 0) {
                     return None;
                 }
-                counter
+                if start_load_idx.is_some() {
+                    counter
+                } else if let Some(LoadLocal { slot: w_slot, .. }) = guard.insts[..guard_cmp_idx]
+                    .iter()
+                    .rev()
+                    .find(|i| i.dst() == Some(g_l))
+                    && *w_slot != counter
+                {
+                    *w_slot
+                } else {
+                    counter
+                }
             }
             (IrBinOp::Add, IrBinOp::Lt, LoadLocal { slot: count, .. })
                 if *count != counter && (start_load_idx.is_some() || is_zero_val(g_l)) =>

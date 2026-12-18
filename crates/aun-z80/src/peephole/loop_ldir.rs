@@ -429,10 +429,34 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             }));
             new_fn.push(LirLine::from(LirInst::Pop(Reg16::DE)));
             new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
-            new_fn.push(LirLine::from(LirInst::Push(Reg16::BC)));
-            new_fn.extend(bc_setup_lines);
-            new_fn.extend(ldir_lines);
-            new_fn.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+            let is_bounded_ldi_run = bc_setup_lines.is_empty()
+                && !ldir_lines
+                    .iter()
+                    .any(|l| matches!(l.item, LirItem::Inst(LirInst::Ldir)))
+                && ldir_lines.len() <= 20
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be_abs + 1,
+                    c_mask,
+                    FlagSet::NONE,
+                );
+            if is_bounded_ldi_run {
+                // #771: For a <=16-byte `ldi` run, setting `C = 0xFF` (7T) prevents `ldi`
+                // from borrowing out of row-counter `B`, saving 14T/row over `push bc / pop bc`.
+                new_fn.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Imm(0xFF),
+                }));
+                new_fn.extend(ldir_lines);
+            } else {
+                new_fn.push(LirLine::from(LirInst::Push(Reg16::BC)));
+                new_fn.extend(bc_setup_lines);
+                new_fn.extend(ldir_lines);
+                new_fn.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+            }
             new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
             let tail_start = if latch_start_abs != be_abs
                 && is_dead_at(

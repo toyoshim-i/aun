@@ -369,6 +369,19 @@ fn inst_de_clobber_mask(
 /// (#578). Rejects templates that reference `sp`, return/trap, perform indirect `jp (rr)`, or
 /// have unbalanced/branched `push`/`pop`.
 pub(crate) fn inline_asm_can_caller_save(template: &str) -> bool {
+    // Compiler-synthesized computed-entry `ldi` run (`jp (iy)` into internal `__aun_ldi_run_*`
+    // followed purely by `ldi` instructions) is stack-balanced and non-escaping (#743, #771).
+    if template.contains("__aun_ldi_run_")
+        && template.lines().all(|l| {
+            let s = l.trim();
+            s.is_empty()
+                || s == "jp (iy)"
+                || s == "ldi"
+                || (s.starts_with("__aun_ldi_run_") && s.ends_with(':'))
+        })
+    {
+        return true;
+    }
     let mut push_count: i32 = 0;
     let mut pop_count: i32 = 0;
     let mut has_branch = false;

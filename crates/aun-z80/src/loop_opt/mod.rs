@@ -56,9 +56,13 @@ fn resolve_slot_range(
     local_ranges: &std::collections::HashMap<(u32, SlotId), (i64, i64)>,
     mut slot: SlotId,
 ) -> Option<(i64, i64)> {
+    let mut best: Option<(i64, i64)> = None;
     for _ in 0..4 {
-        if let Some(&r) = local_ranges.get(&(f.id, slot)) {
-            return Some(r);
+        if let Some(&(lo, hi)) = local_ranges.get(&(f.id, slot)) {
+            best = Some(match best {
+                Some((blo, bhi)) => (blo.max(lo), bhi.min(hi)),
+                None => (lo, hi),
+            });
         }
         let mut stores = f
             .blocks
@@ -68,10 +72,13 @@ fn resolve_slot_range(
                 IrInst::StoreLocal { slot: s, val, .. } if *s == slot => Some(*val),
                 _ => None,
             });
-        let mut v = stores.next()?;
+        let Some(mut v) = stores.next() else {
+            break;
+        };
         if stores.next().is_some() {
-            return None;
+            break;
         }
+        let mut advanced = false;
         for _ in 0..4 {
             let def = f
                 .blocks
@@ -82,13 +89,23 @@ fn resolve_slot_range(
                 Some(IrInst::Cast { val, .. }) => v = *val,
                 Some(IrInst::LoadLocal { slot: src, .. }) => {
                     slot = *src;
+                    advanced = true;
                     break;
                 }
-                _ => return None,
+                _ => break,
             }
         }
+        if !advanced {
+            break;
+        }
     }
-    local_ranges.get(&(f.id, slot)).copied()
+    if let Some(&(lo, hi)) = local_ranges.get(&(f.id, slot)) {
+        best = Some(match best {
+            Some((blo, bhi)) => (blo.max(lo), bhi.min(hi)),
+            None => (lo, hi),
+        });
+    }
+    best
 }
 
 pub(crate) fn ldi_run_template(count: u16) -> String {
@@ -159,10 +176,6 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             if !copy.is_volatile && copy.const_count.is_none() && !in_outer_loop {
                 continue;
             }
-            let count_range = copy
-                .const_count
-                .map(|k| (i64::from(k), i64::from(k)))
-                .or_else(|| resolve_slot_range(f, &local_ranges, copy.count));
             let word = IrType::Int(IntType::U16);
             let u8_ty = IrType::Int(IntType::U8);
             let mut inputs = vec![];
@@ -318,8 +331,17 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     }
                 }
             }
-            let collapsed =
-                nested_ldir::optimize_nested_ldir_row_loop(f, &copy, is_speed, count_range);
+            let count_range = copy
+                .const_count
+                .map(|k| (i64::from(k), i64::from(k)))
+                .or_else(|| resolve_slot_range(f, &local_ranges, copy.count));
+            let collapsed = nested_ldir::optimize_nested_ldir_row_loop(
+                f,
+                &copy,
+                is_speed,
+                count_range,
+                &local_ranges,
+            );
             if !collapsed
                 && count_range.is_some_and(|(lo, _)| lo >= 1)
                 && let Some(guard_bb) = f.blocks.iter_mut().find(|b| b.id == copy.guard)

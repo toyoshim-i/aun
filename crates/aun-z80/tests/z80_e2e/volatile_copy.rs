@@ -1633,3 +1633,124 @@ pub fn main() {{
         "issue #754: wildcard `_ => {{}}` binary size must match explicit variant"
     );
 }
+
+#[test]
+fn issue771_runtime_stride_vshift_u8_and_u16_ldi_run_and_zero_guard() {
+    let make_src = |inner: &str| {
+        format!(
+            r#"
+        target t : z80 {{
+            space MainRam @ 0x0100..0xFFFF;
+            stack MainStack @ 0xFE00..0xFFFF;
+        }}
+        static mut BUF: [u8; 512] @ 0xC000;
+
+        #[inline(never)]
+        pub fn vshift(d0: u16, w: u8 in 1..=8, h: u8 in 2..=6, dir: i8) {{
+            let mut d: u16 = d0;
+            let stride: u16 = if dir < 0i8 {{ 80u16 }} else {{ 0u16 -% 80u16 }};
+            for _r in 1u8..h {{
+                let s: u16 = d +% stride;
+                {inner}
+                d = s;
+            }}
+        }}
+
+        static mut OUT_UP: u8 = 0u8;
+        static mut OUT_DOWN: u8 = 0u8;
+
+        #[export_name("_main")]
+        pub fn main() {{
+            let mut i: u16 = 0u16;
+            while i < 320u16 {{
+                BUF[i] = (i as u8) +% 1u8;
+                i = i +% 1u16;
+            }}
+            vshift(0u16, 4u8, 4u8, -1i8);
+            OUT_UP = BUF[0] +% BUF[80] +% BUF[160] +% BUF[3];
+
+            i = 0u16;
+            while i < 320u16 {{
+                BUF[i] = (i as u8) +% 1u8;
+                i = i +% 1u16;
+            }}
+            vshift(240u16, 4u8, 4u8, 1i8);
+            OUT_DOWN = BUF[240] +% BUF[160] +% BUF[80] +% BUF[243];
+        }}
+    "#
+        )
+    };
+    let u8_inner = "for i in 0u8..w { BUF[d +% (i as u16)] = BUF[s +% (i as u16)]; }";
+    let u16_inner = "let n: u16 = w as u16; for i in 0u16..n { BUF[d +% i] = BUF[s +% i]; }";
+
+    for (label, inner) in [("u8", u8_inner), ("u16", u16_inner)] {
+        for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+            let mut prog = aun_front::compile_str(0, &make_src(inner)).unwrap();
+            prog.opt_goal = goal;
+            let mut opts = CompileOptions::release();
+            opts.ram_base = 0xD000;
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).unwrap();
+
+            let fn_asm = out
+                .asm_listing
+                .split("vshift:")
+                .nth(1)
+                .expect("vshift label")
+                .split("\n_main:")
+                .next()
+                .unwrap();
+
+            if goal == aun_ir::OptGoal::Size {
+                assert!(
+                    fn_asm.contains("ldir"),
+                    "issue #771 ({label}, size): expected ldir:\n{fn_asm}"
+                );
+            } else {
+                assert!(
+                    fn_asm.contains("jp (iy)") && fn_asm.contains("ldi"),
+                    "issue #771 ({label}, speed): expected computed-entry ldi run:\n{fn_asm}"
+                );
+                assert!(
+                    fn_asm.contains("ld c, 0xFF") || fn_asm.contains("ld c, 255"),
+                    "issue #771 ({label}, speed): expected ld c, 0xFF instead of push/pop bc in HL-cursor loop:\n{fn_asm}"
+                );
+            }
+            assert!(
+                !fn_asm.contains("ret z"),
+                "issue #771 ({label}, {goal:?}): must not emit w==0 ret z guard:\n{fn_asm}"
+            );
+
+            // Execute on Z80 emulator and verify exact shift results for both up and down:
+            // Initial BUF[i] = (i as u8) + 1.
+            // Up (dir=-1, d0=0, w=4, h=4):
+            //   row 0 <- row 1 (81..84), row 1 <- row 2 (161..164), row 2 <- row 3 (241..244).
+            //   BUF[0]+BUF[80]+BUF[160]+BUF[3] = 81 + 161 + 241 + 84 (mod 256).
+            // Down (dir=1, d0=240, w=4, h=4):
+            //   row 3 <- row 2 (161..164), row 2 <- row 1 (81..84), row 1 <- row 0 (1..4).
+            //   BUF[240]+BUF[160]+BUF[80]+BUF[243] = 161 + 81 + 1 + 164 (mod 256).
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+            let sp_before = cpu.sp;
+            cpu.call(&mut hal, out.symbols["_main"], 0, 200_000);
+            assert_eq!(
+                cpu.sp, sp_before,
+                "issue #771 ({label}, {goal:?}) stack imbalance"
+            );
+            let expected_up = 81u8.wrapping_add(161).wrapping_add(241).wrapping_add(84);
+            let expected_down = 161u8.wrapping_add(81).wrapping_add(1).wrapping_add(164);
+            assert_eq!(
+                cpu.read8(out.symbols["OUT_UP"]),
+                expected_up,
+                "issue #771 ({label}, {goal:?}) up shift mismatch"
+            );
+            assert_eq!(
+                cpu.read8(out.symbols["OUT_DOWN"]),
+                expected_down,
+                "issue #771 ({label}, {goal:?}) down shift mismatch"
+            );
+        }
+    }
+}

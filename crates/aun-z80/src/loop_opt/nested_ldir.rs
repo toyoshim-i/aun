@@ -88,6 +88,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
     copy: &VolatileCopy,
     is_speed: bool,
     count_range: Option<(i64, i64)>,
+    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
 ) -> bool {
     let cfg = Cfg::build(f);
     let escaped = f.escaped_locals();
@@ -252,6 +253,11 @@ pub(super) fn optimize_nested_ldir_row_loop(
         }
     }
     let eff_count_slot = cur_cnt;
+    let eff_range = local_ranges.get(&(f.id, eff_count_slot)).copied();
+    let count_range = match (count_range, eff_range) {
+        (Some((lo1, hi1)), Some((lo2, hi2))) => Some((lo1.max(lo2), hi1.min(hi2))),
+        (a, b) => a.or(b),
+    };
 
     // Verify `guard_cond` (when present) is `LoadLocal(copy.count | count_copy_slots | eff_count_slot) != 0`.
     let is_count_val = |v: ValueId| -> bool {
@@ -724,7 +730,38 @@ pub(super) fn optimize_nested_ldir_row_loop(
     };
     let ldi_run_lbl = bounded_ldi_max.map(|_| format!("__aun_ldi_run_{}_{}", f.id, outer_hdr));
 
-    let mut pre_bias_insts = vec![
+    let mut pre_bias_insts = Vec::new();
+    if let (Some(max_n), Some(run_lbl)) = (bounded_ldi_max, &ldi_run_lbl) {
+        // #743 / #771: Compute computed-entry `ldi` run address ONCE before the row loop
+        // (`iy = run_lbl + 2 * (max_n - count)`), emitted BEFORE `dp_slot = d_slot +% base`
+        // so `ld (M_dp), hl` lands immediately before `outer_hdr` for `keep_ldir_row_cursor_in_hl`.
+        let mut c_val = alloc();
+        pre_bias_insts.push(IrInst::LoadLocal {
+            dst: c_val,
+            slot: eff_count_slot,
+            ty: count_ty.clone(),
+        });
+        if count_ty != u8_ty {
+            let narrowed = alloc();
+            pre_bias_insts.push(IrInst::Cast {
+                dst: narrowed,
+                val: c_val,
+                from_ty: count_ty.clone(),
+                to_ty: u8_ty.clone(),
+            });
+            c_val = narrowed;
+        }
+        pre_bias_insts.push(IrInst::InlineAsm {
+            template: format!(
+                "ld a, {max_n}\nsub e\nadd a, a\nld e, a\nld d, 0\nld iy, {run_lbl}\nadd iy, de"
+            ),
+            inputs: vec![("e".to_string(), c_val, u8_ty.clone())],
+            outputs: vec![],
+            dst: None,
+            clobbers: Some(["af", "de", "iy"].map(String::from).into()),
+        });
+    }
+    pre_bias_insts.extend([
         IrInst::LoadLocal {
             dst: pb_d,
             slot: d_slot,
@@ -745,36 +782,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
             val: pb_dp,
             ty: word.clone(),
         },
-    ];
-    if let (Some(max_n), Some(run_lbl)) = (bounded_ldi_max, &ldi_run_lbl) {
-        // #743: Compute computed-entry `ldi` run address ONCE before the row loop:
-        // `iy = run_lbl + 2 * (max_n - count)`.
-        let mut c_val = alloc();
-        pre_bias_insts.push(IrInst::LoadLocal {
-            dst: c_val,
-            slot: eff_count_slot,
-            ty: count_ty.clone(),
-        });
-        if count_ty != u8_ty {
-            let narrowed = alloc();
-            pre_bias_insts.push(IrInst::Cast {
-                dst: narrowed,
-                val: c_val,
-                from_ty: count_ty.clone(),
-                to_ty: u8_ty.clone(),
-            });
-            c_val = narrowed;
-        }
-        pre_bias_insts.push(IrInst::InlineAsm {
-            template: format!(
-                "ld a, {max_n}\nsub c\nadd a, a\nld c, a\nld b, 0\nld iy, {run_lbl}\nadd iy, bc"
-            ),
-            inputs: vec![("c".to_string(), c_val, u8_ty.clone())],
-            outputs: vec![],
-            dst: None,
-            clobbers: Some(["af", "bc", "iy"].map(String::from).into()),
-        });
-    }
+    ]);
     let pre_bias_block = BasicBlock {
         id: pre_bias_bb,
         insts: pre_bias_insts,
