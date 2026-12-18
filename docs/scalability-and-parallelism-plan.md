@@ -139,3 +139,20 @@ flowchart LR
 3. **Real-World Validation (`bbb88` `game.bin` & Multi-ISA Suites)**:
    - Phase 0: Unblock `#707` and capture baseline per-phase timings.
    - Phase 1 + 2: Reduce `bbb88` release build from ~4–10+ minutes to well under 1 minute (target: ~10–30 s on an 8-core machine) with **zero regression** in generated code size or cycle counts across all targets.
+
+---
+
+## 7. Implementation Status & Measured Results
+
+| Phase | Status | Key Shipped Components |
+|---|---|---|
+| **Phase 0** | ✅ Done | `--timings` / `AUN_TIMINGS=1` (`aun_ir::timings`), split-overlay overflow diagnostics (`#709`). |
+| **Phase 1** | ✅ Done | `aun_ir::parallel` (`--jobs` / `--jobs=auto` / `AUN_JOBS=auto` + nested-worker guard), `aun_ir::lir_opt` ($O(1)$ `LabelIndex`/`IndexedView` + parallel per-function peephole runner), `aun_ir::blob_synth` (`BlobSynthCache` + HSM depth-wave scheduler), Z80 linear outliner tail-merging, summary-driven multi-space spill refinement, elimination of $O(N^3)$ `compute_callee_entry_dead_regs` (`#730`, `#731`). |
+| **Phase 2** | ✅ Done | Parallel file reading/lexing/parsing (`aun-front`), parallel MIR intraprocedural & loop/inliner/specialize/finite/semantic-outliner passes (`aun-ir`), and deterministic per-function parallel codegen/peephole across **all 11 ISA backends** (`z80`, `arm`, `pi32v2`, `aarch64`, `mcs51`, `m68k`, `6502`, `65816`, `spc700`, `i8086`, `wasm`). |
+| **Phase 3** | ✅ Done (Core) | `aun_ir::cluster` ($O(F + E)$ HSM overlay / ISR / Tarjan SCC bounded resident auto-clustering + parallel `FnSummary`, exposed via `PreparedIr::clusters()`), parallel Z80 regalloc + dirty-callee IPRA refinement, and determinism/scaling regression tests (`scaling_determinism.rs`). |
+| **Phase 4** | ⬜ Future | Content-addressed incremental cluster cache & optional coarse-grained CUs. |
+
+### Real-World Benchmark (`bbb88` 9-Overlay PC-88 Game, ~700 Functions, `--release --format bin`)
+- **Baseline (`0f8531f`)**: 5.5–9 minutes
+- **After Phase 1 + 2 (`ae9ead9`)**: 2 min 38 s (code size also reduced in every overlay, up to −184 B)
+- **After `aun_ir::lir_opt` $O(1)$ index + `BlobSynthCache` (`4219348` / `f8e8e65`)**: **26.6 s** (**12×–20× speedup**, meeting the 10–30 s target)

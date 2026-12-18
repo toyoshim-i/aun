@@ -1406,27 +1406,37 @@ f_neg_c_live_exit_bb2:
 
 #[test]
 fn issue730_callee_entry_dead_regs_scales_linearly_on_large_blob() {
-    // Build a 200-function (~2,400-label, ~10,000-line) stream with branches and calls.
-    // With O(1) `aun_ir::lir_opt::IndexedView`, `compute_callee_entry_dead_regs` must
-    // finish in well under 1s (previously O(N^3) took many seconds).
-    let mut raw = Vec::with_capacity(10_000);
-    for i in 0..200usize {
-        raw.push(format!("fn_{i}:"));
-        for b in 0..10usize {
-            raw.push(format!("fn_{i}__bb{b}:"));
-            raw.push("    ld a, 0x01".to_string());
-            raw.push(format!("    jr z, fn_{i}__bb{}", (b + 1) % 10));
-            raw.push("    ld b, 0x02".to_string());
+    // Build 50-function and 200-function (4x) streams with internal `__bb*` labels,
+    // branches, and calls. With O(1) `aun_ir::lir_opt::IndexedView`, scaling must stay
+    // near-linear (ratio << 16x; previously O(N^3) was ~64x).
+    let build = |n_fns: usize| {
+        let mut raw = Vec::with_capacity(n_fns * 44);
+        for i in 0..n_fns {
+            raw.push(format!("fn_{i}:"));
+            for b in 0..10usize {
+                raw.push(format!("fn_{i}__bb{b}:"));
+                raw.push("    ld a, 0x01".to_string());
+                raw.push(format!("    jr z, fn_{i}__bb{}", (b + 1) % 10));
+                raw.push("    ld b, 0x02".to_string());
+            }
+            if i + 1 < n_fns {
+                raw.push(format!("    call fn_{}", i + 1));
+            }
+            raw.push("    ret ; @live=a".to_string());
         }
-        if i + 1 < 200 {
-            raw.push(format!("    call fn_{}", i + 1));
-        }
-        raw.push("    ret ; @live=a".to_string());
-    }
-    let lir_lines = crate::lir::LirLine::parse_legacy_lines(&raw);
-    let t0 = std::time::Instant::now();
-    let dead = super::compute_callee_entry_dead_regs(&lir_lines);
-    let elapsed = t0.elapsed();
+        crate::lir::LirLine::parse_legacy_lines(&raw)
+    };
+    let lir_1x = build(50);
+    let lir_4x = build(200);
+
+    let t1 = std::time::Instant::now();
+    let _dead_1x = super::compute_callee_entry_dead_regs(&lir_1x);
+    let d1 = t1.elapsed();
+
+    let t4 = std::time::Instant::now();
+    let dead = super::compute_callee_entry_dead_regs(&lir_4x);
+    let d4 = t4.elapsed();
+
     // Called functions (`fn_1..fn_199`) clobber `a` on entry, while uncalled `fn_0` and
     // internal `__bb*` labels are skipped.
     assert!(!dead.contains_key("fn_0"));
@@ -1435,9 +1445,12 @@ fn issue730_callee_entry_dead_regs_scales_linearly_on_large_blob() {
         dead.get("fn_1")
             .is_some_and(|&m| (m & super::dead_reg_mask_bit("a")) != 0)
     );
+    let ratio = d4.as_secs_f64() / d1.as_secs_f64().max(0.02);
     assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "issue #730: compute_callee_entry_dead_regs took {:.2}s on 10k-line stream (expected linear < 2s)",
-        elapsed.as_secs_f64()
+        ratio < 12.0,
+        "issue #730: compute_callee_entry_dead_regs 4x scaling ratio too high: 50fns={:.3}s, 200fns={:.3}s (ratio={:.2}x)",
+        d1.as_secs_f64(),
+        d4.as_secs_f64(),
+        ratio
     );
 }

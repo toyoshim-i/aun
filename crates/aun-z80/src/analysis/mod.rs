@@ -1476,69 +1476,89 @@ impl ProgramAnalysis {
             fns[i].save_ix = modifies_ix && func.interrupt_source.is_none() && must_preserve_ix[i];
         }
 
-        for (i, func) in program.functions.iter().enumerate() {
-            if fns[i].is_abs_i16_leaf {
-                continue;
-            }
-            let ix_excluded = fns[i].ix_excluded_slots();
-            let iy_stepped_set: HashSet<SlotId> = fns[i].iy_stepped_slots().collect();
-            fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
-                program,
-                func,
-                fns[i].uses_reg_param1,
-                fns[i].uses_reg_param2,
-                &fns[i].extra_reg_params,
-                &ix_excluded,
-                &iy_stepped_set,
-                None,
-                &fns[i].byte_copy_loops,
-                &fns[i].iy_bb_ptrs,
-            );
-        }
-
-        let mut fn_clobbers = regalloc::compute_fn_clobbers(program, &fns);
-        // Refine register allocation using converged IPRA callee clobber masks so per-register
-        // `live_calls` profitability reflects whether callees actually clobber `B` vs `C`.
-        for _ in 0..4 {
-            for (i, func) in program.functions.iter().enumerate() {
-                if fns[i].is_abs_i16_leaf {
-                    continue;
+        {
+            let _t_ra =
+                aun_ir::timings::phase_detail("z80::analysis_regalloc", || format!("{n} fns"));
+            aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
+                if fa.is_abs_i16_leaf {
+                    return;
                 }
-                let ix_excluded = fns[i].ix_excluded_slots();
-                let iy_stepped_set: HashSet<SlotId> = fns[i].iy_stepped_slots().collect();
-                fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
+                let func = &program.functions[i];
+                let ix_excluded = fa.ix_excluded_slots();
+                let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
+                fa.reg_alloc = regalloc::allocate_fn_regs_full(
                     program,
                     func,
-                    fns[i].uses_reg_param1,
-                    fns[i].uses_reg_param2,
-                    &fns[i].extra_reg_params,
+                    fa.uses_reg_param1,
+                    fa.uses_reg_param2,
+                    &fa.extra_reg_params,
                     &ix_excluded,
                     &iy_stepped_set,
-                    Some(&fn_clobbers),
-                    &fns[i].byte_copy_loops,
-                    &fns[i].iy_bb_ptrs,
+                    None,
+                    &fa.byte_copy_loops,
+                    &fa.iy_bb_ptrs,
                 );
+            });
+
+            let mut fn_clobbers = regalloc::compute_fn_clobbers(program, &fns);
+            let mut prev_clobbers: Option<Vec<RegMask>> = None;
+            // Refine register allocation using converged IPRA callee clobber masks so per-register
+            // `live_calls` profitability reflects whether callees actually clobber `B` vs `C`.
+            // After the first refinement pass, only re-allocate functions that call a callee whose
+            // clobber mask changed.
+            for _ in 0..4 {
+                let clobbers_ref = &fn_clobbers;
+                let prev_ref = prev_clobbers.as_deref();
+                let callees_ref = &callees;
+                aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
+                    if fa.is_abs_i16_leaf {
+                        return;
+                    }
+                    if let Some(prev) = prev_ref
+                        && !callees_ref[i].iter().any(|&c| clobbers_ref[c] != prev[c])
+                    {
+                        return;
+                    }
+                    let func = &program.functions[i];
+                    let ix_excluded = fa.ix_excluded_slots();
+                    let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
+                    fa.reg_alloc = regalloc::allocate_fn_regs_full(
+                        program,
+                        func,
+                        fa.uses_reg_param1,
+                        fa.uses_reg_param2,
+                        &fa.extra_reg_params,
+                        &ix_excluded,
+                        &iy_stepped_set,
+                        Some(clobbers_ref),
+                        &fa.byte_copy_loops,
+                        &fa.iy_bb_ptrs,
+                    );
+                });
+                let next_clobbers = regalloc::compute_fn_clobbers(program, &fns);
+                if next_clobbers == fn_clobbers {
+                    break;
+                }
+                prev_clobbers = Some(fn_clobbers);
+                fn_clobbers = next_clobbers;
             }
-            let next_clobbers = regalloc::compute_fn_clobbers(program, &fns);
-            if next_clobbers == fn_clobbers {
-                break;
+            let smc_self_dropped_ref = &smc_self_dropped;
+            aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
+                let func = &program.functions[i];
+                fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
+                let (remat_slots, remat_vals, remat_dead_loads) =
+                    collect_remat_global_slots(program, func, fa);
+                fa.remat_global_slots = remat_slots;
+                fa.remat_global_vals = remat_vals;
+                fa.remat_dead_loads = remat_dead_loads;
+                fa.entry_direct_params =
+                    collect_entry_direct_params(program, func, fa, smc_self_dropped_ref);
+            });
+            Self {
+                fns,
+                fn_clobbers,
+                smc_self_dropped,
             }
-            fn_clobbers = next_clobbers;
-        }
-        for (i, func) in program.functions.iter().enumerate() {
-            fns[i].direct_reg_dsts = collect_direct_reg_dsts(program, func, &fns[i].reg_alloc);
-            let (remat_slots, remat_vals, remat_dead_loads) =
-                collect_remat_global_slots(program, func, &fns[i]);
-            fns[i].remat_global_slots = remat_slots;
-            fns[i].remat_global_vals = remat_vals;
-            fns[i].remat_dead_loads = remat_dead_loads;
-            fns[i].entry_direct_params =
-                collect_entry_direct_params(program, func, &fns[i], &smc_self_dropped);
-        }
-        Self {
-            fns,
-            fn_clobbers,
-            smc_self_dropped,
         }
     }
 
