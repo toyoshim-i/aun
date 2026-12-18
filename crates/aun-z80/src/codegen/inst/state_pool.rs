@@ -1864,7 +1864,9 @@ impl<'a> EmitCtx<'a> {
                 clobbers,
             } => {
                 // 0. Caller-save live `DE`/`BC` around stack-balanced `InlineAsm` (#578).
-                let am = crate::regalloc::inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
+                let am = crate::regalloc::inline_asm_clobber_mask(
+                    template, inputs, outputs, dst, clobbers,
+                );
                 let (need_save_bc, need_save_de) =
                     if crate::regalloc::inline_asm_can_caller_save(template) {
                         let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);

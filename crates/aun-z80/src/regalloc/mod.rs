@@ -352,12 +352,14 @@ fn inst_de_clobber_mask(
         }
         IrInst::FieldAddr { byte_offset, .. } if *byte_offset <= 3 => RegMask::NONE,
         IrInst::InlineAsm {
+            template,
             inputs,
             outputs,
             dst,
             clobbers,
-            ..
-        } => RegMask(inline_asm_clobber_mask(inputs, outputs, dst, clobbers).0 & RegMask::DE.0),
+        } => RegMask(
+            inline_asm_clobber_mask(template, inputs, outputs, dst, clobbers).0 & RegMask::DE.0,
+        ),
         _ => RegMask::DE,
     }
 }
@@ -418,18 +420,43 @@ pub(crate) fn inline_asm_can_caller_save(template: &str) -> bool {
     push_count == pop_count && (!has_branch || push_count == 0)
 }
 
+/// Returns `true` when every non-empty, non-comment instruction in a Z80 `asm!` template
+/// is a known register- and memory-preserving instruction (`nop`, `di`, `ei`, `halt`) (#749).
+fn is_z80_clobber_free_template(template: &str) -> bool {
+    let mut saw_inst = false;
+    for raw in template.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_inst = true;
+        if !matches!(
+            line.to_ascii_lowercase().as_str(),
+            "nop" | "di" | "ei" | "halt"
+        ) {
+            return false;
+        }
+    }
+    saw_inst
+}
+
 /// Computes the exact Z80 `RegMask` clobbered by an `IrInst::InlineAsm`.
-/// - `clobbers == None` (omitted): conservative fallback (`BC | DE | IX`).
+/// - `clobbers == None` (omitted): derives empty clobbers for known register-preserving
+///   templates (`nop` / `di` / `ei` / `halt`, #749); otherwise conservative fallback (`BC | DE | IX`).
 /// - `clobbers == Some(cs)` (explicit, including `clobbers()`): exact union of
 ///   `cs`, `inputs`, `outputs`, `dst`, plus `DE` if any pair output may use the indirect `pop de` fallback.
 pub(crate) fn inline_asm_clobber_mask(
+    template: &str,
     inputs: &[(String, ValueId, IrType)],
     outputs: &[(String, ValueId, IrType)],
     dst: &Option<(String, ValueId, IrType)>,
     clobbers: &Option<Vec<String>>,
 ) -> RegMask {
-    let Some(cs) = clobbers else {
-        return RegMask(RegMask::BC.0 | RegMask::DE.0 | RegMask::IX.0);
+    let empty: &[String] = &[];
+    let cs: &[String] = match clobbers {
+        Some(cs) => cs.as_slice(),
+        None if is_z80_clobber_free_template(template) => empty,
+        None => return RegMask(RegMask::BC.0 | RegMask::DE.0 | RegMask::IX.0),
     };
     let mut m = RegMask::NONE.0;
     for r in cs
@@ -472,12 +499,12 @@ pub(crate) fn inst_internal_clobber_mask(
     let de = inst_de_clobber_mask(program, inst, const_ints);
     let bc = match inst {
         IrInst::InlineAsm {
+            template,
             inputs,
             outputs,
             dst,
             clobbers,
-            ..
-        } => inline_asm_clobber_mask(inputs, outputs, dst, clobbers),
+        } => inline_asm_clobber_mask(template, inputs, outputs, dst, clobbers),
         IrInst::BcdCompare { .. }
         | IrInst::BcdRight { .. }
         | IrInst::BcdChain { .. }
@@ -1457,7 +1484,7 @@ pub fn allocate_fn_regs_full(
                         &mut cluster_e,
                         &mut cluster_de,
                     );
-                    let am = inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
+                    let am = inline_asm_clobber_mask(template, inputs, outputs, dst, clobbers);
                     // Output address slots are used after the asm! body executes (and may not be
                     // in `live` if dead afterward), so keep blocking clobbered regs for them.
                     for (_, addr_v, _) in outputs {

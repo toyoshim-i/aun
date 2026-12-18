@@ -1322,3 +1322,52 @@ pub fn main() {
         );
     }
 }
+
+/// Issue #749: `asm!` without `clobbers(...)` whose template contains only known
+/// register-preserving instructions (`nop`, `di`, `ei`, `halt`) derives empty clobbers
+/// automatically so live values stay in registers without spilling to `__aun_ram`.
+#[test]
+fn issue749_nop_only_asm_derives_empty_clobbers() {
+    let src = r#"
+#[inline(never)]
+fn opn_write(reg: u8, val: u8) {
+    for _i in 0u8..16u8 {
+        if (io_in(0x44u8) & 0x80u8) == 0u8 { break; }
+    }
+    io_out(0x44u8, reg);
+    asm!("nop\nnop\nnop\nnop\nnop");
+    io_out(0x45u8, val);
+}
+
+#[inline(never)]
+fn opn_write_c(reg: u8, val: u8) {
+    for _i in 0u8..16u8 {
+        if (io_in(0x44u8) & 0x80u8) == 0u8 { break; }
+    }
+    io_out(0x44u8, reg);
+    asm!("nop\nnop\nnop\nnop\nnop", clobbers());
+    io_out(0x45u8, val);
+}
+
+#[export_name("_main")]
+pub fn main() {
+    opn_write(io_in(1u8), io_in(2u8));
+    opn_write_c(io_in(3u8), io_in(4u8));
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #749");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80 #749");
+    let opn_asm = out
+        .asm_listing
+        .split("\nopn_write:\n")
+        .nth(1)
+        .expect("opn_write label")
+        .split("\nopn_write_c:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !opn_asm.contains("__aun_ram"),
+        "issue #749: nop-only asm! must not spill `val` to __aun_ram:\n{opn_asm}"
+    );
+}
