@@ -90,12 +90,11 @@ fn parse_two_reg_op<'a>(
 }
 
 /// Peephole optimizer (#267, #275, #281):
-/// - Drops self-moves (`mov rA, rA`) and back-to-back ping-pong moves (`mov rB, rA; mov rA, rB`).
-/// - Eliminates redundant immediate store-to-reload on Uchiguri frame slots (`[r9, #off]`).
-/// - Tracks per-BB zero-extension widths (`ldrb`/`ldrh`/`uxtb`/`uxth`/`movs`) and strips dead `uxtb`/`uxth`.
-/// - CSEs repeated 32-bit `movw`/`movt` constants within a basic block.
-/// - Fuses `lsl rA, rB, #k` + `orr rA, rC, rA` (or `orr rA, rA, rC`) into `orr rA, rC, rB, lsl #k`.
+/// Per-function ARM Thumb-2 peephole pipeline (parallelized across `// fn ` chunks).
 pub(crate) fn peephole_arm(asm: &str) -> String {
+    crate::peephole_post::run_peephole_arm_parallel(asm, peephole_arm_chunk)
+}
+fn peephole_arm_chunk(asm: &str) -> String {
     let (tagged, inline_asm_blocks) = crate::codegen::inline_asm::snapshot_inline_asm_blocks(asm);
     let asm = tagged.as_str();
     let raw_lines: Vec<&str> = asm.lines().collect();

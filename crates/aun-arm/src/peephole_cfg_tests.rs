@@ -933,3 +933,39 @@ live_flags__done:
         "issue #725 soundness: must NOT narrow inside IT block:\n{out_live}"
     );
 }
+
+#[test]
+fn parallel_peephole_arm_matches_single_threaded_output() {
+    let asm = "\
+// fn f1 [r9_vals: 0..64]
+f1:
+    push {r4, lr}
+    ldr r0, [r9, #0]
+    add r1, r0, #4
+    lsl r2, r1, #1
+    str r2, [r9, #4]
+    pop {r4, pc}
+// fn f2 [r9_vals: 0..64]
+f2:
+    push {r4, lr}
+    ldr r3, [r9, #8]
+    smulwb r12, r3, r1
+    add r0, r0, r12
+    str r0, [r9, #12]
+    pop {r4, pc}
+// fn f3 [r9_vals: 0..64]
+f3:
+    push {r4, lr}
+    ldr r1, [r9, #16]
+    ldrsh r3, [r1, r2, lsl #1]
+    add r4, r4, lr
+    add r0, r3, r4
+    pop {r4, pc}
+";
+    aun_ir::parallel::set_jobs(1);
+    let out_1 = crate::peephole::peephole_arm(asm);
+    aun_ir::parallel::set_jobs(4);
+    let out_4 = crate::peephole::peephole_arm(asm);
+    aun_ir::parallel::set_jobs(0);
+    assert_eq!(out_1, out_4);
+}
