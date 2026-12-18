@@ -5,6 +5,7 @@ mod cmd;
 mod config;
 mod diag;
 mod docs;
+mod help;
 mod output;
 
 #[cfg(test)]
@@ -13,21 +14,8 @@ mod tests;
 use std::env;
 use std::process::ExitCode;
 
-fn print_usage() {
-    eprintln!(
-        "aun {} — Aun language compiler and Z80 toolchain\n\n\
-         Usage:\n  \
-           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80|md|com|darwin-s|elf-s] [--context] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--pack-effort=fast|max] [--symbol-prefix <prefix>] [--no-cache] [--cache-dir <dir>] <file.aun|file.s|aun.toml> ...\n  \
-           aun cache [status|clean] [--cache-dir <dir>]         (inspect or clear the disk cache)\n  \
-           aun test [--strict-externs] [--trace] [--message-format human|short|json] <file.aun|aun.toml> ...\n  \
-           aun inspect [--release] [--tstates <fn>] [--message-format human|short|json] <file.aun>\n  \
-           aun guide [topic] [--agent|--terminal|--json]       (list or read built-in guides)\n  \
-           aun explain [code] [--agent|--terminal|--json]      (list or explain diagnostic rules, e.g. E001..E009)\n  \
-           aun mcp\n  \
-           aun lsp\n  \
-           aun --version",
-        env!("CARGO_PKG_VERSION")
-    );
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
 }
 
 fn main() -> ExitCode {
@@ -38,7 +26,31 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--help" | "-h") | None => {
-            print_usage();
+            println!("{}", help::usage_text());
+            ExitCode::SUCCESS
+        }
+        Some("help") => match args.get(1).map(String::as_str) {
+            None | Some("--help" | "-h") => {
+                println!("{}", help::usage_text());
+                ExitCode::SUCCESS
+            }
+            Some(cmd) => {
+                if let Some(text) = help::command_help(cmd) {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!("error: unknown subcommand `{cmd}`");
+                    eprintln!("{}", help::usage_text());
+                    ExitCode::FAILURE
+                }
+            }
+        },
+        Some(
+            cmd @ ("build" | "cache" | "test" | "inspect" | "guide" | "explain" | "mcp" | "lsp"),
+        ) if has_help_flag(&args[1..]) => {
+            if let Some(text) = help::command_help(cmd) {
+                println!("{text}");
+            }
             ExitCode::SUCCESS
         }
         Some("build") => cmd::build::cmd_build(&args[1..]),
@@ -65,7 +77,7 @@ fn main() -> ExitCode {
         }
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
+            eprintln!("{}", help::usage_text());
             ExitCode::FAILURE
         }
     }
