@@ -833,6 +833,7 @@ fn is_small_forwarding_wrapper(
 fn should_inline_site(
     program: &IrProgram,
     caller: &IrFunction,
+    caller_cost: usize,
     caller_placement: FnPlacement,
     caller_bb_id: BlockId,
     callee: &IrFunction,
@@ -897,7 +898,6 @@ fn should_inline_site(
     }
 
     let caller_goal = program.fn_opt_goal(caller.id);
-    let caller_cost = fn_inst_cost_with(caller, cost_model);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
     // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
     // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
@@ -1354,22 +1354,12 @@ pub fn inline_functions_with_cost_model(
         let repeated_readers = repeated_readers::find(program, policy);
         let placements = compute_fn_placements(program, &addr_taken, &isr_roots);
         let n = program.functions.len();
-        let snapshot_costs: Vec<usize> = snapshots
-            .iter()
-            .map(|f| fn_inst_cost_with(f, cost_model))
-            .collect();
-        let snapshot_body_bytes: Vec<usize> = snapshots
-            .iter()
-            .map(|f| cost_model.fn_body_bytes(f))
-            .collect();
-        let snapshot_is_leaf: Vec<bool> = snapshots
-            .iter()
-            .map(|f| is_leaf_fn_with(f, cost_model))
-            .collect();
-        let snapshot_has_inlineable_call: Vec<bool> = snapshots
-            .iter()
-            .map(|s| {
-                callee_has_inlineable_call(
+        let snapshot_metrics: Vec<(usize, usize, bool, bool)> =
+            crate::parallel::par_map_indexed(&snapshots, |_, s| {
+                let cost = fn_inst_cost_with(s, cost_model);
+                let body_bytes = cost_model.fn_body_bytes(s);
+                let is_leaf = is_leaf_fn_with(s, cost_model);
+                let has_inlineable = callee_has_inlineable_call(
                     program,
                     s,
                     &call_counts,
@@ -1380,134 +1370,190 @@ pub fn inline_functions_with_cost_model(
                     &hot_info.callees,
                     policy,
                     cost_model,
-                )
-            })
-            .collect();
+                );
+                (cost, body_bytes, is_leaf, has_inlineable)
+            });
+        let snapshot_costs: Vec<usize> = snapshot_metrics.iter().map(|m| m.0).collect();
+        let snapshot_body_bytes: Vec<usize> = snapshot_metrics.iter().map(|m| m.1).collect();
+        let snapshot_is_leaf: Vec<bool> = snapshot_metrics.iter().map(|m| m.2).collect();
+        let snapshot_has_inlineable_call: Vec<bool> =
+            snapshot_metrics.iter().map(|m| m.3).collect();
         let mut remaining_calls: Vec<usize> = call_counts.clone();
         let mut inlined_dup_insts: Vec<usize> = vec![0usize; n];
-        let mut caller_ref_vals: Vec<HashSet<ValueId>> = program
-            .functions
-            .iter()
-            .map(caller_ref_param_origin_slots)
-            .collect();
+        let mut caller_ref_vals: Vec<HashSet<ValueId>> =
+            crate::parallel::par_map_indexed(&program.functions, |_, f| {
+                caller_ref_param_origin_slots(f)
+            });
         let mut modified_callers: Vec<bool> = vec![false; n];
 
-        loop {
-            type PriorityKey = (
-                bool,
-                bool,
-                usize,
-                usize,
-                std::cmp::Reverse<usize>,
-                usize,
-                usize,
-                usize,
-            );
-            let mut best: Option<(PriorityKey, usize, usize, usize, usize, bool, usize)> = None;
-
-            for caller_idx in 0..n {
-                if program.functions[caller_idx].blocks.is_empty() {
-                    continue;
-                }
-                for (bi, bb) in program.functions[caller_idx].blocks.iter().enumerate() {
-                    let is_hot_site = hot_info.loop_bbs[caller_idx].contains(&bb.id)
-                        || hot_info.loop_hot_fns[caller_idx];
-                    let site_bb_depth = hot_info.loop_depth[caller_idx]
-                        .get(&bb.id)
-                        .copied()
-                        .unwrap_or(0);
-                    let site_depth = site_bb_depth + usize::from(hot_info.loop_hot_fns[caller_idx]);
-                    for (ii, inst) in bb.insts.iter().enumerate() {
-                        let IrInst::Call { func, args, .. } = inst else {
-                            continue;
-                        };
+        // Track direct callers of each callee so only affected callers are re-scanned
+        // when a callee's remaining call count or duplication budget changes.
+        let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (caller_idx, f) in program.functions.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::Call { func, .. } = inst {
                         let callee_idx = *func as usize;
-                        if callee_idx >= n || callee_idx == caller_idx {
-                            continue;
+                        if callee_idx < n && callee_idx != caller_idx && seen.insert(callee_idx) {
+                            callers_of[callee_idx].push(caller_idx);
                         }
-                        let callee = &snapshots[callee_idx];
-                        let caller = &snapshots[caller_idx];
-                        // Layout runs after inlining. Preserve both the execution
-                        // space and recursive placement of any remaining calls.
-                        if let Some(space) = program.fn_spaces.get(&callee.id)
-                            && (program.fn_spaces.get(&caller.id) != Some(space)
-                                || (program.fn_spaces_recursive.contains(&callee.id)
-                                    && !program.fn_spaces_recursive.contains(&caller.id)))
-                        {
-                            continue;
-                        }
-                        // Avoid auto-inlining a loop-containing callee into a loop-containing
-                        // caller (#293): merging two independent loop register sets inflates
-                        // cross-block register pressure and spills both loops to RAM.
-                        if !hot_info.loop_bbs[caller_idx].is_empty()
-                            && !hot_info.loop_bbs[callee_idx].is_empty()
-                            && callee.inline_hint != InlineHint::Always
-                        {
-                            continue;
-                        }
-                        let callee_cost = snapshot_costs[callee_idx];
-                        let callee_is_leaf = snapshot_is_leaf[callee_idx];
-                        let count = call_counts[callee_idx];
-                        let hot_count = hot_call_counts[callee_idx];
-                        if !should_inline_site(
-                            program,
-                            &program.functions[caller_idx],
-                            placements[caller_idx],
-                            bb.id,
-                            callee,
-                            placements[callee_idx],
-                            &placements,
-                            callee_cost,
-                            snapshot_body_bytes[callee_idx],
-                            callee_is_leaf,
-                            snapshot_has_inlineable_call[callee_idx],
-                            repeated_readers.contains(&(caller_idx, callee_idx)),
-                            args,
-                            count,
-                            hot_count,
-                            remaining_calls[callee_idx],
-                            inlined_dup_insts[callee_idx],
-                            is_hot_site,
-                            remaining_dup_budget,
-                            &addr_taken,
-                            &machine_fns,
-                            &isr_roots,
-                            &hot_info.callees,
-                            &caller_ref_vals[caller_idx],
-                            policy,
-                            cost_model,
-                        ) {
-                            continue;
-                        }
-                        let hot_dup_sites = if count == 1 {
-                            0
-                        } else if hot_count == count {
-                            hot_count.saturating_sub(1)
-                        } else {
-                            hot_count
-                        };
-                        let key: PriorityKey = (
-                            !repeated_readers.contains(&(caller_idx, callee_idx)),
-                            !callee_is_leaf,
-                            callee_cost,
-                            hot_dup_sites,
-                            std::cmp::Reverse(site_depth),
+                    }
+                }
+            }
+        }
+
+        type PriorityKey = (
+            bool,
+            bool,
+            usize,
+            usize,
+            std::cmp::Reverse<usize>,
+            usize,
+            usize,
+            usize,
+        );
+        type InlineCandidate = (PriorityKey, usize, usize, usize, usize, bool, usize);
+
+        let compute_caller_best = |program: &IrProgram,
+                                   caller_idx: usize,
+                                   caller_fn: &IrFunction,
+                                   hot_info: &LoopHotInfo,
+                                   remaining_calls: &[usize],
+                                   inlined_dup_insts: &[usize],
+                                   remaining_dup_budget: usize,
+                                   caller_ref_set: &HashSet<ValueId>|
+         -> Option<InlineCandidate> {
+            if caller_fn.blocks.is_empty() {
+                return None;
+            }
+            let caller_cost = fn_inst_cost_with(caller_fn, cost_model);
+            let mut best: Option<InlineCandidate> = None;
+            for (bi, bb) in caller_fn.blocks.iter().enumerate() {
+                let is_hot_site = hot_info.loop_bbs[caller_idx].contains(&bb.id)
+                    || hot_info.loop_hot_fns[caller_idx];
+                let site_bb_depth = hot_info.loop_depth[caller_idx]
+                    .get(&bb.id)
+                    .copied()
+                    .unwrap_or(0);
+                let site_depth = site_bb_depth + usize::from(hot_info.loop_hot_fns[caller_idx]);
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    let IrInst::Call { func, args, .. } = inst else {
+                        continue;
+                    };
+                    let callee_idx = *func as usize;
+                    if callee_idx >= n || callee_idx == caller_idx {
+                        continue;
+                    }
+                    let callee = &snapshots[callee_idx];
+                    let caller_snap = &snapshots[caller_idx];
+                    // Layout runs after inlining. Preserve both the execution
+                    // space and recursive placement of any remaining calls.
+                    if let Some(space) = program.fn_spaces.get(&callee.id)
+                        && (program.fn_spaces.get(&caller_snap.id) != Some(space)
+                            || (program.fn_spaces_recursive.contains(&callee.id)
+                                && !program.fn_spaces_recursive.contains(&caller_snap.id)))
+                    {
+                        continue;
+                    }
+                    // Avoid auto-inlining a loop-containing callee into a loop-containing
+                    // caller (#293): merging two independent loop register sets inflates
+                    // cross-block register pressure and spills both loops to RAM.
+                    if !hot_info.loop_bbs[caller_idx].is_empty()
+                        && !hot_info.loop_bbs[callee_idx].is_empty()
+                        && callee.inline_hint != InlineHint::Always
+                    {
+                        continue;
+                    }
+                    let callee_cost = snapshot_costs[callee_idx];
+                    let callee_is_leaf = snapshot_is_leaf[callee_idx];
+                    let count = call_counts[callee_idx];
+                    let hot_count = hot_call_counts[callee_idx];
+                    if !should_inline_site(
+                        program,
+                        caller_fn,
+                        caller_cost,
+                        placements[caller_idx],
+                        bb.id,
+                        callee,
+                        placements[callee_idx],
+                        &placements,
+                        callee_cost,
+                        snapshot_body_bytes[callee_idx],
+                        callee_is_leaf,
+                        snapshot_has_inlineable_call[callee_idx],
+                        repeated_readers.contains(&(caller_idx, callee_idx)),
+                        args,
+                        count,
+                        hot_count,
+                        remaining_calls[callee_idx],
+                        inlined_dup_insts[callee_idx],
+                        is_hot_site,
+                        remaining_dup_budget,
+                        &addr_taken,
+                        &machine_fns,
+                        &isr_roots,
+                        &hot_info.callees,
+                        caller_ref_set,
+                        policy,
+                        cost_model,
+                    ) {
+                        continue;
+                    }
+                    let hot_dup_sites = if count == 1 {
+                        0
+                    } else if hot_count == count {
+                        hot_count.saturating_sub(1)
+                    } else {
+                        hot_count
+                    };
+                    let key: PriorityKey = (
+                        !repeated_readers.contains(&(caller_idx, callee_idx)),
+                        !callee_is_leaf,
+                        callee_cost,
+                        hot_dup_sites,
+                        std::cmp::Reverse(site_depth),
+                        caller_idx,
+                        bi,
+                        ii,
+                    );
+                    if best.as_ref().is_none_or(|(bk, ..)| key < *bk) {
+                        best = Some((
+                            key,
                             caller_idx,
                             bi,
                             ii,
-                        );
-                        if best.as_ref().is_none_or(|(bk, ..)| key < *bk) {
-                            best = Some((
-                                key,
-                                caller_idx,
-                                bi,
-                                ii,
-                                callee_idx,
-                                is_hot_site,
-                                site_bb_depth,
-                            ));
-                        }
+                            callee_idx,
+                            is_hot_site,
+                            site_bb_depth,
+                        ));
                     }
+                }
+            }
+            best
+        };
+
+        let mut caller_best: Vec<Option<InlineCandidate>> =
+            crate::parallel::par_map_indexed(&program.functions, |caller_idx, caller_fn| {
+                compute_caller_best(
+                    program,
+                    caller_idx,
+                    caller_fn,
+                    &hot_info,
+                    &remaining_calls,
+                    &inlined_dup_insts,
+                    remaining_dup_budget,
+                    &caller_ref_vals[caller_idx],
+                )
+            });
+        let mut dirty_flags = vec![false; n];
+        let mut dirty_list: Vec<usize> = Vec::new();
+
+        loop {
+            let mut best: Option<InlineCandidate> = None;
+            for cand in caller_best.iter().flatten() {
+                if best.as_ref().is_none_or(|b| cand.0 < b.0) {
+                    best = Some(*cand);
                 }
             }
 
@@ -1518,6 +1564,7 @@ pub fn inline_functions_with_cost_model(
             let callee = &snapshots[callee_idx];
             let callee_cost = snapshot_costs[callee_idx];
             let count = call_counts[callee_idx];
+            let prev_budget = remaining_dup_budget;
             remaining_calls[callee_idx] = remaining_calls[callee_idx].saturating_sub(1);
             if count != 1
                 && callee_cost > policy.max_tiny_leaf_insts
@@ -1535,6 +1582,20 @@ pub fn inline_functions_with_cost_model(
                 ii,
                 &mut program.local_ranges,
             );
+            // Any calls copied from `callee` into `caller_idx` now have `caller_idx` as a caller.
+            for bb in &callee.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::Call { func, .. } = inst {
+                        let sub_callee = *func as usize;
+                        if sub_callee < n
+                            && sub_callee != caller_idx
+                            && !callers_of[sub_callee].contains(&caller_idx)
+                        {
+                            callers_of[sub_callee].push(caller_idx);
+                        }
+                    }
+                }
+            }
             if was_hot_site {
                 hot_info.loop_bbs[caller_idx].extend(added_bbs.iter().copied());
             }
@@ -1550,13 +1611,47 @@ pub fn inline_functions_with_cost_model(
             modified_callers[caller_idx] = true;
             round_changed = true;
             any_changed = true;
-        }
 
-        for (caller_idx, &changed) in modified_callers.iter().enumerate() {
-            if changed {
-                opt::optimize_function_with_config(&mut program.functions[caller_idx], cfg);
+            dirty_list.clear();
+            let mut mark_dirty = |c: usize| {
+                if !dirty_flags[c] {
+                    dirty_flags[c] = true;
+                    dirty_list.push(c);
+                }
+            };
+            mark_dirty(caller_idx);
+            for &c in &callers_of[callee_idx] {
+                mark_dirty(c);
+            }
+            if remaining_dup_budget < prev_budget {
+                for (c, cand) in caller_best.iter().enumerate() {
+                    if let Some(&(_, _, _, _, cand_callee, _, _)) = cand.as_ref()
+                        && snapshot_costs[cand_callee] > remaining_dup_budget
+                    {
+                        mark_dirty(c);
+                    }
+                }
+            }
+            for &c in &dirty_list {
+                dirty_flags[c] = false;
+                caller_best[c] = compute_caller_best(
+                    program,
+                    c,
+                    &program.functions[c],
+                    &hot_info,
+                    &remaining_calls,
+                    &inlined_dup_insts,
+                    remaining_dup_budget,
+                    &caller_ref_vals[c],
+                );
             }
         }
+
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |caller_idx, func| {
+            if modified_callers[caller_idx] {
+                opt::optimize_function_with_config(func, cfg);
+            }
+        });
 
         // Recompute call counts and clear dead non-public helpers whose callers were all inlined.
         let remaining_calls = count_direct_calls(program);

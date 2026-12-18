@@ -40,7 +40,7 @@ pub fn inline_asm_inst_count(template: &str) -> usize {
 }
 
 /// Target-customizable cost model queried by target-independent MIR passes.
-pub trait TargetCostModel {
+pub trait TargetCostModel: Sync {
     /// Estimated encoded code size (in bytes) of a single MIR instruction inside `callee`.
     fn inst_bytes(
         &self,
