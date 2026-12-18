@@ -1865,10 +1865,9 @@ impl<'a> Codegen<'a> {
                 let dr = dst_t.reg;
                 if *elem_size == 1 {
                     let _ = writeln!(self.asm, "    add {dr}, {base_r}, {idx_r}");
-                } else if elem_size.is_power_of_two() && *elem_size <= 16 {
+                } else if elem_size.is_power_of_two() {
                     let sh = elem_size.trailing_zeros();
-                    let _ = writeln!(self.asm, "    lsl r1, {idx_r}, #{sh}");
-                    let _ = writeln!(self.asm, "    add {dr}, {base_r}, r1");
+                    let _ = writeln!(self.asm, "    add {dr}, {base_r}, {idx_r}, lsl #{sh}");
                 } else {
                     self.emit_mov32("r2", *elem_size as u32);
                     let _ = writeln!(self.asm, "    mul r1, {idx_r}, r2");
