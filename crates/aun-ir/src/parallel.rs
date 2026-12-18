@@ -15,10 +15,40 @@ use std::sync::{Mutex, OnceLock};
 static FORCE_JOBS: AtomicUsize = AtomicUsize::new(0);
 static ENV_OR_DEFAULT_JOBS: OnceLock<usize> = OnceLock::new();
 
+/// Returns the detected logical CPU count (`>= 1`) via `std::thread::available_parallelism()`.
+#[inline]
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Parses a `--jobs` / `AUN_JOBS` value: `"auto"` (case-insensitive) or `"0"` selects
+/// automatic CPU-count detection (returned as `0`), and any positive integer selects that
+/// exact worker count.
+pub fn parse_jobs_spec(val: &str) -> Result<usize, String> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("invalid `--jobs` value `{val}` (expected `auto`, `0`, or >= 1)"))
+}
+
 /// Explicitly sets the worker thread count for the current process (`--jobs N`).
-/// Clamped to at least `1`.
+/// Passing `0` selects automatic CPU-count detection (`default_jobs()`), overriding `AUN_JOBS`.
 pub fn set_jobs(n: usize) {
-    FORCE_JOBS.store(n.max(1), Ordering::Relaxed);
+    let target = if n == 0 { default_jobs() } else { n };
+    FORCE_JOBS.store(target, Ordering::Relaxed);
+}
+
+/// Explicitly selects automatic CPU-count detection (`default_jobs()`), overriding `AUN_JOBS`.
+pub fn set_jobs_auto() {
+    FORCE_JOBS.store(default_jobs(), Ordering::Relaxed);
 }
 
 /// Returns the active worker thread count (`>= 1`).
@@ -29,15 +59,16 @@ pub fn jobs() -> usize {
         return forced;
     }
     *ENV_OR_DEFAULT_JOBS.get_or_init(|| {
-        if let Ok(v) = std::env::var("AUN_JOBS")
-            && let Ok(parsed) = v.trim().parse::<usize>()
-        {
-            return parsed.max(1);
+        if let Ok(v) = std::env::var("AUN_JOBS") {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+                return default_jobs();
+            }
+            if let Ok(parsed) = trimmed.parse::<usize>() {
+                return parsed.max(1);
+            }
         }
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .max(1)
+        default_jobs()
     })
 }
 
@@ -177,5 +208,26 @@ mod tests {
         assert_eq!(serial_ref, serial_into);
         assert!(par_map_indexed::<u32, u32, _>(&[], |_, &x| x).is_empty());
         assert_eq!(par_map_into(vec![42u32], |i, x| (i, x)), vec![(0, 42)]);
+    }
+
+    #[test]
+    fn parse_jobs_spec_and_auto_override() {
+        assert_eq!(parse_jobs_spec("auto"), Ok(0));
+        assert_eq!(parse_jobs_spec("AUTO"), Ok(0));
+        assert_eq!(parse_jobs_spec(" 0 "), Ok(0));
+        assert_eq!(parse_jobs_spec("1"), Ok(1));
+        assert_eq!(parse_jobs_spec("8"), Ok(8));
+        assert!(parse_jobs_spec("").is_err());
+        assert!(parse_jobs_spec("-1").is_err());
+        assert!(parse_jobs_spec("fast").is_err());
+
+        let prev = FORCE_JOBS.load(Ordering::Relaxed);
+        set_jobs(1);
+        assert_eq!(jobs(), 1);
+        set_jobs(0);
+        assert_eq!(jobs(), default_jobs());
+        set_jobs_auto();
+        assert_eq!(jobs(), default_jobs());
+        FORCE_JOBS.store(prev, Ordering::Relaxed);
     }
 }

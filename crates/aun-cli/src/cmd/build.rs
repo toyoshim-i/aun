@@ -313,23 +313,21 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
             "--jobs" | "-j" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    return Err("`--jobs` requires a positive integer".to_string());
+                    return Err("`--jobs` requires `auto`, `0`, or a positive integer".to_string());
                 };
-                let n: usize = val
-                    .parse()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| format!("invalid `--jobs` value `{val}` (expected >= 1)"))?;
+                let n = aun_ir::parallel::parse_jobs_spec(val)?;
                 aun_ir::parallel::set_jobs(n);
                 i += 1;
             }
             a if a.starts_with("--jobs=") => {
                 let val = &a["--jobs=".len()..];
-                let n: usize = val
-                    .parse()
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| format!("invalid `--jobs` value `{val}` (expected >= 1)"))?;
+                let n = aun_ir::parallel::parse_jobs_spec(val)?;
+                aun_ir::parallel::set_jobs(n);
+                i += 1;
+            }
+            a if a.starts_with("-j") && a.len() > 2 => {
+                let val = &a[2..];
+                let n = aun_ir::parallel::parse_jobs_spec(val)?;
                 aun_ir::parallel::set_jobs(n);
                 i += 1;
             }
