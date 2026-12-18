@@ -1509,8 +1509,18 @@ impl<'a> FnLowerer<'a> {
         let tr = to_range.unwrap_or_else(|| IntRange::full(to_it));
         let site_id = self.checker.program.intern_site(span);
 
-        // Pick a comparison width that holds both `from_range` and `tr`.
-        let cmp_it = if IntRange::full(from_it).contains(tr) {
+        // Pick the narrowest comparison width that holds `from_range` and every active bound
+        // actually compared (`tr.min` if `need_lo`, `tr.max` if `need_hi`). This avoids widening
+        // e.g. `i16 as| u16` to 32-bit `i32` when only the `< 0` sign check is needed (#763).
+        let need_lo = from_range.min < tr.min;
+        let need_hi = from_range.max > tr.max;
+        let fits_in = |it: IntType, b: i64| {
+            let full = IntRange::full(it);
+            full.min <= b && b <= full.max
+        };
+        let from_holds_active_bounds =
+            (!need_lo || fits_in(from_it, tr.min)) && (!need_hi || fits_in(from_it, tr.max));
+        let cmp_it = if IntRange::full(from_it).contains(tr) || from_holds_active_bounds {
             from_it
         } else if IntRange::full(to_it).contains(from_range) {
             to_it
@@ -1522,8 +1532,6 @@ impl<'a> FnLowerer<'a> {
             CastMode::Plain => unreachable!(),
             CastMode::Saturating => {
                 let v = self.emit_cast_if_needed(val, from_it, cmp_it);
-                let need_lo = from_range.min < tr.min;
-                let need_hi = from_range.max > tr.max;
                 if need_lo && need_hi {
                     self.emit_clamp_both(v, cmp_it, to_it, tr.min, tr.max, span)
                 } else if need_lo {

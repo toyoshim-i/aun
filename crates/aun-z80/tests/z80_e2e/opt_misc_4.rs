@@ -148,3 +148,62 @@ fn z80_e2e_issue762_widened_u8_floor_average_uses_carry() {
     assert_eq!(cpu.ram[0xC004], 150);
     assert_eq!(cpu.ram[0xC005], 0);
 }
+
+#[test]
+fn z80_e2e_issue763_saturating_i16_to_u16_avoids_32bit_cmp() {
+    let src = r#"
+        static mut OUT16: [u16; 6] @ 0xC000;
+
+        #[inline(never)]
+        pub fn sat(y: i16) -> u16 {
+            (y >> 6i16) as| u16
+        }
+
+        #[inline(never)]
+        pub fn guarded(y: i16) -> u16 {
+            if y < 0i16 { 0u16 } else { (y >> 6i16) as u16 }
+        }
+
+        pub fn main() {
+            OUT16[0] = sat(-1i16);
+            OUT16[1] = guarded(-1i16);
+            OUT16[2] = sat(-32767i16 -% 1i16);
+            OUT16[3] = guarded(-32767i16 -% 1i16);
+            OUT16[4] = sat(32767i16);
+            OUT16[5] = guarded(32767i16);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #763");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC100,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #763");
+
+    let sat_bytes = fn_span_bytes(&out, "sat");
+    let guarded_bytes = fn_span_bytes(&out, "guarded");
+    assert!(
+        sat_bytes <= guarded_bytes + 4,
+        "issue #763: sat ({sat_bytes}B) should match guarded ({guarded_bytes}B, previously 52B):\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+
+    let r16 = |i: usize| u16::from_le_bytes([cpu.ram[0xC000 + i * 2], cpu.ram[0xC000 + i * 2 + 1]]);
+    assert_eq!(r16(0), 0);
+    assert_eq!(r16(1), 0);
+    assert_eq!(r16(2), 0);
+    assert_eq!(r16(3), 0);
+    assert_eq!(r16(4), (32767i16 >> 6) as u16);
+    assert_eq!(r16(5), (32767i16 >> 6) as u16);
+}
