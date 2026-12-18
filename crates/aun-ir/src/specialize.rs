@@ -146,117 +146,122 @@ fn is_direct_recursive(program: &IrProgram, fid: usize) -> bool {
 /// Returns the number of specialized clones created.
 pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usize {
     let orig_fn_count = program.functions.len();
-    let mut sensitive_by_fn: Vec<HashSet<usize>> = vec![HashSet::new(); orig_fn_count];
-    let mut explicit_by_fn: Vec<bool> = vec![false; orig_fn_count];
-
-    for fid in 0..orig_fn_count {
-        let f = &program.functions[fid];
-        let explicit_params = program.specialize_params.get(&f.id);
-        let is_explicit = explicit_params.is_some_and(|v| !v.is_empty());
-        if f.blocks.is_empty()
-            || f.is_test
-            || f.is_reentrant
-            || (!is_explicit && f.inline_hint == crate::InlineHint::Never)
-            || f.mock_target.is_some()
-            || f.interrupt_source.is_some()
-            || program.is_isr_root(f)
-            || f.owner_state.is_some()
-            || program.fixed_abi_fns.contains(&f.id)
-            || f.param_count == 0
-            || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
-            || fn_inst_count(program, fid)
-                > if is_explicit {
-                    MAX_EXPLICIT_SPEC_INSTS
-                } else {
-                    MAX_SPEC_INSTS
-                }
-            || is_direct_recursive(program, fid)
-        {
-            continue;
-        }
-        if let Some(ep) = explicit_params
-            && !ep.is_empty()
-        {
-            // Explicit `#[specialize(...)]`: accept every listed read-only scalar param.
-            let mut written_or_addr: HashSet<usize> = HashSet::new();
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } = inst
-                        && (*slot as usize) < f.param_count
-                    {
-                        written_or_addr.insert(*slot as usize);
+    let per_fn_sens: Vec<(HashSet<usize>, bool)> =
+        crate::parallel::par_map_indexed(&program.functions, |fid, f| {
+            let explicit_params = program.specialize_params.get(&f.id);
+            let is_explicit = explicit_params.is_some_and(|v| !v.is_empty());
+            if f.blocks.is_empty()
+                || f.is_test
+                || f.is_reentrant
+                || (!is_explicit && f.inline_hint == crate::InlineHint::Never)
+                || f.mock_target.is_some()
+                || f.interrupt_source.is_some()
+                || program.is_isr_root(f)
+                || f.owner_state.is_some()
+                || program.fixed_abi_fns.contains(&f.id)
+                || f.param_count == 0
+                || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
+                || fn_inst_count(program, fid)
+                    > if is_explicit {
+                        MAX_EXPLICIT_SPEC_INSTS
+                    } else {
+                        MAX_SPEC_INSTS
+                    }
+                || is_direct_recursive(program, fid)
+            {
+                return (HashSet::new(), false);
+            }
+            if let Some(ep) = explicit_params
+                && !ep.is_empty()
+            {
+                // Explicit `#[specialize(...)]`: accept every listed read-only scalar param.
+                let mut written_or_addr: HashSet<usize> = HashSet::new();
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } =
+                            inst
+                            && (*slot as usize) < f.param_count
+                        {
+                            written_or_addr.insert(*slot as usize);
+                        }
                     }
                 }
-            }
-            for &p in ep {
-                if p < f.param_count
-                    && !written_or_addr.contains(&p)
-                    && f.locals.get(p).is_some_and(|l| is_specializable_ty(&l.ty))
-                {
-                    sensitive_by_fn[fid].insert(p);
+                let mut sens = HashSet::new();
+                for &p in ep {
+                    if p < f.param_count
+                        && !written_or_addr.contains(&p)
+                        && f.locals.get(p).is_some_and(|l| is_specializable_ty(&l.ty))
+                    {
+                        sens.insert(p);
+                    }
                 }
+                let exp = !sens.is_empty();
+                (sens, exp)
+            } else {
+                (sensitive_params(program, fid), false)
             }
-            explicit_by_fn[fid] = !sensitive_by_fn[fid].is_empty();
-        } else {
-            sensitive_by_fn[fid] = sensitive_params(program, fid);
-        }
-    }
+        });
+    let sensitive_by_fn: Vec<HashSet<usize>> = per_fn_sens.iter().map(|(s, _)| s.clone()).collect();
+    let explicit_by_fn: Vec<bool> = per_fn_sens.iter().map(|(_, e)| *e).collect();
 
-    // Collect candidate (callee_id, spec_args) -> Vec<(caller_fid, bb_idx, inst_idx)>
+    // Collect candidate (callee_id, spec_args) -> Vec<(caller_fid, bb_idx, inst_idx)> in parallel.
     type SpecKey = (usize, Vec<(usize, ConstArg)>);
     type CallSiteLoc = (usize, usize, usize);
-    let mut sites: BTreeMap<SpecKey, Vec<CallSiteLoc>> = BTreeMap::new();
-
-    for caller_fid in 0..orig_fn_count {
-        let caller = &program.functions[caller_fid];
-        if caller.blocks.is_empty() || caller.is_test {
-            continue;
-        }
-        let caller_is_speed = program.fn_opt_goal(caller.id) == OptGoal::Speed;
-        let mut consts: HashMap<ValueId, ConstArg> = HashMap::new();
-        for bb in &caller.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::ConstInt { dst, val, .. } => {
-                        consts.insert(*dst, ConstArg::Int(*val));
+    let per_caller_sites: Vec<Vec<(SpecKey, CallSiteLoc)>> =
+        crate::parallel::par_map_indexed(&program.functions, |caller_fid, caller| {
+            let mut local_sites = Vec::new();
+            if caller.blocks.is_empty() || caller.is_test {
+                return local_sites;
+            }
+            let caller_is_speed = program.fn_opt_goal(caller.id) == OptGoal::Speed;
+            let mut consts: HashMap<ValueId, ConstArg> = HashMap::new();
+            for bb in &caller.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::ConstInt { dst, val, .. } => {
+                            consts.insert(*dst, ConstArg::Int(*val));
+                        }
+                        IrInst::ConstBool { dst, val } => {
+                            consts.insert(*dst, ConstArg::Bool(*val));
+                        }
+                        _ => {}
                     }
-                    IrInst::ConstBool { dst, val } => {
-                        consts.insert(*dst, ConstArg::Bool(*val));
-                    }
-                    _ => {}
                 }
             }
-        }
-        for (bi, bb) in caller.blocks.iter().enumerate() {
-            for (ii, inst) in bb.insts.iter().enumerate() {
-                let IrInst::Call {
-                    func: cid, args, ..
-                } = inst
-                else {
-                    continue;
-                };
-                let callee_id = *cid as usize;
-                if callee_id >= orig_fn_count
-                    || sensitive_by_fn[callee_id].is_empty()
-                    || (!explicit_by_fn[callee_id] && !caller_is_speed)
-                {
-                    continue;
-                }
-                let mut spec: Vec<(usize, ConstArg)> = Vec::new();
-                for (pi, &arg) in args.iter().enumerate() {
-                    if sensitive_by_fn[callee_id].contains(&pi)
-                        && let Some(&cv) = consts.get(&arg)
+            for (bi, bb) in caller.blocks.iter().enumerate() {
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    let IrInst::Call {
+                        func: cid, args, ..
+                    } = inst
+                    else {
+                        continue;
+                    };
+                    let callee_id = *cid as usize;
+                    if callee_id >= orig_fn_count
+                        || sensitive_by_fn[callee_id].is_empty()
+                        || (!explicit_by_fn[callee_id] && !caller_is_speed)
                     {
-                        spec.push((pi, cv));
+                        continue;
+                    }
+                    let mut spec: Vec<(usize, ConstArg)> = Vec::new();
+                    for (pi, &arg) in args.iter().enumerate() {
+                        if sensitive_by_fn[callee_id].contains(&pi)
+                            && let Some(&cv) = consts.get(&arg)
+                        {
+                            spec.push((pi, cv));
+                        }
+                    }
+                    if !spec.is_empty() {
+                        local_sites.push(((callee_id, spec), (caller_fid, bi, ii)));
                     }
                 }
-                if !spec.is_empty() {
-                    sites
-                        .entry((callee_id, spec))
-                        .or_default()
-                        .push((caller_fid, bi, ii));
-                }
             }
+            local_sites
+        });
+    let mut sites: BTreeMap<SpecKey, Vec<CallSiteLoc>> = BTreeMap::new();
+    for local in per_caller_sites {
+        for (key, loc) in local {
+            sites.entry(key).or_default().push(loc);
         }
     }
 
@@ -272,7 +277,92 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             .then_with(|| ka.cmp(kb))
     });
 
-    for ((callee_id, spec), call_sites) in ordered {
+    let count_expensive = |f: &crate::IrFunction| -> usize {
+        f.blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+
+    // Build and optimize candidate specialized clones in parallel, then accept up to the
+    // deterministic per-callee and global budgets in canonical `ordered` order.
+    let pre_opt: Vec<Option<(crate::IrFunction, HashMap<SlotId, SlotId>)>> =
+        crate::parallel::par_map_indexed(&ordered, |_, ((callee_id, spec), _)| {
+            let callee_id = *callee_id;
+            let is_explicit = explicit_by_fn[callee_id];
+            let orig_insts = fn_inst_count(program, callee_id);
+            let spec_map: HashMap<usize, ConstArg> = spec.iter().copied().collect();
+
+            let mut clone = program.functions[callee_id].clone();
+            clone.is_pub = false;
+            clone.export_name = None;
+
+            let mut slot_remap: HashMap<SlotId, SlotId> = HashMap::new();
+            let mut new_locals = Vec::with_capacity(clone.locals.len());
+            let mut new_param_count = 0usize;
+            for (old_idx, mut loc) in clone.locals.into_iter().enumerate() {
+                if old_idx < clone.param_count && spec_map.contains_key(&old_idx) {
+                    continue;
+                }
+                let new_slot = new_locals.len() as SlotId;
+                slot_remap.insert(loc.id, new_slot);
+                loc.id = new_slot;
+                if old_idx < clone.param_count {
+                    new_param_count += 1;
+                }
+                new_locals.push(loc);
+            }
+            clone.locals = new_locals;
+            clone.param_count = new_param_count;
+
+            for bb in &mut clone.blocks {
+                for inst in &mut bb.insts {
+                    match inst {
+                        IrInst::LoadLocal { dst, slot, ty } => {
+                            if let Some(&cv) = spec_map.get(&(*slot as usize)) {
+                                let d = *dst;
+                                let t = ty.clone();
+                                *inst = match cv {
+                                    ConstArg::Int(val) => IrInst::ConstInt { dst: d, ty: t, val },
+                                    ConstArg::Bool(val) => IrInst::ConstBool { dst: d, val },
+                                };
+                            } else if let Some(&ns) = slot_remap.get(slot) {
+                                *slot = ns;
+                            }
+                        }
+                        IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
+                            if let Some(&ns) = slot_remap.get(slot) {
+                                *slot = ns;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            optimize_function_with_config(&mut clone, cfg);
+
+            let orig_expensive = count_expensive(&program.functions[callee_id]);
+            let new_expensive = count_expensive(&clone);
+            let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
+            let simplified =
+                is_explicit || new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
+            simplified.then_some((clone, slot_remap))
+        });
+
+    for (((callee_id, spec), call_sites), opt_res) in ordered.into_iter().zip(pre_opt) {
+        let Some((mut clone, slot_remap)) = opt_res else {
+            continue;
+        };
         let is_explicit = explicit_by_fn[callee_id];
         if clones_created >= MAX_TOTAL_CLONES {
             break;
@@ -287,88 +377,10 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             continue;
         }
 
-        let orig_insts = fn_inst_count(program, callee_id);
         let spec_map: HashMap<usize, ConstArg> = spec.iter().copied().collect();
-
-        // Build specialized clone with specialized parameters removed from `locals[0..param_count]`.
-        let mut clone = program.functions[callee_id].clone();
         let new_id = program.functions.len() as u32;
         clone.id = new_id;
         clone.name = format!("{}__spec_{}", clone.name, *cnt);
-        clone.is_pub = false;
-        clone.export_name = None;
-
-        // Compact locals and compute old_slot -> new_slot remap.
-        let mut slot_remap: HashMap<SlotId, SlotId> = HashMap::new();
-        let mut new_locals = Vec::with_capacity(clone.locals.len());
-        let mut new_param_count = 0usize;
-        for (old_idx, mut loc) in clone.locals.into_iter().enumerate() {
-            if old_idx < clone.param_count && spec_map.contains_key(&old_idx) {
-                continue;
-            }
-            let new_slot = new_locals.len() as SlotId;
-            slot_remap.insert(loc.id, new_slot);
-            loc.id = new_slot;
-            if old_idx < clone.param_count {
-                new_param_count += 1;
-            }
-            new_locals.push(loc);
-        }
-        clone.locals = new_locals;
-        clone.param_count = new_param_count;
-
-        for bb in &mut clone.blocks {
-            for inst in &mut bb.insts {
-                match inst {
-                    IrInst::LoadLocal { dst, slot, ty } => {
-                        if let Some(&cv) = spec_map.get(&(*slot as usize)) {
-                            let d = *dst;
-                            let t = ty.clone();
-                            *inst = match cv {
-                                ConstArg::Int(val) => IrInst::ConstInt { dst: d, ty: t, val },
-                                ConstArg::Bool(val) => IrInst::ConstBool { dst: d, val },
-                            };
-                        } else if let Some(&ns) = slot_remap.get(slot) {
-                            *slot = ns;
-                        }
-                    }
-                    IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
-                        if let Some(&ns) = slot_remap.get(slot) {
-                            *slot = ns;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        optimize_function_with_config(&mut clone, cfg);
-
-        let count_expensive = |f: &crate::IrFunction| -> usize {
-            f.blocks
-                .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .filter(|i| {
-                    matches!(
-                        i,
-                        IrInst::BinOp {
-                            op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
-                            ..
-                        }
-                    )
-                })
-                .count()
-        };
-        let orig_expensive = count_expensive(&program.functions[callee_id]);
-        let new_expensive = count_expensive(&clone);
-        let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
-        // Accept the clone when explicitly requested via `#[specialize(...)]`, or when
-        // heuristic specialization substantially simplifies it (folds mul/div/rem or >=25% smaller).
-        let simplified =
-            is_explicit || new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
-        if !simplified {
-            continue;
-        }
 
         let orig_fn_id = program.functions[callee_id].id;
         if let Some(&sf) = program.fn_source_files.get(&orig_fn_id) {
