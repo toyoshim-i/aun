@@ -403,7 +403,7 @@ fn emit_val_write(
 }
 
 fn emit_inst(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -482,7 +482,7 @@ fn emit_inst(
                 IrFnTarget::Fn(fid) => ctx.fn_func_idx[fid],
                 IrFnTarget::Extern(eid) => ctx.extern_func_idx[eid],
             };
-            let slot = ctx.intern_table_slot(wasm_idx);
+            let slot = ctx.fn_table_slot[&wasm_idx];
             let sym_idx = ctx.func_sym_idx.get(&wasm_idx).copied();
             fb.i32_const_table_idx(slot, sym_idx);
             emit_val_write(ctx, fb, f, locs, *dst, 4);
@@ -826,7 +826,7 @@ fn emit_inst(
                     results: vec![],
                 }
             };
-            let tidx = ctx.intern_type(ft);
+            let tidx = ctx.type_map[&ft];
             fb.call_indirect(tidx);
             if ret_sz > 0 && !is_sret {
                 if let Some(d) = dst {
@@ -1625,7 +1625,7 @@ fn find_label_depth(labels: &[WasmLabel], target: BlockId) -> Option<u32> {
 /// Emits a basic block's instructions with LE16 load coalescing (#384) and 1-use
 /// `FieldAddr`/`IndexAddr(const_base)` memarg offset folding (#384).
 fn emit_block_insts(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -1780,7 +1780,7 @@ fn emit_block_insts(
 }
 
 fn emit_stackifier_cfg(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -1920,7 +1920,7 @@ fn emit_stackifier_cfg(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_structured_node(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -2003,7 +2003,7 @@ fn emit_structured_node(
     Ok(())
 }
 
-fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
+fn compile_function(ctx: &ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
     let program = ctx.program;
     let locs = FnLocals::build(program, ctx.layout, ctx.state_model, ctx.relocatable, f);
     let mut fb = FuncBuilder::new_with_simd(
@@ -2166,7 +2166,7 @@ fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn
     }
 
     let ft = ctx.fn_wasm_sig(f);
-    let type_idx = ctx.intern_type(ft);
+    let type_idx = ctx.type_map[&ft];
     let sym = wasm_sym(&f.name);
     let export_name = if f.is_pub || f.name == "main" || f.export_name.is_some() {
         Some(f.export_name.clone().unwrap_or_else(|| sym.clone()))
@@ -2409,10 +2409,51 @@ pub fn compile_wasm(program: &IrProgram, opts: CompileOptions) -> Result<WasmOut
         }
     }
 
-    // 4. Compile all defined functions (+ `aun_state_init` in Context mode).
+    // 4. Pre-intern types and table slots so defined functions compile in parallel.
+    for f in &live_fns {
+        for inst in f.blocks.iter().flat_map(|bb| bb.insts.iter()) {
+            match inst {
+                IrInst::AddrFn { target, .. } => {
+                    let wi = match target {
+                        IrFnTarget::Fn(fid) => ctx.fn_func_idx[fid],
+                        IrFnTarget::Extern(eid) => ctx.extern_func_idx[eid],
+                    };
+                    ctx.intern_table_slot(wi);
+                }
+                IrInst::CallIndirect { sig, args, .. } => {
+                    let ft = if let Some(sid) = sig {
+                        ctx.fn_ptr_wasm_sig(*sid)
+                    } else {
+                        let mut params: Vec<ValType> = (ctx.state_model == StateModel::Context)
+                            .then_some(ValType::I32)
+                            .into_iter()
+                            .collect();
+                        for (_, pty) in args {
+                            params.push(ValType::I32);
+                            if matches!(pty, IrType::Slice { .. }) {
+                                params.push(ValType::I32);
+                            }
+                        }
+                        FuncType {
+                            params,
+                            results: vec![],
+                        }
+                    };
+                    ctx.intern_type(ft);
+                }
+                _ => {}
+            }
+        }
+        let ft = ctx.fn_wasm_sig(f);
+        ctx.intern_type(ft);
+    }
     let mut def_fns: Vec<WasmDefFn> = Vec::with_capacity(live_fns.len() + 1);
-    for f in live_fns {
-        def_fns.push(compile_function(&mut ctx, f)?);
+    {
+        let _t_cg =
+            aun_ir::timings::phase_detail("wasm::codegen", || format!("{} fns", live_fns.len()));
+        for res in aun_ir::parallel::par_map_indexed(&live_fns, |_, f| compile_function(&ctx, f)) {
+            def_fns.push(res?);
+        }
     }
     if opts.state_model == StateModel::Context {
         def_fns.push(compile_state_init(&mut ctx));

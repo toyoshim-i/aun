@@ -8,6 +8,20 @@
 /// - Drops back-to-back ping-pong moves (`mov A, B` immediately followed by `mov B, A`).
 /// - Eliminates redundant immediate store-to-reload on Uchiguri frame slots (`[x19, #off]`).
 pub(crate) fn peephole_aarch64(asm: &str) -> String {
+    aun_ir::lir_opt::run_parallel_text_peephole(
+        "aarch64::peephole",
+        asm,
+        |line| {
+            !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !line.starts_with('.')
+                && line.trim().ends_with(':')
+        },
+        peephole_aarch64_chunk,
+    )
+}
+
+fn peephole_aarch64_chunk(asm: &str) -> String {
     fn parse_mov(line: &str) -> Option<(&str, &str)> {
         let t = line.trim();
         let rest = t.strip_prefix("mov ")?;

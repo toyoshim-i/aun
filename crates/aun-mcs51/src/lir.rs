@@ -455,8 +455,44 @@ enum AState {
     Reg(u8),
 }
 
-/// Runs basic-block peephole optimizations on the LIR stream until fixed point.
+/// Runs basic-block peephole optimizations per function chunk in parallel via
+/// `aun_ir::lir_opt::run_parallel_fn_peephole`, preserving canonical order and determinism.
 pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut units: Vec<aun_ir::lir_opt::FnUnit<Mcs51Item>> = Vec::new();
+    let mut cur: Vec<Mcs51Item> = Vec::new();
+    let mut prev_ret = false;
+    for item in items.drain(..) {
+        let starts_new_fn = prev_ret
+            && matches!(&item, Mcs51Item::Label(l) if !l.starts_with('.') && !l.starts_with("__jtab_"));
+        if starts_new_fn && !cur.is_empty() {
+            let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
+            units.push(if has_code {
+                aun_ir::lir_opt::FnUnit::code(std::mem::take(&mut cur))
+            } else {
+                aun_ir::lir_opt::FnUnit::non_code(std::mem::take(&mut cur))
+            });
+        }
+        prev_ret = matches!(&item, Mcs51Item::Inst(Mcs51Inst::Ret | Mcs51Inst::Reti));
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
+        units.push(if has_code {
+            aun_ir::lir_opt::FnUnit::code(cur)
+        } else {
+            aun_ir::lir_opt::FnUnit::non_code(cur)
+        });
+    }
+    *items = aun_ir::lir_opt::run_parallel_fn_peephole("mcs51::peephole", units, |mut chunk| {
+        peephole_optimize_chunk(&mut chunk);
+        chunk
+    });
+}
+
+fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
     for _round in 0..4 {
         let before_len = items.len();
         let mut changed = false;

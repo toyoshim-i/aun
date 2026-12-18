@@ -236,6 +236,7 @@ struct Codegen<'a> {
     state_model: StateModel,
     asm: String,
     lbl_counter: u32,
+    lbl_scope: Option<u32>,
     reg: BlockRegState,
     /// Function-wide callee-saved register (`20..=28`) per promoted `LocalSlot` (#270).
     fn_slot_regs: HashMap<SlotId, u8>,
@@ -261,6 +262,7 @@ impl<'a> Codegen<'a> {
             state_model,
             asm: String::with_capacity(8192),
             lbl_counter: 0,
+            lbl_scope: None,
             reg: BlockRegState::default(),
             fn_slot_regs: HashMap::new(),
             fn_val_regs: HashMap::new(),
@@ -272,9 +274,13 @@ impl<'a> Codegen<'a> {
     fn fresh_lbl(&mut self, prefix: &str) -> String {
         let id = self.lbl_counter;
         self.lbl_counter += 1;
-        match self.dialect {
-            AsmDialect::Darwin => format!("L__aun_{prefix}_{id}"),
-            AsmDialect::Elf => format!(".L__aun_{prefix}_{id}"),
+        let pfx = match self.dialect {
+            AsmDialect::Darwin => "L__aun_",
+            AsmDialect::Elf => ".L__aun_",
+        };
+        match self.lbl_scope {
+            Some(fid) => format!("{pfx}{prefix}_f{fid}_{id}"),
+            None => format!("{pfx}{prefix}_{id}"),
         }
     }
 
@@ -455,12 +461,28 @@ impl<'a> Codegen<'a> {
             self.emit_export_wrapper(idx as u32)?;
         }
 
-        // Emit internal functions (all assume `x19` already holds state base).
-        for (idx, f) in self.program.functions.iter().enumerate() {
-            if f.is_test || f.blocks.is_empty() {
-                continue;
-            }
-            self.emit_internal_function(idx as u32)?;
+        // Emit internal functions in parallel (all assume `x19` already holds state base).
+        let fids: Vec<u32> = self
+            .program
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.is_test && !f.blocks.is_empty())
+            .map(|(idx, _)| idx as u32)
+            .collect();
+        let _t_cg =
+            aun_ir::timings::phase_detail("aarch64::codegen", || format!("{} fns", fids.len()));
+        let (prog, layout, dialect, sm) =
+            (self.program, self.layout, self.dialect, self.state_model);
+        let parts: Vec<Result<String, String>> =
+            aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
+                let mut local = Codegen::new(prog, layout, dialect, sm);
+                local.lbl_scope = Some(fid);
+                local.emit_internal_function(fid)?;
+                Ok(local.asm)
+            });
+        for part in parts {
+            self.asm.push_str(&part?);
         }
 
         // Emit `.rodata` for immutable ROM globals and (in Context mode) non-zero init templates.

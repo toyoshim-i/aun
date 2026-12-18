@@ -719,7 +719,7 @@ fn collect_expr_uses(
 /// indices (`i << 2`, `i << 1`) when available (#421).
 #[allow(clippy::too_many_arguments)]
 fn emit_vec_addr(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -775,7 +775,7 @@ fn emit_vec_addr(
 /// `StructNode::Loop`. Returns `Ok(true)` if emitted, `Ok(false)` to fall back to scalar codegen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_emit_simd_loop(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
@@ -1067,7 +1067,7 @@ pub(crate) fn try_emit_simd_loop(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_vec_expr(
-    ctx: &mut ModuleCtx<'_>,
+    ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
