@@ -896,37 +896,18 @@ pub(crate) fn is_arm_uncond_term(t: &str) -> bool {
 }
 
 /// Splits ARM assembly on `// fn ` markers and runs `opt_chunk` in parallel per function
-/// while preserving exact canonical order and bit-for-bit determinism across `--jobs`.
+/// via `aun_ir::lir_opt::run_parallel_text_peephole` while preserving exact canonical order,
+/// bit-for-bit determinism across `--jobs`, and per-stream `(lines, fns)` `--timings`.
 pub(crate) fn run_peephole_arm_parallel(
     asm: &str,
     opt_chunk: impl Fn(&str) -> String + Sync,
 ) -> String {
-    if aun_ir::parallel::jobs() <= 1 {
-        return opt_chunk(asm);
-    }
-    let mut chunks: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    let mut offset = 0usize;
-    for line in asm.split_inclusive('\n') {
-        if offset > start && line.trim_start().starts_with("// fn ") {
-            chunks.push(&asm[start..offset]);
-            start = offset;
-        }
-        offset += line.len();
-    }
-    if start < asm.len() {
-        chunks.push(&asm[start..]);
-    }
-    if chunks.len() <= 1 {
-        return opt_chunk(asm);
-    }
-    let parts = aun_ir::parallel::par_map_indexed(&chunks, |_, &chunk| opt_chunk(chunk));
-    let total_len: usize = parts.iter().map(String::len).sum();
-    let mut out = String::with_capacity(total_len);
-    for p in parts {
-        out.push_str(&p);
-    }
-    out
+    aun_ir::lir_opt::run_parallel_text_peephole(
+        "arm::peephole",
+        asm,
+        |line| line.trim_start().starts_with("// fn "),
+        opt_chunk,
+    )
 }
 
 /// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #725, #727).

@@ -152,6 +152,49 @@ where
     out
 }
 
+/// Splits an assembly text listing on function-boundary lines (matched by `is_fn_boundary`)
+/// and runs `opt_chunk` in parallel per function chunk, preserving canonical order,
+/// bit-for-bit determinism across `--jobs`, and accurate per-stream `(lines, fns)` `--timings`.
+pub fn run_parallel_text_peephole(
+    phase_name: &'static str,
+    asm: &str,
+    mut is_fn_boundary: impl FnMut(&str) -> bool,
+    opt_chunk: impl Fn(&str) -> String + Sync,
+) -> String {
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    let mut total_lines = 0usize;
+    let mut fn_count = 0usize;
+    for line in asm.split_inclusive('\n') {
+        total_lines += 1;
+        if is_fn_boundary(line) {
+            fn_count += 1;
+            if offset > start {
+                chunks.push(&asm[start..offset]);
+                start = offset;
+            }
+        }
+        offset += line.len();
+    }
+    if start < asm.len() {
+        chunks.push(&asm[start..]);
+    }
+    let _t = crate::timings::phase_detail(phase_name, || {
+        format!("{total_lines} lines, {fn_count} fns")
+    });
+    if chunks.len() <= 1 || crate::parallel::jobs() <= 1 {
+        return opt_chunk(asm);
+    }
+    let parts = crate::parallel::par_map_indexed(&chunks, |_, &chunk| opt_chunk(chunk));
+    let total_len: usize = parts.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total_len);
+    for p in parts {
+        out.push_str(&p);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

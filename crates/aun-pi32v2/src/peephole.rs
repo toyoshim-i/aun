@@ -16,6 +16,22 @@ use std::collections::{HashMap, HashSet};
 /// 5. Removes unconditional `goto .L` immediately followed by `.L:`.
 /// 6. Separates wide multiplies from loads after parallel packing.
 pub fn peephole_pi32v2(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
+    aun_ir::lir_opt::run_parallel_text_peephole(
+        "pi32v2::peephole",
+        asm,
+        |line| {
+            !line.starts_with('\t')
+                && !line.starts_with(' ')
+                && line
+                    .trim()
+                    .strip_suffix(':')
+                    .is_some_and(|lbl| !lbl.is_empty() && !lbl.starts_with('.'))
+        },
+        |chunk| peephole_pi32v2_chunk(chunk, fn_ssa_offs),
+    )
+}
+
+fn peephole_pi32v2_chunk(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>) -> String {
     let pass1 = peephole_forward_and_local(asm, fn_ssa_offs);
     let pass2 = peephole_dead_ssa_stores(&pass1, fn_ssa_offs);
     let pass2b = peephole_const_reg_tracking(&pass2);

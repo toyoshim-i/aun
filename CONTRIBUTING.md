@@ -26,7 +26,19 @@ Even when a performance or code-size issue is reported for a specific target ISA
 4. **Keep backend peepholes small and local.**
    - Prefer fixing the root cause in `aun-ir` or backend instruction selection over adding another assembly-text rewrite rule.
 
-## 2. Code Style & Pre-Commit Checks
+## 2. Scalability, Parallelism & Backend Guardrails
+
+Every backend must use the shared target-independent primitives in `aun-ir` so superlinear scans, monolithic peepholes, and redundant probe/emit synthesis cannot creep into any ISA:
+
+- **Per-function parallel peepholes & $O(1)$ label lookup (`aun_ir::lir_opt`)**:
+  - Run backend peephole pipelines per function via `aun_ir::lir_opt::run_parallel_fn_peephole` (typed LIR) or `aun_ir::lir_opt::run_parallel_text_peephole` (assembly text). These automatically guarantee canonical ordering, `--jobs` determinism, and accurate per-stream `(lines, fns)` `--timings`.
+  - Never linearly scan a multi-function stream to resolve branch/call targets (`lines.iter().position(...)`). Build an `aun_ir::lir_opt::LabelIndex` or `IndexedView` once in $O(N)$ for $O(1)$ lookups and called-target filtering.
+- **Two-stage overlay/multi-space synthesis (`aun_ir::blob_synth`)**:
+  - Keep address-independent LIR synthesis separate from address-dependent assembly (`origin` / resolved symbol tables), cache synthesized blobs in `aun_ir::blob_synth::BlobSynthCache`, and schedule HSM overlay waves via `aun_ir::blob_synth::partition_hsm_depth_waves`.
+- **Deterministic parallelism (`aun_ir::parallel`)**:
+  - Always use `aun_ir::parallel::{par_map_indexed, par_map_into, par_for_each_mut_vec}` so `--jobs 1` and `--jobs N` produce bit-for-bit identical outputs and nested workers never oversubscribe.
+
+## 3. Code Style & Pre-Commit Checks
 
 All commits must pass the repository's pre-commit checks:
 
@@ -35,6 +47,6 @@ All commits must pass the repository's pre-commit checks:
 - **Linting**: `cargo clippy --workspace --all-targets -- -D warnings` must pass with zero warnings.
 - **Tests**: Run unit and end-to-end tests for affected crates (and `aun-ir` whenever touching the middle-end pipeline).
 
-## 3. Architecture Reference
+## 4. Architecture Reference
 
 For an overview of the 5-layer compiler pipeline (`Frontend -> HIR/MIR -> Uchiguri Layout -> Backend -> Assembler/Linker`), see [docs/internals.md](docs/internals.md).
