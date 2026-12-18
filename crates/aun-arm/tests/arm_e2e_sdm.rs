@@ -1744,3 +1744,71 @@ fn arm_e2e_issue737_const_div_rem_granlund_montgomery() {
         out_size.asm_listing
     );
 }
+
+#[test]
+fn arm_e2e_issue741_const_udiv_preserves_cluster_pinned_base_reg() {
+    // Mirrors rp2350_midi::scaled_velocity (#741): two live indexed table pointers
+    // across an unsigned `/ 16129u32` (add_indicator=true -> umull + sub + add lsr #1).
+    // The shared-pointer cluster base in r2 must remain intact for the post-division load.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut CH_VOL:  [u8; 16] @ 0x20010000;
+        static mut CH_EXPR: [u8; 16] @ 0x20010010;
+        static mut VOICE_VEL:   [u8; 84] @ 0x20010100;
+        static mut VOICE_EXTRA: [u8; 84] @ 0x20010154;
+        volatile static mut IN_V: u32 @ 0x20010200;
+        volatile static mut IN_C: u32 @ 0x20010204;
+        volatile static mut OUT_Q: u32 @ 0x20010210;
+        volatile static mut OUT_E: u32 @ 0x20010214;
+
+        #[inline(never)]
+        fn scaled_velocity(v: u32, ch: u32) -> u32 {
+            let vel = VOICE_VEL[v] as u32;
+            let vol = CH_VOL[ch] as u32;
+            let expr = CH_EXPR[ch] as u32;
+            let prod = (vel * vol) * expr;
+            let q = prod / 16129u32;
+            let extra = VOICE_EXTRA[v] as u32;
+            OUT_E = extra;
+            q + extra
+        }
+
+        pub fn main() {
+            VOICE_VEL[3u32] = 127u8;
+            VOICE_EXTRA[3u32] = 42u8;
+            CH_VOL[5u32] = 100u8;
+            CH_EXPR[5u32] = 127u8;
+            OUT_Q = scaled_velocity(IN_V, IN_C);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #741");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #741");
+    assert!(
+        !out.asm_listing.contains("udiv "),
+        "issue #741: expected Granlund-Montgomery lowering for / 16129u32:\n{}",
+        out.asm_listing
+    );
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    vm.write32(0x2001_0200, 3);
+    vm.write32(0x2001_0204, 5);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "issue #741: VM must not crash with unmapped read, got {stop:?}:\n{}",
+        out.asm_listing
+    );
+    let expected_q = (127u32 * 100 * 127) / 16129; // = 100
+    assert_eq!(vm.read32(0x2001_0214), 42, "VOICE_EXTRA[3] must be 42");
+    assert_eq!(
+        vm.read32(0x2001_0210),
+        expected_q + 42,
+        "scaled_velocity result mismatch"
+    );
+}
