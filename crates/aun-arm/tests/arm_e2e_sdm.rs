@@ -1947,3 +1947,138 @@ fn arm_e2e_issue750_751_mut_self_reg_pinning_and_pow2_stride() {
     // Total = 251
     assert_eq!(vm.read32(0x2001_1000), 198 + 53, "OUT_SUM mismatch");
 }
+
+#[test]
+fn arm_e2e_issue753_spilled_mut_self_short_circuit_fallthrough_preserves_r1() {
+    // #753: When `&mut self` is spilled to `[r9, #off]` under high register pressure and read
+    // across short-circuit `||` fallthrough blocks, `cse_frame_loads` keeps the cached pointer
+    // in `r1` across fallthrough-only `__bb` labels. `is_reg_dead_after` must not treat
+    // conditional branches or `__bb` labels as killing `r0..r3`, or `elide_ping_pong_and_dead_movs`
+    // deletes `mov r1, r3` while the fallthrough block still executes `mov r3, r1` (null deref).
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        struct VoiceCtrl {
+            f0: u32,
+            f1: u32,
+            f2: u32,
+            f3: u32,
+            f4: u32,
+            f5: u32,
+            p_n: u32,
+            p_total: u32,
+            pg: i32,
+            pitch: u16,
+            prev_pitch: u16,
+            f10: u32,
+            f11: u32,
+            f12: u32,
+            f13: u32,
+            f14: u32,
+            pend_on: bool,
+            active: u8,
+            pad0: u8,
+            pad1: u8,
+        }
+
+        static mut VOICE_CTRL: [VoiceCtrl; 4] @ 0x20010000;
+        volatile static mut OUT_PORTA: u32 @ 0x20011000;
+        volatile static mut OUT_SUM: u32 @ 0x20011004;
+        volatile static mut IN0: u32 @ 0x20011008;
+
+        impl VoiceCtrl {
+            #[inline(never)]
+            fn update_portamento(&mut self, v: u8, pbase: u32) {
+                OUT_PORTA = OUT_PORTA +% (self.p_n +% self.p_total) +% pbase +% (v as u32);
+            }
+
+            #[inline(never)]
+            fn update_control(&mut self, v: u8, is_sfx: bool, pbase: u32) {
+                let mut a0: u32 = IN0;
+                let mut a1: u32 = IN0 +% 1u32;
+                let mut a2: u32 = IN0 +% 2u32;
+                let mut a3: u32 = IN0 +% 3u32;
+                let mut a4: u32 = IN0 +% 4u32;
+                let mut a5: u32 = IN0 +% 5u32;
+                let mut a6: u32 = IN0 +% 6u32;
+                let mut a7: u32 = IN0 +% 7u32;
+                let mut a8: u32 = IN0 +% 8u32;
+                for _i in 0u8..4u8 {
+                    a0 = a0 +% 1u32;
+                    a1 = a1 +% 2u32;
+                    a2 = a2 +% 3u32;
+                    a3 = a3 +% 4u32;
+                    a4 = a4 +% 5u32;
+                    a5 = a5 +% 6u32;
+                    a6 = a6 +% 7u32;
+                    a7 = a7 +% 8u32;
+                    a8 = a8 +% 9u32;
+                }
+                if self.active == 0u8 {
+                    OUT_SUM = a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7 +% a8;
+                    return;
+                }
+                if is_sfx {
+                    self.pg = self.pitch as i32;
+                    self.p_n = 0u32;
+                    self.p_total = 0u32;
+                } else if self.pitch != self.prev_pitch || self.pend_on || self.p_n < self.p_total {
+                    self.update_portamento(v, pbase);
+                }
+                for _j in 0u8..4u8 {
+                    a0 = a0 +% 1u32;
+                    a1 = a1 +% 2u32;
+                    a2 = a2 +% 3u32;
+                    a3 = a3 +% 4u32;
+                    a4 = a4 +% 5u32;
+                    a5 = a5 +% 6u32;
+                    a6 = a6 +% 7u32;
+                    a7 = a7 +% 8u32;
+                }
+                OUT_SUM = a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7 +% a8 +% (self.pg as u32);
+            }
+        }
+
+        pub fn main() {
+            OUT_PORTA = 0u32;
+            IN0 = 1u32;
+            // Voice 0: pitch == prev_pitch, pend_on == false, p_n < p_total -> falls through BOTH
+            // short-circuit branches into the 3rd arm (`self.p_n < self.p_total`).
+            VOICE_CTRL[0u8].active = 1u8;
+            VOICE_CTRL[0u8].pitch = 0x4500u16;
+            VOICE_CTRL[0u8].prev_pitch = 0x4500u16;
+            VOICE_CTRL[0u8].pend_on = false;
+            VOICE_CTRL[0u8].p_n = 2u32;
+            VOICE_CTRL[0u8].p_total = 5u32;
+
+            // Voice 1: all three conditions false -> falls through all 3 arms without calling.
+            VOICE_CTRL[1u8].active = 1u8;
+            VOICE_CTRL[1u8].pitch = 0x4500u16;
+            VOICE_CTRL[1u8].prev_pitch = 0x4500u16;
+            VOICE_CTRL[1u8].pend_on = false;
+            VOICE_CTRL[1u8].p_n = 5u32;
+            VOICE_CTRL[1u8].p_total = 5u32;
+
+            VOICE_CTRL[0u8].update_control(0u8, false, 100u32);
+            VOICE_CTRL[1u8].update_control(1u8, false, 100u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #753");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #753");
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "issue #753: VM crashed (likely null deref on spilled &mut self):\n{stop:?}\n{}",
+        out.asm_listing
+    );
+    // Voice 0 triggers update_portamento: 2 + 5 + 100 + 0 = 107; Voice 1 does not.
+    assert_eq!(vm.read32(0x2001_1000), 107, "OUT_PORTA mismatch");
+}

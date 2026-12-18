@@ -39,10 +39,10 @@ pub(crate) fn is_reg_dead_after(
     if reg == overwritten_reg {
         return true;
     }
-    let mut it_rem = 0usize;
-    let mut it_writes = 0usize;
-    let mut it_len = 0usize;
-    let mut it_full = false;
+    let ret_none = lines.first().is_some_and(|h| h.contains("[ret: none]"));
+    let dead_on_ret = matches!(reg, "r1" | "r2" | "r3" | "r12") || (ret_none && reg == "r0");
+    let is_scratch = matches!(reg, "r0" | "r1" | "r2" | "r3");
+    let (mut it_rem, mut it_writes, mut it_len, mut it_full) = (0usize, 0usize, 0usize, false);
     for line in lines.iter().skip(after_idx + 1) {
         let t = line.trim();
         if t.is_empty() || t.starts_with('@') || t.starts_with('.') {
@@ -80,38 +80,44 @@ pub(crate) fn is_reg_dead_after(
             continue;
         }
         if t.ends_with(':') {
-            if t.contains("__bb") && matches!(reg, "r0" | "r1" | "r2" | "r3") {
-                return true;
+            // `cse_frame_loads` (#723) can keep `r0..r3` live across fallthrough-only `__bb`
+            // labels; keep scanning the fallthrough block instead of assuming dead (#753).
+            if is_scratch && t.contains("__bb") {
+                continue;
             }
             return false;
         }
-        let (mn, rest) = match t.split_once(' ') {
-            Some((m, r)) => (m, r.trim()),
-            None => (t, ""),
-        };
+        let (mn, rest) = t.split_once(' ').map_or((t, ""), |(m, r)| (m, r.trim()));
         if mn == "pop" {
-            // `pop {..., reg, ...}` overwrites `reg`; if it also pops `pc`, caller-saved
-            // non-return registers (`r1`, `r2`, `r3`, `r12`) are dead on function return.
-            if mentions_reg(rest, reg) {
-                return true;
-            }
-            if mentions_reg(rest, "pc") && matches!(reg, "r1" | "r2" | "r3" | "r12") {
-                return true;
-            }
-            return false;
+            return mentions_reg(rest, reg) || (mentions_reg(rest, "pc") && dead_on_ret);
         }
         if mn == "bx" && rest.trim() == "lr" {
-            return matches!(reg, "r1" | "r2" | "r3" | "r12");
+            return dead_on_ret;
         }
-        // In `aun-arm`, `r0..r3` are strictly intra-block temporaries (flushed before every
-        // branch; cross-block regalloc only uses `r4..r8, r10..r12`). Thus `r0..r3` are
-        // guaranteed dead upon branching to any internal `__bb` label (#300, #301).
+        // Taken `__bb` targets clear `cse_frame_loads`, so `r0..r3` are dead on `b __bb...` (#300).
+        // Conditional `__bb` branches also fall through where `r0..r3` may stay live (#753).
+        if mn == "b" {
+            return is_scratch && rest.contains("__bb");
+        }
         if matches!(
             mn,
-            "b" | "beq" | "bne" | "blt" | "bge" | "ble" | "bgt" | "blo" | "bhs" | "bls" | "bhi"
+            "beq"
+                | "bne"
+                | "blt"
+                | "bge"
+                | "ble"
+                | "bgt"
+                | "blo"
+                | "bhs"
+                | "bls"
+                | "bhi"
+                | "bmi"
+                | "bpl"
+                | "bcc"
+                | "bcs"
         ) {
-            if rest.contains("__bb") && matches!(reg, "r0" | "r1" | "r2" | "r3") {
-                return true;
+            if is_scratch && rest.contains("__bb") {
+                continue;
             }
             return false;
         }
