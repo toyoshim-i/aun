@@ -872,3 +872,64 @@ unsafe_interleave:
         "issue #727 soundness: must NOT fuse when intervening insn reads rd and writes rn:\n{out_unsafe}"
     );
 }
+
+#[test]
+fn issue725_narrows_dead_flag_low_reg_ops_and_assembles_16bit_thumb() {
+    let asm = "\
+// fn hot_loop [r9_vals: 0..0]
+hot_loop:
+    lsl r3, r5, #1
+    add r7, r0, r3
+    cmp r6, #25
+    bcs hot_loop__end
+    add r5, r5, #5
+    ldr r2, [r4, #0]
+    strh r2, [r7, #0]
+    add r4, r4, #4
+    cmp r6, #25
+    bcc hot_loop
+hot_loop__end:
+    bx lr
+";
+    let narrowed = crate::peephole_post::narrow_dead_flag_thumb_ops(asm);
+    assert!(
+        narrowed.contains("lsls r3, r5, #1")
+            && narrowed.contains("adds r7, r0, r3")
+            && narrowed.contains("adds r5, r5, #5")
+            && narrowed.contains("adds r4, r4, #4"),
+        "issue #725: expected dead-flag low-reg ALU/shift ops narrowed:\n{narrowed}"
+    );
+
+    // Every single one of those 11 instructions should assemble to 16-bit Thumb (22 bytes total)!
+    let assembled = crate::asm::assemble_arm(&narrowed, 0x1000_0000, 0x1000_FFFF, None, None)
+        .expect("assemble narrowed Thumb-16");
+    assert_eq!(
+        assembled.bin.len(),
+        22,
+        "issue #725: all 11 instructions should encode as 16-bit Thumb (22 B), got {} B",
+        assembled.bin.len()
+    );
+
+    // Soundness: MUST NOT narrow `add` between `cmp` and `bcs`, or inside an `it` block!
+    let live_flags = "\
+// fn live_flags [r9_vals: 0..0]
+live_flags:
+    cmp r0, r1
+    add r2, r3, #1
+    bcs live_flags__done
+    cmp r0, #0
+    it ge
+    addge r2, r2, #1
+live_flags__done:
+    bx lr
+";
+    let out_live = crate::peephole_post::narrow_dead_flag_thumb_ops(live_flags);
+    assert!(
+        out_live.contains("add r2, r3, #1") && !out_live.contains("adds r2, r3, #1"),
+        "issue #725 soundness: must NOT narrow add while flags are live:\n{out_live}"
+    );
+    assert!(
+        out_live.contains("addge r2, r2, #1"),
+        "issue #725 soundness: must NOT narrow inside IT block:\n{out_live}"
+    );
+}

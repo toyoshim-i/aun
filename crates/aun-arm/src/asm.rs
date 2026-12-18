@@ -373,8 +373,10 @@ fn encode_inst(
     pc: u32,
     syms: &HashMap<String, u32>,
     pass2: bool,
+    narrow_branch: bool,
 ) -> Result<Vec<u8>, String> {
     let up = mnem.to_ascii_uppercase();
+    let force_wide = up.ends_with(".W");
     let base = up.strip_suffix(".W").unwrap_or(&up);
     let mut out = Vec::with_capacity(4);
     let o0 = ops.first().map(String::as_str).unwrap_or("");
@@ -499,10 +501,15 @@ fn encode_inst(
                 (imm3 << 12) | (rd << 8) | imm8,
             );
         }
-        "MVN" => {
-            let rd = parse_reg(o0).ok_or_else(|| format!("MVN expects Rd, got `{o0}`"))?;
-            let rm = parse_reg(o1).ok_or_else(|| format!("MVN expects Rm, got `{o1}`"))?;
-            emit_t32(&mut out, 0xEA6F, (rd << 8) | rm);
+        "MVN" | "MVNS" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rm = parse_reg(o1).ok_or_else(|| format!("{base} expects Rm, got `{o1}`"))?;
+            if base == "MVNS" && !force_wide && rd < 8 && rm < 8 {
+                emit_hw(&mut out, 0x43C0 | (rm << 3) | rd);
+            } else {
+                let hw1 = if base == "MVNS" { 0xEA7F } else { 0xEA6F };
+                emit_t32(&mut out, hw1, (rd << 8) | rm);
+            }
         }
         "RSB" | "RSBS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
@@ -585,30 +592,90 @@ fn encode_inst(
                 } | rn;
                 emit_t32(&mut out, hw1, (rt << 12) | 0x0B00 | (step as u16 & 0xFF));
             } else if let Some((rn, rm, shift)) = try_parse_reg_mem_operand(o1, pc, syms)? {
-                let hw1 = match base {
-                    "LDR" => 0xF850,
-                    "LDRH" => 0xF830,
-                    "LDRB" => 0xF810,
-                    "LDRSH" => 0xF930,
-                    "LDRSB" => 0xF910,
-                    "STR" => 0xF840,
-                    "STRH" => 0xF820,
-                    _ => 0xF800,
-                } | rn;
-                emit_t32(&mut out, hw1, (rt << 12) | ((shift & 3) << 4) | rm);
+                if !force_wide && shift == 0 && rt < 8 && rn < 8 && rm < 8 {
+                    let op16 = match base {
+                        "STR" => 0x5000,
+                        "STRH" => 0x5200,
+                        "STRB" => 0x5400,
+                        "LDRSB" => 0x5600,
+                        "LDR" => 0x5800,
+                        "LDRH" => 0x5A00,
+                        "LDRB" => 0x5C00,
+                        _ => 0x5E00, // LDRSH
+                    };
+                    emit_hw(&mut out, op16 | (rm << 6) | (rn << 3) | rt);
+                } else {
+                    let hw1 = match base {
+                        "LDR" => 0xF850,
+                        "LDRH" => 0xF830,
+                        "LDRB" => 0xF810,
+                        "LDRSH" => 0xF930,
+                        "LDRSB" => 0xF910,
+                        "STR" => 0xF840,
+                        "STRH" => 0xF820,
+                        _ => 0xF800,
+                    } | rn;
+                    emit_t32(&mut out, hw1, (rt << 12) | ((shift & 3) << 4) | rm);
+                }
             } else {
                 let (rn, imm12) = parse_mem_operand(o1, pc, syms)?;
-                let hw1 = match base {
-                    "LDR" => 0xF8D0,
-                    "LDRH" => 0xF8B0,
-                    "LDRB" => 0xF890,
-                    "LDRSH" => 0xF9B0,
-                    "LDRSB" => 0xF990,
-                    "STR" => 0xF8C0,
-                    "STRH" => 0xF8A0,
-                    _ => 0xF880,
-                } | rn;
-                emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
+                let mut emitted16 = false;
+                if !force_wide && rt < 8 {
+                    if rn < 8 {
+                        match base {
+                            "LDR" if imm12 % 4 == 0 && imm12 <= 124 => {
+                                emit_hw(&mut out, 0x6800 | ((imm12 / 4) << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            "STR" if imm12 % 4 == 0 && imm12 <= 124 => {
+                                emit_hw(&mut out, 0x6000 | ((imm12 / 4) << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            "LDRB" if imm12 <= 31 => {
+                                emit_hw(&mut out, 0x7800 | (imm12 << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            "STRB" if imm12 <= 31 => {
+                                emit_hw(&mut out, 0x7000 | (imm12 << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            "LDRH" if imm12 % 2 == 0 && imm12 <= 62 => {
+                                emit_hw(&mut out, 0x8800 | ((imm12 / 2) << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            "STRH" if imm12 % 2 == 0 && imm12 <= 62 => {
+                                emit_hw(&mut out, 0x8000 | ((imm12 / 2) << 6) | (rn << 3) | rt);
+                                emitted16 = true;
+                            }
+                            _ => {}
+                        }
+                    } else if rn == 13 && imm12 % 4 == 0 && imm12 <= 1020 {
+                        match base {
+                            "LDR" => {
+                                emit_hw(&mut out, 0x9800 | (rt << 8) | (imm12 / 4));
+                                emitted16 = true;
+                            }
+                            "STR" => {
+                                emit_hw(&mut out, 0x9000 | (rt << 8) | (imm12 / 4));
+                                emitted16 = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !emitted16 {
+                    let hw1 = match base {
+                        "LDR" => 0xF8D0,
+                        "LDRH" => 0xF8B0,
+                        "LDRB" => 0xF890,
+                        "LDRSH" => 0xF9B0,
+                        "LDRSB" => 0xF990,
+                        "STR" => 0xF8C0,
+                        "STRH" => 0xF8A0,
+                        _ => 0xF880,
+                    } | rn;
+                    emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
+                }
             }
         }
         "ADD" | "ADDS" | "ADC" | "ADCS" | "SUB" | "SUBS" => {
@@ -616,6 +683,36 @@ fn encode_inst(
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
                 let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
+                if !force_wide && stype == 0 && sh == 0 {
+                    if base == "ADDS" && rd < 8 && rn < 8 && rm < 8 {
+                        emit_hw(&mut out, 0x1800 | (rm << 6) | (rn << 3) | rd);
+                        return Ok(out);
+                    }
+                    if base == "SUBS" && rd < 8 && rn < 8 && rm < 8 {
+                        emit_hw(&mut out, 0x1A00 | (rm << 6) | (rn << 3) | rd);
+                        return Ok(out);
+                    }
+                    if base == "ADD" && rd != 15 && rn != 15 && rm != 15 {
+                        if rd == rn && !(rd == 13 && rm == 13) {
+                            emit_hw(&mut out, 0x4400 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
+                            return Ok(out);
+                        }
+                        if rd == rm && !(rd == 13 && rn == 13) {
+                            emit_hw(&mut out, 0x4400 | ((rd & 8) << 4) | (rn << 3) | (rd & 7));
+                            return Ok(out);
+                        }
+                    }
+                    if base == "ADCS" && rd < 8 && rn < 8 && rm < 8 {
+                        if rd == rn {
+                            emit_hw(&mut out, 0x4140 | (rm << 3) | rd);
+                            return Ok(out);
+                        }
+                        if rd == rm {
+                            emit_hw(&mut out, 0x4140 | (rn << 3) | rd);
+                            return Ok(out);
+                        }
+                    }
+                }
                 let hw1 = match base {
                     "ADD" => 0xEB00,
                     "ADDS" => 0xEB10,
@@ -628,6 +725,18 @@ fn encode_inst(
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
+                if !force_wide && matches!(base, "ADDS" | "SUBS") && rd < 8 && rn < 8 {
+                    if (0..=7).contains(&v) {
+                        let op = if base == "ADDS" { 0x1C00 } else { 0x1E00 };
+                        emit_hw(&mut out, op | ((v as u16) << 6) | (rn << 3) | rd);
+                        return Ok(out);
+                    }
+                    if rd == rn && (0..=255).contains(&v) {
+                        let op = if base == "ADDS" { 0x3000 } else { 0x3800 };
+                        emit_hw(&mut out, op | (rd << 8) | (v as u16));
+                        return Ok(out);
+                    }
+                }
                 if matches!(base, "ADDS" | "ADC" | "ADCS" | "SUBS") {
                     let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
                         format!("{base} immediate {v} is not a valid Thumb-2 modified immediate")
@@ -660,15 +769,37 @@ fn encode_inst(
                 }
             }
         }
-        "AND" | "ORR" | "EOR" => {
+        "AND" | "ANDS" | "ORR" | "ORRS" | "EOR" | "EORS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let set_flags = matches!(base, "ANDS" | "ORRS" | "EORS");
             if let Some(rm) = parse_reg(o2) {
                 let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
+                if set_flags && !force_wide && stype == 0 && sh == 0 && rd < 8 && rn < 8 && rm < 8 {
+                    let other = if rd == rn {
+                        Some(rm)
+                    } else if rd == rm {
+                        Some(rn)
+                    } else {
+                        None
+                    };
+                    if let Some(op_r) = other {
+                        let op16 = match base {
+                            "ANDS" => 0x4000,
+                            "EORS" => 0x4040,
+                            _ => 0x4300,
+                        };
+                        emit_hw(&mut out, op16 | (op_r << 3) | rd);
+                        return Ok(out);
+                    }
+                }
                 let hw1 = match base {
                     "AND" => 0xEA00,
+                    "ANDS" => 0xEA10,
                     "ORR" => 0xEA40,
-                    _ => 0xEA80,
+                    "ORRS" => 0xEA50,
+                    "EOR" => 0xEA80,
+                    _ => 0xEA90,
                 } | rn;
                 emit_t32(&mut out, hw1, encode_dp_shifted_hw2(rd, rm, stype, sh));
             } else {
@@ -679,45 +810,88 @@ fn encode_inst(
                 })?;
                 let hw1 = match base {
                     "AND" => 0xF000,
+                    "ANDS" => 0xF010,
                     "ORR" => 0xF040,
-                    _ => 0xF080,
+                    "ORRS" => 0xF050,
+                    "EOR" => 0xF080,
+                    _ => 0xF090,
                 };
                 emit_mod_imm_dp(&mut out, hw1, rn, rd, imm12);
             }
         }
-        "LSL" | "LSR" | "ASR" => {
+        "LSL" | "LSLS" | "LSR" | "LSRS" | "ASR" | "ASRS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let set_flags = matches!(base, "LSLS" | "LSRS" | "ASRS");
             if let Some(rm) = parse_reg(o2) {
-                let hw1 = match base {
-                    "LSL" => 0xFA00,
-                    "LSR" => 0xFA20,
-                    _ => 0xFA40,
-                } | rn;
-                emit_t32(&mut out, hw1, 0xF000 | (rd << 8) | rm);
+                if set_flags && !force_wide && rd < 8 && rn == rd && rm < 8 {
+                    let op16 = match base {
+                        "LSLS" => 0x4080,
+                        "LSRS" => 0x40C0,
+                        _ => 0x4100,
+                    };
+                    emit_hw(&mut out, op16 | (rm << 3) | rd);
+                } else {
+                    let hw1 = match base {
+                        "LSL" => 0xFA00,
+                        "LSLS" => 0xFA10,
+                        "LSR" => 0xFA20,
+                        "LSRS" => 0xFA30,
+                        "ASR" => 0xFA40,
+                        _ => 0xFA50,
+                    } | rn;
+                    emit_t32(&mut out, hw1, 0xF000 | (rd << 8) | rm);
+                }
             } else {
-                let sh = eval_expr_opt(o2, pc, syms)
-                    .ok_or_else(|| format!("cannot resolve {base} shift `{o2}`"))?
-                    as u16
-                    & 0x1F;
+                let sh_raw = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} shift `{o2}`"))?;
+                let sh = (sh_raw as u16) & 0x1F;
+                if set_flags && !force_wide && rd < 8 && rn < 8 {
+                    match base {
+                        "LSLS" if (1..=31).contains(&sh_raw) => {
+                            emit_hw(&mut out, (sh << 6) | (rn << 3) | rd);
+                            return Ok(out);
+                        }
+                        "LSRS" if (1..=32).contains(&sh_raw) => {
+                            emit_hw(&mut out, 0x0800 | (sh << 6) | (rn << 3) | rd);
+                            return Ok(out);
+                        }
+                        "ASRS" if (1..=32).contains(&sh_raw) => {
+                            emit_hw(&mut out, 0x1000 | (sh << 6) | (rn << 3) | rd);
+                            return Ok(out);
+                        }
+                        _ => {}
+                    }
+                }
                 let stype = match base {
-                    "LSL" => 0x0000,
-                    "LSR" => 0x0010,
+                    "LSL" | "LSLS" => 0x0000,
+                    "LSR" | "LSRS" => 0x0010,
                     _ => 0x0020,
                 };
                 let imm3 = (sh >> 2) & 0x7;
                 let imm2 = sh & 0x3;
+                let hw1 = if set_flags { 0xEA5F } else { 0xEA4F };
                 emit_t32(
                     &mut out,
-                    0xEA4F,
+                    hw1,
                     (imm3 << 12) | (rd << 8) | (imm2 << 6) | stype | rn,
                 );
             }
         }
-        "MUL" => {
-            let rd = parse_reg(o0).ok_or_else(|| format!("MUL expects Rd, got `{o0}`"))?;
-            let rn = parse_reg(o1).ok_or_else(|| format!("MUL expects Rn, got `{o1}`"))?;
-            let rm = parse_reg(o2).ok_or_else(|| format!("MUL expects Rm, got `{o2}`"))?;
+        "MUL" | "MULS" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            if base == "MULS" && !force_wide && rd < 8 && rn < 8 && rm < 8 {
+                if rd == rn {
+                    emit_hw(&mut out, 0x4340 | (rm << 3) | rd);
+                    return Ok(out);
+                }
+                if rd == rm {
+                    emit_hw(&mut out, 0x4340 | (rn << 3) | rd);
+                    return Ok(out);
+                }
+            }
             emit_t32(&mut out, 0xFB00 | rn, 0xF000 | (rd << 8) | rm);
         }
         "MLS" => {
@@ -861,11 +1035,15 @@ fn encode_inst(
             let rn = parse_reg(o0).ok_or_else(|| format!("TST expects Rn, got `{o0}`"))?;
             if let Some(rm) = parse_reg(o1) {
                 let (stype, sh) = parse_dp_shift(o2, pc, syms)?;
-                emit_t32(
-                    &mut out,
-                    0xEA10 | rn,
-                    encode_dp_shifted_hw2(15, rm, stype, sh),
-                );
+                if !force_wide && stype == 0 && sh == 0 && rn < 8 && rm < 8 {
+                    emit_hw(&mut out, 0x4200 | (rm << 3) | rn);
+                } else {
+                    emit_t32(
+                        &mut out,
+                        0xEA10 | rn,
+                        encode_dp_shifted_hw2(15, rm, stype, sh),
+                    );
+                }
             } else {
                 let v = eval_expr_opt(o1, pc, syms)
                     .ok_or_else(|| format!("cannot resolve TST imm `{o1}`"))?;
@@ -901,18 +1079,43 @@ fn encode_inst(
         "CMP" => {
             let rn = parse_reg(o0).ok_or_else(|| format!("CMP expects Rn, got `{o0}`"))?;
             if let Some(rm) = parse_reg(o1) {
-                emit_t32(&mut out, 0xEBB0 | rn, 0x0F00 | rm);
+                if !force_wide && rn < 8 && rm < 8 {
+                    emit_hw(&mut out, 0x4280 | (rm << 3) | rn);
+                } else if !force_wide && rn != 15 && rm != 15 {
+                    emit_hw(&mut out, 0x4500 | ((rn & 8) << 4) | (rm << 3) | (rn & 7));
+                } else {
+                    emit_t32(&mut out, 0xEBB0 | rn, 0x0F00 | rm);
+                }
             } else {
                 let v = eval_expr_opt(o1, pc, syms)
                     .ok_or_else(|| format!("cannot resolve CMP imm `{o1}`"))?;
-                let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
-                    format!("CMP immediate {v} is not a valid Thumb-2 modified immediate")
-                })?;
-                emit_mod_imm_dp(&mut out, 0xF1B0, rn, 15, imm12);
+                if !force_wide && rn < 8 && (0..=255).contains(&v) {
+                    emit_hw(&mut out, 0x2800 | (rn << 8) | (v as u16));
+                } else {
+                    let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                        format!("CMP immediate {v} is not a valid Thumb-2 modified immediate")
+                    })?;
+                    emit_mod_imm_dp(&mut out, 0xF1B0, rn, 15, imm12);
+                }
             }
         }
         "B" | "BL" => {
             let is_bl = base == "BL";
+            if !is_bl && narrow_branch && !force_wide {
+                let disp = if pass2 {
+                    let target = eval_expr_opt(o0, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
+                    let d = target - (pc as i64 + 4);
+                    if (d & 1) != 0 || !(-2048..=2046).contains(&d) {
+                        return Err(format!("B.N target `{o0}` out of 11-bit range (disp={d})"));
+                    }
+                    d as i32 as u32
+                } else {
+                    0
+                };
+                emit_hw(&mut out, 0xE000 | (((disp >> 1) & 0x7FF) as u16));
+                return Ok(out);
+            }
             let disp = if pass2 {
                 let target = eval_expr_opt(o0, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
@@ -960,6 +1163,26 @@ fn encode_inst(
             if let Some(cc_str) = base.strip_prefix('B')
                 && let Some(cond) = cond_code(cc_str)
             {
+                if narrow_branch && !force_wide {
+                    let disp = if pass2 {
+                        let target = eval_expr_opt(o0, pc, syms)
+                            .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
+                        let d = target - (pc as i64 + 4);
+                        if (d & 1) != 0 || !(-256..=254).contains(&d) {
+                            return Err(format!(
+                                "{base}.N target `{o0}` out of 8-bit range (disp={d})"
+                            ));
+                        }
+                        d as i32 as u32
+                    } else {
+                        0
+                    };
+                    emit_hw(
+                        &mut out,
+                        0xD000 | (cond << 8) | (((disp >> 1) & 0xFF) as u16),
+                    );
+                    return Ok(out);
+                }
                 let disp = if pass2 {
                     let target = eval_expr_opt(o0, pc, syms)
                         .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
@@ -1050,14 +1273,21 @@ pub fn assemble_arm_with_sram_limits(
     uf2_cfg: Option<aun_link::Uf2Config>,
 ) -> Result<ArmAssembled, String> {
     let mut syms: HashMap<String, u32> = HashMap::new();
+    let mut narrow_branches: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut segments: Vec<Segment> = Vec::new();
     let mut sram_code_bytes = 0u32;
 
-    for pass in 0..2 {
-        let pass2 = pass == 1;
+    // Layout & 16-bit branch relaxation loop (#725), followed by a final emission pass.
+    let mut pass2 = false;
+    for iter in 0..8 {
         if pass2 {
             segments.clear();
         }
+        let mut next_syms: HashMap<String, u32> = if pass2 {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(syms.len())
+        };
         let mut pc = xip_origin;
         let mut cur_vma = xip_origin;
         let mut cur_lma = xip_origin;
@@ -1069,6 +1299,7 @@ pub fn assemble_arm_with_sram_limits(
         let mut primary_sram_bytes = 0u32;
         let mut extra_sram_bytes = 0u32;
         let mut saved_xip_lma: Option<u32> = None;
+        let mut it_rem = 0usize;
 
         let flush_seg = |segments: &mut Vec<Segment>,
                          name: &str,
@@ -1101,8 +1332,9 @@ pub fn assemble_arm_with_sram_limits(
                     && !maybe_lbl.starts_with('.')
                 {
                     if !pass2 {
-                        syms.insert(maybe_lbl.to_string(), pc);
+                        next_syms.insert(maybe_lbl.to_string(), pc);
                     }
+                    it_rem = 0;
                     line[colon + 1..].trim()
                 } else {
                     line
@@ -1156,7 +1388,12 @@ pub fn assemble_arm_with_sram_limits(
                         pass2,
                     );
                     let (name, sram_vma, sec_name) = if head_lo == ".sram_overlay" {
-                        if peak == 0 || !syms.contains_key("__aun_sram_code_vma") {
+                        let has_sram = if pass2 {
+                            syms.contains_key("__aun_sram_code_vma")
+                        } else {
+                            next_syms.contains_key("__aun_sram_code_vma")
+                        };
+                        if peak == 0 || !has_sram {
                             return Err(".sram_overlay must follow resident SRAM code".into());
                         }
                         let (mid, name) = tail.split_once(' ').ok_or("invalid .sram_overlay")?;
@@ -1178,8 +1415,8 @@ pub fn assemble_arm_with_sram_limits(
                         )
                     };
                     if !pass2 {
-                        syms.insert(format!("{name}_lma"), lma_start);
-                        syms.insert(format!("{name}_vma"), sram_vma);
+                        next_syms.insert(format!("{name}_lma"), lma_start);
+                        next_syms.insert(format!("{name}_vma"), sram_vma);
                     }
                     saved_xip_lma = Some(lma_start);
                     pc = sram_vma;
@@ -1208,7 +1445,8 @@ pub fn assemble_arm_with_sram_limits(
                     };
                     if is_primary_sram || is_overlay {
                         peak = peak.max(pc);
-                        let base = *syms
+                        let base_map = if pass2 { &syms } else { &next_syms };
+                        let base = *base_map
                             .get("__aun_sram_code_vma")
                             .ok_or("missing ARM SRAM base")?;
                         primary_sram_bytes = peak - base;
@@ -1216,17 +1454,17 @@ pub fn assemble_arm_with_sram_limits(
                             return Err("ARM overlay offset or size exceeds LoadOp u16".into());
                         }
                         if !pass2 {
-                            syms.insert(format!("{name}_end"), pc);
-                            syms.insert(format!("{name}_size"), sz);
+                            next_syms.insert(format!("{name}_end"), pc);
+                            next_syms.insert(format!("{name}_size"), sz);
                             if is_overlay {
-                                syms.insert(format!("{name}_offset"), cur_vma - base);
+                                next_syms.insert(format!("{name}_offset"), cur_vma - base);
                             }
                         }
                     } else {
                         extra_sram_bytes = extra_sram_bytes.saturating_add(sz);
                         if !pass2 {
-                            syms.insert(format!("{name}_end"), pc);
-                            syms.insert(format!("{name}_size"), sz);
+                            next_syms.insert(format!("{name}_end"), pc);
+                            next_syms.insert(format!("{name}_size"), sz);
                         }
                     }
                     sram_code_bytes = primary_sram_bytes.saturating_add(extra_sram_bytes);
@@ -1312,8 +1550,50 @@ pub fn assemble_arm_with_sram_limits(
                 }
                 _ => {
                     let ops = split_operands(tail);
-                    let encoded = encode_inst(head, &ops, pc, &syms, pass2)
-                        .map_err(|e| format!("line {}: {e}", lineno + 1))?;
+                    let in_it = it_rem > 0;
+                    if in_it {
+                        it_rem -= 1;
+                    } else if head_lo.starts_with("it")
+                        && head_lo.len() <= 4
+                        && head_lo[1..].bytes().all(|b| b == b't' || b == b'e')
+                    {
+                        it_rem = head_lo.len() - 1;
+                    }
+                    if !pass2 && iter > 0 && !in_it && !head_lo.ends_with(".w") {
+                        let up = head_lo.to_ascii_uppercase();
+                        if up == "B" {
+                            if let Some(target) =
+                                ops.first().and_then(|o| eval_expr_opt(o, pc, &syms))
+                            {
+                                let d = target - (pc as i64 + 4);
+                                if (d & 1) == 0 && (-2044..=2042).contains(&d) {
+                                    narrow_branches.insert(lineno);
+                                } else if !(-2048..=2046).contains(&d) {
+                                    narrow_branches.remove(&lineno);
+                                }
+                            }
+                        } else if let Some(cc_str) = up.strip_prefix('B')
+                            && cond_code(cc_str).is_some()
+                            && let Some(target) =
+                                ops.first().and_then(|o| eval_expr_opt(o, pc, &syms))
+                        {
+                            let d = target - (pc as i64 + 4);
+                            if (d & 1) == 0 && (-252..=250).contains(&d) {
+                                narrow_branches.insert(lineno);
+                            } else if !(-256..=254).contains(&d) {
+                                narrow_branches.remove(&lineno);
+                            }
+                        }
+                    }
+                    let encoded = encode_inst(
+                        head,
+                        &ops,
+                        pc,
+                        &syms,
+                        pass2,
+                        narrow_branches.contains(&lineno),
+                    )
+                    .map_err(|e| format!("line {}: {e}", lineno + 1))?;
                     pc += encoded.len() as u32;
                     if pass2 {
                         cur_bytes.extend_from_slice(&encoded);
@@ -1329,6 +1609,14 @@ pub fn assemble_arm_with_sram_limits(
             &mut cur_bytes,
             pass2,
         );
+        if pass2 {
+            break;
+        }
+        let converged = iter > 0 && next_syms == syms;
+        syms = next_syms;
+        if converged || iter == 6 {
+            pass2 = true;
+        }
     }
 
     let mut sections = Vec::with_capacity(segments.len());

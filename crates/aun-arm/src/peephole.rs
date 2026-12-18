@@ -2302,7 +2302,9 @@ __f__bb12:\n\
             "issue #302: expected zero mov ping-pong:\n{opt}"
         );
         assert!(
-            (opt.contains("add r3, r3, #1") || opt.contains("lsr r0, r0, #13"))
+            (opt.contains("add r3, r3, #1")
+                || opt.contains("lsr r0, r0, #13")
+                || opt.contains("lsrs r0, r0, #13"))
                 && opt.contains("ldrb r3, [r1, r3]")
                 && !opt.contains("mov r0, r3")
                 && !opt.contains("mov r3, r0"),

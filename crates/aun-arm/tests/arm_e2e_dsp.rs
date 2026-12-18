@@ -1227,7 +1227,9 @@ fn rp2350_e2e_issue614_const_unsigned_fixed_div_udiv() {
     );
     let m1 = fn_body("div_q20_const128");
     assert!(
-        m1.contains("lsl ") && !m1.contains("udiv ") && !m1.contains("__aun_div_fixed_u32"),
+        (m1.contains("lsl ") || m1.contains("lsls "))
+            && !m1.contains("udiv ")
+            && !m1.contains("__aun_div_fixed_u32"),
         "issue #614: expected single lsl for power-of-two divisor:\n{m1}"
     );
 
@@ -2148,7 +2150,7 @@ fn arm_e2e_issue629_and_630_sdm_5way_no_redundant_store_or_counter_mov() {
     assert!(
         fn_asm.lines().any(|l| {
             let t = l.trim();
-            if let Some(rest) = t.strip_prefix("add ") {
+            if let Some(rest) = t.strip_prefix("add ").or_else(|| t.strip_prefix("adds ")) {
                 let p: Vec<&str> = rest.split(',').map(str::trim).collect();
                 p.len() == 3 && p[0] == p[1] && p[2] == "#5"
             } else {

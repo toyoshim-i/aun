@@ -895,17 +895,255 @@ pub(crate) fn is_arm_uncond_term(t: &str) -> bool {
         || t.starts_with("tbh ")
 }
 
-/// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #727).
+/// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #725, #727).
 pub(crate) fn schedule_and_post_cleanup(asm: &str) -> String {
     let scheduled = crate::schedule::schedule_cortex_m33_loops(asm);
     let fused = crate::peephole_dsp::dual_mul::fuse(&scheduled);
     let fused = fuse_interleaved_smul_add(&fused);
     let cse = crate::peephole_dsp::cse_frame_loads(&fused);
-    if cse != fused {
+    let cleaned = if cse != fused {
         crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse)
     } else {
         cse
+    };
+    narrow_dead_flag_thumb_ops(&cleaned)
+}
+
+/// Narrows eligible low-register 32-bit Thumb-2 ALU/shift/mov instructions to flag-setting
+/// 16-bit Thumb forms (`adds`, `subs`, `lsls`, `lsrs`, `asrs`, `ands`, `orrs`, `eors`, `mvns`,
+/// `muls`, `movs`) when NZCV flags are provably dead and the instruction is outside `IT` blocks
+/// and inline asm (#725).
+pub(crate) fn narrow_dead_flag_thumb_ops(asm: &str) -> String {
+    fn low_reg(tok: &str) -> Option<u8> {
+        match tok.trim() {
+            "r0" => Some(0),
+            "r1" => Some(1),
+            "r2" => Some(2),
+            "r3" => Some(3),
+            "r4" => Some(4),
+            "r5" => Some(5),
+            "r6" => Some(6),
+            "r7" => Some(7),
+            _ => None,
+        }
     }
+
+    fn parse_imm(tok: &str) -> Option<i64> {
+        let s = tok.trim().strip_prefix('#')?;
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            i64::from_str_radix(hex, 16).ok()
+        } else {
+            s.parse::<i64>().ok()
+        }
+    }
+
+    let mut lines: Vec<String> = asm.lines().map(String::from).collect();
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
+    let n = lines.len();
+
+    // Forward pass: mark lines inside `IT` blocks (16-bit flag-setting ALU is illegal in IT).
+    let mut in_it = vec![false; n];
+    let mut it_rem = 0usize;
+    for i in 0..n {
+        if in_asm[i] {
+            it_rem = 0;
+            continue;
+        }
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with(';') {
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            it_rem = 0;
+            continue;
+        }
+        if it_rem > 0 {
+            in_it[i] = true;
+            it_rem -= 1;
+            continue;
+        }
+        if let Some(mn) = t.split_whitespace().next()
+            && mn.starts_with("it")
+            && mn.len() <= 4
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            in_it[i] = true;
+            it_rem = mn.len() - 1;
+        }
+    }
+
+    // Backward per-BB dead-flag liveness scan.
+    let mut flags_live = true;
+    for i in (0..n).rev() {
+        if in_asm[i] {
+            flags_live = true;
+            continue;
+        }
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with(';') {
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            flags_live = true;
+            continue;
+        }
+        if in_it[i] {
+            flags_live = true;
+            continue;
+        }
+
+        let (mn, rest) = match t.split_once(' ') {
+            Some((m, r)) => (m, r.trim()),
+            None => (t, ""),
+        };
+
+        // Returns and calls kill NZCV per AAPCS.
+        if t == "bx lr"
+            || (t.starts_with("pop {") && t.ends_with("pc}"))
+            || matches!(mn, "bl" | "blx")
+        {
+            flags_live = false;
+            continue;
+        }
+
+        // Flag readers make flags live above them.
+        let reads_flags = matches!(
+            mn,
+            "beq"
+                | "bne"
+                | "bcs"
+                | "bhs"
+                | "bcc"
+                | "blo"
+                | "bmi"
+                | "bpl"
+                | "bvs"
+                | "bvc"
+                | "bhi"
+                | "bls"
+                | "bge"
+                | "blt"
+                | "bgt"
+                | "ble"
+                | "adc"
+                | "adcs"
+                | "sbc"
+                | "sbcs"
+                | "mrs"
+        ) || (mn.starts_with("it")
+            && mn.len() <= 4
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e'));
+        if reads_flags {
+            flags_live = true;
+            continue;
+        }
+
+        // Unconditional/register branches conservatively keep flags live.
+        if matches!(mn, "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh") {
+            flags_live = true;
+            continue;
+        }
+
+        // Full NZCV flag writers kill incoming `flags_live` above them.
+        if matches!(mn, "cmp" | "cmn" | "adds" | "subs" | "rsbs") {
+            flags_live = false;
+            continue;
+        }
+
+        if flags_live {
+            continue;
+        }
+
+        // Flags are provably dead here: narrow eligible low-reg instructions to 16-bit Thumb.
+        let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+        let narrowed = match (mn, ops.as_slice()) {
+            ("mov", [rd, imm_s]) => {
+                if low_reg(rd).is_some()
+                    && let Some(v) = parse_imm(imm_s)
+                    && (0..=255).contains(&v)
+                {
+                    Some(format!("    movs {rd}, {imm_s}"))
+                } else {
+                    None
+                }
+            }
+            ("add" | "sub", [rd, rn, op2]) => {
+                if let (Some(d), Some(n)) = (low_reg(rd), low_reg(rn)) {
+                    let smn = if mn == "add" { "adds" } else { "subs" };
+                    if low_reg(op2).is_some() {
+                        Some(format!("    {smn} {rd}, {rn}, {op2}"))
+                    } else if let Some(v) = parse_imm(op2)
+                        && ((0..=7).contains(&v) || (d == n && (0..=255).contains(&v)))
+                    {
+                        Some(format!("    {smn} {rd}, {rn}, {op2}"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            ("lsl" | "lsr" | "asr", [rd, rn, op2]) => {
+                if let (Some(d), Some(n)) = (low_reg(rd), low_reg(rn)) {
+                    let smn = match mn {
+                        "lsl" => "lsls",
+                        "lsr" => "lsrs",
+                        _ => "asrs",
+                    };
+                    if let Some(v) = parse_imm(op2) {
+                        let ok = if mn == "lsl" {
+                            (1..=31).contains(&v)
+                        } else {
+                            (1..=32).contains(&v)
+                        };
+                        if ok {
+                            Some(format!("    {smn} {rd}, {rn}, {op2}"))
+                        } else {
+                            None
+                        }
+                    } else if d == n && low_reg(op2).is_some() {
+                        Some(format!("    {smn} {rd}, {rn}, {op2}"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            ("and" | "orr" | "eor" | "mul", [rd, rn, rm]) => {
+                if let (Some(d), Some(n), Some(m)) = (low_reg(rd), low_reg(rn), low_reg(rm))
+                    && (d == n || d == m)
+                {
+                    let smn = match mn {
+                        "and" => "ands",
+                        "orr" => "orrs",
+                        "eor" => "eors",
+                        _ => "muls",
+                    };
+                    Some(format!("    {smn} {rd}, {rn}, {rm}"))
+                } else {
+                    None
+                }
+            }
+            ("mvn", [rd, rm]) => {
+                if low_reg(rd).is_some() && low_reg(rm).is_some() {
+                    Some(format!("    mvns {rd}, {rm}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(new_line) = narrowed {
+            lines[i] = new_line;
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if asm.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 fn elide_sxth_fold_shifts_and_cse_lsl(asm: &str) -> String {

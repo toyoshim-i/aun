@@ -270,7 +270,10 @@ impl ThumbVm {
             if !is_t32 {
                 self.r[15] = pc.wrapping_add(2);
                 if should_exec {
-                    self.exec_t16(hw1, pc, in_it);
+                    let next = self.exec_t16(hw1, pc, in_it);
+                    if next == Some(StopReason::HaltLoop(pc)) {
+                        return StopReason::HaltLoop(pc);
+                    }
                 }
             } else {
                 let hw2 = self.read16(pc + 2);
@@ -286,7 +289,17 @@ impl ThumbVm {
         StopReason::StepLimit
     }
 
-    fn exec_t16(&mut self, hw: u16, _pc: u32, in_it: bool) {
+    fn exec_t16(&mut self, hw: u16, pc: u32, in_it: bool) -> Option<StopReason> {
+        let set_add_flags = |vm: &mut Self, a: u32, b: u32, carry_in: u32| -> u32 {
+            let sum64 = u64::from(a) + u64::from(b) + u64::from(carry_in);
+            let res = sum64 as u32;
+            let signed_sum = (a as i32 as i64) + (b as i32 as i64) + i64::from(carry_in);
+            vm.n = (res & 0x8000_0000) != 0;
+            vm.z = res == 0;
+            vm.c = (sum64 >> 32) != 0;
+            vm.v = signed_sum < i64::from(i32::MIN) || signed_sum > i64::from(i32::MAX);
+            res
+        };
         match hw {
             0xBF00 | 0xBF10 | 0xBF20 | 0xBF30 | 0xBF40 => {} // NOP / YIELD / WFE / WFI / SEV
             _ if (hw & 0xFF00) == 0xBF00 && (hw & 0x000F) != 0 => {
@@ -295,6 +308,71 @@ impl ThumbVm {
             }
             0xB672 => self.primask = true,  // CPSID i
             0xB662 => self.primask = false, // CPSIE i
+            _ if (hw & 0xE000) == 0x0000 && (hw & 0xF800) != 0x1800 => {
+                // T1 LSLS / LSRS / ASRS Rd, Rm, #imm5
+                let op = (hw >> 11) & 3;
+                let imm5 = u32::from((hw >> 6) & 0x1F);
+                let rm = ((hw >> 3) & 7) as usize;
+                let rd = (hw & 7) as usize;
+                let v = self.r[rm];
+                let (res, c_out) = match op {
+                    0 => {
+                        if imm5 == 0 {
+                            (v, self.c)
+                        } else {
+                            (v << imm5, ((v >> (32 - imm5)) & 1) != 0)
+                        }
+                    }
+                    1 => {
+                        let sh = if imm5 == 0 { 32 } else { imm5 };
+                        if sh == 32 {
+                            (0, (v >> 31) != 0)
+                        } else {
+                            (v >> sh, ((v >> (sh - 1)) & 1) != 0)
+                        }
+                    }
+                    _ => {
+                        let sh = if imm5 == 0 { 32 } else { imm5 };
+                        if sh == 32 {
+                            let s = (v as i32) >> 31;
+                            (s as u32, (v >> 31) != 0)
+                        } else {
+                            (((v as i32) >> sh) as u32, ((v >> (sh - 1)) & 1) != 0)
+                        }
+                    }
+                };
+                self.r[rd] = res;
+                if !in_it {
+                    self.n = (res & 0x8000_0000) != 0;
+                    self.z = res == 0;
+                    self.c = c_out;
+                }
+            }
+            _ if (hw & 0xF800) == 0x1800 => {
+                // T1 ADDS/SUBS Rd, Rn, Rm/#imm3
+                let op = (hw >> 9) & 3;
+                let arg = (hw >> 6) & 7;
+                let rn = ((hw >> 3) & 7) as usize;
+                let rd = (hw & 7) as usize;
+                let a = self.r[rn];
+                let b = if (op & 2) == 0 {
+                    self.r[arg as usize]
+                } else {
+                    u32::from(arg)
+                };
+                let is_sub = (op & 1) != 0;
+                let res = if is_sub {
+                    if !in_it {
+                        self.set_cmp_flags(a, b);
+                    }
+                    a.wrapping_sub(b)
+                } else if !in_it {
+                    set_add_flags(self, a, b, 0)
+                } else {
+                    a.wrapping_add(b)
+                };
+                self.r[rd] = res;
+            }
             _ if (hw & 0xF800) == 0x2000 => {
                 // T1 MOVS Rd, #imm8 (inside IT block: MOV<c> Rd, #imm8, does not update flags)
                 let rd = ((hw >> 8) & 7) as usize;
@@ -305,11 +383,255 @@ impl ThumbVm {
                     self.z = imm8 == 0;
                 }
             }
+            _ if (hw & 0xF800) == 0x2800 => {
+                // T1 CMP Rn, #imm8
+                let rn = ((hw >> 8) & 7) as usize;
+                let imm8 = u32::from(hw & 0xFF);
+                self.set_cmp_flags(self.r[rn], imm8);
+            }
+            _ if (hw & 0xF000) == 0x3000 => {
+                // T2 ADDS/SUBS Rdn, #imm8
+                let is_sub = (hw & 0x0800) != 0;
+                let rd = ((hw >> 8) & 7) as usize;
+                let imm8 = u32::from(hw & 0xFF);
+                let a = self.r[rd];
+                let res = if is_sub {
+                    if !in_it {
+                        self.set_cmp_flags(a, imm8);
+                    }
+                    a.wrapping_sub(imm8)
+                } else if !in_it {
+                    set_add_flags(self, a, imm8, 0)
+                } else {
+                    a.wrapping_add(imm8)
+                };
+                self.r[rd] = res;
+            }
+            _ if (hw & 0xFC00) == 0x4000 => {
+                // T1 data-processing register ops (ANDS, EORS, LSLS, LSRS, ASRS, ADCS, TST, CMP, ORRS, MULS, MVNS)
+                let op = (hw >> 6) & 0xF;
+                let rm = ((hw >> 3) & 7) as usize;
+                let rd = (hw & 7) as usize;
+                let a = self.r[rd];
+                let b = self.r[rm];
+                match op {
+                    0x0 => {
+                        let res = a & b;
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                        }
+                    }
+                    0x1 => {
+                        let res = a ^ b;
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                        }
+                    }
+                    0x2 => {
+                        let sh = b & 0xFF;
+                        let (res, c_out) = if sh == 0 {
+                            (a, self.c)
+                        } else if sh < 32 {
+                            (a << sh, ((a >> (32 - sh)) & 1) != 0)
+                        } else if sh == 32 {
+                            (0, (a & 1) != 0)
+                        } else {
+                            (0, false)
+                        };
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                            self.c = c_out;
+                        }
+                    }
+                    0x3 => {
+                        let sh = b & 0xFF;
+                        let (res, c_out) = if sh == 0 {
+                            (a, self.c)
+                        } else if sh < 32 {
+                            (a >> sh, ((a >> (sh - 1)) & 1) != 0)
+                        } else if sh == 32 {
+                            (0, (a >> 31) != 0)
+                        } else {
+                            (0, false)
+                        };
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                            self.c = c_out;
+                        }
+                    }
+                    0x4 => {
+                        let sh = b & 0xFF;
+                        let (res, c_out) = if sh == 0 {
+                            (a, self.c)
+                        } else if sh < 32 {
+                            (((a as i32) >> sh) as u32, ((a >> (sh - 1)) & 1) != 0)
+                        } else {
+                            let s = (a as i32) >> 31;
+                            (s as u32, (a >> 31) != 0)
+                        };
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                            self.c = c_out;
+                        }
+                    }
+                    0x5 => {
+                        let cin = u32::from(self.c);
+                        let res = if !in_it {
+                            set_add_flags(self, a, b, cin)
+                        } else {
+                            a.wrapping_add(b).wrapping_add(cin)
+                        };
+                        self.r[rd] = res;
+                    }
+                    0x8 => {
+                        let res = a & b;
+                        self.n = (res & 0x8000_0000) != 0;
+                        self.z = res == 0;
+                    }
+                    0xA => {
+                        self.set_cmp_flags(a, b);
+                    }
+                    0xC => {
+                        let res = a | b;
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                        }
+                    }
+                    0xD => {
+                        let res = a.wrapping_mul(b);
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                        }
+                    }
+                    0xF => {
+                        let res = !b;
+                        self.r[rd] = res;
+                        if !in_it {
+                            self.n = (res & 0x8000_0000) != 0;
+                            self.z = res == 0;
+                        }
+                    }
+                    _ => panic!(
+                        "ThumbVm: unimplemented T16 ALU op 0x{op:X} (hw=0x{hw:04X}) at PC=0x{pc:08X}"
+                    ),
+                }
+            }
+            _ if (hw & 0xFF00) == 0x4400 => {
+                // T2 ADD Rdn, Rm (no flags)
+                let rd = ((((hw >> 7) & 1) << 3) | (hw & 7)) as usize;
+                let rm = ((hw >> 3) & 0xF) as usize;
+                self.r[rd] = self.r[rd].wrapping_add(self.r[rm]);
+            }
+            _ if (hw & 0xFF00) == 0x4500 => {
+                // T2 CMP Rn, Rm
+                let rn = ((((hw >> 7) & 1) << 3) | (hw & 7)) as usize;
+                let rm = ((hw >> 3) & 0xF) as usize;
+                self.set_cmp_flags(self.r[rn], self.r[rm]);
+            }
             _ if (hw & 0xFF00) == 0x4600 => {
                 // MOV Rd, Rm
                 let rd = (((hw >> 7) & 1) << 3) | (hw & 7);
                 let rm = (hw >> 3) & 0xF;
                 self.r[rd as usize] = self.r[rm as usize];
+            }
+            _ if (hw & 0xF000) == 0x5000 => {
+                // T1 register-offset LDR/STR/LDRH/STRH/LDRB/STRB/LDRSH/LDRSB Rt, [Rn, Rm]
+                let op = (hw >> 9) & 7;
+                let rm = ((hw >> 6) & 7) as usize;
+                let rn = ((hw >> 3) & 7) as usize;
+                let rt = (hw & 7) as usize;
+                let addr = self.r[rn].wrapping_add(self.r[rm]);
+                match op {
+                    0 => self.write32(addr, self.r[rt]),
+                    1 => self.write16(addr, self.r[rt] as u16),
+                    2 => self.write8(addr, self.r[rt] as u8),
+                    3 => self.r[rt] = (self.read8(addr) as i8) as i32 as u32,
+                    4 => self.r[rt] = self.read32(addr),
+                    5 => self.r[rt] = u32::from(self.read16(addr)),
+                    6 => self.r[rt] = u32::from(self.read8(addr)),
+                    _ => self.r[rt] = (self.read16(addr) as i16) as i32 as u32,
+                }
+            }
+            _ if (hw & 0xE000) == 0x6000 => {
+                // T1 LDR/STR/LDRB/STRB Rt, [Rn, #imm5]
+                let is_byte = (hw & 0x1000) != 0;
+                let is_load = (hw & 0x0800) != 0;
+                let imm5 = u32::from((hw >> 6) & 0x1F);
+                let rn = ((hw >> 3) & 7) as usize;
+                let rt = (hw & 7) as usize;
+                let off = if is_byte { imm5 } else { imm5 << 2 };
+                let addr = self.r[rn].wrapping_add(off);
+                match (is_byte, is_load) {
+                    (false, false) => self.write32(addr, self.r[rt]),
+                    (false, true) => self.r[rt] = self.read32(addr),
+                    (true, false) => self.write8(addr, self.r[rt] as u8),
+                    (true, true) => self.r[rt] = u32::from(self.read8(addr)),
+                }
+            }
+            _ if (hw & 0xF000) == 0x8000 => {
+                // T1 LDRH/STRH Rt, [Rn, #imm5*2]
+                let is_load = (hw & 0x0800) != 0;
+                let imm5 = u32::from((hw >> 6) & 0x1F);
+                let rn = ((hw >> 3) & 7) as usize;
+                let rt = (hw & 7) as usize;
+                let addr = self.r[rn].wrapping_add(imm5 << 1);
+                if is_load {
+                    self.r[rt] = u32::from(self.read16(addr));
+                } else {
+                    self.write16(addr, self.r[rt] as u16);
+                }
+            }
+            _ if (hw & 0xF000) == 0x9000 => {
+                // T2 LDR/STR Rt, [SP, #imm8*4]
+                let is_load = (hw & 0x0800) != 0;
+                let rt = ((hw >> 8) & 7) as usize;
+                let imm8 = u32::from(hw & 0xFF);
+                let addr = self.r[13].wrapping_add(imm8 << 2);
+                if is_load {
+                    self.r[rt] = self.read32(addr);
+                } else {
+                    self.write32(addr, self.r[rt]);
+                }
+            }
+            _ if (hw & 0xF000) == 0xD000 && (hw & 0x0F00) < 0x0E00 => {
+                // T1 B<cc>.N label
+                let cond = (hw >> 8) & 0xF;
+                if self.cond_passed(cond) {
+                    let off = (i32::from((hw & 0xFF) as i8)) << 1;
+                    let target = pc.wrapping_add(4).wrapping_add(off as u32);
+                    self.r[15] = target;
+                    if target == pc {
+                        return Some(StopReason::HaltLoop(pc));
+                    }
+                }
+            }
+            _ if (hw & 0xF800) == 0xE000 => {
+                // T2 B.N label
+                let imm11 = i32::from(hw & 0x7FF);
+                let signed = if (imm11 & 0x400) != 0 {
+                    imm11 | !0x7FF
+                } else {
+                    imm11
+                };
+                let target = pc.wrapping_add(4).wrapping_add((signed << 1) as u32);
+                self.r[15] = target;
+                if target == pc {
+                    return Some(StopReason::HaltLoop(pc));
+                }
             }
             _ if (hw & 0xFE00) == 0xB400 => {
                 // T1 PUSH {r0-r7, lr}
@@ -392,8 +714,9 @@ impl ThumbVm {
                     _ => v & 0xFF,                 // UXTB
                 };
             }
-            _ => panic!("ThumbVm: unimplemented T16 opcode 0x{hw:04X} at PC=0x{_pc:08X}"),
+            _ => panic!("ThumbVm: unimplemented T16 opcode 0x{hw:04X} at PC=0x{pc:08X}"),
         }
+        None
     }
 
     fn exec_t32(&mut self, hw1: u16, hw2: u16, pc: u32) -> Option<StopReason> {
