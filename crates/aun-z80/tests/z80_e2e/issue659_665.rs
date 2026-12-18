@@ -2263,3 +2263,41 @@ pub fn main() {
         "issue #714 B2: read_pad should not copy H through B before testing:\n{pad}"
     );
 }
+
+#[test]
+fn issue721_u16_sat_dec_skips_store_on_zero_path_and_folds_ret_z() {
+    let src = r#"
+static mut T: u16 = 0u16;
+static mut OUT: u16 = 0u16;
+
+#[inline(never)]
+fn tick() -> u16 {
+    T = T -| 1u16;
+    T
+}
+
+pub fn main() {
+    OUT = tick();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
+        "issue721",
+        &prog,
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .unwrap();
+    let start = asm.find("\ntick:\n").expect("tick");
+    let end = asm[start + 1..]
+        .find("\nmain:")
+        .map_or(asm.len(), |o| start + 1 + o);
+    let body = &asm[start..end];
+    assert!(
+        body.contains("ret z") && !body.contains("jr z,"),
+        "issue #721: saturated u16 -| 1 should skip store on zero path and fold to `ret z`:\n{body}"
+    );
+}

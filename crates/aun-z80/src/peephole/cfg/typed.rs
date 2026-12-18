@@ -121,7 +121,7 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
         let LirItem::Label(label) = &line.item else {
             continue;
         };
-        if !is_bb_label(label) {
+        if !is_bb_label(label) && !label.contains("_sat16_") {
             continue;
         }
         let mut k = i + 1;

@@ -313,7 +313,8 @@ fn optimize_lines(
         };
         let (next4f, changed4f) = global_reload::optimize_global_reloads(&next4e, no_bc_fns);
         let (next4g, changed4g) = shrink_wrap::shrink_wrap_cold_push_pop_ix(&next4f);
-        let (next5, changed5) = optimize_cfg(&next4g);
+        let (next4h, changed4h) = hal_cleanups_ext::sink_sat16_store_above_zero_join(&next4g);
+        let (next5, changed5) = optimize_cfg(&next4h);
         lines = next5;
         if !changed1
             && !changed1a
@@ -344,6 +345,7 @@ fn optimize_lines(
             && !changed4e
             && !changed4f
             && !changed4g
+            && !changed4h
             && !changed5
         {
             converged = true;
