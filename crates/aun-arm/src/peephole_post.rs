@@ -646,21 +646,15 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
 /// are interleaved between them.
 pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
     fn rbit(tok: &str) -> Option<u16> {
-        let idx = match tok.trim() {
-            "r0" => 0,
-            "r1" => 1,
-            "r2" => 2,
-            "r3" => 3,
-            "r4" => 4,
-            "r5" => 5,
-            "r6" => 6,
-            "r7" => 7,
-            "r8" => 8,
-            "r9" => 9,
-            "r10" | "sl" => 10,
-            "r11" | "fp" => 11,
-            "r12" | "ip" => 12,
-            _ => return None,
+        let idx: u8 = match tok.trim() {
+            "sl" => 10,
+            "fp" => 11,
+            "ip" => 12,
+            s => s
+                .strip_prefix('r')?
+                .parse::<u8>()
+                .ok()
+                .filter(|&n| n <= 12)?,
         };
         Some(1u16 << idx)
     }
@@ -687,8 +681,38 @@ pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
         Some((r0, r1, r2))
     }
 
-    fn simple_arm_rw(t: &str) -> Option<(u16, u16)> {
+    fn parse_add_2or3reg(line: &str) -> Option<(&str, &str, &str)> {
+        let t = line.trim();
         let (mn, rest) = t.split_once(' ')?;
+        let mn = mn
+            .strip_suffix(".w")
+            .or_else(|| mn.strip_suffix(".n"))
+            .unwrap_or(mn);
+        if mn != "add" {
+            return None;
+        }
+        let mut it = rest.split(',');
+        let r0 = it.next()?.trim();
+        let r1 = it.next()?.trim();
+        let r2_opt = it.next().map(str::trim);
+        if it.next().is_some() {
+            return None;
+        }
+        match r2_opt {
+            Some(r2) if rbit(r0).is_some() && rbit(r1).is_some() && rbit(r2).is_some() => {
+                Some((r0, r1, r2))
+            }
+            None if rbit(r0).is_some() && rbit(r1).is_some() => Some((r0, r0, r1)),
+            _ => None,
+        }
+    }
+
+    fn simple_arm_rw(t: &str) -> Option<(u16, u16)> {
+        let (mn_raw, rest) = t.split_once(' ')?;
+        let mn = mn_raw
+            .strip_suffix(".w")
+            .or_else(|| mn_raw.strip_suffix(".n"))
+            .unwrap_or(mn_raw);
         let mut all_mask = 0u16;
         for tok in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if let Some(b) = rbit(tok) {
@@ -748,8 +772,154 @@ pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
         }
     }
 
+    fn is_reg_dead_cfg(
+        lines: &[String],
+        deleted: &[bool],
+        in_asm: &[bool],
+        label_pos: &std::collections::HashMap<String, usize>,
+        after_idx: usize,
+        reg_b: u16,
+        overwritten_b: u16,
+    ) -> bool {
+        if reg_b == overwritten_b {
+            return true;
+        }
+        let caller_saved_non_r0: u16 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 12);
+        let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut work: Vec<usize> = vec![after_idx + 1];
+        let mut steps = 0usize;
+        'work: while let Some(mut k) = work.pop() {
+            while k < lines.len() {
+                if !visited.insert(k) {
+                    continue 'work;
+                }
+                steps += 1;
+                if steps > 256 {
+                    return false;
+                }
+                if deleted[k] {
+                    k += 1;
+                    continue;
+                }
+                if in_asm[k] {
+                    return false;
+                }
+                let t = lines[k].trim();
+                if t.is_empty()
+                    || t.starts_with(['@', ';', '.'])
+                    || t.starts_with("//")
+                    || t.ends_with(':')
+                {
+                    k += 1;
+                    continue;
+                }
+                let (mn_raw, rest) = t.split_once(' ').unwrap_or((t, ""));
+                let mn = mn_raw
+                    .strip_suffix(".w")
+                    .or_else(|| mn_raw.strip_suffix(".n"))
+                    .unwrap_or(mn_raw);
+                if mn.starts_with("it")
+                    && mn.len() <= 4
+                    && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+                {
+                    return false;
+                }
+                if mn == "pop" {
+                    let mut pop_mask = 0u16;
+                    let mut pops_pc = false;
+                    for tok in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if tok == "pc" {
+                            pops_pc = true;
+                        } else if let Some(b) = rbit(tok) {
+                            pop_mask |= b;
+                        }
+                    }
+                    if (pop_mask & reg_b) != 0 || (pops_pc && (caller_saved_non_r0 & reg_b) != 0) {
+                        continue 'work;
+                    }
+                    return false;
+                }
+                if mn == "bx" && rest.trim() == "lr" {
+                    if (caller_saved_non_r0 & reg_b) != 0 {
+                        continue 'work;
+                    }
+                    return false;
+                }
+                if mn == "b" {
+                    let Some(&ti) = label_pos.get(rest.trim()) else {
+                        return false;
+                    };
+                    work.push(ti + 1);
+                    continue 'work;
+                }
+                if matches!(
+                    mn,
+                    "beq"
+                        | "bne"
+                        | "blt"
+                        | "bge"
+                        | "ble"
+                        | "bgt"
+                        | "blo"
+                        | "bhs"
+                        | "bls"
+                        | "bhi"
+                        | "bcc"
+                        | "bcs"
+                        | "bmi"
+                        | "bpl"
+                ) {
+                    let Some(&ti) = label_pos.get(rest.trim()) else {
+                        return false;
+                    };
+                    work.push(ti + 1);
+                    k += 1;
+                    continue;
+                }
+                if matches!(mn, "cbz" | "cbnz")
+                    && let Some((rn_s, tgt)) = rest.split_once(',')
+                {
+                    if rbit(rn_s) == Some(reg_b) {
+                        return false;
+                    }
+                    let Some(&ti) = label_pos.get(tgt.trim()) else {
+                        return false;
+                    };
+                    work.push(ti + 1);
+                    k += 1;
+                    continue;
+                }
+                if matches!(mn, "bl" | "bx" | "blx" | "push") {
+                    return false;
+                }
+                let Some((r, w)) = simple_arm_rw(t) else {
+                    return false;
+                };
+                if (r & reg_b) != 0 {
+                    return false;
+                }
+                if (w & reg_b) != 0 {
+                    continue 'work;
+                }
+                k += 1;
+            }
+            return false;
+        }
+        true
+    }
+
     let mut lines: Vec<String> = asm.lines().map(String::from).collect();
     let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(&lines);
+    let label_pos: std::collections::HashMap<String, usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| {
+            let t = l.trim();
+            t.strip_suffix(':')
+                .filter(|s| !s.is_empty() && !s.contains(' ') && !s.starts_with('.'))
+                .map(|s| (s.to_string(), idx))
+        })
+        .collect();
     let n = lines.len();
     let mut deleted = vec![false; n];
     let mut it_skip = 0usize;
@@ -814,30 +984,33 @@ pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
             {
                 break;
             }
-            if let Some((rd, a0, a1)) = parse_3reg_strict(tj, "add") {
-                let ra_opt = if a1 == rt_s && a0 != rt_s {
+            if let Some((rd, a0, a1)) = parse_add_2or3reg(tj) {
+                let (a0_b, a1_b) = (rbit(a0).unwrap(), rbit(a1).unwrap());
+                let ra_opt = if a1_b == rt_b && a0_b != rt_b {
                     Some(a0)
-                } else if a0 == rt_s && a1 != rt_s {
+                } else if a0_b == rt_b && a1_b != rt_b {
                     Some(a1)
                 } else {
                     None
                 };
-                if let Some(ra) = ra_opt
-                    && crate::peephole_dsp::is_reg_dead_after(&lines, j, &rt_s, rd)
-                {
+                if let Some(ra) = ra_opt {
                     let rd_b = rbit(rd).unwrap();
                     let ra_b = rbit(ra).unwrap();
-                    let fused_line = format!("    {fused_mn} {rd}, {rn_s}, {rm_s}, {ra}");
-                    if (mid_writes & ra_b) == 0 && ((mid_reads | mid_writes) & rd_b) == 0 {
-                        lines[i] = fused_line;
-                        deleted[j] = true;
-                        changed = true;
-                        break;
-                    } else if (mid_writes & (rn_b | rm_b)) == 0 {
-                        deleted[i] = true;
-                        lines[j] = fused_line;
-                        changed = true;
-                        break;
+                    if crate::peephole_dsp::is_reg_dead_after(&lines, j, &rt_s, rd)
+                        || is_reg_dead_cfg(&lines, &deleted, &in_asm, &label_pos, j, rt_b, rd_b)
+                    {
+                        let fused_line = format!("    {fused_mn} {rd}, {rn_s}, {rm_s}, {ra}");
+                        if (mid_writes & ra_b) == 0 && ((mid_reads | mid_writes) & rd_b) == 0 {
+                            lines[i] = fused_line;
+                            deleted[j] = true;
+                            changed = true;
+                            break;
+                        } else if (mid_writes & (rn_b | rm_b)) == 0 {
+                            deleted[i] = true;
+                            lines[j] = fused_line;
+                            changed = true;
+                            break;
+                        }
                     }
                 }
             }

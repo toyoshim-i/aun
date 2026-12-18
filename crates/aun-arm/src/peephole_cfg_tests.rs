@@ -969,3 +969,26 @@ f3:
     aun_ir::parallel::set_jobs(0);
     assert_eq!(out_1, out_4);
 }
+
+#[test]
+fn issue735_fuses_smulwb_and_2op_add_across_loop_backedge_for_r12() {
+    let asm = "\
+render_voice_mix_ramp:
+    push {r4, r5, r6, r7, lr}
+__bb11:
+    asr r10, r6, #5
+    smulwb r12, r10, r3
+    asr r10, r7, #5
+    add r2, r12
+    smulwb r10, r10, r3
+    str r2, [r4, #128]
+    subs r5, r5, #1
+    bne __bb11
+    pop {r4, r5, r6, r7, pc}
+";
+    let out = crate::peephole_post::fuse_interleaved_smul_add(asm);
+    assert!(
+        out.contains("smlawb r2, r10, r3, r2") && !out.contains("smulwb r12"),
+        "issue #735: expected smulwb r12 + 2-op add r2, r12 to fuse into smlawb across loop backedge:\n{out}"
+    );
+}
