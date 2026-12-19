@@ -516,6 +516,17 @@ where
     let keep_bounds = keep(crate::AssertKind::Bounds);
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         let mut stripped = false;
+        let mut uses: HashMap<ValueId, usize> = HashMap::new();
+        if !keep_bounds {
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    inst.for_each_use(|v| *uses.entry(v).or_default() += 1);
+                }
+                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+                    *uses.entry(v).or_default() += 1;
+                }
+            }
+        }
         for bb in &mut func.blocks {
             let before = bb.insts.len();
             bb.insts.retain(|inst| match inst {
@@ -524,6 +535,9 @@ where
                     crate::AssertKind::Range => keep_range,
                     crate::AssertKind::Bounds => keep_bounds,
                 },
+                IrInst::IndexAddr { dst, .. } if !keep_bounds => {
+                    uses.get(dst).copied().unwrap_or(0) > 0
+                }
                 _ => true,
             });
             if bb.insts.len() != before {

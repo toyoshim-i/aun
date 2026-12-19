@@ -25,6 +25,7 @@ pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
 mod index_copy;
 mod local;
+mod loop_cursor_cold;
 mod loop_hl;
 mod loop_ldir;
 mod loop_u8_spill;
@@ -653,6 +654,7 @@ fn optimize_chunk_inter(
     lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
+    lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
     lines.into_vec()
 }
 

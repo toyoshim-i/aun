@@ -815,6 +815,18 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                     ty,
                     volatile,
                 } => {
+                    // #785: Drop redundant non-volatile self-copy `StorePtr(p, LoadPtr(p))`
+                    // when `exact_state` still proves `*addr` holds `val` with matching `ty`.
+                    if !*volatile
+                        && !is_const_val.contains(addr)
+                        && exact_state
+                            .get(addr)
+                            .is_some_and(|(cty, cval)| cty == ty && cval == val)
+                    {
+                        drops[ii] = true;
+                        changed = true;
+                        continue;
+                    }
                     let sz = scalar_mem_size(ty, layout);
                     exact_state.clear();
                     if *volatile {

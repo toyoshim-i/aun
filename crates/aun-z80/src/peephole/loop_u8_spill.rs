@@ -70,7 +70,7 @@ fn all_flags_dead_at(
     false
 }
 
-fn sym_to_abs(addr: &SymExpr, uchiguri_base: u16) -> Option<u16> {
+pub(super) fn sym_to_abs(addr: &SymExpr, uchiguri_base: u16) -> Option<u16> {
     match addr {
         SymExpr::Sym(s) if s == "__aun_ram" => Some(uchiguri_base),
         SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
@@ -80,7 +80,7 @@ fn sym_to_abs(addr: &SymExpr, uchiguri_base: u16) -> Option<u16> {
     }
 }
 
-fn abs_to_sym(abs: u16, uchiguri_base: u16) -> SymExpr {
+pub(super) fn abs_to_sym(abs: u16, uchiguri_base: u16) -> SymExpr {
     let off = abs.wrapping_sub(uchiguri_base) as i16;
     if off == 0 {
         SymExpr::Sym("__aun_ram".to_string())

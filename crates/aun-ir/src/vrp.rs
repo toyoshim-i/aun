@@ -43,7 +43,7 @@ impl Interval {
 
 fn type_bounds(ty: &IrType) -> Option<Interval> {
     match ty {
-        IrType::Int(it) => Some(Interval {
+        IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(Interval {
             lo: it.min_i64(),
             hi: it.max_i64(),
         }),
@@ -224,9 +224,8 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
                 return Some(Interval { lo: 0, hi: 1 });
             }
             let tb = type_bounds(ty)?;
-            let (Some(l), Some(r)) = (get(*lhs), get(*rhs)) else {
-                return Some(tb);
-            };
+            let l = get(*lhs).unwrap_or(tb);
+            let r = get(*rhs).unwrap_or(tb);
             match op {
                 IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul => {
                     let (raw_lo, raw_hi) = arith_raw_bounds(*op, l, r)?;

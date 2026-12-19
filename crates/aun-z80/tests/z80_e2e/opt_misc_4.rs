@@ -380,3 +380,179 @@ fn z80_e2e_issue765_prunes_unreachable_patchable_hsm_methods() {
     assert_eq!(cpu.ram[0xC002], 20);
     assert_eq!(cpu.ram[0xC003], 92);
 }
+
+#[test]
+fn issue785_col_rle_cursor_regs_exhaustive_enum_and_self_copy() {
+    let src = r#"
+enum Plane : u8 { Blue = 0, Red = 1, Green = 2 }
+enum ColRleOp : u8 { Literal = 0, Repeat = 1, Checker = 2, PrevColumn = 3 }
+
+struct GvramRleRectOp {
+    top: u16,
+    w_cols: u16,
+    h_lines: u8,
+}
+
+struct ColCursor {
+    plane: Plane,
+    dst: u16,
+    y: u8,
+    h: u8,
+}
+
+static mut STREAM: [u8; 32] = [0u8; 32];
+static mut STREAM_POS: u8 = 0u8;
+static mut OUT: [u8; 64] = [0u8; 64];
+static mut OUT_POS: u8 = 0u8;
+
+#[inline(never)]
+fn stream_get() -> u8 {
+    let p: u8 = STREAM_POS;
+    STREAM_POS = p +% 1u8;
+    STREAM[p]
+}
+
+#[inline(never)]
+fn gvram_put_column(plane: Plane, dst: u16, col: &[u8; 200], h: u8) {
+    let p: u8 = OUT_POS;
+    OUT[p] = (plane as u8) +% (dst as u8);
+    let mut i: u8 = 0u8;
+    while i < h {
+        OUT[p +% 1u8 +% i] = col[i];
+        i = i +% 1u8;
+    }
+    OUT_POS = p +% 1u8 +% h;
+}
+
+#[inline]
+fn col_put(cur: &mut ColCursor, column: &mut [u8; 200], v: u8) {
+    column[cur.y] = v;
+    cur.y = cur.y +% 1u8;
+    if cur.y == cur.h {
+        gvram_put_column(cur.plane, cur.dst, column, cur.h);
+        cur.dst = cur.dst +% 1u16;
+        cur.y = 0u8;
+    }
+}
+
+#[inline(never)]
+fn gvram_load_rle_rect(op: &GvramRleRectOp) {
+    let mut column: [u8; 200] = [0u8; 200];
+    let top: u16 = op.top;
+    let end: u16 = top +% op.w_cols;
+    for plane in 0u8..3u8 {
+        let mut cur: ColCursor = ColCursor {
+            plane: plane as! Plane,
+            dst: top,
+            y: 0u8,
+            h: op.h_lines,
+        };
+        while cur.dst != end {
+            let token: u8 = stream_get();
+            let n: u8 = token & 0x3Fu8;
+            match (token >> 6u8) as ColRleOp {
+                ColRleOp::Literal => {
+                    for _i in 0u8..=n {
+                        col_put(&mut cur, &mut column, stream_get());
+                    }
+                }
+                ColRleOp::Repeat => {
+                    let v: u8 = stream_get();
+                    for _i in 0u8..(n +% 3u8) {
+                        col_put(&mut cur, &mut column, v);
+                    }
+                }
+                ColRleOp::Checker => {
+                    let v0: u8 = stream_get();
+                    let v1: u8 = stream_get();
+                    for _i in 0u8..(n +% 2u8) {
+                        col_put(&mut cur, &mut column, v0);
+                        col_put(&mut cur, &mut column, v1);
+                    }
+                }
+                ColRleOp::PrevColumn => {
+                    for _i in 0u8..(n +% 3u8) {
+                        let v: u8 = column[cur.y];
+                        col_put(&mut cur, &mut column, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() {
+    // 3 planes, w_cols=2, h_lines=4 => 8 bytes per plane
+    // Plane 0: Repeat(1 => 4 bytes) 0xAA, PrevColumn(1 => 4 bytes)
+    // Plane 1: Literal(3 => 4 bytes) 1,2,3,4, Checker(0 => 2 pairs = 4 bytes) 0x55, 0xCC
+    // Plane 2: Repeat(5 => 8 bytes) 0x77
+    STREAM[0] = (1u8 << 6u8) | 1u8;
+    STREAM[1] = 0xAAu8;
+    STREAM[2] = (3u8 << 6u8) | 1u8;
+    STREAM[3] = (0u8 << 6u8) | 3u8;
+    STREAM[4] = 1u8;
+    STREAM[5] = 2u8;
+    STREAM[6] = 3u8;
+    STREAM[7] = 4u8;
+    STREAM[8] = (2u8 << 6u8) | 0u8;
+    STREAM[9] = 0x55u8;
+    STREAM[10] = 0xCCu8;
+    STREAM[11] = (1u8 << 6u8) | 5u8;
+    STREAM[12] = 0x77u8;
+    let op: GvramRleRectOp = GvramRleRectOp { top: 0x10u16, w_cols: 2u16, h_lines: 4u8 };
+    gvram_load_rle_rect(&op);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #785");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xBE00,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #785");
+    // 1. Exhaustive enum cast `(token >> 6u8) as ColRleOp` must not emit `cp 0x03` or `__aun_panic`.
+    assert!(
+        !out.asm_listing.contains("__aun_panic") && !out.asm_listing.contains("cp 0x03\n    jr z"),
+        "issue #785: exhaustive 2-bit enum cast must drop unreachable panic arm:\n{}",
+        out.asm_listing
+    );
+    // 2. Self-copy `let v = column[cur.y]; column[cur.y] = v;` must not emit `ld a, (hl); ld (hl), a`.
+    assert!(
+        !out.asm_listing.contains("ld a, (hl)\n    ld (hl), a"),
+        "issue #785: non-volatile self-copy must be eliminated:\n{}",
+        out.asm_listing
+    );
+    // 3. Inlined cursor fields (`cur.y` -> e, `cur.h` -> c), invariant `v` -> d, and `&column[cur.y]` -> hl
+    //    must stay in registers on the hot path of Repeat / Checker / PrevColumn.
+    assert!(
+        out.asm_listing
+            .contains("ld (hl), d\n    inc hl\n    inc e\n    ld a, e\n    cp c"),
+        "issue #785: Repeat/Checker hot path must keep cursor in hl/e/c and v in d:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing
+            .contains(":\n    inc e\n    ld a, e\n    cp c"),
+        "issue #785: PrevColumn hot path must keep cur.y/cur.h in e/c:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    let expected: [u8; 30] = [
+        // Plane 0 col 0 (dst 0x10) & col 1 (dst 0x11)
+        0x10, 0xAA, 0xAA, 0xAA, 0xAA, 0x11, 0xAA, 0xAA, 0xAA, 0xAA,
+        // Plane 1 col 0 (dst 0x10) & col 1 (dst 0x11)
+        0x11, 1, 2, 3, 4, 0x12, 0x55, 0xCC, 0x55, 0xCC,
+        // Plane 2 col 0 (dst 0x10) & col 1 (dst 0x11)
+        0x12, 0x77, 0x77, 0x77, 0x77, 0x13, 0x77, 0x77, 0x77, 0x77,
+    ];
+    assert_eq!(&cpu.ram[out_addr..out_addr + 30], &expected);
+}
