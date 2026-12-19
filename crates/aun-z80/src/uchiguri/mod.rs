@@ -46,6 +46,11 @@ pub struct RamLayout {
     pub global_entries: Vec<GlobalRamEntry>,
     pub fn_frames: Vec<FnRamFrame>,
     pub machine_stage_addr: Option<u16>,
+    /// Per-`#[swap_boundary]` primary-space RAM regions `(machine_id, state_id) -> (ram_base, ram_end_excl)` (#778).
+    /// Placed downward from each boundary's window ceiling (`ram_base` for top-level boundaries,
+    /// or `parent_boundary_ram_base` for nested child boundaries) so sibling overlays never shrink
+    /// each other's shared code+RAM window.
+    pub boundary_ram_regions: HashMap<(u32, u8), (u16, u16)>,
 }
 
 pub use aun_ir::call_graph::split_isr_shared_reentrant_fns;
@@ -70,6 +75,19 @@ pub fn allocate_uchiguri_with_analysis(
     program: &IrProgram,
     analysis: &crate::analysis::ProgramAnalysis,
     requested_ram_base: u16,
+) -> Result<RamLayout, String> {
+    allocate_uchiguri_with_overlay_plan(program, analysis, requested_ram_base, None)
+}
+
+/// Allocates Uchiguri RAM using precomputed `ProgramAnalysis` and an optional `OverlayPlan`.
+/// When `overlay_plan` has `#[swap_boundary]` blobs sharing the primary address space with
+/// `ram_base`, each boundary's own state buffers and boundary-local function frames are packed
+/// downward from that boundary's window ceiling instead of inflating global `__aun_ram` (#778).
+pub fn allocate_uchiguri_with_overlay_plan(
+    program: &IrProgram,
+    analysis: &crate::analysis::ProgramAnalysis,
+    requested_ram_base: u16,
+    overlay_plan: Option<&aun_ir::overlay::OverlayPlan>,
 ) -> Result<RamLayout, String> {
     // If `requested_ram_base` falls inside a switchable `bank_group` window (e.g. PC-88 HighWindow
     // at 0xC000..0xFFFF), automatically pick an unbanked RAM base inside the primary `space`
@@ -204,11 +222,79 @@ pub fn allocate_uchiguri_with_analysis(
         });
     }
 
+    // #778: Identify primary-space `#[swap_boundary]` boundaries that share the same address
+    // space as `ram_base` (and belong to a single machine) so their state-scoped `static mut`
+    // buffers and boundary-local function frames can be packed downward from each boundary's
+    // own window ceiling instead of inflating Resident `__aun_ram`.
+    let primary_space_info = program.target.as_ref().and_then(|t| {
+        t.spaces
+            .first()
+            .map(|s| (s.name.as_str(), s.start as u16, s.end as u16))
+    });
+    let (primary_space_name, primary_sp_start, primary_sp_end) =
+        primary_space_info.unwrap_or(("MainRam", 0x0000, 0xFFFF));
+    let mut primary_boundaries: HashSet<(u32, u8)> = HashSet::new();
+    let mut fn_to_boundary: HashMap<usize, (u32, u8)> = HashMap::new();
+    if let Some(plan) = overlay_plan
+        && ram_base >= primary_sp_start
+        && ram_base <= primary_sp_end
+    {
+        let mut boundary_machines: HashSet<u32> = HashSet::new();
+        for blob in &plan.blobs {
+            let st = &program.machines[blob.machine_id as usize].states[blob.state_id as usize];
+            if blob.space_name == primary_space_name
+                && blob.origin_hint.is_none()
+                && st.swap_boundary
+            {
+                primary_boundaries.insert((blob.machine_id, blob.state_id));
+                boundary_machines.insert(blob.machine_id);
+            }
+        }
+        if boundary_machines.len() != 1 {
+            primary_boundaries.clear();
+        } else {
+            for blob in &plan.blobs {
+                let key = (blob.machine_id, blob.state_id);
+                if primary_boundaries.contains(&key) {
+                    for &fid in &blob.fn_ids {
+                        fn_to_boundary.insert(fid, key);
+                    }
+                }
+            }
+        }
+    }
+    let enclosing_primary_boundary = |mid: u32, sid: u8| -> Option<(u32, u8)> {
+        if primary_boundaries.is_empty() {
+            return None;
+        }
+        let mdef = &program.machines[mid as usize];
+        let mut cur = Some(sid);
+        while let Some(s) = cur {
+            if primary_boundaries.contains(&(mid, s)) {
+                return Some((mid, s));
+            }
+            cur = mdef.states[s as usize].parent;
+        }
+        None
+    };
+    let parent_primary_boundary = |mid: u32, b_sid: u8| -> Option<(u32, u8)> {
+        let mdef = &program.machines[mid as usize];
+        let mut cur = mdef.states[b_sid as usize].parent;
+        while let Some(s) = cur {
+            if primary_boundaries.contains(&(mid, s)) {
+                return Some((mid, s));
+            }
+            cur = mdef.states[s as usize].parent;
+        }
+        None
+    };
+
     // Pass 1c: tree-DFS Uchiguri layout for state-scoped `static mut` buffers (`owner_state.is_some()`).
     // Ancestors occupy lower offsets and mutually exclusive siblings share the exact same sub-range
     // inside their target space (named bank or main Uchiguri RAM).
     let mut state_globals_by_space: BTreeMap<(Option<String>, usize), Vec<Vec<usize>>> =
         BTreeMap::new();
+    let mut boundary_state_globals: HashMap<(u32, u8), Vec<Vec<usize>>> = HashMap::new();
     for (gid, g) in program.globals.iter().enumerate() {
         if g.in_rom || g.is_extern || g.fixed_addr.is_some() {
             continue;
@@ -224,6 +310,16 @@ pub fn allocate_uchiguri_with_analysis(
             .filter(|s| banked_spaces.contains(*s))
             .cloned();
         let st_count = program.machines[mid].states.len();
+        if space_key.is_none()
+            && !g.init.iter().any(|&b| b != 0)
+            && let Some(b_key) = enclosing_primary_boundary(mid_u32, st_idx_u8)
+        {
+            let entry = boundary_state_globals
+                .entry(b_key)
+                .or_insert_with(|| vec![Vec::new(); st_count]);
+            entry[st_idx].push(gid);
+            continue;
+        }
         let entry = state_globals_by_space
             .entry((space_key, mid))
             .or_insert_with(|| vec![Vec::new(); st_count]);
@@ -625,6 +721,18 @@ pub fn allocate_uchiguri_with_analysis(
     }
 
     // 4. Bottom-up call-tree RAM overlay offsets, retaining recursion checks.
+    // For Resident RAM, boundary-owned functions have effective size 0 (their frames live
+    // in disjoint per-boundary RAM regions), while DFS still traverses through them so
+    // `Resident -> Boundary -> Resident` call chains never overlap (#778).
+    let res_frame_sizes: Vec<u16> = (0..n)
+        .map(|i| {
+            if fn_to_boundary.contains_key(&i) {
+                0
+            } else {
+                frame_sizes[i]
+            }
+        })
+        .collect();
     let mut state = vec![0u8; n];
     let mut fn_overlay_offset = vec![0u16; n];
     fn dfs(
@@ -664,7 +772,7 @@ pub fn allocate_uchiguri_with_analysis(
                 i,
                 program,
                 &callees,
-                &frame_sizes,
+                &res_frame_sizes,
                 &mut state,
                 &mut fn_overlay_offset,
             )?;
@@ -710,7 +818,7 @@ pub fn allocate_uchiguri_with_analysis(
                             || f.name == "main"
                             || !trans_callback_extern[v])
                 })
-                .map(|&v| fn_overlay_offset[v].saturating_add(frame_sizes[v]))
+                .map(|&v| fn_overlay_offset[v].saturating_add(res_frame_sizes[v]))
                 .max()
                 .unwrap_or(0);
             fn_overlay_offset[u] = fn_overlay_offset[u].max(cb_max_end);
@@ -719,7 +827,7 @@ pub fn allocate_uchiguri_with_analysis(
             let mut changed = false;
             for u in 0..n {
                 for &v in &callees[u] {
-                    let req = fn_overlay_offset[v].saturating_add(frame_sizes[v]);
+                    let req = fn_overlay_offset[v].saturating_add(res_frame_sizes[v]);
                     if req > fn_overlay_offset[u] {
                         fn_overlay_offset[u] = req;
                         changed = true;
@@ -793,7 +901,7 @@ pub fn allocate_uchiguri_with_analysis(
     let mut main_end = overlay_base;
 
     for i in 0..n {
-        if program.functions[i].is_test || in_any_isr[i] {
+        if program.functions[i].is_test || in_any_isr[i] || fn_to_boundary.contains_key(&i) {
             continue;
         }
         let func = &program.functions[i];
@@ -897,6 +1005,177 @@ pub fn allocate_uchiguri_with_analysis(
         }
     }
 
+    // 7. Pack per-`#[swap_boundary]` primary-space RAM regions (state buffers + boundary-local
+    //    function frames) downward from each boundary's window ceiling (`ram_base` for top-level
+    //    boundaries, or `parent_boundary_ram_base` for nested child boundaries, #778).
+    let mut boundary_ram_regions: HashMap<(u32, u8), (u16, u16)> = HashMap::new();
+    if !primary_boundaries.is_empty() {
+        let mut sorted_boundaries: Vec<(u32, u8)> = primary_boundaries.iter().copied().collect();
+        sorted_boundaries.sort_by_key(|&(mid, sid)| {
+            (
+                program.machines[mid as usize].ancestors(sid).len(),
+                mid,
+                sid,
+            )
+        });
+        for b_key @ (mid, b_sid) in sorted_boundaries {
+            let b_ceiling = parent_primary_boundary(mid, b_sid)
+                .and_then(|p| boundary_ram_regions.get(&p).map(|&(base, _)| base))
+                .unwrap_or(ram_base);
+            let mdef = &program.machines[mid as usize];
+
+            // 7a. Relative layout of boundary state buffers (tree-overlaid within this boundary).
+            let mut rel_global_addrs: HashMap<u32, u16> = HashMap::new();
+            let mut rel_global_entries: Vec<GlobalRamEntry> = Vec::new();
+            let mut max_b_align: u16 = 1;
+            let state_bufs_end = if let Some(b_state_globals) = boundary_state_globals.get(&b_key) {
+                for gids in b_state_globals {
+                    for &gid in gids {
+                        max_b_align = max_b_align.max(program.globals[gid].align.max(1));
+                    }
+                }
+                alloc_state_buffer_subtree(
+                    program,
+                    mdef,
+                    b_sid as usize,
+                    0,
+                    None,
+                    None,
+                    b_state_globals,
+                    &mut rel_global_addrs,
+                    &mut rel_global_entries,
+                )?
+            } else {
+                0
+            };
+
+            // 7b. Relative layout of boundary-local function frames (bottom-up call-tree DFS
+            //     traversing through Resident/other boundaries with size 0).
+            let b_frame_sizes: Vec<u16> = (0..n)
+                .map(|i| {
+                    if !program.functions[i].is_test
+                        && !in_any_isr[i]
+                        && fn_to_boundary.get(&i) == Some(&b_key)
+                    {
+                        frame_sizes[i]
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut b_state = vec![0u8; n];
+            let mut b_fn_offset = vec![0u16; n];
+            for i in 0..n {
+                if !program.functions[i].is_test {
+                    dfs(
+                        i,
+                        program,
+                        &callees,
+                        &b_frame_sizes,
+                        &mut b_state,
+                        &mut b_fn_offset,
+                    )?;
+                }
+            }
+            if !pub_callbacks.is_empty() {
+                for u in 0..n {
+                    let f = &program.functions[u];
+                    if f.is_test || program.is_isr_root(f) || !trans_callback_extern[u] {
+                        continue;
+                    }
+                    let cb_max_end = pub_callbacks
+                        .iter()
+                        .filter(|&&v| {
+                            v != u
+                                && (!is_ext_callback_root(f)
+                                    || f.name == "main"
+                                    || !trans_callback_extern[v])
+                        })
+                        .map(|&v| b_fn_offset[v].saturating_add(b_frame_sizes[v]))
+                        .max()
+                        .unwrap_or(0);
+                    b_fn_offset[u] = b_fn_offset[u].max(cb_max_end);
+                }
+                for _ in 0..n {
+                    let mut changed = false;
+                    for u in 0..n {
+                        for &v in &callees[u] {
+                            let req = b_fn_offset[v].saturating_add(b_frame_sizes[v]);
+                            if req > b_fn_offset[u] {
+                                b_fn_offset[u] = req;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            let b_frames_size: u16 = (0..n)
+                .filter(|&i| b_frame_sizes[i] > 0)
+                .map(|i| b_fn_offset[i].saturating_add(b_frame_sizes[i]))
+                .max()
+                .unwrap_or(0);
+
+            let b_size = state_bufs_end.saturating_add(b_frames_size);
+            if b_size == 0 {
+                boundary_ram_regions.insert(b_key, (b_ceiling, b_ceiling));
+                continue;
+            }
+            let raw_base = b_ceiling.saturating_sub(b_size);
+            let aligned_base = raw_base & !(max_b_align.max(1) - 1);
+            let b_ram_base = aligned_base.max(primary_sp_start);
+
+            for (gid, rel) in rel_global_addrs {
+                global_addrs.insert(gid, b_ram_base.wrapping_add(rel));
+            }
+            for mut ge in rel_global_entries {
+                ge.addr = b_ram_base.wrapping_add(ge.addr);
+                global_entries.push(ge);
+            }
+            let b_frames_base = b_ram_base.wrapping_add(state_bufs_end);
+            for i in 0..n {
+                if program.functions[i].is_test
+                    || in_any_isr[i]
+                    || fn_to_boundary.get(&i) != Some(&b_key)
+                {
+                    continue;
+                }
+                let func = &program.functions[i];
+                let fn_base = b_frames_base.wrapping_add(b_fn_offset[i]);
+                for (slot_idx, &rel) in local_rel_offsets[i].iter().enumerate() {
+                    let sid = slot_idx as SlotId;
+                    let addr = canonical_slot_override
+                        .get(&(func.id, sid))
+                        .copied()
+                        .unwrap_or_else(|| fn_base.wrapping_add(rel));
+                    slot_addrs.insert((func.id, sid), addr);
+                }
+                let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
+                fn_scratch_bases.insert(func.id, scratch_base);
+                if let Some(rel) = outer_ix_spill_rel[i] {
+                    fn_outer_ix_spill_addrs.insert(func.id, scratch_base.wrapping_add(rel));
+                }
+                let sb_lo = scratch_base.wrapping_add(dedicated_scratch_bytes[i]);
+                let sb_hi = scratch_base.wrapping_add(scratch_sizes[i]);
+                if sb_hi > sb_lo {
+                    fn_sb_scratch_ranges.insert(func.id, (sb_lo, sb_hi));
+                }
+                fn_frames.push(FnRamFrame {
+                    func_id: func.id,
+                    name: func.name.clone(),
+                    locals_base: fn_base,
+                    locals_size: locals_sizes[i],
+                    scratch_base,
+                    scratch_size: scratch_sizes[i],
+                    stack_depth: None,
+                });
+            }
+            boundary_ram_regions.insert(b_key, (b_ram_base, b_ceiling));
+        }
+    }
+
     Ok(RamLayout {
         ram_base,
         init_ram_end,
@@ -912,6 +1191,7 @@ pub fn allocate_uchiguri_with_analysis(
         global_entries,
         fn_frames,
         machine_stage_addr,
+        boundary_ram_regions,
     })
 }
 

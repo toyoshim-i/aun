@@ -468,6 +468,14 @@ fn compute_blob_disk_key(
         .unwrap_or_default();
     let blob_rom_set: BTreeSet<usize> = blob.rom_global_ids.iter().copied().collect();
     h.update_u16(env.layout.ram_base);
+    if let Some(&(b_base, b_end)) = env
+        .layout
+        .boundary_ram_regions
+        .get(&(blob.machine_id, blob.state_id))
+    {
+        h.update_u16(b_base);
+        h.update_u16(b_end);
+    }
     h.update_str(&format!("{:?}", env.layout.machine_stage_addr));
     for (gid, g) in env.program.globals.iter().enumerate() {
         let relevant = match g.owner_state {

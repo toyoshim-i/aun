@@ -366,10 +366,11 @@ pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut LirEmission, disp: i8) {
 }
 
 pub(super) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
-    b::offset(
-        b::symbol("__aun_ram"),
-        i32::from(addr.wrapping_sub(ram_base)),
-    )
+    if addr >= ram_base {
+        b::offset(b::symbol("__aun_ram"), i32::from(addr - ram_base))
+    } else {
+        b::arg(&addr)
+    }
 }
 pub(super) fn fmt_uchiguri_mem(ram_base: u16, addr: u16) -> b::Arg {
     b::mem(fmt_uchiguri_imm(ram_base, addr))
@@ -1709,6 +1710,20 @@ pub fn emit_overlay_blob_body_z80_lir(
     blob: &LoadOpSpec,
     available_runtime_helpers: &BTreeSet<String>,
 ) -> Result<LirEmission, String> {
+    let blob_layout_owned;
+    let layout = if let Some(&(b_base, _)) = layout
+        .boundary_ram_regions
+        .get(&(blob.machine_id, blob.state_id))
+        && b_base < layout.ram_base
+    {
+        blob_layout_owned = RamLayout {
+            ram_base: b_base,
+            ..layout.clone()
+        };
+        &blob_layout_owned
+    } else {
+        layout
+    };
     let mut asm = LirEmission::new();
     asm.emit_item(crate::lir::LirItem::Equ(
         "__aun_ram".to_string(),

@@ -2100,3 +2100,223 @@ fn issue779_three_u8_accumulators_and_single_token_load() {
         assert_eq!(cpu.read8(out.symbols["OUT_G"] + 1), 0xCC, "OUT_G[1]");
     }
 }
+
+/// Issue #778: When code and RAM share the same space (`MainRam`), each `#[swap_boundary]`
+/// state packs its own state-scoped `static mut` buffers and boundary-local Uchiguri function
+/// frames downward from its own overlay window ceiling instead of inflating Resident `__aun_ram`.
+#[test]
+fn z80_e2e_issue778_per_boundary_ram_and_local_frame_packing() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0x3FFF;
+            stack MainStack @ 0x3F00..0x3FFF;
+            on_swap(ops: &const [LoadOp]) => swap_hook(ops);
+        }
+
+        static mut LAST_LOAD_ID: u8 = 0xFFu8;
+        static mut OUT_SYS: u8 = 0u8;
+        static mut OUT_ST1: u8 = 0u8;
+        static mut OUT_SYS2: u8 = 0u8;
+
+        fn swap_hook(ops: &const [LoadOp]) {
+            for i in 0u8..(ops.len() as u8) {
+                LAST_LOAD_ID = ops[i].blob_id;
+            }
+        }
+
+        machine Game {
+            #[swap_boundary]
+            state Play {
+                #[zero_on_enter]
+                static mut PLAY_BUF: [u8; 64];
+
+                #[swap_boundary]
+                state System {
+                    #[zero_on_enter]
+                    static mut R2P_LINE: [u8; 176];
+                };
+
+                #[swap_boundary]
+                state Stage1;
+
+                initial System;
+            }
+
+            transitions {
+                Play::System -> Play::Stage1;
+                Play::Stage1 -> Play::System;
+            }
+
+            on Play {
+                fn bump_play(&mut self, v: u8) -> u8 {
+                    PLAY_BUF[0] = PLAY_BUF[0] +% v;
+                    PLAY_BUF[63] = PLAY_BUF[63] +% 1u8;
+                    PLAY_BUF[0] +% PLAY_BUF[63]
+                }
+            }
+
+            on Play::System {
+                fn tick(&mut self, seed: u8) {
+                    let mut scratch: [u8; 128] = [0u8; 128];
+                    let mut acc: u8 = R2P_LINE[0] +% R2P_LINE[175];
+                    for i in 0u8..16u8 {
+                        R2P_LINE[i] = seed +% i;
+                        scratch[i] = R2P_LINE[i] +% 1u8;
+                    }
+                    acc = acc +% scratch[0] +% scratch[15];
+                    acc = acc +% self.bump_play(10u8);
+                    if seed == 5u8 {
+                        OUT_SYS = acc;
+                    } else {
+                        OUT_SYS2 = acc;
+                    }
+                    goto Play::Stage1;
+                }
+            }
+
+            on Play::Stage1 {
+                fn tick(&mut self, seed: u8) {
+                    OUT_ST1 = self.bump_play(seed);
+                    goto Play::System;
+                }
+            }
+
+            initial Play;
+        }
+
+        static mut G: Game = Game::new();
+
+        #[export_name("_main")]
+        pub fn main() {
+            G = Game::new();
+            G.tick(5u8);
+            G.tick(7u8);
+            G.tick(3u8);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #778");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        auto_ram_base: true,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_external_asms(&prog, &[], opts).expect("z80 #778");
+
+    let rep = &out.memory_report;
+    let res_ram_base = rep.ram_base;
+    let play_ov = rep
+        .overlays
+        .iter()
+        .find(|o| o.state_name.ends_with("::Play"))
+        .expect("Play overlay");
+    let sys_ov = rep
+        .overlays
+        .iter()
+        .find(|o| o.state_name.ends_with("::System"))
+        .expect("System overlay");
+    let st1_ov = rep
+        .overlays
+        .iter()
+        .find(|o| o.state_name.ends_with("::Stage1"))
+        .expect("Stage1 overlay");
+
+    // 1. Resident RAM must stay small (excludes Play's 64B and System's 176B + 128B).
+    assert!(
+        rep.ram_bytes < 128,
+        "issue #778: Resident RAM ({}B) must exclude boundary state buffers & frames",
+        rep.ram_bytes
+    );
+    // 2. Play::PLAY_BUF sits below Resident ram_base; Play::System::R2P_LINE sits below PLAY_BUF.
+    let play_buf_addr = out
+        .symbols
+        .iter()
+        .find(|(k, _)| k.ends_with("PLAY_BUF"))
+        .map(|(_, &v)| v)
+        .expect("PLAY_BUF sym");
+    let r2p_addr = out
+        .symbols
+        .iter()
+        .find(|(k, _)| k.ends_with("R2P_LINE"))
+        .map(|(_, &v)| v)
+        .expect("R2P_LINE sym");
+    assert!(
+        play_buf_addr < res_ram_base,
+        "issue #778: PLAY_BUF (0x{play_buf_addr:04X}) must sit below Resident ram_base (0x{res_ram_base:04X})"
+    );
+    assert!(
+        r2p_addr < play_buf_addr,
+        "issue #778: R2P_LINE (0x{r2p_addr:04X}) must sit below parent PLAY_BUF (0x{play_buf_addr:04X})"
+    );
+    // 3. Sibling Stage1's overlay window limit must NOT be shrunk by System's 176B + 128B RAM.
+    assert!(
+        st1_ov.limit >= sys_ov.limit.saturating_add(280),
+        "issue #778: Stage1 limit (0x{:04X}) must exceed System limit (0x{:04X}) by >= 280B (Play limit 0x{:04X}, res_ram_base 0x{res_ram_base:04X})",
+        st1_ov.limit,
+        sys_ov.limit,
+        play_ov.limit
+    );
+
+    // 4. Execute on Z80 VM: verify System -> Stage1 -> System round-trip, #[zero_on_enter]
+    //    zeroing R2P_LINE on re-entry into System, local 128B scratch, and PLAY_BUF persistence.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let find_ov = |suffix: &str| {
+        out.overlays
+            .iter()
+            .find(|o| o.state_name == suffix || o.state_name.ends_with(&format!("::{suffix}")))
+            .expect(suffix)
+    };
+    let ov_play = find_ov("Play");
+    let ov_sys = find_ov("System");
+    let ov_st1 = find_ov("Stage1");
+    cpu.ram[ov_play.origin as usize..ov_play.origin as usize + ov_play.bin.len()]
+        .copy_from_slice(&ov_play.bin);
+    cpu.ram[ov_sys.origin as usize..ov_sys.origin as usize + ov_sys.bin.len()]
+        .copy_from_slice(&ov_sys.bin);
+    cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+    cpu.write8(play_buf_addr, 0);
+    cpu.write8(play_buf_addr + 63, 0);
+    cpu.write8(r2p_addr, 0);
+    cpu.write8(r2p_addr + 175, 0);
+
+    let last_id_addr = out.symbols["LAST_LOAD_ID"];
+    let mut prev_id = cpu.read8(last_id_addr);
+    cpu.sp = 0x3FF0;
+    let sp0 = cpu.sp;
+    cpu.push16(0xFFFF);
+    cpu.write8(0xFFFF, 0x76);
+    cpu.pc = out.symbols["_main"];
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 300_000, "Z80 step timeout");
+        cpu.step(&mut hal);
+        let cur_id = cpu.read8(last_id_addr);
+        if cur_id != prev_id {
+            prev_id = cur_id;
+            if cur_id == ov_st1.id {
+                cpu.ram[ov_st1.origin as usize..ov_st1.origin as usize + ov_st1.bin.len()]
+                    .copy_from_slice(&ov_st1.bin);
+            } else if cur_id == ov_sys.id {
+                cpu.ram[ov_sys.origin as usize..ov_sys.origin as usize + ov_sys.bin.len()]
+                    .copy_from_slice(&ov_sys.bin);
+                // Dirty R2P_LINE before #[zero_on_enter] runs to prove re-entry zeroes it!
+                cpu.write8(r2p_addr, 0xEE);
+                cpu.write8(r2p_addr + 175, 0xDD);
+            }
+        }
+    }
+    assert_eq!(cpu.sp, sp0, "issue #778 stack imbalance");
+    // 1st tick (System, seed=5): scratch[0]=6, scratch[15]=21, bump_play(10)=10+1=11 -> 38.
+    assert_eq!(cpu.read8(out.symbols["OUT_SYS"]), 38, "OUT_SYS mismatch");
+    // 2nd tick (Stage1, seed=7): PLAY_BUF[0]=10+7=17, PLAY_BUF[63]=2 -> 19.
+    assert_eq!(cpu.read8(out.symbols["OUT_ST1"]), 19, "OUT_ST1 mismatch");
+    // 3rd tick (System re-entered, seed=3): R2P_LINE zeroed by #[zero_on_enter] (0+0),
+    // scratch[0]=4, scratch[15]=19, bump_play(10)=(17+10)+(2+1)=30 -> 53.
+    assert_eq!(
+        cpu.read8(out.symbols["OUT_SYS2"]),
+        53,
+        "OUT_SYS2 mismatch (#[zero_on_enter] on re-entry)"
+    );
+}

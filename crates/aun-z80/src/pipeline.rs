@@ -734,8 +734,12 @@ impl<'a> PipelineEnv<'a> {
         let probe_base = (align_up_usize(sp_start as usize, max_global_align)
             .min(ram_ceiling.saturating_sub(1) as usize)
             .min(0xFFFF)) as u16;
-        let probe_layout =
-            uchiguri::allocate_uchiguri_with_analysis(self.program, &self.analysis, probe_base)?;
+        let probe_layout = uchiguri::allocate_uchiguri_with_overlay_plan(
+            self.program,
+            &self.analysis,
+            probe_base,
+            Some(plan),
+        )?;
         let probe_priv = build_fn_private_ranges(self.program, &self.analysis, &probe_layout);
         let probe_sb = build_fn_sb_ranges(&self.analysis, &probe_layout);
         let probe_opts = CompileOptions {
@@ -771,10 +775,11 @@ impl<'a> PipelineEnv<'a> {
                         "auto ram_base placement failed: RAM exceeds lower space bound 0x{sp_start:04X}"
                     ));
                 }
-                let cand_layout = uchiguri::allocate_uchiguri_with_analysis(
+                let cand_layout = uchiguri::allocate_uchiguri_with_overlay_plan(
                     self.program,
                     &self.analysis,
                     candidate,
+                    Some(plan),
                 )?;
                 let cand_end_excl = (cand_layout.ram_end as u32) + ext_ram_bytes;
                 if cand_end_excl <= ram_ceiling {
@@ -811,7 +816,12 @@ pub fn compile_z80_with_external_asms(
         opts.ram_base = probe_env.resolve_auto_ram_base(&plan)?;
     }
     let env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
-    let layout = uchiguri::allocate_uchiguri_with_analysis(program, &env.analysis, opts.ram_base)?;
+    let layout = uchiguri::allocate_uchiguri_with_overlay_plan(
+        program,
+        &env.analysis,
+        opts.ram_base,
+        Some(&plan),
+    )?;
     let fn_private_ranges = build_fn_private_ranges(program, &env.analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&env.analysis, &layout);
 
@@ -1161,8 +1171,17 @@ fn link_overlays(
                 sp_start.max(space_global_hwm_for_state(space_name, mid, sid).unwrap_or(sp_start))
             };
             let mut budget_end = sp_end;
-            if layout.ram_base >= origin && layout.ram_base <= sp_end {
-                budget_end = budget_end.min(layout.ram_base.saturating_sub(1));
+            let ram_floor = if space_name == primary_space_name {
+                layout
+                    .boundary_ram_regions
+                    .get(&(mid, sid))
+                    .map(|&(b_base, _)| b_base)
+                    .unwrap_or(layout.ram_base)
+            } else {
+                layout.ram_base
+            };
+            if ram_floor >= origin && ram_floor <= sp_end {
+                budget_end = budget_end.min(ram_floor.saturating_sub(1));
             }
             if let Some(target) = &program.target {
                 for st in &target.stacks {
@@ -1740,8 +1759,17 @@ fn link_overlays(
                             };
 
                             let mut budget_end = sp_end;
-                            if layout.ram_base >= origin && layout.ram_base <= sp_end {
-                                budget_end = budget_end.min(layout.ram_base.saturating_sub(1));
+                            let ram_floor = if blob.space_name == primary_space_name {
+                                layout
+                                    .boundary_ram_regions
+                                    .get(&(blob.machine_id, blob.state_id))
+                                    .map(|&(b_base, _)| b_base)
+                                    .unwrap_or(layout.ram_base)
+                            } else {
+                                layout.ram_base
+                            };
+                            if ram_floor >= origin && ram_floor <= sp_end {
+                                budget_end = budget_end.min(ram_floor.saturating_sub(1));
                             }
                             if let Some(target) = &program.target {
                                 for st in &target.stacks {
