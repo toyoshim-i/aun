@@ -338,8 +338,9 @@ __bb2:
         "issue #399: expected lsr r3, r6, #17 rematerialized as lsr r12, r6, #17 without [r9, #344] spill:\n{out}"
     );
     assert!(
-        out.contains("    adds r6, r6, r1\n") && !out.contains("mov r6, r8"),
-        "issue #399 bonus: expected adds+ldr+adc+mov folded to adds r6, r6, r1:\n{out}"
+        (out.contains("    adds r6, r6, r1\n") || out.contains("    adds r6, r6, r0\n"))
+            && !out.contains("mov r6, r8"),
+        "issue #399 bonus: expected adds+ldr+adc+mov folded to adds r6, r6, r0/r1:\n{out}"
     );
 }
 

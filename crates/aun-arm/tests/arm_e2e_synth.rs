@@ -1434,3 +1434,148 @@ fn arm_e2e_issue768_mix_ramp_send_and_rv_mix_spills() {
         "issue #768: rv_mix VM mismatch"
     );
 }
+
+#[test]
+fn arm_e2e_issue781_mix_ramp_4bus_uses_r12_and_r1() {
+    let src = r#"
+        target rp2350 : arm(cortex_m33) {
+            space Flash @ 0x10000000..0x10040000;
+            space Sram  @ 0x20000000..0x20040000;
+            stack MainStack @ 0x2003F000..0x20040000;
+        }
+
+        type Q16 = fixed<i32, 16>;
+
+        static mut VOICE_OSC: [i16; 32] @ 0x20010000;
+        static mut BUS_L: [i32; 32] @ 0x20010100;
+        static mut BUS_R: [i32; 32] @ 0x20010180;
+        static mut BUS_M: [i32; 32] @ 0x20010200;
+        static mut BUS_S: [i32; 32] @ 0x20010280;
+        volatile static mut RES781: u32 @ 0x20010700;
+
+        #[inline(always)]
+        fn mul_wb(a: i32, b: i16) -> i32 {
+            (Q16::from_raw(a) * Q16::from_raw(b as i32)).raw()
+        }
+
+        #[inline(never)]
+        fn render_voice_mix_ramp(
+            gl_in: i32,
+            gr_in: i32,
+            gm_in: i32,
+            gs_in: i32,
+            d_gl: i32,
+            d_gr: i32,
+            d_gm: i32,
+            d_gs: i32,
+            send: i32,
+            len: u32 in 1..=32,
+        ) {
+            let mut gl: i32 = gl_in;
+            let mut gr: i32 = gr_in;
+            let mut gm: i32 = gm_in;
+            let mut gs: i32 = gs_in;
+            if send == 0i32 {
+                for n in 0u32..len {
+                    let s: i16 = VOICE_OSC[n];
+                    gl = gl +% d_gl;
+                    gr = gr +% d_gr;
+                    gm = gm +% d_gm;
+                    BUS_L[n] = BUS_L[n] +% mul_wb(gl >> 5i32, s);
+                    BUS_R[n] = BUS_R[n] +% mul_wb(gr >> 5i32, s);
+                    BUS_M[n] = BUS_M[n] +% mul_wb(gm >> 5i32, s);
+                }
+            } else {
+                for n in 0u32..len {
+                    let s: i16 = VOICE_OSC[n];
+                    gl = gl +% d_gl;
+                    gr = gr +% d_gr;
+                    gm = gm +% d_gm;
+                    gs = gs +% d_gs;
+                    BUS_L[n] = BUS_L[n] +% mul_wb(gl >> 5i32, s);
+                    BUS_R[n] = BUS_R[n] +% mul_wb(gr >> 5i32, s);
+                    BUS_M[n] = BUS_M[n] +% mul_wb(gm >> 5i32, s);
+                    BUS_S[n] = BUS_S[n] +% mul_wb(gs >> 5i32, s);
+                }
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..32u32 {
+                VOICE_OSC[i] = ((i as i32) *% 113i32 -% 1500i32) as i16;
+                BUS_L[i] = 0i32;
+                BUS_R[i] = 0i32;
+                BUS_M[i] = 0i32;
+                BUS_S[i] = 0i32;
+            }
+            render_voice_mix_ramp(
+                0x0040_0000i32,
+                0x0030_0000i32,
+                0x0020_0000i32,
+                0x0010_0000i32,
+                0x0001_0000i32,
+                0x0002_0000i32,
+                0x0000_8000i32,
+                0x0000_4000i32,
+                1i32,
+                32u32,
+            );
+            let mut sum: u32 = 0u32;
+            for i in 0u32..32u32 {
+                sum = sum +% (BUS_L[i] as u32) +% (BUS_R[i] as u32) +% (BUS_M[i] as u32) +% (BUS_S[i] as u32);
+            }
+            RES781 = sum;
+            loop {}
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #781");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #781");
+    let mix_asm = out
+        .asm_listing
+        .split("// fn render_voice_mix_ramp ")
+        .nth(1)
+        .expect("render_voice_mix_ramp")
+        .split("// fn ")
+        .next()
+        .unwrap();
+    let send_loop = mix_asm
+        .split("__render_voice_mix_ramp_")
+        .find(|chunk| chunk.contains("#384]") && chunk.contains("blo "))
+        .expect("send!=0 inner loop");
+    let send_r9_ops = send_loop.matches("[r9, #").count();
+    assert!(
+        send_r9_ops <= 1,
+        "issue #781: send!=0 4-bus inner loop must have <= 1 [r9] reload, got {send_r9_ops}:\n{mix_asm}"
+    );
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    let mut exp: u32 = 0;
+    let mut gl = 0x0040_0000i32;
+    let mut gr = 0x0030_0000i32;
+    let mut gm = 0x0020_0000i32;
+    let mut gs = 0x0010_0000i32;
+    for i in 0..32i32 {
+        let s = (i * 113 - 1500) as i16 as i64;
+        gl = gl.wrapping_add(0x0001_0000);
+        gr = gr.wrapping_add(0x0002_0000);
+        gm = gm.wrapping_add(0x0000_8000);
+        gs = gs.wrapping_add(0x0000_4000);
+        let bl = (((gl >> 5) as i64 * s) >> 16) as i32;
+        let br = (((gr >> 5) as i64 * s) >> 16) as i32;
+        let bm = (((gm >> 5) as i64 * s) >> 16) as i32;
+        let bs = (((gs >> 5) as i64 * s) >> 16) as i32;
+        exp = exp
+            .wrapping_add(bl as u32)
+            .wrapping_add(br as u32)
+            .wrapping_add(bm as u32)
+            .wrapping_add(bs as u32);
+    }
+    assert_eq!(
+        vm.read32(0x2001_0700),
+        exp,
+        "issue #781: 4-bus render_voice_mix_ramp VM mismatch"
+    );
+}

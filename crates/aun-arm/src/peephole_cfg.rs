@@ -105,7 +105,7 @@ fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
     Some((lo_s.trim().parse().ok()?, hi_s.trim().parse().ok()?))
 }
 
-fn parse_r9_word_mem(line: &str) -> Option<(&str, &str, u32)> {
+pub(crate) fn parse_r9_word_mem(line: &str) -> Option<(&str, &str, u32)> {
     let (mn, ops) = split_insn(line)?;
     if !matches!(mn, "str" | "ldr") {
         return None;
@@ -446,28 +446,34 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
 
         // Re-split in case loop hoisting prepended `ldr` lines before headers.
         let mut flat = flatten(chunk);
-        let end = flat.len();
-        optimize_fn_chunk(&mut flat, 0, end);
-
-        // #503: earlier rewrites may pack several lines (e.g. hoisted loads + a label) into one
-        // entry; re-split so loop rotation sees every label and header instruction.
+        let n = flat.len();
+        optimize_fn_chunk(&mut flat, 0, n);
+        // #503: re-split so loop rotation sees every label and header instruction.
         let mut flat = flatten(flat);
-        let end = flat.len();
-        rotate_r9_bound_loops_cfg(&mut flat, 0, end);
-
-        // #519: after rotation the guard no longer occupies scratch registers
-        // inside the loop. Recompute liveness before allocating invariant loads.
+        let n = flat.len();
+        rotate_r9_bound_loops_cfg(&mut flat, 0, n);
+        // #519: recompute liveness after rotation before allocating invariant loads.
         let mut flat = flatten(flat);
-        let end = flat.len();
-        if flat.iter().any(|l| l.trim().starts_with("smlawb ")) {
-            demote_short_loop_cs_temps_cfg(&mut flat, 0, end);
-            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, end);
-            hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
-        } else if flat.iter().any(|l| l.contains("[r9,")) {
-            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, end);
-            hoist_loop_r9_loads_cfg(&mut flat, 0, end, true);
+        let n = flat.len();
+        let has_smlawb = flat.iter().any(|l| l.trim().starts_with("smlawb "));
+        if has_smlawb {
+            demote_short_loop_cs_temps_cfg(&mut flat, 0, n);
         }
-        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, 0, end);
+        if has_smlawb || flat.iter().any(|l| l.contains("[r9,")) {
+            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, n);
+            hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
+        }
+        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, 0, n);
+        let mut flat = flatten(flat);
+        if flat.iter().any(|l| l.contains("[r9,")) {
+            let n = flat.len();
+            hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
+            flat = flatten(flat);
+            let n = flat.len();
+            if crate::peephole_loop::retarget_multi_r9_reload_reg_cfg(&mut flat, 0, n) {
+                hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
+            }
+        }
         flatten(flat)
     });
 
@@ -1648,7 +1654,9 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                                         "smlawb"
                                             | "mul"
                                             | "add"
+                                            | "adds"
                                             | "sub"
+                                            | "subs"
                                             | "rsb"
                                             | "and"
                                             | "orr"

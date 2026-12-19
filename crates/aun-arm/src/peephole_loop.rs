@@ -1141,6 +1141,271 @@ fn eliminate_redundant_mov_imm(asm: &str) -> String {
     res
 }
 
+/// Frees a scratch register in a single-BB call-free loop that still contains read-only
+/// `[r9, #off]` loads so the immediately following `hoist_loop_r9_loads_cfg` can hoist more
+/// loop-invariant loads out of the loop (#781):
+/// 1. Consolidates a single-def short-lived scratch register (`r0..r3, r11, r12`) into another
+///    already-used loop scratch register that is dead across its short live range.
+/// 2. Splits a register (`r1`, `r0`, `r2`, `r3`, `r12`) whose only definitions in the loop are
+///    `K >= 2` read-only `ldr r, [r9, #off]` loads by retargeting `K - 1` of them (and their
+///    uses) into locally-dead loop scratch registers, leaving `r` with a single definition that
+///    `hoist_loop_r9_loads_cfg` can hoist directly into the preheader.
+pub(crate) fn retarget_multi_r9_reload_reg_cfg(
+    lines: &mut [String],
+    fn_start: usize,
+    fn_end: usize,
+) -> bool {
+    use crate::peephole_cfg::{
+        compute_fn_liveness, insn_use_def, parse_r9_word_mem, reg_mask, split_insn,
+    };
+    let len = fn_end - fn_start;
+    if len < 6 {
+        return false;
+    }
+    // Require a `push {` prologue (matching `hoist_loop_r9_loads_cfg`) and no `r9` address escape.
+    if !lines[fn_start..fn_end]
+        .iter()
+        .any(|l| l.trim().starts_with("push {"))
+        || lines[fn_start..fn_end].iter().any(|l| {
+            let t = l.trim();
+            t.contains("r9")
+                && !t.contains("[r9, #")
+                && !t.starts_with("//")
+                && !t.starts_with("movw r9,")
+                && !t.starts_with("movt r9,")
+        })
+    {
+        return false;
+    }
+    let mut changed = false;
+
+    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+        {
+            label_off.insert(lbl.to_string(), off);
+        } else if let Some(tgt) = parse_branch_target(t) {
+            branch_srcs.entry(tgt.to_string()).or_default().push(off);
+        }
+    }
+
+    let mut headers: Vec<(String, usize)> = label_off.into_iter().collect();
+    headers.sort_unstable_by_key(|&(_, off)| off);
+
+    const SCRATCH_REGS: [&str; 6] = ["r11", "r3", "r2", "r0", "r1", "r12"];
+
+    for (hdr_lbl, h_off) in headers {
+        if h_off == 0 {
+            continue;
+        }
+        let Some(srcs) = branch_srcs.get(&hdr_lbl) else {
+            continue;
+        };
+        let back_edges: Vec<usize> = srcs.iter().copied().filter(|&s| s > h_off).collect();
+        if back_edges.len() != 1 || srcs.iter().any(|&s| s < h_off) {
+            continue;
+        }
+        let latch_off = back_edges[0];
+        let body = &lines[fn_start + h_off..=fn_start + latch_off];
+        if !body.iter().any(|l| l.contains("[r9, #"))
+            || body
+                .iter()
+                .any(|l| l.trim().starts_with("str") && l.contains("[r9,"))
+        {
+            continue;
+        }
+        // Require a straight-line single-BB call-free, IT-free loop body.
+        let single_bb = !body.iter().any(|l| l.contains('\n'))
+            && body[..body.len() - 1].iter().all(|l| {
+                let t = l.trim();
+                split_insn(t).is_none_or(|(mn, _)| {
+                    !mn.starts_with('b')
+                        && !mn.starts_with("it")
+                        && !matches!(mn, "cbz" | "cbnz" | "pop" | "push" | "tbb" | "tbh")
+                })
+            })
+            && body[1..].iter().all(|l| {
+                let t = l.trim();
+                t.strip_suffix(':')
+                    .filter(|lbl| !lbl.contains(' '))
+                    .is_none_or(|lbl| {
+                        branch_srcs
+                            .get(lbl)
+                            .is_none_or(|ss| ss.iter().all(|&s| s >= h_off && s <= latch_off))
+                    })
+            });
+        if !single_bb {
+            continue;
+        }
+
+        // Phase 1: Consolidate any single-def short-lived scratch register into another
+        // already-touched loop scratch register so `hoist_loop_r9_loads_cfg` gains a free reg.
+        loop {
+            let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+            let mut loop_touched = 0u16;
+            for o in h_off..=latch_off {
+                let (u, d) = insn_use_def(&lines[fn_start + o], false);
+                loop_touched |= u | d;
+            }
+            let mut did_any = false;
+            for &rc in &["r2", "r3", "r0", "r1", "r12", "r11"] {
+                let rc_m = reg_mask(rc);
+                if (live_before[h_off] & rc_m) != 0 || (loop_touched & rc_m) == 0 {
+                    continue;
+                }
+                let mut first_o: Option<usize> = None;
+                let mut last_o: usize = 0;
+                let mut defs = 0usize;
+                for o in h_off..=latch_off {
+                    let (u, d) = insn_use_def(&lines[fn_start + o], false);
+                    if ((u | d) & rc_m) != 0 {
+                        if first_o.is_none() {
+                            first_o = Some(o);
+                        }
+                        last_o = o;
+                        if (d & rc_m) != 0 {
+                            defs += 1;
+                        }
+                    }
+                }
+                let Some(def_o) = first_o else { continue };
+                if defs != 1 || last_o <= def_o || last_o - def_o > 4 {
+                    continue;
+                }
+                if (live_after[last_o] & rc_m) != 0 {
+                    continue;
+                }
+                let (u_def, d_def) = insn_use_def(&lines[fn_start + def_o], false);
+                if (d_def & rc_m) == 0 || (u_def & rc_m) != 0 {
+                    continue;
+                }
+                let mut span_touched = 0u16;
+                for o in def_o..last_o {
+                    let (u, d) = insn_use_def(&lines[fn_start + o], false);
+                    span_touched |= u | d;
+                }
+                let (u_last, d_last) = insn_use_def(&lines[fn_start + last_o], false);
+                let cand = SCRATCH_REGS.into_iter().find(|&r_alt| {
+                    if r_alt == rc {
+                        return false;
+                    }
+                    let m = reg_mask(r_alt);
+                    (loop_touched & m) != 0
+                        && (live_before[def_o] & m) == 0
+                        && (span_touched & m) == 0
+                        && (u_last & m) == 0
+                        && ((d_last & m) != 0 || (live_after[last_o] & m) == 0)
+                });
+                if let Some(r_alt) = cand {
+                    for o in def_o..=last_o {
+                        lines[fn_start + o] = replace_reg_token(&lines[fn_start + o], rc, r_alt);
+                    }
+                    changed = true;
+                    did_any = true;
+                    break;
+                }
+            }
+            if !did_any {
+                break;
+            }
+        }
+
+        // Phase 2: Split a register whose only loop defs are `K >= 2` read-only `[r9, #off]`
+        // loads by retargeting `K - 1` of them into locally-dead already-touched loop scratch regs.
+        let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+        let mut loop_touched = 0u16;
+        let mut stored_offs: Vec<u32> = Vec::new();
+        for o in h_off..=latch_off {
+            let (u, d) = insn_use_def(&lines[fn_start + o], false);
+            loop_touched |= u | d;
+            if let Some(("str", _, off)) = parse_r9_word_mem(&lines[fn_start + o]) {
+                stored_offs.push(off);
+            }
+        }
+        for &r_dst in &["r1", "r0", "r2", "r3", "r12"] {
+            let rd_m = reg_mask(r_dst);
+            if (live_before[h_off] & rd_m) != 0 || (loop_touched & rd_m) == 0 {
+                continue;
+            }
+            let mut r9_defs: Vec<(usize, u32)> = Vec::new();
+            let mut non_r9_def = false;
+            for o in h_off..=latch_off {
+                let (_, d) = insn_use_def(&lines[fn_start + o], false);
+                if (d & rd_m) == 0 {
+                    continue;
+                }
+                if let Some(("ldr", dst, off)) = parse_r9_word_mem(&lines[fn_start + o])
+                    && dst == r_dst
+                    && !stored_offs.contains(&off)
+                {
+                    r9_defs.push((o, off));
+                } else {
+                    non_r9_def = true;
+                    break;
+                }
+            }
+            if non_r9_def || r9_defs.len() < 2 {
+                continue;
+            }
+            // For each `r9_defs[i]`, find its last use before the next def and a locally-dead `r_alt`.
+            let mut rewrites: Vec<(usize, usize, &'static str)> = Vec::new();
+            for i in 0..r9_defs.len() {
+                let def_o = r9_defs[i].0;
+                let next_def = if i + 1 < r9_defs.len() {
+                    r9_defs[i + 1].0
+                } else {
+                    latch_off + 1
+                };
+                let mut last_use = def_o;
+                for o in (def_o + 1)..next_def {
+                    let (u, _) = insn_use_def(&lines[fn_start + o], false);
+                    if (u & rd_m) != 0 {
+                        last_use = o;
+                    }
+                }
+                if last_use == def_o || (live_after[last_use] & rd_m) != 0 {
+                    continue;
+                }
+                let mut span_touched = 0u16;
+                for o in def_o..last_use {
+                    let (u, d) = insn_use_def(&lines[fn_start + o], false);
+                    span_touched |= u | d;
+                }
+                let (u_last, d_last) = insn_use_def(&lines[fn_start + last_use], false);
+                let cand = SCRATCH_REGS.into_iter().find(|&r_alt| {
+                    if r_alt == r_dst {
+                        return false;
+                    }
+                    let m = reg_mask(r_alt);
+                    (loop_touched & m) != 0
+                        && (live_before[def_o] & m) == 0
+                        && (span_touched & m) == 0
+                        && (u_last & m) == 0
+                        && ((d_last & m) != 0 || (live_after[last_use] & m) == 0)
+                });
+                if let Some(r_alt) = cand {
+                    rewrites.push((def_o, last_use, r_alt));
+                }
+            }
+            // Need to retarget `K - 1` defs so exactly 1 def remains in `r_dst` for hoisting.
+            let need = r9_defs.len() - 1;
+            if rewrites.len() >= need {
+                for &(def_o, last_use, r_alt) in rewrites.iter().take(need) {
+                    for o in def_o..=last_use {
+                        lines[fn_start + o] = replace_reg_token(&lines[fn_start + o], r_dst, r_alt);
+                    }
+                }
+                changed = true;
+                break;
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod sat_temp_tests {
     use super::fold_in_place_sat_temp_cfg;
@@ -1206,5 +1471,65 @@ __svf_hpf__bb4:
             !loop_body.contains("[r9, #356]"),
             "issue #769: svf_k ([r9, #356]) must be hoisted out of bb39 into r2:\n{full}"
         );
+    }
+
+    #[test]
+    fn issue781_hoists_two_of_three_deltas_into_r12_and_r1() {
+        let asm = "\
+// fn render_voice_mix_ramp [ret: none] [r9_vals: 600..624]
+__core__render_voice_mix_ramp_87:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+__core__render_voice_mix_ramp_87__bb14:
+    cmp r5, r0
+    bhs __core__render_voice_mix_ramp_87__bb17
+    ldr r14, [r9, #604]
+__core__render_voice_mix_ramp_87__bb15:
+__core__render_voice_mix_ramp_87__bb16:
+    ldr r1, [r9, #608]
+    ldrsh r3, [r5, #0]
+    ldr r2, [r4, #0]
+    adds r6, r6, r1
+    asr r11, r6, #5
+    smlawb r2, r11, r3, r2
+    add r8, r8, r14
+    str r2, [r4, #0]
+    ldr r1, [r9, #612]
+    ldr r2, [r4, #128]
+    adds r7, r7, r1
+    asr r11, r7, #5
+    smlawb r2, r11, r3, r2
+    asr r11, r8, #5
+    str r2, [r4, #128]
+    ldr r2, [r4, #256]
+    adds r5, r5, #2
+    smlawb r2, r11, r3, r2
+    str r2, [r4, #256]
+    ldr r1, [r9, #616]
+    ldr r2, [r4, #384]
+    add r10, r10, r1
+    asr r11, r10, #5
+    smlawb r3, r11, r3, r2
+    str r3, [r4, #384]
+    adds r4, r4, #4
+    cmp r5, r0
+    blo __core__render_voice_mix_ramp_87__bb15
+__core__render_voice_mix_ramp_87__bb17:
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let full = crate::peephole_cfg::run_cfg_post_opts(asm);
+        let loop_body = full
+            .split("__core__render_voice_mix_ramp_87__bb16:")
+            .nth(1)
+            .expect("bb16")
+            .split("__core__render_voice_mix_ramp_87__bb17:")
+            .next()
+            .unwrap();
+        let r9_reloads = loop_body.matches("[r9, #").count();
+        assert_eq!(
+            r9_reloads, 1,
+            "issue #781: expected 3 [r9] reloads reduced to 1 using r12 and r1:\n{full}"
+        );
+        crate::asm::assemble_arm(&full, 0x1000_0000, 0x2008_1000, None, None)
+            .expect("issue #781 rewritten loop must assemble cleanly");
     }
 }
