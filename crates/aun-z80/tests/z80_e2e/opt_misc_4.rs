@@ -808,3 +808,69 @@ pub fn main() {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue791_fuse_two_sided_16bit_range_tests() {
+    let src = r#"
+static mut Y: i16 = 0i16;
+static mut W: u16 = 0u16;
+static mut OUT: [u8; 8] = [0u8; 8];
+
+#[inline(never)]
+fn in_i16_pos() -> u8 {
+    if Y >= 21500i16 && Y <= 25200i16 { 1u8 } else { 0u8 }
+}
+
+#[inline(never)]
+fn in_i16_neg(x: i16) -> u8 {
+    if x >= -100i16 && x < 200i16 { 1u8 } else { 0u8 }
+}
+
+#[inline(never)]
+fn out_i16_or(x: i16) -> u8 {
+    if x < 1000i16 || x > 2000i16 { 1u8 } else { 0u8 }
+}
+
+#[inline(never)]
+fn in_u16() -> u8 {
+    if W >= 100u16 && W <= 500u16 { 1u8 } else { 0u8 }
+}
+
+pub fn main() {
+    Y = 21499i16; OUT[0] = in_i16_pos();
+    Y = 21500i16; OUT[1] = in_i16_pos();
+    Y = 25200i16; OUT[2] = in_i16_pos();
+    Y = -32767i16 -% 1i16; OUT[3] = in_i16_pos();
+    OUT[4] = (in_i16_neg(-101i16) << 3u8) | (in_i16_neg(-100i16) << 2u8) | (in_i16_neg(199i16) << 1u8) | in_i16_neg(200i16);
+    OUT[5] = (out_i16_or(999i16) << 2u8) | (out_i16_or(1000i16) << 1u8) | out_i16_or(2001i16);
+    W = 99u16; OUT[6] = in_u16();
+    W = 500u16; OUT[7] = in_u16();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #791");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #791");
+    assert!(
+        !out.asm_listing.contains("__aun_cmp_s16") && !out.asm_listing.contains("jp pe,"),
+        "issue #791: two-sided 16-bit range tests must fuse into unsigned subtract+compare (no signed overflow cmp):\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    assert_eq!(
+        &cpu.ram[out_addr..out_addr + 8],
+        &[0, 1, 1, 0, 0b0110, 0b101, 0, 1]
+    );
+}

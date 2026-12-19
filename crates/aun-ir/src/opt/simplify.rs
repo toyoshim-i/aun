@@ -2019,3 +2019,440 @@ pub(super) fn fold_unsigned_abs_diff_bounds(func: &mut IrFunction) -> bool {
     }
     any_changed
 }
+
+/// Fuses two-sided constant-bound 16-bit range tests (`x >= LO && x <= HI`, `x >= LO && x < HI`,
+/// and negated `x < LO || x > HI`) on `i16` or `u16` into a single unsigned range check
+/// `((x -% LO) as u16) <= (HI - LO) as u16` (#791).
+pub(crate) fn fuse_two_sided_16bit_range_tests(func: &mut IrFunction) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum RangeSrc {
+        Val(ValueId),
+        Local(SlotId),
+        Global(u32, u16),
+        Field(ValueId, u16),
+    }
+
+    fn invert_cmp(op: IrBinOp) -> Option<IrBinOp> {
+        match op {
+            IrBinOp::Lt => Some(IrBinOp::Ge),
+            IrBinOp::Le => Some(IrBinOp::Gt),
+            IrBinOp::Gt => Some(IrBinOp::Le),
+            IrBinOp::Ge => Some(IrBinOp::Lt),
+            _ => None,
+        }
+    }
+
+    fn flip_cmp(op: IrBinOp) -> Option<IrBinOp> {
+        match op {
+            IrBinOp::Lt => Some(IrBinOp::Gt),
+            IrBinOp::Le => Some(IrBinOp::Ge),
+            IrBinOp::Gt => Some(IrBinOp::Lt),
+            IrBinOp::Ge => Some(IrBinOp::Le),
+            _ => None,
+        }
+    }
+
+    fn cmp_to_interval(op: IrBinOp, c: i64, it: IntType) -> Option<(i64, i64)> {
+        let min_v = it.min_i64();
+        let max_v = it.max_i64();
+        match op {
+            IrBinOp::Ge => Some((c.max(min_v), max_v)),
+            IrBinOp::Gt => (c < max_v).then_some(((c + 1).max(min_v), max_v)),
+            IrBinOp::Le => Some((min_v, c.min(max_v))),
+            IrBinOp::Lt => (c > min_v).then_some((min_v, (c - 1).min(max_v))),
+            _ => None,
+        }
+    }
+
+    fn resolve_src(bb: &BasicBlock, val: ValueId) -> RangeSrc {
+        let mut globals: HashMap<ValueId, (u32, u16)> = HashMap::new();
+        let mut fields: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrGlobal { dst, global } => {
+                    globals.insert(*dst, (*global, 0));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(g, off)) = globals.get(base)
+                        && let Some(sum) = off.checked_add(*byte_offset)
+                    {
+                        globals.insert(*dst, (g, sum));
+                    } else {
+                        fields.insert(*dst, (*base, *byte_offset));
+                    }
+                }
+                IrInst::LoadLocal { dst, slot, .. } if *dst == val => {
+                    return RangeSrc::Local(*slot);
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    volatile: false,
+                    ..
+                } if *dst == val => {
+                    if let Some(&(g, off)) = globals.get(addr) {
+                        return RangeSrc::Global(g, off);
+                    }
+                    if let Some(&(base, off)) = fields.get(addr) {
+                        return RangeSrc::Field(base, off);
+                    }
+                }
+                _ => {}
+            }
+        }
+        RangeSrc::Val(val)
+    }
+
+    fn extract_bound(
+        bb: &BasicBlock,
+        cond: ValueId,
+    ) -> Option<(ValueId, IntType, IrBinOp, i64, usize)> {
+        let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    consts.insert(*dst, *val);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Int(it @ (IntType::I16 | IntType::U16)),
+                    lhs,
+                    rhs,
+                    ..
+                } if *dst == cond => {
+                    if let Some(&c) = consts.get(rhs)
+                        && matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
+                    {
+                        return Some((*lhs, *it, *op, c, ii));
+                    }
+                    if let Some(&c) = consts.get(lhs)
+                        && let Some(flipped) = flip_cmp(*op)
+                    {
+                        return Some((*rhs, *it, flipped, c, ii));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    let mut any_changed = false;
+    loop {
+        let id_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
+        for bb in &func.blocks {
+            match bb.term {
+                Terminator::Goto(t) => *pred_counts.entry(t).or_default() += 1,
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    *pred_counts.entry(then_bb).or_default() += 1;
+                    if else_bb != then_bb {
+                        *pred_counts.entry(else_bb).or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Collect all external uses of values defined in each block.
+        let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst() {
+                    def_block.insert(d, bi);
+                }
+            }
+        }
+        let mut has_ext_use = vec![false; func.blocks.len()];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    if let Some(&db) = def_block.get(&v)
+                        && db != bi
+                    {
+                        has_ext_use[db] = true;
+                    }
+                });
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && let Some(&db) = def_block.get(&v)
+                && db != bi
+            {
+                has_ext_use[db] = true;
+            }
+        }
+
+        struct TwoSidedRangeMatch {
+            ai: usize,
+            bi: usize,
+            x_a: ValueId,
+            it: IntType,
+            lo: i64,
+            width: u16,
+            pass_id: BlockId,
+            fail_id: BlockId,
+        }
+        let mut matched: Option<TwoSidedRangeMatch> = None;
+
+        for (ai, bb_a) in func.blocks.iter().enumerate() {
+            let Terminator::Branch {
+                cond: cond_a,
+                then_bb: then_a,
+                else_bb: else_a,
+            } = bb_a.term
+            else {
+                continue;
+            };
+            if then_a == else_a {
+                continue;
+            }
+            let Some((x_a, it_a, op_a, c_a, cmp_a_idx)) = extract_bound(bb_a, cond_a) else {
+                continue;
+            };
+            // Ensure no memory-writing / side-effecting instruction runs after `x_a` in `bb_a`.
+            if bb_a.insts[(cmp_a_idx + 1)..]
+                .iter()
+                .any(|inst| !is_pure_inst(inst))
+            {
+                continue;
+            }
+            let src_a = resolve_src(bb_a, x_a);
+
+            // Try both outgoing edges of `bb_a`:
+            // - `a_true_to_b = true`:  conjunction (`P1 && ...`), `bb_b = then_a`, `shared = else_a`
+            // - `a_true_to_b = false`: disjunction (`P1 || ...`), `bb_b = else_a`, `shared = then_a`
+            for (a_true_to_b, b_id, shared_id) in [(true, then_a, else_a), (false, else_a, then_a)]
+            {
+                if pred_counts.get(&b_id).copied().unwrap_or(0) != 1 || b_id == bb_a.id {
+                    continue;
+                }
+                let Some(&bi) = id_to_idx.get(&b_id) else {
+                    continue;
+                };
+                if has_ext_use[bi] {
+                    continue;
+                }
+                let bb_b = &func.blocks[bi];
+                if bb_b.insts.iter().any(|inst| !is_pure_inst(inst)) {
+                    continue;
+                }
+                let Terminator::Branch {
+                    cond: cond_b,
+                    then_bb: then_b,
+                    else_bb: else_b,
+                } = bb_b.term
+                else {
+                    continue;
+                };
+                if then_b == else_b || (then_b != shared_id && else_b != shared_id) {
+                    continue;
+                }
+                let Some((x_b, it_b, op_b, c_b, _)) = extract_bound(bb_b, cond_b) else {
+                    continue;
+                };
+                if it_b != it_a {
+                    continue;
+                }
+                let same_x = x_a == x_b || src_a == resolve_src(bb_b, x_b);
+                if !same_x {
+                    continue;
+                }
+
+                // Determine the effective conjunction condition that reaches `other_id` (not `shared_id`):
+                // - If `a_true_to_b`: `bb_a` enters `bb_b` when `P1` holds (`eff_op_a = op_a`).
+                // - If `!a_true_to_b`: `bb_a` enters `bb_b` when `!P1` holds (`eff_op_a = !op_a`).
+                // - In `bb_b`, `other_id` is reached on `then_b` (`eff_op_b = op_b`) or `else_b` (`eff_op_b = !op_b`).
+                let (other_id, b_true_to_other) = if else_b == shared_id {
+                    (then_b, true)
+                } else {
+                    (else_b, false)
+                };
+                let Some(eff_op_a) = (if a_true_to_b {
+                    Some(op_a)
+                } else {
+                    invert_cmp(op_a)
+                }) else {
+                    continue;
+                };
+                let Some(eff_op_b) = (if b_true_to_other {
+                    Some(op_b)
+                } else {
+                    invert_cmp(op_b)
+                }) else {
+                    continue;
+                };
+                let (Some((lo1, hi1)), Some((lo2, hi2))) = (
+                    cmp_to_interval(eff_op_a, c_a, it_a),
+                    cmp_to_interval(eff_op_b, c_b, it_a),
+                ) else {
+                    continue;
+                };
+                let lo = lo1.max(lo2);
+                let hi = hi1.min(hi2);
+                // Require a true two-sided range strictly inside `[min, max]` with `lo <= hi`.
+                if lo <= it_a.min_i64() || hi >= it_a.max_i64() || lo > hi {
+                    continue;
+                }
+                let width_i64 = hi - lo;
+                if !(0..65535).contains(&width_i64) {
+                    continue;
+                }
+
+                // Verify Phi compatibility in `shared_id` (where `bb_a` and `bb_b` both jump).
+                if let Some(&si) = id_to_idx.get(&shared_id) {
+                    let phi_ok = func.blocks[si].insts.iter().all(|inst| {
+                        let IrInst::Phi { incoming, .. } = inst else {
+                            return true;
+                        };
+                        let va = incoming
+                            .iter()
+                            .find(|&&(p, _)| p == bb_a.id)
+                            .map(|&(_, v)| v);
+                        let vb = incoming.iter().find(|&&(p, _)| p == b_id).map(|&(_, v)| v);
+                        match (va, vb) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        }
+                    });
+                    if !phi_ok {
+                        continue;
+                    }
+                }
+
+                matched = Some(TwoSidedRangeMatch {
+                    ai,
+                    bi,
+                    x_a,
+                    it: it_a,
+                    lo,
+                    width: width_i64 as u16,
+                    pass_id: other_id,
+                    fail_id: shared_id,
+                });
+                break;
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+
+        let Some(TwoSidedRangeMatch {
+            ai,
+            bi,
+            x_a,
+            it,
+            lo,
+            width,
+            pass_id,
+            fail_id,
+        }) = matched
+        else {
+            break;
+        };
+        let a_id = func.blocks[ai].id;
+        let b_id = func.blocks[bi].id;
+
+        // Update Phis in `pass_id` (replace `b_id` -> `a_id`) and `fail_id` (drop duplicate `b_id`).
+        if let Some(&pi) = id_to_idx.get(&pass_id) {
+            for inst in &mut func.blocks[pi].insts {
+                if let IrInst::Phi { incoming, .. } = inst {
+                    for (pred, _) in incoming.iter_mut() {
+                        if *pred == b_id {
+                            *pred = a_id;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&fi) = id_to_idx.get(&fail_id) {
+            for inst in &mut func.blocks[fi].insts {
+                if let IrInst::Phi { incoming, .. } = inst {
+                    incoming.retain(|&(pred, _)| pred != b_id);
+                }
+            }
+        }
+
+        // Emit `((x_a -% lo) as u16) <= width` in `bb_a` and branch directly to `pass_id` / `fail_id`.
+        let u16_ty = IrType::Int(IntType::U16);
+        let mut alloc = || {
+            let v = func.next_val;
+            func.next_val += 1;
+            v
+        };
+        let x_u16 = if it == IntType::I16 {
+            let cv = alloc();
+            func.blocks[ai].insts.push(IrInst::Cast {
+                dst: cv,
+                val: x_a,
+                from_ty: IrType::Int(IntType::I16),
+                to_ty: u16_ty.clone(),
+            });
+            cv
+        } else {
+            x_a
+        };
+        let diff_v = if lo == 0 {
+            x_u16
+        } else {
+            let lo_v = alloc();
+            let sub_v = alloc();
+            func.blocks[ai].insts.push(IrInst::ConstInt {
+                dst: lo_v,
+                ty: u16_ty.clone(),
+                val: i64::from(lo as u16),
+            });
+            func.blocks[ai].insts.push(IrInst::BinOp {
+                dst: sub_v,
+                op: IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                ty: u16_ty.clone(),
+                lhs: x_u16,
+                rhs: lo_v,
+                site_id: 0,
+            });
+            sub_v
+        };
+        let w_v = alloc();
+        let cmp_v = alloc();
+        func.blocks[ai].insts.push(IrInst::ConstInt {
+            dst: w_v,
+            ty: u16_ty.clone(),
+            val: i64::from(width),
+        });
+        func.blocks[ai].insts.push(IrInst::BinOp {
+            dst: cmp_v,
+            op: IrBinOp::Le,
+            mode: ArithMode::Wrapping,
+            ty: u16_ty,
+            lhs: diff_v,
+            rhs: w_v,
+            site_id: 0,
+        });
+        func.blocks[ai].term = Terminator::Branch {
+            cond: cmp_v,
+            then_bb: pass_id,
+            else_bb: fail_id,
+        };
+        // Remove now-unreachable `bb_b`.
+        func.blocks.remove(bi);
+        any_changed = true;
+    }
+
+    any_changed
+}

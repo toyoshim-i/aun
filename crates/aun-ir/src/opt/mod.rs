@@ -593,6 +593,7 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
         changed |= narrow_truncating_binops(func);
         changed |= narrow_zero_extended_locals(func);
         changed |= simplify_cfg(func);
+        changed |= fuse_two_sided_16bit_range_tests(func);
         changed |= forward_and_coalesce_locals(func);
         changed |= forward_memory_loads(func, cfg.data_layout);
         changed |= dce(func);
