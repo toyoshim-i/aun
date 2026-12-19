@@ -1307,7 +1307,9 @@ pub fn outline_lir_with_goal_and_annots(
             };
             let count = positions.len();
             let savings = (count * seq_bytes) as isize - (count * 3 + helper_bytes) as isize;
-            let min_savings = if size_mode && is_u8_table_idx_5b {
+            let min_savings = if !ends_with_call && any_loop_hot {
+                9
+            } else if size_mode && is_u8_table_idx_5b {
                 2
             } else if !ends_with_call && seq_bytes < 10 {
                 4
@@ -1432,10 +1434,223 @@ pub fn outline_lir_with_goal_and_annots(
     // Share identical `ret` / `jp` tails across blocks and functions (cross-jumping).
     merge_shared_tails(items, annots.as_deref_mut());
 
+    // #802: Re-inline any outlined helper whose remaining call count yields net saving <= 0
+    // (for example, single-use fragments left behind after tail merging or a later outlining round).
+    reinline_unprofitable_outliner_helpers(items, helper_prefix, annots.as_deref_mut());
+
     // Reorder movable functions/helpers so unconditional tail `jp` edges fall through (#101).
     layout_fallthrough_units(items, annots);
 
     helper_id
+}
+
+/// #802: Re-inlines any `prefix`-labeled outliner helper whose net byte saving has dropped to
+/// `<= 0` (e.g. a single-call fragment that adds +4 B and +27 T) and deletes the helper body.
+fn reinline_unprofitable_outliner_helpers(
+    items: &mut Vec<LirItem>,
+    prefix: &str,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) {
+    type HelperEntry = (String, usize, usize, Vec<LirInst>, bool, Option<String>);
+    type ReinlineEntry = (
+        usize,
+        usize,
+        Vec<LirInst>,
+        bool,
+        Option<String>,
+        Vec<usize>,
+        Vec<usize>,
+    );
+    loop {
+        let mut helpers: Vec<HelperEntry> = Vec::new();
+        let mut i = 0usize;
+        while i < items.len() {
+            let LirItem::Label(ref lbl) = items[i] else {
+                i += 1;
+                continue;
+            };
+            if !lbl.starts_with(prefix) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut end = i + 1;
+            let mut body_insts: Vec<LirInst> = Vec::new();
+            let mut ok = true;
+            while end < items.len() {
+                match &items[end] {
+                    LirItem::Label(_)
+                    | LirItem::Org(_)
+                    | LirItem::Bndry(_)
+                    | LirItem::Equ(_, _)
+                    | LirItem::DataBytes(_)
+                    | LirItem::DataWords(_) => break,
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        end += 1;
+                    }
+                    LirItem::Region(_) => {
+                        ok = false;
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        if matches!(
+                            inst,
+                            LirInst::Raw(_) | LirInst::Jr { .. } | LirInst::Djnz(_)
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        body_insts.push(inst.clone());
+                        end += 1;
+                    }
+                }
+            }
+            i = end;
+            if !ok || body_insts.is_empty() {
+                continue;
+            }
+            let last = body_insts.last().unwrap();
+            let (ends_with_ret, tail_jp_target) = match last {
+                LirInst::Ret(None) => (true, None),
+                LirInst::Jp { cond: None, target } => (false, Some(target.clone())),
+                _ => continue,
+            };
+            helpers.push((
+                lbl.clone(),
+                start,
+                end,
+                body_insts,
+                ends_with_ret,
+                tail_jp_target,
+            ));
+        }
+
+        let mut chosen: Option<ReinlineEntry> = None;
+        for (lbl, start, end, body_insts, ends_with_ret, tail_jp_target) in helpers {
+            let mut call_sites: Vec<usize> = Vec::new();
+            let mut jp_sites: Vec<usize> = Vec::new();
+            let mut other_ref = false;
+            for (idx, it) in items.iter().enumerate() {
+                if idx >= start && idx < end {
+                    continue;
+                }
+                match it {
+                    LirItem::Inst(LirInst::Call { cond: None, target }) if target == &lbl => {
+                        call_sites.push(idx);
+                    }
+                    LirItem::Inst(LirInst::Jp { cond: None, target }) if target == &lbl => {
+                        jp_sites.push(idx);
+                    }
+                    LirItem::Inst(inst) => {
+                        let s = inst.format_zilog();
+                        if s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|t| t == lbl)
+                        {
+                            other_ref = true;
+                            break;
+                        }
+                    }
+                    LirItem::DataWords(words) => {
+                        for w in words {
+                            if matches!(w, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == &lbl)
+                            {
+                                other_ref = true;
+                                break;
+                            }
+                        }
+                        if other_ref {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if other_ref {
+                continue;
+            }
+            let helper_bytes: usize = body_insts.iter().map(LirInst::byte_len).sum();
+            let call_seq_bytes = if ends_with_ret {
+                helper_bytes.saturating_sub(1)
+            } else {
+                helper_bytes
+            };
+            let jp_seq_bytes = helper_bytes;
+            let total_sites = call_sites.len() + jp_sites.len();
+            let inlined_bytes = call_sites.len() * call_seq_bytes + jp_sites.len() * jp_seq_bytes;
+            let outlined_bytes = total_sites * 3 + helper_bytes;
+            if (inlined_bytes as isize) <= (outlined_bytes as isize) {
+                chosen = Some((
+                    start,
+                    end,
+                    body_insts,
+                    ends_with_ret,
+                    tail_jp_target,
+                    call_sites,
+                    jp_sites,
+                ));
+                break;
+            }
+        }
+
+        let Some((start, end, body_insts, ends_with_ret, tail_jp_target, call_sites, jp_sites)) =
+            chosen
+        else {
+            break;
+        };
+
+        let call_set: HashSet<usize> = call_sites.into_iter().collect();
+        let jp_set: HashSet<usize> = jp_sites.into_iter().collect();
+        let mut new_items: Vec<LirItem> = Vec::with_capacity(items.len());
+        let mut new_annots: Option<Vec<crate::superopt::Annot>> =
+            annots.as_ref().map(|a| Vec::with_capacity(a.len()));
+        let default_annot = crate::superopt::Annot::default();
+
+        for idx in 0..items.len() {
+            if idx >= start && idx < end {
+                continue;
+            }
+            if call_set.contains(&idx) {
+                let n = body_insts.len();
+                for inst in &body_insts[..n - 1] {
+                    new_items.push(LirItem::Inst(inst.clone()));
+                    if let Some(ref mut na) = new_annots {
+                        na.push(default_annot);
+                    }
+                }
+                if !ends_with_ret && let Some(ref tgt) = tail_jp_target {
+                    new_items.push(LirItem::Inst(LirInst::Call {
+                        cond: None,
+                        target: tgt.clone(),
+                    }));
+                    if let Some(ref mut na) = new_annots {
+                        na.push(annots.as_ref().map_or(default_annot, |a| a[idx]));
+                    }
+                }
+            } else if jp_set.contains(&idx) {
+                let n = body_insts.len();
+                for (bi, inst) in body_insts.iter().enumerate() {
+                    new_items.push(LirItem::Inst(inst.clone()));
+                    if let Some(ref mut na) = new_annots {
+                        let a = if bi + 1 == n {
+                            annots.as_ref().map_or(default_annot, |av| av[idx])
+                        } else {
+                            default_annot
+                        };
+                        na.push(a);
+                    }
+                }
+            } else {
+                new_items.push(items[idx].clone());
+                if let Some(ref mut na) = new_annots {
+                    na.push(annots.as_ref().map_or(default_annot, |a| a[idx]));
+                }
+            }
+        }
+        *items = new_items;
+        if let (Some(dst_a), Some(src_a)) = (annots.as_deref_mut(), new_annots) {
+            *dst_a = src_a;
+        }
+    }
 }
 
 /// Reorders movable top-level code units (functions and outlined helpers) within contiguous

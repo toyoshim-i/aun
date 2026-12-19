@@ -1737,3 +1737,78 @@ inline_always_fn:
         "issue #648: #[inline(always)] function must not be outlined"
     );
 }
+
+#[test]
+fn issue802_reinlines_single_use_outliner_helper_and_skips_low_gain_loop_hot() {
+    // 1. A single-use `__aun_out_*` helper (net +4 B, +27 T) must be re-inlined and deleted.
+    let single_use = "\
+caller:
+    ld a, 0x01
+    call __aun_out_7
+    ret
+__aun_out_7:
+    ld a, b
+    add a, 0x10
+    ld l, a
+    ld h, 0x00
+    push ix
+    pop de
+    add hl, de
+    ld a, (hl)
+    or a
+    ret
+";
+    let mut items = parse_zilog_to_lir(single_use);
+    reinline_unprofitable_outliner_helpers(&mut items, "__aun_out_", None);
+    let text = crate::lir::format_zilog_lir(&items);
+    assert!(
+        !text.contains("__aun_out_7"),
+        "issue #802: single-use outliner helper must be re-inlined and removed:\n{text}"
+    );
+    assert!(
+        text.contains("add a, 0x10") && text.contains("push ix"),
+        "issue #802: helper body must be inlined at caller:\n{text}"
+    );
+
+    // 2. A 12 B fragment with 2 occurrences in a loop-hot callee saves only 5 B (< 9 B floor)
+    // and must NOT be outlined even in size mode.
+    let loop_hot_low_gain = "\
+main:
+    ld b, 4
+main_bb0:
+    call hot_step
+    djnz main_bb0
+    ret
+hot_step:
+    ld a, b
+    add a, 0x10
+    ld l, a
+    ld h, 0x00
+    push ix
+    pop de
+    add hl, de
+    ld a, (hl)
+    or a
+    ld (0xC000), a
+    ld a, b
+    add a, 0x10
+    ld l, a
+    ld h, 0x00
+    push ix
+    pop de
+    add hl, de
+    ld a, (hl)
+    or a
+    ld (0xC001), a
+    ret
+";
+    let mut hot_items = parse_zilog_to_lir(loop_hot_low_gain);
+    let n_helpers =
+        outline_lir_with_options_and_annots(&mut hot_items, &HashSet::new(), "__aun_out_", None);
+    assert_eq!(
+        n_helpers,
+        0,
+        "issue #802: low-gain (< 9 B saved) 2-site fragment in loop-hot code must not be outlined:\n{}",
+        crate::lir::format_zilog_lir(&hot_items)
+    );
+}
