@@ -966,3 +966,80 @@ pub fn main() {
         197
     );
 }
+
+#[test]
+fn issue793_signed_clamp_unsigned_upper_cmp_no_reload_and_no_bc_shuffle() {
+    let src = r#"
+static mut X: i16 = 0i16;
+static mut Y: i16 = 0i16;
+static mut OUT: [i16; 5] = [0i16; 5];
+
+#[inline(never)]
+fn clamp() {
+    Y = X as| i16 in 0..=16000;
+}
+
+#[inline(never)]
+fn cmp_nonneg(a: i16, b: i16) -> u8 {
+    if a < 0i16 || b < 0i16 {
+        return 0u8;
+    }
+    if a > b { 2u8 } else { 1u8 }
+}
+
+pub fn main() {
+    X = -10i16; clamp(); OUT[0] = Y;
+    X = 0i16; clamp(); OUT[1] = Y;
+    X = 3i16; clamp(); OUT[2] = Y;
+    X = 16000i16; clamp(); OUT[3] = Y;
+    X = 20000i16; clamp(); OUT[4] = Y;
+    Y = cmp_nonneg(1000i16, 500i16) as i16;
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #793");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #793");
+    assert!(
+        !out.asm_listing.contains("jp pe,") && !out.asm_listing.contains("cmp_ovf"),
+        "issue #793: VRP-proven non-negative signed compares must lower to unsigned (no jp pe / cmp_ovf):\n{}",
+        out.asm_listing
+    );
+    let clamp_asm = out
+        .asm_listing
+        .split("\ncmp_nonneg:")
+        .next()
+        .unwrap_or(&out.asm_listing);
+    assert!(
+        !clamp_asm.contains("ld de, (__aun_ram)"),
+        "issue #793: clamp must not reload X from RAM into DE when HL already holds X:\n{clamp_asm}"
+    );
+    assert!(
+        !clamp_asm.contains("ld bc,")
+            && !clamp_asm.contains("ld b, h")
+            && !clamp_asm.contains("ld h, b"),
+        "issue #793: clamp must not shuffle the result through BC:\n{clamp_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    let y_addr = out.symbols["Y"] as usize;
+    let got: Vec<i16> = (0..5)
+        .map(|i| i16::from_le_bytes([cpu.ram[out_addr + 2 * i], cpu.ram[out_addr + 2 * i + 1]]))
+        .collect();
+    assert_eq!(got, vec![0, 0, 3, 16000, 16000]);
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[y_addr], cpu.ram[y_addr + 1]]),
+        2
+    );
+}

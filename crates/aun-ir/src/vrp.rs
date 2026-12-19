@@ -1043,6 +1043,25 @@ pub fn vrp_with_options(
                         *mode = ArithMode::Wrapping;
                         changed = true;
                     }
+                    // #793: When VRP proves both operands of a signed comparison are non-negative,
+                    // signed and unsigned order are identical — lower to unsigned compare so
+                    // backends (e.g. Z80) avoid signed overflow fix-up stubs (`jp pe, _cmp_ovf_`).
+                    if !dropped
+                        && matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
+                        && let IrType::Int(it) = ty
+                        && let Some(unsigned_it) = match it {
+                            IntType::I8 => Some(IntType::U8),
+                            IntType::I16 => Some(IntType::U16),
+                            IntType::I32 => Some(IntType::U32),
+                            _ => None,
+                        }
+                        && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
+                        && l.lo >= 0
+                        && r.lo >= 0
+                    {
+                        *ty = IrType::Int(unsigned_it);
+                        changed = true;
+                    }
                     // General 16->8-bit VRP narrowing (#96): when both operands of a `u16` op
                     // are proven in `[0, 255]`, lower comparisons and in-range arithmetic/div/rem
                     // to native `u8` instructions.

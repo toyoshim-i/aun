@@ -764,7 +764,7 @@ fn coalesce_cfg_join_bc_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
             if !is_bc_to_hl(&kinds[j0], &kinds[j1]) {
                 continue;
             }
-            if !is_dead_at(
+            if !super::index_copy::is_dead_at_for_bc_removal(
                 lines,
                 &kinds,
                 end,

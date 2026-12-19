@@ -52,22 +52,7 @@ struct RegCache {
 
 impl RegCache {
     fn clear(&mut self) {
-        self.hl_addrs.clear();
-        self.de_addrs.clear();
-        self.a_addrs.clear();
-        self.hl_ix_disp = None;
-        self.de_ix_disp = None;
-        self.bc_ix_disp = None;
-        self.a_ix_disp = None;
-        self.a_iy_disp = None;
-        self.r8_ix_disp = [None; 6];
-        self.r8_iy_disp = [None; 6];
-        self.ix_disp_in_mem.clear();
-        self.a_eq_reg = None;
-        self.a_imm = None;
-        self.a_zero_flags = false;
-        self.hl_base_off = None;
-        self.de_imm = None;
+        *self = Self::default();
     }
 
     fn clear_ix_caches(&mut self) {
@@ -209,49 +194,30 @@ impl RegCache {
     }
 
     fn intersect_with(&mut self, other: &RegCache) {
+        fn keep_eq<T: PartialEq>(a: &mut Option<T>, b: &Option<T>) {
+            if a != b {
+                *a = None;
+            }
+        }
         self.hl_addrs.retain(|x| other.hl_addrs.contains(x));
         self.de_addrs.retain(|x| other.de_addrs.contains(x));
         self.a_addrs.retain(|x| other.a_addrs.contains(x));
-        if self.hl_ix_disp != other.hl_ix_disp {
-            self.hl_ix_disp = None;
-        }
-        if self.de_ix_disp != other.de_ix_disp {
-            self.de_ix_disp = None;
-        }
-        if self.bc_ix_disp != other.bc_ix_disp {
-            self.bc_ix_disp = None;
-        }
-        if self.a_ix_disp != other.a_ix_disp {
-            self.a_ix_disp = None;
-        }
-        if self.a_iy_disp != other.a_iy_disp {
-            self.a_iy_disp = None;
-        }
+        keep_eq(&mut self.hl_ix_disp, &other.hl_ix_disp);
+        keep_eq(&mut self.de_ix_disp, &other.de_ix_disp);
+        keep_eq(&mut self.bc_ix_disp, &other.bc_ix_disp);
+        keep_eq(&mut self.a_ix_disp, &other.a_ix_disp);
+        keep_eq(&mut self.a_iy_disp, &other.a_iy_disp);
         for k in 0..6 {
-            if self.r8_ix_disp[k] != other.r8_ix_disp[k] {
-                self.r8_ix_disp[k] = None;
-            }
-            if self.r8_iy_disp[k] != other.r8_iy_disp[k] {
-                self.r8_iy_disp[k] = None;
-            }
+            keep_eq(&mut self.r8_ix_disp[k], &other.r8_ix_disp[k]);
+            keep_eq(&mut self.r8_iy_disp[k], &other.r8_iy_disp[k]);
         }
         self.ix_disp_in_mem
             .retain(|k, v| other.ix_disp_in_mem.get(k) == Some(v));
-        if self.a_eq_reg != other.a_eq_reg {
-            self.a_eq_reg = None;
-        }
-        if self.a_imm != other.a_imm {
-            self.a_imm = None;
-        }
-        if !other.a_zero_flags {
-            self.a_zero_flags = false;
-        }
-        if self.hl_base_off != other.hl_base_off {
-            self.hl_base_off = None;
-        }
-        if self.de_imm != other.de_imm {
-            self.de_imm = None;
-        }
+        keep_eq(&mut self.a_eq_reg, &other.a_eq_reg);
+        keep_eq(&mut self.a_imm, &other.a_imm);
+        self.a_zero_flags &= other.a_zero_flags;
+        keep_eq(&mut self.hl_base_off, &other.hl_base_off);
+        keep_eq(&mut self.de_imm, &other.de_imm);
     }
 
     fn invalidate_addr_bytes(&mut self, addr: MemAddr, width: u16) {
@@ -2007,6 +1973,44 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         for line in &lines[i + 1..=ni] {
                             out.push(line.clone());
                         }
+                        i = ni + 1;
+                        continue;
+                    }
+
+                    // #793: `ld hl, IMM; ld de, (addr)` when `HL` already holds `(addr)` ->
+                    // `ex de, hl; ld hl, IMM` (-3 B, -16 T).
+                    if dst_l == "hl"
+                        && !cache.hl_addrs.is_empty()
+                        && matches!(
+                            lines[i].item,
+                            LirItem::Inst(LirInst::Ld16Imm {
+                                dst: crate::lir::Reg16::HL,
+                                ..
+                            })
+                        )
+                        && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
+                        && let RuleKind::Inst {
+                            mnemonic: m2,
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
+                        && m2 == "ld"
+                        && ops2.len() == 2
+                        && ops2[0].eq_ignore_ascii_case("de")
+                        && memory_address(&ops2[1]).is_some_and(|a| cache.hl_addrs.contains(&a))
+                    {
+                        out.push(LirLine::from(LirInst::ExDeHl));
+                        out.push(lines[i].clone());
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        cache.de_addrs = std::mem::take(&mut cache.hl_addrs);
+                        cache.de_ix_disp = cache.hl_ix_disp.take();
+                        cache.de_imm = None;
+                        cache.hl_base_off = None;
+                        cache.invalidate_r8("hl");
+                        cache.invalidate_r8("de");
+                        changed = true;
                         i = ni + 1;
                         continue;
                     }

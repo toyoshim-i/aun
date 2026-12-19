@@ -427,6 +427,39 @@ pub(super) fn is_dead_at(
     reg_mask: RegSet,
     flag_mask: FlagSet,
 ) -> bool {
+    is_dead_at_impl(
+        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, false,
+    )
+}
+
+/// Like [`is_dead_at`], but treats compiler-annotated `ret` instructions as not reading `BC`.
+/// Safe when *removing* `BC` writes (e.g. `coalesce_cfg_join_bc_to_hl`), because Aun's Z80 ABI
+/// never returns a value in `BC` (`@live=b` only protects callers from newly introduced clobbers).
+pub(super) fn is_dead_at_for_bc_removal(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+) -> bool {
+    is_dead_at_impl(
+        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_dead_at_impl(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+    ignore_ret_bc: bool,
+) -> bool {
     let mut visited: HashSet<(usize, u16, u8)> = HashSet::new();
     let mut work: Vec<(usize, RegSet, FlagSet)> = vec![(from_idx, reg_mask, flag_mask)];
     while let Some((mut cur, mut rem_regs, mut rem_flags)) = work.pop() {
@@ -556,7 +589,14 @@ pub(super) fn is_dead_at(
                                     .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
                             });
                             let reg_live = match live_set {
-                                Some(ls) => ls.intersects(rem_regs),
+                                Some(ls) => {
+                                    let eff_ls = if ignore_ret_bc {
+                                        ls.without(RegSet::r16(Reg16::BC))
+                                    } else {
+                                        ls
+                                    };
+                                    eff_ls.intersects(rem_regs)
+                                }
                                 None => rem_regs != RegSet::NONE,
                             };
                             if reg_live {

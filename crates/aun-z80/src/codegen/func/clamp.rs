@@ -617,12 +617,14 @@ pub(super) fn detect_clamp16_to_u8(
                         }
                     }
                 }
+                let ty2_vrp_unsigned = matches!(bound1, BoundKind::Lo { bound, .. } if bound >= 0)
+                    && ty1 == IrType::Int(IntType::I16);
                 if cont_pure
                     && cont_defs
                         .iter()
                         .all(|d| val_use_counts.get(d).copied().unwrap_or(0) <= 1)
                     && let Some((op2, ty2, lhs2, rhs2)) = cmp2_info
-                    && ty2 == ty1
+                    && (ty2 == ty1 || (ty2_vrp_unsigned && ty2 == IrType::Int(IntType::U16)))
                 {
                     // Check if `head_bb` already stored `Cast(val -> u8)` into `slot` (with no
                     // later store to `slot`), allowing `else2_bb == join_bb`.
@@ -646,7 +648,7 @@ pub(super) fn detect_clamp16_to_u8(
                     for (val2, signed2, bound2, clamp2_bb, else2_bb) in
                         extract_cmp16_bound_candidates(op2, &ty2, lhs2, rhs2, t2, e2, fn_consts)
                     {
-                        if signed2 != signed
+                        if ((signed2 || !ty2_vrp_unsigned) && signed2 != signed)
                             || !is_same_value(val2, val, target_slot, &cont_loads)
                             || !block_ok(clamp2_bb, head_in_inner, &claimed)
                             || !single_pred_from(clamp2_bb, cont_bb)
