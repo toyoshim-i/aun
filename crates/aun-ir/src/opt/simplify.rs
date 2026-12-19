@@ -2124,7 +2124,12 @@ pub(crate) fn fuse_two_sided_16bit_range_tests(func: &mut IrFunction) -> bool {
                 IrInst::BinOp {
                     dst,
                     op,
-                    ty: IrType::Int(it @ (IntType::I16 | IntType::U16)),
+                    ty:
+                        IrType::Int(it @ (IntType::I16 | IntType::U16))
+                        | IrType::Fixed {
+                            base: it @ (IntType::I16 | IntType::U16),
+                            ..
+                        },
                     lhs,
                     rhs,
                     ..
