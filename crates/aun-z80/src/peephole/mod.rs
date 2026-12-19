@@ -447,11 +447,7 @@ fn optimize_lines(
             opt
         },
     );
-    bypass_single_jp_thunks(
-        &mut out,
-        fn_private_ranges,
-        remat_info.map(|ri| &ri.pub_fn_syms),
-    );
+    bypass_single_jp_thunks(&mut out, fn_private_ranges, remat_info);
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
@@ -464,7 +460,7 @@ fn optimize_lines(
 fn bypass_single_jp_thunks(
     lines: &mut Vec<LirLine>,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    pub_fn_syms: Option<&HashSet<String>>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) {
     use crate::lir::LirInst;
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -598,8 +594,9 @@ fn bypass_single_jp_thunks(
 
     // Determine which thunk symbols are still referenced (data, jr, ld r16, .globl, raw, pub).
     let mut referenced: HashSet<String> = HashSet::new();
-    if let Some(pubs) = pub_fn_syms {
-        referenced.extend(pubs.iter().cloned());
+    if let Some(ri) = remat_info {
+        referenced.extend(ri.pub_fn_syms.iter().cloned());
+        referenced.extend(ri.cross_blob_fn_syms.iter().cloned());
     }
     for (idx, line) in lines.iter().enumerate() {
         if thunk_line[idx] {
@@ -629,6 +626,27 @@ fn bypass_single_jp_thunks(
             keep_idx += 1;
             keep
         });
+    }
+}
+
+/// #803: Rewrites direct `call`/`jp` sites in overlay blobs that target known Resident
+/// single-`jp` thunks directly to the runtime helper when available in Resident symbols.
+pub(crate) fn rewrite_external_jp_thunks(
+    items: &mut [LirItem],
+    thunks: &HashMap<String, String>,
+    available_targets: &std::collections::BTreeSet<String>,
+) {
+    use crate::lir::LirInst;
+    if thunks.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        if let LirItem::Inst(LirInst::Call { target, .. } | LirInst::Jp { target, .. }) = item
+            && let Some(new_tgt) = thunks.get(target.as_str())
+            && available_targets.contains(new_tgt)
+        {
+            *target = new_tgt.clone();
+        }
     }
 }
 

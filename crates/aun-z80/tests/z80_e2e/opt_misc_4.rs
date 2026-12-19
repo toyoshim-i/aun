@@ -1315,3 +1315,117 @@ pub fn main() {
     let out_addr = out.symbols["OUT"] as usize;
     assert_eq!(&cpu.ram[out_addr..out_addr + 5], &[7, 7, 255, 0, 16]);
 }
+
+#[test]
+fn issue803_overlay_calls_resident_private_jp_thunk() {
+    let src = r#"
+target t : z80 {
+    space MainRam @ 0x0100..0x3FFF;
+    stack MainStack @ 0xBF00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => swap(ops);
+}
+
+fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+
+static mut RES_MUL: i16 = 0i16;
+static mut OVL_MUL: i16 = 0i16;
+static mut OVL_WRAP: u16 = 0u16;
+
+#[fixed_rounding(trunc)]
+#[inline(never)]
+fn fmul_q88(a: i16, b: i16) -> i16 {
+    (q8_8::from_raw(a) *% q8_8::from_raw(b)).raw()
+}
+
+#[inline(never)]
+fn add_impl(a: u16, b: u16) -> u16 {
+    a +% b +% 1u16
+}
+
+#[inline(never)]
+fn add_wrap(a: u16, b: u16) -> u16 {
+    add_impl(a, b)
+}
+
+#[overlay(M::A)]
+#[inline(never)]
+fn ovl_compute(x: i16, y: i16) {
+    OVL_MUL = fmul_q88(x, y);
+    OVL_WRAP = add_wrap(x as u16, y as u16);
+}
+
+machine M {
+    #[swap_boundary]
+    state A;
+    #[swap_boundary]
+    state B;
+    transitions { A -> B; B -> A; }
+    on A {
+        fn step(&mut self, x: i16, y: i16) {
+            ovl_compute(x, y);
+        }
+    }
+    on B {
+        fn step(&mut self, _x: i16, _y: i16) {}
+    }
+    initial A;
+}
+
+static mut G_M: M = M::new();
+
+pub fn main() {
+    RES_MUL = fmul_q88(0x0140i16, 0x0080i16);
+    OVL_WRAP = add_wrap(10u16, 20u16);
+    G_M.step(0x0200i16, 0x00C0i16);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #803");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 #803: overlay calling Resident private single-jp thunks must link");
+
+    // Verify overlay blob directly calls `__aun_mulfix_s16_trunc` instead of `fmul_q88`.
+    assert!(
+        !out.overlays.is_empty(),
+        "expected at least one overlay blob"
+    );
+    let ovl_a = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "A" || o.state_name == "M::A")
+        .unwrap_or_else(|| {
+            panic!(
+                "M::A overlay not found; available: {:?}",
+                out.overlays
+                    .iter()
+                    .map(|o| &o.state_name)
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        ovl_a.asm_listing.contains("__aun_mulfix_s16_trunc")
+            && !ovl_a.asm_listing.contains("call fmul_q88")
+            && !ovl_a.asm_listing.contains("jp fmul_q88"),
+        "issue #803: M::A overlay should bypass Resident `fmul_q88` thunk directly to `__aun_mulfix_s16_trunc`:\n{}",
+        ovl_a.asm_listing
+    );
+
+    // Load Resident + M::A overlay into Z80 RAM and execute `main`.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ram[ovl_a.origin as usize..ovl_a.origin as usize + ovl_a.bin.len()]
+        .copy_from_slice(&ovl_a.bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let read_i16 = |sym: &str| {
+        let a = out.symbols[sym] as usize;
+        i16::from_le_bytes([cpu.ram[a], cpu.ram[a + 1]])
+    };
+    let read_u16 = |sym: &str| {
+        let a = out.symbols[sym] as usize;
+        u16::from_le_bytes([cpu.ram[a], cpu.ram[a + 1]])
+    };
+    assert_eq!(read_i16("RES_MUL"), 0x00A0);
+    assert_eq!(read_i16("OVL_MUL"), 0x0180);
+    assert_eq!(read_u16("OVL_WRAP"), 0x0200 + 0x00C0 + 1);
+}

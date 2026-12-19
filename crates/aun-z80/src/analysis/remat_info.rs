@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use aun_ir::{IrFunction, IrInst, IrProgram, SlotId, ValueId};
+use aun_ir::{
+    ArithMode, BasicBlock, IntType, IrBinOp, IrFnTarget, IrFunction, IrInst, IrProgram, IrType,
+    SlotId, Terminator, ValueId,
+};
 
 use super::globals::inst_write_target;
 use super::{ProgramAnalysis, z80_sym};
@@ -93,6 +96,12 @@ pub(crate) struct RematProgramInfo {
     pub fn_ix_bases: HashMap<String, FnIxBaseInfo>,
     /// Public / exported function Z80 symbol names (never delete their definitions as dead thunks).
     pub pub_fn_syms: HashSet<String>,
+    /// Function Z80 symbol names referenced from a different overlay/resident blob (never drop
+    /// their definitions in per-blob thunk elimination, #803).
+    pub cross_blob_fn_syms: HashSet<String>,
+    /// Resident single-op 16-bit fixed-point multiply wrappers (`fn_sym -> __aun_mulfix_*`)
+    /// so overlay blobs can also bypass the Resident `jp` thunk directly (#803).
+    pub resident_jp_thunks: HashMap<String, String>,
 }
 
 impl RematProgramInfo {
@@ -360,11 +369,46 @@ impl ProgramAnalysis {
         let mut direct_calls: Vec<Vec<(usize, Vec<Option<RematPtrBase>>)>> = vec![Vec::new(); n];
 
         for (i, f) in program.functions.iter().enumerate() {
+            let f_sym = z80_sym(&f.name);
             if f.is_pub || f.export_name.is_some() {
-                info.pub_fn_syms.insert(z80_sym(&f.name));
+                info.pub_fn_syms.insert(f_sym.clone());
                 if let Some(ref exp) = f.export_name {
                     info.pub_fn_syms.insert(exp.clone());
                 }
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    let target_cid = match inst {
+                        IrInst::Call { func: cid, .. } => Some(*cid as usize),
+                        IrInst::AddrFn {
+                            target: IrFnTarget::Fn(cid),
+                            ..
+                        } => Some(*cid as usize),
+                        _ => None,
+                    };
+                    if let Some(cid) = target_cid
+                        && let Some(callee) = program.functions.get(cid)
+                        && (callee.overlay_state != f.overlay_state
+                            || callee.owner_state != f.owner_state)
+                    {
+                        info.cross_blob_fn_syms.insert(z80_sym(&callee.name));
+                    }
+                }
+            }
+            if f.overlay_state.is_none()
+                && f.owner_state.is_none()
+                && f.blocks.len() == 1
+                && f.param_count == 2
+                && f.interrupt_source.is_none()
+                && !f.is_reentrant
+                && !self.fns[i].uses_ix()
+                && !self.fns[i].uses_iy()
+                && program.type_size(&f.locals[0].ty) == 2
+                && program.type_size(&f.locals[1].ty) == 2
+                && program.type_size(&f.ret_ty) == 2
+                && let Some(helper) = detect_single_mulfix_q8_wrapper(program, &f.blocks[0])
+            {
+                info.resident_jp_thunks.insert(f_sym, helper.to_string());
             }
             if let Some(ise) = &self.fns[i].ix_static_elem
                 && let Some(g) = program.globals.get(ise.global as usize)
@@ -735,5 +779,75 @@ impl ProgramAnalysis {
             info.fn_writes.insert(z80_sym(&ef.name), sum);
         }
         info
+    }
+}
+
+/// Detects a trivial 2-arg 16-bit Q8.8 fixed-point multiply wrapper body whose Z80 codegen
+/// reduces to a single tail-jump `jp __aun_mulfix_*` (#803).
+fn detect_single_mulfix_q8_wrapper(program: &IrProgram, bb: &BasicBlock) -> Option<&'static str> {
+    let mut param_of: HashMap<ValueId, u32> = HashMap::new();
+    let mut mul_res: Option<(ValueId, &'static str)> = None;
+    for inst in &bb.insts {
+        match inst {
+            IrInst::LoadLocal { dst, slot, .. } if *slot <= 1 => {
+                param_of.insert(*dst, *slot);
+            }
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty,
+                to_ty,
+            } if !matches!(from_ty, IrType::Fixed { .. })
+                && !matches!(to_ty, IrType::Fixed { .. })
+                && program.type_size(from_ty) == 2
+                && program.type_size(to_ty) == 2 =>
+            {
+                if let Some(&p) = param_of.get(val) {
+                    param_of.insert(*dst, p);
+                } else if let Some((mv, helper)) = mul_res
+                    && mv == *val
+                {
+                    mul_res = Some((*dst, helper));
+                } else {
+                    return None;
+                }
+            }
+            IrInst::BinOp {
+                dst,
+                op,
+                mode,
+                ty:
+                    IrType::Fixed {
+                        base: base @ (IntType::I16 | IntType::U16),
+                        frac_bits: 8,
+                    },
+                lhs,
+                rhs,
+                ..
+            } if mul_res.is_none()
+                && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc)
+                && matches!(mode, ArithMode::Wrapping | ArithMode::Checked) =>
+            {
+                let (Some(&pl), Some(&pr)) = (param_of.get(lhs), param_of.get(rhs)) else {
+                    return None;
+                };
+                if pl == pr {
+                    return None;
+                }
+                let helper = match (base, op) {
+                    (IntType::I16, IrBinOp::MulFixedTrunc) => "__aun_mulfix_s16_trunc",
+                    (IntType::I16, IrBinOp::Mul) => "__aun_mulfix_s16",
+                    (IntType::U16, _) => "__aun_mulfix_u16",
+                    _ => return None,
+                };
+                mul_res = Some((*dst, helper));
+            }
+            _ => return None,
+        }
+    }
+    let (res_val, helper) = mul_res?;
+    match bb.term {
+        Terminator::Return(Some(rv)) if rv == res_val => Some(helper),
+        _ => None,
     }
 }

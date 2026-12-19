@@ -16,6 +16,7 @@ fn collect_runtime_helpers(syms: &HashMap<String, u16>) -> BTreeSet<String> {
 
 fn synth_extra_flags(
     available_runtime_helpers: &BTreeSet<String>,
+    resident_jp_thunks: &HashMap<String, String>,
     owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
@@ -36,6 +37,23 @@ fn synth_extra_flags(
         }
         h ^= 0xff;
         h = h.wrapping_mul(0x100000001b3);
+    }
+    if !resident_jp_thunks.is_empty() {
+        let mut sorted: Vec<(&str, &str)> = resident_jp_thunks
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        sorted.sort_unstable();
+        h ^= 0xfd;
+        h = h.wrapping_mul(0x100000001b3);
+        for (k, v) in sorted {
+            for &b in k.as_bytes().iter().chain(b"=").chain(v.as_bytes()) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x100000001b3);
+        }
     }
     h
 }
@@ -641,6 +659,7 @@ pub(crate) fn prewarm_overlay_blobs(
             let owned_smc_states = codegen::owned_smc_table_states(env.program, plan, blob);
             let extra_flags = synth_extra_flags(
                 &available_runtime_helpers,
+                &env.remat_info.resident_jp_thunks,
                 &owned_smc_states,
                 reuse_dispatch,
                 size_mode,
@@ -719,6 +738,11 @@ fn synthesize_overlay_blob_stage1(
     let ovl_opt_asm =
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
     let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
+    peephole::rewrite_external_jp_thunks(
+        &mut ovl_lir_items,
+        &env.remat_info.resident_jp_thunks,
+        available_runtime_helpers,
+    );
     let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
     jumptable::compress_jump_tables_with_annots(
         env.program,
@@ -826,6 +850,7 @@ pub(crate) fn compile_overlay_blob(
     let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
     let extra_flags = synth_extra_flags(
         &available_runtime_helpers,
+        &env.remat_info.resident_jp_thunks,
         &owned_smc_states,
         reuse_dispatch,
         size_mode,
