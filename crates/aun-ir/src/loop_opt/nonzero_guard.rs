@@ -327,10 +327,37 @@ pub fn is_slot_proven_nonzero_at(
     false
 }
 
+fn is_slot_ranged_nonzero(
+    func: &IrFunction,
+    slot: SlotId,
+    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
+) -> bool {
+    if local_ranges.is_empty() {
+        return false;
+    }
+    collect_nonzero_equivalent_slots(func, slot)
+        .into_iter()
+        .any(|s| {
+            local_ranges
+                .get(&(func.id, s))
+                .is_some_and(|&(lo, hi)| lo >= 1 || hi < 0)
+        })
+}
+
 /// Folds `Branch` terminators that test `slot == 0` / `slot != 0` / `0 < slot`
 /// when a dominating branch already proved `slot` (or its immutable source) non-zero.
+#[cfg(test)]
 pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
-    if func.blocks.len() < 3 {
+    fold_dominated_nonzero_guards_with_ranges(func, &HashMap::new())
+}
+
+/// Like [`fold_dominated_nonzero_guards`], also using declared parameter/local ranges
+/// (`local_ranges`, e.g. `w: u8 in 1..=8`) to elide redundant zero-trip guards (#787).
+pub(super) fn fold_dominated_nonzero_guards_with_ranges(
+    func: &mut IrFunction,
+    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
+) -> bool {
+    if func.blocks.len() < 2 {
         return false;
     }
     let cfg = Cfg::build(func);
@@ -352,7 +379,8 @@ pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
             // If `bb` has a sole predecessor `pred` that initialized `slot` right before
             // jumping to `bb` (e.g. a rotated loop preheader storing `cnt = w` then
             // `goto guard_bb`), forward `slot` through that store.
-            let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot);
+            let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
+                || is_slot_ranged_nonzero(func, slot, local_ranges);
             if !proven
                 && let [pred_id] = cfg.preds(bb.id)
                 && let Some(&pred_idx) = id_to_idx.get(pred_id)
@@ -366,7 +394,8 @@ pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
                         resolve_nonzero_preserving_source(func, pred_bb, st_idx, *st_val)
                 {
                     slot = src_slot;
-                    proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot);
+                    proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
+                        || is_slot_ranged_nonzero(func, slot, local_ranges);
                 }
             }
             if proven {
@@ -396,6 +425,7 @@ pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
         func.blocks[bi].term = Terminator::Goto(target);
     }
     crate::opt::simplify_cfg(func);
+    crate::opt::dce(func);
     true
 }
 

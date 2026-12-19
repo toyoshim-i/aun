@@ -188,6 +188,7 @@ pub fn optimize_mir_loops_with_policy(
     let machines = &program.machines;
     let globals = &program.globals;
     let externs = &program.externs;
+    let local_ranges = &program.local_ranges;
     let size_mode = program.opt_goal == OptGoal::Size;
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         if func.blocks.is_empty() {
@@ -245,7 +246,7 @@ pub fn optimize_mir_loops_with_policy(
             narrow_u16_countup_ivs(func);
             narrow_live_u8_ranged_u16_ivs(func);
         }
-        nonzero_guard::fold_dominated_nonzero_guards(func);
+        nonzero_guard::fold_dominated_nonzero_guards_with_ranges(func, local_ranges);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
             schedule_loads_near_use_with_context(func, structs, machines, globals, externs);

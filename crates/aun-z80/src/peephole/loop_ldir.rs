@@ -178,61 +178,79 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             //   1: ld (M_tmp), hl
             //   2: ld de, stride   (either immediate #stride or invariant memory (M_stride))
             //   3: add hl, de
-            //   4: ld (M_dp), hl
+            //   [optional dead `ld (M_dead), hl` (#787)]
+            //   4|5: ld (M_dp), hl
             enum StrideLoad {
                 Imm(SymExpr),
                 Mem(SymExpr),
             }
-            let Ok((m_tmp, stride)) = (|| -> Result<(SymExpr, StrideLoad), ()> {
-                if !matches!(
-                    &lines[body_idxs[0]].item,
-                    LirItem::Inst(LirInst::Ld16Mem { dst: Reg16::HL, addr }) if *addr == m_dp
-                ) {
-                    return Err(());
-                }
-                let LirItem::Inst(LirInst::St16Mem {
-                    addr: m_tmp,
-                    src: Reg16::HL,
-                }) = &lines[body_idxs[1]].item
-                else {
-                    return Err(());
-                };
-                if !is_private_sym(m_tmp) || *m_tmp == m_dp {
-                    return Err(());
-                }
-                let stride = match &lines[body_idxs[2]].item {
-                    LirItem::Inst(LirInst::Ld16Imm {
-                        dst: Reg16::DE,
-                        val,
-                    }) => StrideLoad::Imm(val.clone()),
-                    LirItem::Inst(LirInst::Ld16Mem {
-                        dst: Reg16::DE,
-                        addr,
-                    }) if *addr != m_dp && *addr != *m_tmp => StrideLoad::Mem(addr.clone()),
-                    _ => return Err(()),
-                };
-                if !matches!(
-                    &lines[body_idxs[3]].item,
-                    LirItem::Inst(LirInst::Add16 {
-                        dst: Reg16::HL,
-                        src: Reg16::DE,
-                    })
-                ) {
-                    return Err(());
-                }
-                if !matches!(
-                    &lines[body_idxs[4]].item,
-                    LirItem::Inst(LirInst::St16Mem { addr, src: Reg16::HL }) if *addr == m_dp
-                ) {
-                    return Err(());
-                }
-                Ok((m_tmp.clone(), stride))
-            })() else {
+            let Ok((m_tmp, stride, dp_store_pos, m_dead)) =
+                (|| -> Result<(SymExpr, StrideLoad, usize, Option<SymExpr>), ()> {
+                    if !matches!(
+                        &lines[body_idxs[0]].item,
+                        LirItem::Inst(LirInst::Ld16Mem { dst: Reg16::HL, addr }) if *addr == m_dp
+                    ) {
+                        return Err(());
+                    }
+                    let LirItem::Inst(LirInst::St16Mem {
+                        addr: m_tmp,
+                        src: Reg16::HL,
+                    }) = &lines[body_idxs[1]].item
+                    else {
+                        return Err(());
+                    };
+                    if !is_private_sym(m_tmp) || *m_tmp == m_dp {
+                        return Err(());
+                    }
+                    let stride = match &lines[body_idxs[2]].item {
+                        LirItem::Inst(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val,
+                        }) => StrideLoad::Imm(val.clone()),
+                        LirItem::Inst(LirInst::Ld16Mem {
+                            dst: Reg16::DE,
+                            addr,
+                        }) if *addr != m_dp && *addr != *m_tmp => StrideLoad::Mem(addr.clone()),
+                        _ => return Err(()),
+                    };
+                    if !matches!(
+                        &lines[body_idxs[3]].item,
+                        LirItem::Inst(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE,
+                        })
+                    ) {
+                        return Err(());
+                    }
+                    if matches!(
+                        &lines[body_idxs[4]].item,
+                        LirItem::Inst(LirInst::St16Mem { addr, src: Reg16::HL }) if *addr == m_dp
+                    ) {
+                        Ok((m_tmp.clone(), stride, 4, None))
+                    } else if body_idxs.len() > 5
+                        && let LirItem::Inst(LirInst::St16Mem {
+                            addr: dead_addr,
+                            src: Reg16::HL,
+                        }) = &lines[body_idxs[4]].item
+                        && is_private_sym(dead_addr)
+                        && *dead_addr != m_dp
+                        && *dead_addr != *m_tmp
+                        && matches!(
+                            &lines[body_idxs[5]].item,
+                            LirItem::Inst(LirInst::St16Mem { addr, src: Reg16::HL }) if *addr == m_dp
+                        )
+                    {
+                        Ok((m_tmp.clone(), stride, 5, Some(dead_addr.clone())))
+                    } else {
+                        Err(())
+                    }
+                })()
+            else {
                 continue;
             };
 
             // Skip optional dead `xor a` before `push bc`.
-            let mut pos = 5usize;
+            let mut pos = dp_store_pos + 1;
             if pos < body_idxs.len()
                 && matches!(
                     &lines[body_idxs[pos]].item,
@@ -373,7 +391,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             // `pre_store_abs` (so earlier Uchiguri slot reuse before `pre_store_abs` is safe, #712).
             let dp_other = ((pre_store_abs + 1)..end).any(|k| {
                 k != body_idxs[0]
-                    && k != body_idxs[4]
+                    && k != body_idxs[dp_store_pos]
                     && Some(k) != exit_hl_load_abs
                     && overlaps_word_slot(&lines[k], &m_dp)
             }) || ((pre_store_abs + 1)..end).any(|k| {
@@ -391,7 +409,10 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
             let tmp_other = (start..end).any(|k| {
                 k != body_idxs[1] && k != de_load_abs && overlaps_word_slot(&lines[k], &m_tmp)
             });
-            if dp_other || tmp_other {
+            let dead_other = m_dead.as_ref().is_some_and(|md| {
+                (start..end).any(|k| k != body_idxs[4] && overlaps_word_slot(&lines[k], md))
+            });
+            if dp_other || tmp_other || dead_other {
                 continue;
             }
 
@@ -411,24 +432,6 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                     src: Op8::Reg(Reg8::A),
                 }));
             }
-            new_fn.extend_from_slice(&fn_lines[(rel_pre + 1)..=rel_hdr]);
-            new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
-            new_fn.push(LirLine::from(match stride {
-                StrideLoad::Imm(val) => LirInst::Ld16Imm {
-                    dst: Reg16::DE,
-                    val,
-                },
-                StrideLoad::Mem(addr) => LirInst::Ld16Mem {
-                    dst: Reg16::DE,
-                    addr,
-                },
-            }));
-            new_fn.push(LirLine::from(LirInst::Add16 {
-                dst: Reg16::HL,
-                src: Reg16::DE,
-            }));
-            new_fn.push(LirLine::from(LirInst::Pop(Reg16::DE)));
-            new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
             let is_bounded_ldi_run = bc_setup_lines.is_empty()
                 && !ldir_lines
                     .iter()
@@ -443,35 +446,172 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                     c_mask,
                     FlagSet::NONE,
                 );
-            if is_bounded_ldi_run {
-                // #771: For a <=16-byte `ldi` run, setting `C = 0xFF` (7T) prevents `ldi`
-                // from borrowing out of row-counter `B`, saving 14T/row over `push bc / pop bc`.
-                new_fn.push(LirLine::from(LirInst::Ld8 {
-                    dst: Reg8::C,
-                    src: Op8::Imm(0xFF),
-                }));
-                new_fn.extend(ldir_lines);
-            } else {
-                new_fn.push(LirLine::from(LirInst::Push(Reg16::BC)));
-                new_fn.extend(bc_setup_lines);
-                new_fn.extend(ldir_lines);
-                new_fn.push(LirLine::from(LirInst::Pop(Reg16::BC)));
-            }
-            new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
-            let tail_start = if latch_start_abs != be_abs
+            // #787: For a bounded `ldi` run (<=16 bytes), keep `DE = dst`, `HL = src`,
+            // `BC = stride` (which `ldi` x w naturally decrements to `stride - w`!), and
+            // row counter in `A`. After `ldi` x w, advance both cursors in registers via
+            // `add hl, bc; ex de, hl; add hl, bc; ex de, hl` (0 stack traffic, ~64-74T/row).
+            let a_dead_or_or_a_for_sbc = is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be_abs + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+            ) || {
+                // `or a; sbc hl, de` only clears CY and does not depend on A's value.
+                let mut k = be_abs + 1;
+                let mut ok = false;
+                while k < end {
+                    if Some(k) == exit_hl_load_abs {
+                        k += 1;
+                        continue;
+                    }
+                    match &lines[k].item {
+                        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => k += 1,
+                        LirItem::Inst(LirInst::Ld16Imm { dst: Reg16::DE, .. }) => k += 1,
+                        LirItem::Inst(LirInst::Alu8 {
+                            op: AluOp8::Or,
+                            src: Op8::Reg(Reg8::A),
+                        }) => {
+                            if let Some(next_k) = ((k + 1)..end).find(|&m| {
+                                !matches!(
+                                    lines[m].item,
+                                    LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+                                )
+                            }) && matches!(
+                                lines[next_k].item,
+                                LirItem::Inst(LirInst::SbcHl { .. })
+                            ) && is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                next_k + 1,
+                                RegSet::r8(Reg8::A),
+                                FlagSet::NONE,
+                            ) {
+                                ok = true;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                ok
+            };
+            let use_reg_stride_ldi = is_bounded_ldi_run
+                && a_dead_or_or_a_for_sbc
                 && is_dead_at(
                     lines,
                     &kinds,
                     end,
                     &label_pos,
                     be_abs + 1,
-                    RegSet::NONE,
+                    RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::BC),
                     FlagSet::ALL,
-                ) {
-                new_fn.push(LirLine::from(LirInst::Djnz(target.to_string())));
+                );
+            let tail_start = if use_reg_stride_ldi {
+                new_fn.extend_from_slice(&fn_lines[(rel_pre + 1)..rel_hdr]);
+                new_fn.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::B),
+                }));
+                new_fn.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::D,
+                    src: Op8::Reg(Reg8::H),
+                }));
+                new_fn.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::E,
+                    src: Op8::Reg(Reg8::L),
+                }));
+                let load_bc_stride = |s: &StrideLoad| -> LirLine {
+                    LirLine::from(match s {
+                        StrideLoad::Imm(val) => LirInst::Ld16Imm {
+                            dst: Reg16::BC,
+                            val: val.clone(),
+                        },
+                        StrideLoad::Mem(addr) => LirInst::Ld16Mem {
+                            dst: Reg16::BC,
+                            addr: addr.clone(),
+                        },
+                    })
+                };
+                new_fn.push(load_bc_stride(&stride));
+                new_fn.push(LirLine::from(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::BC,
+                }));
+                new_fn.push(fn_lines[rel_hdr].clone());
+                new_fn.extend(ldir_lines);
+                new_fn.push(LirLine::from(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::BC,
+                }));
+                new_fn.push(LirLine::from(LirInst::ExDeHl));
+                new_fn.push(LirLine::from(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::BC,
+                }));
+                new_fn.push(LirLine::from(LirInst::ExDeHl));
+                new_fn.push(load_bc_stride(&stride));
+                new_fn.push(LirLine::from(LirInst::Dec8(Op8::Reg(Reg8::A))));
+                new_fn.push(LirLine::from(LirInst::Jr {
+                    cond: Some(crate::lir::Cond::NZ),
+                    target: target.to_string(),
+                }));
+                new_fn.push(LirLine::from(LirInst::ExDeHl));
                 be_abs - start + 1
             } else {
-                rel_latch
+                new_fn.extend_from_slice(&fn_lines[(rel_pre + 1)..=rel_hdr]);
+                new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
+                new_fn.push(LirLine::from(match stride {
+                    StrideLoad::Imm(val) => LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val,
+                    },
+                    StrideLoad::Mem(addr) => LirInst::Ld16Mem {
+                        dst: Reg16::DE,
+                        addr,
+                    },
+                }));
+                new_fn.push(LirLine::from(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::DE,
+                }));
+                new_fn.push(LirLine::from(LirInst::Pop(Reg16::DE)));
+                new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
+                if is_bounded_ldi_run {
+                    // #771: For a <=16-byte `ldi` run, setting `C = 0xFF` (7T) prevents `ldi`
+                    // from borrowing out of row-counter `B`, saving 14T/row over `push bc / pop bc`.
+                    new_fn.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::Imm(0xFF),
+                    }));
+                    new_fn.extend(ldir_lines);
+                } else {
+                    new_fn.push(LirLine::from(LirInst::Push(Reg16::BC)));
+                    new_fn.extend(bc_setup_lines);
+                    new_fn.extend(ldir_lines);
+                    new_fn.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+                }
+                new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+                if latch_start_abs != be_abs
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        be_abs + 1,
+                        RegSet::NONE,
+                        FlagSet::ALL,
+                    )
+                {
+                    new_fn.push(LirLine::from(LirInst::Djnz(target.to_string())));
+                    be_abs - start + 1
+                } else {
+                    rel_latch
+                }
             };
             for (rel_idx, line) in fn_lines.iter().enumerate().skip(tail_start) {
                 if Some(start + rel_idx) == exit_hl_load_abs {

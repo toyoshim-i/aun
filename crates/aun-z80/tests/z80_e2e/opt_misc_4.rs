@@ -670,3 +670,84 @@ pub fn main() {
     assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize + 1], 0x6C);
     assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize + 1], 0x6C);
 }
+
+#[test]
+fn issue787_vshift_runtime_stride_ldi_run_keeps_stride_and_cursors_in_regs() {
+    let src = r#"
+static mut BUF: [u8; 512] = [0u8; 512];
+
+#[inline(never)]
+pub fn vshift(d0: u16, w: u8 in 1..=8, h: u8, dir: i8) {
+    let mut d: u16 = d0;
+    let stride: u16 = if dir < 0i8 { 80u16 } else { 0u16 -% 80u16 };
+    for _r in 1u8..h {
+        let s: u16 = d +% stride;
+        for i in 0u8..w {
+            BUF[d +% (i as u16)] = BUF[s +% (i as u16)];
+        }
+        d = s;
+    }
+    for i in 0u8..w {
+        BUF[d +% (i as u16)] = 0xFFu8;
+    }
+}
+
+pub fn main() {
+    // Fill 3 rows at 0, 80, 160 with distinct patterns (w=4)
+    for i in 0u8..4u8 {
+        BUF[i as u16] = 0x10u8 +% i;
+        BUF[80u16 +% (i as u16)] = 0x20u8 +% i;
+        BUF[160u16 +% (i as u16)] = 0x30u8 +% i;
+    }
+    // Shift up (dir = -1 -> stride = +80): row 0 <- row 1, row 1 <- row 2, row 2 <- 0xFF
+    vshift(0u16, 4u8, 3u8, -1i8);
+    // Shift down (dir = 1 -> stride = -80) on rows 3..5: row 5 <- row 4, row 4 <- row 3, row 3 <- 0xFF
+    for i in 0u8..3u8 {
+        BUF[240u16 +% (i as u16)] = 0x40u8 +% i;
+        BUF[320u16 +% (i as u16)] = 0x50u8 +% i;
+        BUF[400u16 +% (i as u16)] = 0x60u8 +% i;
+    }
+    vshift(400u16, 3u8, 3u8, 1i8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #787");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #787");
+    let vshift_asm = out
+        .asm_listing
+        .split("\nmain:")
+        .next()
+        .unwrap_or(&out.asm_listing);
+    assert!(
+        vshift_asm.contains("add hl, bc\n    ex de, hl\n    add hl, bc\n    ex de, hl"),
+        "issue #787: bounded ldi-run row loop must advance cursors in registers via bc = stride - w:\n{vshift_asm}"
+    );
+    assert!(
+        !vshift_asm.contains("push hl") && !vshift_asm.contains("pop hl"),
+        "issue #787: bounded ldi-run row loop must not push/pop cursors:\n{vshift_asm}"
+    );
+    assert!(
+        !vshift_asm.contains("or a\n    jr z") && !vshift_asm.contains("add a, 0xFF"),
+        "issue #787: final clear loop with w: u8 in 1..=8 must not keep a zero-trip guard:\n{vshift_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let buf = out.symbols["BUF"] as usize;
+    assert_eq!(&cpu.ram[buf..buf + 4], &[0x20, 0x21, 0x22, 0x23]);
+    assert_eq!(&cpu.ram[buf + 80..buf + 84], &[0x30, 0x31, 0x32, 0x33]);
+    assert_eq!(&cpu.ram[buf + 160..buf + 164], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(&cpu.ram[buf + 240..buf + 243], &[0xFF, 0xFF, 0xFF]);
+    assert_eq!(&cpu.ram[buf + 320..buf + 323], &[0x40, 0x41, 0x42]);
+    assert_eq!(&cpu.ram[buf + 400..buf + 403], &[0x50, 0x51, 0x52]);
+}
