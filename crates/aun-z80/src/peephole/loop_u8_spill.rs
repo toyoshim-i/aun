@@ -495,16 +495,18 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                     free_non_hl.push(r);
                 }
             }
-            let hl_can_be_freed = !hl_non_priv_used
-                && is_dead_at(
-                    lines,
-                    &kinds,
-                    end,
-                    &label_pos,
-                    be + 1,
-                    hl_mask,
-                    FlagSet::NONE,
-                );
+            let hl_dead_on_exit = is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be + 1,
+                hl_mask,
+                FlagSet::NONE,
+            );
+            let hl_exit_restore = if !hl_dead_on_exit { cur_hl_priv } else { None };
+            let hl_can_be_freed =
+                !hl_non_priv_used && (hl_dead_on_exit || hl_exit_restore.is_some());
 
             let hl_addrs: BTreeSet<u16> = hl_ind_ops
                 .iter()
@@ -738,6 +740,15 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                     }));
                 }
             }
+            if promote_hl_addrs && let Some(exit_hl) = hl_exit_restore {
+                insert_after
+                    .entry(be)
+                    .or_default()
+                    .push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val: abs_to_sym(exit_hl, uchiguri_base),
+                    }));
+            }
         }
 
         for (i, line) in lines.iter().enumerate().take(end).skip(start) {
@@ -759,4 +770,997 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
     }
 
     out
+}
+
+/// Rewrites straight-line `djnz` 3-accumulator 2-bit field deinterleave loops (#784):
+/// - Promotes the sequential `(ix+0)`/`(iy+0)` + `inc ix/iy` token cursor to `hl` (`ld a, (hl); inc hl`),
+/// - Remaps the third accumulator from `h` to `e` (freeing `hl`),
+/// - Feeds adjacent 2-bit fields through carry (`rlca` + `rl d`/`rl e`, and `rl c` when masked),
+/// - Folds immediate post-loop `ld a, d/e; ld (S), a ... ld a, (S); ld (ix/iy+d), a` into
+///   direct `ld (ix/iy+d), d/e` stores when the private slots are dead outside.
+pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    use crate::lir::{AluOp8, IndexReg, ShiftOp};
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+
+    for (start, end) in fn_spans {
+        let fn_name = match &kinds[start] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => {
+                out.extend_from_slice(&lines[start..end]);
+                continue;
+            }
+        };
+        if fn_private_ranges.get(fn_name).is_none_or(|r| r.is_empty()) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+
+        let mut i = 0usize;
+        while i < fn_lines.len() {
+            let (tgt, body_end) = match &fn_lines[i].item {
+                LirItem::Inst(LirInst::Djnz(t)) => (t.clone(), i),
+                LirItem::Inst(
+                    LirInst::Jr {
+                        cond: Some(crate::lir::Cond::NZ),
+                        target: t,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(crate::lir::Cond::NZ),
+                        target: t,
+                    },
+                ) => {
+                    let prev = (0..i).rev().find(|&k| {
+                        !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_))
+                    });
+                    if prev.is_some_and(|k| {
+                        fn_lines[k].item == LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B)))
+                    }) {
+                        (t.clone(), prev.unwrap())
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let Some(hdr) = fn_lines[..body_end]
+                .iter()
+                .rposition(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == &tgt))
+            else {
+                i += 1;
+                continue;
+            };
+            // Collect non-comment instructions in `(hdr + 1)..body_end`.
+            let body_idxs: Vec<usize> = ((hdr + 1)..body_end)
+                .filter(|&k| !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_)))
+                .collect();
+            let inst_at = |pos: usize| -> Option<&LirInst> {
+                body_idxs.get(pos).and_then(|&k| match &fn_lines[k].item {
+                    LirItem::Inst(inst) => Some(inst),
+                    _ => None,
+                })
+            };
+            // Parse the 3-stage shift/mask/or deinterleave body:
+            //   Stage 0 (b): ld a, acc_b; add a,a; add a,a; ld e,a; ld a,(idx+0); [ld cache,a]; rlca*4; and 0x0F|0x03; or e; ld acc_b,a
+            //   Stage 1 (r): ld a, acc_r; add a,a; add a,a; ld e,a; (ld a,cache | ld a,(idx+0)); rrca; rra; and 0x03; or e; ld acc_r,a
+            //   Stage 2 (g): ld a, acc_g; add a,a; add a,a; ld e,a; (ld a,cache | ld a,(idx+0)); and 0x03; [ld scratch,a]; or e; ld acc_g,a
+            //   End:         inc idx
+            let mut p = 0usize;
+            let Some(&LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(acc_b),
+            }) = inst_at(p)
+            else {
+                i += 1;
+                continue;
+            };
+            if !matches!(
+                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+                (
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                )
+            ) {
+                i += 1;
+                continue;
+            }
+            p += 4;
+            let Some(&LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Indexed(idx_reg, 0),
+            }) = inst_at(p)
+            else {
+                i += 1;
+                continue;
+            };
+            let idx_r16 = match idx_reg {
+                IndexReg::IX => Reg16::IX,
+                IndexReg::IY => Reg16::IY,
+            };
+            p += 1;
+            let cache_reg = if let Some(&LirInst::Ld8 {
+                dst: r,
+                src: Op8::Reg(Reg8::A),
+            }) = inst_at(p)
+            {
+                p += 1;
+                Some(r)
+            } else {
+                None
+            };
+            if !matches!(
+                (inst_at(p), inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+                (
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                )
+            ) {
+                i += 1;
+                continue;
+            }
+            p += 4;
+            let Some(&LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(b_mask @ (0x03 | 0x0F)),
+            }) = inst_at(p)
+            else {
+                i += 1;
+                continue;
+            };
+            if inst_at(p + 1)
+                != Some(&LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::E),
+                })
+                || inst_at(p + 2)
+                    != Some(&LirInst::Ld8 {
+                        dst: acc_b,
+                        src: Op8::Reg(Reg8::A),
+                    })
+            {
+                i += 1;
+                continue;
+            }
+            p += 3;
+            // Stage 1 (r):
+            let Some(&LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(acc_r),
+            }) = inst_at(p)
+            else {
+                i += 1;
+                continue;
+            };
+            if !matches!(
+                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+                (
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                )
+            ) {
+                i += 1;
+                continue;
+            }
+            p += 4;
+            let tok_ok = |inst: Option<&LirInst>| -> bool {
+                match (inst, cache_reg) {
+                    (
+                        Some(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(r),
+                        }),
+                        Some(cr),
+                    ) => *r == cr,
+                    (
+                        Some(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Indexed(ir, 0),
+                        }),
+                        None,
+                    ) => *ir == idx_reg,
+                    _ => false,
+                }
+            };
+            if !tok_ok(inst_at(p)) {
+                i += 1;
+                continue;
+            }
+            p += 1;
+            if matches!(
+                (inst_at(p), inst_at(p + 1)),
+                (Some(LirInst::Rrca), Some(LirInst::Rra | LirInst::Rrca))
+            ) {
+                p += 2;
+            } else {
+                i += 1;
+                continue;
+            }
+            if inst_at(p)
+                == Some(&LirInst::Alu8 {
+                    op: AluOp8::And,
+                    src: Op8::Imm(0x3F),
+                })
+            {
+                p += 1;
+            }
+            if !matches!(
+                (inst_at(p), inst_at(p + 1), inst_at(p + 2)),
+                (
+                    Some(LirInst::Alu8 { op: AluOp8::And, src: Op8::Imm(0x03) }),
+                    Some(LirInst::Alu8 { op: AluOp8::Or, src: Op8::Reg(Reg8::E) }),
+                    Some(LirInst::Ld8 { dst: r, src: Op8::Reg(Reg8::A) }),
+                ) if *r == acc_r
+            ) {
+                i += 1;
+                continue;
+            }
+            p += 3;
+            // Stage 2 (g):
+            let Some(&LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(acc_g),
+            }) = inst_at(p)
+            else {
+                i += 1;
+                continue;
+            };
+            if !matches!(
+                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+                (
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                )
+            ) {
+                i += 1;
+                continue;
+            }
+            p += 4;
+            if !tok_ok(inst_at(p))
+                || inst_at(p + 1)
+                    != Some(&LirInst::Alu8 {
+                        op: AluOp8::And,
+                        src: Op8::Imm(0x03),
+                    })
+            {
+                i += 1;
+                continue;
+            }
+            p += 2;
+            // Optional dead `ld d, a` (or scratch) between `and 0x03` and `or e`.
+            let mut scr_written: Option<Reg8> = None;
+            if let Some(&LirInst::Ld8 {
+                dst: scr,
+                src: Op8::Reg(Reg8::A),
+            }) = inst_at(p)
+                && scr != Reg8::E
+                && scr != acc_b
+                && scr != acc_r
+                && scr != acc_g
+            {
+                scr_written = Some(scr);
+                p += 1;
+            }
+            if inst_at(p)
+                != Some(&LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::E),
+                })
+                || inst_at(p + 1)
+                    != Some(&LirInst::Ld8 {
+                        dst: acc_g,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                || inst_at(p + 2) != Some(&LirInst::Inc16(idx_r16))
+                || p + 3 != body_idxs.len()
+            {
+                i += 1;
+                continue;
+            }
+            if acc_b != Reg8::C || acc_r == acc_g || acc_r == Reg8::C || acc_g == Reg8::C {
+                i += 1;
+                continue;
+            }
+            // Verify `idx_reg` is dead on exit after `i`. For `D` and `E`: `E` is already
+            // unconditionally overwritten inside the loop (`ld e, a`), and `D` is either `acc_r`
+            // or already overwritten if `scr_written == Some(Reg8::D)`; only require `is_dead_at`
+            // for `D` if it was NOT written in the loop, and ensure neither `D` nor `E` is read
+            // in the straight-line tail after `i` before being overwritten.
+            let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
+            let fn_lpos: HashMap<&str, usize> = fn_kinds
+                .iter()
+                .enumerate()
+                .filter_map(|(k, rk)| match rk {
+                    RuleKind::Label(lbl) => Some((lbl.as_str(), k)),
+                    _ => None,
+                })
+                .collect();
+            let idx_mask = RegSet::r16(idx_r16);
+            let idx_dead_outside = is_dead_at(
+                &fn_lines,
+                &fn_kinds,
+                fn_lines.len(),
+                &fn_lpos,
+                i + 1,
+                idx_mask,
+                FlagSet::NONE,
+            ) || fn_lines.iter().enumerate().all(|(k, l)| {
+                if k > hdr && k <= i {
+                    return true;
+                }
+                match &l.item {
+                    LirItem::Inst(LirInst::Push(r)) if *r == idx_r16 && k < hdr => true,
+                    LirItem::Inst(LirInst::Ret(_)) => true,
+                    LirItem::Inst(LirInst::Call { target, .. }) => {
+                        idx_r16 == Reg16::IY || !target.ends_with("__ix")
+                    }
+                    LirItem::Inst(ki) => !ki.effects().reads.intersects(idx_mask),
+                    _ => true,
+                }
+            });
+            let d_ok = acc_r == Reg8::D
+                || scr_written == Some(Reg8::D)
+                || is_dead_at(
+                    &fn_lines,
+                    &fn_kinds,
+                    fn_lines.len(),
+                    &fn_lpos,
+                    i + 1,
+                    RegSet::r8(Reg8::D),
+                    FlagSet::NONE,
+                );
+            if !idx_dead_outside || !d_ok {
+                i += 1;
+                continue;
+            }
+            // Ensure `E` (and `D` if `acc_r != D`) are not read in the straight-line block after `i`.
+            let tail_reads = |r: Reg8| -> bool {
+                let rm = RegSet::r8(r);
+                for l in &fn_lines[(i + 1)..] {
+                    match &l.item {
+                        LirItem::Blank | LirItem::Comment(_) => continue,
+                        LirItem::Label(_) => break,
+                        LirItem::Inst(ki) => {
+                            let eff = ki.effects();
+                            if eff.reads.intersects(rm) {
+                                return true;
+                            }
+                            if eff.writes.intersects(rm)
+                                || matches!(
+                                    ki,
+                                    LirInst::Jp { .. }
+                                        | LirInst::Jr { .. }
+                                        | LirInst::Djnz(_)
+                                        | LirInst::Ret(_)
+                                )
+                            {
+                                break;
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+                false
+            };
+            if tail_reads(Reg8::E) || (acc_r != Reg8::D && tail_reads(Reg8::D)) {
+                i += 1;
+                continue;
+            }
+            // Find pre-loop `ld acc_r, a` / `ld acc_g, a` and post-loop `ld a, acc_r` / `ld a, acc_g`.
+            let find_pre = |r: Reg8| {
+                (hdr.saturating_sub(8)..hdr).rev().find(|&k| {
+                    matches!(
+                        fn_lines[k].item,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst,
+                            src: Op8::Reg(Reg8::A),
+                        }) if dst == r
+                    )
+                })
+            };
+            let find_post = |r: Reg8| {
+                ((i + 1)..(i + 14).min(fn_lines.len())).find(|&k| {
+                    matches!(
+                        fn_lines[k].item,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(s),
+                        }) if s == r
+                    )
+                })
+            };
+            let (Some(pre_r_idx), Some(post_r_idx)) = (find_pre(acc_r), find_post(acc_r)) else {
+                i += 1;
+                continue;
+            };
+            let (Some(pre_g_idx), Some(post_g_idx)) = (find_pre(acc_g), find_post(acc_g)) else {
+                i += 1;
+                continue;
+            };
+            // Check if `push hl; pop idx_reg` precedes `ld b, N` right before `hdr` (ignoring the
+            // `ld acc_r/acc_g, a` loads we are about to remap to `d`/`e`!).
+            let mut del_push_pop: Option<(usize, usize)> = None;
+            let mut hl_clobbered_before_hdr = false;
+            for k in (hdr.saturating_sub(12)..hdr).rev() {
+                if k == pre_r_idx || k == pre_g_idx {
+                    continue;
+                }
+                if let LirItem::Inst(ref ki) = fn_lines[k].item {
+                    if *ki == LirInst::Pop(idx_r16)
+                        && k > 0
+                        && fn_lines[k - 1].item == LirItem::Inst(LirInst::Push(Reg16::HL))
+                        && !hl_clobbered_before_hdr
+                    {
+                        del_push_pop = Some((k - 1, k));
+                        break;
+                    }
+                    if ki.effects().writes.intersects(RegSet::r16(Reg16::HL)) {
+                        hl_clobbered_before_hdr = true;
+                    }
+                }
+            }
+
+            // Remap `acc_r` -> `D` and `acc_g` -> `E`.
+            fn_lines[pre_r_idx] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Reg(Reg8::A),
+            });
+            fn_lines[post_r_idx] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::D),
+            });
+            fn_lines[pre_g_idx] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A),
+            });
+            fn_lines[post_g_idx] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::E),
+            });
+
+            // Build the new carry-rotated `hl`-cursor loop body.
+            let mut new_body: Vec<LirLine> = Vec::with_capacity(24);
+            new_body.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            }));
+            new_body.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+            if b_mask == 0x03 {
+                for _ in 0..3 {
+                    new_body.push(LirLine::from(LirInst::Rlca));
+                }
+                new_body.push(LirLine::from(LirInst::Shift8 {
+                    op: ShiftOp::Rl,
+                    target: Op8::Reg(Reg8::C),
+                }));
+                new_body.push(LirLine::from(LirInst::Rlca));
+                new_body.push(LirLine::from(LirInst::Shift8 {
+                    op: ShiftOp::Rl,
+                    target: Op8::Reg(Reg8::C),
+                }));
+                for reg in [Reg8::D, Reg8::E] {
+                    for _ in 0..2 {
+                        new_body.push(LirLine::from(LirInst::Rlca));
+                        new_body.push(LirLine::from(LirInst::Shift8 {
+                            op: ShiftOp::Rl,
+                            target: Op8::Reg(reg),
+                        }));
+                    }
+                }
+            } else {
+                for _ in 0..4 {
+                    new_body.push(LirLine::from(LirInst::Rlca));
+                }
+                for reg in [Reg8::D, Reg8::E] {
+                    for _ in 0..2 {
+                        new_body.push(LirLine::from(LirInst::Rlca));
+                        new_body.push(LirLine::from(LirInst::Shift8 {
+                            op: ShiftOp::Rl,
+                            target: Op8::Reg(reg),
+                        }));
+                    }
+                }
+                for _ in 0..4 {
+                    new_body.push(LirLine::from(LirInst::Rrca));
+                }
+                new_body.push(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::And,
+                    src: Op8::Imm(0x0F),
+                }));
+                new_body.push(LirLine::from(LirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    target: Op8::Reg(Reg8::C),
+                }));
+                new_body.push(LirLine::from(LirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    target: Op8::Reg(Reg8::C),
+                }));
+                new_body.push(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::C),
+                }));
+                new_body.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(Reg8::A),
+                }));
+            }
+
+            fn_lines.splice((hdr + 1)..body_end, new_body);
+            if let Some((p_idx, pop_idx)) = del_push_pop {
+                fn_lines.remove(pop_idx);
+                fn_lines.remove(p_idx);
+            } else {
+                fn_lines.insert(hdr, LirLine::from(LirInst::Pop(Reg16::HL)));
+                fn_lines.insert(hdr, LirLine::from(LirInst::Push(idx_r16)));
+            }
+
+            // Fold outer-loop private spill round-trips for `D` and `E`:
+            // - Post-loop: `ld a, d/e; ld (S), a ... ld a, (S); ld (idx2 + off), a` -> `ld (idx2 + off), d/e`
+            // - Pre-loop:  `xor a; ld (S1), a; ld (S2), a ... ld a, (S1); ld d, a; ld a, (S2); ld e, a` -> `ld d, 0; ld e, 0`
+            // only when `S` has no other references in `fn_lines`.
+            let count_sym_refs = |ls: &[LirLine], sym: &SymExpr| -> usize {
+                ls.iter()
+                    .filter(|l| match &l.item {
+                        LirItem::Inst(
+                            LirInst::LdMem8 { addr, .. }
+                            | LirInst::StMem8 { addr, .. }
+                            | LirInst::Ld16Imm { val: addr, .. },
+                        ) => addr == sym,
+                        _ => false,
+                    })
+                    .count()
+            };
+            if let Some(new_djnz) = fn_lines.iter().position(|l| {
+                matches!(
+                    &l.item,
+                    LirItem::Inst(
+                        LirInst::Djnz(t)
+                            | LirInst::Jr {
+                                cond: Some(crate::lir::Cond::NZ),
+                                target: t,
+                            }
+                            | LirInst::Jp {
+                                cond: Some(crate::lir::Cond::NZ),
+                                target: t,
+                            }
+                    ) if t == &tgt
+                )
+            }) {
+                let mut to_remove: Vec<usize> = Vec::new();
+                let mut xor_candidates: Vec<usize> = Vec::new();
+                for reg in [Reg8::D, Reg8::E] {
+                    let post_st =
+                        ((new_djnz + 1)..(new_djnz + 14).min(fn_lines.len())).find(|&k| {
+                            k + 1 < fn_lines.len()
+                                && fn_lines[k].item
+                                    == LirItem::Inst(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::Reg(reg),
+                                    })
+                                && matches!(
+                                    fn_lines[k + 1].item,
+                                    LirItem::Inst(LirInst::StMem8 { src: Reg8::A, .. })
+                                )
+                        });
+                    let Some(st_i) = post_st else { continue };
+                    let LirItem::Inst(LirInst::StMem8 { addr: sym, .. }) =
+                        fn_lines[st_i + 1].item.clone()
+                    else {
+                        continue;
+                    };
+                    // Find matching post-loop `ld a, (sym); ld (idx2 + d), a` with `reg` untouched.
+                    let post_ld = ((st_i + 2)..(st_i + 14).min(fn_lines.len())).find(|&k| {
+                        k + 1 < fn_lines.len()
+                            && fn_lines[k].item
+                                == LirItem::Inst(LirInst::LdMem8 {
+                                    dst: Reg8::A,
+                                    addr: sym.clone(),
+                                })
+                            && matches!(
+                                fn_lines[k + 1].item,
+                                LirItem::Inst(LirInst::LdInd8 {
+                                    src: Op8::Reg(Reg8::A),
+                                    ..
+                                })
+                            )
+                    });
+                    let Some(ld_i) = post_ld else { continue };
+                    let reg_untouched = ((st_i + 2)..ld_i).all(|k| match &fn_lines[k].item {
+                        LirItem::Inst(ki) => !ki.effects().writes.intersects(RegSet::r8(reg)),
+                        _ => true,
+                    });
+                    if !reg_untouched {
+                        continue;
+                    }
+                    // Also check pre-loop `ld a, (sym); ld reg, a` initialized from `xor a; ld (sym), a`.
+                    let new_hdr = fn_lines[..new_djnz]
+                        .iter()
+                        .rposition(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == &tgt))
+                        .unwrap_or(0);
+                    let pre_ld = (new_hdr.saturating_sub(8)..new_hdr).rev().find(|&k| {
+                        k + 1 < new_hdr
+                            && fn_lines[k].item
+                                == LirItem::Inst(LirInst::LdMem8 {
+                                    dst: Reg8::A,
+                                    addr: sym.clone(),
+                                })
+                            && fn_lines[k + 1].item
+                                == LirItem::Inst(LirInst::Ld8 {
+                                    dst: reg,
+                                    src: Op8::Reg(Reg8::A),
+                                })
+                    });
+                    let pre_init = (new_hdr.saturating_sub(24)..new_hdr).rev().find(|&k| {
+                        fn_lines[k].item
+                            == LirItem::Inst(LirInst::StMem8 {
+                                addr: sym.clone(),
+                                src: Reg8::A,
+                            })
+                    });
+                    let total_refs = count_sym_refs(&fn_lines, &sym);
+                    if let (Some(pl_i), Some(pi_i)) = (pre_ld, pre_init)
+                        && total_refs == 4
+                    {
+                        // Verify `pi_i` is preceded by `xor a` (with only `StMem8(_, A)` in between).
+                        let xor_idx = (pi_i.saturating_sub(4)..pi_i).rev().find(|&k| {
+                            fn_lines[k].item
+                                == LirItem::Inst(LirInst::Alu8 {
+                                    op: AluOp8::Xor,
+                                    src: Op8::Reg(Reg8::A),
+                                })
+                                && ((k + 1)..pi_i).all(|m| {
+                                    matches!(
+                                        fn_lines[m].item,
+                                        LirItem::Inst(LirInst::StMem8 { src: Reg8::A, .. })
+                                    )
+                                })
+                        });
+                        if let Some(xi) = xor_idx
+                            && let LirItem::Inst(LirInst::LdInd8 {
+                                reg: dst_idx,
+                                disp: dst_disp,
+                                ..
+                            }) = fn_lines[ld_i + 1].item
+                        {
+                            fn_lines[ld_i + 1] = LirLine::from(LirInst::LdInd8 {
+                                reg: dst_idx,
+                                disp: dst_disp,
+                                src: Op8::Reg(reg),
+                            });
+                            fn_lines[pl_i + 1] = LirLine::from(LirInst::Ld8 {
+                                dst: reg,
+                                src: Op8::Imm(0),
+                            });
+                            to_remove.extend([pi_i, pl_i, st_i, st_i + 1, ld_i]);
+                            xor_candidates.push(xi);
+                        }
+                    }
+                }
+                // Drop `xor a` if every immediately-following `StMem8(_, A)` was removed and the
+                // next instruction overwrites `A` without reading `A` or flags.
+                xor_candidates.sort_unstable();
+                xor_candidates.dedup();
+                for xi in xor_candidates {
+                    let mut next = xi + 1;
+                    while next < fn_lines.len()
+                        && matches!(
+                            fn_lines[next].item,
+                            LirItem::Inst(LirInst::StMem8 { src: Reg8::A, .. })
+                        )
+                        && to_remove.contains(&next)
+                    {
+                        next += 1;
+                    }
+                    if next < fn_lines.len()
+                        && matches!(
+                            fn_lines[next].item,
+                            LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, .. })
+                        )
+                    {
+                        to_remove.push(xi);
+                    }
+                }
+                to_remove.sort_unstable();
+                to_remove.dedup();
+                for idx in to_remove.into_iter().rev() {
+                    fn_lines.remove(idx);
+                }
+            }
+            break;
+        }
+        out.extend(fn_lines);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lir::{AluOp8, IndexReg, ShiftOp};
+
+    #[test]
+    fn issue784_masked_b_2bit_deinterleave_uses_hl_and_full_carry_rotate() {
+        let s15 = SymExpr::SymOffset("__aun_ram".into(), 15);
+        let s17 = SymExpr::SymOffset("__aun_ram".into(), 17);
+        let s18 = SymExpr::SymOffset("__aun_ram".into(), 18);
+        let lines = vec![
+            LirLine::from("f:"),
+            LirLine::from(LirInst::Push(Reg16::IY)),
+            LirLine::from("f_bb2:"),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::C,
+                src: Op8::Imm(0),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::StMem8 {
+                addr: s17.clone(),
+                src: Reg8::A,
+            }),
+            LirLine::from(LirInst::StMem8 {
+                addr: s18.clone(),
+                src: Reg8::A,
+            }),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s15.clone(),
+            }),
+            LirLine::from(LirInst::Push(Reg16::HL)),
+            LirLine::from(LirInst::Pop(Reg16::IY)),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Imm(4),
+            }),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s17.clone(),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s18.clone(),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from("f_bb6:"),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::C),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Indexed(IndexReg::IY, 0),
+            }),
+            LirLine::from(LirInst::Rlca),
+            LirLine::from(LirInst::Rlca),
+            LirLine::from(LirInst::Rlca),
+            LirLine::from(LirInst::Rlca),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(0x03),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::E),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::C,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::H),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Indexed(IndexReg::IY, 0),
+            }),
+            LirLine::from(LirInst::Rrca),
+            LirLine::from(LirInst::Rra),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(0x03),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::E),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::L),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Indexed(IndexReg::IY, 0),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(0x03),
+            }),
+            LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::E),
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Inc16(Reg16::IY)),
+            LirLine::from(LirInst::Djnz("f_bb6".into())),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::H),
+            }),
+            LirLine::from(LirInst::StMem8 {
+                addr: s17.clone(),
+                src: Reg8::A,
+            }),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::L),
+            }),
+            LirLine::from(LirInst::StMem8 {
+                addr: s18.clone(),
+                src: Reg8::A,
+            }),
+            LirLine::from(LirInst::LdInd8 {
+                reg: IndexReg::IX,
+                disp: 0,
+                src: Op8::Reg(Reg8::C),
+            }),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s17,
+            }),
+            LirLine::from(LirInst::LdInd8 {
+                reg: IndexReg::IX,
+                disp: 44,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s18,
+            }),
+            LirLine::from(LirInst::LdInd8 {
+                reg: IndexReg::IX,
+                disp: 88,
+                src: Op8::Reg(Reg8::A),
+            }),
+            LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::Addr(0),
+            }),
+            LirLine::from(LirInst::Pop(Reg16::IY)),
+            LirLine::from(LirInst::Ret(None)),
+        ];
+        let mut privs = HashMap::new();
+        privs.insert("f".to_string(), vec![(15, 19)]);
+        let out = optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, &privs);
+        let has = |inst: LirInst| out.iter().any(|l| l.item == LirItem::Inst(inst.clone()));
+        assert!(has(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::HlInd
+        }));
+        assert!(has(LirInst::Shift8 {
+            op: ShiftOp::Rl,
+            target: Op8::Reg(Reg8::C)
+        }));
+        assert!(has(LirInst::Shift8 {
+            op: ShiftOp::Rl,
+            target: Op8::Reg(Reg8::D)
+        }));
+        assert!(has(LirInst::Shift8 {
+            op: ShiftOp::Rl,
+            target: Op8::Reg(Reg8::E)
+        }));
+        assert!(has(LirInst::Ld8 {
+            dst: Reg8::D,
+            src: Op8::Imm(0)
+        }));
+        assert!(has(LirInst::Ld8 {
+            dst: Reg8::E,
+            src: Op8::Imm(0)
+        }));
+        assert!(has(LirInst::LdInd8 {
+            reg: IndexReg::IX,
+            disp: 44,
+            src: Op8::Reg(Reg8::D)
+        }));
+        assert!(has(LirInst::LdInd8 {
+            reg: IndexReg::IX,
+            disp: 88,
+            src: Op8::Reg(Reg8::E)
+        }));
+        assert!(!has(LirInst::Alu8 {
+            op: AluOp8::Xor,
+            src: Op8::Reg(Reg8::A)
+        }));
+    }
 }

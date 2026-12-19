@@ -652,6 +652,7 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
+    lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
     lines.into_vec()
 }
 

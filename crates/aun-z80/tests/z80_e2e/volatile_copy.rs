@@ -2469,4 +2469,16 @@ fn issue780_two_iv_loop_k_and_c_stay_distinct() {
         "issue #780 col 2 mismatch:\n{}",
         ov_sys.asm_listing
     );
+    assert!(
+        (ov_sys.asm_listing.contains("(ix + 44)") && ov_sys.asm_listing.contains("(ix + 88)"))
+            || (ov_sys.asm_listing.contains("(iy + 44)")
+                && ov_sys.asm_listing.contains("(iy + 88)")),
+        "issue #784: expected rows[c+44]/rows[c+88] to use (ix/iy + 44)/(ix/iy + 88):\n{}",
+        ov_sys.asm_listing
+    );
+    assert!(
+        ov_sys.asm_listing.contains("ld a, (hl)") && ov_sys.asm_listing.contains("rl d"),
+        "issue #784: expected hl cursor and carry-rotated bit deinterleave:\n{}",
+        ov_sys.asm_listing
+    );
 }
