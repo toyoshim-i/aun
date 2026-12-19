@@ -7,8 +7,90 @@ use std::collections::HashSet;
 
 impl Checker {
     pub(super) fn collect_items(&mut self, file: &File) {
-        // Pass 0: collect target hardware definition if present
+        // Pass 0: collect target hardware definition if present and reject duplicate top-level items (#789).
+        let mut seen_values: HashMap<&str, Span> = HashMap::new();
+        let mut seen_types: HashMap<&str, Span> = HashMap::new();
         for item in &file.items {
+            match item {
+                Item::Fn(f) => {
+                    if let Some(&prev) = seen_values.get(f.name.as_str()) {
+                        self.error(
+                            format!("the name `{}` is defined multiple times", f.name),
+                            f.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", f.name), prev);
+                    } else {
+                        seen_values.insert(f.name.as_str(), f.span);
+                    }
+                }
+                Item::Static(st) => {
+                    if let Some(&prev) = seen_values.get(st.name.as_str()) {
+                        self.error(
+                            format!("the name `{}` is defined multiple times", st.name),
+                            st.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", st.name), prev);
+                    } else {
+                        seen_values.insert(st.name.as_str(), st.span);
+                    }
+                }
+                Item::Const(c) => {
+                    if let Some(&prev) = seen_values.get(c.name.as_str()) {
+                        self.error(
+                            format!("the name `{}` is defined multiple times", c.name),
+                            c.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", c.name), prev);
+                    } else {
+                        seen_values.insert(c.name.as_str(), c.span);
+                    }
+                }
+                Item::Struct(s) => {
+                    if let Some(&prev) = seen_types.get(s.name.as_str()) {
+                        self.error(
+                            format!("the type `{}` is defined multiple times", s.name),
+                            s.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", s.name), prev);
+                    } else {
+                        seen_types.insert(s.name.as_str(), s.span);
+                    }
+                }
+                Item::Enum(e) => {
+                    if let Some(&prev) = seen_types.get(e.name.as_str()) {
+                        self.error(
+                            format!("the type `{}` is defined multiple times", e.name),
+                            e.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", e.name), prev);
+                    } else {
+                        seen_types.insert(e.name.as_str(), e.span);
+                    }
+                }
+                Item::TypeAlias(t) => {
+                    if let Some(&prev) = seen_types.get(t.name.as_str()) {
+                        self.error(
+                            format!("the type `{}` is defined multiple times", t.name),
+                            t.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", t.name), prev);
+                    } else {
+                        seen_types.insert(t.name.as_str(), t.span);
+                    }
+                }
+                Item::Machine(m) => {
+                    if let Some(&prev) = seen_types.get(m.name.as_str()) {
+                        self.error(
+                            format!("the type `{}` is defined multiple times", m.name),
+                            m.span,
+                        );
+                        self.error(format!("previous definition of `{}` here", m.name), prev);
+                    } else {
+                        seen_types.insert(m.name.as_str(), m.span);
+                    }
+                }
+                _ => {}
+            }
             if let Item::Include { span, .. } = item {
                 self.error("`include!` requires compiling from a file path", *span);
             }

@@ -450,3 +450,47 @@ fn issue788_struct_literal_field_init_shorthand() {
         .expect("issue #788: struct literal field init shorthand must parse and typecheck");
     aun_ir::verify::verify_program(&p).expect("issue #788 IR must verify");
 }
+
+#[test]
+fn issue789_duplicate_fn_static_const_rejected() {
+    let dup_fn = r#"
+        #[inline(never)]
+        fn twice(a: u8) -> u8 { a +% a }
+        #[inline]
+        fn twice(a: u8) -> u8 { a +% a +% a }
+        pub fn main() { io_out(1u8, twice(io_in(2u8))); }
+    "#;
+    let err = crate::compile_str(0, dup_fn).unwrap_err();
+    assert!(
+        err.iter()
+            .any(|d| d.message.contains("`twice` is defined multiple times"))
+            && err
+                .iter()
+                .any(|d| d.message.contains("previous definition of `twice` here")),
+        "expected duplicate fn error pointing at both defs, got: {err:#?}"
+    );
+
+    let dup_static = r#"
+        static mut X: u8 = 0u8;
+        static mut X: u8 = 1u8;
+        pub fn main() { io_out(1u8, X); }
+    "#;
+    let err = crate::compile_str(0, dup_static).unwrap_err();
+    assert!(
+        err.iter()
+            .any(|d| d.message.contains("`X` is defined multiple times")),
+        "expected duplicate static error, got: {err:#?}"
+    );
+
+    let dup_const = r#"
+        const K: u8 = 1u8;
+        const K: u8 = 2u8;
+        pub fn main() { io_out(1u8, K); }
+    "#;
+    let err = crate::compile_str(0, dup_const).unwrap_err();
+    assert!(
+        err.iter()
+            .any(|d| d.message.contains("`K` is defined multiple times")),
+        "expected duplicate const error, got: {err:#?}"
+    );
+}
