@@ -1149,3 +1149,288 @@ fn arm_e2e_issue774_eliminates_redundant_movs_zero_before_consecutive_stores() {
     assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
     assert_eq!(vm.read32(0x2001_0100) as i32, 0, "#774 bus clear mismatch");
 }
+
+/// Issue #768:
+/// 1. `render_voice_mix_ramp` (`send != 0`, 4 accumulators + 4 deltas + 3 buses + `VOICE_OSC`)
+///    keeps all 4 accumulators and all 4 deltas in registers (only `osc_end` on `[r9]`, <= 1
+///    `[r9]` op in the 2x-unrolled inner loop) with bit-exact VM output.
+/// 2. `rv_mix` (8-point Hadamard + `mul_shr15` + `sat16`) coalesces `RV_IN` and all 8 `RV_H`
+///    lanes onto a single running pointer and uses `r0`/`r1` intra-block pool across `smmul`,
+///    cutting inner-loop `[r9]` ops from 25+ down to <= 12 with bit-exact VM output.
+#[test]
+fn arm_e2e_issue768_mix_ramp_send_and_rv_mix_spills() {
+    let src = r#"
+        target rp2350 : arm(cortex_m33) {
+            space Flash @ 0x10000000..0x10040000;
+            space Sram  @ 0x20000000..0x20040000;
+            stack MainStack @ 0x2003F000..0x20040000;
+        }
+
+        type Q15 = fixed<i32, 15>;
+
+        static mut VOICE_OSC: [i16; 256] @ 0x20010000;
+        static mut BUS_L: [i32; 256] @ 0x20010200;
+        static mut BUS_R: [i32; 256] @ 0x20010600;
+        static mut BUS_S: [i32; 256] @ 0x20010A00;
+        static mut RV_IN: [i32; 16] @ 0x20014000;
+        static mut RV_H: [i32; 128] @ 0x20014100;
+        volatile static mut RES_MIX: u32 @ 0x20015000;
+        volatile static mut RES_RV: u32 @ 0x20015004;
+
+        #[inline(always)]
+        fn mul_shr15_i32(a: i32, b: i32) -> i32 {
+            (Q15::from_raw(a) * Q15::from_raw(b)).raw()
+        }
+
+        #[inline(always)]
+        fn sat16(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[inline(never)]
+        #[hot]
+        fn render_voice_mix_ramp(
+            gl_in: i32,
+            gr_in: i32,
+            gs_in: i32,
+            ga_in: i32,
+            d_gl: i32,
+            d_gr: i32,
+            d_gs: i32,
+            d_ga: i32,
+            send: i32,
+            len: u32 in 1..=256,
+        ) {
+            let mut gl: i32 = gl_in;
+            let mut gr: i32 = gr_in;
+            let mut gs: i32 = gs_in;
+            let mut ga: i32 = ga_in;
+            if send == 0i32 {
+                for n in 0u32..len {
+                    let s: i32 = (VOICE_OSC[n] as i32) *% (ga >> 16i32);
+                    BUS_L[n] = BUS_L[n] +% ((s *% (gl >> 16i32)) >> 8i32);
+                    BUS_R[n] = BUS_R[n] +% ((s *% (gr >> 16i32)) >> 8i32);
+                    gl = gl +% d_gl;
+                    gr = gr +% d_gr;
+                    ga = ga +% d_ga;
+                }
+            } else {
+                for n in 0u32..len {
+                    let s: i32 = (VOICE_OSC[n] as i32) *% (ga >> 16i32);
+                    BUS_L[n] = BUS_L[n] +% ((s *% (gl >> 16i32)) >> 8i32);
+                    BUS_R[n] = BUS_R[n] +% ((s *% (gr >> 16i32)) >> 8i32);
+                    BUS_S[n] = BUS_S[n] +% ((s *% (gs >> 16i32)) >> 8i32);
+                    gl = gl +% d_gl;
+                    gr = gr +% d_gr;
+                    gs = gs +% d_gs;
+                    ga = ga +% d_ga;
+                }
+            }
+        }
+
+        #[inline(never)]
+        #[hot]
+        fn rv_mix() {
+            for k in 0u32..16u32 {
+                let x: i32 = RV_IN[k];
+                let a0: i32 = RV_H[k];
+                let a1: i32 = RV_H[k +% 16u32];
+                let a2: i32 = RV_H[k +% 32u32];
+                let a3: i32 = RV_H[k +% 48u32];
+                let a4: i32 = RV_H[k +% 64u32];
+                let a5: i32 = RV_H[k +% 80u32];
+                let a6: i32 = RV_H[k +% 96u32];
+                let a7: i32 = RV_H[k +% 112u32];
+
+                let b0: i32 = a0 +% a1;
+                let b1: i32 = a0 -% a1;
+                let b2: i32 = a2 +% a3;
+                let b3: i32 = a2 -% a3;
+                let b4: i32 = a4 +% a5;
+                let b5: i32 = a4 -% a5;
+                let b6: i32 = a6 +% a7;
+                let b7: i32 = a6 -% a7;
+
+                let u0: i32 = b0 +% b2;
+                let u1: i32 = b1 +% b3;
+                let u2: i32 = b0 -% b2;
+                let u3: i32 = b1 -% b3;
+                let u4: i32 = b4 +% b6;
+                let u5: i32 = b5 +% b7;
+                let u6: i32 = b4 -% b6;
+                let u7: i32 = b5 -% b7;
+
+                RV_H[k] = sat16(mul_shr15_i32(u0 +% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 16u32] = sat16(mul_shr15_i32(u1 +% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 32u32] = sat16(mul_shr15_i32(u2 +% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 48u32] = sat16(mul_shr15_i32(u3 +% u7, 11585i32) +% x) as i32;
+                RV_H[k +% 64u32] = sat16(mul_shr15_i32(u0 -% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 80u32] = sat16(mul_shr15_i32(u1 -% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 96u32] = sat16(mul_shr15_i32(u2 -% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 112u32] = sat16(mul_shr15_i32(u3 -% u7, 11585i32) +% x) as i32;
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..32u32 {
+                VOICE_OSC[i] = ((i as i32) *% 113i32 -% 1500i32) as i16;
+                BUS_L[i] = 0i32;
+                BUS_R[i] = 0i32;
+                BUS_S[i] = 0i32;
+            }
+            render_voice_mix_ramp(
+                0x0040_0000i32,
+                0x0030_0000i32,
+                0x0020_0000i32,
+                0x0010_0000i32,
+                0x0001_0000i32,
+                0x0002_0000i32,
+                0x0000_8000i32,
+                0x0000_4000i32,
+                1i32,
+                32u32,
+            );
+            let mut sum_m: u32 = 0u32;
+            for i in 0u32..32u32 {
+                sum_m = sum_m +% (BUS_L[i] as u32) +% (BUS_R[i] as u32) +% (BUS_S[i] as u32);
+            }
+            RES_MIX = sum_m;
+
+            for i in 0u32..16u32 {
+                RV_IN[i] = ((i as i32) +% 1i32) *% 77i32;
+                for j in 0u32..8u32 {
+                    RV_H[j *% 16u32 +% i] = ((i +% j *% 3u32) as i32) *% 130i32 -% 900i32;
+                }
+            }
+            rv_mix();
+            let mut sum_r: u32 = 0u32;
+            for i in 0u32..128u32 {
+                sum_r = sum_r +% (RV_H[i] as u32);
+            }
+            RES_RV = sum_r;
+            loop {}
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #768");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #768");
+
+    let mix_asm = out
+        .asm_listing
+        .split("// fn render_voice_mix_ramp ")
+        .nth(1)
+        .expect("render_voice_mix_ramp")
+        .split("// fn ")
+        .next()
+        .unwrap();
+    // Locate the send!=0 inner loop (the one touching `[r4, #2048]` / BUS_S).
+    let send_loop = mix_asm
+        .split("__render_voice_mix_ramp_")
+        .find(|chunk| chunk.contains("#2048]") && chunk.contains("blo "))
+        .expect("send!=0 inner loop");
+    let send_r9_ops = send_loop.matches("[r9, #").count();
+    assert!(
+        send_r9_ops <= 1,
+        "issue #768: send!=0 inner loop must have <= 1 [r9] op (osc_end only), got {send_r9_ops}:\n{send_loop}"
+    );
+
+    let rv_asm = out
+        .asm_listing
+        .split("// fn rv_mix ")
+        .nth(1)
+        .expect("rv_mix")
+        .split("// fn ")
+        .next()
+        .unwrap();
+    let rv_r9_ops = rv_asm.matches("[r9, #").count();
+    assert!(
+        rv_r9_ops <= 12,
+        "issue #768: rv_mix must have <= 12 [r9] ops (down from 25+), got {rv_r9_ops}:\n{rv_asm}"
+    );
+
+    // Bit-exact execution on ThumbVm.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(400_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    let (mut gl, mut gr, mut gs, mut ga) = (
+        0x0040_0000i32,
+        0x0030_0000i32,
+        0x0020_0000i32,
+        0x0010_0000i32,
+    );
+    let (d_gl, d_gr, d_gs, d_ga) = (
+        0x0001_0000i32,
+        0x0002_0000i32,
+        0x0000_8000i32,
+        0x0000_4000i32,
+    );
+    let mut exp_mix = 0u32;
+    for i in 0..32i32 {
+        let osc = (i.wrapping_mul(113).wrapping_sub(1500)) as i16 as i32;
+        let s = osc.wrapping_mul(ga >> 16);
+        let l = (s.wrapping_mul(gl >> 16)) >> 8;
+        let r = (s.wrapping_mul(gr >> 16)) >> 8;
+        let sn = (s.wrapping_mul(gs >> 16)) >> 8;
+        exp_mix = exp_mix
+            .wrapping_add(l as u32)
+            .wrapping_add(r as u32)
+            .wrapping_add(sn as u32);
+        gl = gl.wrapping_add(d_gl);
+        gr = gr.wrapping_add(d_gr);
+        gs = gs.wrapping_add(d_gs);
+        ga = ga.wrapping_add(d_ga);
+    }
+    assert_eq!(
+        vm.read32(0x2001_5000),
+        exp_mix,
+        "issue #768: render_voice_mix_ramp send!=0 VM mismatch"
+    );
+
+    let mut rv_h = [0i32; 128];
+    let mut rv_in = [0i32; 16];
+    for i in 0..16usize {
+        rv_in[i] = ((i as i32) + 1) * 77;
+        for j in 0..8usize {
+            rv_h[j * 16 + i] = ((i + j * 3) as i32) * 130 - 900;
+        }
+    }
+    let mul15 = |a: i32| -> i32 { ((i64::from(a) * 11585i64) >> 15) as i32 };
+    let sat16 = |x: i32| -> i32 { x.clamp(i16::MIN as i32, i16::MAX as i32) };
+    for k in 0..16usize {
+        let x = rv_in[k];
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = [
+            rv_h[k],
+            rv_h[k + 16],
+            rv_h[k + 32],
+            rv_h[k + 48],
+            rv_h[k + 64],
+            rv_h[k + 80],
+            rv_h[k + 96],
+            rv_h[k + 112],
+        ];
+        let (b0, b1) = (a0.wrapping_add(a1), a0.wrapping_sub(a1));
+        let (b2, b3) = (a2.wrapping_add(a3), a2.wrapping_sub(a3));
+        let (b4, b5) = (a4.wrapping_add(a5), a4.wrapping_sub(a5));
+        let (b6, b7) = (a6.wrapping_add(a7), a6.wrapping_sub(a7));
+        let (u0, u2) = (b0.wrapping_add(b2), b0.wrapping_sub(b2));
+        let (u1, u3) = (b1.wrapping_add(b3), b1.wrapping_sub(b3));
+        let (u4, u6) = (b4.wrapping_add(b6), b4.wrapping_sub(b6));
+        let (u5, u7) = (b5.wrapping_add(b7), b5.wrapping_sub(b7));
+        rv_h[k] = sat16(mul15(u0.wrapping_add(u4)).wrapping_add(x));
+        rv_h[k + 16] = sat16(mul15(u1.wrapping_add(u5)).wrapping_add(x));
+        rv_h[k + 32] = sat16(mul15(u2.wrapping_add(u6)).wrapping_add(x));
+        rv_h[k + 48] = sat16(mul15(u3.wrapping_add(u7)).wrapping_add(x));
+        rv_h[k + 64] = sat16(mul15(u0.wrapping_sub(u4)).wrapping_add(x));
+        rv_h[k + 80] = sat16(mul15(u1.wrapping_sub(u5)).wrapping_add(x));
+        rv_h[k + 96] = sat16(mul15(u2.wrapping_sub(u6)).wrapping_add(x));
+        rv_h[k + 112] = sat16(mul15(u3.wrapping_sub(u7)).wrapping_add(x));
+    }
+    let exp_rv: u32 = rv_h.iter().fold(0u32, |acc, &v| acc.wrapping_add(v as u32));
+    assert_eq!(
+        vm.read32(0x2001_5004),
+        exp_rv,
+        "issue #768: rv_mix VM mismatch"
+    );
+}

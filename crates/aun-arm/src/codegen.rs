@@ -756,11 +756,7 @@ impl<'a> Codegen<'a> {
         self.reg.fn_used_mask = 0;
 
         // Cross-block regalloc into callee-saved `r4..r8, r10..r11` (#270, #278),
-        // plus caller-saved `r12` for live ranges that never cross a call or `r12`-clobber
-        // when all Uchiguri frame slots fit within 12-bit `[r9, #0..4095]` (#289, #667).
-        let mut avail_cb_indices: Vec<usize> = (0..self.reg.pool_len)
-            .filter(|&i| (asm_clob_mask & (1 << i)) == 0)
-            .collect();
+        // plus caller-saved `r12` (and `r3` in scalar leaf functions, #289, #667, #768).
         let all_frame_in_r9 = if let Some(sp_sz) = self.layout.fn_sp_frame_size[fid as usize] {
             sp_sz <= 4095
         } else {
@@ -773,13 +769,14 @@ impl<'a> Codegen<'a> {
                     .iter()
                     .all(|&a| self.frame_offset(a).is_some())
         };
-        let callee_saved_regs = avail_cb_indices.len() as u8;
-        let caller_saved_regs = if !is_isr && all_frame_in_r9 {
-            avail_cb_indices.push(ARM_R12_IDX);
-            1
-        } else {
-            0
-        };
+        let (avail_cb_indices, callee_saved_regs, caller_saved_regs) = reg_loop::build_cb_reg_pool(
+            self.program,
+            func,
+            self.reg.pool_len,
+            asm_clob_mask,
+            is_isr,
+            all_frame_in_r9,
+        );
         let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
         for (&(v_fid, vid), &sz) in &self.layout.val_sizes {
             if v_fid == fid && !must_be_in_ram.contains(&vid) {
@@ -1442,7 +1439,7 @@ impl<'a> Codegen<'a> {
             // Initialize scalar parameters into their promoted callee-saved registers or local slots.
             let reg_params = self.reg_param_count(fid);
             const ARG_REGS: [&str; 4] = ["r0", "r1", "r2", "r3"];
-            for (i, &areg) in ARG_REGS.iter().enumerate().take(reg_params) {
+            for (i, &areg) in ARG_REGS.iter().enumerate().take(reg_params).rev() {
                 let sid = i as SlotId;
                 let ty = &func.locals[i].ty;
                 let p_sz = type_size(self.program, ty);
@@ -1458,7 +1455,9 @@ impl<'a> Codegen<'a> {
                     } else {
                         "mov"
                     };
-                    let _ = writeln!(self.asm, "    {mn} {r}, {areg}");
+                    if mn != "mov" || r != areg {
+                        let _ = writeln!(self.asm, "    {mn} {r}, {areg}");
+                    }
                 } else {
                     let p_loc = self.slot_loc(fid, sid);
                     self.emit_store_reg(areg, p_loc, p_sz);

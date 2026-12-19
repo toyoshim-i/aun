@@ -971,7 +971,7 @@ pub fn reduce_loop_index_addrs_with_config(
                             None
                         };
                         let max_k = match (pointer_bytes >= 4, ty) {
-                            (true, _) => 16,
+                            (true, _) => 1023,
                             (false, IrType::Int(it)) if it.byte_size() >= 2 => 127,
                             _ => 4,
                         };

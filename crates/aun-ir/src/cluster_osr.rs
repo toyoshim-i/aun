@@ -557,6 +557,23 @@ fn coalesce_adjacent_ptr_ivs(
                         global_off_of.insert(*dst, (gid, noff));
                     }
                 }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } => {
+                    if let Some(&(gid, off)) = global_off_of.get(base)
+                        && let Some(&idx_val) = consts.get(index)
+                        && idx_val >= 0
+                        && let Some(disp) = (idx_val as u32).checked_mul(u32::from(*elem_size))
+                        && let Ok(disp16) = u16::try_from(disp)
+                        && let Some(noff) = off.checked_add(disp16)
+                    {
+                        global_off_of.insert(*dst, (gid, noff));
+                    }
+                }
                 _ => {}
             }
         }
@@ -628,8 +645,14 @@ fn coalesce_adjacent_ptr_ivs(
                 });
             }
         }
-        // Only coalesce already-OSR'd pointers when loop pressure exceeds 10 callee-saved regs.
-        if live_slots.len() + live_vals.len() <= 10 {
+        // Only coalesce already-OSR'd pointers when cross-block pressure exceeds 10 regs
+        // or the loop body is large enough to have high intra-block register pressure
+        // (e.g. 8-point Hadamard butterfly in `rv_mix`, #768).
+        let body_inst_count: usize = body
+            .iter()
+            .map(|b| func.blocks[bb_idx_map[b]].insts.len())
+            .sum();
+        if live_slots.len() + live_vals.len() <= 10 && body_inst_count < 32 {
             continue;
         }
 
@@ -654,11 +677,26 @@ fn coalesce_adjacent_ptr_ivs(
             slot: SlotId,
             step: i64,
             ram_addr: u32,
+            max_field_off: u32,
             init_bb: BlockId,
             init_ii: usize,
             latch_store_ii: usize,
             latch_add_ii: usize,
             latch_load_val: ValueId,
+        }
+        let mut slot_max_field_off: HashMap<SlotId, u32> = HashMap::new();
+        for &bid in &body {
+            let bi = bb_idx_map[&bid];
+            for inst in &func.blocks[bi].insts {
+                if let IrInst::FieldAddr {
+                    base, byte_offset, ..
+                } = inst
+                    && let Some(&slot) = local_loads.get(base)
+                {
+                    let e = slot_max_field_off.entry(slot).or_insert(0);
+                    *e = (*e).max(u32::from(*byte_offset));
+                }
+            }
         }
         let mut ptr_ivs: Vec<PtrIv> = Vec::new();
         for (&slot, stores) in &slot_stores {
@@ -743,6 +781,7 @@ fn coalesce_adjacent_ptr_ivs(
                     slot,
                     step,
                     ram_addr,
+                    max_field_off: slot_max_field_off.get(&slot).copied().unwrap_or(0),
                     init_bb,
                     init_ii,
                     latch_store_ii: s_ii,
@@ -769,7 +808,10 @@ fn coalesce_adjacent_ptr_ivs(
             while i < ivs.len() {
                 let anchor = &ivs[i];
                 let mut j = i + 1;
-                while j < ivs.len() && ivs[j].ram_addr - anchor.ram_addr <= max_disp {
+                while j < ivs.len()
+                    && (ivs[j].ram_addr - anchor.ram_addr).saturating_add(ivs[j].max_field_off)
+                        <= max_disp
+                {
                     j += 1;
                 }
                 if j - i >= 2 {
@@ -819,7 +861,9 @@ fn coalesce_adjacent_ptr_ivs(
             });
         }
 
-        // Rewrite remaining loads of coalesced pointer slots in `body`.
+        // Rewrite remaining loads of coalesced pointer slots in `body`, folding any chained
+        // `FieldAddr(FieldAddr(anchor, disp), off)` into a single `FieldAddr(anchor, disp + off)`.
+        let mut rewritten_field: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
         for &bid in &body {
             let bi = bb_idx_map[&bid];
             let old = std::mem::take(&mut func.blocks[bi].insts);
@@ -847,7 +891,23 @@ fn coalesce_adjacent_ptr_ivs(
                             base: tmp,
                             byte_offset: disp,
                         });
+                        rewritten_field.insert(*dst, (tmp, disp));
                     }
+                } else if let IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } = &inst
+                    && let Some(&(root_base, disp)) = rewritten_field.get(base)
+                    && let Some(sum) = disp.checked_add(*byte_offset)
+                    && u32::from(sum) <= max_disp
+                {
+                    new_insts.push(IrInst::FieldAddr {
+                        dst: *dst,
+                        base: root_base,
+                        byte_offset: sum,
+                    });
+                    rewritten_field.insert(*dst, (root_base, sum));
                 } else {
                     new_insts.push(inst);
                 }

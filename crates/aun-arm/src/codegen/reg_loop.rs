@@ -354,12 +354,19 @@ pub(super) fn compute_direct_slot_coalesce(
     // Map each SSA value defined in `blk` to its instruction index.
     let mut def_idx: HashMap<ValueId, usize> = HashMap::new();
     let mut load_local_slot: HashMap<ValueId, (usize, SlotId)> = HashMap::new();
+    let mut derived_base: HashMap<ValueId, ValueId> = HashMap::new();
     for (ii, inst) in blk.insts[..emit_end].iter().enumerate() {
         if let Some(d) = inst.dst() {
             def_idx.insert(d, ii);
         }
-        if let IrInst::LoadLocal { dst, slot, .. } = inst {
-            load_local_slot.insert(*dst, (ii, *slot));
+        match inst {
+            IrInst::LoadLocal { dst, slot, .. } => {
+                load_local_slot.insert(*dst, (ii, *slot));
+            }
+            IrInst::FieldAddr { dst, base, .. } => {
+                derived_base.insert(*dst, *base);
+            }
+            _ => {}
         }
     }
 
@@ -450,19 +457,27 @@ pub(super) fn compute_direct_slot_coalesce(
             continue;
         }
 
-        // Helper: returns true if `u` may hold an earlier value resident in `r_slot`.
-        let uses_old_r_slot = |u: ValueId| -> bool {
-            if u == v {
-                return false;
-            }
-            if fn_val_regs.get(&u) == Some(&r_slot) {
-                return true;
-            }
-            if let Some(&(load_i, ls)) = load_local_slot.get(&u)
-                && load_i < store_i
-                && fn_slot_regs.get(&ls) == Some(&r_slot)
-            {
-                return true;
+        // Helper: returns true if `u` (or its `FieldAddr` root) may hold an earlier value
+        // resident in `r_slot`.
+        let uses_old_r_slot = |mut u: ValueId| -> bool {
+            for _ in 0..8 {
+                if u == v {
+                    return false;
+                }
+                if fn_val_regs.get(&u) == Some(&r_slot) {
+                    return true;
+                }
+                if let Some(&(load_i, ls)) = load_local_slot.get(&u)
+                    && load_i < store_i
+                    && fn_slot_regs.get(&ls) == Some(&r_slot)
+                {
+                    return true;
+                }
+                if let Some(&b) = derived_base.get(&u) {
+                    u = b;
+                } else {
+                    break;
+                }
             }
             false
         };
@@ -575,6 +590,137 @@ pub(super) fn compute_direct_slot_coalesce(
 
         out.insert(v, r_slot);
         claimed.entry(r_slot).or_default().push((def_i, last_use_i));
+
+        // #768: Under extreme cross-block pressure (`>= 9` live cb regs, i.e. `r4..r11, r12, r3`)
+        // in blocks without `#772` dead-gap cb deactivation (`blk.insts.len() < 96`), also
+        // coalesce unrolled recurrence chains (`v0 = LoadLocal(s) -> v1 = v0 + d -> v2 = v1 + d
+        // -> StoreLocal(s, v2)`) backwards into `r_slot` so intermediate unrolled updates execute
+        // in-place without spilling temporaries.
+        if bb_cb_entry_mask.count_ones() < 9 || blk.insts.len() >= 96 {
+            continue;
+        }
+        let mut cur_def_i = def_i;
+        for _ in 0..8 {
+            let (cand_lhs, cand_rhs) = match &blk.insts[cur_def_i] {
+                IrInst::BinOp {
+                    op:
+                        IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor,
+                    lhs,
+                    rhs,
+                    ..
+                } => (*lhs, *rhs),
+                _ => break,
+            };
+            let mut prev_match: Option<(ValueId, usize)> = None;
+            for cand_v in [cand_lhs, cand_rhs] {
+                if !local_rem.contains_key(&cand_v)
+                    || fn_val_regs.contains_key(&cand_v)
+                    || deferred_vals.contains(&cand_v)
+                    || out.contains_key(&cand_v)
+                    || val_sizes.get(&(fid, cand_v)).copied() != Some(4)
+                {
+                    continue;
+                }
+                let Some(&p_def_i) = def_idx.get(&cand_v) else {
+                    continue;
+                };
+                if p_def_i >= cur_def_i || skipped_insts.contains(&p_def_i) {
+                    continue;
+                }
+                let p_def_ok = matches!(
+                    &blk.insts[p_def_i],
+                    IrInst::BinOp {
+                        op: IrBinOp::Add
+                            | IrBinOp::Sub
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitXor
+                            | IrBinOp::Shl
+                            | IrBinOp::Shr
+                            | IrBinOp::Mul,
+                        ty: bty,
+                        ..
+                    } if type_size(program, bty) == 4 && !matches!(bty, IrType::Fixed { .. })
+                );
+                if !p_def_ok {
+                    continue;
+                }
+                let p_last_use = val_use_pos
+                    .get(&cand_v)
+                    .and_then(|pos| pos.iter().copied().max())
+                    .unwrap_or(cur_def_i);
+                if p_last_use > cur_def_i {
+                    continue;
+                }
+                if claimed
+                    .get(r_slot)
+                    .is_some_and(|ranges| ranges.iter().any(|&(a, b)| p_def_i < b && a < cur_def_i))
+                {
+                    continue;
+                }
+                // Ensure no old value in `r_slot` (including deferred shifts/addrs recorded in
+                // `val_use_pos`) is still read after `p_def_i`.
+                let old_used_after_p = val_use_pos.iter().any(|(&u, positions)| {
+                    uses_old_r_slot(u) && positions.iter().any(|&pos| pos > p_def_i)
+                });
+                if old_used_after_p {
+                    continue;
+                }
+                let mut p_safe = true;
+                for mid in blk.insts.iter().take(cur_def_i).skip(p_def_i + 1) {
+                    if is_barrier(mid) {
+                        p_safe = false;
+                        break;
+                    }
+                    match mid {
+                        IrInst::LoadLocal { slot: s2, .. }
+                        | IrInst::StoreLocal { slot: s2, .. }
+                            if fn_slot_regs.get(s2) == Some(&r_slot) =>
+                        {
+                            p_safe = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if mid
+                        .dst()
+                        .is_some_and(|d| fn_val_regs.get(&d) == Some(&r_slot))
+                    {
+                        p_safe = false;
+                        break;
+                    }
+                    mid.for_each_use(|u| {
+                        if uses_old_r_slot(u) {
+                            p_safe = false;
+                        }
+                    });
+                    if !p_safe {
+                        break;
+                    }
+                }
+                // Also ensure `blk.insts[cur_def_i]` itself doesn't read an old value of `r_slot`.
+                if p_safe {
+                    blk.insts[cur_def_i].for_each_use(|u| {
+                        if u != cand_v && uses_old_r_slot(u) {
+                            p_safe = false;
+                        }
+                    });
+                }
+                if p_safe {
+                    prev_match = Some((cand_v, p_def_i));
+                    break;
+                }
+            }
+            let Some((prev_v, prev_def_i)) = prev_match else {
+                break;
+            };
+            out.insert(prev_v, r_slot);
+            claimed
+                .entry(r_slot)
+                .or_default()
+                .push((prev_def_i, cur_def_i));
+            cur_def_i = prev_def_i;
+        }
     }
 
     out
@@ -622,24 +768,62 @@ pub(super) fn bb_supports_r0_r1_intra(
                 matches!(type_size(program, ty), 1 | 2 | 4)
             }
             IrInst::Cast { from_ty, to_ty, .. } => {
-                !matches!(from_ty, IrType::Fixed { .. })
-                    && !matches!(to_ty, IrType::Fixed { .. })
-                    && matches!(type_size(program, from_ty), 1 | 2 | 4)
-                    && matches!(type_size(program, to_ty), 1 | 2 | 4)
+                let raw_fixed_noop = matches!(
+                    (from_ty, to_ty),
+                    (
+                        IrType::Int(aun_ir::IntType::I32),
+                        IrType::Fixed {
+                            base: aun_ir::IntType::I32,
+                            ..
+                        }
+                    ) | (
+                        IrType::Fixed {
+                            base: aun_ir::IntType::I32,
+                            ..
+                        },
+                        IrType::Int(aun_ir::IntType::I32)
+                    )
+                );
+                raw_fixed_noop
+                    || (!matches!(from_ty, IrType::Fixed { .. })
+                        && !matches!(to_ty, IrType::Fixed { .. })
+                        && matches!(type_size(program, from_ty), 1 | 2 | 4)
+                        && matches!(type_size(program, to_ty), 1 | 2 | 4))
             }
-            IrInst::BinOp { op, ty, rhs, .. } => {
-                type_size(program, ty) == 4
-                    && !matches!(ty, IrType::Fixed { .. })
-                    && (matches!(
-                        op,
-                        IrBinOp::Add
-                            | IrBinOp::Sub
-                            | IrBinOp::BitAnd
-                            | IrBinOp::BitOr
-                            | IrBinOp::BitXor
-                            | IrBinOp::Mul
-                    ) || (matches!(op, IrBinOp::Shl | IrBinOp::Shr)
-                        && fn_consts.contains_key(rhs)))
+            IrInst::BinOp {
+                op, ty, lhs, rhs, ..
+            } => {
+                let fixed_const_smmul = *op == IrBinOp::Mul
+                    && matches!(
+                        ty,
+                        IrType::Fixed {
+                            base: aun_ir::IntType::I32,
+                            frac_bits: 1..=31,
+                        }
+                    )
+                    && if let IrType::Fixed { frac_bits, .. } = *ty {
+                        let sh = 32u32 - u32::from(frac_bits);
+                        [lhs, rhs].into_iter().any(|v| {
+                            fn_consts.get(v).is_some_and(|&(c, _)| {
+                                i32::try_from(i64::from(c as i32) << sh).is_ok()
+                            })
+                        })
+                    } else {
+                        false
+                    };
+                fixed_const_smmul
+                    || (type_size(program, ty) == 4
+                        && !matches!(ty, IrType::Fixed { .. })
+                        && (matches!(
+                            op,
+                            IrBinOp::Add
+                                | IrBinOp::Sub
+                                | IrBinOp::BitAnd
+                                | IrBinOp::BitOr
+                                | IrBinOp::BitXor
+                                | IrBinOp::Mul
+                        ) || (matches!(op, IrBinOp::Shl | IrBinOp::Shr)
+                            && fn_consts.contains_key(rhs))))
             }
             IrInst::Select { ty, .. } => {
                 !matches!(ty, IrType::Fixed { .. }) && matches!(type_size(program, ty), 1 | 2 | 4)
@@ -657,6 +841,61 @@ pub(super) fn bb_supports_r0_r1_intra(
         }
     }
     true
+}
+
+/// Builds the cross-block register pool (`r4..r8, r10..r11`, plus `r12` and optionally `r3`
+/// in pure scalar leaf functions, #289, #667, #768) and returns `(avail, callee_saved, caller_saved)`.
+pub(super) fn build_cb_reg_pool(
+    program: &IrProgram,
+    func: &IrFunction,
+    pool_len: usize,
+    asm_clob_mask: u8,
+    is_isr: bool,
+    all_frame_in_r9: bool,
+) -> (Vec<usize>, u8, u8) {
+    let mut avail: Vec<usize> = (0..pool_len)
+        .filter(|&i| (asm_clob_mask & (1 << i)) == 0)
+        .collect();
+    let callee_saved = avail.len() as u8;
+    let caller_saved = if !is_isr && all_frame_in_r9 {
+        avail.push(ARM_R12_IDX);
+        if fn_allows_r3_cb(program, func) {
+            avail.push(ARM_R3_IDX);
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    (avail, callee_saved, caller_saved)
+}
+
+/// Returns `true` when `r3` (`ARM_R3_IDX`) can safely join `r12` as a second caller-saved
+/// cross-block register in `cb_alloc` (leaf functions with no aggregate copies or inline asm,
+/// #768).
+pub(super) fn fn_allows_r3_cb(program: &IrProgram, func: &IrFunction) -> bool {
+    func.blocks.iter().all(|b| {
+        b.insts.iter().all(|inst| match inst {
+            IrInst::Call { .. }
+            | IrInst::CallIndirect { .. }
+            | IrInst::ExternCall { .. }
+            | IrInst::StateTransition { .. }
+            | IrInst::StateDispatch { .. }
+            | IrInst::InlineAsm { .. }
+            | IrInst::MemCopy { .. }
+            | IrInst::MemSet { .. }
+            | IrInst::MemFill { .. }
+            | IrInst::Select { .. } => false,
+            IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => type_size(program, ty) <= 4,
+            IrInst::BinOp {
+                op: IrBinOp::Div,
+                ty: IrType::Fixed { base, frac_bits },
+                ..
+            } if *frac_bits > 0 && base.byte_size() == 4 => false,
+            _ => true,
+        })
+    })
 }
 
 impl<'a> Codegen<'a> {

@@ -206,7 +206,9 @@ impl BlockRegState {
             }
         };
         for idx in [ARM_R3_IDX, ARM_R2_IDX] {
-            consider(idx);
+            if (self.cb_pool_mask & (1 << idx)) == 0 {
+                consider(idx);
+            }
         }
         if self.r12_intra_avail {
             consider(ARM_R12_IDX);
@@ -316,7 +318,10 @@ impl BlockRegState {
         // Prefer caller-saved intra-block regs (r3, r2, and r12 when free) first:
         // zero prologue push/pop cost (#278, #293).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
-            if (avoid_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
+            if (avoid_mask & (1 << i)) == 0
+                && (self.cb_pool_mask & (1 << i)) == 0
+                && self.reg_owner[i].is_none()
+            {
                 return Some(i as u8);
             }
         }
@@ -344,6 +349,7 @@ impl BlockRegState {
         // Evict a read-through cached value that already lives in RAM (0-cost eviction).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
             if (avoid_mask & (1 << i)) == 0
+                && (self.cb_pool_mask & (1 << i)) == 0
                 && let Some(vid) = self.reg_owner[i]
                 && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
             {
@@ -726,7 +732,11 @@ impl<'a> Codegen<'a> {
         insts: &[IrInst],
         total_uses: &HashMap<ValueId, usize>,
     ) -> HashMap<ValueId, (ValueId, u32)> {
-        let mut out = HashMap::new();
+        // Pass 1: collect all constant-offset address defs (`FieldAddr`, const `IndexAddr`,
+        // `Add(base, const_off)`) and flatten chained offsets (`Add(FieldAddr(r4, 1024), 4)`
+        // -> `(r4, 1028)`) within Thumb-2's 12-bit `[rn, #0..4095]` range (#768).
+        let mut raw_cands: Vec<(usize, ValueId, ValueId, u32)> = Vec::new();
+        let mut flat: HashMap<ValueId, (ValueId, u32, usize)> = HashMap::new();
         for (idx_i, inst) in insts.iter().enumerate() {
             let cand: Option<(ValueId, ValueId, u32)> = match inst {
                 IrInst::FieldAddr {
@@ -767,16 +777,33 @@ impl<'a> Codegen<'a> {
                 }
                 _ => None,
             };
-            let Some((dst, base, off)) = cand else {
-                continue;
-            };
+            if let Some((dst, base, off)) = cand {
+                let (root_base, root_off, root_def_i) = if let Some(&(rb, roff, rdef)) =
+                    flat.get(&base)
+                    && let Some(sum) = roff.checked_add(off)
+                    && sum <= 4095
+                {
+                    (rb, sum, rdef)
+                } else {
+                    (base, off, idx_i)
+                };
+                flat.insert(dst, (root_base, root_off, root_def_i));
+                raw_cands.push((idx_i, dst, root_base, root_off));
+            }
+        }
+        // Pass 2 (reverse order so children are deferred before their parent base):
+        // allow a parent offset to defer when every use is either a scalar LoadPtr/StorePtr
+        // or a child offset that was itself deferred onto the same flattened root.
+        let mut out: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        for &(idx_i, dst, root_base, root_off) in raw_cands.iter().rev() {
             let Some(&tot) = total_uses.get(&dst) else {
                 continue;
             };
             if tot == 0 {
                 continue;
             }
-            let mut bb_mem_uses = 0usize;
+            let (_, _, root_def_i) = flat[&dst];
+            let mut bb_ok_uses = 0usize;
             let mut last_use_idx = idx_i;
             let mut bad = false;
             for (j, later) in insts[idx_i + 1..].iter().enumerate() {
@@ -784,7 +811,7 @@ impl<'a> Codegen<'a> {
                     IrInst::LoadPtr { addr, ty, .. }
                         if *addr == dst && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
                     {
-                        bb_mem_uses += 1;
+                        bb_ok_uses += 1;
                         last_use_idx = idx_i + 1 + j;
                     }
                     IrInst::StorePtr { addr, val, ty, .. }
@@ -792,25 +819,35 @@ impl<'a> Codegen<'a> {
                             && *val != dst
                             && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
                     {
-                        bb_mem_uses += 1;
+                        bb_ok_uses += 1;
                         last_use_idx = idx_i + 1 + j;
                     }
                     other => {
+                        let mut uses_dst = 0usize;
                         other.for_each_use(|u| {
                             if u == dst {
-                                bad = true;
+                                uses_dst += 1;
                             }
                         });
+                        if uses_dst > 0 {
+                            if uses_dst == 1 && other.dst().is_some_and(|cd| out.contains_key(&cd))
+                            {
+                                bb_ok_uses += 1;
+                                last_use_idx = idx_i + 1 + j;
+                            } else {
+                                bad = true;
+                            }
+                        }
                     }
                 }
             }
-            if bad || bb_mem_uses != tot {
+            if bad || bb_ok_uses != tot {
                 continue;
             }
             let u_i = last_use_idx;
-            // Ensure `base` is not clobbered between `idx_i` and `u_i`.
-            if !self.is_val_clobbered_between(fid, insts, base, idx_i + 1, u_i) {
-                out.insert(dst, (base, off));
+            // Ensure `root_base` is not clobbered between `root_def_i + 1` and `u_i`.
+            if !self.is_val_clobbered_between(fid, insts, root_base, root_def_i + 1, u_i) {
+                out.insert(dst, (root_base, root_off));
             }
         }
         out
@@ -1335,7 +1372,7 @@ impl<'a> Codegen<'a> {
         let pinned = avoid | self.reg.cluster_pin_mask;
         let mut cand: Option<usize> = None;
         for idx in [ARM_R3_IDX, ARM_R2_IDX] {
-            if (pinned & (1 << idx)) == 0 {
+            if (self.reg.bb_cb_any_mask & (1 << idx)) == 0 && (pinned & (1 << idx)) == 0 {
                 cand = Some(idx);
                 break;
             }
@@ -1355,7 +1392,9 @@ impl<'a> Codegen<'a> {
             // `add ptr_r, base_r, idx_r` reads sources before writing `ptr_r`, so spilling
             // and reusing an operand reg is safe when no other non-cluster reg is free.
             for idx in [ARM_R3_IDX, ARM_R2_IDX] {
-                if (self.reg.cluster_pin_mask & (1 << idx)) == 0 {
+                if (self.reg.bb_cb_any_mask & (1 << idx)) == 0
+                    && (self.reg.cluster_pin_mask & (1 << idx)) == 0
+                {
                     cand = Some(idx);
                     break;
                 }

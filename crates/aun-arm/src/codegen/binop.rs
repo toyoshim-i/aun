@@ -273,10 +273,11 @@ impl<'a> Codegen<'a> {
                     // `(SInt(Rn) * SInt(c)) >> frac_bits` exactly (and fuses with a following
                     // wrapping `add` into 1-cycle `smmla Rd, Rn, Rm, Ra`).
                     let xr = self.read_val_reg("r0", fid, var_v, 4, true);
-                    self.emit_mov32("r1", scaled_i32 as u32);
+                    let cr = self.prepare_scratch_reg(fid, "r1");
+                    self.emit_mov32(cr, scaled_i32 as u32);
                     let dst_t = self.alloc_dst_reg(dst, 4, "r0");
                     let dr = dst_t.reg;
-                    let _ = writeln!(self.asm, "    smmul {dr}, {xr}, r1");
+                    let _ = writeln!(self.asm, "    smmul {dr}, {xr}, {cr}");
                     self.commit_dst_reg(dst_t, fid, dst, 4, ValExt::Full);
                 } else {
                     if sz <= 2 {
@@ -776,6 +777,7 @@ impl<'a> Codegen<'a> {
             if let Some(pidx) = ARM_REG_POOL.iter().position(|&p| p == r) {
                 if (self.reg.cluster_pin_mask & (1 << pidx)) != 0
                     || (self.reg.inst_read_mask & (1 << pidx)) != 0
+                    || (self.reg.bb_cb_any_mask & (1 << pidx)) != 0
                 {
                     return false;
                 }

@@ -20,8 +20,10 @@ fn pressure(insts: &[IrInst], live_out: &HashSet<ValueId>) -> (usize, usize) {
     let mut area = 0;
     for (i, inst) in insts.iter().enumerate() {
         live.retain(|end| *end > i);
-        if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
-            && let Some(dst) = inst.dst()
+        if !matches!(
+            inst,
+            IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::FieldAddr { .. }
+        ) && let Some(dst) = inst.dst()
             && let Some(&end) = last.get(&dst)
             && end > i
         {
@@ -430,7 +432,8 @@ fn hoist_butterfly_pairs_for_pressure(insts: &mut Vec<IrInst>, live_out: &HashSe
         return;
     }
     let mut cand = insts.clone();
-    let mut moved_any = false;
+    let mut best_score = init_score;
+    let mut best_cand: Option<Vec<IrInst>> = None;
     for _ in 0..16 {
         let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
         let mut use_count: HashMap<ValueId, usize> = HashMap::new();
@@ -488,9 +491,13 @@ fn hoist_butterfly_pairs_for_pressure(insts: &mut Vec<IrInst>, live_out: &HashSe
         let inst1 = cand.remove(i1);
         cand.insert(target, inst1);
         cand.insert(target + 1, inst2);
-        moved_any = true;
+        let cur_score = pressure(&cand, live_out);
+        if cur_score < best_score {
+            best_score = cur_score;
+            best_cand = Some(cand.clone());
+        }
     }
-    if moved_any && pressure(&cand, live_out) < init_score {
-        *insts = cand;
+    if let Some(best) = best_cand {
+        *insts = best;
     }
 }
