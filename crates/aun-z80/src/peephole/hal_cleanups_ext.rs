@@ -64,10 +64,37 @@ pub(super) fn compute_module_callee_summaries(
         .collect();
     let mut fn_preserves_regs: HashMap<String, RegSet> = HashMap::new();
     let check_regs = [Reg16::HL, Reg16::IX, Reg16::IY];
-    for &(fs, fe) in &fn_spans {
+    for (fi, &(fs, fe)) in fn_spans.iter().enumerate() {
         let LirItem::Label(name) = &lines[fs].item else {
             continue;
         };
+        let local_labels: HashSet<&str> = lines[fs..fe]
+            .iter()
+            .filter_map(|l| match &l.item {
+                LirItem::Label(lbl) => Some(lbl.as_str()),
+                _ => None,
+            })
+            .collect();
+        let last_inst_terminates = lines[(fs + 1)..fe]
+            .iter()
+            .rev()
+            .find_map(|l| match &l.item {
+                LirItem::Inst(inst) => Some(matches!(
+                    inst,
+                    LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Jp { cond: None, .. }
+                        | LirInst::Jr { cond: None, .. }
+                        | LirInst::JpInd(_)
+                        | LirInst::Halt
+                )),
+                _ => None,
+            })
+            == Some(true);
+        if !last_inst_terminates && fi + 1 < fn_spans.len() {
+            continue;
+        }
         let mut preserved = RegSet::NONE;
         for reg in check_regs {
             let mask = RegSet::r16(reg);
@@ -102,6 +129,14 @@ pub(super) fn compute_module_callee_summaries(
                                 | LirInst::Reti
                                 | LirInst::Retn
                         ) {
+                            ok = false;
+                            break;
+                        }
+                        if let LirInst::Jp { target, .. }
+                        | LirInst::Jr { target, .. }
+                        | LirInst::Djnz(target) = inst
+                            && !local_labels.contains(target.as_str())
+                        {
                             ok = false;
                             break;
                         }
@@ -220,7 +255,17 @@ fn compute_lir_fn_clobbers<'a>(
                             calls.push(target.as_str());
                         }
                     }
-                    LirInst::Jp { target, .. } if !local_labels.contains(target.as_str()) => {
+                    LirInst::Jp { target, .. } | LirInst::Jr { target, .. }
+                        if !local_labels.contains(target.as_str()) =>
+                    {
+                        if let Some((_, c)) = known_runtime_call_abi(target) {
+                            clob |= c;
+                        } else {
+                            calls.push(target.as_str());
+                        }
+                    }
+                    LirInst::Djnz(target) if !local_labels.contains(target.as_str()) => {
+                        clob |= RegSet::r8(Reg8::B);
                         if let Some((_, c)) = known_runtime_call_abi(target) {
                             clob |= c;
                         } else {
@@ -234,12 +279,35 @@ fn compute_lir_fn_clobbers<'a>(
                 clob = all_regs;
             }
         }
+        // #790: Runtime helpers and shared tails can be split across adjacent spans by
+        // `collect_fn_spans`; propagate clobbers across fallthrough when this span does not
+        // end in an unconditional control transfer.
+        let ends_uncond = lines[s..e].iter().rev().find_map(|l| match &l.item {
+            LirItem::Inst(inst) => Some(matches!(
+                inst,
+                LirInst::Ret(None)
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::Jp { cond: None, .. }
+                    | LirInst::Jr { cond: None, .. }
+                    | LirInst::JpInd(_)
+                    | LirInst::Halt
+            )),
+            _ => None,
+        }) == Some(true);
+        if !ends_uncond && fi + 1 < fn_spans.len() {
+            if let LirItem::Label(next_lbl) = &lines[fn_spans[fi + 1].0].item {
+                calls.push(next_lbl.as_str());
+            } else {
+                clob = all_regs;
+            }
+        }
         direct.push(clob);
         callees.push(calls);
     }
 
     let mut summary = direct;
-    for _ in 0..8 {
+    for _ in 0..fn_spans.len().max(16) {
         let mut changed = false;
         for fi in 0..fn_spans.len() {
             let mut cur = summary[fi];

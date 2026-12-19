@@ -312,7 +312,7 @@ fn inst_de_clobber_mask(
                         RegMask::D
                     }
                 }
-                IrBinOp::Mul => {
+                IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                     if *mode != ArithMode::Saturating
                         && !is_fixed
                         && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
@@ -577,12 +577,12 @@ pub(crate) fn inst_internal_clobber_mask(
         IrInst::FixedInt { .. } => RegMask::B,
         // Saturating `*|` always calls a helper that clobbers `BC`, constant operands included.
         IrInst::BinOp {
-            op: IrBinOp::Mul,
+            op: IrBinOp::Mul | IrBinOp::MulFixedTrunc,
             mode: ArithMode::Saturating,
             ..
         } => RegMask::BC,
         IrInst::BinOp {
-            op: op @ (IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem),
+            op: op @ (IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem),
             ty,
             lhs,
             rhs,
@@ -595,7 +595,7 @@ pub(crate) fn inst_internal_clobber_mask(
             };
             if sz == 4 || matches!(*op, IrBinOp::Div | IrBinOp::Rem) {
                 RegMask::BC
-            } else if *op == IrBinOp::Mul && fixed_frac > 0 {
+            } else if matches!(*op, IrBinOp::Mul | IrBinOp::MulFixedTrunc) && fixed_frac > 0 {
                 let signed = crate::analysis::is_signed_ty(ty);
                 let is_fast_const = |c: i64| -> bool {
                     if c == 0 {
@@ -628,13 +628,13 @@ pub(crate) fn inst_internal_clobber_mask(
                     RegMask::BC
                 }
             } else if sz == 1
-                && *op == IrBinOp::Mul
+                && matches!(*op, IrBinOp::Mul | IrBinOp::MulFixedTrunc)
                 && !const_ints.contains_key(lhs)
                 && !const_ints.contains_key(rhs)
             {
                 RegMask::B
             } else if sz == 2
-                && *op == IrBinOp::Mul
+                && matches!(*op, IrBinOp::Mul | IrBinOp::MulFixedTrunc)
                 && !const_ints.contains_key(lhs)
                 && !const_ints.contains_key(rhs)
             {

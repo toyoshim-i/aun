@@ -751,3 +751,60 @@ pub fn main() {
     assert_eq!(&cpu.ram[buf + 320..buf + 323], &[0x40, 0x41, 0x42]);
     assert_eq!(&cpu.ram[buf + 400..buf + 403], &[0x50, 0x51, 0x52]);
 }
+
+#[test]
+fn issue790_tail_jp_runtime_helper_clobber_summary_preserves_caller_pen() {
+    let src = r#"
+type q8_8 = fixed<i16, 8>;
+
+#[inline(never)]
+#[fixed_rounding(trunc)]
+fn fmul(a: i16, b: i16) -> i16 {
+    (q8_8::from_raw(a) *% q8_8::from_raw(b)).raw()
+}
+
+static mut NX: i16 = 0i16;
+static mut NY: i16 = 0i16;
+static mut X: i16 = 0i16;
+static mut Y: i16 = 0i16;
+
+#[inline(never)]
+fn push(pen: i16) {
+    X = X +% fmul(pen, NX);
+    Y = Y +% fmul(pen, NY);
+}
+
+pub fn main() {
+    NX = 0x0080i16;
+    NY = 0x00C0i16;
+    push(0x0140i16);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #790");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #790");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let x_addr = out.symbols["X"] as usize;
+    let y_addr = out.symbols["Y"] as usize;
+    let x = i16::from_le_bytes([cpu.ram[x_addr], cpu.ram[x_addr + 1]]);
+    let y = i16::from_le_bytes([cpu.ram[y_addr], cpu.ram[y_addr + 1]]);
+    // 0x0140 * 0x0080 >> 8 = 0x00A0; 0x0140 * 0x00C0 >> 8 = 0x00F0
+    assert_eq!(x, 0x00A0, "X mismatch:\n{}", out.asm_listing);
+    assert_eq!(
+        y, 0x00F0,
+        "Y mismatch (BC clobbered across tail-jp mulfix!):\n{}",
+        out.asm_listing
+    );
+}
