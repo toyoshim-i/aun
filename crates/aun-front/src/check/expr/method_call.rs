@@ -30,14 +30,21 @@ impl<'a> FnLowerer<'a> {
                 // Check receiver type (handle machine & pool methods by address!)
                 // A reference-valued receiver such as `pool.get_mut(h)` already is the address
                 // of its target. Other values are kept so they are evaluated only once.
+                let is_const_ident = matches!(
+                    &receiver.kind,
+                    ExprKind::Ident(name)
+                        if self.lookup_var(name).is_none()
+                            && self.checker.consts.contains_key(name)
+                );
                 let mut value = None;
-                let place = if matches!(
-                    receiver.kind,
-                    ExprKind::Ident(_)
-                        | ExprKind::Field { .. }
-                        | ExprKind::Index { .. }
-                        | ExprKind::Deref(_)
-                ) {
+                let place = if !is_const_ident
+                    && matches!(
+                        receiver.kind,
+                        ExprKind::Ident(_)
+                            | ExprKind::Field { .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Deref(_)
+                    ) {
                     self.lower_lvalue_if_place_ext(receiver)
                 } else {
                     match self.lower_expr(receiver, None)? {

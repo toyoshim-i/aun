@@ -82,6 +82,18 @@ impl Checker {
                 }
             }),
             ExprKind::Unary { expr, .. } => self.const_scalar_type(expr, expected),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty() && (method == "raw" || method == "int") => {
+                if let Some(IrType::Fixed { base, .. }) = self.const_scalar_type(receiver, expected)
+                {
+                    Some(IrType::Int(base))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -124,6 +136,28 @@ impl Checker {
                 .get(&path[0])
                 .and_then(|(_, variants)| variants.get(&path[1]))
                 .copied(),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty() && (method == "raw" || method == "int") => {
+                let rty = self.const_scalar_type(receiver, expected_ty)?;
+                if let IrType::Fixed { base, frac_bits } = rty {
+                    let raw = self.eval_const_expr(receiver, &rty)?;
+                    if method == "raw" {
+                        Some(raw)
+                    } else {
+                        let shifted = if base.is_signed() {
+                            raw >> frac_bits
+                        } else {
+                            ((raw as u64) >> frac_bits) as i64
+                        };
+                        Some(shifted)
+                    }
+                } else {
+                    None
+                }
+            }
             ExprKind::Cast {
                 expr: inner, ty, ..
             } => {
