@@ -461,6 +461,9 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                     if guarded[idx - start] {
                         cur.clear_all();
                     } else {
+                        if let Some(&rmw_addr) = cfg.hl_rmw_insts.get(&idx) {
+                            cur.kill_addr_byte(rmw_addr);
+                        }
                         cur.step(&kinds[idx], uchiguri_base, safe_ranges, fn_name);
                     }
                 }
@@ -494,6 +497,10 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                 if guarded[idx - start] {
                     cur.clear_all();
                     continue;
+                }
+                if let Some(&rmw_addr) = cfg.hl_rmw_insts.get(&idx) {
+                    must_keep.insert((rmw_addr, 1));
+                    cur.kill_addr_byte(rmw_addr);
                 }
                 if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
                     && mnemonic == "ld"
@@ -1573,4 +1580,48 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
         }
     }
     (out, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_duplicate_private_spills_kills_on_hl_rmw_inc() {
+        // Issue #780: `ld hl, __aun_ram + 15; inc (hl)` and `ld hl, __aun_ram + 16; inc (hl)`
+        // are recognized as `hl_rmw_insts` by `build_private_fn_cfg` so their range stays in
+        // `safe_ranges`. `coalesce_duplicate_private_spills` must kill their equivalence on
+        // `inc (hl)` / `dec (hl)` instead of aliasing reads of `+16` to `+15`.
+        let src = "\
+__aun_ram equ 0xC000
+_f:
+    xor a
+    ld (__aun_ram + 15), a
+    ld (__aun_ram + 16), a
+_f_loop:
+    ld hl, __aun_ram + 15
+    inc (hl)
+    ld hl, __aun_ram + 15
+    inc (hl)
+    ld a, (__aun_ram + 16)
+    ld (0xD000), a
+    ld hl, __aun_ram + 16
+    inc (hl)
+    ld a, (__aun_ram + 16)
+    cp 0x03
+    jr c, _f_loop
+    ret
+";
+        let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("_f".to_string(), vec![(0xC000, 0xC020)]);
+        let (out, _changed) =
+            coalesce_duplicate_private_spills(&lines, &priv_ranges, &HashMap::new());
+        let rendered = LirLine::into_legacy_lines(out.into_vec()).join("\n");
+        assert_eq!(
+            rendered.matches("ld a, (__aun_ram + 16)").count(),
+            2,
+            "reads of __aun_ram + 16 must not be aliased to __aun_ram + 15 after inc (hl):\n{rendered}"
+        );
+    }
 }

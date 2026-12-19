@@ -2320,3 +2320,153 @@ fn z80_e2e_issue778_per_boundary_ram_and_local_frame_packing() {
         "OUT_SYS2 mismatch (#[zero_on_enter] on re-entry)"
     );
 }
+
+/// Issue #780: Outer loop with two induction variables (`c` steps by 1, `k` steps by 4 through
+/// an inner 4-trip loop) must keep `c` and `k` in distinct slots after hoisting `k += 4`.
+#[test]
+fn issue780_two_iv_loop_k_and_c_stay_distinct() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0x3FFF;
+            stack MainStack @ 0x3F00..0x3FFF;
+            on_swap(ops: &const [LoadOp]) => swap_hook(ops);
+        }
+
+        static mut LAST_OP: u8 = 0xFFu8;
+        static mut OUT_B: [u8; 4] = [0u8; 4];
+        static mut OUT_R: [u8; 4] = [0u8; 4];
+        static mut OUT_G: [u8; 4] = [0u8; 4];
+
+        fn swap_hook(ops: &const [LoadOp]) {
+            for i in 0u8..(ops.len() as u8) {
+                LAST_OP = ops[i].blob_id;
+            }
+        }
+
+        #[inline(never)]
+        fn gvram_put_row(plane: u8, _dst: u16, src: &[u8], cols: u8) {
+            for i in 0u8..cols {
+                if plane == 0u8 {
+                    OUT_B[i] = src[i];
+                } else if plane == 1u8 {
+                    OUT_R[i] = src[i];
+                } else {
+                    OUT_G[i] = src[i];
+                }
+            }
+        }
+
+        #[inline]
+        fn r2p_swap_pixels(t: u8) -> u8 {
+            ((t & 0x2Au8) >> 1u8) | ((t & 0x15u8) << 1u8)
+        }
+
+        #[inline(never)]
+        #[specialize(swap)]
+        fn r2p_put_line(dst: u16, line: &[u8; 176], rows: &mut [u8; 132], cols: u8, swap: bool) {
+            let mut k: u8 = 0u8;
+            for c in 0u8..cols {
+                let mut b: u8 = 0u8;
+                let mut r: u8 = 0u8;
+                let mut gr: u8 = 0u8;
+                for _q in 0u8..4u8 {
+                    let t: u8 = if swap { r2p_swap_pixels(line[k]) } else { line[k] };
+                    b = (b << 2u8) | (t >> 4u8);
+                    r = (r << 2u8) | ((t >> 2u8) & 0x03u8);
+                    gr = (gr << 2u8) | (t & 0x03u8);
+                    k = k +% 1u8;
+                }
+                rows[c] = b;
+                rows[c +% 44u8] = r;
+                rows[c +% 88u8] = gr;
+            }
+            gvram_put_row(0u8, dst, &rows[0u8..44u8], cols);
+            gvram_put_row(1u8, dst, &rows[44u8..88u8], cols);
+            gvram_put_row(2u8, dst, &rows[88u8..132u8], cols);
+        }
+
+        machine Game {
+            #[swap_boundary]
+            state System;
+            #[swap_boundary]
+            state Other;
+            transitions { System -> Other; Other -> System; }
+            on System {
+                fn run(&mut self) {
+                    let mut line: [u8; 176] = [0u8; 176];
+                    let mut rows: [u8; 132] = [0u8; 132];
+                    line[0] = 0x27u8;
+                    line[1] = 0x1Cu8;
+                    line[2] = 0x32u8;
+                    line[3] = 0x09u8;
+                    line[4] = 0x3Fu8;
+                    line[5] = 0x00u8;
+                    line[6] = 0x3Fu8;
+                    line[7] = 0x00u8;
+                    line[8] = 0x15u8;
+                    line[9] = 0x2Au8;
+                    line[10] = 0x15u8;
+                    line[11] = 0x2Au8;
+                    r2p_put_line(0u16, &line, &mut rows, 3u8, false);
+                }
+            }
+            on Other {
+                fn run(&mut self) {}
+            }
+            initial System;
+        }
+
+        static mut G: Game = Game::new();
+
+        #[export_name("_main")]
+        pub fn main() {
+            G = Game::new();
+            G.run();
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #780");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        auto_ram_base: true,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_external_asms(&prog, &[], opts).expect("z80 #780");
+    let ov_sys = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "System" || o.state_name.ends_with("::System"))
+        .expect("System overlay");
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.ram[ov_sys.origin as usize..ov_sys.origin as usize + ov_sys.bin.len()]
+        .copy_from_slice(&ov_sys.bin);
+    cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+    let sp0 = cpu.sp;
+    cpu.call(&mut hal, out.symbols["_main"], 0, 200_000);
+    assert_eq!(cpu.sp, sp0, "issue #780 stack imbalance");
+    let ob = out.symbols["OUT_B"];
+    let or = out.symbols["OUT_R"];
+    let og = out.symbols["OUT_G"];
+    assert_eq!(
+        (cpu.read8(ob), cpu.read8(or), cpu.read8(og)),
+        (0x9C, 0x72, 0xC9),
+        "issue #780 col 0 mismatch:\n{}",
+        ov_sys.asm_listing
+    );
+    assert_eq!(
+        (cpu.read8(ob + 1), cpu.read8(or + 1), cpu.read8(og + 1)),
+        (0xCC, 0xCC, 0xCC),
+        "issue #780 col 1 mismatch:\n{}",
+        ov_sys.asm_listing
+    );
+    assert_eq!(
+        (cpu.read8(ob + 2), cpu.read8(or + 2), cpu.read8(og + 2)),
+        (0x66, 0x66, 0x66),
+        "issue #780 col 2 mismatch:\n{}",
+        ov_sys.asm_listing
+    );
+}
