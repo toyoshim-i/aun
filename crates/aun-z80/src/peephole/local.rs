@@ -1,5 +1,6 @@
 use super::*;
 use crate::lir::builder as b;
+use crate::lir::{Reg8, Reg16};
 
 fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool) {
     use crate::lir::{ControlFlow, MemoryAddress, Reg16, StackEffect};
@@ -1922,6 +1923,54 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         }
                         changed = true;
                         i = ni + 1;
+                        continue;
+                    }
+
+                    // Rule 4e (#799): `push hl; ld l/h, src0; ld h/l, src1; ex de, hl; pop hl`
+                    // -> `ld e/d, src0; ld d/e, src1` (-3 B, -25 T) when neither source reads H/L/D/E.
+                    if let LirItem::Inst(LirInst::Push(Reg16::HL)) = &lines[i].item
+                        && let Some(ni2) = next_non_comment(&kinds, ni + 1)
+                        && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
+                        && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
+                        && matches!(lines[ni3].item, LirItem::Inst(LirInst::ExDeHl))
+                        && matches!(lines[ni4].item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
+                        && let (
+                            LirItem::Inst(LirInst::Ld8 {
+                                dst: d0 @ (Reg8::L | Reg8::H),
+                                src: s0,
+                            }),
+                            LirItem::Inst(LirInst::Ld8 {
+                                dst: d1 @ (Reg8::L | Reg8::H),
+                                src: s1,
+                            }),
+                        ) = (&lines[ni].item, &lines[ni2].item)
+                        && d0 != d1
+                        && matches!(
+                            s0,
+                            crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
+                        )
+                        && matches!(
+                            s1,
+                            crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
+                        )
+                    {
+                        let map_dst = |r: Reg8| if r == Reg8::L { Reg8::E } else { Reg8::D };
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: map_dst(*d0),
+                            src: *s0,
+                        }));
+                        for line in &lines[ni + 1..ni2] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: map_dst(*d1),
+                            src: *s1,
+                        }));
+                        changed = true;
+                        i = ni4 + 1;
                         continue;
                     }
 
