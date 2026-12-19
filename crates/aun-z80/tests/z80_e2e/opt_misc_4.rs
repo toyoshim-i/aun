@@ -1043,3 +1043,46 @@ pub fn main() {
         2
     );
 }
+
+#[test]
+fn issue794_and_795_fixed_const_method_and_fixed_range_clamp_e2e() {
+    let src = r#"
+const K: q8_8 = 1.5;
+const LIMIT: q8_8 = 1.0;
+static mut OUT: [i16; 5] = [0i16; 5];
+
+#[inline(never)]
+fn clamp_unit(v: q8_8) -> q8_8 {
+    v as| q8_8 in -1.0..=LIMIT
+}
+
+pub fn main() {
+    OUT[0] = K.raw();
+    OUT[1] = K.int();
+    OUT[2] = clamp_unit(2.5).raw();
+    OUT[3] = clamp_unit(-2.5).raw();
+    OUT[4] = clamp_unit(0.5).raw();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #794/#795");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #794/#795");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    let got: Vec<i16> = (0..5)
+        .map(|i| i16::from_le_bytes([cpu.ram[out_addr + 2 * i], cpu.ram[out_addr + 2 * i + 1]]))
+        .collect();
+    assert_eq!(got, vec![384, 1, 256, -256, 128]);
+}

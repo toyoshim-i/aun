@@ -70,6 +70,69 @@ impl Checker {
         walk(self, ty, span, false)
     }
 
+    fn resolve_range_bound(
+        &mut self,
+        bound: &RangeBound,
+        base_ty: &IrType,
+        span: Span,
+    ) -> Option<i64> {
+        match (bound, base_ty) {
+            (RangeBound::Int(v), IrType::Int(_)) => Some(*v),
+            (RangeBound::Fixed { .. }, IrType::Int(_)) => {
+                self.error(
+                    "fixed-point range bound is not valid on an integer type",
+                    span,
+                );
+                None
+            }
+            (RangeBound::Int(_), IrType::Fixed { .. }) => {
+                self.error(
+                    "fixed-point range bounds must be fixed-point literals (e.g. `0.0..=1.0`) or fixed-point constants",
+                    span,
+                );
+                None
+            }
+            (RangeBound::Fixed { neg, text }, IrType::Fixed { base, frac_bits }) => {
+                let signed_text = if *neg {
+                    format!("-{text}")
+                } else {
+                    text.clone()
+                };
+                self.parse_fixed_scaled(&signed_text, *base, *frac_bits, span)
+            }
+            (RangeBound::Const { neg, name }, _) => {
+                let Some((cty, cval)) = self.consts.get(name).cloned() else {
+                    self.error(format!("undefined constant `{name}` in range bound"), span);
+                    return None;
+                };
+                let ty_ok = match (base_ty, &cty) {
+                    (IrType::Int(_), IrType::Int(_)) => true,
+                    (IrType::Fixed { .. }, IrType::Fixed { .. }) => cty == *base_ty,
+                    _ => false,
+                };
+                if !ty_ok {
+                    self.error(
+                        format!(
+                            "constant `{name}` of type `{cty:?}` cannot be used as a range bound for `{base_ty:?}`"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+                if *neg {
+                    let Some(nv) = cval.checked_neg() else {
+                        self.error(format!("negated range bound `-{name}` overflows"), span);
+                        return None;
+                    };
+                    Some(nv)
+                } else {
+                    Some(cval)
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::check) fn resolve_type_with_range(
         &mut self,
         ty: &TypeExpr,
@@ -84,30 +147,49 @@ impl Checker {
                 );
                 (IrType::Unit, None)
             }
-            TypeExpr::Ranged { base, min, max } => {
+            TypeExpr::Ranged {
+                base,
+                min,
+                max,
+                inclusive,
+            } => {
                 let (base_ty, base_range) = self.resolve_type_with_range(base, span, allow_ref);
-                let IrType::Int(it) = base_ty else {
-                    self.error(
-                        "range annotation `in a..=b` is only valid on integer types",
-                        span,
-                    );
+                let it = match base_ty {
+                    IrType::Int(it) | IrType::Fixed { base: it, .. } => it,
+                    _ => {
+                        self.error(
+                            "range annotation `in a..=b` is only valid on integer or fixed-point types",
+                            span,
+                        );
+                        return (base_ty, None);
+                    }
+                };
+                let Some(min_val) = self.resolve_range_bound(min, &base_ty, span) else {
                     return (base_ty, None);
                 };
-                if *min > *max {
+                let Some(raw_max) = self.resolve_range_bound(max, &base_ty, span) else {
+                    return (base_ty, None);
+                };
+                let max_val = if *inclusive {
+                    raw_max
+                } else {
+                    raw_max.saturating_sub(1)
+                };
+                if min_val > max_val {
                     self.error(
                         format!(
-                            "empty integer range `{min}..={max}` (lower bound exceeds upper bound)"
+                            "empty range `{min_val}..={max_val}` (lower bound exceeds upper bound)"
                         ),
                         span,
                     );
                     return (base_ty, None);
                 }
                 let full = IntRange::full(it);
-                let req = IntRange::new(*min, *max);
+                let req = IntRange::new(min_val, max_val);
                 if !full.contains(req) {
                     self.error(
                         format!(
-                            "range `{min}..={max}` does not fit in `{it}` ({}..={})",
+                            "range `{min_val}..={max_val}` does not fit in `{it}` ({}..={})",
                             full.min, full.max
                         ),
                         span,
@@ -120,7 +202,7 @@ impl Checker {
                         None => {
                             self.error(
                                 format!(
-                                    "range `{min}..={max}` does not overlap base range `{}..={}`",
+                                    "range `{min_val}..={max_val}` does not overlap base range `{}..={}`",
                                     br.min, br.max
                                 ),
                                 span,

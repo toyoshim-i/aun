@@ -442,8 +442,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn slot_range(&self, slot: SlotId, ty: &IrType) -> Option<IntRange> {
-        let IrType::Int(it) = *ty else {
-            return None;
+        let it = match *ty {
+            IrType::Int(it) | IrType::Fixed { base: it, .. } => it,
+            _ => return None,
         };
         let base = self
             .local_ranges
@@ -458,8 +459,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn val_range(&self, v: ValueId, ty: &IrType) -> Option<IntRange> {
-        let IrType::Int(it) = *ty else {
-            return None;
+        let it = match *ty {
+            IrType::Int(it) | IrType::Fixed { base: it, .. } => it,
+            _ => return None,
         };
         Some(
             self.val_ranges
@@ -557,26 +559,23 @@ impl<'a> FnLowerer<'a> {
 
     /// Emits callee-entry range assertions for all ranged integer parameters.
     pub(super) fn emit_param_range_asserts(&mut self, span: Span) {
-        let params: Vec<(SlotId, IntType, IntRange)> = self
+        let params: Vec<(SlotId, IrType, IntType, IntRange)> = self
             .func()
             .locals
             .iter()
             .take(self.func().param_count)
             .filter_map(|loc| {
-                let IrType::Int(it) = loc.ty else {
-                    return None;
+                let it = match loc.ty {
+                    IrType::Int(it) | IrType::Fixed { base: it, .. } => it,
+                    _ => return None,
                 };
                 let &r = self.local_ranges.get(&loc.id)?;
-                Some((loc.id, it, r))
+                Some((loc.id, loc.ty.clone(), it, r))
             })
             .collect();
-        for (slot, it, range) in params {
+        for (slot, ty, it, range) in params {
             let v = self.fresh_val();
-            self.emit(IrInst::LoadLocal {
-                dst: v,
-                slot,
-                ty: IrType::Int(it),
-            });
+            self.emit(IrInst::LoadLocal { dst: v, slot, ty });
             self.emit_range_assert(v, it, range, None, span);
         }
     }

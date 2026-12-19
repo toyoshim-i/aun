@@ -554,8 +554,16 @@ impl Resolver {
                     *name = entry.mangled;
                 }
             }
-            TypeExpr::Fixed { base, .. } | TypeExpr::Ranged { base, .. } => {
-                self.rewrite_type(mod_id, base, span)
+            TypeExpr::Fixed { base, .. } => self.rewrite_type(mod_id, base, span),
+            TypeExpr::Ranged { base, min, max, .. } => {
+                self.rewrite_type(mod_id, base, span);
+                for bound in [min, max] {
+                    if let RangeBound::Const { name, .. } = bound
+                        && let Some(entry) = self.lookup_single_def(mod_id, name)
+                    {
+                        *name = entry.mangled;
+                    }
+                }
             }
             TypeExpr::Infer => {}
             TypeExpr::Ref { inner, .. }

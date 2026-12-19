@@ -292,6 +292,13 @@ pub struct ExternParam {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeBound {
+    Int(i64),
+    Fixed { neg: bool, text: String },
+    Const { neg: bool, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Unit,
     Never,
@@ -339,8 +346,9 @@ pub enum TypeExpr {
     Infer,
     Ranged {
         base: Box<TypeExpr>,
-        min: i64,
-        max: i64,
+        min: RangeBound,
+        max: RangeBound,
+        inclusive: bool,
     },
 }
 

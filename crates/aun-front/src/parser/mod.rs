@@ -1660,44 +1660,63 @@ impl Parser {
         })
     }
 
-    fn parse_signed_int_lit(&mut self, msg: &str) -> Option<i64> {
+    fn parse_range_bound(&mut self, msg: &str) -> Option<RangeBound> {
         let neg = self.eat(&TokenKind::Minus);
-        let tok = self.bump();
-        let TokenKind::IntLit { value, .. } = tok.kind else {
-            self.diagnostics.push(Diagnostic::error(
-                format!("{msg}, found `{:?}`", tok.kind),
-                tok.span,
-            ));
-            return None;
-        };
-        if neg {
-            (value as i64).checked_neg().or_else(|| {
-                if value == (i64::MIN as u64) {
-                    Some(i64::MIN)
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::IntLit { value, .. } => {
+                self.bump();
+                let v = if neg {
+                    (value as i64).checked_neg().or_else(|| {
+                        if value == (i64::MIN as u64) {
+                            Some(i64::MIN)
+                        } else {
+                            self.diagnostics
+                                .push(Diagnostic::error("range bound out of i64 range", tok.span));
+                            None
+                        }
+                    })?
+                } else if value <= i64::MAX as u64 {
+                    value as i64
                 } else {
                     self.diagnostics
                         .push(Diagnostic::error("range bound out of i64 range", tok.span));
-                    None
-                }
-            })
-        } else if value <= i64::MAX as u64 {
-            Some(value as i64)
-        } else {
-            self.diagnostics
-                .push(Diagnostic::error("range bound out of i64 range", tok.span));
-            None
+                    return None;
+                };
+                Some(RangeBound::Int(v))
+            }
+            TokenKind::FixedLit { text, .. } => {
+                self.bump();
+                Some(RangeBound::Fixed { neg, text })
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                Some(RangeBound::Const { neg, name })
+            }
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    format!("{msg}, found `{:?}`", tok.kind),
+                    tok.span,
+                ));
+                None
+            }
         }
     }
 
     fn parse_type(&mut self) -> Option<TypeExpr> {
         let base = self.parse_base_type()?;
         // Parse optional range annotation: `T in a..=b` or `T in a..b`
-        // (Only when `in` is followed by an integer literal or `-`, so `extern "asm"` `u8 in A` is untouched.)
-        if self.check(&TokenKind::In)
-            && matches!(self.peek_at(1), TokenKind::IntLit { .. } | TokenKind::Minus)
-        {
+        // (Only when `in` is followed by a literal, `-`, or `Ident ..`/`Ident ..=`, so
+        // `extern "asm"` register bindings like `u8 in A` are untouched.)
+        let is_range_annot = self.check(&TokenKind::In)
+            && (matches!(
+                self.peek_at(1),
+                TokenKind::IntLit { .. } | TokenKind::FixedLit { .. } | TokenKind::Minus
+            ) || (matches!(self.peek_at(1), TokenKind::Ident(_))
+                && matches!(self.peek_at(2), TokenKind::DotDotEq | TokenKind::DotDot)));
+        if is_range_annot {
             self.bump(); // `in`
-            let min = self.parse_signed_int_lit("expected range lower bound")?;
+            let min = self.parse_range_bound("expected range lower bound")?;
             let inclusive = if self.eat(&TokenKind::DotDotEq) {
                 true
             } else if self.eat(&TokenKind::DotDot) {
@@ -1710,16 +1729,12 @@ impl Parser {
                 ));
                 return None;
             };
-            let raw_max = self.parse_signed_int_lit("expected range upper bound")?;
-            let max = if inclusive {
-                raw_max
-            } else {
-                raw_max.saturating_sub(1)
-            };
+            let max = self.parse_range_bound("expected range upper bound")?;
             return Some(TypeExpr::Ranged {
                 base: Box::new(base),
                 min,
                 max,
+                inclusive,
             });
         }
         Some(base)

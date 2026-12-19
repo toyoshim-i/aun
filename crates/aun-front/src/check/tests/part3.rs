@@ -494,3 +494,88 @@ fn issue789_duplicate_fn_static_const_rejected() {
         "expected duplicate const error, got: {err:#?}"
     );
 }
+
+#[test]
+fn issue794_method_call_on_fixed_point_const() {
+    let src = r#"
+        const K: q8_8 = 1.5;
+        const K_RAW: i16 = K.raw();
+        const K_INT: i16 = K.int();
+
+        fn f() -> i16 {
+            K.raw() +% K.int() +% K_RAW +% K_INT
+        }
+
+        pub fn main() {
+            let _v: i16 = f();
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("issue #794: K.raw() and K.int() must compile");
+    let f = prog.functions.iter().find(|f| f.name == "f").expect("fn f");
+    assert!(
+        f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, aun_ir::IrInst::ConstInt { val: 384, .. })),
+        "expected K.raw() to emit 384"
+    );
+}
+
+#[test]
+fn issue795_fixed_point_range_annotations_and_saturating_casts() {
+    let ok_src = r#"
+        const LIMIT: q8_8 = 1.5;
+
+        fn clamp_lit(v: q8_8) -> q8_8 {
+            v as| q8_8 in -1.0..=1.0
+        }
+
+        fn clamp_const(v: q8_8) -> q8_8 {
+            v as| q8_8 in -LIMIT..=LIMIT
+        }
+
+        fn half_open(v: q8_8) -> q8_8 {
+            v as| q8_8 in 0.0..1.0
+        }
+
+        fn accept_unit(u: q8_8 in -1.0..=1.0) -> q8_8 {
+            let x: q8_8 in -1.0..=1.0 = 0.5;
+            u +% x
+        }
+
+        pub fn main() {
+            let u: q8_8 in -1.0..=1.0 = clamp_lit(2.5) as| _;
+            let _a: q8_8 = accept_unit(u);
+            let _b: q8_8 = clamp_const(-3.0);
+            let _c: q8_8 = half_open(1.0);
+        }
+    "#;
+    crate::compile_str(0, ok_src).expect("issue #795: fixed-point ranges must compile");
+
+    let int_bound_on_fixed = r#"
+        fn bad(v: q8_8) -> q8_8 { v as| q8_8 in 0..=1 }
+        pub fn main() { let _ = bad(0.0); }
+    "#;
+    assert!(
+        crate::compile_str(0, int_bound_on_fixed).is_err(),
+        "integer bounds on fixed-point range must be rejected"
+    );
+
+    let fixed_bound_on_int = r#"
+        fn bad(v: i16) -> i16 { v as| i16 in 0.0..=1.0 }
+        pub fn main() { let _ = bad(0i16); }
+    "#;
+    assert!(
+        crate::compile_str(0, fixed_bound_on_int).is_err(),
+        "fixed-point bounds on integer range must be rejected"
+    );
+
+    let empty_range = r#"
+        fn bad(v: q8_8) -> q8_8 { v as| q8_8 in 1.0..=-1.0 }
+        pub fn main() { let _ = bad(0.0); }
+    "#;
+    assert!(
+        crate::compile_str(0, empty_range).is_err(),
+        "empty fixed-point range must be rejected"
+    );
+}

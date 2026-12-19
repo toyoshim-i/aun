@@ -490,6 +490,7 @@ impl<'a> FnLowerer<'a> {
                     ty: ty.clone(),
                     val: scaled,
                 });
+                self.val_ranges.insert(dst, IntRange::singleton(scaled));
                 Some((dst, ty))
             }
             ExprKind::BoolLit(b) => {
@@ -533,7 +534,7 @@ impl<'a> FnLowerer<'a> {
                             val: cval,
                         });
                     }
-                    if matches!(cty, IrType::Int(_)) {
+                    if matches!(cty, IrType::Int(_) | IrType::Fixed { .. }) {
                         self.val_ranges.insert(dst, IntRange::singleton(cval));
                     }
                     return Some((dst, cty));
@@ -1488,20 +1489,52 @@ impl<'a> FnLowerer<'a> {
             };
             return self.emit_enum_from_int(val, from_it, name, repr, mode, span);
         }
-        let IrType::Int(to_it) = to_ty else {
-            self.checker.error(
-                "`as|`, `as%`, and `as!` conversions require an integer or enum target type",
-                span,
-            );
-            return None;
-        };
-        let (val, from_ty) = self.lower_expr(inner, None)?;
-        let IrType::Int(from_it) = from_ty else {
-            self.checker.error(
-                "`as|`, `as%`, and `as!` conversions require an integer source expression",
-                span,
-            );
-            return None;
+        let (val, from_it, to_it, from_ty) = match &to_ty {
+            IrType::Int(to_it) => {
+                let (val, from_ty) = self.lower_expr(inner, None)?;
+                let IrType::Int(from_it) = from_ty else {
+                    self.checker.error(
+                        "`as|`, `as%`, and `as!` conversions require an integer source expression",
+                        span,
+                    );
+                    return None;
+                };
+                (val, from_it, *to_it, from_ty)
+            }
+            IrType::Fixed {
+                base: to_it,
+                frac_bits: to_frac,
+            } => {
+                let (val, from_ty) = self.lower_expr(inner, Some(&to_ty))?;
+                let IrType::Fixed {
+                    base: from_it,
+                    frac_bits: from_frac,
+                } = from_ty
+                else {
+                    self.checker.error(
+                        "`as|`, `as%`, and `as!` conversions to a fixed-point type require a fixed-point source expression",
+                        span,
+                    );
+                    return None;
+                };
+                if from_frac != *to_frac {
+                    self.checker.error(
+                        format!(
+                            "`as|`, `as%`, and `as!` on fixed-point types require matching fractional bits (found `fixed<{from_it}, {from_frac}>`, expected `fixed<{to_it}, {to_frac}>`)"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+                (val, from_it, *to_it, from_ty)
+            }
+            _ => {
+                self.checker.error(
+                    "`as|`, `as%`, and `as!` conversions require an integer, fixed-point, or enum target type",
+                    span,
+                );
+                return None;
+            }
         };
         let from_range = self
             .val_range(val, &from_ty)

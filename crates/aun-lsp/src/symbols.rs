@@ -822,8 +822,31 @@ pub fn format_type(ty: &ast::TypeExpr) -> String {
         }
         ast::TypeExpr::Handle(inner) => format!("Handle<{}>", format_type(inner)),
         ast::TypeExpr::Infer => "_".to_string(),
-        ast::TypeExpr::Ranged { base, min, max } => {
-            format!("{} in {min}..={max}", format_type(base))
+        ast::TypeExpr::Ranged {
+            base,
+            min,
+            max,
+            inclusive,
+        } => {
+            let fmt_b = |b: &ast::RangeBound| match b {
+                ast::RangeBound::Int(v) => v.to_string(),
+                ast::RangeBound::Fixed { neg, text } => {
+                    if *neg {
+                        format!("-{text}")
+                    } else {
+                        text.clone()
+                    }
+                }
+                ast::RangeBound::Const { neg, name } => {
+                    if *neg {
+                        format!("-{name}")
+                    } else {
+                        name.clone()
+                    }
+                }
+            };
+            let sep = if *inclusive { "..=" } else { ".." };
+            format!("{} in {}{sep}{}", format_type(base), fmt_b(min), fmt_b(max))
         }
     }
 }
