@@ -1995,3 +1995,108 @@ fn issue777_strided_column_store_folds_base_and_keeps_cursors_in_regs() {
         }
     }
 }
+
+/// Issue #779: inner loop with three `u8` accumulators (`b`, `r`, `g`) must keep all three
+/// accumulators in registers (not `__aun_ram`) and load `(ix + 0)` once per iteration instead of 3x.
+#[test]
+fn issue779_three_u8_accumulators_and_single_token_load() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+        }
+
+        static mut OUT_B: [u8; 44];
+        static mut OUT_R: [u8; 44];
+        static mut OUT_G: [u8; 44];
+
+        #[inline(never)]
+        pub fn split_planes(line: &[u8; 176], cols: u8) {
+            let mut k: u8 = 0u8;
+            for c in 0u8..cols {
+                let mut b: u8 = 0u8;
+                let mut r: u8 = 0u8;
+                let mut g: u8 = 0u8;
+                for _q in 0u8..4u8 {
+                    let t: u8 = line[k];
+                    b = (b << 2u8) | (t >> 4u8);
+                    r = (r << 2u8) | ((t >> 2u8) & 0x03u8);
+                    g = (g << 2u8) | (t & 0x03u8);
+                    k = k +% 1u8;
+                }
+                OUT_B[c] = b;
+                OUT_R[c] = r;
+                OUT_G[c] = g;
+            }
+        }
+
+        static mut LINE: [u8; 176];
+
+        #[export_name("_main")]
+        pub fn main() {
+            // 4 tokens for col 0:
+            //   t0 = 0b10_01_11 = 0x27 -> b=10, r=01, g=11
+            //   t1 = 0b01_11_00 = 0x1C -> b=01, r=11, g=00
+            //   t2 = 0b11_00_10 = 0x32 -> b=11, r=00, g=10
+            //   t3 = 0b00_10_01 = 0x09 -> b=00, r=10, g=01
+            // Result col 0:
+            //   b = 0b10_01_11_00 = 0x9C
+            //   r = 0b01_11_00_10 = 0x72
+            //   g = 0b11_00_10_01 = 0xC9
+            LINE[0] = 0x27u8;
+            LINE[1] = 0x1Cu8;
+            LINE[2] = 0x32u8;
+            LINE[3] = 0x09u8;
+            LINE[4] = 0x3Fu8;
+            LINE[5] = 0x00u8;
+            LINE[6] = 0x3Fu8;
+            LINE[7] = 0x00u8;
+            split_planes(&LINE, 2u8);
+        }
+    "#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #779");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .unwrap_or_else(|e| panic!("compile_z80 #779 ({goal:?}): {e}"));
+        let fn_asm = out
+            .asm_listing
+            .split("split_planes:")
+            .nth(1)
+            .expect("split_planes")
+            .split("\n_main:")
+            .next()
+            .unwrap();
+        let inner_body = fn_asm
+            .split("split_planes_bb6:")
+            .nth(1)
+            .expect("split_planes_bb6")
+            .split("djnz split_planes_bb6")
+            .next()
+            .expect("djnz split_planes_bb6");
+        assert!(
+            !inner_body.contains("__aun_ram"),
+            "issue #779 ({goal:?}): inner loop must not access __aun_ram:\n{inner_body}"
+        );
+        assert_eq!(
+            inner_body.matches("(ix + 0)").count(),
+            1,
+            "issue #779 ({goal:?}): inner loop must load (ix + 0) only once:\n{inner_body}"
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+        let sp_before = cpu.sp;
+        cpu.call(&mut hal, out.symbols["_main"], 0, 100_000);
+        assert_eq!(cpu.sp, sp_before, "issue #779 ({goal:?}) stack imbalance");
+        assert_eq!(cpu.read8(out.symbols["OUT_B"]), 0x9C, "OUT_B[0]");
+        assert_eq!(cpu.read8(out.symbols["OUT_R"]), 0x72, "OUT_R[0]");
+        assert_eq!(cpu.read8(out.symbols["OUT_G"]), 0xC9, "OUT_G[0]");
+        assert_eq!(cpu.read8(out.symbols["OUT_B"] + 1), 0xCC, "OUT_B[1]");
+        assert_eq!(cpu.read8(out.symbols["OUT_R"] + 1), 0xCC, "OUT_R[1]");
+        assert_eq!(cpu.read8(out.symbols["OUT_G"] + 1), 0xCC, "OUT_G[1]");
+    }
+}
