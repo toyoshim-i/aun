@@ -1177,7 +1177,7 @@ pub(crate) fn retarget_multi_r9_reload_reg_cfg(
     {
         return false;
     }
-    let mut changed = false;
+    let mut changed = promote_bb_r9_spill_to_reload_reg_cfg(lines, fn_start, fn_end);
 
     let mut label_off: HashMap<String, usize> = HashMap::new();
     let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1402,6 +1402,123 @@ pub(crate) fn retarget_multi_r9_reload_reg_cfg(
                 break;
             }
         }
+    }
+    changed
+}
+
+/// Promotes a function-local 2-ref `[r9, #off]` spill pair (`str rSrc, [r9, #off]; ...;
+/// ldr rDst, [r9, #off]`) in the same straight-line BB into `mov rDst, rSrc` when `off` lies
+/// in `[r9_vals: lo..hi)` and `rDst` is dead at `str` and untouched between `str` and `ldr` (#783).
+fn promote_bb_r9_spill_to_reload_reg_cfg(
+    lines: &mut [String],
+    fn_start: usize,
+    fn_end: usize,
+) -> bool {
+    use crate::peephole_cfg::{
+        compute_fn_liveness, insn_use_def, parse_r9_word_mem, reg_mask, split_insn,
+    };
+    let Some(hdr) = lines[fn_start].find("[r9_vals: ") else {
+        return false;
+    };
+    let rest = &lines[fn_start][hdr + 10..];
+    let Some(end_b) = rest.find(']') else {
+        return false;
+    };
+    let Some((lo_s, hi_s)) = rest[..end_b].split_once("..") else {
+        return false;
+    };
+    let (Ok(v_lo), Ok(v_hi)) = (lo_s.trim().parse::<u32>(), hi_s.trim().parse::<u32>()) else {
+        return false;
+    };
+    if v_lo >= v_hi {
+        return false;
+    }
+    let len = fn_end - fn_start;
+    let mut slot_refs: HashMap<u32, usize> = HashMap::new();
+    for l in &lines[fn_start..fn_end] {
+        if let Some((_, _, off)) = parse_r9_word_mem(l) {
+            *slot_refs.entry(off).or_default() += 1;
+        } else if l.contains("[r9, #") {
+            // Byte/halfword r9 access — conservatively skip matching offset via overlap check below.
+            if let Some(p) = l.find("[r9, #")
+                && let Some(num) = l[p + 6..].split(']').next()
+                && let Ok(off) = num.trim().parse::<u32>()
+            {
+                *slot_refs.entry(off).or_default() += 2;
+            }
+        }
+    }
+    let (live_before, _) = compute_fn_liveness(lines, fn_start, fn_end);
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < len {
+        let Some(("str", rsrc, off)) = parse_r9_word_mem(&lines[fn_start + i]) else {
+            i += 1;
+            continue;
+        };
+        if off < v_lo || off >= v_hi || slot_refs.get(&off).copied().unwrap_or(0) < 2 {
+            i += 1;
+            continue;
+        }
+        // Check no overlapping [r9, #off2] refs within 3 bytes.
+        if (off.saturating_sub(3)..=off.saturating_add(3))
+            .any(|o2| o2 != off && slot_refs.contains_key(&o2))
+        {
+            i += 1;
+            continue;
+        }
+        let rsrc = rsrc.to_string();
+        let mut found_ldr: Option<(usize, String)> = None;
+        for j in (i + 1)..len {
+            let t = lines[fn_start + j].trim();
+            if t.is_empty() || t.starts_with("//") || t.starts_with('.') {
+                continue;
+            }
+            if t.ends_with(':') {
+                break;
+            }
+            if let Some((mn, rdst, loff)) = parse_r9_word_mem(t)
+                && loff == off
+            {
+                if mn == "ldr" {
+                    found_ldr = Some((j, rdst.to_string()));
+                }
+                break;
+            }
+            if let Some((mn, _)) = split_insn(t)
+                && (mn.starts_with('b')
+                    || mn.starts_with("it")
+                    || matches!(mn, "cbz" | "cbnz" | "pop" | "push" | "tbb" | "tbh"))
+            {
+                break;
+            }
+        }
+        if let Some((j, rdst)) = found_ldr {
+            let rdst_m = reg_mask(&rdst);
+            if rdst_m != 0 && (live_before[i] & rdst_m) == 0 {
+                let untouched = ((i + 1)..j).all(|k| {
+                    let (u, d) = insn_use_def(&lines[fn_start + k], false);
+                    ((u | d) & rdst_m) == 0
+                });
+                if untouched {
+                    if slot_refs.get(&off).copied().unwrap_or(0) == 2 {
+                        if rdst == rsrc {
+                            lines[fn_start + i].clear();
+                        } else {
+                            lines[fn_start + i] = format!("    mov {rdst}, {rsrc}");
+                        }
+                    } else if rdst != rsrc {
+                        lines[fn_start + i] =
+                            format!("{}\n    mov {rdst}, {rsrc}", lines[fn_start + i]);
+                    }
+                    lines[fn_start + j].clear();
+                    changed = true;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
     changed
 }

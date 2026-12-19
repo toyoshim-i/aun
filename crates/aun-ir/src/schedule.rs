@@ -57,6 +57,102 @@ pub(crate) fn sink_product_chains(func: &mut IrFunction) {
             live_out.insert(v);
         }
         sink_products(&mut bb.insts, &live_out, true);
+        sink_const_shifts_to_first_use(&mut bb.insts, &live_out);
+    }
+}
+
+/// Sinks pure constant-amount shifts (`x >> C`, `x << C`, optionally followed by a single-use
+/// integer `Cast`) right before their first use when the shifted operand `x` is already live
+/// at or past that first use (so sinking never extends `x`'s live range and frees 1 register
+/// across the gap, e.g. `f = (pos_lo >> 17) as i32` in unrolled Catmull-Rom loops, #783).
+fn sink_const_shifts_to_first_use(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
+    if insts.len() < 8 {
+        return;
+    }
+    let mut shifts: HashSet<ValueId> = HashSet::new();
+    for inst in insts.iter() {
+        if let IrInst::ConstInt {
+            dst, val: 0..=31, ..
+        } = inst
+        {
+            shifts.insert(*dst);
+        }
+    }
+    if shifts.is_empty() {
+        return;
+    }
+    for _ in 0..16 {
+        let mut first_use: HashMap<ValueId, usize> = HashMap::new();
+        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+        let mut use_cnt: HashMap<ValueId, usize> = HashMap::new();
+        for (i, inst) in insts.iter().enumerate() {
+            inst.for_each_use(|v| {
+                first_use.entry(v).or_insert(i);
+                last_use.insert(v, i);
+                *use_cnt.entry(v).or_default() += 1;
+            });
+        }
+        for &v in live_out {
+            last_use.insert(v, insts.len());
+        }
+        let mut moved = false;
+        for i in (0..insts.len()).rev() {
+            let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Shr | IrBinOp::Shl,
+                lhs,
+                rhs,
+                ty: IrType::Int(it),
+                ..
+            } = &insts[i]
+            else {
+                continue;
+            };
+            if it.byte_size() > 4 || !shifts.contains(rhs) || live_out.contains(dst) {
+                continue;
+            }
+            let (dst, lhs) = (*dst, *lhs);
+            // Optionally pair with a single-use integer `Cast` immediately following `i`.
+            let (group_end, leaf_dst) = if i + 1 < insts.len()
+                && use_cnt.get(&dst) == Some(&1)
+                && let IrInst::Cast {
+                    dst: cdst,
+                    val,
+                    from_ty: IrType::Int(_),
+                    to_ty: IrType::Int(_),
+                } = &insts[i + 1]
+                && *val == dst
+                && !live_out.contains(cdst)
+            {
+                (i + 1, *cdst)
+            } else {
+                (i, dst)
+            };
+            let Some(&fu) = first_use.get(&leaf_dst) else {
+                continue;
+            };
+            if fu <= group_end + 3 {
+                continue;
+            }
+            // Only sink when `lhs` is already live at or past `fu` so sinking extends 0 live ranges.
+            if last_use.get(&lhs).copied().unwrap_or(0) < fu {
+                continue;
+            }
+            if group_end == i + 1 {
+                let c_inst = insts.remove(i + 1);
+                let s_inst = insts.remove(i);
+                insts.insert(fu - 2, s_inst);
+                insts.insert(fu - 1, c_inst);
+            } else {
+                let s_inst = insts.remove(i);
+                insts.insert(fu - 1, s_inst);
+            }
+            moved = true;
+            break;
+        }
+        if !moved {
+            break;
+        }
     }
 }
 

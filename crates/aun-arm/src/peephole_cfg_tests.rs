@@ -675,7 +675,9 @@ __mix__bb3:
     );
     // And verify r12 is still incremented cleanly from its original value.
     assert!(
-        out.contains("add r0, r12, #1") || out.contains("add r12, r12, #1"),
+        out.contains("add r0, r12, #1")
+            || out.contains("add r3, r12, #1")
+            || out.contains("add r12, r12, #1"),
         "issue #635: expected loop counter r12 increment preserved:\n{out}"
     );
 }

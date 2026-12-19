@@ -892,9 +892,9 @@ fn arm_e2e_issue772_unroll_98_catmull_rom_preserves_adc_osr_bias_and_zero_spills
         "issue #772: 64-bit phase add must use adds/adc, not ite carry:\n{fn_asm}"
     );
     let r9_spills = loop_body.matches("[r9, #").count();
-    assert!(
-        r9_spills <= 16,
-        "issue #772: expected <= 16 [r9] spills across 8x-unrolled Catmull-Rom loop (got {r9_spills}):\n{fn_asm}"
+    assert_eq!(
+        r9_spills, 0,
+        "issue #783: expected 0 [r9] spills across unrolled Catmull-Rom loop (got {r9_spills}):\n{fn_asm}"
     );
     assert!(
         loop_body.contains("strh ") && loop_body.contains(", #14]") && loop_body.contains("#16"),
