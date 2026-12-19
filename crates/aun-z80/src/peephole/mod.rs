@@ -643,6 +643,7 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    lines = loop_hl::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
     lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);

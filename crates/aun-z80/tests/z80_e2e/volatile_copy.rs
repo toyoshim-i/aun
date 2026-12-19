@@ -1906,3 +1906,92 @@ fn issue775_caller_does_not_keep_hl_live_across_callee_using_l_scratch() {
         );
     }
 }
+
+/// Issue #777: strided store loop into a fixed-address array (`GVRAM_B[g] = src[y]; g = g +% 80u16`)
+/// must fold the array base `0xC000` once before the loop and keep the destination cursor and source
+/// pointer in registers (zero `__aun_ram` round-trips inside the loop).
+#[test]
+fn issue777_strided_column_store_folds_base_and_keeps_cursors_in_regs() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramB @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0xF5, 0x00); }
+                    VramB => { io_out(0xF4, 0x00); }
+                }
+            }
+        }
+
+        #[space(VramB)]
+        static mut GVRAM_B: [u8; 16000] @ 0xC000;
+
+        #[inline(never)]
+        pub fn put_column(dst: u16, src: &[u8; 200], h: u8) {
+            let mut g: u16 = dst;
+            with bank(VramB) {
+                for y in 0u8..h { GVRAM_B[g] = src[y]; g = g +% 80u16; }
+            }
+        }
+
+        static mut BUF: [u8; 200];
+
+        #[export_name("_main")]
+        pub fn main() {
+            for i in 0u8..4u8 {
+                BUF[i] = 0x11u8 +% i;
+            }
+            put_column(3u16, &BUF, 4u8);
+        }
+    "#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #777");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .unwrap_or_else(|e| panic!("compile_z80 #777 ({goal:?}): {e}"));
+        let fn_asm = out
+            .asm_listing
+            .split("put_column:")
+            .nth(1)
+            .expect("put_column")
+            .split("\n_main:")
+            .next()
+            .unwrap();
+        // Extract loop body (between `put_column_bb2:` and `djnz`).
+        let loop_body = fn_asm
+            .split("put_column_bb2:")
+            .nth(1)
+            .expect("put_column_bb2")
+            .split("djnz ")
+            .next()
+            .unwrap();
+        assert!(
+            !loop_body.contains("__aun_ram"),
+            "issue #777 ({goal:?}): loop body must not spill cursor to __aun_ram:\n{fn_asm}"
+        );
+        assert!(
+            !loop_body.contains("0xC000"),
+            "issue #777 ({goal:?}): loop body must not re-add base 0xC000 every iteration:\n{fn_asm}"
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_startup_init"], 0, 100_000);
+        let sp_before = cpu.sp;
+        cpu.call(&mut hal, out.symbols["_main"], 0, 100_000);
+        assert_eq!(cpu.sp, sp_before, "issue #777 ({goal:?}) stack imbalance");
+        for row in 0u16..4u16 {
+            assert_eq!(
+                cpu.read8(0xC000 + 3 + row * 80),
+                0x11 + row as u8,
+                "issue #777 ({goal:?}): row {row} mismatch"
+            );
+        }
+    }
+}

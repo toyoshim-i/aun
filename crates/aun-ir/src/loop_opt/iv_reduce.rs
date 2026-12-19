@@ -1066,24 +1066,28 @@ pub fn reduce_loop_index_addrs_with_config(
                         None => {
                             let iv_ty = func.locals.iter().find(|l| l.id == iv_slot).map(|l| &l.ty);
                             let is_u16 = matches!(iv_ty, Some(IrType::Int(IntType::U16)));
-                            let unsigned_iv = is_u16
+                            if !(is_u16
                                 || matches!(iv_ty, Some(IrType::Int(IntType::U8)))
                                 || (pointer_bytes >= 4
-                                    && matches!(iv_ty, Some(IrType::Int(IntType::U32))));
-                            if !unsigned_iv {
+                                    && matches!(iv_ty, Some(IrType::Int(IntType::U32)))))
+                            {
                                 continue;
                             }
-                            let bounded = is_release
-                                && ((*len > 0 && *len <= 256)
-                                    || (*elem_size == 1 && pointer_bytes == 2 && is_u16));
-                            let guarded = bounded
+                            let exact_u16 = *elem_size == 1 && pointer_bytes == 2 && is_u16;
+                            let guarded = (is_release && ((*len > 0 && *len <= 256) || exact_u16))
                                 || loop_header_guards_iv_below(func, header, &body, iv_slot);
-                            let ok = (is_release
+                            let is_inner = exact_u16
+                                && !cfg
+                                    .natural_loops()
+                                    .iter()
+                                    .any(|o| o.header != header && body.contains(&o.header));
+                            if !((is_release
                                 && (pointer_bytes >= 4
                                     || step == -1
+                                    || is_inner
                                     || ((2..=4).contains(&step) && guarded)))
-                                || (step == 1 && guarded);
-                            if !ok {
+                                || (step == 1 && guarded))
+                            {
                                 continue;
                             }
                         }
