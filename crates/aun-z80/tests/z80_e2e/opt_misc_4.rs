@@ -556,3 +556,117 @@ pub fn main() {
     ];
     assert_eq!(&cpu.ram[out_addr..out_addr + 30], &expected);
 }
+
+#[test]
+fn issue786_r2p_put_line_swap_true_carry_rotate_and_hl_cursor() {
+    let src = r#"
+static mut OUT_B: [u8; 4] = [0u8; 4];
+static mut OUT_R: [u8; 4] = [0u8; 4];
+static mut OUT_G: [u8; 4] = [0u8; 4];
+
+#[inline(never)]
+fn gvram_put_row(plane: u8, _dst: u16, row: &[u8], cols: u8) {
+    for i in 0u8..cols {
+        if plane == 0u8 {
+            OUT_B[i] = row[i];
+        } else if plane == 1u8 {
+            OUT_R[i] = row[i];
+        } else {
+            OUT_G[i] = row[i];
+        }
+    }
+}
+
+#[inline]
+fn r2p_swap_pixels(t: u8) -> u8 {
+    ((t & 0x2Au8) >> 1u8) | ((t & 0x15u8) << 1u8)
+}
+
+#[inline(never)]
+#[specialize(swap)]
+fn r2p_put_line(dst: u16, line: &[u8; 176], rows: &mut [u8; 132], cols: u8, swap: bool) {
+    let mut k: u8 = 0u8;
+    for c in 0u8..cols {
+        let mut b: u8 = 0u8;
+        let mut r: u8 = 0u8;
+        let mut gr: u8 = 0u8;
+        for _q in 0u8..4u8 {
+            let t: u8 = if swap { r2p_swap_pixels(line[k]) } else { line[k] };
+            b = (b << 2u8) | (t >> 4u8);
+            r = (r << 2u8) | ((t >> 2u8) & 0x03u8);
+            gr = (gr << 2u8) | (t & 0x03u8);
+            k = k +% 1u8;
+        }
+        rows[c] = b;
+        rows[c +% 44u8] = r;
+        rows[c +% 88u8] = gr;
+    }
+    gvram_put_row(0u8, dst, &rows[0u8..44u8], cols);
+    gvram_put_row(1u8, dst, &rows[44u8..88u8], cols);
+    gvram_put_row(2u8, dst, &rows[88u8..132u8], cols);
+}
+
+pub fn main() {
+    let mut line: [u8; 176] = [0u8; 176];
+    let mut rows: [u8; 132] = [0u8; 132];
+    // Include values with high bits (0xC0) set to verify swap clears them bit-exactly.
+    line[0] = 0xE7u8; // low 6 bits = 0x27 (b=10, r=01, g=11) -> swapped (b=01, r=10, g=11)
+    line[1] = 0x9Cu8; // low 6 bits = 0x1C (b=01, r=11, g=00) -> swapped (b=10, r=11, g=00)
+    line[2] = 0x72u8; // low 6 bits = 0x32 (b=11, r=00, g=10) -> swapped (b=11, r=00, g=01)
+    line[3] = 0x09u8; // low 6 bits = 0x09 (b=00, r=10, g=01) -> swapped (b=00, r=01, g=10)
+    line[4] = 0x2Au8; // swapped = 0x15 (b=01, r=01, g=01)
+    line[5] = 0x15u8; // swapped = 0x2A (b=10, r=10, g=10)
+    line[6] = 0x3Fu8; // swapped = 0x3F (b=11, r=11, g=11)
+    line[7] = 0xC0u8; // swapped = 0x00 (b=00, r=00, g=00)
+    r2p_put_line(0u16, &line, &mut rows, 2u8, true);
+    r2p_put_line(0u16, &line, &mut rows, 1u8, false);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #786");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #786");
+    assert!(
+        out.asm_listing.contains(
+            "ld a, (hl)\n    inc hl\n    rrca\n    rl e\n    rrca\n    rl e\n    rrca\n    rl d\n    rrca\n    rl d\n    rrca\n    rl c\n    rrca\n    rl c"
+        ),
+        "issue #786: swap=true copy must use 98T hl-cursor rrca/rl deinterleave:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("and 0x2A") && !out.asm_listing.contains("and 0x15"),
+        "issue #786: swap=true copy must not emit old mask/shift swap:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing
+            .contains("r2p_put_line__spec_0_bb2:\n    ld c, 0x00\n    ld a, (")
+            && !out
+                .asm_listing
+                .contains("r2p_put_line__spec_1_bb2:\n    ld c, 0x00\n    ld a, ("),
+        "issue #786: outer column loop must keep hl cursor instead of rebuilding line + k:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    // Col 0 (overwritten by swap=false): tokens 0xE7, 0x9C, 0x72, 0x09 (unmasked b = (b<<2)|(t>>4))
+    // b: 0x0E -> 0x39 -> 0xE7 -> 0x9C (wait: let's compute exact: b0=0x0E, b1=(0x38|0x09)=0x39, b2=(0xE4|0x07)=0xE7, b3=(0x9C|0x00)=0x9C)
+    assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize], 0x9C);
+    assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize], 0x72);
+    assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize], 0xC9);
+    // Col 1 (from swap=true): tokens 0x2A, 0x15, 0x3F, 0xC0 -> swapped 0x15, 0x2A, 0x3F, 0x00
+    // b = 01_10_11_00 = 0x6C, r = 01_10_11_00 = 0x6C, g = 01_10_11_00 = 0x6C
+    assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize + 1], 0x6C);
+    assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize + 1], 0x6C);
+    assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize + 1], 0x6C);
+}

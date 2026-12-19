@@ -843,51 +843,17 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
             let body_idxs: Vec<usize> = ((hdr + 1)..body_end)
                 .filter(|&k| !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_)))
                 .collect();
-            let inst_at = |pos: usize| -> Option<&LirInst> {
-                body_idxs.get(pos).and_then(|&k| match &fn_lines[k].item {
-                    LirItem::Inst(inst) => Some(inst),
-                    _ => None,
-                })
-            };
-            // Parse the 3-stage shift/mask/or deinterleave body:
-            //   Stage 0 (b): ld a, acc_b; add a,a; add a,a; ld e,a; ld a,(idx+0); [ld cache,a]; rlca*4; and 0x0F|0x03; or e; ld acc_b,a
-            //   Stage 1 (r): ld a, acc_r; add a,a; add a,a; ld e,a; (ld a,cache | ld a,(idx+0)); rrca; rra; and 0x03; or e; ld acc_r,a
-            //   Stage 2 (g): ld a, acc_g; add a,a; add a,a; ld e,a; (ld a,cache | ld a,(idx+0)); and 0x03; [ld scratch,a]; or e; ld acc_g,a
-            //   End:         inc idx
-            let mut p = 0usize;
-            let Some(&LirInst::Ld8 {
-                dst: Reg8::A,
-                src: Op8::Reg(acc_b),
-            }) = inst_at(p)
-            else {
-                i += 1;
-                continue;
-            };
-            if !matches!(
-                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
-                (
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Ld8 {
-                        dst: Reg8::E,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                )
-            ) {
-                i += 1;
-                continue;
-            }
-            p += 4;
-            let Some(&LirInst::Ld8 {
-                dst: Reg8::A,
-                src: Op8::Indexed(idx_reg, 0),
-            }) = inst_at(p)
+            // Parse the 3-stage shift/mask/or deinterleave body (either plain token or swapped
+            // token `((t & 0x2A) >> 1) | ((t & 0x15) << 1)` from #786).
+            let Some(DeinterleaveBody {
+                idx_reg,
+                acc_b,
+                acc_r,
+                acc_g,
+                b_mask,
+                scr_written,
+                swapped,
+            }) = parse_2bit_deinterleave_body(&body_idxs, &fn_lines)
             else {
                 i += 1;
                 continue;
@@ -896,207 +862,6 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                 IndexReg::IX => Reg16::IX,
                 IndexReg::IY => Reg16::IY,
             };
-            p += 1;
-            let cache_reg = if let Some(&LirInst::Ld8 {
-                dst: r,
-                src: Op8::Reg(Reg8::A),
-            }) = inst_at(p)
-            {
-                p += 1;
-                Some(r)
-            } else {
-                None
-            };
-            if !matches!(
-                (inst_at(p), inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
-                (
-                    Some(LirInst::Rlca),
-                    Some(LirInst::Rlca),
-                    Some(LirInst::Rlca),
-                    Some(LirInst::Rlca),
-                )
-            ) {
-                i += 1;
-                continue;
-            }
-            p += 4;
-            let Some(&LirInst::Alu8 {
-                op: AluOp8::And,
-                src: Op8::Imm(b_mask @ (0x03 | 0x0F)),
-            }) = inst_at(p)
-            else {
-                i += 1;
-                continue;
-            };
-            if inst_at(p + 1)
-                != Some(&LirInst::Alu8 {
-                    op: AluOp8::Or,
-                    src: Op8::Reg(Reg8::E),
-                })
-                || inst_at(p + 2)
-                    != Some(&LirInst::Ld8 {
-                        dst: acc_b,
-                        src: Op8::Reg(Reg8::A),
-                    })
-            {
-                i += 1;
-                continue;
-            }
-            p += 3;
-            // Stage 1 (r):
-            let Some(&LirInst::Ld8 {
-                dst: Reg8::A,
-                src: Op8::Reg(acc_r),
-            }) = inst_at(p)
-            else {
-                i += 1;
-                continue;
-            };
-            if !matches!(
-                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
-                (
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Ld8 {
-                        dst: Reg8::E,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                )
-            ) {
-                i += 1;
-                continue;
-            }
-            p += 4;
-            let tok_ok = |inst: Option<&LirInst>| -> bool {
-                match (inst, cache_reg) {
-                    (
-                        Some(LirInst::Ld8 {
-                            dst: Reg8::A,
-                            src: Op8::Reg(r),
-                        }),
-                        Some(cr),
-                    ) => *r == cr,
-                    (
-                        Some(LirInst::Ld8 {
-                            dst: Reg8::A,
-                            src: Op8::Indexed(ir, 0),
-                        }),
-                        None,
-                    ) => *ir == idx_reg,
-                    _ => false,
-                }
-            };
-            if !tok_ok(inst_at(p)) {
-                i += 1;
-                continue;
-            }
-            p += 1;
-            if matches!(
-                (inst_at(p), inst_at(p + 1)),
-                (Some(LirInst::Rrca), Some(LirInst::Rra | LirInst::Rrca))
-            ) {
-                p += 2;
-            } else {
-                i += 1;
-                continue;
-            }
-            if inst_at(p)
-                == Some(&LirInst::Alu8 {
-                    op: AluOp8::And,
-                    src: Op8::Imm(0x3F),
-                })
-            {
-                p += 1;
-            }
-            if !matches!(
-                (inst_at(p), inst_at(p + 1), inst_at(p + 2)),
-                (
-                    Some(LirInst::Alu8 { op: AluOp8::And, src: Op8::Imm(0x03) }),
-                    Some(LirInst::Alu8 { op: AluOp8::Or, src: Op8::Reg(Reg8::E) }),
-                    Some(LirInst::Ld8 { dst: r, src: Op8::Reg(Reg8::A) }),
-                ) if *r == acc_r
-            ) {
-                i += 1;
-                continue;
-            }
-            p += 3;
-            // Stage 2 (g):
-            let Some(&LirInst::Ld8 {
-                dst: Reg8::A,
-                src: Op8::Reg(acc_g),
-            }) = inst_at(p)
-            else {
-                i += 1;
-                continue;
-            };
-            if !matches!(
-                (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
-                (
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Alu8 {
-                        op: AluOp8::Add,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                    Some(LirInst::Ld8 {
-                        dst: Reg8::E,
-                        src: Op8::Reg(Reg8::A)
-                    }),
-                )
-            ) {
-                i += 1;
-                continue;
-            }
-            p += 4;
-            if !tok_ok(inst_at(p))
-                || inst_at(p + 1)
-                    != Some(&LirInst::Alu8 {
-                        op: AluOp8::And,
-                        src: Op8::Imm(0x03),
-                    })
-            {
-                i += 1;
-                continue;
-            }
-            p += 2;
-            // Optional dead `ld d, a` (or scratch) between `and 0x03` and `or e`.
-            let mut scr_written: Option<Reg8> = None;
-            if let Some(&LirInst::Ld8 {
-                dst: scr,
-                src: Op8::Reg(Reg8::A),
-            }) = inst_at(p)
-                && scr != Reg8::E
-                && scr != acc_b
-                && scr != acc_r
-                && scr != acc_g
-            {
-                scr_written = Some(scr);
-                p += 1;
-            }
-            if inst_at(p)
-                != Some(&LirInst::Alu8 {
-                    op: AluOp8::Or,
-                    src: Op8::Reg(Reg8::E),
-                })
-                || inst_at(p + 1)
-                    != Some(&LirInst::Ld8 {
-                        dst: acc_g,
-                        src: Op8::Reg(Reg8::A),
-                    })
-                || inst_at(p + 2) != Some(&LirInst::Inc16(idx_r16))
-                || p + 3 != body_idxs.len()
-            {
-                i += 1;
-                continue;
-            }
             if acc_b != Reg8::C || acc_r == acc_g || acc_r == Reg8::C || acc_g == Reg8::C {
                 i += 1;
                 continue;
@@ -1265,7 +1030,20 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                 src: Op8::HlInd,
             }));
             new_body.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
-            if b_mask == 0x03 {
+            if swapped {
+                // #786: Adjacent 2-bit pair swap `((t & 0x2A) >> 1) | ((t & 0x15) << 1)` puts
+                // `(g0, g1, r0, r1, b0, b1)` in LSB-first order and clears bits 7..6, so 6x
+                // `rrca` + `rl e/e/d/d/c/c` performs swap + deinterleave in 98 T/token.
+                for reg in [Reg8::E, Reg8::D, Reg8::C] {
+                    for _ in 0..2 {
+                        new_body.push(LirLine::from(LirInst::Rrca));
+                        new_body.push(LirLine::from(LirInst::Shift8 {
+                            op: ShiftOp::Rl,
+                            target: Op8::Reg(reg),
+                        }));
+                    }
+                }
+            } else if b_mask == 0x03 {
                 for _ in 0..3 {
                     new_body.push(LirLine::from(LirInst::Rlca));
                 }
@@ -1506,11 +1284,801 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                     fn_lines.remove(idx);
                 }
             }
+            keep_outer_hl_cursor_across_columns(&mut fn_lines, &tgt);
             break;
         }
         out.extend(fn_lines);
     }
     out
+}
+
+struct DeinterleaveBody {
+    idx_reg: crate::lir::IndexReg,
+    acc_b: Reg8,
+    acc_r: Reg8,
+    acc_g: Reg8,
+    b_mask: u8,
+    scr_written: Option<Reg8>,
+    swapped: bool,
+}
+
+/// Parses either a plain 3-stage 2-bit deinterleave body (#784) or an inlined pixel-swapped
+/// 3-stage 2-bit deinterleave body (`((t & 0x2A) >> 1) | ((t & 0x15) << 1)`, #786).
+fn parse_2bit_deinterleave_body(
+    body_idxs: &[usize],
+    fn_lines: &[LirLine],
+) -> Option<DeinterleaveBody> {
+    use crate::lir::{AluOp8, IndexReg, ShiftOp};
+    let inst_at = |pos: usize| -> Option<&LirInst> {
+        body_idxs.get(pos).and_then(|&k| match &fn_lines[k].item {
+            LirItem::Inst(inst) => Some(inst),
+            _ => None,
+        })
+    };
+
+    // Case 1: Swapped-token body (#786):
+    //   Prefix: ld a,(idx+0); and 0x2A; srl a; ld tok,a; ld a,(idx+0); and 0x15; add a,a; or tok; ld tok,a
+    //           (or symmetric 0x15/add a,a first, then 0x2A/srl a)
+    //   Stage0: rlca*4; and 0x0F|0x03; ld tmp,a; ld a,acc_b; add a,a; add a,a; [ld _,a]; or tmp; ld acc_b,a
+    //   Stage1: ld a,tok; rrca; rra|rrca; [and 0x3F]; and 0x03; ld tmp,a; ld a,acc_r; add a,a; add a,a; [ld _,a]; or tmp; ld acc_r,a
+    //   Stage2: ld a,tok; and 0x03; ld tmp,a; ld a,acc_g; add a,a; add a,a; [ld _,a]; or tmp; ld acc_g,a
+    //   End:    inc idx
+    if let Some(&LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Indexed(idx_reg, 0),
+    }) = inst_at(0)
+    {
+        let idx_r16 = match idx_reg {
+            IndexReg::IX => Reg16::IX,
+            IndexReg::IY => Reg16::IY,
+        };
+        let swap_ok = |p0: usize| -> Option<(Reg8, usize)> {
+            let half_a_first = matches!(
+                (inst_at(p0 + 1), inst_at(p0 + 2)),
+                (
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::And,
+                        src: Op8::Imm(0x2A)
+                    }),
+                    Some(LirInst::Shift8 {
+                        op: ShiftOp::Srl,
+                        target: Op8::Reg(Reg8::A)
+                    }),
+                )
+            );
+            let half_b_first = matches!(
+                (inst_at(p0 + 1), inst_at(p0 + 2)),
+                (
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::And,
+                        src: Op8::Imm(0x15)
+                    }),
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Reg(Reg8::A)
+                    }),
+                )
+            );
+            if !half_a_first && !half_b_first {
+                return None;
+            }
+            let &LirInst::Ld8 {
+                dst: tok_reg,
+                src: Op8::Reg(Reg8::A),
+            } = inst_at(p0 + 3)?
+            else {
+                return None;
+            };
+            if inst_at(p0 + 4)
+                != Some(&LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Indexed(idx_reg, 0),
+                })
+            {
+                return None;
+            }
+            let second_ok = if half_a_first {
+                matches!(
+                    (inst_at(p0 + 5), inst_at(p0 + 6)),
+                    (
+                        Some(LirInst::Alu8 {
+                            op: AluOp8::And,
+                            src: Op8::Imm(0x15)
+                        }),
+                        Some(LirInst::Alu8 {
+                            op: AluOp8::Add,
+                            src: Op8::Reg(Reg8::A)
+                        }),
+                    )
+                )
+            } else {
+                matches!(
+                    (inst_at(p0 + 5), inst_at(p0 + 6)),
+                    (
+                        Some(LirInst::Alu8 {
+                            op: AluOp8::And,
+                            src: Op8::Imm(0x2A)
+                        }),
+                        Some(LirInst::Shift8 {
+                            op: ShiftOp::Srl,
+                            target: Op8::Reg(Reg8::A)
+                        }),
+                    )
+                )
+            };
+            if !second_ok
+                || inst_at(p0 + 7)
+                    != Some(&LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(tok_reg),
+                    })
+                || inst_at(p0 + 8)
+                    != Some(&LirInst::Ld8 {
+                        dst: tok_reg,
+                        src: Op8::Reg(Reg8::A),
+                    })
+            {
+                return None;
+            }
+            Some((tok_reg, p0 + 9))
+        };
+        if let Some((tok_reg, mut p)) = swap_ok(0) {
+            let parse_acc_merge = |pos: usize| -> Option<(Reg8, Reg8, usize)> {
+                let &LirInst::Ld8 {
+                    dst: tmp,
+                    src: Op8::Reg(Reg8::A),
+                } = inst_at(pos)?
+                else {
+                    return None;
+                };
+                let &LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(acc),
+                } = inst_at(pos + 1)?
+                else {
+                    return None;
+                };
+                if !matches!(
+                    (inst_at(pos + 2), inst_at(pos + 3)),
+                    (
+                        Some(LirInst::Alu8 {
+                            op: AluOp8::Add,
+                            src: Op8::Reg(Reg8::A)
+                        }),
+                        Some(LirInst::Alu8 {
+                            op: AluOp8::Add,
+                            src: Op8::Reg(Reg8::A)
+                        }),
+                    )
+                ) {
+                    return None;
+                }
+                let mut q = pos + 4;
+                let mut or_reg = tmp;
+                if let Some(&LirInst::Ld8 {
+                    dst: shifted,
+                    src: Op8::Reg(Reg8::A),
+                }) = inst_at(q)
+                {
+                    q += 1;
+                    if inst_at(q)
+                        == Some(&LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(tmp),
+                        })
+                    {
+                        q += 1;
+                        if inst_at(q)
+                            == Some(&LirInst::Ld8 {
+                                dst: tmp,
+                                src: Op8::Reg(Reg8::A),
+                            })
+                        {
+                            q += 1;
+                        }
+                        or_reg = shifted;
+                    }
+                }
+                if inst_at(q)
+                    != Some(&LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(or_reg),
+                    })
+                    || inst_at(q + 1)
+                        != Some(&LirInst::Ld8 {
+                            dst: acc,
+                            src: Op8::Reg(Reg8::A),
+                        })
+                {
+                    return None;
+                }
+                Some((acc, tmp, q + 2))
+            };
+            // Stage 0 (b):
+            if matches!(
+                (inst_at(p), inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+                (
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                    Some(LirInst::Rlca),
+                )
+            ) && matches!(
+                inst_at(p + 4),
+                Some(LirInst::Alu8 {
+                    op: AluOp8::And,
+                    src: Op8::Imm(0x03 | 0x0F),
+                })
+            ) {
+                p += 5;
+                if let Some((acc_b, tmp_b, p1)) = parse_acc_merge(p) {
+                    p = p1;
+                    // Stage 1 (r):
+                    if inst_at(p)
+                        == Some(&LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(tok_reg),
+                        })
+                        && matches!(
+                            (inst_at(p + 1), inst_at(p + 2)),
+                            (Some(LirInst::Rrca), Some(LirInst::Rra | LirInst::Rrca))
+                        )
+                    {
+                        p += 3;
+                        if inst_at(p)
+                            == Some(&LirInst::Alu8 {
+                                op: AluOp8::And,
+                                src: Op8::Imm(0x3F),
+                            })
+                        {
+                            p += 1;
+                        }
+                        if inst_at(p)
+                            == Some(&LirInst::Alu8 {
+                                op: AluOp8::And,
+                                src: Op8::Imm(0x03),
+                            })
+                            && let Some((acc_r, _, p2)) = parse_acc_merge(p + 1)
+                        {
+                            p = p2;
+                            // Stage 2 (g):
+                            if inst_at(p)
+                                == Some(&LirInst::Ld8 {
+                                    dst: Reg8::A,
+                                    src: Op8::Reg(tok_reg),
+                                })
+                                && inst_at(p + 1)
+                                    == Some(&LirInst::Alu8 {
+                                        op: AluOp8::And,
+                                        src: Op8::Imm(0x03),
+                                    })
+                                && let Some((acc_g, _, p3)) = parse_acc_merge(p + 2)
+                                && inst_at(p3) == Some(&LirInst::Inc16(idx_r16))
+                                && p3 + 1 == body_idxs.len()
+                            {
+                                return Some(DeinterleaveBody {
+                                    idx_reg,
+                                    acc_b,
+                                    acc_r,
+                                    acc_g,
+                                    b_mask: 0x03,
+                                    scr_written: Some(tmp_b),
+                                    swapped: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: Plain-token body (#784):
+    let mut p = 0usize;
+    let &LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Reg(acc_b),
+    } = inst_at(p)?
+    else {
+        return None;
+    };
+    if !matches!(
+        (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+        (
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A)
+            }),
+        )
+    ) {
+        return None;
+    }
+    p += 4;
+    let &LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Indexed(idx_reg, 0),
+    } = inst_at(p)?
+    else {
+        return None;
+    };
+    let idx_r16 = match idx_reg {
+        IndexReg::IX => Reg16::IX,
+        IndexReg::IY => Reg16::IY,
+    };
+    p += 1;
+    let cache_reg = if let Some(&LirInst::Ld8 {
+        dst: r,
+        src: Op8::Reg(Reg8::A),
+    }) = inst_at(p)
+    {
+        p += 1;
+        Some(r)
+    } else {
+        None
+    };
+    if !matches!(
+        (inst_at(p), inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+        (
+            Some(LirInst::Rlca),
+            Some(LirInst::Rlca),
+            Some(LirInst::Rlca),
+            Some(LirInst::Rlca),
+        )
+    ) {
+        return None;
+    }
+    p += 4;
+    let &LirInst::Alu8 {
+        op: AluOp8::And,
+        src: Op8::Imm(b_mask @ (0x03 | 0x0F)),
+    } = inst_at(p)?
+    else {
+        return None;
+    };
+    if inst_at(p + 1)
+        != Some(&LirInst::Alu8 {
+            op: AluOp8::Or,
+            src: Op8::Reg(Reg8::E),
+        })
+        || inst_at(p + 2)
+            != Some(&LirInst::Ld8 {
+                dst: acc_b,
+                src: Op8::Reg(Reg8::A),
+            })
+    {
+        return None;
+    }
+    p += 3;
+    // Stage 1 (r):
+    let &LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Reg(acc_r),
+    } = inst_at(p)?
+    else {
+        return None;
+    };
+    if !matches!(
+        (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+        (
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A)
+            }),
+        )
+    ) {
+        return None;
+    }
+    p += 4;
+    let tok_ok = |inst: Option<&LirInst>| -> bool {
+        match (inst, cache_reg) {
+            (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r),
+                }),
+                Some(cr),
+            ) => *r == cr,
+            (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Indexed(ir, 0),
+                }),
+                None,
+            ) => *ir == idx_reg,
+            _ => false,
+        }
+    };
+    if !tok_ok(inst_at(p)) {
+        return None;
+    }
+    p += 1;
+    if matches!(
+        (inst_at(p), inst_at(p + 1)),
+        (Some(LirInst::Rrca), Some(LirInst::Rra | LirInst::Rrca))
+    ) {
+        p += 2;
+    } else {
+        return None;
+    }
+    if inst_at(p)
+        == Some(&LirInst::Alu8 {
+            op: AluOp8::And,
+            src: Op8::Imm(0x3F),
+        })
+    {
+        p += 1;
+    }
+    if !matches!(
+        (inst_at(p), inst_at(p + 1), inst_at(p + 2)),
+        (
+            Some(LirInst::Alu8 { op: AluOp8::And, src: Op8::Imm(0x03) }),
+            Some(LirInst::Alu8 { op: AluOp8::Or, src: Op8::Reg(Reg8::E) }),
+            Some(LirInst::Ld8 { dst: r, src: Op8::Reg(Reg8::A) }),
+        ) if *r == acc_r
+    ) {
+        return None;
+    }
+    p += 3;
+    // Stage 2 (g):
+    let &LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Reg(acc_g),
+    } = inst_at(p)?
+    else {
+        return None;
+    };
+    if !matches!(
+        (inst_at(p + 1), inst_at(p + 2), inst_at(p + 3)),
+        (
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A)
+            }),
+        )
+    ) {
+        return None;
+    }
+    p += 4;
+    if !tok_ok(inst_at(p))
+        || inst_at(p + 1)
+            != Some(&LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(0x03),
+            })
+    {
+        return None;
+    }
+    p += 2;
+    let mut scr_written: Option<Reg8> = None;
+    if let Some(&LirInst::Ld8 {
+        dst: scr,
+        src: Op8::Reg(Reg8::A),
+    }) = inst_at(p)
+        && scr != Reg8::E
+        && scr != acc_b
+        && scr != acc_r
+        && scr != acc_g
+    {
+        scr_written = Some(scr);
+        p += 1;
+    }
+    if inst_at(p)
+        != Some(&LirInst::Alu8 {
+            op: AluOp8::Or,
+            src: Op8::Reg(Reg8::E),
+        })
+        || inst_at(p + 1)
+            != Some(&LirInst::Ld8 {
+                dst: acc_g,
+                src: Op8::Reg(Reg8::A),
+            })
+        || inst_at(p + 2) != Some(&LirInst::Inc16(idx_r16))
+        || p + 3 != body_idxs.len()
+    {
+        return None;
+    }
+    Some(DeinterleaveBody {
+        idx_reg,
+        acc_b,
+        acc_r,
+        acc_g,
+        b_mask,
+        scr_written,
+        swapped: false,
+    })
+}
+
+/// Eliminates per-column `k` reload + `hl = line + k` rebuild around a carry-rotated `hl`-cursor
+/// inner loop (#786): initializes `hl = *line_ptr` once before the outer loop, lets `hl` carry
+/// directly from column `c` to `c + 1`, and decrements the outer countdown slot directly via `A`.
+fn keep_outer_hl_cursor_across_columns(fn_lines: &mut Vec<LirLine>, inner_lbl: &str) {
+    use crate::lir::AluOp8;
+    let Some(inner_hdr) = fn_lines
+        .iter()
+        .position(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == inner_lbl))
+    else {
+        return;
+    };
+    let Some(inner_be) = fn_lines.iter().position(|l| {
+        matches!(
+            &l.item,
+            LirItem::Inst(
+                LirInst::Djnz(t)
+                    | LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target: t,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target: t,
+                    }
+            ) if t == inner_lbl
+        )
+    }) else {
+        return;
+    };
+    // Find `ld b, N` right before `inner_hdr`.
+    let Some(ld_b_idx) = (inner_hdr.saturating_sub(6)..inner_hdr).rev().find(|&k| {
+        matches!(
+            fn_lines[k].item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Imm(_),
+            })
+        )
+    }) else {
+        return;
+    };
+    let LirItem::Inst(LirInst::Ld8 {
+        src: Op8::Imm(inner_count),
+        ..
+    }) = fn_lines[ld_b_idx].item
+    else {
+        return;
+    };
+    // Match `ld a, (K); ld l, a; ld h, 0; ex de, hl; ld hl, (LINE_PTR); add hl, de` right before `ld_b_idx`.
+    if ld_b_idx < 6 {
+        return;
+    }
+    let rb0 = ld_b_idx - 6;
+    let LirItem::Inst(LirInst::LdMem8 {
+        dst: Reg8::A,
+        addr: k_sym,
+    }) = fn_lines[rb0].item.clone()
+    else {
+        return;
+    };
+    let SymExpr::SymOffset(ref k_base, k_off) = k_sym else {
+        return;
+    };
+    let cnt_sym = SymExpr::SymOffset(k_base.clone(), k_off.wrapping_add(1));
+    if fn_lines[rb0 + 1].item
+        != LirItem::Inst(LirInst::Ld8 {
+            dst: Reg8::L,
+            src: Op8::Reg(Reg8::A),
+        })
+        || fn_lines[rb0 + 2].item
+            != LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Imm(0),
+            })
+        || fn_lines[rb0 + 3].item != LirItem::Inst(LirInst::ExDeHl)
+        || fn_lines[rb0 + 5].item
+            != LirItem::Inst(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::DE,
+            })
+    {
+        return;
+    }
+    let LirItem::Inst(LirInst::Ld16Mem {
+        dst: Reg16::HL,
+        addr: line_sym,
+    }) = fn_lines[rb0 + 4].item.clone()
+    else {
+        return;
+    };
+    // Find enclosing outer header label right before `rb0`.
+    let Some(outer_hdr) = fn_lines[..rb0]
+        .iter()
+        .rposition(|l| matches!(l.item, LirItem::Label(_)))
+    else {
+        return;
+    };
+    let LirItem::Label(outer_lbl) = fn_lines[outer_hdr].item.clone() else {
+        return;
+    };
+    // Find `xor a; ld (K), a` before `outer_hdr`.
+    let Some(init_st) = (0..outer_hdr).rev().find(|&k| {
+        fn_lines[k].item
+            == LirItem::Inst(LirInst::StMem8 {
+                addr: k_sym.clone(),
+                src: Reg8::A,
+            })
+    }) else {
+        return;
+    };
+    if init_st == 0
+        || fn_lines[init_st - 1].item
+            != LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            })
+    {
+        return;
+    }
+    // Find `ld a, (K); add a, inner_count; ld (K), a; ld hl, K` right after `inner_be`,
+    // followed later by `inc hl; dec (hl); jr/jp nz, outer_lbl`.
+    let st0 = inner_be + 1;
+    if st0 + 4 >= fn_lines.len()
+        || fn_lines[st0].item
+            != LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: k_sym.clone(),
+            })
+        || fn_lines[st0 + 1].item
+            != LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Imm(inner_count),
+            })
+        || fn_lines[st0 + 2].item
+            != LirItem::Inst(LirInst::StMem8 {
+                addr: k_sym.clone(),
+                src: Reg8::A,
+            })
+        || fn_lines[st0 + 3].item
+            != LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: k_sym.clone(),
+            })
+    {
+        return;
+    }
+    let Some(outer_be) = ((st0 + 4)..(st0 + 14).min(fn_lines.len())).find(|&k| {
+        matches!(
+            &fn_lines[k].item,
+            LirItem::Inst(
+                LirInst::Jr {
+                    cond: Some(Cond::NZ),
+                    target: t,
+                } | LirInst::Jp {
+                    cond: Some(Cond::NZ),
+                    target: t,
+                }
+            ) if t == &outer_lbl
+        )
+    }) else {
+        return;
+    };
+    if outer_be < st0 + 6
+        || fn_lines[outer_be - 2].item != LirItem::Inst(LirInst::Inc16(Reg16::HL))
+        || fn_lines[outer_be - 1].item != LirItem::Inst(LirInst::Dec8(Op8::HlInd))
+    {
+        return;
+    }
+    // Ensure `K` has no other references in `fn_lines` (exact 5: init_st, rb0, st0, st0+2, st0+3).
+    let k_refs = fn_lines
+        .iter()
+        .filter(|l| match &l.item {
+            LirItem::Inst(
+                LirInst::LdMem8 { addr, .. }
+                | LirInst::StMem8 { addr, .. }
+                | LirInst::Ld16Imm { val: addr, .. },
+            ) => addr == &k_sym,
+            _ => false,
+        })
+        .count();
+    if k_refs != 5 {
+        return;
+    }
+    // Ensure `HL` is not clobbered between `outer_hdr` and `rb0`, between `rb0 + 6` and `inner_hdr`,
+    // or between `st0 + 4` and `outer_be - 2`, and `LINE_PTR` is not written inside the outer loop.
+    let writes_hl = |k: usize| -> bool {
+        matches!(
+            &fn_lines[k].item,
+            LirItem::Inst(ki) if ki.effects().writes.intersects(RegSet::r16(Reg16::HL))
+        )
+    };
+    if ((outer_hdr + 1)..rb0).any(writes_hl)
+        || ((rb0 + 6)..inner_hdr).any(writes_hl)
+        || ((st0 + 4)..(outer_be - 2)).any(writes_hl)
+    {
+        return;
+    }
+    if ((outer_hdr + 1)..=outer_be).any(|k| {
+        matches!(
+            &fn_lines[k].item,
+            LirItem::Inst(LirInst::St16Mem { addr, .. } | LirInst::StMem8 { addr, .. })
+                if addr == &line_sym
+        )
+    }) {
+        return;
+    }
+    // Apply rewrite (from highest index to lowest so indices stay valid):
+    // 1. Replace `inc hl; dec (hl)` with `ld a, (K+1); dec a; ld (K+1), a`.
+    fn_lines.splice(
+        (outer_be - 2)..outer_be,
+        [
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: cnt_sym.clone(),
+            }),
+            LirLine::from(LirInst::Dec8(Op8::Reg(Reg8::A))),
+            LirLine::from(LirInst::StMem8 {
+                addr: cnt_sym,
+                src: Reg8::A,
+            }),
+        ],
+    );
+    // 2. Remove `ld a,(K); add a,N; ld (K),a; ld hl,K`.
+    fn_lines.drain(st0..(st0 + 4));
+    // 3. Remove `ld a,(K); ld l,a; ld h,0; ex de,hl; ld hl,(LINE_PTR); add hl,de`.
+    fn_lines.drain(rb0..(rb0 + 6));
+    // 4. Insert `ld hl, (LINE_PTR)` right before `outer_hdr`.
+    fn_lines.insert(
+        outer_hdr,
+        LirLine::from(LirInst::Ld16Mem {
+            dst: Reg16::HL,
+            addr: line_sym,
+        }),
+    );
+    // 5. Remove `ld (K), a` (and `xor a` if next instruction overwrites `A` without reading `A`/flags).
+    fn_lines.remove(init_st);
+    if init_st > 0
+        && init_st < fn_lines.len()
+        && matches!(
+            fn_lines[init_st].item,
+            LirItem::Inst(
+                LirInst::Ld8 {
+                    dst: Reg8::H | Reg8::L,
+                    ..
+                } | LirInst::LdMem8 { dst: Reg8::A, .. }
+            )
+        )
+    {
+        // Only drop `xor a` if `A` is dead at `init_st` (overwritten before read in straight-line block).
+        let a_dead = fn_lines[init_st..].iter().find_map(|l| match &l.item {
+            LirItem::Inst(ki) => {
+                let eff = ki.effects();
+                if eff.reads.intersects(RegSet::r8(Reg8::A)) {
+                    Some(false)
+                } else if eff.writes.intersects(RegSet::r8(Reg8::A)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            LirItem::Label(_) => Some(false),
+            _ => None,
+        }) == Some(true);
+        if a_dead {
+            fn_lines.remove(init_st - 1);
+        }
+    }
 }
 
 #[cfg(test)]
