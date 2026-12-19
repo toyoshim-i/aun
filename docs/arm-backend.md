@@ -24,7 +24,8 @@ Spaces can declare their architectural role explicitly via `space Name : <role> 
 
 - **Explicit & Automatic Placement**: Functions annotated with `#[space(SramCode)]` (or `#[space(XipFlash)]`) are placed explicitly in that code space. When an `sram_code` space is declared, `#[hot]` functions and `#[interrupt]` handlers also default to `VMA` in `SramCode` (zero-wait-state SRAM execution) and `LMA` in XIP Flash, while cold code executes directly in place from XIP Flash.
 - **Startup Copy & `.bss` Zero-Fill**: `__aun_start` copies the SRAM-resident code section from Flash (`LMA`) to `SramCode` (`VMA`), executes `dsb` / `isb`, zero-fills `.bss`, copies `.data` initializers, and loads `r9` with the `state_frame` base before entering `main` (or `#[entry]`).
-- **Automatic Short vs. Cross-Space Calls**: Calls within the same code space emit PC-relative `bl`; calls crossing between XIP Flash and `SramCode` automatically emit a veneer sequence (`movw r12; movt r12; orr r12, r12, #1; blx r12`).
+- **Automatic Short vs. Cross-Space Calls**: Calls within the same code space emit PC-relative `bl`; calls crossing between XIP Flash and `SramCode` automatically emit a veneer sequence (`movw r12; movt r12; orr r12, r12, #1; blx r12`). To avoid both XIP wait states and veneer overhead on hot paths, keep hot callees in `SramCode` alongside their callers.
+- **Dual-Core SRAM Bank Placement (RP2350)**: On dual-core targets, place Core 0 and Core 1 hot data, LUTs, and scratch buffers in separate SRAM banks (for example, dedicated SRAM banks or `ScratchX` vs. `ScratchY`) to avoid bus-matrix contention wait states.
 
 ## 3. RP2350 Boot, Vector Table, and Interrupts
 
