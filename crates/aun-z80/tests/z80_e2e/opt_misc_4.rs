@@ -1429,3 +1429,88 @@ pub fn main() {
     assert_eq!(read_i16("OVL_MUL"), 0x0180);
     assert_eq!(read_u16("OVL_WRAP"), 0x0200 + 0x00C0 + 1);
 }
+
+#[test]
+fn issue804_range_test_fusion_for_struct_fields_and_inlined_helper() {
+    let src = r#"
+type Vel = fixed<i16, 9>;
+struct Ball { active: bool, x: q8_8, vx: Vel, vy: Vel }
+
+static mut BALL: Ball = Ball {
+    active: true,
+    x: q8_8::from_raw(0i16),
+    vx: Vel::from_raw(0i16),
+    vy: Vel::from_raw(0i16),
+};
+static mut OUT: [u8; 8] = [0u8; 8];
+
+#[inline(never)]
+fn field_range(b: &Ball) -> u8 {
+    if b.vx >= -0.169921875 && b.vx <= 0.169921875 { 1u8 } else { 0u8 }
+}
+
+#[inline]
+fn in_v(v: Vel, lo: Vel, hi: Vel) -> bool {
+    v >= lo && v <= hi
+}
+
+#[inline(never)]
+fn one_helper(b: &Ball) -> u8 {
+    if in_v(b.vx, -0.169921875, 0.169921875) { 1u8 } else { 0u8 }
+}
+
+#[inline(never)]
+fn chained_fields(b: &Ball) -> u8 {
+    if b.vx >= -0.169921875 && b.vx <= 0.169921875 && b.vy >= -0.169921875 && b.vy <= 0.169921875 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn main() {
+    // 0.169921875 * 512 = 87 (0x0057); -0.169921875 * 512 = -87 (0xFFA9)
+    BALL.vx = Vel::from_raw(-88i16);
+    OUT[0] = field_range(&BALL);
+    OUT[1] = one_helper(&BALL);
+
+    BALL.vx = Vel::from_raw(-87i16);
+    OUT[2] = field_range(&BALL);
+    OUT[3] = one_helper(&BALL);
+
+    BALL.vx = Vel::from_raw(87i16);
+    BALL.vy = Vel::from_raw(-87i16);
+    OUT[4] = field_range(&BALL);
+    OUT[5] = chained_fields(&BALL);
+
+    BALL.vy = Vel::from_raw(88i16);
+    OUT[6] = chained_fields(&BALL);
+
+    BALL.vx = Vel::from_raw(88i16);
+    OUT[7] = one_helper(&BALL);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #804");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #804");
+    assert!(
+        !out.asm_listing.contains("__aun_cmp_s16"),
+        "issue #804: struct field and inlined-helper range tests must fuse without `__aun_cmp_s16`:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    assert_eq!(&cpu.ram[out_addr..out_addr + 8], &[0, 0, 1, 1, 1, 1, 0, 0]);
+}

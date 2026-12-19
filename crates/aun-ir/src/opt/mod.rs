@@ -8,6 +8,7 @@ mod global_remat;
 mod memory;
 mod narrow_pack;
 mod program_dce;
+mod range_fusion;
 mod simplify;
 mod sink;
 mod sroa;
@@ -20,6 +21,7 @@ pub use bcd::*;
 use memory::*;
 pub use narrow_pack::*;
 pub use program_dce::*;
+use range_fusion::fuse_two_sided_16bit_range_tests;
 pub use simplify::*;
 
 use crate::*;
