@@ -166,6 +166,8 @@ fn reset_stage() {
   - `[T; N]`: element-wise default repeated `N` times.
   - `struct` / `#[bits]`: each field uses its declared `= const_expr` initializer if present, otherwise its field type's default.
   - `Pool<T, N>` / `Queue<T, N>`: empty (all-zero) storage.
+- **Struct literal field init shorthand**:
+  - `S { a, b: 0u8 }` / `S { a }` is shorthand for `S { a: a, b: 0u8 }` / `S { a: a }`, binding the field from a same-named variable in scope. It composes with both rest forms (e.g. `S { a, .. }` and `S { a, b: 0u8, ..base }`).
 - **Struct literal rest forms**:
   - `S { f1: v1, .. }` / `S { .. }`: initializes all omitted fields using declared field defaults or type defaults. For mostly-zero structs assigned directly to a place (such as `STATE = StageState { hp: 5u8, .. };`), the compiler emits a single bulk zero-fill followed by stores only for non-zero fields.
   - `S { f1: v1, ..base }`: copies all omitted fields from `base` (of type `S`). Scalar override expressions are evaluated before writing the destination, so self-updates such as `s = Pair { a: s.b, b: s.a, ..s };` are safe.

@@ -488,7 +488,10 @@ impl Parser {
             && self.check(&TokenKind::LBrace)
             && (matches!(self.peek_at(1), TokenKind::RBrace | TokenKind::DotDot)
                 || (matches!(self.peek_at(1), TokenKind::Ident(_))
-                    && matches!(self.peek_at(2), TokenKind::Colon)))
+                    && matches!(
+                        self.peek_at(2),
+                        TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace
+                    )))
     }
 
     fn parse_struct_lit(&mut self, name: String, start_span: Span) -> Option<Expr> {
@@ -506,9 +509,15 @@ impl Parser {
                 }
                 break;
             }
-            let (fname, _) = self.expect_ident("expected field name")?;
-            self.expect(&TokenKind::Colon, "expected `:`")?;
-            let val = self.parse_expr(0)?;
+            let (fname, fspan) = self.expect_ident("expected field name")?;
+            let val = if self.eat(&TokenKind::Colon) {
+                self.parse_expr(0)?
+            } else {
+                Expr {
+                    kind: ExprKind::Ident(fname.clone()),
+                    span: fspan,
+                }
+            };
             fields.push((fname, val));
             if !self.eat(&TokenKind::Comma) {
                 break;

@@ -423,3 +423,30 @@ fn issue739_if_and_match_arms_coerce_array_refs_to_expected_slice() {
         "expected readable type formatting in error, got: {msg}"
     );
 }
+
+#[test]
+fn issue788_struct_literal_field_init_shorthand() {
+    let src = r#"
+        struct S { a: u8, b: u8 }
+        struct One { x: u8 }
+        struct Stream { trk: u8, sec: u8, sec_rem: u8, chunk_rem: u8 }
+
+        static mut G: S = S { a: 0u8, b: 0u8 };
+        static mut S_FDD: Stream = Stream { trk: 0u8, sec: 0u8, sec_rem: 0u8, chunk_rem: 0u8 };
+
+        pub fn set(a: u8, flag: bool) -> u8 {
+            G = S { a, b: 0u8 };
+            let x: u8 = a +% 1u8;
+            let o: One = One { x };
+            let s2: S = S { a, .. };
+            let trk: u8 = 1u8;
+            let sec: u8 = 2u8;
+            let sec_rem: u8 = 3u8;
+            S_FDD = Stream { trk, sec, sec_rem, chunk_rem: 0u8, ..S_FDD };
+            if flag { o.x } else { s2.a +% S_FDD.sec }
+        }
+    "#;
+    let p = crate::compile_str(0, src)
+        .expect("issue #788: struct literal field init shorthand must parse and typecheck");
+    aun_ir::verify::verify_program(&p).expect("issue #788 IR must verify");
+}
