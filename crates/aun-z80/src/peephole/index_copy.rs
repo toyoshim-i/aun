@@ -1933,6 +1933,149 @@ pub(super) fn propagate_dead_8bit_copy_chain(lines: &[LirLine]) -> (LineBuffer, 
     (out, changed)
 }
 
+/// #798: Folds `ld d, b; ld e, c; [safe]; sbc/add/adc hl, de` -> `[safe]; sbc/add/adc hl, bc`
+/// when `DE` is dead immediately after the `HL` arithmetic instruction (-2 B, -8 T per site).
+pub(super) fn fold_bc_to_de_hl_arith(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let de_set = RegSet::r16(Reg16::DE);
+    let bc_set = RegSet::r16(Reg16::BC);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    let next_inst = |end: usize, mut p: usize| -> Option<usize> {
+        while p < end {
+            match &kinds[p] {
+                RuleKind::EmptyOrComment => {
+                    if lines[p].is_barrier() {
+                        return None;
+                    }
+                    p += 1;
+                }
+                RuleKind::Inst { .. } => return Some(p),
+                RuleKind::Label(_) | RuleKind::Directive => return None,
+            }
+        }
+        None
+    };
+
+    for (start, end) in fn_spans {
+        let unsafe_fn = (start..end).any(|k| {
+            matches!(
+                lines[k].annotations.region,
+                Some(LirRegion::AsmBegin | LirRegion::VolatileBegin)
+            ) || matches!(&kinds[k], RuleKind::Inst { inst, .. }
+                if matches!(inst.effects().flow, ControlFlow::Unknown | ControlFlow::Indirect { .. }))
+        });
+        if unsafe_fn {
+            for l in &lines[start..end] {
+                out.push(l.clone());
+            }
+            continue;
+        }
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + idx);
+            }
+        }
+        let mut drop_idx: HashSet<usize> = HashSet::new();
+        let mut rewrite_idx: HashMap<usize, LirInst> = HashMap::new();
+
+        for i in start..end {
+            if drop_idx.contains(&i) {
+                continue;
+            }
+            let Some(i1) = next_inst(end, i + 1) else {
+                continue;
+            };
+            if drop_idx.contains(&i1) {
+                continue;
+            }
+            let is_bc_to_de = matches!(
+                (&lines[i].item, &lines[i1].item),
+                (
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: crate::lir::Op8::Reg(Reg8::B)
+                    }),
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: crate::lir::Op8::Reg(Reg8::C)
+                    })
+                ) | (
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: crate::lir::Op8::Reg(Reg8::C)
+                    }),
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: crate::lir::Op8::Reg(Reg8::B)
+                    })
+                )
+            );
+            if !is_bc_to_de {
+                continue;
+            }
+            let mut cur = i1 + 1;
+            for _ in 0..4 {
+                let Some(k) = next_inst(end, cur) else {
+                    break;
+                };
+                if rewrite_idx.contains_key(&k) {
+                    break;
+                }
+                let LirItem::Inst(ref inst) = lines[k].item else {
+                    break;
+                };
+                let replacement = match inst {
+                    LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    } => Some(LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::BC,
+                    }),
+                    LirInst::SbcHl { src: Reg16::DE } => Some(LirInst::SbcHl { src: Reg16::BC }),
+                    LirInst::AdcHl { src: Reg16::DE } => Some(LirInst::AdcHl { src: Reg16::BC }),
+                    _ => None,
+                };
+                if let Some(repl) = replacement {
+                    if is_dead_at(lines, &kinds, end, &label_pos, k + 1, de_set, FlagSet::NONE) {
+                        drop_idx.insert(i);
+                        drop_idx.insert(i1);
+                        rewrite_idx.insert(k, repl);
+                        changed = true;
+                    }
+                    break;
+                }
+                let eff = inst.effects();
+                if eff.unknown
+                    || eff.flow != ControlFlow::Next
+                    || eff.reads.intersects(de_set)
+                    || eff.writes.intersects(de_set | bc_set)
+                {
+                    break;
+                }
+                cur = k + 1;
+            }
+        }
+        for (k, line) in lines.iter().enumerate().take(end).skip(start) {
+            if drop_idx.contains(&k) {
+                continue;
+            }
+            if let Some(repl) = rewrite_idx.remove(&k) {
+                let mut nl = LirLine::from(repl);
+                nl.annotations = line.annotations.clone();
+                out.push(nl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2077,6 +2220,39 @@ f_clobber:
         assert!(
             got.contains("ld hl, (__aun_ram + 758)"),
             "call must invalidate live IX tracking:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue798_folds_bc_to_de_hl_sbc_and_add_when_de_dead() {
+        let src = "\
+f_sbc:
+    ld hl, 0x0400
+    ld d, b
+    ld e, c
+    or a
+    sbc hl, de
+    ret ; @live=h,l
+f_live_de:
+    ld hl, 0x0400
+    ld d, b
+    ld e, c
+    add hl, de
+    ex de, hl
+    ret ; @live=h,l";
+        let lines =
+            LirLine::parse_legacy_lines(&src.lines().map(ToString::to_string).collect::<Vec<_>>());
+        let (out, changed) = fold_bc_to_de_hl_arith(&lines);
+        assert!(changed);
+        let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let (f1, f2) = text.split_once("f_live_de:").expect("both functions");
+        assert!(
+            f1.contains("sbc hl, bc") && !f1.contains("ld d, b") && !f1.contains("ld e, c"),
+            "issue #798: dead DE copy before sbc hl, de must fold to sbc hl, bc:\n{f1}"
+        );
+        assert!(
+            f2.contains("ld d, b") && f2.contains("add hl, de"),
+            "issue #798: live DE after add hl, de must NOT fold:\n{f2}"
         );
     }
 }

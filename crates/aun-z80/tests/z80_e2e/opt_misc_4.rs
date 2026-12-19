@@ -1086,3 +1086,101 @@ pub fn main() {
         .collect();
     assert_eq!(got, vec![384, 1, 256, -256, 128]);
 }
+
+#[test]
+fn issue796_fixed_point_two_sided_range_test_fuses() {
+    let src = r#"
+static mut YQ: q8_8 = 0.0;
+static mut OUT: [u8; 4] = [0u8; 4];
+
+#[inline(never)]
+fn in_fixed_range() -> u8 {
+    if YQ >= 83.984375 && YQ <= 98.4375 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn main() {
+    YQ = q8_8::from_raw(21499i16); OUT[0] = in_fixed_range();
+    YQ = q8_8::from_raw(21500i16); OUT[1] = in_fixed_range();
+    YQ = q8_8::from_raw(25200i16); OUT[2] = in_fixed_range();
+    YQ = q8_8::from_raw(25201i16); OUT[3] = in_fixed_range();
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #796");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #796");
+    assert!(
+        !out.asm_listing.contains("__aun_cmp_s16") && !out.asm_listing.contains("jp pe,"),
+        "issue #796: fixed-point two-sided range test must fuse (no signed overflow cmp):\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    assert_eq!(&cpu.ram[out_addr..out_addr + 4], &[0, 1, 1, 0]);
+}
+
+#[test]
+fn issue797_single_fixed_mul_wrapper_bypasses_jp_thunk() {
+    let src = r#"
+#[fixed_rounding(trunc)]
+fn qmul(a: q8_8, b: q8_8) -> q8_8 {
+    a *% b
+}
+
+static mut X: q8_8 = 1.5;
+static mut Y: q8_8 = 2.0;
+static mut Z: q8_8 = 0.0;
+
+pub fn main() {
+    Z = qmul(X, Y);
+    Z = qmul(Z, X) +% qmul(Y, Y);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #797");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #797");
+    assert!(
+        !out.asm_listing.contains("call qmul") && !out.asm_listing.contains("\nqmul:"),
+        "issue #797: private single-jp fixed-mul wrapper `qmul` must be bypassed and dropped:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("call __aun_mulfix_s16_trunc"),
+        "issue #797: callers must call __aun_mulfix_s16_trunc directly:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let z_addr = out.symbols["Z"] as usize;
+    // Z = 1.5 * 2.0 = 3.0; Z = 3.0 * 1.5 + 2.0 * 2.0 = 4.5 + 4.0 = 8.5 (2176 raw)
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[z_addr], cpu.ram[z_addr + 1]]),
+        2176
+    );
+}

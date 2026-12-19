@@ -91,6 +91,8 @@ pub(crate) struct RematProgramInfo {
     pub fn_writes: HashMap<String, FnWriteSummary>,
     /// Per-function `IX` pointer target ranges and shifted-callee sets keyed by Z80 label name.
     pub fn_ix_bases: HashMap<String, FnIxBaseInfo>,
+    /// Public / exported function Z80 symbol names (never delete their definitions as dead thunks).
+    pub pub_fn_syms: HashSet<String>,
 }
 
 impl RematProgramInfo {
@@ -358,6 +360,12 @@ impl ProgramAnalysis {
         let mut direct_calls: Vec<Vec<(usize, Vec<Option<RematPtrBase>>)>> = vec![Vec::new(); n];
 
         for (i, f) in program.functions.iter().enumerate() {
+            if f.is_pub || f.export_name.is_some() {
+                info.pub_fn_syms.insert(z80_sym(&f.name));
+                if let Some(ref exp) = f.export_name {
+                    info.pub_fn_syms.insert(exp.clone());
+                }
+            }
             if let Some(ise) = &self.fns[i].ix_static_elem
                 && let Some(g) = program.globals.get(ise.global as usize)
                 && g.in_rom

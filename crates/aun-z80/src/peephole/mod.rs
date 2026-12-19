@@ -447,10 +447,189 @@ fn optimize_lines(
             opt
         },
     );
+    bypass_single_jp_thunks(
+        &mut out,
+        fn_private_ranges,
+        remat_info.map(|ri| &ri.pub_fn_syms),
+    );
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
     out
+}
+
+/// #797: Bypasses single-instruction tail-jump thunks (`fn_lbl: jp target`, e.g. fixed-point
+/// multiply wrappers `qmul: jp __aun_mulfix_s16_trunc`) by rewriting direct `call`/`jp` sites to
+/// `target` and removing unreferenced non-public thunks (-3 B per thunk, -10 T per call).
+fn bypass_single_jp_thunks(
+    lines: &mut Vec<LirLine>,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    pub_fn_syms: Option<&HashSet<String>>,
+) {
+    use crate::lir::LirInst;
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let spans = index_copy::collect_fn_spans(lines, &kinds);
+    let mut raw_thunks: HashMap<String, (String, usize, usize)> = HashMap::new();
+    for &(s, e) in &spans {
+        let LirItem::Label(ref name) = lines[s].item else {
+            continue;
+        };
+        if !fn_private_ranges.contains_key(name)
+            || name == "main"
+            || name == "__aun_start"
+            || name.starts_with("__aun_")
+            || name.contains("_disp_")
+        {
+            continue;
+        }
+        let mut jp_target: Option<String> = None;
+        let mut ok = true;
+        for line in lines.iter().take(e).skip(s + 1) {
+            if line.inline_asm || line.is_barrier() {
+                ok = false;
+                break;
+            }
+            match &line.item {
+                LirItem::Blank | LirItem::Comment(_) => {}
+                LirItem::Inst(LirInst::Jp {
+                    cond: None,
+                    target: tgt,
+                }) if jp_target.is_none() && tgt != name => {
+                    jp_target = Some(tgt.clone());
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && let Some(tgt) = jp_target {
+            raw_thunks.insert(name.clone(), (tgt, s, e));
+        }
+    }
+    if raw_thunks.is_empty() {
+        return;
+    }
+
+    // Never bypass a thunk that is referenced outside plain `call`/`jp` (e.g. SMC patchable
+    // dispatch sites `ld (M_disp_step + 1), hl`, `.dw` tables, `ld hl, sym`, or inline asm).
+    let mut non_call_jp_refs: HashSet<String> = HashSet::new();
+    for line in lines.iter() {
+        let is_plain_call_or_jp = !line.inline_asm
+            && matches!(
+                &line.item,
+                LirItem::Inst(LirInst::Call { .. } | LirInst::Jp { .. }) | LirItem::Label(_)
+            );
+        if is_plain_call_or_jp {
+            continue;
+        }
+        let text: &str = line;
+        let code = text.split(';').next().unwrap_or(text);
+        for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if raw_thunks.contains_key(tok) {
+                non_call_jp_refs.insert(tok.to_string());
+            }
+        }
+    }
+    raw_thunks.retain(|name, _| !non_call_jp_refs.contains(name));
+    if raw_thunks.is_empty() {
+        return;
+    }
+
+    // Resolve transitive thunk chains (`a -> b -> c` => `a -> c`) with cycle guard.
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    for name in raw_thunks.keys() {
+        let mut cur = name.as_str();
+        let mut seen: HashSet<&str> = HashSet::from([cur]);
+        while let Some((next, _, _)) = raw_thunks.get(cur) {
+            if !seen.insert(next.as_str()) {
+                break;
+            }
+            cur = next.as_str();
+        }
+        if cur != name.as_str() {
+            resolved.insert(name.clone(), cur.to_string());
+        }
+    }
+    if resolved.is_empty() {
+        return;
+    }
+
+    let mut thunk_line = vec![false; lines.len()];
+    for (name, &(_, s, e)) in &raw_thunks {
+        if resolved.contains_key(name) {
+            for f in &mut thunk_line[s..e] {
+                *f = true;
+            }
+        }
+    }
+
+    // Rewrite `call <thunk>` and `jp <thunk>` outside the thunks themselves.
+    let mut rewrote = false;
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if thunk_line[idx] || line.inline_asm {
+            continue;
+        }
+        let new_inst = match &line.item {
+            LirItem::Inst(LirInst::Call { cond, target }) => {
+                resolved.get(target.as_str()).map(|new_tgt| LirInst::Call {
+                    cond: *cond,
+                    target: new_tgt.clone(),
+                })
+            }
+            LirItem::Inst(LirInst::Jp { cond, target }) => {
+                resolved.get(target.as_str()).map(|new_tgt| LirInst::Jp {
+                    cond: *cond,
+                    target: new_tgt.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(inst) = new_inst {
+            let mut nl = LirLine::from(inst);
+            nl.annotations = line.annotations.clone();
+            *line = nl;
+            rewrote = true;
+        }
+    }
+    if !rewrote {
+        return;
+    }
+
+    // Determine which thunk symbols are still referenced (data, jr, ld r16, .globl, raw, pub).
+    let mut referenced: HashSet<String> = HashSet::new();
+    if let Some(pubs) = pub_fn_syms {
+        referenced.extend(pubs.iter().cloned());
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        if thunk_line[idx] {
+            continue;
+        }
+        let text: &str = line;
+        let code = text.split(';').next().unwrap_or(text);
+        for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if resolved.contains_key(tok) {
+                referenced.insert(tok.to_string());
+            }
+        }
+    }
+
+    let mut drop_line = vec![false; lines.len()];
+    for (name, &(_, s, e)) in &raw_thunks {
+        if resolved.contains_key(name) && !referenced.contains(name) {
+            for f in &mut drop_line[s..e] {
+                *f = true;
+            }
+        }
+    }
+    if drop_line.iter().any(|&d| d) {
+        let mut keep_idx = 0usize;
+        lines.retain(|_| {
+            let keep = !drop_line[keep_idx];
+            keep_idx += 1;
+            keep
+        });
+    }
 }
 
 fn optimize_chunk_intra(
@@ -657,6 +836,7 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
     lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
+    let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     lines.into_vec()
 }
 
