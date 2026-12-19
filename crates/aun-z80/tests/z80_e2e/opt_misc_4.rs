@@ -1184,3 +1184,134 @@ pub fn main() {
         2176
     );
 }
+
+#[test]
+fn issue799_iy_16bit_field_loads_directly_into_de_without_push_pop_hl() {
+    let src = r#"
+struct E { c: q8_8, s: q8_8 }
+const LUT: [E; 2] = [E { c: 1.0, s: 0.5 }, E { c: 0.25, s: 2.0 }];
+struct Ball { x: q8_8, y: q8_8 }
+
+#[fixed_rounding(trunc)]
+fn qmul(a: q8_8, b: q8_8) -> q8_8 { a *% b }
+
+#[inline(never)]
+fn proj(b: &mut Ball, i: u8, px: q8_8) -> q8_8 {
+    let e: &E = &LUT[i & 1u8];
+    qmul(b.x -% px, e.c) +% qmul(b.y -% 3.0, e.s)
+}
+
+static mut B: Ball = Ball { x: 1.0, y: 2.0 };
+static mut R: q8_8 = 0.0;
+static mut I: u8 = 0u8;
+static mut P: q8_8 = 0.5;
+
+pub fn main() {
+    R = proj(&mut B, I, P);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #799");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #799");
+    let proj_asm = out
+        .asm_listing
+        .split("\nmain:")
+        .next()
+        .unwrap_or(&out.asm_listing);
+    assert!(
+        proj_asm.contains("ld e, (iy + 0)\n    ld d, (iy + 1)")
+            && proj_asm.contains("ld e, (iy + 2)\n    ld d, (iy + 3)"),
+        "issue #799: 16-bit IY fields must load directly into DE without push hl / ex de, hl / pop hl:\n{proj_asm}"
+    );
+    assert!(
+        !proj_asm.contains("ld l, (iy +") && !proj_asm.contains("ld h, (iy +"),
+        "issue #799: must not bounce IY field through HL + push/pop hl:\n{proj_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let r_addr = out.symbols["R"] as usize;
+    // (1.0 - 0.5) * 1.0 + (2.0 - 3.0) * 0.5 = 0.5 - 0.5 = 0.0
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[r_addr], cpu.ram[r_addr + 1]]),
+        0
+    );
+}
+
+#[test]
+fn issue801_u8_abs_diff_lowers_to_sub_jr_nc_neg() {
+    let src = r#"
+static mut OUT: [u8; 5] = [0u8; 5];
+
+#[inline(never)]
+fn abs_diff_ret(a: u8, b: u8) -> u8 {
+    if a >= b { a -% b } else { b -% a }
+}
+
+#[inline(never)]
+fn abs_diff_mid(a: u8, b: u8, k: u8) -> u8 {
+    let d: u8 = if a < b { b -% a } else { a -% b };
+    d +% k
+}
+
+pub fn main() {
+    OUT[0] = abs_diff_ret(10u8, 3u8);
+    OUT[1] = abs_diff_ret(3u8, 10u8);
+    OUT[2] = abs_diff_ret(0u8, 255u8);
+    OUT[3] = abs_diff_ret(128u8, 128u8);
+    OUT[4] = abs_diff_mid(5u8, 20u8, 1u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #801");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #801");
+    let ret_asm = out
+        .asm_listing
+        .split("\nabs_diff_ret:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nabs_diff_mid:\n")
+        .next()
+        .unwrap();
+    assert!(
+        ret_asm.contains("sub e\n    ret nc\n    neg\n    ret"),
+        "issue #801: out-of-line abs_diff_ret must lower to 4-byte `sub e; ret nc; neg; ret`:\n{ret_asm}"
+    );
+    let mid_asm = out
+        .asm_listing
+        .split("\nabs_diff_mid:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        mid_asm.contains("neg") && !mid_asm.contains("cp "),
+        "issue #801: in-body abs_diff must lower to `sub; jr nc; neg` without `cp`:\n{mid_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    assert_eq!(&cpu.ram[out_addr..out_addr + 5], &[7, 7, 255, 0, 16]);
+}

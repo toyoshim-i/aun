@@ -1,6 +1,6 @@
 use super::super::runtime::emit_port_write_op;
 use super::super::{EmitCtx, HlBase, fmt_uchiguri_mem};
-use super::clamp::detect_clamp16_to_u8;
+use super::clamp::{detect_abs_diff_u8, detect_clamp16_to_u8};
 use super::prepass::*;
 use crate::lir::builder as b;
 use crate::lir::{Reg8, Reg16};
@@ -162,6 +162,35 @@ impl<'a> EmitCtx<'a> {
                 .flat_map(|p| p.skip_blocks.iter().copied())
                 .collect();
             bb_order.retain(|&idx| !clamp_skip_bbs.contains(&func.blocks[idx].id));
+        }
+        let mut abs_diff_forbidden = clamp_forbidden.clone();
+        for (head_id, p) in &clamp16_plans {
+            abs_diff_forbidden.insert(*head_id);
+            abs_diff_forbidden.extend(p.skip_blocks.iter().copied());
+        }
+        let mut abs_diff_plans = detect_abs_diff_u8(func, fa, &bb_preds, &abs_diff_forbidden);
+        abs_diff_plans.retain(|&head_id, plan| {
+            let head_loop = scan_block_to_loop.get(&head_id).copied();
+            if plan
+                .skip_blocks
+                .iter()
+                .any(|sb| scan_block_to_loop.get(sb).copied() != head_loop)
+            {
+                return false;
+            }
+            if let super::clamp::Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
+                && scan_block_to_loop.get(&join_bb).copied() != head_loop
+            {
+                return false;
+            }
+            true
+        });
+        if !abs_diff_plans.is_empty() {
+            let ad_skip_bbs: HashSet<BlockId> = abs_diff_plans
+                .values()
+                .flat_map(|p| p.skip_blocks.iter().copied())
+                .collect();
+            bb_order.retain(|&idx| !ad_skip_bbs.contains(&func.blocks[idx].id));
         }
         // Find the last block in `bb_order` (after clamp block absorption) belonging to each scan
         // loop's `cold_region` so `__scan_reenter` is emitted right after it (#624).
@@ -360,7 +389,11 @@ impl<'a> EmitCtx<'a> {
 
             // Detect fused Compare + Branch at the end of the basic block!
             let clamp16_plan = clamp16_plans.get(&bb.id);
-            let fused_cmp_branch = if clamp16_plan.is_some() || countdown_branch.is_some() {
+            let abs_diff_plan = abs_diff_plans.get(&bb.id);
+            let fused_cmp_branch = if clamp16_plan.is_some()
+                || abs_diff_plan.is_some()
+                || countdown_branch.is_some()
+            {
                 None
             } else if let Terminator::Branch {
                 cond,
@@ -422,6 +455,7 @@ impl<'a> EmitCtx<'a> {
                 if self.fused_skip_insts.contains(&(bb_idx, inst_idx))
                     || scan_skip_ii == Some(inst_idx)
                     || clamp16_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
+                    || abs_diff_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
                 {
                     continue;
                 }
@@ -430,6 +464,36 @@ impl<'a> EmitCtx<'a> {
 
             if let Some(plan) = clamp16_plan {
                 self.emit_clamp16_to_u8(
+                    plan,
+                    fname,
+                    next_bb_id,
+                    fn_clobber_mask,
+                    save_iy,
+                    in_inner_ix_region,
+                );
+                bb_exit_hl_ptr.insert(bb.id, None);
+                if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
+                    let sl = &scan_loops[si];
+                    if scan_reenter_referenced.contains(&si) {
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!(
+                                "__scan_reenter_{}_{}",
+                                fname, sl.header_id
+                            )))
+                            .unwrap();
+                    }
+                    emit_scan_load_hl_and_de(self.asm, layout.ram_base, sl);
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, sl.latch_id))
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
+            if let Some(plan) = abs_diff_plan {
+                self.emit_abs_diff_u8(
                     plan,
                     fname,
                     next_bb_id,
