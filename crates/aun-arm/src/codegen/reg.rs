@@ -2404,6 +2404,7 @@ pub(super) fn run_post_layout_arm_osr(
     let globals = prog.globals.clone();
     for f in &mut prog.functions {
         aun_ir::loop_opt::reduce_loop_index_addrs_with_config(f, &globals, true, 4, 3, true);
+        aun_ir::schedule::hoist_butterfly_pairs(f);
     }
     true
 }

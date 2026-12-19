@@ -110,17 +110,17 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
                         used.then_some(j)
                     })
                     .collect();
-                let [first] = uses.as_slice() else {
+                let Some(&first) = uses.first() else {
                     continue;
                 };
-                if *first <= i + 2 || *first > i + 64 {
+                if uses.len() > 2 || first <= i + 2 || first > i + 96 {
                     continue;
                 }
                 // SSA operands are immutable; the wrapping operation cannot trap or
                 // access memory, so it can move across side effects within this block.
                 let mut best_score = pressure(&bb.insts, &live_out);
                 let mut best = i;
-                for j in i + 1..*first {
+                for j in i + 1..first {
                     let mut candidate = bb.insts.clone();
                     let inst = candidate.remove(i);
                     candidate.insert(j, inst);
@@ -141,6 +141,362 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
             }
         }
     }
+}
+
+/// Pairs disjoint non-volatile `StorePtr`s to distinct constant offsets of the same base pointer
+/// whose pure producer chains consume the same `(u, v)` butterfly pair (`u + v` and `u - v`),
+/// moving the second store's chain immediately after the first when doing so reduces peak register
+/// pressure (#782).
+fn pair_butterfly_stores(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BaseKey {
+        Val(ValueId),
+        Local(u32),
+        Global(u32),
+    }
+
+    fn resolve_base_off(
+        addr: ValueId,
+        defs: &HashMap<ValueId, usize>,
+        insts: &[IrInst],
+    ) -> ((BaseKey, Option<ValueId>), u32) {
+        let mut cur = addr;
+        let mut total_off = 0u32;
+        let mut idx_var: Option<ValueId> = None;
+        for _ in 0..4 {
+            let Some(&idx) = defs.get(&cur) else { break };
+            match &insts[idx] {
+                IrInst::FieldAddr {
+                    base, byte_offset, ..
+                } => {
+                    total_off = total_off.saturating_add(u32::from(*byte_offset));
+                    cur = *base;
+                }
+                IrInst::IndexAddr {
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } if idx_var.is_none() => {
+                    if let Some(&ii) = defs.get(index)
+                        && let IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            lhs,
+                            rhs,
+                            ..
+                        } = &insts[ii]
+                    {
+                        if let Some(&ci) = defs.get(rhs)
+                            && let IrInst::ConstInt { val, .. } = &insts[ci]
+                            && *val >= 0
+                        {
+                            total_off =
+                                total_off.saturating_add((*val as u32) * u32::from(*elem_size));
+                            idx_var = Some(*lhs);
+                            cur = *base;
+                            continue;
+                        }
+                        if let Some(&ci) = defs.get(lhs)
+                            && let IrInst::ConstInt { val, .. } = &insts[ci]
+                            && *val >= 0
+                        {
+                            total_off =
+                                total_off.saturating_add((*val as u32) * u32::from(*elem_size));
+                            idx_var = Some(*rhs);
+                            cur = *base;
+                            continue;
+                        }
+                    }
+                    idx_var = Some(*index);
+                    cur = *base;
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    return ((BaseKey::Local(*slot), idx_var), total_off);
+                }
+                IrInst::AddrGlobal { global, .. } => {
+                    return ((BaseKey::Global(*global), idx_var), total_off);
+                }
+                _ => break,
+            }
+        }
+        ((BaseKey::Val(cur), idx_var), total_off)
+    }
+
+    fn is_pure_butterfly_node(inst: &IrInst) -> bool {
+        matches!(
+            inst,
+            IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. }
+                | IrInst::Cast { .. }
+                | IrInst::FixedInt { .. }
+                | IrInst::Select { .. }
+                | IrInst::UnOp {
+                    mode: ArithMode::Wrapping | ArithMode::Saturating,
+                    ..
+                }
+                | IrInst::BinOp {
+                    op: IrBinOp::Add
+                        | IrBinOp::Sub
+                        | IrBinOp::Mul
+                        | IrBinOp::Shl
+                        | IrBinOp::Shr
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor,
+                    mode: ArithMode::Wrapping | ArithMode::Saturating,
+                    ..
+                }
+                | IrInst::BinOp {
+                    op: IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                }
+                | IrInst::BinOp {
+                    op: IrBinOp::Mul,
+                    ty: IrType::Fixed { .. },
+                    ..
+                }
+        )
+    }
+
+    fn find_butterfly_root(
+        val: ValueId,
+        defs: &HashMap<ValueId, usize>,
+        use_cnt: &HashMap<ValueId, usize>,
+        insts: &[IrInst],
+        depth: usize,
+    ) -> Option<(ValueId, ValueId, bool)> {
+        if depth > 12 {
+            return None;
+        }
+        let &idx = defs.get(&val)?;
+        match &insts[idx] {
+            IrInst::BinOp {
+                op: IrBinOp::Add | IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                lhs,
+                rhs,
+                ..
+            } => {
+                // Only match if both operands are non-constants (or check deeper if one is a const).
+                let l_const = defs
+                    .get(lhs)
+                    .is_some_and(|&i| matches!(insts[i], IrInst::ConstInt { .. }));
+                let r_const = defs
+                    .get(rhs)
+                    .is_some_and(|&i| matches!(insts[i], IrInst::ConstInt { .. }));
+                if !l_const && !r_const {
+                    // Check if a child is itself a butterfly root (e.g. `mul(u+v, C) + x`):
+                    if let Some(sub) = find_butterfly_root(*lhs, defs, use_cnt, insts, depth + 1) {
+                        return Some(sub);
+                    }
+                    if let Some(sub) = find_butterfly_root(*rhs, defs, use_cnt, insts, depth + 1) {
+                        return Some(sub);
+                    }
+                    if use_cnt.get(&val).copied().unwrap_or(0) != 1 {
+                        return None;
+                    }
+                    let (a, b) = if *lhs <= *rhs {
+                        (*lhs, *rhs)
+                    } else {
+                        (*rhs, *lhs)
+                    };
+                    let is_add = matches!(
+                        insts[idx],
+                        IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            ..
+                        }
+                    );
+                    return Some((a, b, is_add));
+                }
+                if !l_const {
+                    return find_butterfly_root(*lhs, defs, use_cnt, insts, depth + 1);
+                }
+                if !r_const {
+                    return find_butterfly_root(*rhs, defs, use_cnt, insts, depth + 1);
+                }
+                None
+            }
+            IrInst::BinOp {
+                mode: ArithMode::Wrapping | ArithMode::Saturating,
+                lhs,
+                rhs,
+                ..
+            }
+            | IrInst::BinOp {
+                op: IrBinOp::Mul,
+                ty: IrType::Fixed { .. },
+                lhs,
+                rhs,
+                ..
+            } => find_butterfly_root(*lhs, defs, use_cnt, insts, depth + 1)
+                .or_else(|| find_butterfly_root(*rhs, defs, use_cnt, insts, depth + 1)),
+            IrInst::Select {
+                true_val,
+                false_val,
+                ..
+            } => find_butterfly_root(*true_val, defs, use_cnt, insts, depth + 1)
+                .or_else(|| find_butterfly_root(*false_val, defs, use_cnt, insts, depth + 1)),
+            IrInst::Cast { val, .. } | IrInst::FixedInt { val, .. } | IrInst::UnOp { val, .. } => {
+                find_butterfly_root(*val, defs, use_cnt, insts, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    let orig_score = pressure(insts, live_out);
+    let mut work = insts.clone();
+    let mut any_moved = false;
+    for _ in 0..8 {
+        let mut defs: HashMap<ValueId, usize> = HashMap::new();
+        let mut use_cnt: HashMap<ValueId, usize> = HashMap::new();
+        for (i, inst) in work.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                defs.insert(d, i);
+            }
+            inst.for_each_use(|v| *use_cnt.entry(v).or_default() += 1);
+        }
+        type StoreEntry = (
+            usize,
+            (BaseKey, Option<ValueId>),
+            u32,
+            u32,
+            ValueId,
+            ValueId,
+            bool,
+        );
+        let mut stores: Vec<StoreEntry> = Vec::new();
+        for (i, inst) in work.iter().enumerate() {
+            if let IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: false,
+            } = inst
+            {
+                let sz = match ty {
+                    IrType::Int(it) => u32::from(it.byte_size()),
+                    IrType::Fixed { base, .. } => u32::from(base.byte_size()),
+                    _ => continue,
+                };
+                if let Some((u, v, is_add)) = find_butterfly_root(*val, &defs, &use_cnt, &work, 0) {
+                    let (base, off) = resolve_base_off(*addr, &defs, &work);
+                    stores.push((i, base, off, sz, u, v, is_add));
+                }
+            }
+        }
+        let mut moved = false;
+        for si in 0..stores.len() {
+            let (ia, base_a, off_a, sz_a, ua, va, add_a) = stores[si];
+            let Some(&(ib, base_b, off_b, sz_b, _, _, _)) = stores[si + 1..].iter().find(|s| {
+                s.1 == base_a
+                    && s.4 == ua
+                    && s.5 == va
+                    && s.6 != add_a
+                    && s.0 > ia + 1
+                    && (s.2 + s.3 <= off_a || off_a + sz_a <= s.2)
+            }) else {
+                continue;
+            };
+            // Skip if `ib` is already immediately after `ia` (no other StorePtr between them).
+            if !work[ia + 1..ib]
+                .iter()
+                .any(|m| matches!(m, IrInst::StorePtr { .. }))
+            {
+                continue;
+            }
+            // Ensure no conflicting memory ops or side effects between `ia + 1` and `ib`.
+            let mut safe = true;
+            for mid in &work[ia + 1..ib] {
+                match mid {
+                    IrInst::StorePtr {
+                        addr,
+                        ty,
+                        volatile: false,
+                        ..
+                    } => {
+                        let sz = match ty {
+                            IrType::Int(it) => u32::from(it.byte_size()),
+                            IrType::Fixed { base, .. } => u32::from(base.byte_size()),
+                            _ => {
+                                safe = false;
+                                break;
+                            }
+                        };
+                        let (mb, mo) = resolve_base_off(*addr, &defs, &work);
+                        if mb != base_b || !(mo + sz <= off_b || off_b + sz_b <= mo) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    inst if is_pure_butterfly_node(inst) => {}
+                    _ => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe {
+                continue;
+            }
+            // Collect `ib` and its pure producer chain defined in `ia + 1..ib`.
+            let mut move_set: HashSet<usize> = HashSet::new();
+            let mut stack = vec![ib];
+            let mut chain_ok = true;
+            while let Some(idx) = stack.pop() {
+                if !move_set.insert(idx) {
+                    continue;
+                }
+                if idx != ib && !is_pure_butterfly_node(&work[idx]) {
+                    chain_ok = false;
+                    break;
+                }
+                work[idx].for_each_use(|u| {
+                    if let Some(&di) = defs.get(&u)
+                        && di > ia
+                        && di < ib
+                    {
+                        stack.push(di);
+                    }
+                });
+            }
+            if !chain_ok {
+                continue;
+            }
+            let mut move_indices: Vec<usize> = move_set.into_iter().collect();
+            move_indices.sort_unstable();
+            // Build candidate with `move_indices` placed immediately after `ia`.
+            let mut candidate = Vec::with_capacity(work.len());
+            candidate.extend(work[..=ia].iter().cloned());
+            for &mi in &move_indices {
+                candidate.push(work[mi].clone());
+            }
+            for (k, inst) in work.iter().enumerate().skip(ia + 1) {
+                if move_indices.binary_search(&k).is_err() {
+                    candidate.push(inst.clone());
+                }
+            }
+            work = candidate;
+            any_moved = true;
+            moved = true;
+            break;
+        }
+        if !moved {
+            break;
+        }
+    }
+    if any_moved && pressure(&work, live_out) < orig_score {
+        *insts = work;
+        return true;
+    }
+    false
 }
 
 /// Folds single-use `select(x < 0, q -% 1, q)` (and reversed-operand variants) into
@@ -398,7 +754,7 @@ fn sink_products(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>, extended:
 /// Multi-stage butterflies (e.g. 8-point Hadamard in `rv_mix`) collapse `(h0,h1)->(t0,t1)`,
 /// `(h2,h3)->(t2,t3)`, `(t0..t3)->(u0..u3)` before `h4..h7` are loaded, slashing peak pressure.
 /// Commits only when the full hoist strictly improves `(peak, area)`.
-pub(crate) fn hoist_butterfly_pairs(func: &mut IrFunction) {
+pub fn hoist_butterfly_pairs(func: &mut IrFunction) {
     let mut use_blocks: HashMap<ValueId, HashSet<usize>> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
         for inst in &bb.insts {
@@ -420,6 +776,118 @@ pub(crate) fn hoist_butterfly_pairs(func: &mut IrFunction) {
             live_out.insert(v);
         }
         hoist_butterfly_pairs_for_pressure(&mut bb.insts, &live_out);
+        if pair_butterfly_stores(&mut bb.insts, &live_out) {
+            sink_loads_to_first_use(&mut bb.insts, &live_out);
+            hoist_butterfly_pairs_for_pressure(&mut bb.insts, &live_out);
+        }
+    }
+}
+
+/// Sinks non-volatile `LoadPtr` instructions past pure instructions and other non-volatile
+/// `LoadPtr`s (never across stores, calls, or volatile ops) to just before their first use
+/// when doing so strictly reduces `(peak, area)` register pressure (#782).
+fn sink_loads_to_first_use(insts: &mut Vec<IrInst>, live_out: &HashSet<ValueId>) {
+    if insts.len() < 8 {
+        return;
+    }
+    let mut cur_score = pressure(insts, live_out);
+    if cur_score.0 <= 7 {
+        return;
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for i in (0..insts.len()).rev() {
+            let IrInst::LoadPtr {
+                dst,
+                volatile: false,
+                ..
+            } = &insts[i]
+            else {
+                continue;
+            };
+            let dst = *dst;
+            if live_out.contains(&dst) {
+                continue;
+            }
+            // Find the furthest safe position before the first use of `dst` and before any
+            // side-effecting instruction (store, call, volatile op, assert, etc.).
+            let mut limit = i;
+            for (j, inst) in insts.iter().enumerate().skip(i + 1) {
+                let mut uses_dst = false;
+                inst.for_each_use(|v| uses_dst |= v == dst);
+                if uses_dst {
+                    limit = j;
+                    break;
+                }
+                let can_pass = matches!(
+                    inst,
+                    IrInst::ConstInt { .. }
+                        | IrInst::ConstBool { .. }
+                        | IrInst::AddrGlobal { .. }
+                        | IrInst::LoadLocal { .. }
+                        | IrInst::FieldAddr { .. }
+                        | IrInst::IndexAddr { .. }
+                        | IrInst::LoadPtr {
+                            volatile: false,
+                            ..
+                        }
+                        | IrInst::Cast { .. }
+                        | IrInst::FixedInt { .. }
+                        | IrInst::Select { .. }
+                        | IrInst::UnOp {
+                            mode: ArithMode::Wrapping | ArithMode::Saturating,
+                            ..
+                        }
+                        | IrInst::BinOp {
+                            op: IrBinOp::Add
+                                | IrBinOp::Sub
+                                | IrBinOp::Mul
+                                | IrBinOp::Shl
+                                | IrBinOp::Shr
+                                | IrBinOp::BitAnd
+                                | IrBinOp::BitOr
+                                | IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping | ArithMode::Saturating,
+                            ..
+                        }
+                        | IrInst::BinOp {
+                            op: IrBinOp::Eq
+                                | IrBinOp::Ne
+                                | IrBinOp::Lt
+                                | IrBinOp::Le
+                                | IrBinOp::Gt
+                                | IrBinOp::Ge,
+                            ..
+                        }
+                        | IrInst::BinOp {
+                            op: IrBinOp::Mul,
+                            ty: IrType::Fixed { .. },
+                            ..
+                        }
+                );
+                if !can_pass {
+                    limit = j;
+                    break;
+                }
+            }
+            if limit <= i + 2 {
+                continue;
+            }
+            let target = limit - 1;
+            let mut cand = insts.clone();
+            let inst = cand.remove(i);
+            cand.insert(target, inst);
+            let score = pressure(&cand, live_out);
+            if score < cur_score {
+                *insts = cand;
+                cur_score = score;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 }
 

@@ -1579,3 +1579,153 @@ fn arm_e2e_issue781_mix_ramp_4bus_uses_r12_and_r1() {
         "issue #781: 4-bus render_voice_mix_ramp VM mismatch"
     );
 }
+
+#[test]
+fn arm_e2e_issue782_rv_mix_hadamard8_minimal_spills() {
+    let src = r#"
+        target rp2350 : arm(cortex_m33) {
+            space Flash @ 0x10000000..0x10040000;
+            space Sram  @ 0x20000000..0x20040000;
+            stack MainStack @ 0x2003F000..0x20040000;
+        }
+
+        type Q15 = fixed<i32, 15>;
+
+        static mut RV_H: [i32; 128] @ 0x20010000;
+        static mut RV_IN: [i32; 16] @ 0x20020000;
+        volatile static mut RES782: u32 @ 0x20020100;
+
+        #[inline(always)]
+        fn mul_shr15_i32(a: i32, b: i32) -> i32 {
+            (Q15::from_raw(a) * Q15::from_raw(b)).raw()
+        }
+
+        #[inline(always)]
+        fn sat16(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[inline(never)]
+        fn rv_mix() {
+            for k in 0u32..16u32 {
+                let x: i32 = RV_IN[k];
+                let a0: i32 = RV_H[k];
+                let a1: i32 = RV_H[k +% 16u32];
+                let a2: i32 = RV_H[k +% 32u32];
+                let a3: i32 = RV_H[k +% 48u32];
+                let a4: i32 = RV_H[k +% 64u32];
+                let a5: i32 = RV_H[k +% 80u32];
+                let a6: i32 = RV_H[k +% 96u32];
+                let a7: i32 = RV_H[k +% 112u32];
+
+                let b0: i32 = a0 +% a1;
+                let b1: i32 = a0 -% a1;
+                let b2: i32 = a2 +% a3;
+                let b3: i32 = a2 -% a3;
+                let b4: i32 = a4 +% a5;
+                let b5: i32 = a4 -% a5;
+                let b6: i32 = a6 +% a7;
+                let b7: i32 = a6 -% a7;
+
+                let u0: i32 = b0 +% b2;
+                let u1: i32 = b1 +% b3;
+                let u2: i32 = b0 -% b2;
+                let u3: i32 = b1 -% b3;
+                let u4: i32 = b4 +% b6;
+                let u5: i32 = b5 +% b7;
+                let u6: i32 = b4 -% b6;
+                let u7: i32 = b5 -% b7;
+
+                RV_H[k] = sat16(mul_shr15_i32(u0 +% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 16u32] = sat16(mul_shr15_i32(u1 +% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 32u32] = sat16(mul_shr15_i32(u2 +% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 48u32] = sat16(mul_shr15_i32(u3 +% u7, 11585i32) +% x) as i32;
+                RV_H[k +% 64u32] = sat16(mul_shr15_i32(u0 -% u4, 11585i32) +% x) as i32;
+                RV_H[k +% 80u32] = sat16(mul_shr15_i32(u1 -% u5, 11585i32) +% x) as i32;
+                RV_H[k +% 96u32] = sat16(mul_shr15_i32(u2 -% u6, 11585i32) +% x) as i32;
+                RV_H[k +% 112u32] = sat16(mul_shr15_i32(u3 -% u7, 11585i32) +% x) as i32;
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..16u32 {
+                RV_IN[i] = ((i as i32) +% 1i32) *% 77i32;
+                for j in 0u32..8u32 {
+                    RV_H[j *% 16u32 +% i] = ((i +% j *% 3u32) as i32) *% 130i32 -% 900i32;
+                }
+            }
+            rv_mix();
+            let mut sum: u32 = 0u32;
+            for i in 0u32..128u32 {
+                sum = sum +% (RV_H[i] as u32);
+            }
+            RES782 = sum;
+            loop {}
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #782");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #782");
+    let rv_asm = out
+        .asm_listing
+        .split("// fn rv_mix ")
+        .nth(1)
+        .expect("rv_mix")
+        .split("// fn ")
+        .next()
+        .unwrap();
+    let rv_r9_ops = rv_asm.matches("[r9, #").count();
+    assert!(
+        rv_r9_ops <= 12,
+        "issue #782: rv_mix must have <= 12 [r9] ops (down from 20), got {rv_r9_ops}:\n{rv_asm}"
+    );
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(400_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    let mul15 = |v: i32| -> i32 { (((v as i64) * 11585i64) >> 15) as i32 };
+    let sat16 = |v: i32| -> i32 { v.clamp(-32768, 32767) };
+    let mut rv_in = [0i32; 16];
+    let mut rv_h = [0i32; 128];
+    for i in 0..16usize {
+        rv_in[i] = ((i as i32) + 1) * 77;
+        for j in 0..8usize {
+            rv_h[j * 16 + i] = ((i + j * 3) as i32) * 130 - 900;
+        }
+    }
+    for k in 0..16usize {
+        let x = rv_in[k];
+        let a = [
+            rv_h[k],
+            rv_h[k + 16],
+            rv_h[k + 32],
+            rv_h[k + 48],
+            rv_h[k + 64],
+            rv_h[k + 80],
+            rv_h[k + 96],
+            rv_h[k + 112],
+        ];
+        let (b0, b1) = (a[0].wrapping_add(a[1]), a[0].wrapping_sub(a[1]));
+        let (b2, b3) = (a[2].wrapping_add(a[3]), a[2].wrapping_sub(a[3]));
+        let (b4, b5) = (a[4].wrapping_add(a[5]), a[4].wrapping_sub(a[5]));
+        let (b6, b7) = (a[6].wrapping_add(a[7]), a[6].wrapping_sub(a[7]));
+        let (u0, u2) = (b0.wrapping_add(b2), b0.wrapping_sub(b2));
+        let (u1, u3) = (b1.wrapping_add(b3), b1.wrapping_sub(b3));
+        let (u4, u6) = (b4.wrapping_add(b6), b4.wrapping_sub(b6));
+        let (u5, u7) = (b5.wrapping_add(b7), b5.wrapping_sub(b7));
+        rv_h[k] = sat16(mul15(u0.wrapping_add(u4)).wrapping_add(x));
+        rv_h[k + 16] = sat16(mul15(u1.wrapping_add(u5)).wrapping_add(x));
+        rv_h[k + 32] = sat16(mul15(u2.wrapping_add(u6)).wrapping_add(x));
+        rv_h[k + 48] = sat16(mul15(u3.wrapping_add(u7)).wrapping_add(x));
+        rv_h[k + 64] = sat16(mul15(u0.wrapping_sub(u4)).wrapping_add(x));
+        rv_h[k + 80] = sat16(mul15(u1.wrapping_sub(u5)).wrapping_add(x));
+        rv_h[k + 96] = sat16(mul15(u2.wrapping_sub(u6)).wrapping_add(x));
+        rv_h[k + 112] = sat16(mul15(u3.wrapping_sub(u7)).wrapping_add(x));
+    }
+    let exp_rv: u32 = rv_h.iter().fold(0u32, |acc, &v| acc.wrapping_add(v as u32));
+    assert_eq!(
+        vm.read32(0x2002_0100),
+        exp_rv,
+        "issue #782: rv_mix VM mismatch"
+    );
+}
