@@ -915,7 +915,9 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             IrInst::AddrLocal { dst, slot } => {
-                if self.fa.iy_param_slot == Some(*slot) {
+                if self.fa.iy_param_slot == Some(*slot)
+                    || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
+                {
                     self.iy_param_addr_vals.insert(*dst, 0);
                     return Ok(());
                 }

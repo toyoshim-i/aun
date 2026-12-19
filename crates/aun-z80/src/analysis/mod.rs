@@ -1292,7 +1292,7 @@ impl ProgramAnalysis {
                 fns[i].iy_local_slot = None;
                 continue;
             }
-            if fns[i].uses_ix() && bb_ptrs.is_empty() {
+            if fns[i].uses_ix() {
                 if let Some(pair) = detect_iy_local_slot(
                     program,
                     func,

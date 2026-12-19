@@ -1061,6 +1061,91 @@ impl SlotWrite {
     }
 }
 
+/// Checks whether `IY` is provably ROM-backed throughout `[fn_start..fn_end]`:
+/// initialized in the entry block from a symbol in `rom_syms` before any `(iy + d)` read,
+/// and never overwritten except by another ROM-derived `IY` load, `inc`/`dec`/`add iy`, or
+/// an epilogue `pop iy` immediately preceding `ret`.
+pub(super) fn fn_iy_is_rom(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_start: usize,
+    fn_end: usize,
+    rom_syms: &HashSet<String>,
+) -> bool {
+    if rom_syms.is_empty() || fn_start >= fn_end {
+        return false;
+    }
+    let iy_mask = RegSet::r16(Reg16::IY);
+    let mut entry_loaded_rom = false;
+    let mut in_entry_bb = true;
+    let mut cur_bb_start = fn_start;
+    for k in (fn_start + 1)..fn_end {
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => {
+                if lines[k].is_barrier() {
+                    return false;
+                }
+            }
+            RuleKind::Label(_) => {
+                in_entry_bb = false;
+                cur_bb_start = k;
+            }
+            RuleKind::Directive => return false,
+            RuleKind::Inst { inst, .. } => {
+                let eff = inst.effects();
+                if eff.unknown {
+                    return false;
+                }
+                if !entry_loaded_rom
+                    && eff.reads.intersects(iy_mask)
+                    && !matches!(inst, LirInst::Push(Reg16::IY))
+                {
+                    return false;
+                }
+                if eff.writes.intersects(iy_mask) {
+                    let ok = match inst {
+                        LirInst::Ld16Imm {
+                            dst: Reg16::IY,
+                            val,
+                        } => sym_expr_is_rom_const(val, rom_syms),
+                        LirInst::Pop(Reg16::IY) => {
+                            if pop_idx_is_rom_derived(lines, kinds, cur_bb_start, k, rom_syms) {
+                                true
+                            } else {
+                                // Epilogue callee-save restore `pop iy; ret`.
+                                ((k + 1)..fn_end)
+                                    .find(|&j| !matches!(kinds[j], RuleKind::EmptyOrComment))
+                                    .is_some_and(|j| {
+                                        matches!(&lines[j].item, LirItem::Inst(LirInst::Ret(None)))
+                                    })
+                            }
+                        }
+                        LirInst::Inc16(Reg16::IY)
+                        | LirInst::Dec16(Reg16::IY)
+                        | LirInst::Add16 { dst: Reg16::IY, .. } => entry_loaded_rom,
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    if in_entry_bb
+                        && matches!(
+                            inst,
+                            LirInst::Ld16Imm { dst: Reg16::IY, .. } | LirInst::Pop(Reg16::IY)
+                        )
+                    {
+                        entry_loaded_rom = true;
+                    }
+                }
+                if in_entry_bb && eff.flow != ControlFlow::Next {
+                    in_entry_bb = false;
+                }
+            }
+        }
+    }
+    entry_loaded_rom
+}
+
 fn sym_expr_is_rom_const(expr: &SymExpr, rom_syms: &HashSet<String>) -> bool {
     match expr {
         SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => rom_syms.contains(s),

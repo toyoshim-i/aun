@@ -525,17 +525,22 @@ fn z80_e2e_issue51_load_sinking_reordering_and_hl_walk() {
                 "step_ball_substep guard block must sink orig_x/orig_y loads into cold path:\n{step_guard}\nfull:\n{step_asm}"
             );
 
-            // Pattern 3: `stage1_step_ball_bi` must walk HL via `inc hl` for adjacent `y_px` (+10)
+            // Pattern 3: `stage1_step_ball_bi` must either promote `&BALLS[bi]` to `IY`
+            // (`(iy + 9)` / `(iy + 10)`) or walk HL via `inc hl` for adjacent `y_px` (+10)
             // instead of reloading `&BALLS[bi]` and adding `#0x000A`.
             let stage1_asm = fn_slice("stage1_step_ball_bi");
             assert!(
-                stage1_asm.contains("inc hl") && !stage1_asm.contains("0x000A"),
-                "stage1_step_ball_bi should walk HL from +9 to +10 via inc hl without 0x000A:\n{stage1_asm}"
+                (stage1_asm.contains("inc hl")
+                    || (stage1_asm.contains("(iy + 9)") && stage1_asm.contains("(iy + 10)")))
+                    && !stage1_asm.contains("0x000A"),
+                "stage1_step_ball_bi should use (iy + 9)/(iy + 10) or walk HL via inc hl without 0x000A:\n{stage1_asm}"
             );
             let walk16_asm = fn_slice("walk_16bit_sum_bi");
             assert!(
-                walk16_asm.matches("inc hl").count() >= 2 && !walk16_asm.contains("0x0003"),
-                "walk_16bit_sum_bi should walk HL across 16-bit read (+1..+2 -> +3) without 0x0003:\n{walk16_asm}"
+                (walk16_asm.matches("inc hl").count() >= 2
+                    || (walk16_asm.contains("(iy + 1)") && walk16_asm.contains("(iy + 3)")))
+                    && !walk16_asm.contains("0x0003"),
+                "walk_16bit_sum_bi should use (iy + 1)/(iy + 3) or walk HL across 16-bit read (+1..+2 -> +3) without 0x0003:\n{walk16_asm}"
             );
         }
 

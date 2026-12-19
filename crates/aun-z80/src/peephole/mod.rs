@@ -480,6 +480,7 @@ fn optimize_chunk_intra(
             fn_private_ranges,
             fn_sb_ranges,
             no_bc_fns,
+            remat_info.map(|ri| &ri.rom_const_syms),
         );
         let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
             (next1b, false)
@@ -616,6 +617,7 @@ fn optimize_chunk_intra(
             fn_private_ranges,
             fn_sb_ranges,
             no_bc_fns,
+            remat_info.map(|ri| &ri.rom_const_syms),
         );
         lines = next;
     }

@@ -149,64 +149,25 @@ impl RegCache {
     }
 
     fn invalidate_r8(&mut self, reg: &str) {
-        match reg {
-            "b" => {
-                self.r8_ix_disp[0] = None;
-                self.r8_iy_disp[0] = None;
-            }
-            "c" => {
-                self.r8_ix_disp[1] = None;
-                self.r8_iy_disp[1] = None;
-            }
-            "bc" => {
-                self.r8_ix_disp[0] = None;
-                self.r8_ix_disp[1] = None;
-                self.r8_iy_disp[0] = None;
-                self.r8_iy_disp[1] = None;
-            }
-            "d" => {
-                self.r8_ix_disp[2] = None;
-                self.r8_iy_disp[2] = None;
-            }
-            "e" => {
-                self.r8_ix_disp[3] = None;
-                self.r8_iy_disp[3] = None;
-            }
-            "de" => {
-                self.r8_ix_disp[2] = None;
-                self.r8_ix_disp[3] = None;
-                self.r8_iy_disp[2] = None;
-                self.r8_iy_disp[3] = None;
-            }
-            "h" => {
-                self.r8_ix_disp[4] = None;
-                self.r8_iy_disp[4] = None;
-            }
-            "l" => {
-                self.r8_ix_disp[5] = None;
-                self.r8_iy_disp[5] = None;
-            }
-            "hl" => {
-                self.r8_ix_disp[4] = None;
-                self.r8_ix_disp[5] = None;
-                self.r8_iy_disp[4] = None;
-                self.r8_iy_disp[5] = None;
-            }
-            _ => {}
-        }
-        let clears_a_eq = match reg {
-            "b" => self.a_eq_reg == Some('b'),
-            "c" => self.a_eq_reg == Some('c'),
-            "bc" => matches!(self.a_eq_reg, Some('b' | 'c')),
-            "d" => self.a_eq_reg == Some('d'),
-            "e" => self.a_eq_reg == Some('e'),
-            "de" => matches!(self.a_eq_reg, Some('d' | 'e')),
-            "h" => self.a_eq_reg == Some('h'),
-            "l" => self.a_eq_reg == Some('l'),
-            "hl" => matches!(self.a_eq_reg, Some('h' | 'l')),
-            _ => false,
+        let idxs: &[usize] = match reg {
+            "b" => &[0],
+            "c" => &[1],
+            "bc" => &[0, 1],
+            "d" => &[2],
+            "e" => &[3],
+            "de" => &[2, 3],
+            "h" => &[4],
+            "l" => &[5],
+            "hl" => &[4, 5],
+            _ => &[],
         };
-        if clears_a_eq {
+        for &k in idxs {
+            self.r8_ix_disp[k] = None;
+            self.r8_iy_disp[k] = None;
+        }
+        if let Some(c) = self.a_eq_reg
+            && reg.contains(c)
+        {
             self.a_eq_reg = None;
         }
     }
@@ -760,7 +721,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
-    eliminate_redundant_reg_reloads_with_bc(lines, fn_private_ranges, fn_sb_ranges, &HashSet::new())
+    eliminate_redundant_reg_reloads_with_bc(
+        lines,
+        fn_private_ranges,
+        fn_sb_ranges,
+        &HashSet::new(),
+        None,
+    )
 }
 
 pub(super) fn eliminate_redundant_reg_reloads_with_bc(
@@ -768,6 +735,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
+    rom_syms: Option<&HashSet<String>>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -879,6 +847,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
     let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_fn_prefix: Option<String> = None;
     let mut cur_can_use_bc = false;
+    let mut cur_iy_is_rom = false;
     let mut reachable = true;
     let mut in_volatile = false;
     let mut in_asm = false;
@@ -910,11 +879,23 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                 cur_sb = None;
                 cur_fn_prefix = None;
                 cur_can_use_bc = false;
+                cur_iy_is_rom = false;
                 reachable = true;
                 out.push(lines[i].clone());
                 i += 1;
             }
             RuleKind::Label(lbl) => {
+                if i == fn_bounds[i].0 {
+                    cur_iy_is_rom = rom_syms.is_some_and(|rs| {
+                        global_reload::fn_iy_is_rom(
+                            lines,
+                            &kinds,
+                            fn_bounds[i].0,
+                            fn_bounds[i].1,
+                            rs,
+                        )
+                    });
+                }
                 if let Some(ranges) = fn_private_ranges.get(lbl) {
                     cur_private = Some(ranges);
                     cur_sb = fn_sb_ranges.get(lbl).copied();
@@ -1660,7 +1641,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r));
                         if !is_priv_store {
                             cache.clear_ix_caches();
-                            cache.clear_iy_caches();
+                            if !cur_iy_is_rom {
+                                cache.clear_iy_caches();
+                            }
                         }
                         match src_l.as_str() {
                             "hl" => {
@@ -1697,7 +1680,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         );
                         if let Some(wd) = ix_displacement(&ops[0]) {
                             cache.invalidate_ix_byte(wd);
-                            cache.clear_iy_caches();
+                            if !cur_iy_is_rom {
+                                cache.clear_iy_caches();
+                            }
                             if src_l == "a" {
                                 cache.a_ix_disp = Some(wd);
                             } else if let Some(ri) = r8_idx(&src_l) {
@@ -1805,7 +1790,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             }
                         } else {
                             cache.clear_ix_caches();
-                            cache.clear_iy_caches();
+                            if !cur_iy_is_rom {
+                                cache.clear_iy_caches();
+                            }
                         }
                         out.push(lines[i].clone());
                         i += 1;
@@ -2388,7 +2375,9 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                 if matches!(mnemonic.as_str(), "out" | "ei") {
                     cache.invalidate_non_private_mem(cur_private.map(Vec::as_slice), uchiguri_base);
                     cache.clear_ix_caches();
-                    cache.clear_iy_caches();
+                    if !cur_iy_is_rom {
+                        cache.clear_iy_caches();
+                    }
                     out.push(lines[i].clone());
                     i += 1;
                     continue;
@@ -2460,6 +2449,7 @@ nudge_bb42:
             &priv_ranges,
             &HashMap::new(),
             &HashSet::new(),
+            None,
         );
         assert!(changed);
         let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
@@ -2482,8 +2472,13 @@ nudge_bb42:
         // When `nudge` is in `no_bc_fns`, BC must NOT be touched.
         let mut no_bc = HashSet::new();
         no_bc.insert("nudge".to_string());
-        let (out_no_bc, _) =
-            eliminate_redundant_reg_reloads_with_bc(&lines, &priv_ranges, &HashMap::new(), &no_bc);
+        let (out_no_bc, _) = eliminate_redundant_reg_reloads_with_bc(
+            &lines,
+            &priv_ranges,
+            &HashMap::new(),
+            &no_bc,
+            None,
+        );
         let text_no_bc = out_no_bc
             .iter()
             .map(|l| &**l)

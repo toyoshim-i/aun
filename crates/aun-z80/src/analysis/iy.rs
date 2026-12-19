@@ -339,11 +339,41 @@ pub(super) fn detect_iy_local_slot(
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
 ) -> Option<(SlotId, ValueId)> {
-    if func.blocks.len() < 2 {
+    if func.blocks.is_empty() {
         return None;
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
-    let escaped = func.escaped_locals();
+    let mut addr_escaped = vec![false; func.locals.len()];
+    let mut addr_local_defs: HashMap<ValueId, SlotId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { dst, slot } = inst
+                && (*slot as usize) < addr_escaped.len()
+            {
+                addr_local_defs.insert(*dst, *slot);
+            }
+        }
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            for (&av, &slot) in &addr_local_defs {
+                if inst.uses_val(av)
+                    && !matches!(
+                        inst,
+                        IrInst::LoadPtr { addr, ty, volatile: false, .. }
+                            if *addr == av && program.type_size(ty) == 2
+                    )
+                {
+                    addr_escaped[slot as usize] = true;
+                }
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&slot) = addr_local_defs.get(&v)
+        {
+            addr_escaped[slot as usize] = true;
+        }
+    }
     let num_returns = func
         .blocks
         .iter()
@@ -391,7 +421,7 @@ pub(super) fn detect_iy_local_slot(
     for (s_idx, local) in func.locals.iter().enumerate() {
         let slot = local.id;
         if s_idx < func.param_count
-            || escaped.get(s_idx).copied().unwrap_or(false)
+            || addr_escaped.get(s_idx).copied().unwrap_or(false)
             || program.type_size(&local.ty) != 2
             || ix_slots.contains(&slot)
             || ix_param_alias_slots.contains_key(&slot)
@@ -407,7 +437,8 @@ pub(super) fn detect_iy_local_slot(
             continue;
         }
 
-        // Collect `src_val`, all LoadLocal(slot) values, and derived FieldAddr/Add values across the function.
+        // Collect `src_val`, all LoadLocal(slot) / LoadPtr(AddrLocal(slot)) values, and derived
+        // FieldAddr/Add values across the function.
         let mut derived_disps: HashMap<ValueId, i32> = HashMap::from([(src_val, 0)]);
         let mut valid = true;
         let mut load_count = 0usize;
@@ -416,14 +447,22 @@ pub(super) fn detect_iy_local_slot(
                 continue;
             }
             for (ii, inst) in bb.insts.iter().enumerate() {
-                if let IrInst::LoadLocal { dst, slot: ls, .. } = inst
-                    && *ls == slot
-                {
+                let load_dst = match inst {
+                    IrInst::LoadLocal { dst, slot: ls, .. } if *ls == slot => Some(*dst),
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        volatile: false,
+                        ..
+                    } if addr_local_defs.get(addr) == Some(&slot) => Some(*dst),
+                    _ => None,
+                };
+                if let Some(dst) = load_dst {
                     if !cfg.dominates(def_bb, bb.id) || (bi == def_bi && ii <= def_ii) {
                         valid = false;
                         break;
                     }
-                    derived_disps.insert(*dst, 0);
+                    derived_disps.insert(dst, 0);
                     load_count += 1;
                 }
             }

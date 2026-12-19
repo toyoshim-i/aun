@@ -874,3 +874,95 @@ pub fn main() {
         &[0, 1, 1, 0, 0b0110, 0b101, 0, 1]
     );
 }
+
+#[test]
+fn issue792_second_struct_ptr_promoted_to_iy_at_def_and_reuses_reloads() {
+    let src = r#"
+struct Body { x: i16, y: i16, vx: i16, vy: i16 }
+struct Def { x: i16, y: i16, r: i16, k: i16 }
+
+static mut BODIES: [Body; 2] = [Body { x: 0i16, y: 0i16, vx: 0i16, vy: 0i16 }; 2];
+const DEFS: [Def; 4] = [
+    Def { x: 10i16, y: 20i16, r: 5i16, k: 3i16 },
+    Def { x: 30i16, y: 40i16, r: 6i16, k: 4i16 },
+    Def { x: 50i16, y: 60i16, r: 7i16, k: 5i16 },
+    Def { x: 70i16, y: 80i16, r: 8i16, k: 6i16 },
+];
+static mut SEL: u8 = 0u8;
+
+#[inline(never)]
+fn hit(b: &mut Body, idx: u8) -> bool {
+    let d: &Def = &DEFS[idx & 3u8];
+    let dx: i16 = b.x -% d.x;
+    let dy: i16 = b.y -% d.y;
+    if dx +% dy > d.r {
+        return false;
+    }
+    b.vx = b.vx +% d.k;
+    b.vy = b.vy -% d.k;
+    b.x = d.x +% d.r;
+    true
+}
+
+pub fn main() {
+    BODIES[0u8].x = 12i16;
+    BODIES[0u8].y = 21i16;
+    BODIES[0u8].vx = 100i16;
+    BODIES[0u8].vy = 200i16;
+    let i: u8 = SEL;
+    if hit(&mut BODIES[0u8], i) {
+        SEL = 1u8;
+    }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #792");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #792");
+    let hit_asm = out
+        .asm_listing
+        .split("\nmain:")
+        .next()
+        .unwrap_or(&out.asm_listing);
+    assert!(
+        hit_asm
+            .contains("ld de, DEFS\n    add hl, de\n    push hl\n    pop iy\n    ld e, (iy + 0)"),
+        "issue #792: second struct pointer `d` must promote to IY at its definition in entry block:\n{hit_asm}"
+    );
+    assert!(
+        !hit_asm.contains("ld de, 0x0002") && !hit_asm.contains("ld de, 0x0004"),
+        "issue #792: earlier blocks must not spill `d` to RAM + add field offsets in HL:\n{hit_asm}"
+    );
+    assert_eq!(
+        hit_asm.matches("ld e, (iy + 6)").count(),
+        1,
+        "issue #792: repeated `(iy + 6)` load in straight-line block must reuse DE:\n{hit_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let sel_addr = out.symbols["SEL"] as usize;
+    let bodies_addr = out.symbols["BODIES"] as usize;
+    assert_eq!(cpu.ram[sel_addr], 1);
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[bodies_addr], cpu.ram[bodies_addr + 1]]),
+        15
+    );
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[bodies_addr + 4], cpu.ram[bodies_addr + 5]]),
+        103
+    );
+    assert_eq!(
+        i16::from_le_bytes([cpu.ram[bodies_addr + 6], cpu.ram[bodies_addr + 7]]),
+        197
+    );
+}
