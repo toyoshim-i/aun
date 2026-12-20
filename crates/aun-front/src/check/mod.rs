@@ -406,12 +406,30 @@ impl<'a> FnLowerer<'a> {
             }
         }
         let mut active_banks = HashMap::new();
+        let func = &checker.program.functions[fn_idx];
         if let Some(target) = &checker.program.target {
             for bg in &target.bank_groups {
                 active_banks.insert(bg.name.clone(), bg.default_banks.clone());
             }
+            // #822: Apply `#[requires(bank(...))]` to the function body's initial `active_banks`,
+            // grouping required banks by their `bank_group` and replacing `bg.default_banks` for
+            // each referenced group (matching `with bank(...)` entry semantics).
+            let mut req_by_group: HashMap<String, Vec<String>> = HashMap::new();
+            for req_bank in &func.requires_banks {
+                for bg in &target.bank_groups {
+                    if bg.banks.iter().any(|b| b.name == *req_bank) {
+                        let entry = req_by_group.entry(bg.name.clone()).or_default();
+                        if !entry.iter().any(|b| b == req_bank) {
+                            entry.push(req_bank.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+            for (group_name, banks) in req_by_group {
+                active_banks.insert(group_name, banks);
+            }
         }
-        let func = &checker.program.functions[fn_idx];
         let irq_disabled = checker.program.is_isr_root(func) || func.requires_di;
         let current_isr_source = func.interrupt_source.clone();
         Self {

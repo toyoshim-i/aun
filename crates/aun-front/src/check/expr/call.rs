@@ -1028,6 +1028,12 @@ impl<'a> FnLowerer<'a> {
             });
             return Some((dst.unwrap_or(0), sig.ret_ty));
         }
+        let req_banks = self.checker.program.functions[sig.id as usize]
+            .requires_banks
+            .clone();
+        for req_bank in &req_banks {
+            self.check_bank_mapped(req_bank, &format!("calling `{name}`"), span);
+        }
         if self.checker.program.functions[sig.id as usize].requires_di && !self.irq_disabled {
             self.checker.error(
                 format!(
@@ -1343,6 +1349,17 @@ impl<'a> FnLowerer<'a> {
                 span,
             );
             return None;
+        }
+        for b in &ir_fn.requires_banks {
+            if !target.requires_banks.iter().any(|tb| tb == b) {
+                self.checker.error(
+                    format!(
+                        "cannot coerce `requires bank({b})` function `{name}` to function pointer type without `requires bank({b})`"
+                    ),
+                    span,
+                );
+                return None;
+            }
         }
         if let Some(target_cs) = &target.clobbers {
             // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved

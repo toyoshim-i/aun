@@ -184,6 +184,7 @@ impl Parser {
                                 arg.push(')');
                             }
                             TokenKind::Ident(s) => arg.push_str(&s),
+                            TokenKind::Bank => arg.push_str("bank"),
                             TokenKind::Target => arg.push_str("target"),
                             TokenKind::StrLit(s) => arg.push_str(&s),
                             TokenKind::ColonColon => arg.push_str("::"),
@@ -196,6 +197,7 @@ impl Parser {
                             TokenKind::Eq => arg.push('='),
                             TokenKind::Comma => arg.push(','),
                             TokenKind::Percent => arg.push('%'),
+                            TokenKind::Plus => arg.push('+'),
                             TokenKind::Minus => arg.push('-'),
                             _ => {}
                         }

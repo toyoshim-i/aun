@@ -139,6 +139,82 @@ fn static_bank_conflict_and_di_checking() {
     let errs2 = Checker::check_and_lower(&bad_file2).unwrap_err();
     assert!(errs2.iter().any(|d| d.message.contains("bank conflict")));
     assert!(errs2.iter().any(|d| d.message.contains("requires `di`")));
+
+    // #822: `#[requires(bank(VramAlu), di)]` initializes `active_banks` inside the function body
+    // so banked statics and other `#[requires(bank(VramAlu), di)]` callees work without a nested
+    // `with bank(VramAlu)` block, while shadowed default banks (like `SCORE` in `HighMainRam`)
+    // are still rejected.
+    let ok_req = format!(
+        r#"{base_target}
+        #[space(VramAlu)]
+        volatile static mut GVRAM_ALU: [u8; 16] @ 0xC000;
+
+        #[requires(bank(VramAlu), di)]
+        fn xor_hbar(base: u16) {{
+            GVRAM_ALU[base] = 0xFFu8;
+            gfx_fill(1u8);
+        }}
+
+        pub fn draw_req() {{
+            with bank(VramAlu) {{
+                xor_hbar(0u16);
+            }}
+        }}
+        "#
+    );
+    let ok_req_file = Parser::parse_str(0, &ok_req).unwrap();
+    let ok_req_prog = Checker::check_and_lower(&ok_req_file)
+        .expect("#822: #[requires(bank(VramAlu), di)] fn body must see VramAlu active");
+    let xor_fid = ok_req_prog
+        .functions
+        .iter()
+        .position(|f| f.name == "xor_hbar")
+        .unwrap();
+    assert!(
+        !aun_ir::overlay::is_fn_spillable_to_secondary_space(&ok_req_prog, xor_fid),
+        "#822: #[requires(bank(VramAlu), di)] fn must not be spillable into secondary high space"
+    );
+
+    let bad_req_shadow = format!(
+        r#"{base_target}
+        #[requires(bank(VramAlu), di)]
+        fn bad_req() {{
+            gfx_fill(SCORE);
+        }}
+        "#
+    );
+    let bad_req_file = Parser::parse_str(0, &bad_req_shadow).unwrap();
+    let bad_req_errs = Checker::check_and_lower(&bad_req_file).unwrap_err();
+    assert!(
+        bad_req_errs
+            .iter()
+            .any(|d| d.message.contains("bank conflict")),
+        "#822: shadowed default bank access inside #[requires(bank(VramAlu), di)] must still fail: {bad_req_errs:?}"
+    );
+
+    // Calling a `#[requires(bank(VramAlu), di)]` Aun fn outside `with bank(VramAlu)` must fail.
+    let bad_req_call = format!(
+        r#"{base_target}
+        #[requires(bank(VramAlu), di)]
+        fn xor_hbar_only() {{
+            gfx_fill(1u8);
+        }}
+        pub fn bad_caller() {{
+            xor_hbar_only();
+        }}
+        "#
+    );
+    let bad_req_call_file = Parser::parse_str(0, &bad_req_call).unwrap();
+    let bad_req_call_errs = Checker::check_and_lower(&bad_req_call_file).unwrap_err();
+    assert!(
+        bad_req_call_errs
+            .iter()
+            .any(|d| d.message.contains("bank conflict"))
+            && bad_req_call_errs
+                .iter()
+                .any(|d| d.message.contains("requires `di`")),
+        "#822: calling #[requires(bank(VramAlu), di)] fn without bank+di must fail: {bad_req_call_errs:?}"
+    );
 }
 
 #[test]
