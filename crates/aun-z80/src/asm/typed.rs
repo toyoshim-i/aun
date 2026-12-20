@@ -256,6 +256,7 @@ pub(crate) fn encode_lir(
             cb(base | (*bit << 3), *target, matches!(inst, Bit { .. }))?
         }
         ExDeHl => (vec![0xeb], 4),
+        Exx => (vec![0xd9], 4),
         ExSpHl => (vec![0xe3], 19),
         ExSpIndex(r) => (vec![prefix(*r), 0xe3], 23),
         Push(r) | Pop(r) => {

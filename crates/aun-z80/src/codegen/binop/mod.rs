@@ -1616,6 +1616,11 @@ impl<'a> EmitCtx<'a> {
             emit_branch_cc(if want_diff { "c" } else { "nc" }, self.asm);
             return;
         }
+        // Fast idiom 0b: carry-wrap branch immediately after fused `rrca`/`rlca` (#827).
+        if let Some(&want_c) = self.fused_rot1_carry_branch.get(&dst) {
+            emit_branch_cc(if want_c { "c" } else { "nc" }, self.asm);
+            return;
+        }
 
         // Fast idiom 1: signed 16-bit comparisons against `0` (`bit 7, h` / `ld a, h; or l`)
         if sz == 2 && signed {

@@ -442,6 +442,7 @@ pub enum LirInst {
     Ldir,
     Lddr,
     ExDeHl,
+    Exx,
     /// `ex (sp), ix` / `ex (sp), iy`.
     ExSpIndex(IndexReg),
     /// `ex (sp), hl`.
@@ -564,7 +565,8 @@ impl LirInst {
             | LirInst::Di
             | LirInst::Ei
             | LirInst::Halt
-            | LirInst::ExDeHl => 1,
+            | LirInst::ExDeHl
+            | LirInst::Exx => 1,
             LirInst::ExSpIndex(_) => 2,
             LirInst::ExSpHl => 1,
             LirInst::Raw(_) => 4,
@@ -639,6 +641,7 @@ impl LirInst {
             LirInst::Ldir => "ldir".to_string(),
             LirInst::Lddr => "lddr".to_string(),
             LirInst::ExDeHl => "ex de, hl".to_string(),
+            LirInst::Exx => "exx".to_string(),
             LirInst::ExSpIndex(r) => format!("ex (sp), {}", r.as_str()),
             LirInst::ExSpHl => "ex (sp), hl".to_string(),
             LirInst::Push(r) => format!("push {}", r.as_str()),
@@ -1167,6 +1170,7 @@ fn parse_inst(code: &str) -> LirInst {
         ("di", []) => LirInst::Di,
         ("ei", []) => LirInst::Ei,
         ("halt", []) => LirInst::Halt,
+        ("exx", []) => LirInst::Exx,
         ("ldir", []) => LirInst::Ldir,
         ("lddr", []) => LirInst::Lddr,
         ("reti", []) => LirInst::Reti,

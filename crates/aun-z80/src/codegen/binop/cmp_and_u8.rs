@@ -16,6 +16,17 @@ impl<'a> EmitCtx<'a> {
             _ => 0,
         };
 
+        if let Some(&(src_v, is_right)) = self.fused_rot1_u8.get(&dst) {
+            self.emit_load_a_from(src_v);
+            if is_right {
+                emit_inst!(self.asm, Rrca).unwrap();
+            } else {
+                emit_inst!(self.asm, Rlca).unwrap();
+            }
+            self.emit_store_dst_a(dst);
+            return;
+        }
+
         if op == IrBinOp::Mul && mode == ArithMode::Saturating && self.program.type_size(ty) <= 2 {
             let size = self.program.type_size(ty);
             self.emit_saturating_mul(dst, signed, frac_bits, size, lhs, rhs);

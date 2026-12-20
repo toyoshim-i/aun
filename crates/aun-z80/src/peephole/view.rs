@@ -486,6 +486,7 @@ pub(crate) fn instruction_view(inst: &LirInst) -> (&'static str, Ops) {
         LirInst::Di => ("di", Ops::Zero),
         LirInst::Ei => ("ei", Ops::Zero),
         LirInst::Halt => ("halt", Ops::Zero),
+        LirInst::Exx => ("exx", Ops::Zero),
         LirInst::Ldir => ("ldir", Ops::Zero),
         LirInst::Lddr => ("lddr", Ops::Zero),
         LirInst::Reti => ("reti", Ops::Zero),

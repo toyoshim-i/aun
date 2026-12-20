@@ -752,6 +752,13 @@ fn synthesize_overlay_blob_stage1(
         peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, env.program, &ovl_protected);
     let ovl_opt_asm =
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
+    let di_leaf_fns = peephole::build_di_leaf_fns(env.program, env.analysis);
+    let ovl_opt_asm = peephole::promote_di_leaf_spills_to_exx(
+        ovl_opt_asm,
+        &di_leaf_fns,
+        env.fn_private_ranges,
+        env.fn_sb_ranges,
+    );
     let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
     peephole::rewrite_external_jp_thunks(
         &mut ovl_lir_items,

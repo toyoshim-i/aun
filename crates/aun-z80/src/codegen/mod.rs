@@ -411,6 +411,8 @@ pub(super) struct EmitCtx<'a> {
     pub fused_xor_shift: &'a HashMap<ValueId, (ValueId, IrBinOp, u8)>,
     pub fused_shr_u8: &'a HashMap<ValueId, (ValueId, u8, bool)>,
     pub fused_u8_avg: &'a HashMap<ValueId, (ValueId, ValueId)>,
+    pub fused_rot1_u8: &'a HashMap<ValueId, (ValueId, bool)>,
+    pub fused_rot1_carry_branch: &'a HashMap<ValueId, bool>,
     /// Bool comparison results whose uses only inspect truthiness (`0` vs non-zero) (#572).
     pub truthy_only_bools: &'a HashSet<ValueId>,
     pub fused_hi8_u8: &'a HashMap<ValueId, ValueId>,

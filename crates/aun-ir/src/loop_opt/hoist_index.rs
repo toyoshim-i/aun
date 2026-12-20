@@ -666,34 +666,46 @@ pub fn bias_global_array_index_slots(
         if !all_uses_ok || index_sites.is_empty() {
             continue;
         }
-        // Skip groups whose indexed addresses feed `LoadPtr` (directly or via an OSR
-        // pointer slot) so `lower_volatile_copies` / `nested_ldir` (`VRAM[dst] = VRAM[src]`)
-        // still see the `IndexAddr(AddrGlobal, ...)` pattern they match (#823).
-        let mut ptr_slots_reading_load: HashSet<SlotId> = HashSet::new();
+        // Skip groups whose indexed addresses feed a direct byte-copy `LoadPtr -> StorePtr`
+        // (directly or via an OSR pointer slot) so `lower_volatile_copies` / `nested_ldir`
+        // (`VRAM[dst] = VRAM[src]`) still see the `IndexAddr(AddrGlobal, ...)` pattern (#823).
+        // Read-modify-write loops (`VRAM[p] = VRAM[p] ^ mask`, #827) DO benefit from hoisting!
+        let mut copy_load_dsts: HashSet<ValueId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::StorePtr { val, .. } = inst {
+                    copy_load_dsts.insert(*val);
+                }
+            }
+        }
+        let mut ptr_slots_reading_copy_load: HashSet<SlotId> = HashSet::new();
         for bb in &func.blocks {
             let mut slot_loads: HashMap<ValueId, SlotId> = HashMap::new();
             for inst in &bb.insts {
                 if let IrInst::LoadLocal { dst, slot, .. } = inst {
                     slot_loads.insert(*dst, *slot);
-                } else if let IrInst::LoadPtr { addr, .. } = inst
+                } else if let IrInst::LoadPtr { dst, addr, .. } = inst
+                    && copy_load_dsts.contains(dst)
                     && let Some(&s) = slot_loads.get(addr)
                 {
-                    ptr_slots_reading_load.insert(s);
+                    ptr_slots_reading_copy_load.insert(s);
                 }
             }
         }
-        let any_feeds_load = index_sites.iter().any(|&(_, _, idst, _)| {
+        let any_feeds_copy_load = index_sites.iter().any(|&(_, _, idst, _)| {
             use_sites.get(&idst).is_some_and(|uses| {
                 uses.iter().any(|&(ubi, uii_opt)| {
                     uii_opt.is_some_and(|uii| match &func.blocks[ubi].insts[uii] {
-                        IrInst::LoadPtr { .. } => true,
-                        IrInst::StoreLocal { slot, .. } => ptr_slots_reading_load.contains(slot),
+                        IrInst::LoadPtr { dst, .. } => copy_load_dsts.contains(dst),
+                        IrInst::StoreLocal { slot, .. } => {
+                            ptr_slots_reading_copy_load.contains(slot)
+                        }
                         _ => false,
                     })
                 })
             })
         });
-        if any_feeds_load {
+        if any_feeds_copy_load {
             continue;
         }
 

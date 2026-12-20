@@ -1161,3 +1161,215 @@ pub fn main() -> u16 {{
     let expected_lo = (0xC000u16 + 7 * 80) & 0xFF;
     assert_eq!(cpu.hl(), expected_addr.wrapping_add(expected_lo));
 }
+
+#[test]
+fn issue827_hot_loop_stride_skip_and_rrca_rlca_carry_branch() {
+    let src = r#"
+volatile static mut GVRAM: [u8; 16000] @ 0xC000;
+
+struct Particle {
+    active: u8,
+    prev_drawn: u8,
+    prev_addr: u16,
+    prev_mask: u8,
+    pad: [u8; 11],
+}
+
+static mut PARTICLES: [Particle; 12] = [Particle {
+    active: 0u8,
+    prev_drawn: 0u8,
+    prev_addr: 0u16,
+    prev_mask: 0u8,
+    pad: [0u8; 11],
+}; 12];
+
+#[inline(never)]
+pub fn xor_particles_batch() {
+    for i in 0u8..12u8 {
+        let p: &mut Particle = &mut PARTICLES[i];
+        if p.prev_drawn != 0u8 {
+            GVRAM[p.prev_addr] = GVRAM[p.prev_addr] ^ p.prev_mask;
+            p.prev_drawn = 0u8;
+        }
+    }
+}
+
+#[inline(never)]
+pub fn step_line_right(addr0: u16, x_bit: u8, steps: u8) {
+    let mut addr: u16 = addr0;
+    let mut mask: u8 = 0x80u8 >> (x_bit & 7u8);
+    for _i in 0u8..steps {
+        GVRAM[addr] = GVRAM[addr] ^ mask;
+        mask = (mask >> 1u8) | (mask << 7u8);
+        if mask == 0x80u8 {
+            addr = addr +% 1u16;
+        }
+    }
+}
+
+#[inline(never)]
+pub fn step_line_left(addr0: u16, x_bit: u8, steps: u8) {
+    let mut addr: u16 = addr0;
+    let mut mask: u8 = 1u8 << (x_bit & 7u8);
+    for _i in 0u8..steps {
+        GVRAM[addr] = GVRAM[addr] ^ mask;
+        mask = (mask << 1u8) | (mask >> 7u8);
+        if mask == 0x01u8 {
+            addr = addr -% 1u16;
+        }
+    }
+}
+
+pub fn main() {
+    PARTICLES[2].prev_drawn = 1u8;
+    PARTICLES[2].prev_addr = 100u16;
+    PARTICLES[2].prev_mask = 0x5Au8;
+    xor_particles_batch();
+    step_line_right(0u16, 6u8, 4u8);
+    step_line_left(10u16, 6u8, 4u8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #827");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #827");
+
+    let slice_fn = |name: &str| {
+        let marker = format!("\n{name}:\n");
+        out.asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}:\n{}", out.asm_listing))
+            .split("\n\n")
+            .next()
+            .unwrap()
+    };
+    let batch_asm = slice_fn("xor_particles_batch");
+    let right_asm = slice_fn("step_line_right");
+    let left_asm = slice_fn("step_line_left");
+
+    assert!(
+        batch_asm.contains("ld a, (hl)")
+            && batch_asm.contains("add hl, de")
+            && batch_asm.contains("djnz"),
+        "issue #827 P1: expected fixed-stride HL fast-skip loop:\n{batch_asm}"
+    );
+    let right_loop = right_asm.split("step_line_right_bb2:").nth(1).unwrap();
+    let left_loop = left_asm.split("step_line_left_bb2:").nth(1).unwrap();
+    assert!(
+        right_loop.contains("rrca")
+            && right_loop.contains("jr nc,")
+            && !right_loop.contains("srl ")
+            && !right_loop.contains("cp 0x80"),
+        "issue #827 P2: step_line_right loop must lower rotate+wrap to rrca + jr nc:\n{right_asm}"
+    );
+    assert!(
+        left_loop.contains("rlca")
+            && left_loop.contains("jr nc,")
+            && !left_loop.contains("sla ")
+            && !left_loop.contains("cp 0x01"),
+        "issue #827 P2: step_line_left loop must lower rotate+wrap to rlca + jr nc:\n{left_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC000 + 100], 0x5A);
+    // step_line_right(0, 6, 4): masks 0x02, 0x01 at addr 0 (= 0x03), then wrap -> 0x80, 0x40 at addr 1 (= 0xC0).
+    assert_eq!(cpu.ram[0xC000], 0x03);
+    assert_eq!(cpu.ram[0xC001], 0xC0);
+    // step_line_left(10, 6, 4): masks 0x40, 0x80 at addr 10 (= 0xC0), then wrap -> 0x01, 0x02 at addr 9 (= 0x03).
+    assert_eq!(cpu.ram[0xC000 + 10], 0xC0);
+    assert_eq!(cpu.ram[0xC000 + 9], 0x03);
+}
+
+#[test]
+fn issue827_di_leaf_exx_shadow_register_promotion() {
+    // Unit-level E2E check on a `#[requires(di)]` leaf function with multiple live 16-bit
+    // pointers causing a private RAM spill: verify `exx` promotes the spill to `HL'` and
+    // preserves exact runtime behavior.
+    let src = r#"
+static mut A_BUF: [u8; 64] = [0; 64];
+static mut B_BUF: [u8; 64] = [0; 64];
+static mut C_BUF: [u8; 64] = [0; 64];
+static mut OUT_BUF: [u8; 64] = [0; 64];
+
+#[requires(di)]
+#[inline(never)]
+pub fn mix_four_streams(n: u8) {
+    let mut pa: u16 = 0u16;
+    let mut pb: u16 = 0u16;
+    let mut pc: u16 = 0u16;
+    let mut po: u16 = 0u16;
+    for _i in 0u8..n {
+        let v = A_BUF[pa] ^ B_BUF[pb] ^ C_BUF[pc];
+        OUT_BUF[po] = v;
+        pa = pa +% 1u16;
+        pb = pb +% 2u16;
+        pc = pc +% 3u16;
+        po = po +% 1u16;
+    }
+}
+
+pub fn main() -> u8 {
+    for i in 0u8..32u8 {
+        A_BUF[i] = i +% 1u8;
+        B_BUF[i] = i *% 3u8;
+        C_BUF[i] = i ^ 0x55u8;
+    }
+    critical {
+        mix_four_streams(8u8);
+    }
+    OUT_BUF[0] +% OUT_BUF[1] +% OUT_BUF[7]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #827 exx");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #827 exx");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nmix_four_streams:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing mix_four_streams:\n{}", out.asm_listing))
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        fn_asm.contains("exx"),
+        "issue #827 P3: #[requires(di)] leaf with spilled 16-bit cursor should promote to HL' via exx:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let calc = |k: u8| -> u8 {
+        let a = k.wrapping_add(1);
+        let b = (k.wrapping_mul(2)).wrapping_mul(3);
+        let c = (k.wrapping_mul(3)) ^ 0x55;
+        a ^ b ^ c
+    };
+    let expected = calc(0).wrapping_add(calc(1)).wrapping_add(calc(7));
+    assert_eq!(cpu.a, expected);
+}

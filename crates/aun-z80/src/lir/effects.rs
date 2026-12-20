@@ -522,6 +522,12 @@ impl LirInst {
                 e.reads |= r;
                 e.writes |= r;
             }
+            Self::Exx => {
+                let r = R::r16(Reg16::BC) | R::r16(Reg16::DE) | R::r16(Reg16::HL);
+                e.reads |= r;
+                e.writes |= r;
+                e.unknown = true;
+            }
             Self::ExSpHl | Self::ExSpIndex(_) => {
                 let reg = match self {
                     Self::ExSpIndex(r) => index_reg(*r),

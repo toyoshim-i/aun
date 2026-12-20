@@ -1,6 +1,7 @@
 mod body;
 mod clamp;
 mod prepass;
+mod rot1;
 
 pub(crate) use prepass::detect_countdown_latch;
 use prepass::*;
@@ -1280,6 +1281,10 @@ pub(super) fn emit_function(
     // Pre-collect same-block widened u8 floor average `(((a as u16) +% (b as u16)) >> 1u16) as u8`
     // -> `add a, b; rra` (preserving the 9th bit in Carry, #762).
     let mut fused_u8_avg: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let rot1_fusions =
+        rot1::detect_rot1_fusions(func, fa, &fn_consts, fused_cmp_dsts, &mut fused_skip_insts);
+    let fused_rot1_u8 = rot1_fusions.rot1_u8;
+    let fused_rot1_carry_branch = rot1_fusions.carry_branch;
     for (bi, bb) in func.blocks.iter().enumerate() {
         let mut blk_shr_k: HashMap<ValueId, (usize, ValueId, u8, bool)> = HashMap::new();
         let mut blk_shr8: HashMap<ValueId, (usize, ValueId)> = HashMap::new();
@@ -2144,6 +2149,8 @@ pub(super) fn emit_function(
         fused_xor_shift: &fused_xor_shift,
         fused_shr_u8: &fused_shr_u8,
         fused_u8_avg: &fused_u8_avg,
+        fused_rot1_u8: &fused_rot1_u8,
+        fused_rot1_carry_branch: &fused_rot1_carry_branch,
         truthy_only_bools: &truthy_only_bools,
         fused_hi8_u8: &fused_hi8_u8,
         fused_u8_shl16: &fused_u8_shl16,
