@@ -1,4 +1,4 @@
-use super::index_copy::{collect_fn_spans, is_dead_at};
+use super::index_copy::{collect_fn_spans, is_dead_at, is_dead_at_for_bc_removal};
 use super::{LineBuffer, LirLine, LirRegion, RuleKind, rule_view};
 use crate::lir::{ControlFlow, FlagSet, LirInst, LirItem, MemoryKind, Reg8, Reg16, RegSet};
 use std::collections::{HashMap, HashSet};
@@ -190,12 +190,53 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
             if let Some(i1) = next_inst_in_block(lines, &kinds, end, idx + 1) {
                 let from_hl = is_hl_to_bc(&kinds[idx], &kinds[i1]);
                 let from_de = !from_hl && is_de_to_bc(&kinds[idx], &kinds[i1]);
-                if from_hl || from_de {
-                    let mut scan = i1 + 1;
+                // #805: Also match split `ld c, <src_lo>; ld h, <src_hi>; ld b, h` (which an
+                // earlier pass folded from `ld l, <src_lo>; ld h, <src_hi>; ld b, h; ld c, l`)
+                // followed by a non-clobbering test (e.g. `bit 7, h; jr nz, neg`) and
+                // `ld h, b; ld l, c`. Redirecting `ld c, <src_lo>` -> `ld l, <src_lo>` and
+                // dropping `ld b, h` + `ld h, b; ld l, c` keeps the value directly in `HL`.
+                let split_c_via_h: Option<(usize, String)> = if !from_hl
+                    && !from_de
+                    && let Some(i2) = next_inst_in_block(lines, &kinds, end, i1 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m0,
+                        ops: o0,
+                        ..
+                    } = &kinds[idx]
+                    && m0 == "ld"
+                    && o0.len() == 2
+                    && o0[0].as_str() == "c"
+                    && is_non_hl_byte_src(&o0[1])
+                    && !matches!(o0[1].as_str(), "ixh" | "ixl" | "iyh" | "iyl")
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: o1,
+                        ..
+                    } = &kinds[i1]
+                    && m1 == "ld"
+                    && o1.len() == 2
+                    && o1[0].as_str() == "h"
+                    && is_non_hl_byte_src(&o1[1])
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: o2,
+                        ..
+                    } = &kinds[i2]
+                    && m2 == "ld"
+                    && o2.len() == 2
+                    && o2[0].as_str() == "b"
+                    && o2[1].as_str() == "h"
+                {
+                    Some((i2, o0[1].to_string()))
+                } else {
+                    None
+                };
+                if from_hl || from_de || split_c_via_h.is_some() {
+                    let mut scan = split_c_via_h.as_ref().map_or(i1 + 1, |(i2, _)| i2 + 1);
                     let mut steps = 0usize;
                     let mut bc_dead_on_side_exits = true;
                     let mut matched_restore: Option<(usize, usize)> = None;
-                    let watch_writes = if from_hl {
+                    let watch_writes = if from_hl || split_c_via_h.is_some() {
                         RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::BC)
                     } else {
                         RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::BC) | RegSet::r16(Reg16::DE)
@@ -229,18 +270,25 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                         {
                             break;
                         }
-                        if eff.writes.intersects(watch_writes) {
+                        if eff.writes.intersects(watch_writes)
+                            || (split_c_via_h.is_some()
+                                && eff.reads.intersects(RegSet::r8(Reg8::L)))
+                        {
                             break;
                         }
                         if eff.reads.intersects(RegSet::r16(Reg16::BC)) {
                             bc_dead_on_side_exits = false;
                         }
-                        // Check conditional exits for BC liveness.
+                        // Check conditional exits for BC (and L for split_c_via_h) liveness.
                         if mnemonic == "ret" && ops.len() == 1 {
-                            let live_bc = lines[k0].annotations.live.as_ref().is_none_or(|regs| {
-                                regs.iter().any(|&r| matches!(r, Reg8::B | Reg8::C))
-                            });
-                            if live_bc {
+                            let live_side =
+                                lines[k0].annotations.live.as_ref().is_none_or(|regs| {
+                                    regs.iter().any(|&r| {
+                                        matches!(r, Reg8::B | Reg8::C)
+                                            || (split_c_via_h.is_some() && r == Reg8::L)
+                                    })
+                                });
+                            if live_side {
                                 bc_dead_on_side_exits = false;
                             }
                         } else if matches!(mnemonic.as_str(), "jr" | "jp" | "djnz") {
@@ -250,7 +298,7 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                             if let Some(tgt) = ops.last()
                                 && let Some(&tp) = label_pos.get(tgt.as_str())
                             {
-                                if !is_dead_at(
+                                let bc_dead = is_dead_at_for_bc_removal(
                                     lines,
                                     &kinds,
                                     end,
@@ -258,7 +306,18 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     tp,
                                     RegSet::r16(Reg16::BC),
                                     FlagSet::NONE,
-                                ) {
+                                );
+                                let l_dead = split_c_via_h.is_none()
+                                    || is_dead_at(
+                                        lines,
+                                        &kinds,
+                                        end,
+                                        &label_pos,
+                                        tp,
+                                        RegSet::r8(Reg8::L),
+                                        FlagSet::NONE,
+                                    );
+                                if !bc_dead || !l_dead {
                                     bc_dead_on_side_exits = false;
                                 }
                             } else {
@@ -271,7 +330,7 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
 
                     if let Some((r0, r1)) = matched_restore {
                         let bc_dead_after = bc_dead_on_side_exits
-                            && is_dead_at(
+                            && is_dead_at_for_bc_removal(
                                 lines,
                                 &kinds,
                                 end,
@@ -280,7 +339,19 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 RegSet::r16(Reg16::BC),
                                 FlagSet::NONE,
                             );
-                        if from_hl {
+                        if let Some((i2, ref src_lo)) = split_c_via_h {
+                            if bc_dead_after
+                                && let Some(parsed) =
+                                    parse_lines_checked(&[format!("    ld l, {src_lo}")])
+                            {
+                                replace_spans.insert(idx, (idx + 1, parsed));
+                                replace_spans.insert(i2, (i2 + 1, Vec::new()));
+                                replace_spans.insert(r0, (r1 + 1, Vec::new()));
+                                changed = true;
+                                idx = r1 + 1;
+                                continue;
+                            }
+                        } else if from_hl {
                             if bc_dead_after {
                                 replace_spans.insert(idx, (i1 + 1, Vec::new()));
                             }

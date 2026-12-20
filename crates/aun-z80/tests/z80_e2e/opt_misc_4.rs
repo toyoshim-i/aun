@@ -1514,3 +1514,118 @@ pub fn main() {
     let out_addr = out.symbols["OUT"] as usize;
     assert_eq!(&cpu.ram[out_addr..out_addr + 8], &[0, 0, 1, 1, 1, 1, 0, 0]);
 }
+
+#[test]
+fn issue805_saturating_i16_to_u16_before_shift_no_bc_detour() {
+    let make_src = |body: &str| {
+        format!(
+            r#"
+struct Point {{ tag: bool, x: q8_8, y: q8_8, dx: i16, dy: i16, col: u8, row: u16 }}
+static mut P: Point = Point {{
+    tag: false,
+    x: q8_8::from_raw(0i16),
+    y: q8_8::from_raw(0i16),
+    dx: 0i16,
+    dy: 0i16,
+    col: 0u8,
+    row: 0u16,
+}};
+static mut OUT_COL: [u8; 4] = [0u8; 4];
+static mut OUT_ROW: [u16; 4] = [0u16; 4];
+
+#[inline(never)]
+fn convert(p: &mut Point) {{
+    {body}
+}}
+
+pub fn main() {{
+    // 0: negative inputs -> 0
+    P.x = q8_8::from_raw(-100i16);
+    P.y = q8_8::from_raw(-1i16);
+    convert(&mut P);
+    OUT_COL[0] = P.col;
+    OUT_ROW[0] = P.row;
+
+    // 1: zero inputs -> 0
+    P.x = q8_8::from_raw(0i16);
+    P.y = q8_8::from_raw(0i16);
+    convert(&mut P);
+    OUT_COL[1] = P.col;
+    OUT_ROW[1] = P.row;
+
+    // 2: positive in-range inputs
+    P.x = q8_8::from_raw(0x0340i16);
+    P.y = q8_8::from_raw(0x0580i16);
+    convert(&mut P);
+    OUT_COL[2] = P.col;
+    OUT_ROW[2] = P.row;
+
+    // 3: large positive input that wraps u8 col (0x7FC0 >> 6 = 0x01FF -> 0xFF; 0x4040 >> 6 = 0x0101 -> 0x01)
+    P.x = q8_8::from_raw(0x4040i16);
+    P.y = q8_8::from_raw(0x7FC0i16);
+    convert(&mut P);
+    OUT_COL[3] = P.col;
+    OUT_ROW[3] = P.row;
+}}
+"#
+        )
+    };
+    let sat_src = make_src(
+        "p.col = ((p.x.raw() as| u16) >> 6u16) as u8;
+         p.row = (p.y.raw() as| u16) >> 6u16;",
+    );
+    let guard_src = make_src(
+        "p.col = if p.x < 0.0 { 0u8 } else { ((p.x.raw() as u16) >> 6u16) as u8 };
+         p.row = if p.y < 0.0 { 0u16 } else { (p.y.raw() as u16) >> 6u16 };",
+    );
+    let compile_size = |src: &str| {
+        let mut prog = aun_front::compile_str(0, src).expect("front #805");
+        prog.opt_goal = aun_ir::OptGoal::Size;
+        aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0xC000,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #805")
+    };
+    let sat_out = compile_size(&sat_src);
+    let guard_out = compile_size(&guard_src);
+    assert!(
+        !sat_out.asm_listing.contains("ld b, h") && !sat_out.asm_listing.contains("ld h, b"),
+        "issue #805: saturating i16->u16 cast must not detour through BC:\n{}",
+        sat_out.asm_listing
+    );
+    assert!(
+        sat_out.resident_bin.len() <= guard_out.resident_bin.len(),
+        "issue #805: saturating cast ({} B) should be <= explicit guard ({} B)\nsat:\n{}\nguard:\n{}",
+        sat_out.resident_bin.len(),
+        guard_out.resident_bin.len(),
+        sat_out.asm_listing,
+        guard_out.asm_listing
+    );
+
+    let run = |out: &aun_z80::LinkOutput| {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+        let col_addr = out.symbols["OUT_COL"] as usize;
+        let row_addr = out.symbols["OUT_ROW"] as usize;
+        let cols: Vec<u8> = cpu.ram[col_addr..col_addr + 4].to_vec();
+        let rows: Vec<u16> = (0..4)
+            .map(|i| u16::from_le_bytes([cpu.ram[row_addr + i * 2], cpu.ram[row_addr + i * 2 + 1]]))
+            .collect();
+        (cols, rows)
+    };
+    let (sat_cols, sat_rows) = run(&sat_out);
+    let (guard_cols, guard_rows) = run(&guard_out);
+    assert_eq!(sat_cols, vec![0, 0, 0x0D, 0x01]);
+    assert_eq!(sat_rows, vec![0, 0, 0x16, 0x01FF]);
+    assert_eq!(sat_cols, guard_cols);
+    assert_eq!(sat_rows, guard_rows);
+}
