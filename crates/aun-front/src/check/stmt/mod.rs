@@ -518,7 +518,7 @@ impl<'a> FnLowerer<'a> {
         value: &Expr,
         span: Span,
     ) -> bool {
-        let IrType::Int(to_it) = *target_ty else {
+        let (IrType::Int(to_it) | IrType::Fixed { base: to_it, .. }) = *target_ty else {
             return false;
         };
         let ExprKind::Cast {
@@ -551,7 +551,7 @@ impl<'a> FnLowerer<'a> {
             return true;
         }
 
-        let ty = IrType::Int(to_it);
+        let ty = target_ty.clone();
         let site_id = self.checker.program.intern_site(span);
         let cur = self.fresh_val();
         self.emit(IrInst::LoadPtr {

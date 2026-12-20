@@ -2013,3 +2013,77 @@ pub fn main() {
         assert_eq!(y_px, (exp_y >> 6) as u16);
     }
 }
+
+#[test]
+fn issue810_inplace_saturating_fixed_point_field_clamp_skips_store_when_in_range() {
+    let src = r#"
+type Vel = fixed<i16, 9>;
+struct Ball { active: bool, x: q8_8, y: q8_8, vx: Vel, vy: Vel }
+
+static mut B: Ball = Ball {
+    active: true,
+    x: q8_8::from_raw(0i16),
+    y: q8_8::from_raw(0i16),
+    vx: Vel::from_raw(0i16),
+    vy: Vel::from_raw(0i16),
+};
+static mut OUT: [i16; 3] = [0i16; 3];
+
+#[inline(never)]
+fn lift(b: &mut Ball) {
+    b.vy = b.vy as| Vel in -64.0..=-1.5546875;
+}
+
+pub fn main() {
+    // -1.5546875 * 512 = -796 (0xFCE4)
+    // 0: already in range (-1000 <= -796) -> unchanged
+    B.vy = Vel::from_raw(-1000i16);
+    lift(&mut B);
+    OUT[0] = B.vy.raw();
+
+    // 1: above upper bound (100 > -796) -> clamped to -796
+    B.vy = Vel::from_raw(100i16);
+    lift(&mut B);
+    OUT[1] = B.vy.raw();
+
+    // 2: at exact boundary (-796) -> unchanged
+    B.vy = Vel::from_raw(-796i16);
+    lift(&mut B);
+    OUT[2] = B.vy.raw();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #810");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #810");
+    let lift_asm = out
+        .asm_listing
+        .split("\nlift:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !lift_asm.contains("__aun_ram +") && lift_asm.contains("ld (ix + 7), 0xE4"),
+        "issue #810: inplace fixed-point clamp must skip store when in range without RAM spill:\n{lift_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    let got: Vec<i16> = (0..3)
+        .map(|i| i16::from_le_bytes([cpu.ram[out_addr + i * 2], cpu.ram[out_addr + i * 2 + 1]]))
+        .collect();
+    assert_eq!(got, vec![-1000, -796, -796]);
+}
