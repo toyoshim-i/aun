@@ -1629,3 +1629,117 @@ pub fn main() {{
     assert_eq!(sat_cols, guard_cols);
     assert_eq!(sat_rows, guard_rows);
 }
+
+#[test]
+fn issue806_ix_iy_field_sub_keeps_dx_in_bc_without_ram_spill() {
+    let make_src = |use_second_param: bool| {
+        let hit_body = if use_second_param {
+            r#"
+#[inline(never)]
+fn test(b: &mut Body, d: &Def) -> bool {
+    let dx: i16 = b.x -% d.x;
+    let dy: i16 = b.y -% d.y;
+    if dx +% dy > d.r {
+        return false;
+    }
+    b.vx = dx +% d.k;
+    b.vy = dy -% d.k;
+    true
+}
+
+#[inline(never)]
+fn hit(b: &mut Body, idx: u8) -> bool {
+    test(b, &DEFS[idx & 3u8])
+}
+"#
+        } else {
+            r#"
+#[inline(never)]
+fn hit(b: &mut Body, idx: u8) -> bool {
+    let d: &Def = &DEFS[idx & 3u8];
+    let dx: i16 = b.x -% d.x;
+    let dy: i16 = b.y -% d.y;
+    if dx +% dy > d.r {
+        return false;
+    }
+    b.vx = dx +% d.k;
+    b.vy = dy -% d.k;
+    true
+}
+"#
+        };
+        format!(
+            r#"
+struct Body {{ x: i16, y: i16, vx: i16, vy: i16 }}
+struct Def {{ x: i16, y: i16, r: i16, k: i16 }}
+
+static mut BODIES: [Body; 2] = [Body {{ x: 0i16, y: 0i16, vx: 0i16, vy: 0i16 }}; 2];
+const DEFS: [Def; 4] = [
+    Def {{ x: 10i16, y: 20i16, r: 5i16, k: 3i16 }},
+    Def {{ x: 30i16, y: 40i16, r: 6i16, k: 4i16 }},
+    Def {{ x: 50i16, y: 60i16, r: 7i16, k: 5i16 }},
+    Def {{ x: 70i16, y: 80i16, r: 8i16, k: 6i16 }},
+];
+static mut SEL: u8 = 0u8;
+static mut RES: u8 = 0u8;
+
+{hit_body}
+
+pub fn main() {{
+    BODIES[0].x = 12i16;
+    BODIES[0].y = 21i16;
+    SEL = 0u8;
+    RES = if hit(&mut BODIES[0], SEL) {{ 1u8 }} else {{ 0u8 }};
+}}
+"#
+        )
+    };
+    for use_second_param in [false, true] {
+        let src = make_src(use_second_param);
+        let mut prog = aun_front::compile_str(0, &src).expect("front #806");
+        prog.opt_goal = aun_ir::OptGoal::Size;
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0xC000,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #806");
+        let target_fn = if use_second_param {
+            "\ntest:\n"
+        } else {
+            "\nhit:\n"
+        };
+        let fn_asm = out
+            .asm_listing
+            .split(target_fn)
+            .nth(1)
+            .unwrap()
+            .split("\nmain:\n")
+            .next()
+            .unwrap();
+        let spill_stores = fn_asm.matches("ld (__aun_ram +").count();
+        assert!(
+            fn_asm.contains("ld b, h\n    ld c, l")
+                && fn_asm.contains("add hl, bc")
+                && spill_stores <= 1,
+            "issue #806 (second_param={use_second_param}): paired IX/IY field sub should keep dx in BC (`add hl, bc`) with at most 1 spill (dy), got {spill_stores}:\n{fn_asm}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+        let res = cpu.ram[out.symbols["RES"] as usize];
+        let b_addr = out.symbols["BODIES"] as usize;
+        let vx = i16::from_le_bytes([cpu.ram[b_addr + 4], cpu.ram[b_addr + 5]]);
+        let vy = i16::from_le_bytes([cpu.ram[b_addr + 6], cpu.ram[b_addr + 7]]);
+        // dx = 12 - 10 = 2, dy = 21 - 20 = 1, dx + dy = 3 <= 5 -> hit = true, vx = 5, vy = -2
+        assert_eq!(res, 1);
+        assert_eq!(vx, 5);
+        assert_eq!(vy, -2);
+    }
+}

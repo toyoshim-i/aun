@@ -1542,6 +1542,7 @@ impl ProgramAnalysis {
                 prev_clobbers = Some(fn_clobbers);
                 fn_clobbers = next_clobbers;
             }
+            unlock_bc_for_intra_block_16bit_spills(program, &fns, &mut fn_clobbers);
             let smc_self_dropped_ref = &smc_self_dropped;
             aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
                 let func = &program.functions[i];
@@ -1577,4 +1578,107 @@ impl ProgramAnalysis {
         }
         out
     }
+}
+
+/// #806: When a function has an intra-block 2-byte SSA value live across a subsequent
+/// `DE`-clobbering 2-byte `BinOp` (e.g. `dx = b.x - d.x; dy = b.y - d.y; dx + dy`),
+/// keeping `dx` in `BC` saves 10 B of RAM store/exchange/reload. If no transitive caller
+/// allocates `B`/`C`/`BC` (so no caller relies on `BC` preservation across this call),
+/// mark `RegMask::BC` as clobbered so `peephole::promote_single_block_spills_to_bc` can
+/// promote the spill to `BC`.
+fn unlock_bc_for_intra_block_16bit_spills(
+    program: &IrProgram,
+    fns: &[FnAnalysis],
+    fn_clobbers: &mut [RegMask],
+) {
+    let n = program.functions.len();
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, f) in program.functions.iter().enumerate() {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::Call { func: cid, .. } = inst
+                    && (*cid as usize) < n
+                {
+                    callees[i].push(*cid as usize);
+                }
+            }
+        }
+    }
+    let mut bc_preserved_needed = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+    for (i, fa) in fns.iter().enumerate() {
+        if fa.reg_alloc.uses_bc() {
+            for &c in &callees[i] {
+                if !bc_preserved_needed[c] {
+                    bc_preserved_needed[c] = true;
+                    work.push(c);
+                }
+            }
+        }
+    }
+    while let Some(u) = work.pop() {
+        for &v in &callees[u] {
+            if !bc_preserved_needed[v] {
+                bc_preserved_needed[v] = true;
+                work.push(v);
+            }
+        }
+    }
+    for (i, func) in program.functions.iter().enumerate() {
+        if func.is_test || fn_clobbers[i].contains(RegMask::BC) || bc_preserved_needed[i] {
+            continue;
+        }
+        if has_intra_block_16bit_de_overlapping_temp(program, func) {
+            fn_clobbers[i] = fn_clobbers[i].union(RegMask::BC);
+        }
+    }
+}
+
+fn has_intra_block_16bit_de_overlapping_temp(program: &IrProgram, func: &IrFunction) -> bool {
+    for bb in &func.blocks {
+        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            inst.for_each_use(|v| {
+                last_use.insert(v, ii);
+            });
+        }
+        let mut word_binop_at: Vec<usize> = Vec::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::BinOp { ty, .. } = inst
+                && program.type_size(ty) == 2
+            {
+                word_binop_at.push(ii);
+            }
+        }
+        if word_binop_at.len() < 2 {
+            continue;
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let is_2b_val = match inst {
+                IrInst::BinOp { op, ty, .. } => {
+                    !matches!(
+                        op,
+                        IrBinOp::Eq
+                            | IrBinOp::Ne
+                            | IrBinOp::Lt
+                            | IrBinOp::Le
+                            | IrBinOp::Gt
+                            | IrBinOp::Ge
+                    ) && program.type_size(ty) == 2
+                }
+                IrInst::LoadPtr { ty, .. } => program.type_size(ty) == 2,
+                _ => false,
+            };
+            if !is_2b_val {
+                continue;
+            }
+            if let Some(d) = inst.dst()
+                && let Some(&lu) = last_use.get(&d)
+                && word_binop_at.iter().any(|&bi| bi > ii && bi < lu)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
