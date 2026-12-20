@@ -1479,7 +1479,8 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                 {
                     preds[tbb].push(bi);
                 }
-                falls_through = !(matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                falls_through = !((matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                    && ops.is_empty())
                     || (matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1));
             }
             if falls_through && bi + 1 < nb && !preds[bi + 1].contains(&bi) {

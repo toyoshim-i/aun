@@ -2353,6 +2353,10 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         }
         let (mut mask, _, _, _, _) = analyze_internal_reg_constraints(program, func);
         mask = mask.union(fns[i].reg_alloc.used_mask());
+        if program.fixed_abi_stack_params.contains_key(&func.id) {
+            // `in stack` prologue pops stack arguments via `pop hl; pop bc; ...; push hl` (#812).
+            mask = mask.union(RegMask::BC);
+        }
         if fns[i].uses_reg_param1 {
             let p1_sz = program.type_size(&func.locals[1].ty);
             mask = mask.union(if p1_sz == 1 { RegMask::E } else { RegMask::DE });

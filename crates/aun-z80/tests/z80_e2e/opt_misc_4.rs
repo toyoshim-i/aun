@@ -2156,3 +2156,169 @@ pub fn main() {
     assert_eq!(&cpu.ram[buf + 80..buf + 84], &[0x30, 0x31, 0x32, 0x33]);
     assert_eq!(&cpu.ram[buf + 160..buf + 164], &[0xFF, 0xFF, 0xFF, 0xFF]);
 }
+
+#[test]
+fn issue812_in_stack_param_prologue_marks_bc_clobbered_in_ipra() {
+    let src = r#"
+static mut TBL: [u16; 4] = [10u16, 20u16, 30u16, 40u16];
+static mut OUT: [u8; 3] = [0u8; 3];
+
+#[inline(never)]
+pub fn callee(idx: u8 in A, p1: &mut u8 in DE, p2: &mut u16 in stack) {
+    if idx >= 4u8 {
+        return;
+    }
+    let v: u16 = TBL[idx];
+    *p1 = v as u8;
+    *p2 = v +% 1u16;
+}
+
+#[inline(never)]
+pub fn caller(slot: u8, idx: u8, c0: u8, c1: u8) -> u8 {
+    let mut want: u8 = if slot == 0u8 { c0 } else { c1 };
+    if want != 0u8 {
+        let mut a: u8 = 0u8;
+        let mut b: u16 = 0u16;
+        callee(idx, &mut a, &mut b);
+        if a == 99u8 {
+            want = 0u8;
+        }
+    }
+    want
+}
+
+pub fn main() {
+    OUT[0] = caller(0u8, 1u8, 0x42u8, 0x77u8);
+    OUT[1] = caller(1u8, 2u8, 0x42u8, 0x77u8);
+    OUT[2] = caller(0u8, 0u8, 0u8, 0x77u8);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #812");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #812");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    assert_eq!(
+        &cpu.ram[out_addr..out_addr + 3],
+        &[0x42, 0x77, 0x00],
+        "issue #812: caller's live `want` must survive `in stack` callee prologue:\n{}",
+        out.asm_listing
+    );
+}
+
+#[test]
+fn issue813_ret_cc_fallthrough_preserves_live_indexed_spill_store() {
+    let src = r#"
+struct Op {
+    col: u8,
+    y: u8,
+    color: u8,
+    mode: u8,
+    str_addr: u16,
+}
+
+static mut LAST_COL: u8 = 0u8;
+static mut LAST_Y: u8 = 0u8;
+static mut MEM: [u8; 64] = [0u8; 64];
+static mut BUF: [u8; 4] = [0x41u8, 0x01u8, 0x42u8, 0u8];
+static mut RECORDED: [u8; 2] = [0u8; 2];
+
+#[inline(never)]
+fn sink(a: u8, b: u8, c: u8, d: u16, e: u8) {
+    LAST_COL = d as u8;
+    LAST_Y = e;
+    for i in 0u8..e {
+        MEM[i & 63u8] = a +% b +% c +% i;
+    }
+}
+
+#[inline(never)]
+fn run(op: &Op) {
+    let start_col: u8 = op.col;
+    let mut col: u8 = start_col;
+    let mut y: u8 = op.y;
+    let fg: u8 = op.color & 0x07u8;
+    let mode: u8 = op.mode;
+    let h: u8 = if mode == 0u8 { 8u8 } else { 12u8 };
+    let pitch: u8 = if mode == 0u8 { 10u8 } else { 13u8 };
+    let max_y: u8 = 200u8 -% h;
+    let reset_rem: u8 = if mode == 0u8 { 0u8 } else { 2u8 };
+    let mut ptr: u16 = op.str_addr;
+    loop {
+        let b0: u8 = unsafe { mem_read_u8(ptr) };
+        ptr = ptr +% 1u16;
+        if b0 == 0u8 {
+            break;
+        }
+        if b0 == 0x01u8 {
+            col = start_col;
+            y = y +% pitch;
+            if y > max_y {
+                break;
+            }
+            continue;
+        }
+        sink(b0, fg, reset_rem, col as u16, h);
+        col = col +% 2u8;
+    }
+}
+
+pub fn main() {
+    let op: Op = Op {
+        col: 38u8,
+        y: 10u8,
+        color: 7u8,
+        mode: 1u8,
+        str_addr: addr_of(BUF),
+    };
+    run(&op);
+    RECORDED[0] = LAST_COL;
+    let op2: Op = Op {
+        col: 12u8,
+        y: 20u8,
+        color: 3u8,
+        mode: 0u8,
+        str_addr: addr_of(BUF),
+    };
+    run(&op2);
+    RECORDED[1] = LAST_COL;
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #813");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #813");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let rec = out.symbols["RECORDED"] as usize;
+    // After 0x41 (col=38->40), 0x01 resets col=start_col (38), 0x42 calls sink(..., col=38, ...).
+    // For op2 (start_col=12): 0x01 resets col=12, 0x42 calls sink(..., col=12, ...).
+    assert_eq!(
+        &cpu.ram[rec..rec + 2],
+        &[38, 12],
+        "issue #813: `start_col` spill store must remain live across conditional `ret z`:\n{}",
+        out.asm_listing
+    );
+}

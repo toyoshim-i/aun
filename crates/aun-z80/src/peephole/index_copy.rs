@@ -70,7 +70,8 @@ pub(super) fn eliminate_redundant_index_reg_copies(lines: &[LirLine]) -> (LineBu
                         label_preds.entry(tp).or_default().push(idx);
                     }
                     let falls_through =
-                        !(matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                        !((matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                            && ops.is_empty())
                             || (matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1));
                     if falls_through
                         && let Some(nxt) = next_non_comment(&kinds, idx + 1)
@@ -796,7 +797,8 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                 {
                     preds[tbb].push(bi);
                 }
-                falls_through = !(matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                falls_through = !((matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                    && ops.is_empty())
                     || (matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1));
             }
             if falls_through && bi + 1 < nb {
