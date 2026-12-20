@@ -223,7 +223,7 @@ fn compute_blob_disk_key(
     use std::collections::BTreeMap;
 
     let mut h = Sha256::new();
-    h.update_str("z80-blob-stage1-v1");
+    h.update_str("z80-blob-stage1-v2");
     h.update_str(aun_ir::disk_cache::compiler_fingerprint());
 
     // 1. BlobContentKey & Stage 1 flags
@@ -233,6 +233,20 @@ fn compute_blob_disk_key(
     h.update_str(&content_key.space_name);
     h.update_bool(content_key.is_primary);
     h.update_u64(content_key.extra_flags);
+    // #814: Explicitly hash owned ROM globals and external ASM indices so multi-space
+    // spilling a `const` global out of a primary blob always invalidates the disk key.
+    let mut rom_gids = blob.rom_global_ids.clone();
+    rom_gids.sort_unstable();
+    h.update_u64(rom_gids.len() as u64);
+    for gid in rom_gids {
+        h.update_u32(gid as u32);
+    }
+    let mut ext_asms = blob.ext_asm_indices.clone();
+    ext_asms.sort_unstable();
+    h.update_u64(ext_asms.len() as u64);
+    for idx in ext_asms {
+        h.update_u32(idx as u32);
+    }
     h.update_bool(reuse_dispatch);
     h.update_bool(size_mode);
     h.update_u64(owned_smc_states.len() as u64);
@@ -504,6 +518,7 @@ fn compute_blob_disk_key(
             continue;
         }
         h.update_u32(gid as u32);
+        h.update_bool(blob_rom_set.contains(&gid));
         h.update_str(&g.name);
         h.update_str(&format!(
             "{:?}{}{}{}{:?}{}{}{:?}{:?}{}",
@@ -1312,6 +1327,91 @@ pub fn main() -> u8 {{
             .zip(out2_uncached.overlays.iter())
         {
             assert_eq!(a.bin, b.bin, "overlay {} bin mismatch", a.state_name);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue814_blob_disk_cache_key_tracks_rom_global_ids_across_multi_space_spill() {
+        let src = r#"
+target t : z80 {
+    space MainRam @ 0x0100..0x0260;
+    space HighMainRam @ 0xD000..0xDFFF;
+    stack MainStack @ 0xBF00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => swap(ops);
+}
+fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+
+static mut OUT: u8 = 0u8;
+
+#[overlay(M::A)]
+const MASKS: [u8; 64] = [
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+    25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8,
+    41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8,
+    49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8,
+    57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8, 64u8,
+];
+
+#[overlay(M::A)]
+#[inline(never)]
+fn use_masks(i: u8) -> u8 {
+    MASKS[i & 63u8] +% MASKS[(i +% 1u8) & 63u8]
+}
+
+machine M {
+    #[swap_boundary]
+    state A;
+    #[swap_boundary]
+    state B;
+    transitions { A -> B; B -> A; }
+    on A {
+        fn step(&mut self, i: u8) {
+            OUT = use_masks(i);
+        }
+    }
+    on B {
+        fn step(&mut self, _i: u8) {}
+    }
+    initial A;
+}
+
+static mut G_M: M = M::new();
+
+pub fn main() {
+    G_M.step(3u8);
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "aun_z80_issue814_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prog = aun_front::compile_str(0, src).expect("front #814");
+        let mut opts1 = CompileOptions::release();
+        opts1.disk_cache_dir = Some(tmp.clone());
+        let out1 = compile_z80_with_options(&prog, &[], opts1).expect("v1 cached #814");
+
+        // Second build with populated disk cache must not suffer a pre-spill/post-spill
+        // cache collision (`undefined symbol 'MASKS'`) and must match uncached output.
+        let mut opts2 = CompileOptions::release();
+        opts2.disk_cache_dir = Some(tmp.clone());
+        let out2 = compile_z80_with_options(&prog, &[], opts2).expect("v2 cached #814");
+
+        let out_uncached =
+            compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("uncached #814");
+        assert_eq!(out1.resident_bin, out_uncached.resident_bin);
+        assert_eq!(out2.resident_bin, out_uncached.resident_bin);
+        assert_eq!(out2.overlays.len(), out_uncached.overlays.len());
+        for (a, b) in out2.overlays.iter().zip(out_uncached.overlays.iter()) {
+            assert_eq!(a.bin, b.bin, "overlay {} mismatch", a.state_name);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
