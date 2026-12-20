@@ -105,14 +105,27 @@ Aun is designed for **near-linear scaling** on multi-core hosts while preserving
 
 ---
 
-## 5. Layer 3: Shared Analysis, *Uchiguri* Allocator & Z80 Codegen (`crates/aun-z80`)
+## 5. Layer 3: Backend Synthesis — WPO-ABI, *Uchiguri* Layout & Codegen
 
-### Single-Pass Whole-Program Analysis (`crates/aun-z80/src/analysis.rs`)
-- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `has_inline_asm`, `uses_reg_param1`, `ix_param_slot`, `reg_c_slot`, `escaped_locals`, `val_sizes`, `fused_cmp_dsts`) plus whole-program `fn_clobbers_c` and `any_nonleaf_uses_ix` once after Layer 2, breaking any circular dependency between `uchiguri` and `codegen`.
-- Multi-local interval coloring (`B`/`C`/`BC`) and bottom-up dirty-callee `RegMask` IPRA (`regalloc.rs`) run in parallel across functions.
+All eleven ISA backends share the same whole-program Layer 3 structure—single-pass analysis, static *Uchiguri* frame layout (or base-relative context frames), target-specific WPO-ABI & IPRA, ISR isolation, and static stack-depth verification—while adapting storage and calling conventions to each CPU:
 
-### *Uchiguri* Static RAM Overlay (`crates/aun-z80/src/uchiguri.rs`)
-Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-states), Aun places non-reentrant function frames in static RAM overlaid by the static call graph:
+| Backend Family | *Uchiguri* / Frame Model | Internal WPO-ABI & Register Strategy |
+|---|---|---|
+| **Z80 (`aun-z80`)** | Fixed flat/banked RAM overlay + per-boundary HSM overlay packing | Deepest WPO-ABI: register args (`A`/`HL`, `E`/`DE`, `C`/`B`/`D`), shared `IX` param promotion (`ix_in_reg`), `IY` secondary ptrs, multi-local `B`/`C`/`BC`/`D`/`E`/`DE` coloring + bottom-up `RegMask` IPRA |
+| **MCS-51 (`aun-mcs51`)** | Harvard `Data`/`IData`/`XData` *Uchiguri* overlay + pointer-space inference | Static frame param slots + `A` / `R2..R5` returns, `DPTR` / bank-register locals |
+| **6502 / 65C816 / SPC700** | Unified Zero/Direct Page + RAM *Uchiguri* overlay | Hot locals & pointers promoted into Zero/Direct Page; register returns (`A`/`X`/`Y`, `YA`) |
+| **M68K / i8086** | Even-aligned 32-bit RAM (`m68k`) / Tiny-model `CS=DS=SS` with `ES` far-segment inference (`i8086`) | Static *Uchiguri* frames + register allocation for hot scalars/pointers |
+| **ARM Cortex-M33 / AArch64 / JieLi `pi32v2`** | Base-register-relative *Uchiguri* state frames (`r9`, `x19`, `r15`) supporting `StaticBss` and `--context` multi-instance | Register-first internal calls + AAPCS / platform C ABI at `pub` / `.h` boundaries; `SramCode` (`VMA != LMA` / `.ram_text`) for `#[hot]` and ISRs |
+| **WebAssembly (`aun-wasm`)** | Linear-memory *Uchiguri* state frames (`StaticBss` + `--context`) | Wasm typed value stack / locals with C `.h` & `.wasm`/`.o` exports |
+
+Below is the deepest reference implementation in `crates/aun-z80`:
+
+### Reference Implementation: Single-Pass Whole-Program Analysis (`crates/aun-z80/src/analysis/`)
+- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `has_inline_asm`, `uses_reg_param1`, `ix_param_slot`, `reg_c_slot`, `escaped_locals`, `val_sizes`, `fused_cmp_dsts`) plus whole-program `fn_clobbers` and `any_nonleaf_uses_ix` once after Layer 2, breaking any circular dependency between `uchiguri` and `codegen`.
+- Multi-local interval coloring (`B`/`C`/`BC`/`D`/`E`/`DE`) and bottom-up dirty-callee `RegMask` IPRA (`regalloc/`) run in parallel across functions.
+
+### Reference Implementation: *Uchiguri* Static RAM Overlay (`crates/aun-z80/src/uchiguri.rs`)
+Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-states), Aun places non-reentrant function frames in static RAM overlaid by the static call graph:
 
 - **Global Placement**: ROM `const` aggregates (`in_rom: true`) occupy 0 RAM; banked globals are placed within their declared `bank_group` bounds; unbanked globals are packed sequentially from `ram_base` (automatically shifted out of switchable bank windows if needed).
 - **Intra-Function Coloring**:
@@ -123,7 +136,7 @@ Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-
   - ISR-reachable functions are placed strictly above `main_end` (zero RAM overlap with main-thread code); non-`#[reentrant]` functions reachable from both `main` and an `#[interrupt]` ISR are rejected.
   - Stack usage comes strictly from the final typed code (`stack_depth.rs`), including pushes/pops, SP changes, nested call return addresses, outlined helpers, and C entry wrappers. `max_stack_bytes` is `Option<u16>`: recursion, opaque instructions, unknown indirect/absolute targets, SP assignments, or unavailable external bodies leave it unknown rather than substituting an estimate.
 
-### WPO-ABI, Register Promotion & Typed LIR Codegen (`crates/aun-z80/src/codegen/`)
+### Reference Implementation: Z80 WPO-ABI, Register Promotion & Typed LIR Codegen (`crates/aun-z80/src/codegen/`)
 - **Calling Convention (WPO-ABI)**:
   - Parameter 0: `A` (1 B) or `HL` (2 B); Parameter 1: `E` (1 B) or `DE` (2 B); additional byte parameters use `C`/`B`/`D` when eligible, otherwise the callee's *Uchiguri* parameter slots.
   - Return value: `A` (1 B) or `HL` (2 B).
@@ -136,9 +149,9 @@ Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-
 
 ---
 
-## 6. Layer 4: Z80 Peephole Optimizer, Outliner & Superoptimizer (`crates/aun-z80/src/peephole/`)
+## 6. Layer 4: Parallel Peephole Optimization, Outlining & Branch Relaxation
 
-Whole-module callee summaries (`compute_module_callee_summaries` and `compute_callee_entry_dead_regs`) are precomputed once in linear time before `run_parallel_fn_peephole` dispatches per-function peephole (with `fn_cache` disk caching) across worker threads. Each function runs up to 10 fixed-point iterations over modular typed passes:
+Backends run per-function peephole passes in parallel over `aun-ir::lir_opt`'s shared $O(1)$ `LabelIndex` / `IndexedView` and content-addressed L2 cache (`run_parallel_fn_peephole` / `run_parallel_text_peephole_cached_with_key`). As the deepest example, `crates/aun-z80/src/peephole/` precomputes whole-module callee summaries (`compute_module_callee_summaries` and `compute_callee_entry_dead_regs`) once in linear time before dispatching per-function peephole (with `fn_cache` disk caching) across worker threads. Each Z80 function runs up to 10 fixed-point iterations over modular typed passes:
 
 1. **`local::run_pass`**: Z80 local idioms (`ld r, r`, `cp 0` -> `or a`, `ld a, 0` -> `xor a`, `inc/dec (ix+d)`, `inc/dec (hl)`, `call f; ret` -> `jp f`).
 2. **`reg_cache::eliminate_redundant_reg_reloads`**: CFG-aware `RegCache` tracking `(0xXXXX)` and `(ix + d)` across forward-DAG edges via predecessor intersection.

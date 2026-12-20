@@ -7,7 +7,7 @@ category: guide
 # Aun Language and Compiler Design Specification
 
 > [!NOTE]
-> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for 8/16/32/64-bit retro and embedded CPUs (**Z80**, **MCS-51**, **MOS 6502 / RP2A03 / HuC6280**, **WDC 65C816 / 5A22**, **Sony SPC700**, **Motorola 68000**, **Intel 8086**, **ARM Cortex-M33**, **AArch64**, and **JieLi pi32v2**), centered on **first-class state machines** and **static memory layout**.
+> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for 8/16/32/64-bit retro, embedded, and WebAssembly targets (**Z80**, **MCS-51**, **MOS 6502 / RP2A03 / HuC6280**, **WDC 65C816 / 5A22**, **Sony SPC700**, **Motorola 68000**, **Intel 8086**, **ARM Cortex-M33**, **AArch64**, **JieLi pi32v2**, and **WebAssembly `wasm32`**), centered on **first-class state machines**, **static memory layout (*Uchiguri*)**, and **whole-program optimizing ABIs (WPO-ABI)**.
 >
 > The name draws from three ideas: the Buddhist sculptor's tradition of *ichiboku-zukuri* (carving a statue directly out of a single tree trunk, hollowing out the interior via *uchiguri*), the paired *Kongōrikishi* temple guardians (*Agyō* and *Ungyō*) standing watch against invalid state (representing static and dynamic checks), and *A-Un*—the beginning and the end—expressing state machines operating in seamless harmony with the hardware.
 
@@ -31,10 +31,15 @@ category: guide
 | **AD-12** | `Pool<T, N>` Handle Layout | `Handle<T>` is **always 1 byte (`u8`)** (`N <= 255`) in both Debug and Release; Debug uses a separate side table for UAF/bounds checks, eliminated (0 bytes) in Release |
 
 ### Detailed Specifications
-- [Language Reference](language-reference.md)
-- [Target Definitions, *Uchiguri* Memory, Banks, and Overlays](target-and-memory.md)
-- [IR (`aun-ir`) and Host Interpreter (`aun-interp`)](ir-and-interpreter.md)
-- [Z80 Backend, WPO-ABI, and Built-in Assembler/Linker (`aun-z80`)](z80-backend.md)
+- [Compiler Internals](internals.md) — 5-layer pipeline, MIR optimizer, parallelism, caching, and backend architecture
+- [Language Reference](language-reference.md) — Syntax, type system, borrows, `Pool`/`Handle`, state machines, and FFI
+- [Target Definitions, *Uchiguri* Memory, Banks, and Overlays](target-and-memory.md) — Target DSL, memory spaces, banking, ISRs, and overlays
+- [IR (`aun-ir`) and Host Interpreter (`aun-interp`)](ir-and-interpreter.md) — Target-independent IR, middle-end passes, and host test runner
+- [Common Linker & ELF32 Interchange (`aun-link`)](linker-and-elf.md) — Post-WPO linking, ELF32 `ET_REL`/`ET_EXEC`, and target image packaging
+- **ISA Backend Specifications**:
+  - 8-bit: [Z80 (`aun-z80`)](z80-backend.md) · [MCS-51 (`aun-mcs51`)](mcs51-backend.md) · [MOS 6502 / RP2A03 / HuC6280 (`aun-6502`)](mos6502-backend.md) · [Sony SPC700 (`aun-spc700`)](spc700-backend.md)
+  - 16-bit: [WDC 65C816 / 5A22 (`aun-65816`)](wdc65816-backend.md) · [Intel 8086 (`aun-i8086`)](i8086-backend.md)
+  - 32/64-bit & WebAssembly: [Motorola 68000 (`aun-m68k`)](m68k-backend.md) · [ARM Cortex-M33 (`aun-arm`)](arm-backend.md) · [AArch64 (`aun-aarch64`)](aarch64-backend.md) · [JieLi pi32v2 (`aun-pi32v2`)](pi32v2-backend.md) · [WebAssembly `wasm32` (`aun-wasm`)](wasm32-backend.md)
 
 ---
 
@@ -56,10 +61,8 @@ flowchart TD
         CHK["Dynamic Check Node Insertion (Eliminated in Release)"]
     end
     IR --> Interp["aun-interp (Host Test Execution)"]
-    IR --> Z80["aun-z80 (WPO-ABI / Instruction Selection / Built-in Assembler & Linker)"]
-    IR --> Backends["aun-mcs51 / aun-6502 / aun-65816 / aun-spc700 / aun-m68k / aun-i8086 / aun-arm / aun-aarch64 / aun-pi32v2"]
-    Z80 --> Out["resident.bin + ovl_*.bin + manifest.json + .asm/.sym"]
-    Backends --> Link["aun-link (.elf / .bin / .ihx / .nes / .pce / .sfc / .spc / .md / .com / .uf2)"]
+    IR --> Backends["ISA Backends (11 Targets: WPO-ABI, Uchiguri / Frame Layout, RegAlloc, Peephole)\naun-{z80, mcs51, 6502, 65816, spc700, m68k, i8086, arm, aarch64, pi32v2, wasm}"]
+    Backends --> Link["aun-link & Target Packagers\n(.bin / .elf / .ihx / .nes / .pce / .sfc / .spc / .md / .com / .uf2 / .s / .wasm / .h / manifest.json)"]
 ```
 
 ---
@@ -70,7 +73,7 @@ flowchart TD
 
 * **Strict integer types (no implicit 16-bit promotion)**: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `bool`. Mixed-width operations require explicit `as` casts.
 * **First-class fixed-point types**: `q8_8` (signed 16-bit, 8 fractional bits), `q10_6` (signed 16-bit, 6 fractional bits), and generic `fixed<Base, FracBits>`.
-  - `v.int()` reads the high byte (`H`) directly for `q8_8` (0T shift), and generates an optimized 2-bit left shift + high-byte extraction for `q10_6`.
+  - Byte-aligned fractional widths such as `q8_8::int()` lower to a zero-shift high-byte extraction on 8-bit targets (and a single arithmetic right shift on 16/32/64-bit targets); `q10_6::int()` lowers to minimal target-specific shift sequences.
 * **References and handles (AD-3)**:
   - `&T` / `&mut T`: Permitted only for function parameters and local variables (storing them in `struct` or `state` fields is a compile-time error). `&mut T` is exclusive within its scope (aliasing is forbidden).
   - `&const [T]`: Read-only slice pointing to ROM / static constant data. May be stored in `struct` and `state` fields.
@@ -145,15 +148,23 @@ machine Ball {
 
 ### 3.3 Static Memory Allocation & *Uchiguri* (RAM Overlay)
 
-* All local variables, global variables, and state machines are placed at **fixed RAM addresses** by default (zero `IX+d` stack frames).
-* The compiler constructs a unified interference graph combining the **function call graph** and the **state machine exclusivity tree**, using graph coloring to assign the same RAM addresses to variables that can never be live simultaneously.
+* Non-reentrant local variables, global variables, and state machines are placed in **static *Uchiguri* frames** rather than per-call stack frames—at fixed addresses on 8/16-bit targets (zero stack-frame indexing overhead) or base-register-relative frames (`r9` on ARM Cortex-M33, `x19` on AArch64, `r15` on JieLi `pi32v2`, linear-memory base on `wasm32`) to support both static-BSS and `--context` multi-instance modes.
+* The compiler constructs a unified interference graph combining the **function call graph** and the **state machine exclusivity tree**, using graph coloring to assign the same RAM addresses/offsets to variables that can never be live simultaneously.
 * Interrupt service routine (ISR) call graphs are treated as always interfering with the main thread, guaranteeing 100% separation from main-thread RAM regions.
 * Only functions explicitly annotated with `#[reentrant]` use stack frames for recursion.
-* At link time, the compiler statically computes the maximum stack depth (maximum call-graph depth x 2 bytes + interrupt nesting save area) and fails the build if it exceeds the declared `stack` budget.
+* At link time, the compiler statically computes the maximum stack depth from the final emitted code (return addresses, register saves, and interrupt nesting) and fails the build if it exceeds the declared `stack` budget.
+
+### 3.4 Whole-Program Optimizing ABI (WPO-ABI)
+
+Because Aun compiles all `.aun` modules of a program together (AD-5), **internal functions are not bound to a rigid, stack-heavy C calling convention**. Instead, each backend synthesizes a target-appropriate **WPO-ABI** across the whole call graph:
+
+* **Per-function internal conventions**: Internal functions pass hot arguments in target registers and place overflow arguments in the callee's *Uchiguri* static parameter slots (never pushing to the hardware stack unless `#[reentrant]`). Backends with scarce registers (most aggressively `aun-z80`, and also `aun-6502`, `aun-mcs51`, `aun-65816`, `aun-spc700`, `aun-i8086`, `aun-m68k`, `aun-arm`) combine this with pointer-register sharing (e.g., keeping a struct pointer live in `IX` across helper calls on Z80) and **bottom-up interprocedural register clobber propagation (IPRA)** so callers only save registers that are both live and actually clobbered by the callee.
+* **Standard ABI boundaries**: Public exports (`pub fn`, `#[export_name]`), `extern` FFI routines, and linkable library targets (`--format sdasz80`, `darwin-s`/`elf-s`, `pi32v2`, `wasm32`) automatically bridge to the platform's standard C / host ABI (such as SDCC `--sdcccall(1)` on Z80, AAPCS on ARM/AArch64, or WebAssembly module exports).
+* See each backend specification (for example [Z80](z80-backend.md#1-z80-wpo-abi--calling-conventions), [MOS 6502](mos6502-backend.md#31-registers--internal-wpo-abi), [MCS-51](mcs51-backend.md), [ARM Cortex-M33](arm-backend.md)) for exact per-ISA register assignments.
 
 ---
 
-### 3.4 Target Definitions: Memory Spaces, Banks, Interrupts, and Overlays
+### 3.5 Target Definitions: Memory Spaces, Banks, Interrupts, and Overlays
 
 Hardware-specific details are declared once in a target definition file (e.g., `board/pc88sr.aun`).
 
@@ -229,7 +240,7 @@ target pc88sr : z80 {
 
 ---
 
-### 3.5 Register-Explicit FFI (Existing Assembly Interop)
+### 3.6 Register-Explicit FFI (Existing Assembly Interop)
 
 Declaration syntax for safely calling existing assembly routines such as `bbb88`'s `hal_pc88.s` or `mdxnt`:
 
@@ -249,7 +260,7 @@ extern "asm" {
 
 ---
 
-### 3.6 Dynamic Checks (Debug) and Panic Handler
+### 3.7 Dynamic Checks (Debug) and Panic Handler
 
 | Check Category | What Is Detected | Release Behavior |
 | :--- | :--- | :--- |
@@ -275,22 +286,21 @@ extern "asm" {
 
 ---
 
-## 4. Implementation Roadmap (Rust Workspace Layout)
+## 4. Workspace Layout
 
-Planned repository layout (`~/Work/aun`):
-* `crates/aun-front` — Lexer, Parser, AST, Type Checker, Second-Class Borrow Checker, Static State Machine Verifier
-* `crates/aun-ir` — Target-independent IR, *Uchiguri* (static RAM overlay allocator), SoA lowering, Bank/DI optimizer
-* `crates/aun-interp` — IR interpreter (host execution engine for `aun test` + transition tracing)
-* `crates/aun-z80` — WPO-ABI, Z80 instruction selection, peephole optimizer, built-in Z80 assembler & whole-program linker
-* `crates/aun-cli` — `aun build`, `aun test`, `aun inspect` (RAM map, T-state estimates, state transition diagrams)
+The compiler is organized as a multi-crate Rust workspace:
 
-### Development Phases
-1. **Phase 1 (Core Language + Minimal Z80 Output)**
-   - Primitive types (`u8`/`i16`/`q8_8`/`q10_6`), `struct`, arrays, functions, second-class references, and host test execution via `aun-interp`.
-   - Built-in Z80 assembler & linker, call-graph static RAM overlay (*Uchiguri* v1), and register-explicit FFI.
-2. **Phase 2 (State Machines + `bbb88` MVP Benchmark)**
-   - `machine`/`state`/`transitions` (static + dynamic transition checks, `JP (HL)` dispatch) and `Pool<T, N>` automatic SoA expansion.
-   - **Milestone**: Rewrite part of `bbb88`'s `physics` / `stage1` in Aun, link with the existing `hal_pc88.s`, and compare binary size and T-states on QUASI88 against the SDCC and hand-written ASM versions.
-3. **Phase 3 (Hardware Spaces, Overlays, and Multi-ISA Expansion)**
-   - `bank_group`, `interrupt_controller`, `overlay_slot`, and top-level state-linked multi-binary overlays.
-   - Multi-ISA backends via shared `aun-link` ELF32 / image packaging and AArch64 / JieLi `pi32v2` `.s`/`.h` module emission (`aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, `aun-m68k`, `aun-i8086`, `aun-arm`, `aun-aarch64`, and `aun-pi32v2`).
+* **Frontend & Middle-End**:
+  * `crates/aun-front` — Parallel lexer, parser, AST, strict-width type checker, second-class borrow checker, and static state machine verifier
+  * `crates/aun-ir` — Target-independent MIR, unified SSA/optimization pipeline (`SCCP`, `GVN`, `LICM`, `OSR`, `VRP`, auto-clustering, inliner, `finite`, `specialize`), parallel/LIR helpers, and 2-level disk cache
+  * `crates/aun-interp` — Host IR interpreter (`aun test`, state transition tracing, and translation validation)
+* **ISA Backends (11 Targets — WPO-ABI, *Uchiguri* / Frame Layout, RegAlloc, Peephole & Target Assemblers)**:
+  * 8-bit: `crates/aun-z80`, `crates/aun-mcs51`, `crates/aun-6502`, `crates/aun-spc700`
+  * 16-bit: `crates/aun-65816`, `crates/aun-i8086`
+  * 32/64-bit & WebAssembly: `crates/aun-m68k`, `crates/aun-arm`, `crates/aun-aarch64`, `crates/aun-pi32v2`, `crates/aun-wasm`
+* **Linking & Tooling**:
+  * `crates/aun-link` — Shared ELF32 (`ET_REL`/`ET_EXEC`) linker and target image converters (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.com`, `.uf2`, `.sym`)
+  * `crates/aun-lsp` — Language Server Protocol implementation (`aun lsp`)
+  * `crates/aun-cli` — CLI driver (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun guide`, `aun doc`)
+
+For detailed implementation notes on each layer, see [Compiler Internals](internals.md).

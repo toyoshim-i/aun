@@ -1,18 +1,18 @@
 ---
 id: z80-backend
-title: Z80 Backend, WPO-ABI, and Built-in Linker
-summary: Z80 codegen, register allocation, peephole/outliner, SDCC --sdcccall 1 FFI, and external .s linking.
+title: Z80 Backend and Built-in Assembler/Linker
+summary: Z80 WPO-ABI, codegen, register allocation, peephole/outliner, SDCC --sdcccall 1 FFI, and external .s linking.
 category: guide
 ---
-# Aun Z80 Backend, WPO-ABI, and Built-in Assembler/Linker (`aun-z80`)
+# Aun Z80 Backend and Built-in Assembler/Linker (`aun-z80`)
 
-This document specifies how `aun-z80` lowers `aun-ir` to Z80 machine code, optimizes calling conventions via whole-program analysis, assembles both Aun-generated code and existing SDASZ80 (`.s`) files, and links resident and overlay binaries in one pass.
+This document specifies how `aun-z80` lowers `aun-ir` to Z80 machine code, implements Aun's [WPO-ABI](design-spec.md#34-whole-program-optimizing-abi-wpo-abi) on the Z80 register set, assembles both Aun-generated code and existing SDASZ80 (`.s`) files, and links resident and overlay binaries in one pass.
 
 ---
 
-## 1. Whole-Program Optimizing ABI (WPO-ABI)
+## 1. Z80 WPO-ABI & Calling Conventions
 
-Because Aun compiles the entire program as a single unit (AD-5), internal functions do not need a rigid, stack-heavy C calling convention.
+Aun's [WPO-ABI](design-spec.md#34-whole-program-optimizing-abi-wpo-abi) is a compiler-wide principle shared across backends; on Z80, where GP registers are scarce and `(ix + d)` stack frames are expensive, `aun-z80` applies it aggressively across internal functions while bridging `pub fn` exports to standard C ABIs (such as SDCC `--sdcccall(1)`).
 
 ### 1.1 Internal Calling Convention
 - **Register-first parameter passing**:
@@ -31,7 +31,7 @@ Because Aun compiles the entire program as a single unit (AD-5), internal functi
   - Uses the exact register bindings and `clobbers(...)` declared in the `extern "asm"` signature.
 
 ### 1.2 `#[reentrant]` Functions
-- Functions explicitly annotated `#[reentrant]` are reserved for recursive / main+ISR-shared routines that spill locals to the hardware stack frame (via `PUSH`/`POP` or `IX` frame) or clone per-context copies. Currently non-`#[reentrant]` recursion and main/ISR sharing are rejected at compile time; full stack-frame lowering, `#[isr_entry]` library roots, and main/ISR auto-cloning are tracked in issue `#21`.
+- Functions explicitly annotated `#[reentrant]` (or `#[reentrant(max_depth = N)]`) are reserved for recursive / main+ISR-shared routines that save/restore locals on the hardware stack frame so they can be re-entered safely while preserving static stack bounds when `max_depth` is specified. Non-`#[reentrant]` recursion and main/ISR sharing are rejected at compile time.
 
 ---
 
@@ -149,7 +149,7 @@ To assemble existing `.s` files directly without manual conversion, the assemble
 
 ---
 
-## 6. Relocatable SDASZ80 Output (`--format sdasz80`) & Implemented Optimizations
+## 5. Relocatable SDASZ80 Output (`--format sdasz80`) & Implemented Optimizations
 
 For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun build --format sdasz80 [--release] [-o <dir>] <file.aun>` emits relocatable SDASZ80 `.s` assembly (`crates/aun-z80/src/sdasz80.rs`):
 
