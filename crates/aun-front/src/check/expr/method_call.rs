@@ -256,6 +256,116 @@ impl<'a> FnLowerer<'a> {
                                 });
                                 return Some((dst.unwrap_or(0), sig.ret_ty));
                             }
+                            // #820: If `receiver` is a narrowed `match` view (e.g. `match G { B(s) => s.only_b() }`)
+                            // and every leaf state in that state's subtree resolves `method` to the same
+                            // concrete implementation `fid`, emit a direct `IrInst::Call` instead of
+                            // `IrInst::StateDispatch` so single-state methods avoid dispatch stubs & SMC tables.
+                            let narrowed_fid: Option<u32> = if let Some((vmid, sid, _, _)) =
+                                self.match_view_for_expr(receiver)
+                                && vmid == mid
+                            {
+                                let leaf_ids: Vec<u8> = if mdef.states[sid as usize].is_leaf {
+                                    vec![sid]
+                                } else {
+                                    mdef.states
+                                        .iter()
+                                        .filter(|st| st.is_leaf && mdef.is_ancestor(sid, st.id))
+                                        .map(|st| st.id)
+                                        .collect()
+                                };
+                                let mut resolved: Option<u32> = None;
+                                let mut all_same = !leaf_ids.is_empty();
+                                for lid in leaf_ids {
+                                    let fid_opt =
+                                        mdef.ancestors(lid).into_iter().rev().find_map(|a| {
+                                            mdef.states[a as usize].methods.get(method).copied()
+                                        });
+                                    match (resolved, fid_opt) {
+                                        (_, None) => {
+                                            all_same = false;
+                                            break;
+                                        }
+                                        (None, Some(f)) => resolved = Some(f),
+                                        (Some(prev), Some(f)) if prev != f => {
+                                            all_same = false;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if all_same { resolved } else { None }
+                            } else {
+                                None
+                            };
+                            if let Some(fid) = narrowed_fid {
+                                let req_banks = self.checker.program.functions[fid as usize]
+                                    .requires_banks
+                                    .clone();
+                                for req_bank in &req_banks {
+                                    self.check_bank_mapped(
+                                        req_bank,
+                                        &format!("calling `{method}`"),
+                                        expr.span,
+                                    );
+                                }
+                                if self.checker.program.functions[fid as usize].requires_di
+                                    && !self.irq_disabled
+                                {
+                                    self.checker.error(
+                                        format!(
+                                            "interrupt safety violation: calling `{method}` requires `di` (use `critical {{ ... }}`, `with bank(...)`, or an ISR)"
+                                        ),
+                                        expr.span,
+                                    );
+                                }
+                                let (ret_ty, is_sret) = if let Some((_, agg_ty)) =
+                                    self.checker.fn_sret.get(&fid)
+                                {
+                                    (agg_ty.clone(), true)
+                                } else {
+                                    (
+                                        self.checker.program.functions[fid as usize].ret_ty.clone(),
+                                        false,
+                                    )
+                                };
+                                let mut call_args =
+                                    Vec::with_capacity(1 + args.len() + usize::from(is_sret));
+                                call_args.push(raddr);
+                                for arg in args {
+                                    let (av, _) = self.lower_expr(arg, None)?;
+                                    call_args.push(av);
+                                }
+                                if is_sret {
+                                    let ret_slot = self.alloc_local_slot(
+                                        "__sret_tmp".into(),
+                                        ret_ty.clone(),
+                                        true,
+                                    );
+                                    let ret_addr = self.fresh_val();
+                                    self.emit(IrInst::AddrLocal {
+                                        dst: ret_addr,
+                                        slot: ret_slot,
+                                    });
+                                    call_args.push(ret_addr);
+                                    self.emit(IrInst::Call {
+                                        dst: None,
+                                        func: fid,
+                                        args: call_args,
+                                    });
+                                    return Some((ret_addr, ret_ty));
+                                }
+                                let dst = if ret_ty == IrType::Unit {
+                                    None
+                                } else {
+                                    Some(self.fresh_val())
+                                };
+                                self.emit(IrInst::Call {
+                                    dst,
+                                    func: fid,
+                                    args: call_args,
+                                });
+                                return Some((dst.unwrap_or(0), ret_ty));
+                            }
                             // Dispatched state method
                             let (ret_ty, is_sret) = mdef
                                 .states

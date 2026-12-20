@@ -491,3 +491,99 @@ pub fn main() {
         out.memory_report.layout_warnings
     );
 }
+
+#[test]
+fn issue820_skip_patchable_dispatch_stubs_and_smc_entries_for_narrowed_methods() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+}
+
+static mut LOG: u8 = 0u8;
+
+#[strict_transitions]
+#[dispatch(patchable)]
+machine M {
+    initial Boot;
+    state Boot;
+    #[swap_boundary(MainRam)]
+    state A;
+    #[swap_boundary(MainRam)]
+    state B;
+
+    transitions {
+        Boot -> A;
+        Boot -> B;
+        A -> Boot;
+        B -> Boot;
+    }
+
+    on Boot {
+        fn common(&mut self) { LOG = LOG +% 1u8; }
+        fn only_b(&mut self) {}
+    }
+    on A {
+        fn common(&mut self) { LOG = LOG +% 2u8; }
+    }
+    on B {
+        fn common(&mut self) { LOG = LOG +% 4u8; }
+        fn only_b(&mut self) { LOG = LOG +% 8u8; }
+    }
+}
+
+static mut G: M = M::new();
+
+fn on_swap(_ops: &const [LoadOp]) {}
+
+pub fn main() {
+    match G {
+        Boot(s) => s.goto(B {}),
+        _ => {}
+    }
+    match G {
+        B(s) => s.only_b(),
+        _ => {}
+    }
+    G.common();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #820");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xB000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #820");
+    // `only_b` is only called through narrowed `B(s) => s.only_b()`, so `M_disp_only_b`
+    // must be omitted while `M_disp_common` is still emitted.
+    assert!(
+        !out.symbols.contains_key("M_disp_only_b") && !out.asm_listing.contains("M_disp_only_b"),
+        "issue #820: M_disp_only_b stub should be omitted:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.symbols.contains_key("M_disp_common"),
+        "issue #820: M_disp_common stub should still exist"
+    );
+    // And overlay A's SMC table (if emitted) should only have 1 entry (`common`), not 2!
+    for ovl in &out.overlays {
+        assert!(
+            !ovl.asm_listing.contains("only_b") || ovl.state_name.contains('B'),
+            "issue #820: sibling overlay {} should not reference `only_b`:\n{}",
+            ovl.state_name,
+            ovl.asm_listing
+        );
+    }
+    // Static stack analysis must also stay clean (thanks to #821 resolving direct overlay calls).
+    assert!(
+        out.stack_analysis.unknowns.is_empty(),
+        "issue #820: stack analysis should stay resolved: {:?}",
+        out.stack_analysis.unknowns
+    );
+}

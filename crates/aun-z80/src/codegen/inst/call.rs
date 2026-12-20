@@ -980,21 +980,34 @@ impl<'a> EmitCtx<'a> {
                             .collect(),
                     )
                 };
+                let caller_in_overlay = self.plan.is_fn_in_overlay(self.func.id as usize);
+                let callee_in_overlay = self.plan.is_fn_in_overlay(cidx);
+                let resolve_direct_call_sym = |sym: String| -> String {
+                    if !callee_in_overlay || caller_in_overlay {
+                        return sym;
+                    }
+                    if let Some(&addr) = self.resolved_overlay_syms.get(&sym) {
+                        return format!("0x{addr:04X}");
+                    }
+                    if self.pass1_placeholders {
+                        return format!("0x{:04X}", 0xF001u16.wrapping_add(cidx as u16));
+                    }
+                    sym
+                };
                 if use_ix_static_fast_call && !callee_only_fast {
+                    let target = resolve_direct_call_sym(format!("{callee_sym}__ix"));
                     self.asm
                         .emit_annotated(
-                            b::build(
-                                b::Opcode::Call,
-                                vec![b::symbol(format!("{}__ix", callee_sym))],
-                            ),
+                            b::build(b::Opcode::Call, vec![b::arg(&target)]),
                             uses_annot.clone(),
                             None,
                         )
                         .unwrap();
                 } else {
+                    let target = resolve_direct_call_sym(callee_sym);
                     self.asm
                         .emit_annotated(
-                            b::build(b::Opcode::Call, vec![b::arg(&callee_sym)]),
+                            b::build(b::Opcode::Call, vec![b::arg(&target)]),
                             uses_annot.clone(),
                             None,
                         )

@@ -1479,21 +1479,8 @@ pub fn emit_z80_lir_with_overlays(
 
     // Emit state machine dispatch tables, SMC stubs, and transition bitmasks
     for mdef in &program.machines {
-        let mut method_names: BTreeSet<String> = BTreeSet::new();
-        let mut has_on_exit = false;
-        for st in &mdef.states {
-            if st.on_exit.is_some() {
-                has_on_exit = true;
-            }
-            for m in st.methods.keys() {
-                method_names.insert(m.clone());
-            }
-        }
-        for (mid, mname) in program.naked_state_methods.keys() {
-            if *mid == mdef.id {
-                method_names.insert(mname.clone());
-            }
-        }
+        let has_on_exit = mdef.states.iter().any(|s| s.on_exit.is_some());
+        let methods: Vec<String> = runtime::smc_methods(program, mdef);
         // Transition bitmask table (omitted in Release when transition checks are disabled!)
         if opts.check_transitions {
             asm.emit_item(crate::lir::LirItem::Blank).unwrap();
@@ -1528,7 +1515,6 @@ pub fn emit_z80_lir_with_overlays(
                 &mut asm,
             );
         }
-        let methods: Vec<String> = method_names.iter().cloned().collect();
         let has_boundaries = plan
             .machine_has_boundaries
             .get(mdef.id as usize)

@@ -579,7 +579,14 @@ pub fn partition_program(
                         let vi = *v as usize;
                         if vi < n {
                             let v_owner = fn_owner[vi];
-                            if !owner_visible_from(program, v_owner, u_owner) {
+                            // Direct calls from Resident to state methods (`owner_state.is_some()`)
+                            // are only emitted by the compiler inside narrowed `match G { B(s) => s.m() }`
+                            // arms where state `B` is statically proven active and loaded (#820).
+                            let narrowed_resident_dispatch = u_owner == OverlayOwner::Resident
+                                && program.functions[vi].owner_state.is_some();
+                            if !narrowed_resident_dispatch
+                                && !owner_visible_from(program, v_owner, u_owner)
+                            {
                                 return Err(format!(
                                     "illegal cross-overlay call from `{}` ({}) to `{}` ({})",
                                     f.name,

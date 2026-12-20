@@ -4,19 +4,74 @@ use crate::lir::{LirEmission, Reg8, Reg16};
 use aun_ir::*;
 use std::collections::HashMap;
 
+/// Returns the sorted list of methods on `mdef` that actually require a runtime dispatch
+/// stub (`M_disp_<method>`) and (for `#[dispatch(patchable)]`) an entry in each state's
+/// SMC table (#820). Methods whose call sites were all devirtualized (e.g. narrowed
+/// `match G { B(s) => s.only_b() }`) or never dispatched are omitted.
 pub(in crate::codegen) fn smc_methods(program: &IrProgram, mdef: &MachineDef) -> Vec<String> {
-    let mut methods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut all_methods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for st in &mdef.states {
         for m in st.methods.keys() {
-            methods.insert(m.clone());
+            all_methods.insert(m.clone());
         }
     }
     for (mid, mname) in program.naked_state_methods.keys() {
         if *mid == mdef.id {
-            methods.insert(mname.clone());
+            all_methods.insert(mname.clone());
         }
     }
-    methods.into_iter().collect()
+    if all_methods.is_empty() {
+        return Vec::new();
+    }
+
+    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let disp_prefix = format!("{}_disp_", mdef.name);
+    let scan_asm_template = |template: &str, used: &mut std::collections::BTreeSet<String>| {
+        if !template.contains(&disp_prefix) {
+            return;
+        }
+        for m in &all_methods {
+            if template.contains(&format!("{disp_prefix}{m}")) {
+                used.insert(m.clone());
+            }
+        }
+    };
+
+    for func in &program.functions {
+        if func.is_test || func.blocks.is_empty() {
+            continue;
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } if *machine_id == mdef.id => {
+                        used.insert(method.clone());
+                    }
+                    IrInst::ExternCall { extern_fn, .. } => {
+                        for ((mid, mname), &eid) in &program.naked_dispatch_externs {
+                            if *mid == mdef.id && eid == *extern_fn {
+                                used.insert(mname.clone());
+                            }
+                        }
+                    }
+                    IrInst::InlineAsm { template, .. } => {
+                        scan_asm_template(template, &mut used);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for nb in program.naked_bodies.values() {
+        scan_asm_template(&nb.template, &mut used);
+    }
+
+    all_methods
+        .into_iter()
+        .filter(|m| used.contains(m))
+        .collect()
 }
 
 pub(in crate::codegen) fn smc_uses_table_binder(
