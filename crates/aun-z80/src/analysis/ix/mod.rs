@@ -277,7 +277,7 @@ pub(super) fn detect_ix_param(
                                     && field_vals.iter().all(|(_, fv, _)| *fv != v)
                             }
                             IrInst::StoreLocal { val, .. } => *val == v,
-                            IrInst::Call { .. } => disp == 0,
+                            IrInst::Call { .. } | IrInst::StateDispatch { .. } => disp == 0,
                             IrInst::ExternCall {
                                 extern_fn, args, ..
                             } => {
@@ -647,7 +647,7 @@ pub(super) fn detect_ix_local(
                                     false
                                 }
                             }
-                            IrInst::Call { .. } => disp == 0,
+                            IrInst::Call { .. } | IrInst::StateDispatch { .. } => disp == 0,
                             IrInst::ExternCall {
                                 extern_fn, args, ..
                             } => {
@@ -1986,7 +1986,7 @@ pub(in crate::analysis) fn detect_ix_local_alias_slots(
                                 IrInst::MemCopy {
                                     dst_addr, src_addr, ..
                                 } => *dst_addr == v || *src_addr == v,
-                                IrInst::Call { .. } => disp == 0,
+                                IrInst::Call { .. } | IrInst::StateDispatch { .. } => disp == 0,
                                 IrInst::ExternCall {
                                     extern_fn, args, ..
                                 } => {

@@ -1899,3 +1899,117 @@ pub fn main() {
     // -1024 mode 1: q=-256, base=-128, -1024 + (-128 - -16) = -1136
     assert_eq!(got, vec![1024, 1136, 1248, 1344, -1344, -1136]);
 }
+
+#[test]
+fn issue809_state_dispatch_preserves_caller_ix_pinning() {
+    let src = r#"
+target t : z80 {
+    space Ram @ 0x8000..0xFFFF;
+}
+
+struct Ball {
+    active: bool,
+    x: i16,
+    y: i16,
+    vx: i16,
+    vy: i16,
+    x_px: u8,
+    y_px: u16,
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    state Stage1;
+    initial Boot;
+    transitions { Boot -> Stage1; Stage1 -> Boot; }
+    on Boot {
+        fn step_ball_fast(_b: &mut Ball, _bi: u8) {}
+    }
+    on Stage1 {
+        fn step_ball_fast(b: &mut Ball, bi: u8) {
+            b.x = b.x +% (bi as i16);
+        }
+    }
+}
+
+static mut G_GAME: Game;
+static mut G_BALLS: [Ball; 3];
+
+#[inline(never)]
+fn helper(b: &mut Ball) {
+    b.x = b.x +% b.vx;
+    b.y = b.y +% b.vy;
+}
+
+#[inline(never)]
+fn step_ball(b: &mut Ball, bi: u8) {
+    b.x = b.x +% b.vx;
+    b.y = b.y +% b.vy;
+    b.vx = b.vx +% 1i16;
+    b.vy = b.vy +% 1i16;
+    helper(b);
+    G_GAME.step_ball_fast(b, bi);
+    b.x_px = (b.x >> 6i16) as u8;
+    b.y_px = (b.y >> 6i16) as u16;
+}
+
+pub fn main() {
+    G_GAME = Game::new();
+    G_GAME.goto(Stage1 {});
+    for i in 0u8..3u8 {
+        G_BALLS[i].x = 64i16;
+        G_BALLS[i].y = 128i16;
+        G_BALLS[i].vx = 32i16;
+        G_BALLS[i].vy = 64i16;
+        step_ball(&mut G_BALLS[i], i);
+    }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #809");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #809");
+    let step_asm = out
+        .asm_listing
+        .split("\nstep_ball:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        step_asm.contains("(ix +") && !step_asm.contains("push iy"),
+        "issue #809: `step_ball` must keep `b` pinned in IX across `G_GAME.step_ball_fast(b, bi)` without falling back to IY:\n{step_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let balls = out.symbols["G_BALLS"] as usize;
+    // sizeof(Ball) = 1 + 2 + 2 + 2 + 2 + 1 + 2 = 12 bytes
+    for i in 0usize..3 {
+        let base = balls + i * 12;
+        let x = i16::from_le_bytes([cpu.ram[base + 1], cpu.ram[base + 2]]);
+        let y = i16::from_le_bytes([cpu.ram[base + 3], cpu.ram[base + 4]]);
+        let x_px = cpu.ram[base + 9];
+        let y_px = u16::from_le_bytes([cpu.ram[base + 10], cpu.ram[base + 11]]);
+        // x: 64 + 32 = 96; vx = 33; helper: x = 96 + 33 = 129; step_ball_fast: x = 129 + i
+        // y: 128 + 64 = 192; vy = 65; helper: y = 192 + 65 = 257
+        let exp_x = 129 + (i as i16);
+        let exp_y = 257i16;
+        assert_eq!(x, exp_x);
+        assert_eq!(y, exp_y);
+        assert_eq!(x_px, (exp_x >> 6) as u8);
+        assert_eq!(y_px, (exp_y >> 6) as u16);
+    }
+}
