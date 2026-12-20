@@ -643,21 +643,8 @@ impl<'a> PipelineEnv<'a> {
                 }
             }
         }
-        let im2_plan = asm::build_im2_vector_table(
-            self.program,
-            cur_opts.code_origin,
-            cur_opts.ram_base,
-            cur_opts.symbol_prefix.as_deref(),
-            resident_startups.is_empty() && !cur_opts.no_startup && self.has_resident_main,
-            cur_opts.no_startup,
-        )?;
-        let im2_setup = im2_plan.as_ref().map(|p| p.setup);
-        if let Some(plan) = &im2_plan
-            && !plan.body_items.is_empty()
-        {
-            body_items.extend_from_slice(&plan.body_items);
-        }
         let mut startup = asm::AssemblyInput::new();
+        let mut startup_stub_bytes: u16 = 0;
         if resident_startups.is_empty() {
             if cur_opts.no_startup {
                 if !cur_layout.init_bytes.is_empty() {
@@ -667,23 +654,9 @@ impl<'a> PipelineEnv<'a> {
                     );
                 }
             } else if self.has_resident_main {
-                startup.push_items(&[
-                    lir::LirItem::Label("__aun_start".into()),
-                    lir::LirItem::Inst(lir::LirInst::Call {
-                        cond: None,
-                        target: "__aun_startup_init".into(),
-                    }),
-                    lir::LirItem::Inst(lir::LirInst::Jp {
-                        cond: None,
-                        target: "main".into(),
-                    }),
-                    lir::LirItem::Blank,
-                ]);
-            }
-            if let Some(plan) = &im2_plan
-                && !plan.startup_items.is_empty()
-            {
-                startup.push_items(&plan.startup_items);
+                let (stub, sz) = asm::build_default_startup_stub(self.program);
+                startup.append(&stub);
+                startup_stub_bytes = sz;
             }
         } else {
             for (ei, ext) in &resident_startups {
@@ -695,6 +668,32 @@ impl<'a> PipelineEnv<'a> {
                 startup.push_external_text(&text);
             }
         }
+        let im2_plan = asm::build_im2_vector_table(
+            self.program,
+            cur_opts.code_origin,
+            cur_opts.ram_base,
+            cur_opts.symbol_prefix.as_deref(),
+            startup_stub_bytes,
+            cur_opts.no_startup,
+        )?;
+        let im2_setup = im2_plan.as_ref().map(|p| p.setup);
+        if let Some(plan) = &im2_plan {
+            if !plan.body_items.is_empty() {
+                body_items.extend_from_slice(&plan.body_items);
+            }
+            if resident_startups.is_empty() && !plan.startup_items.is_empty() {
+                startup.push_items(&plan.startup_items);
+            }
+        }
+        let bss_mode = if !resident_others.is_empty() {
+            asm::BssInitMode::DynamicCheck
+        } else {
+            match cur_layout.ram_end.saturating_sub(cur_layout.init_ram_end) {
+                0 => asm::BssInitMode::None,
+                1 => asm::BssInitMode::OneByte,
+                _ => asm::BssInitMode::MultiBytes,
+            }
+        };
         assembly.append(&startup);
         let packed = if cur_opts.no_startup && resident_startups.is_empty() {
             packer::PackOutcome::default()
@@ -705,6 +704,7 @@ impl<'a> PipelineEnv<'a> {
                 &body_items,
                 &cur_layout.init_bytes,
                 &resident_others,
+                bss_mode,
                 im2_setup,
             )
         };
@@ -718,6 +718,7 @@ impl<'a> PipelineEnv<'a> {
             if !(cur_opts.no_startup && resident_startups.is_empty()) {
                 assembly.append(&asm::startup_initializer_with_im2(
                     !cur_layout.init_bytes.is_empty(),
+                    bss_mode,
                     im2_setup,
                 ));
                 if !cur_layout.init_bytes.is_empty() {

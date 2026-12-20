@@ -366,6 +366,7 @@ pub fn pack_resident_sections(
         body_items,
         init_bytes,
         resident_others,
+        asm::BssInitMode::None,
         None,
     )
 }
@@ -376,6 +377,7 @@ pub fn pack_resident_sections_with_im2(
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
+    bss_mode: asm::BssInitMode,
     im2_setup: Option<(u16, Option<u16>)>,
 ) -> PackOutcome {
     let mut warnings = Vec::new();
@@ -385,6 +387,7 @@ pub fn pack_resident_sections_with_im2(
         body_items,
         init_bytes,
         resident_others,
+        bss_mode,
         im2_setup,
         &mut warnings,
     );
@@ -405,12 +408,14 @@ fn mentions_alignment(src: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_listing(
     code_origin: u16,
     startup_asm: &AssemblyInput,
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
+    bss_mode: asm::BssInitMode,
     im2_setup: Option<(u16, Option<u16>)>,
     warnings: &mut Vec<String>,
 ) -> Option<AssemblyInput> {
@@ -508,8 +513,10 @@ fn pack_listing(
 
     // Add `__aun_startup_init` and `__aun_init_rom` to the relocatable pool.
     {
-        let init_fn = asm::startup_initializer_with_im2(!init_bytes.is_empty(), im2_setup);
-        let init_fn_size = asm::startup_initializer_size(!init_bytes.is_empty(), im2_setup);
+        let init_fn =
+            asm::startup_initializer_with_im2(!init_bytes.is_empty(), bss_mode, im2_setup);
+        let init_fn_size =
+            asm::startup_initializer_size(!init_bytes.is_empty(), bss_mode, im2_setup);
         reloc_pool.push(RelocBlock {
             asm: init_fn,
             size: init_fn_size,

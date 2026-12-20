@@ -635,6 +635,38 @@ pub fn eliminate_dead_whole_program_bin(
             }
         });
     }
+    // #831: Treat symbols referenced in `target` bank switches and interrupt controller
+    // hooks (`disable`/`enable`/`rearm`) as GC roots so DCE does not drop them.
+    if let Some(target) = &program.target {
+        let mut mark_target_expr = |expr: &str| {
+            for_each_asm_sym(expr, |sym| {
+                for (gi, g) in program.globals.iter().enumerate() {
+                    if asm_sym_matches(sym, &g.name, g.export_name.as_deref(), symbol_prefix) {
+                        live_global[gi] = true;
+                    }
+                }
+            });
+        };
+        for bg in &target.bank_groups {
+            for (_, ops) in &bg.switches {
+                for op in ops {
+                    mark_target_expr(&op.val_expr);
+                }
+            }
+        }
+        for ic in &target.interrupt_controllers {
+            mark_target_expr(&ic.disable_asm);
+            mark_target_expr(&ic.enable_asm);
+            for op in &ic.default_rearm {
+                mark_target_expr(&op.val_expr);
+            }
+            for src in &ic.sources {
+                for op in &src.rearm {
+                    mark_target_expr(&op.val_expr);
+                }
+            }
+        }
+    }
     for f in &program.functions {
         if f.is_test || f.blocks.is_empty() {
             continue;

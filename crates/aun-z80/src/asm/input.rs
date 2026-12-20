@@ -128,14 +128,129 @@ impl std::ops::Deref for AssemblyInput {
     }
 }
 
+/// How `__aun_startup_init` should zero-fill `s__BSS` (#831).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BssInitMode {
+    /// No BSS bytes to zero.
+    None,
+    /// Exactly 1 byte at `s__BSS`.
+    OneByte,
+    /// Known `>= 2` bytes (`l__BSS >= 2`).
+    MultiBytes,
+    /// External `.s` modules may contribute `_DATA`; check `l__BSS` at runtime.
+    DynamicCheck,
+}
+
+/// Builds the default `__aun_start` entry stub (`di`, `ld sp, <stack_top>`, `call __aun_startup_init`,
+/// `jp main` or SP-preserving `call main; ...; ret` when `main` can return) (#831).
+pub(crate) fn build_default_startup_stub(program: &aun_ir::IrProgram) -> (AssemblyInput, u16) {
+    use crate::lir::{Reg8, Reg16, SymExpr};
+    let mut startup = AssemblyInput::new();
+    let has_ic = program
+        .target
+        .as_ref()
+        .is_some_and(|t| !t.interrupt_controllers.is_empty());
+    let stack_top = program
+        .target
+        .as_ref()
+        .and_then(|t| t.stacks.first())
+        .map(|s| s.end.wrapping_add(1) as u16);
+    let main_can_return = program
+        .functions
+        .iter()
+        .find(|f| !f.is_test && f.name == "main")
+        .is_none_or(|f| {
+            f.blocks
+                .iter()
+                .any(|bb| matches!(bb.term, aun_ir::Terminator::Return(_)))
+        });
+
+    let mut items = vec![LirItem::Label("__aun_start".into())];
+    if has_ic {
+        items.push(LirItem::Inst(LirInst::Di));
+    }
+    if let Some(sp_top) = stack_top {
+        if main_can_return {
+            items.push(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Addr(0),
+            }));
+            items.push(LirItem::Inst(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::SP,
+            }));
+            items.push(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::SP,
+                val: SymExpr::Addr(sp_top),
+            }));
+            items.push(LirItem::Inst(LirInst::Push(Reg16::HL)));
+            items.push(LirItem::Inst(LirInst::Call {
+                cond: None,
+                target: "__aun_startup_init".into(),
+            }));
+            items.push(LirItem::Inst(LirInst::Call {
+                cond: None,
+                target: "main".into(),
+            }));
+            items.push(LirItem::Inst(LirInst::Pop(Reg16::BC)));
+            items.push(LirItem::Inst(LirInst::ExDeHl));
+            items.push(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: crate::lir::Op8::Reg(Reg8::C),
+            }));
+            items.push(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: crate::lir::Op8::Reg(Reg8::B),
+            }));
+            items.push(LirItem::Inst(LirInst::LdSp(Reg16::HL)));
+            items.push(LirItem::Inst(LirInst::ExDeHl));
+            items.push(LirItem::Inst(LirInst::Ret(None)));
+        } else {
+            items.push(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::SP,
+                val: SymExpr::Addr(sp_top),
+            }));
+            items.push(LirItem::Inst(LirInst::Call {
+                cond: None,
+                target: "__aun_startup_init".into(),
+            }));
+            items.push(LirItem::Inst(LirInst::Jp {
+                cond: None,
+                target: "main".into(),
+            }));
+        }
+    } else {
+        items.push(LirItem::Inst(LirInst::Call {
+            cond: None,
+            target: "__aun_startup_init".into(),
+        }));
+        items.push(LirItem::Inst(LirInst::Jp {
+            cond: None,
+            target: "main".into(),
+        }));
+    }
+    let stub_bytes: u16 = items.iter().map(|it| it.byte_len() as u16).sum();
+    items.push(LirItem::Blank);
+    startup.push_items(&items);
+    (startup, stub_bytes)
+}
+
+/// Byte size of `__aun_startup_init` for exact alignment-backfill packing (#828/#831).
 pub(crate) fn startup_initializer_size(
     has_data: bool,
+    bss_mode: BssInitMode,
     im2_setup: Option<(u16, Option<u16>)>,
 ) -> usize {
     let mut sz = 1; // ret
     if has_data {
         sz += 11; // ld hl/de/bc (9) + ldir (2)
     }
+    sz += match bss_mode {
+        BssInitMode::None => 0,
+        BssInitMode::OneByte => 4,
+        BssInitMode::MultiBytes => 13,
+        BssInitMode::DynamicCheck => 22,
+    };
     if let Some((_, copy_bytes)) = im2_setup {
         if copy_bytes.is_some() {
             sz += 11; // ld hl/de/bc (9) + ldir (2)
@@ -145,13 +260,15 @@ pub(crate) fn startup_initializer_size(
     sz
 }
 
-/// Builds `__aun_startup_init`, optionally copying `__aun_init_rom`, copying a RAM-hosted
-/// IM 2 vector table (`Some((base, Some(byte_len)))`), and loading `I` + `IM 2` (#828).
+/// Builds `__aun_startup_init`, optionally copying `__aun_init_rom`, zero-filling `s__BSS`,
+/// copying a RAM-hosted IM 2 vector table (`Some((base, Some(byte_len)))`), and loading
+/// `I` + `IM 2` (#828/#831).
 pub(crate) fn startup_initializer_with_im2(
     has_data: bool,
+    bss_mode: BssInitMode,
     im2_setup: Option<(u16, Option<u16>)>,
 ) -> AssemblyInput {
-    use crate::lir::{Reg8, Reg16, SymExpr};
+    use crate::lir::{AluOp8, Cond, Op8, Reg8, Reg16, SymExpr};
     let mut input = AssemblyInput::new();
     input.push_item(LirItem::Blank);
     input.push_item(LirItem::Label("__aun_startup_init".into()));
@@ -167,6 +284,89 @@ pub(crate) fn startup_initializer_with_im2(
             }));
         }
         input.push_item(LirItem::Inst(LirInst::Ldir));
+    }
+    match bss_mode {
+        BssInitMode::None => {}
+        BssInitMode::OneByte => {
+            input.push_item(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            }));
+            input.push_item(LirItem::Inst(LirInst::StMem8 {
+                addr: SymExpr::Sym("s__BSS".into()),
+                src: Reg8::A,
+            }));
+        }
+        BssInitMode::MultiBytes => {
+            input.push_item(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Sym("s__BSS".into()),
+            }));
+            input.push_item(LirItem::Inst(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::SymOffset("s__BSS".into(), 1),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::BC,
+                val: SymExpr::SymOffset("l__BSS".into(), -1),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ldir));
+        }
+        BssInitMode::DynamicCheck => {
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::BC,
+                val: SymExpr::Sym("l__BSS".into()),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::B),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::C),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Jr {
+                cond: Some(Cond::Z),
+                target: "__aun_bss_done".into(),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Sym("s__BSS".into()),
+            }));
+            input.push_item(LirItem::Inst(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Dec16(Reg16::BC)));
+            input.push_item(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::B),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::C),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Jr {
+                cond: Some(Cond::Z),
+                target: "__aun_bss_done".into(),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::SymOffset("s__BSS".into(), 1),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ldir));
+            input.push_item(LirItem::Label("__aun_bss_done".into()));
+        }
     }
     if let Some((base, copy_bytes)) = im2_setup {
         if let Some(byte_len) = copy_bytes {
@@ -211,7 +411,7 @@ pub(crate) fn build_im2_vector_table(
     code_origin: u16,
     ram_base: u16,
     symbol_prefix: Option<&str>,
-    has_startup_stub: bool,
+    startup_stub_bytes: u16,
     no_startup: bool,
 ) -> Result<Option<Im2TablePlan>, String> {
     use crate::lir::{Reg8, Reg16, SymExpr};
@@ -321,11 +521,7 @@ pub(crate) fn build_im2_vector_table(
         body_items.push(LirItem::Inst(LirInst::Reti));
     }
 
-    let min_embed = if has_startup_stub {
-        code_origin.saturating_add(6)
-    } else {
-        code_origin
-    };
+    let min_embed = code_origin.saturating_add(startup_stub_bytes);
     let embed_direct =
         !no_startup && base >= min_embed && base < ram_base && (base - code_origin) <= 0x0400;
 

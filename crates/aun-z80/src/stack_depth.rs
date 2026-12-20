@@ -844,6 +844,10 @@ impl<'a> StackDepths<'a> {
                     match effects.stack {
                         StackEffect::Adjust(delta) => d -= i32::from(delta),
                         StackEffect::Assign => {
+                            if entry == "__aun_start" {
+                                d = 0;
+                                continue;
+                            }
                             if let LirInst::Ld16Imm {
                                 dst: Reg16::SP,
                                 val: SymExpr::Addr(sp),

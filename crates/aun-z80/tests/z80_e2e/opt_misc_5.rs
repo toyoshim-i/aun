@@ -1764,3 +1764,82 @@ pub fn main() -> u8 {
         play.origin.wrapping_add(play.bin.len() as u16)
     );
 }
+
+#[test]
+fn issue831_startup_di_sp_bss_zero_fill_and_target_hook_dce_roots() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    bank_group High64K @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0x32, _g_p32_base); }
+            VramB => { io_out(0x5C, 0x00); }
+        }
+    }
+    interrupt_controller IrqCtrl {
+        vector_table @ 0x0200, count = 8;
+        rearm => { io_out(0xE4, _g_irq_level); }
+        source Vrtc @ im2(2);
+    }
+}
+
+// Referenced ONLY by target bank_group/interrupt_controller hooks — must survive DCE (#831).
+static mut _g_p32_base: u8 = 0x10u8;
+static mut _g_irq_level: u8 = 0x08u8;
+static mut BSS_BUF: [u8; 4] = [0u8; 4];
+
+#[interrupt(Vrtc)]
+pub fn on_vrtc() {}
+
+pub fn main() -> u8 {
+    BSS_BUF[0] +% BSS_BUF[3]
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #831");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #831");
+
+    // 1. Target-hook globals survived whole-program DCE.
+    assert!(out.symbols.contains_key("_g_p32_base"));
+    assert!(out.symbols.contains_key("_g_irq_level"));
+
+    // 2. __aun_start emits `di` and `ld sp, 0xC000`.
+    let start_asm = out
+        .asm_listing
+        .split("__aun_start:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        start_asm.contains("di") && start_asm.contains("ld sp, 0xC000"),
+        "expected di + ld sp, 0xC000 in __aun_start:\n{start_asm}"
+    );
+
+    // 3. __aun_startup_init zeroes BSS even when RAM is pre-dirtied (warm boot).
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let bss_addr = out.symbols["BSS_BUF"] as usize;
+    cpu.ram[bss_addr] = 0xDE;
+    cpu.ram[bss_addr + 1] = 0xAD;
+    cpu.ram[bss_addr + 2] = 0xBE;
+    cpu.ram[bss_addr + 3] = 0xEF;
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 0x00, "BSS should be zeroed by __aun_startup_init");
+    assert_eq!(&cpu.ram[bss_addr..bss_addr + 4], &[0, 0, 0, 0]);
+}
