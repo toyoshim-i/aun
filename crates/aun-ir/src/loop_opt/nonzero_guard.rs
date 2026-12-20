@@ -260,17 +260,133 @@ fn match_zero_cmp_in_bb(
     } else {
         return None;
     };
-    let slot = resolve_nonzero_preserving_source(func, bb, ii, val_op)?;
-    if needs_unsigned {
-        let is_unsigned = matches!(
-            func.locals.get(slot as usize).map(|l| &l.ty),
-            Some(IrType::Int(i)) if !i.is_signed()
-        );
-        if !is_unsigned {
-            return None;
+    if let Some(slot) = resolve_nonzero_preserving_source(func, bb, ii, val_op) {
+        if needs_unsigned {
+            let is_unsigned = matches!(
+                func.locals.get(slot as usize).map(|l| &l.ty),
+                Some(IrType::Int(i)) if !i.is_signed()
+            );
+            if !is_unsigned {
+                return None;
+            }
+        }
+        return Some((slot, true_means_nonzero));
+    }
+    None
+}
+
+fn collect_func_consts(func: &IrFunction) -> HashMap<ValueId, (i64, IrType)> {
+    let mut consts = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, ty } = inst {
+                consts.insert(*dst, (*val, ty.clone()));
+            }
         }
     }
-    Some((slot, true_means_nonzero))
+    consts
+}
+
+/// Like `match_zero_cmp_in_bb`, but returns the raw SSA `ValueId` operand even when it
+/// does not originate from a local slot (e.g. `w = op.w` via `LoadPtr`, #817), tracing
+/// through same-block `StoreLocal` -> `LoadLocal` forwarding (e.g. rotated countdown loops).
+fn match_zero_cmp_val_in_bb(
+    bb: &BasicBlock,
+    cond: ValueId,
+    consts: &HashMap<ValueId, (i64, IrType)>,
+) -> Option<(ValueId, bool)> {
+    let mut last_store: HashMap<SlotId, ValueId> = HashMap::new();
+    let mut load_fwd: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut cmp_info: Option<(IrBinOp, IrType, ValueId, ValueId)> = None;
+    for inst in &bb.insts {
+        match inst {
+            IrInst::StoreLocal { slot, val, .. } => {
+                let src = load_fwd.get(val).copied().unwrap_or(*val);
+                last_store.insert(*slot, src);
+            }
+            IrInst::LoadLocal { dst, slot, .. } => {
+                if let Some(&src) = last_store.get(slot) {
+                    load_fwd.insert(*dst, src);
+                }
+            }
+            IrInst::BinOp {
+                dst,
+                op,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if *dst == cond => {
+                cmp_info = Some((*op, ty.clone(), *lhs, *rhs));
+            }
+            _ => {}
+        }
+    }
+    let (op, ty, lhs, rhs) = cmp_info?;
+    let resolve = |v: ValueId| load_fwd.get(&v).copied().unwrap_or(v);
+    if let Some((0, cty)) = consts.get(&rhs) {
+        let is_unsigned = matches!(cty, IrType::Int(i) if !i.is_signed())
+            || matches!(ty, IrType::Int(i) if !i.is_signed());
+        match op {
+            IrBinOp::Ne => Some((resolve(lhs), true)),
+            IrBinOp::Eq => Some((resolve(lhs), false)),
+            IrBinOp::Gt if is_unsigned => Some((resolve(lhs), true)),
+            IrBinOp::Le if is_unsigned => Some((resolve(lhs), false)),
+            _ => None,
+        }
+    } else if let Some((0, cty)) = consts.get(&lhs) {
+        let is_unsigned = matches!(cty, IrType::Int(i) if !i.is_signed())
+            || matches!(ty, IrType::Int(i) if !i.is_signed());
+        match op {
+            IrBinOp::Ne => Some((resolve(rhs), true)),
+            IrBinOp::Eq => Some((resolve(rhs), false)),
+            IrBinOp::Lt if is_unsigned => Some((resolve(rhs), true)),
+            IrBinOp::Ge if is_unsigned => Some((resolve(rhs), false)),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn is_val_proven_nonzero_at(
+    func: &IrFunction,
+    cfg: &Cfg,
+    id_to_idx: &HashMap<BlockId, usize>,
+    consts: &HashMap<ValueId, (i64, IrType)>,
+    target_bb: BlockId,
+    val: ValueId,
+) -> bool {
+    let mut cur = target_bb;
+    let mut seen = HashSet::new();
+    while let Some(dom) = cfg.idom(cur) {
+        if dom == cur || !seen.insert(dom) {
+            break;
+        }
+        if let Some(&dom_idx) = id_to_idx.get(&dom) {
+            let dom_bb = &func.blocks[dom_idx];
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = dom_bb.term
+                && let Some((tested_val, true_means_nonzero)) =
+                    match_zero_cmp_val_in_bb(dom_bb, cond, consts)
+                && tested_val == val
+            {
+                let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
+                let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
+                if nonzero_edge != zero_edge
+                    && cfg.dominates(nonzero_edge, target_bb)
+                    && cfg.preds(nonzero_edge) == [dom]
+                {
+                    return true;
+                }
+            }
+        }
+        cur = dom;
+    }
+    false
 }
 
 /// Returns `true` if `slot` is provably non-zero upon entering `target_bb`
@@ -287,6 +403,29 @@ pub fn is_slot_proven_nonzero_at(
         return false;
     }
     let equiv_set: HashSet<SlotId> = equiv_slots.into_iter().collect();
+    // #817: Also collect SSA values stored into single-store non-escaped slots in `equiv_set`
+    // (e.g. `v_w = LoadPtr(&op.w); StoreLocal(w, v_w); if v_w == 0 { return; }`), so a
+    // dominating check on `v_w` proves `LoadLocal(w)` non-zero downstream.
+    let escaped = func.escaped_locals();
+    let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
+    let mut single_store_val: HashMap<SlotId, ValueId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::StoreLocal { slot: s, val, .. } = inst
+                && equiv_set.contains(s)
+                && !escaped.get(*s as usize).copied().unwrap_or(false)
+            {
+                *store_counts.entry(*s).or_insert(0) += 1;
+                single_store_val.insert(*s, *val);
+            }
+        }
+    }
+    let equiv_vals: HashSet<ValueId> = single_store_val
+        .into_iter()
+        .filter(|(s, _)| store_counts.get(s) == Some(&1))
+        .map(|(_, v)| v)
+        .collect();
+    let consts = collect_func_consts(func);
     let id_to_idx: HashMap<BlockId, usize> = func
         .blocks
         .iter()
@@ -308,17 +447,24 @@ pub fn is_slot_proven_nonzero_at(
                 then_bb,
                 else_bb,
             } = dom_bb.term
-                && let Some((tested_slot, true_means_nonzero)) =
-                    match_zero_cmp_in_bb(func, dom_bb, cond)
-                && equiv_set.contains(&tested_slot)
             {
-                let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
-                let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
-                if nonzero_edge != zero_edge
-                    && cfg.dominates(nonzero_edge, target_bb)
-                    && cfg.preds(nonzero_edge) == [dom]
-                {
-                    return true;
+                let matched_tmn = match_zero_cmp_in_bb(func, dom_bb, cond)
+                    .filter(|(s, _)| equiv_set.contains(s))
+                    .map(|(_, tmn)| tmn)
+                    .or_else(|| {
+                        match_zero_cmp_val_in_bb(dom_bb, cond, &consts)
+                            .filter(|(v, _)| equiv_vals.contains(v))
+                            .map(|(_, tmn)| tmn)
+                    });
+                if let Some(true_means_nonzero) = matched_tmn {
+                    let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
+                    let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
+                    if nonzero_edge != zero_edge
+                        && cfg.dominates(nonzero_edge, target_bb)
+                        && cfg.preds(nonzero_edge) == [dom]
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -361,6 +507,7 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
         return false;
     }
     let cfg = Cfg::build(func);
+    let consts = collect_func_consts(func);
     let id_to_idx: HashMap<BlockId, usize> = func
         .blocks
         .iter()
@@ -381,6 +528,9 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
             // `goto guard_bb`), forward `slot` through that store.
             let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
                 || is_slot_ranged_nonzero(func, slot, local_ranges);
+            if !proven && let Some((val, _)) = match_zero_cmp_val_in_bb(bb, cond, &consts) {
+                proven = is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, val);
+            }
             if !proven
                 && let [pred_id] = cfg.preds(bb.id)
                 && let Some(&pred_idx) = id_to_idx.get(pred_id)
@@ -396,6 +546,13 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
                     slot = src_slot;
                     proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
                         || is_slot_ranged_nonzero(func, slot, local_ranges);
+                } else if let Some((_, IrInst::StoreLocal { val: st_val, .. })) =
+                    pred_bb.insts.iter().enumerate().rev().find(
+                        |(_, i)| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot),
+                    )
+                {
+                    proven =
+                        is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, *st_val);
                 }
             }
             if proven {
@@ -415,6 +572,26 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
                 if !target_is_volatile_loop {
                     updates.push((bi, target));
                 }
+            }
+        } else if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+            && let Some((val, true_means_nonzero)) = match_zero_cmp_val_in_bb(bb, cond, &consts)
+            && is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, val)
+        {
+            let target = if true_means_nonzero { then_bb } else { else_bb };
+            let target_is_volatile_loop = id_to_idx.get(&target).is_some_and(|&ti| {
+                let tb = &func.blocks[ti];
+                matches!(tb.term, Terminator::Branch { then_bb: loop_t, .. } if loop_t == tb.id)
+                    && tb
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, IrInst::LoadPtr { volatile: true, .. }))
+            });
+            if !target_is_volatile_loop {
+                updates.push((bi, target));
             }
         }
     }

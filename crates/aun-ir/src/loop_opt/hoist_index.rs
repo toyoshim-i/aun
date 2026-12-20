@@ -323,3 +323,336 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
     }
     any_changed
 }
+
+/// Biases a non-escaped `u16` local index variable (such as an outer-loop `row` offset)
+/// by the base address of a global byte array (`AddrGlobal(gid)`) when every non-stepping
+/// use of the local indexes that same global via an unchecked `IndexAddr(..., elem_size=1, len=0)`.
+///
+/// For example, in a 2D VRAM fill loop:
+/// ```text
+///   row = gvram_off(x, y);        // -> row = &GVRAM_ALU[gvram_off(x, y)]
+///   for _ in 0..h {
+///       ptr = &GVRAM_ALU[row];    // -> ptr = row  (no `+ 0xC000` per row!)
+///       ...
+///       row = row +% 80;          // unchanged
+///   }
+/// ```
+/// Wrapping 16-bit addition is associative, so `(base +% row) +% stride == base +% (row +% stride)`
+/// and `(base +% row) +% k == base +% (row +% k)`. (#817)
+pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) -> bool {
+    if !is_release || func.blocks.is_empty() {
+        return false;
+    }
+
+    let cfg = Cfg::build(func);
+    let mut loop_depth: HashMap<BlockId, usize> = HashMap::new();
+    for lp in cfg.natural_loops() {
+        for &b in &lp.body {
+            *loop_depth.entry(b).or_insert(0) += 1;
+        }
+    }
+
+    let escaped = func.escaped_locals();
+    // Collect global address definitions and value use sites across the function.
+    let mut addr_globals: HashMap<ValueId, u32> = HashMap::new();
+    let mut def_site: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut use_sites: HashMap<ValueId, Vec<(usize, Option<usize>)>> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_site.insert(d, (bi, ii));
+            }
+            if let IrInst::AddrGlobal { dst, global } = inst {
+                addr_globals.insert(*dst, *global);
+            }
+            inst.for_each_use(|v| {
+                use_sites.entry(v).or_default().push((bi, Some(ii)));
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                use_sites.entry(v).or_default().push((bi, None));
+            }
+            _ => {}
+        }
+    }
+
+    // Collect candidate non-escaped u16 local slots (excluding parameters).
+    let mut any_changed = false;
+    let mut next_val = func.next_val;
+    let mut init_rewrites: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut index_removals: HashSet<(usize, usize)> = HashSet::new();
+    let mut value_remap: HashMap<ValueId, ValueId> = HashMap::new();
+
+    for (slot_idx, local) in func.locals.iter().enumerate() {
+        if slot_idx < func.param_count {
+            continue;
+        }
+        if escaped.get(slot_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if local.ty != IrType::Int(IntType::U16) {
+            continue;
+        }
+        let slot = slot_idx as SlotId;
+
+        let mut load_vals: HashSet<ValueId> = HashSet::new();
+        let mut store_sites: Vec<(usize, usize, ValueId)> = Vec::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match inst {
+                    IrInst::LoadLocal { dst, slot: s, .. } if *s == slot => {
+                        load_vals.insert(*dst);
+                    }
+                    IrInst::StoreLocal { slot: s, val, .. } if *s == slot => {
+                        store_sites.push((bi, ii, *val));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if load_vals.is_empty() || store_sites.is_empty() {
+            continue;
+        }
+
+        // Classify every store to `slot` as either an additive self-update
+        // (`slot = load(slot) +%/ -% step`) or an initialization store.
+        let mut update_binop_vals: HashSet<ValueId> = HashSet::new();
+        let mut init_stores: Vec<(usize, usize)> = Vec::new();
+        let mut store_valid = true;
+        for &(bi, ii, val) in &store_sites {
+            if let Some(&(dbi, dii)) = def_site.get(&val)
+                && dbi == bi
+                && let IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add | IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U16),
+                    lhs,
+                    rhs,
+                    ..
+                } = &func.blocks[dbi].insts[dii]
+            {
+                let lhs_is_self = load_vals.contains(lhs);
+                let rhs_is_self = load_vals.contains(rhs);
+                let is_add = matches!(
+                    func.blocks[dbi].insts[dii],
+                    IrInst::BinOp {
+                        op: IrBinOp::Add,
+                        ..
+                    }
+                );
+                if lhs_is_self && rhs_is_self {
+                    // `slot = slot +% slot` is not invariant under base biasing.
+                    store_valid = false;
+                    break;
+                }
+                if lhs_is_self || (is_add && rhs_is_self) {
+                    // Only treat as self-update if `dst` is solely stored back into `slot`.
+                    let uses = use_sites.get(dst).map(Vec::as_slice).unwrap_or(&[]);
+                    if uses == [(bi, Some(ii))] {
+                        update_binop_vals.insert(*dst);
+                        continue;
+                    }
+                }
+            }
+            init_stores.push((bi, ii));
+        }
+        if !store_valid || init_stores.is_empty() {
+            continue;
+        }
+
+        // Verify every use of every `LoadLocal(slot)` is either:
+        // 1. An additive self-update in `update_binop_vals`,
+        // 2. Direct `IndexAddr { base: AddrGlobal(gid), index: v, elem_size: 1, len: 0 }`, or
+        // 3. `off = v +%/ -% k` whose only uses are `IndexAddr { base: AddrGlobal(gid), index: off, elem_size: 1, len: 0 }`.
+        let mut target_global: Option<u32> = None;
+        let mut index_sites: Vec<(usize, usize, ValueId, ValueId)> = Vec::new();
+        let mut all_uses_ok = true;
+
+        'loads: for &lv in &load_vals {
+            let Some(uses) = use_sites.get(&lv) else {
+                continue;
+            };
+            for &(ubi, uii_opt) in uses {
+                let Some(uii) = uii_opt else {
+                    all_uses_ok = false;
+                    break 'loads;
+                };
+                match &func.blocks[ubi].insts[uii] {
+                    IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size: 1,
+                        len: 0,
+                        ..
+                    } if *index == lv => {
+                        let Some(&gid) = addr_globals.get(base) else {
+                            all_uses_ok = false;
+                            break 'loads;
+                        };
+                        if let Some(prev) = target_global
+                            && prev != gid
+                        {
+                            all_uses_ok = false;
+                            break 'loads;
+                        }
+                        target_global = Some(gid);
+                        index_sites.push((ubi, uii, *dst, lv));
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(IntType::U16),
+                        lhs,
+                        rhs,
+                        ..
+                    } if matches!(op, IrBinOp::Add | IrBinOp::Sub) => {
+                        if update_binop_vals.contains(dst) {
+                            continue;
+                        }
+                        let lhs_is_self = load_vals.contains(lhs);
+                        let rhs_is_self = load_vals.contains(rhs);
+                        if lhs_is_self && rhs_is_self {
+                            all_uses_ok = false;
+                            break 'loads;
+                        }
+                        if !(lhs_is_self || (matches!(op, IrBinOp::Add) && rhs_is_self)) {
+                            all_uses_ok = false;
+                            break 'loads;
+                        }
+                        // Every use of `dst` must be an unchecked byte `IndexAddr` on the same global.
+                        let off_uses = use_sites.get(dst).map(Vec::as_slice).unwrap_or(&[]);
+                        if off_uses.is_empty() {
+                            continue;
+                        }
+                        for &(obi, oii_opt) in off_uses {
+                            let Some(oii) = oii_opt else {
+                                all_uses_ok = false;
+                                break 'loads;
+                            };
+                            if let IrInst::IndexAddr {
+                                dst: idst,
+                                base,
+                                index,
+                                elem_size: 1,
+                                len: 0,
+                                ..
+                            } = &func.blocks[obi].insts[oii]
+                                && *index == *dst
+                                && let Some(&gid) = addr_globals.get(base)
+                            {
+                                if let Some(prev) = target_global
+                                    && prev != gid
+                                {
+                                    all_uses_ok = false;
+                                    break 'loads;
+                                }
+                                target_global = Some(gid);
+                                index_sites.push((obi, oii, *idst, *dst));
+                            } else {
+                                all_uses_ok = false;
+                                break 'loads;
+                            }
+                        }
+                    }
+                    _ => {
+                        all_uses_ok = false;
+                        break 'loads;
+                    }
+                }
+            }
+        }
+
+        let Some(gid) = target_global else {
+            continue;
+        };
+        if !all_uses_ok || index_sites.is_empty() {
+            continue;
+        }
+
+        // Profitable if any `IndexAddr` is at a deeper loop nesting than all init stores,
+        // or if we replace more `IndexAddr`s than we introduce at init stores.
+        let max_init_depth = init_stores
+            .iter()
+            .map(|&(bi, _)| loop_depth.get(&func.blocks[bi].id).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        let max_index_depth = index_sites
+            .iter()
+            .map(|&(bi, _, _, _)| loop_depth.get(&func.blocks[bi].id).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        if max_index_depth <= max_init_depth && index_sites.len() <= init_stores.len() {
+            continue;
+        }
+
+        for &(bi, ii) in &init_stores {
+            init_rewrites.insert((bi, ii), gid);
+        }
+        for &(bi, ii, old_dst, new_val) in &index_sites {
+            index_removals.insert((bi, ii));
+            value_remap.insert(old_dst, new_val);
+        }
+        any_changed = true;
+    }
+
+    if !any_changed {
+        return false;
+    }
+
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let mut new_insts = Vec::with_capacity(bb.insts.len() + 2);
+        for (ii, mut inst) in bb.insts.drain(..).enumerate() {
+            if index_removals.contains(&(bi, ii)) {
+                continue;
+            }
+            inst.for_each_use_mut(|v| {
+                if let Some(&nv) = value_remap.get(v) {
+                    *v = nv;
+                }
+            });
+            if let Some(&gid) = init_rewrites.get(&(bi, ii))
+                && let IrInst::StoreLocal { slot, val, ty } = inst
+            {
+                let base_v = next_val;
+                next_val += 1;
+                let init_v = next_val;
+                next_val += 1;
+                new_insts.push(IrInst::AddrGlobal {
+                    dst: base_v,
+                    global: gid,
+                });
+                new_insts.push(IrInst::IndexAddr {
+                    dst: init_v,
+                    base: base_v,
+                    index: val,
+                    elem_size: 1,
+                    len: 0,
+                    site_id: 0,
+                });
+                new_insts.push(IrInst::StoreLocal {
+                    slot,
+                    val: init_v,
+                    ty,
+                });
+            } else {
+                new_insts.push(inst);
+            }
+        }
+        bb.insts = new_insts;
+        match &mut bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                if let Some(&nv) = value_remap.get(v) {
+                    *v = nv;
+                }
+            }
+            _ => {}
+        }
+    }
+    func.next_val = next_val;
+    remove_dead_pure_insts(func);
+    true
+}

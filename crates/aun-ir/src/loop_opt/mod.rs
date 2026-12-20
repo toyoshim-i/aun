@@ -247,6 +247,7 @@ pub fn optimize_mir_loops_with_policy(
             narrow_live_u8_ranged_u16_ivs(func);
         }
         nonzero_guard::fold_dominated_nonzero_guards_with_ranges(func, local_ranges);
+        bias_global_array_index_slots(func, is_release);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
             schedule_loads_near_use_with_context(func, structs, machines, globals, externs);
