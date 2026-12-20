@@ -1934,11 +1934,12 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
     .expect("baseline compile");
     let p_origin = base_out.overlays[0].origin;
     let p_raw_size = base_out.overlays[0].bin.len();
+    let c_raw_size = base_out.overlays[1].bin.len();
     assert!(p_raw_size < 256 && p_raw_size > 0);
 
-    // Set ram_base so Parent raw size fits (`p_origin + p_raw_size <= tight_ram`),
-    // yet 256B-aligned load (`p_origin + 256`) overlaps `tight_ram`.
-    let tight_ram = p_origin + (p_raw_size as u16) + 16;
+    // Set ram_base so Parent + Child raw sizes fit, yet 256B-aligned load
+    // (`p_origin + 256`) overlaps `tight_ram`.
+    let tight_ram = p_origin + (p_raw_size as u16) + (c_raw_size as u16) + 16;
     assert!(
         tight_ram < p_origin + 256,
         "expected gap between raw end and 256B aligned end"
@@ -1972,7 +1973,8 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
         "unexpected aligned overlay error: {align_err}"
     );
 
-    // When plenty of room exists, Child origin after Parent is aligned up to 256B boundary
+    // When plenty of room exists, Child origin packs directly after Parent's payload (#830)
+    // while both Parent and Child still have 256B-aligned load sizes.
     let aligned_ok = compile_z80_with_options(
         &ovl_prog,
         &[],
@@ -1985,10 +1987,11 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
     )
     .expect("aligned overlays + auto_ram_base succeed");
     assert_eq!(aligned_ok.overlays[0].aligned_size, 256);
+    assert_eq!(aligned_ok.overlays[1].aligned_size, 256);
     assert_eq!(
         aligned_ok.overlays[1].origin,
-        aligned_ok.overlays[0].origin + 256,
-        "child overlay must start after parent's 256B aligned footprint"
+        aligned_ok.overlays[0].origin + (aligned_ok.overlays[0].bin.len() as u16),
+        "child overlay must pack directly after parent's payload (#830)"
     );
 }
 

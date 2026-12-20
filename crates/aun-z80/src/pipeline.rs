@@ -1429,7 +1429,9 @@ fn link_overlays(
                         .find(|&abi| cur_plan.blobs[abi].space_name == sp_name)
                         .map(|abi| {
                             let (ao, al) = probe_spans[abi];
-                            ao.wrapping_add(align_up_usize(al as usize, ovl_align) as u16)
+                            // #830: pack child overlay directly after parent payload (on_swap loads
+                            // ancestors top-down, so child overwrites any trailing parent sector pad).
+                            ao.wrapping_add(al)
                         })
                 };
                 let (p_orig, p_end) = calc_space_window(
@@ -1795,7 +1797,8 @@ fn link_overlays(
                                 });
                             let origin = if let Some(abi) = anc_same_space {
                                 let (ao, al) = wave_span_ref[abi];
-                                ao.wrapping_add(align_up_usize(al as usize, ovl_align) as u16)
+                                // #830: pack child overlay directly after parent payload.
+                                ao.wrapping_add(al)
                             } else if blob.space_name == primary_space_name {
                                 res_end
                             } else {

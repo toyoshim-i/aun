@@ -1670,3 +1670,97 @@ pub fn boot_ipl() -> u8 {
     assert_eq!(cpu.a, 0x5Au8);
     assert_eq!(cpu.ram[0xD000], 0x5Au8);
 }
+
+#[test]
+fn issue830_nested_swap_boundary_child_packs_at_parent_payload_end() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}
+
+fn app_swap(_ops: &const [LoadOp]) {}
+
+#[dispatch(patchable)]
+machine App {
+    initial OpEd;
+    #[swap_boundary(MainRam)]
+    state OpEd;
+    #[swap_boundary(MainRam)]
+    state Play {
+        initial Stage1;
+        #[swap_boundary(MainRam)]
+        state Stage1;
+        #[swap_boundary(MainRam)]
+        state Stage2;
+    }
+
+    transitions {
+        OpEd -> Play::Stage1;
+        Play::Stage1 -> Play::Stage2;
+    }
+
+    on OpEd {
+        fn tick(&mut self) -> u8 {
+            goto Play::Stage1;
+            1u8
+        }
+    }
+    on Play {
+        #[inline(never)]
+        fn helper(&mut self, x: u8) -> u8 { x +% 2u8 }
+    }
+    on Play::Stage1 {
+        fn tick(&mut self) -> u8 {
+            let v = self.helper(3u8);
+            goto Play::Stage2;
+            v
+        }
+    }
+    on Play::Stage2 {
+        fn tick(&mut self) -> u8 {
+            self.helper(4u8)
+        }
+    }
+}
+
+static mut G_APP: App = App::new();
+
+pub fn main() -> u8 {
+    G_APP.tick()
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #830");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            overlay_load_align: 256,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #830");
+
+    let play = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "Play")
+        .expect("Play overlay");
+    let stage1 = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "Play::Stage1")
+        .expect("Play::Stage1 overlay");
+    assert_eq!(play.aligned_size % 256, 0);
+    assert_eq!(stage1.aligned_size % 256, 0);
+    assert_eq!(
+        stage1.origin,
+        play.origin.wrapping_add(play.bin.len() as u16),
+        "issue #830: child overlay should pack at parent.origin + parent.size (got 0x{:04X}, expected 0x{:04X})",
+        stage1.origin,
+        play.origin.wrapping_add(play.bin.len() as u16)
+    );
+}
