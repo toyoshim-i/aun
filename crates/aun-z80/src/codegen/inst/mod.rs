@@ -113,14 +113,8 @@ impl<'a> EmitCtx<'a> {
                 | IrInst::AddrFn { .. }
                 | IrInst::FieldAddr { .. }
                 | IrInst::IndexAddr { .. }
-                | IrInst::LoadPtr {
-                    volatile: false,
-                    ..
-                }
-                | IrInst::StorePtr {
-                    volatile: false,
-                    ..
-                }
+                | IrInst::LoadPtr { .. }
+                | IrInst::StorePtr { .. }
                 | IrInst::Cast { .. }
                 | IrInst::Assert { .. }
         );
@@ -285,7 +279,12 @@ impl<'a> EmitCtx<'a> {
             let mut hl_clobbered = false;
             let mut bc_clobbered = false;
             for line in &self.asm.lines()[asm_len_before..] {
-                if line.inline_asm || line.annotations.barrier || line.annotations.region.is_some()
+                if line.inline_asm
+                    || line.annotations.barrier
+                    || matches!(
+                        line.annotations.region,
+                        Some(crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd)
+                    )
                 {
                     hl_clobbered = true;
                     break;

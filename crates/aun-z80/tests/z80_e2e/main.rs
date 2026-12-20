@@ -23,6 +23,7 @@ mod opt_misc;
 mod opt_misc_2;
 mod opt_misc_3;
 mod opt_misc_4;
+mod opt_misc_5;
 mod overlay_asm;
 mod overlay_asm_2;
 

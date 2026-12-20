@@ -1157,6 +1157,15 @@ impl<'a> EmitCtx<'a> {
                                 self.asm.emit_instruction((step).clone()).unwrap();
                             }
                             true
+                        } else if delta != 0 && 4 < reload_bytes {
+                            // #816: Walking `HL` by a strided delta (`ld de, delta; add hl, de` = 4 B)
+                            // beats reloading `base` + adding `target_off` (6–7 B) and lets dead-store
+                            // DCE eliminate the `base` RAM spill altogether.
+                            let d16 = (delta as i16) as u16;
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&d16)).unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            true
                         } else {
                             false
                         }

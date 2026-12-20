@@ -28,7 +28,11 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
             return;
         }
         let coalesced_sib = coalesce_sibling_static_index_addrs_with_policy(func, 127, !is_release);
-        let coalesced_off = coalesce_offset_index_addrs_with_policy(func, 127, is_release);
+        let coalesced_off = coalesce_offset_index_addrs_with_policy(
+            func,
+            if is_release { u16::MAX } else { 127 },
+            is_release,
+        );
         if coalesced_sib || coalesced_off {
             aun_ir::loop_opt::schedule_loads_near_use_with_context(
                 func, structs, machines, globals, externs,
