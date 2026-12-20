@@ -475,74 +475,72 @@ fn is_dead_at_impl(
             }
             match &kinds[cur] {
                 RuleKind::EmptyOrComment => {
-                    match lines[cur].annotations.region {
-                        Some(LirRegion::VolatileBegin) => return false,
-                        Some(LirRegion::AsmBegin) => {
-                            // #623: Allow liveness to see through an annotated `AsmBegin` when
-                            // only GPR8/HL/DE/BC/A regs (no IX/IY, no flags) are tracked.
-                            if rem_flags != FlagSet::NONE
-                                || rem_regs
-                                    .intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY))
-                            {
-                                return false;
-                            }
-                            let Some(uses) = &lines[cur].annotations.uses else {
-                                return false;
-                            };
-                            let use_set = uses
+                    // #811: `VolatileBegin`/`VolatileEnd` only guard volatile memory ops from
+                    // deletion/reordering; register and flag reads/writes inside the region are
+                    // still modeled accurately by `LirInst::effects()`.
+                    if let Some(LirRegion::AsmBegin) = lines[cur].annotations.region {
+                        // #623: Allow liveness to see through an annotated `AsmBegin` when
+                        // only GPR8/HL/DE/BC/A regs (no IX/IY, no flags) are tracked.
+                        if rem_flags != FlagSet::NONE
+                            || rem_regs.intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY))
+                        {
+                            return false;
+                        }
+                        let Some(uses) = &lines[cur].annotations.uses else {
+                            return false;
+                        };
+                        let use_set = uses
+                            .iter()
+                            .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                        if use_set.intersects(rem_regs) {
+                            return false;
+                        }
+                        if let Some(clobs) = &lines[cur].annotations.clobbers {
+                            let clob_set = clobs
                                 .iter()
                                 .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                            if use_set.intersects(rem_regs) {
-                                return false;
+                            rem_regs = rem_regs.without(clob_set);
+                            if rem_regs == RegSet::NONE {
+                                break;
                             }
-                            if let Some(clobs) = &lines[cur].annotations.clobbers {
-                                let clob_set = clobs
-                                    .iter()
-                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                                rem_regs = rem_regs.without(clob_set);
-                                if rem_regs == RegSet::NONE {
+                        }
+                        // For any remaining tracked regs not explicitly clobbered, skip to
+                        // matching `AsmEnd` only if the asm body has no non-call branches/rets.
+                        let mut scan = cur + 1;
+                        let mut asm_end = None;
+                        while scan < end {
+                            if lines[scan].annotations.region == Some(LirRegion::AsmEnd) {
+                                asm_end = Some(scan);
+                                break;
+                            }
+                            match &kinds[scan] {
+                                RuleKind::EmptyOrComment => {}
+                                RuleKind::Label(_) | RuleKind::Directive => {
+                                    asm_end = None;
                                     break;
                                 }
-                            }
-                            // For any remaining tracked regs not explicitly clobbered, skip to
-                            // matching `AsmEnd` only if the asm body has no non-call branches/rets.
-                            let mut scan = cur + 1;
-                            let mut asm_end = None;
-                            while scan < end {
-                                if lines[scan].annotations.region == Some(LirRegion::AsmEnd) {
-                                    asm_end = Some(scan);
-                                    break;
-                                }
-                                match &kinds[scan] {
-                                    RuleKind::EmptyOrComment => {}
-                                    RuleKind::Label(_) | RuleKind::Directive => {
+                                RuleKind::Inst { .. } => {
+                                    let ok = if let LirItem::Inst(ref inst) = lines[scan].item {
+                                        matches!(
+                                            inst.effects().flow,
+                                            ControlFlow::Next | ControlFlow::Call { .. }
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !ok {
                                         asm_end = None;
                                         break;
                                     }
-                                    RuleKind::Inst { .. } => {
-                                        let ok = if let LirItem::Inst(ref inst) = lines[scan].item {
-                                            matches!(
-                                                inst.effects().flow,
-                                                ControlFlow::Next | ControlFlow::Call { .. }
-                                            )
-                                        } else {
-                                            false
-                                        };
-                                        if !ok {
-                                            asm_end = None;
-                                            break;
-                                        }
-                                    }
                                 }
-                                scan += 1;
                             }
-                            let Some(ae) = asm_end else {
-                                return false;
-                            };
-                            cur = ae + 1;
-                            continue;
+                            scan += 1;
                         }
-                        _ => {}
+                        let Some(ae) = asm_end else {
+                            return false;
+                        };
+                        cur = ae + 1;
+                        continue;
                     }
                     cur += 1;
                     continue;

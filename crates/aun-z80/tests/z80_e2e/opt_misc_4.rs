@@ -2087,3 +2087,72 @@ pub fn main() {
         .collect();
     assert_eq!(got, vec![-1000, -796, -796]);
 }
+
+#[test]
+fn issue811_volatile_vshift_keeps_register_only_ldi_row_loop() {
+    let src = r#"
+volatile static mut BUF: [u8; 320] = [0u8; 320];
+
+#[inline(never)]
+pub fn vshift(d0: u16, w: u8 in 1..=8, h: u8, dir: i8) {
+    let mut d: u16 = d0;
+    let stride: u16 = if dir < 0i8 { 80u16 } else { 0u16 -% 80u16 };
+    for _r in 1u8..h {
+        let s: u16 = d +% stride;
+        for i in 0u8..w {
+            BUF[d +% (i as u16)] = BUF[s +% (i as u16)];
+        }
+        d = s;
+    }
+    for i in 0u8..w {
+        BUF[d +% (i as u16)] = 0xFFu8;
+    }
+}
+
+pub fn main() {
+    // Seed 3 rows of 4 bytes at stride 80: row0=0x10..0x13, row1=0x20..0x23, row2=0x30..0x33
+    for i in 0u8..4u8 {
+        BUF[i as u16] = 0x10u8 +% i;
+        BUF[80u16 +% (i as u16)] = 0x20u8 +% i;
+        BUF[160u16 +% (i as u16)] = 0x30u8 +% i;
+    }
+    // Shift up (dir < 0 => stride = +80): row0 <- row1, row1 <- row2, row2 <- 0xFF
+    vshift(0u16, 4u8, 3u8, -1i8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #811");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #811");
+    let vshift_asm = out
+        .asm_listing
+        .split("\nvshift:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        vshift_asm.contains("jp (iy)")
+            && vshift_asm.contains("add hl, bc")
+            && !vshift_asm.contains("push bc"),
+        "issue #811: volatile vshift must use register-only ldi row loop (`jp (iy)` + `add hl, bc`, no `push bc`):\n{vshift_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let buf = out.symbols["BUF"] as usize;
+    assert_eq!(&cpu.ram[buf..buf + 4], &[0x20, 0x21, 0x22, 0x23]);
+    assert_eq!(&cpu.ram[buf + 80..buf + 84], &[0x30, 0x31, 0x32, 0x33]);
+    assert_eq!(&cpu.ram[buf + 160..buf + 164], &[0xFF, 0xFF, 0xFF, 0xFF]);
+}
