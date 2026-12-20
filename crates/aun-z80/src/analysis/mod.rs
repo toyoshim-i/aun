@@ -743,10 +743,28 @@ impl ProgramAnalysis {
                 // using `(hl)` + `inc hl` than `push ix; push hl; pop ix` + 19 T `(ix+d)`.
                 let drop_seq_hl_leaf_ptr = ix_param_alias_slots.is_empty()
                     && ix::is_sequential_hl_leaf_ptr(program, func, pslot);
+                // #819: Do not assign a parameter to `IX` under WPO-ABI when it has zero
+                // `(ix + d)` accesses (e.g. only copied into a stepped loop cursor after OSR),
+                // or is a `&[T; N]` array ref with at most one entry-block `disp == 0` access
+                // (e.g. `pal_g[0]` before a sequential loop). Passing it in `HL`/`DE` avoids
+                // `push ix; pop iy` and RAM spills in two-cursor loops.
+                let is_array_ref_param = matches!(
+                    func.locals.get(pslot as usize).map(|l| &l.ty),
+                    Some(IrType::Ref { inner, .. }) if matches!(**inner, IrType::Array { .. })
+                );
+                let drop_no_ix_benefit = !pstats.in_loop
+                    && !pstats.in_call
+                    && ix_param_alias_slots.is_empty()
+                    && (pstats.access_count == 0
+                        || (is_array_ref_param
+                            && pstats.only_entry_bb
+                            && pstats.access_count <= 1
+                            && pstats.max_disp == 0));
                 if drop_for_hotter_loop
                     || drop_cold_prefix
                     || drop_tiny_readonly_ptr
                     || drop_seq_hl_leaf_ptr
+                    || drop_no_ix_benefit
                     || program.fixed_abi_stack_params.contains_key(&func.id)
                 {
                     ix_param_slot = None;

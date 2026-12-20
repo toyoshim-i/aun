@@ -587,3 +587,72 @@ pub fn main() {
         out.stack_analysis.unknowns
     );
 }
+
+#[test]
+fn issue819_wpo_abi_sequential_array_params_avoid_ix_iy_and_ram_spill() {
+    let src = r#"
+#[inline(never)]
+fn set_pal_wpo(pal_rb: &[u8; 8], pal_g: &[u8; 8]) {
+    let mut flags: u8 = if (pal_g[0u8] & 0x06u8) == 0x06u8 { 0x80u8 } else { 0u8 };
+    for i in 0u8..8u8 {
+        let port: u8 = 0x54u8 +% i;
+        let rb: u8 = pal_rb[i];
+        io_out(port, rb);
+        let g: u8 = pal_g[i];
+        io_out(port, g);
+        flags |= (rb & 0x24u8) | (g & 0x04u8);
+    }
+    let hide: bool = (flags & 0x80u8) != 0u8 || flags == 0u8;
+    io_out(0x53u8, hide as u8);
+}
+
+#[inline(never)]
+pub fn set_pal_fixed(pal_rb: &[u8; 8] in HL, pal_g: &[u8; 8] in DE) {
+    let mut flags: u8 = if (pal_g[0u8] & 0x06u8) == 0x06u8 { 0x80u8 } else { 0u8 };
+    for i in 0u8..8u8 {
+        let port: u8 = 0x54u8 +% i;
+        let rb: u8 = pal_rb[i];
+        io_out(port, rb);
+        let g: u8 = pal_g[i];
+        io_out(port, g);
+        flags |= (rb & 0x24u8) | (g & 0x04u8);
+    }
+    let hide: bool = (flags & 0x80u8) != 0u8 || flags == 0u8;
+    io_out(0x53u8, hide as u8);
+}
+
+const A: [u8; 8] = [0u8; 8];
+const B: [u8; 8] = [1u8; 8];
+
+pub fn main() {
+    set_pal_wpo(&A, &B);
+    set_pal_wpo(&B, &A);
+    set_pal_fixed(&A, &B);
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #819");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #819");
+    let wpo_asm = out
+        .asm_listing
+        .split("\nset_pal_wpo:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nset_pal_fixed:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !wpo_asm.contains("push iy")
+            && !wpo_asm.contains("push ix")
+            && !wpo_asm.contains("__aun_ram"),
+        "issue #819: set_pal_wpo must not use IX/IY or spill to __aun_ram:\n{wpo_asm}"
+    );
+}
