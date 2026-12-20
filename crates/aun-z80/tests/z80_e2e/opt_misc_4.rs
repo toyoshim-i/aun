@@ -1743,3 +1743,85 @@ pub fn main() {{
         assert_eq!(vy, -2);
     }
 }
+
+#[test]
+fn issue807_hoisted_bool_in_bounded_loop_inverts_adjacent_jr() {
+    let src = r#"
+static mut TMR: u8 = 0u8;
+static mut TICK: u8 = 0u8;
+static mut MASK: u8 = 0u8;
+static mut FLASH: [u8; 5] = [0u8; 5];
+static mut COLOR: [u8; 5] = [0u8; 5];
+static mut START: u8 = 0u8;
+static mut OUT: u8 = 0u8;
+const BIT: [u8; 5] = [1u8, 2u8, 4u8, 8u8, 16u8];
+
+#[inline(never)]
+fn emit(i: u8, c: u8) {
+    OUT = (OUT +% i) ^ c;
+}
+
+#[inline(never)]
+fn draw() {
+    let mut i: u8 = START as| u8 in 0..=4;
+    let mut budget: u8 = 2u8;
+    let celebrate: bool = TMR != 0u8 && (TICK & 1u8) != 0u8;
+    let bits: u8 = MASK;
+    for _step in 0u8..5u8 {
+        let c: u8 = if FLASH[i] != 0u8 || celebrate {
+            7u8
+        } else if (bits & BIT[i]) != 0u8 {
+            5u8
+        } else {
+            6u8
+        };
+        if COLOR[i] != c {
+            COLOR[i] = c;
+            emit(i, c);
+            budget = budget -% 1u8;
+            if budget == 0u8 {
+                return;
+            }
+        }
+        i = if i < 4u8 { i +% 1u8 } else { 0u8 };
+    }
+}
+
+pub fn main() {
+    TMR = 1u8;
+    TICK = 1u8;
+    MASK = 0b00101u8;
+    START = 1u8;
+    draw();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #807");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #807");
+    assert!(
+        !out.asm_listing
+            .contains("jr nz, draw_bb4\n    jr draw_tail"),
+        "issue #807: adjacent `jr nz, L; jr tail; L:` must invert to `jr z, tail`:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    // celebrate = true -> c = 7 for i=1 and i=2 (budget=2):
+    // emit(1, 7): OUT = (0 + 1) ^ 7 = 6
+    // emit(2, 7): OUT = (6 + 2) ^ 7 = 15
+    assert_eq!(cpu.ram[out.symbols["OUT"] as usize], 15);
+    let col_addr = out.symbols["COLOR"] as usize;
+    assert_eq!(&cpu.ram[col_addr..col_addr + 5], &[0, 7, 7, 0, 0]);
+}

@@ -879,6 +879,96 @@ pub fn relax_jp_to_jr(items: &mut Vec<LirItem>) {
             }
             changed = true;
         }
+        // #807: Invert `jr cc, L_next; jr/jp L_far; L_next:` (often exposed after tail-merging
+        // in the outliner) into `jr/jp !cc, L_far; L_next:`.
+        let mut inv_jumps: Vec<(usize, usize, LirInst)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let cond_and_next = match &items[idx] {
+                LirItem::Inst(LirInst::Jr {
+                    cond: Some(cc),
+                    target,
+                }) => Some((*cc, target.as_str())),
+                _ => None,
+            };
+            if let Some((cc, next_lbl)) = cond_and_next {
+                let mut i1 = idx + 1;
+                while i1 < items.len() && matches!(items[i1], LirItem::Blank | LirItem::Comment(_))
+                {
+                    i1 += 1;
+                }
+                if i1 < items.len() {
+                    let far_jump = match &items[i1] {
+                        LirItem::Inst(LirInst::Jr { cond: None, target }) => {
+                            Some((true, target.as_str()))
+                        }
+                        LirItem::Inst(LirInst::Jp { cond: None, target }) => {
+                            Some((false, target.as_str()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((was_jr, far_lbl)) = far_jump
+                        && far_lbl != next_lbl
+                    {
+                        let mut i2 = i1 + 1;
+                        let mut hit_next = false;
+                        while i2 < items.len() {
+                            match &items[i2] {
+                                LirItem::Blank | LirItem::Comment(_) => i2 += 1,
+                                LirItem::Label(l) => {
+                                    if l == next_lbl {
+                                        hit_next = true;
+                                        break;
+                                    }
+                                    i2 += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if hit_next {
+                            let inv_cc = cc.inverted();
+                            let new_inst = if was_jr && inv_cc.is_jr_compatible() {
+                                // `i0` is earlier than `i1`, so verify `jr` disp still fits.
+                                let fits = label_pos.get(far_lbl).is_some_and(|&(t_idx, t_pos)| {
+                                    let lo = idx.min(t_idx);
+                                    let hi = idx.max(t_idx);
+                                    let d = (t_pos as isize) - ((item_byte_pos[idx] + 2) as isize);
+                                    raw_prefix[hi + 1] == raw_prefix[lo]
+                                        && (-126..=126).contains(&d)
+                                });
+                                if fits {
+                                    LirInst::Jr {
+                                        cond: Some(inv_cc),
+                                        target: far_lbl.to_string(),
+                                    }
+                                } else {
+                                    LirInst::Jp {
+                                        cond: Some(inv_cc),
+                                        target: far_lbl.to_string(),
+                                    }
+                                }
+                            } else {
+                                LirInst::Jp {
+                                    cond: Some(inv_cc),
+                                    target: far_lbl.to_string(),
+                                }
+                            };
+                            inv_jumps.push((idx, i1, new_inst));
+                            idx = i1 + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if !inv_jumps.is_empty() {
+            for (c_idx, u_idx, new_inst) in inv_jumps.into_iter().rev() {
+                items[c_idx] = LirItem::Inst(new_inst);
+                items.remove(u_idx);
+            }
+            changed = true;
+        }
         if !changed {
             break;
         }
