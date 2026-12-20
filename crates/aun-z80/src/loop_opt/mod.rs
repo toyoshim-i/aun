@@ -5,6 +5,7 @@
 //! promotion, and cross-block rematerialization).
 
 mod nested_ldir;
+mod strided_ldi;
 #[cfg(test)]
 mod tests;
 
@@ -131,6 +132,16 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
         .iter()
         .map(|f| program.fn_opt_goal(f.id))
         .collect();
+    let bcl_bodies: Vec<std::collections::HashSet<BlockId>> = program
+        .functions
+        .iter()
+        .map(|f| {
+            crate::analysis::detect_byte_copy_loops(program, f)
+                .into_iter()
+                .flat_map(|bcl| [bcl.hdr_bb, bcl.step_bb])
+                .collect()
+        })
+        .collect();
     for (fi, f) in program.functions.iter_mut().enumerate() {
         let is_speed = fn_goals[fi] == aun_ir::OptGoal::Speed;
         if !f.blocks.iter().any(|b| {
@@ -177,7 +188,11 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 }
                 found
             };
-            if !copy.is_volatile && copy.const_count.is_none() && !in_outer_loop {
+            if !copy.is_volatile
+                && copy.const_count.is_none()
+                && !in_outer_loop
+                && bcl_bodies[fi].contains(&copy.body)
+            {
                 continue;
             }
             let word = IrType::Int(IntType::U16);
@@ -354,5 +369,6 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 guard_bb.term = Terminator::Goto(copy.body);
             }
         }
+        strided_ldi::lower_strided_ldi_loops(f, is_speed, &local_ranges);
     }
 }

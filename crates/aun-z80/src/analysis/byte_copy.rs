@@ -1139,7 +1139,7 @@ pub(super) fn collect_direct_reg_dsts(
 
 /// Detects canonical walking-pointer byte-copy loops produced by `loop_opt::osr_byte_copy_loops`
 /// so Z80 codegen keeps `src` in `HL`, `dst` in `DE`, `cnt` in `B`/`BC`, and `ch` in `A`.
-pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> Vec<ByteCopyLoop> {
+pub(crate) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> Vec<ByteCopyLoop> {
     if func.blocks.is_empty() {
         return Vec::new();
     }

@@ -4,6 +4,7 @@
 //! *Uchiguri* static RAM allocation, Z80 codegen, and peephole/SDASZ80 emission.
 
 mod byte_copy;
+pub(crate) use byte_copy::detect_byte_copy_loops;
 mod globals;
 mod ix;
 mod iy;

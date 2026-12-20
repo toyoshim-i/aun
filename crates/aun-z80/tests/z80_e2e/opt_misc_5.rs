@@ -833,3 +833,234 @@ pub fn main() {
         &[0xFF, 0xFF, 0xFF, 0x55, 0xAA, 0xAA]
     );
 }
+
+#[test]
+fn issue824_ram_and_ref_byte_copy_loops_lower_to_ldir() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+static mut SRC: [u8; 32] = [0; 32];
+static mut DST: [u8; 32] = [0; 32];
+
+#[inline(never)]
+pub fn copy_ram(d: u16, s: u16, w: u8) {
+    for i in 0u8..w {
+        DST[d +% (i as u16)] = SRC[s +% (i as u16)];
+    }
+}
+
+#[inline(never)]
+pub fn copy_refs(dst: &mut [u8; 32], src: &const [u8; 32], d: u16, s: u16, w: u8) {
+    for i in 0u8..w {
+        dst[d +% (i as u16)] = src[s +% (i as u16)];
+    }
+}
+
+#[inline(never)]
+pub fn copy_alu(d: u16, s: u16, w: u8) {
+    for i in 0u8..w {
+        GVRAM_ALU[d +% (i as u16)] = GVRAM_ALU[s +% (i as u16)];
+    }
+}
+
+pub fn main() -> u8 {
+    for i in 0u8..16u8 {
+        SRC[i] = 0x10u8 +% i;
+        GVRAM_ALU[i as u16] = 0xA0u8 +% i;
+    }
+    copy_ram(2u16, 1u16, 4u8);
+    copy_ram(0u16, 0u16, 0u8);
+    copy_refs(&mut DST, &SRC, 10u16, 5u16, 3u8);
+    copy_alu(80u16, 2u16, 4u8);
+    DST[2] +% DST[5] +% DST[10] +% DST[12] +% GVRAM_ALU[80] +% GVRAM_ALU[83]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #824 ldir");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #824 ldir");
+    for name in ["copy_ram", "copy_refs", "copy_alu"] {
+        let marker = format!("\n{name}:\n");
+        let fn_asm = out
+            .asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}:\n{}", out.asm_listing))
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(
+            fn_asm.contains("ldir") && !fn_asm.contains("djnz"),
+            "issue #824: {name} must lower to ldir instead of scalar djnz loop:\n{fn_asm}"
+        );
+    }
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let ret = cpu.a;
+    // DST[2]=0x11, DST[5]=0x14, DST[10]=0x15, DST[12]=0x17, ALU[80]=0xA2, ALU[83]=0xA5
+    let expected = 0x11u8
+        .wrapping_add(0x14)
+        .wrapping_add(0x15)
+        .wrapping_add(0x17)
+        .wrapping_add(0xA2)
+        .wrapping_add(0xA5);
+    assert_eq!(ret, expected);
+    assert_eq!(
+        &cpu.ram[0xC000 + 80..0xC000 + 84],
+        &[0xA2, 0xA3, 0xA4, 0xA5]
+    );
+}
+
+#[test]
+fn issue824_strided_2d_blit_lowers_to_unrolled_ldi_with_bc_stride() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+static mut SAVE_BUF: [u8; 32] = [0; 32];
+
+#[inline(never)]
+pub fn blit_2x5_save(src0: u16, dst0: u16) {
+    let mut src: u16 = src0;
+    let mut dst: u16 = dst0;
+    for _r in 0u8..5u8 {
+        SAVE_BUF[dst] = GVRAM_ALU[src];
+        SAVE_BUF[dst +% 1u16] = GVRAM_ALU[src +% 1u16];
+        src = src +% 80u16;
+        dst = dst +% 2u16;
+    }
+}
+
+#[inline(never)]
+pub fn blit_2x5_restore(src0: u16, dst0: u16) {
+    let mut src: u16 = src0;
+    let mut dst: u16 = dst0;
+    for _r in 0u8..5u8 {
+        GVRAM_ALU[dst] = SAVE_BUF[src];
+        GVRAM_ALU[dst +% 1u16] = SAVE_BUF[src +% 1u16];
+        dst = dst +% 80u16;
+        src = src +% 2u16;
+    }
+}
+
+#[inline(never)]
+pub fn blit_3x_vram(src0: u16, dst0: u16, h: u8) {
+    let mut src: u16 = src0;
+    let mut dst: u16 = dst0;
+    for _r in 0u8..h {
+        GVRAM_ALU[dst] = GVRAM_ALU[src];
+        GVRAM_ALU[dst +% 1u16] = GVRAM_ALU[src +% 1u16];
+        GVRAM_ALU[dst +% 2u16] = GVRAM_ALU[src +% 2u16];
+        src = src +% 80u16;
+        dst = dst +% 80u16;
+    }
+}
+
+pub fn main() {
+    for r in 0u8..5u8 {
+        let row = (r as u16) * 80u16;
+        GVRAM_ALU[row +% 4u16] = 0x10u8 +% r;
+        GVRAM_ALU[row +% 5u16] = 0x20u8 +% r;
+        GVRAM_ALU[row +% 6u16] = 0x30u8 +% r;
+    }
+    blit_2x5_save(4u16, 0u16);
+    blit_2x5_restore(0u16, 20u16);
+    blit_3x_vram(4u16, 40u16, 3u8);
+    blit_3x_vram(4u16, 50u16, 0u8);
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #824 strided ldi");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x8000,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #824 strided ldi");
+
+        let slice_fn = |name: &str| {
+            let marker = format!("\n{name}:\n");
+            out.asm_listing
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {name} ({goal:?}):\n{}", out.asm_listing))
+                .split("\n\n")
+                .next()
+                .unwrap()
+        };
+        let save_asm = slice_fn("blit_2x5_save");
+        let restore_asm = slice_fn("blit_2x5_restore");
+        let vram_asm = slice_fn("blit_3x_vram");
+
+        assert!(
+            save_asm.contains("ld bc, 0x0050")
+                && save_asm.contains("ldi")
+                && save_asm.contains("add hl, bc")
+                && !save_asm.contains("push ix")
+                && !save_asm.contains("push iy"),
+            "issue #824 ({goal:?}): blit_2x5_save must use ld bc, 80 + ldi + add hl, bc without IX/IY:\n{save_asm}"
+        );
+        if goal == aun_ir::OptGoal::Speed {
+            assert!(
+                !save_asm.contains("jr nz") && !save_asm.contains("ld a, 0x05"),
+                "issue #824 (Speed): blit_2x5_save should fully unroll without dead ld a, 5:\n{save_asm}"
+            );
+        } else {
+            assert!(
+                save_asm.contains("dec a") && save_asm.contains("jr nz"),
+                "issue #824 (Size): blit_2x5_save should use compact dec a; jr nz loop:\n{save_asm}"
+            );
+        }
+        assert!(
+            restore_asm.contains("ld bc, 0x0050")
+                && restore_asm.contains("ldi")
+                && restore_asm.contains("ex de, hl")
+                && restore_asm.contains("add hl, bc")
+                && !restore_asm.contains("push ix"),
+            "issue #824 ({goal:?}): blit_2x5_restore must use unrolled ldi + ex de, hl; add hl, bc:\n{restore_asm}"
+        );
+        assert!(
+            vram_asm.contains("ld bc, 0x0050")
+                && vram_asm.matches("ldi").count() >= 3
+                && vram_asm.contains("dec a")
+                && !vram_asm.contains("push ix"),
+            "issue #824 ({goal:?}): blit_3x_vram must use 3x ldi + shared BC stride:\n{vram_asm}"
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+        for r in 0..5usize {
+            let row = r * 80;
+            assert_eq!(
+                &cpu.ram[0xC000 + row + 20..0xC000 + row + 22],
+                &[0x10 + r as u8, 0x20 + r as u8],
+                "restore row {r} ({goal:?})"
+            );
+        }
+        for r in 0..3usize {
+            let row = r * 80;
+            assert_eq!(
+                &cpu.ram[0xC000 + row + 40..0xC000 + row + 43],
+                &[0x10 + r as u8, 0x20 + r as u8, 0x30 + r as u8],
+                "vram 3x row {r} ({goal:?})"
+            );
+        }
+        assert_eq!(&cpu.ram[0xC000 + 50..0xC000 + 53], &[0, 0, 0]);
+    }
+}
