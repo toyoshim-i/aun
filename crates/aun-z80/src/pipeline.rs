@@ -643,9 +643,30 @@ impl<'a> PipelineEnv<'a> {
                 }
             }
         }
+        let im2_plan = asm::build_im2_vector_table(
+            self.program,
+            cur_opts.code_origin,
+            cur_opts.ram_base,
+            cur_opts.symbol_prefix.as_deref(),
+            resident_startups.is_empty() && !cur_opts.no_startup && self.has_resident_main,
+            cur_opts.no_startup,
+        )?;
+        let im2_setup = im2_plan.as_ref().map(|p| p.setup);
+        if let Some(plan) = &im2_plan
+            && !plan.body_items.is_empty()
+        {
+            body_items.extend_from_slice(&plan.body_items);
+        }
         let mut startup = asm::AssemblyInput::new();
         if resident_startups.is_empty() {
-            if self.has_resident_main {
+            if cur_opts.no_startup {
+                if !cur_layout.init_bytes.is_empty() {
+                    return Err(
+                        "startup = \"none\" cannot initialize non-zero static mut globals (zero-initialize or initialize at runtime)"
+                            .to_string(),
+                    );
+                }
+            } else if self.has_resident_main {
                 startup.push_items(&[
                     lir::LirItem::Label("__aun_start".into()),
                     lir::LirItem::Inst(lir::LirInst::Call {
@@ -659,6 +680,11 @@ impl<'a> PipelineEnv<'a> {
                     lir::LirItem::Blank,
                 ]);
             }
+            if let Some(plan) = &im2_plan
+                && !plan.startup_items.is_empty()
+            {
+                startup.push_items(&plan.startup_items);
+            }
         } else {
             for (ei, ext) in &resident_startups {
                 let mut text = format!("\n; @aun:ext_begin {ei}\n{}", ext.source);
@@ -670,13 +696,18 @@ impl<'a> PipelineEnv<'a> {
             }
         }
         assembly.append(&startup);
-        let packed = packer::pack_resident_sections(
-            cur_opts.code_origin,
-            &startup,
-            &body_items,
-            &cur_layout.init_bytes,
-            &resident_others,
-        );
+        let packed = if cur_opts.no_startup && resident_startups.is_empty() {
+            packer::PackOutcome::default()
+        } else {
+            packer::pack_resident_sections_with_im2(
+                cur_opts.code_origin,
+                &startup,
+                &body_items,
+                &cur_layout.init_bytes,
+                &resident_others,
+                im2_setup,
+            )
+        };
         if let Some(tail) = packed.listing {
             assembly.append(&tail);
         } else {
@@ -684,9 +715,14 @@ impl<'a> PipelineEnv<'a> {
                 assembly.push_code_area();
             }
             assembly.push_items(&body_items);
-            assembly.append(&asm::startup_initializer(!cur_layout.init_bytes.is_empty()));
-            if !cur_layout.init_bytes.is_empty() {
-                assembly.append(&asm::initializer_rom(&cur_layout.init_bytes));
+            if !(cur_opts.no_startup && resident_startups.is_empty()) {
+                assembly.append(&asm::startup_initializer_with_im2(
+                    !cur_layout.init_bytes.is_empty(),
+                    im2_setup,
+                ));
+                if !cur_layout.init_bytes.is_empty() {
+                    assembly.append(&asm::initializer_rom(&cur_layout.init_bytes));
+                }
             }
             for (ei, ext) in &resident_others {
                 let mut text = format!(

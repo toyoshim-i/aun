@@ -858,6 +858,8 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "expected `{`")?;
         let mut disable_asm: Option<String> = None;
         let mut enable_asm: Option<String> = None;
+        let mut vector_table: Option<(u32, u32, Span)> = None;
+        let mut default_rearm: Vec<(u8, String)> = Vec::new();
         let mut sources = Vec::new();
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -881,6 +883,47 @@ impl Parser {
                         } else {
                             enable_asm = tmpl;
                         }
+                    }
+                    "vector_table" => {
+                        self.expect(&TokenKind::At, "expected `@` after `vector_table`")?;
+                        let base_addr = match self.bump().kind {
+                            TokenKind::IntLit { value, .. } => value as u32,
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("expected integer address after `vector_table @`, found `{other:?}`"),
+                                    sp,
+                                ));
+                                0
+                            }
+                        };
+                        self.expect(
+                            &TokenKind::Comma,
+                            "expected `, count = <N>` in `vector_table`",
+                        )?;
+                        let (ckw, csp) = self.expect_ident("expected `count` in `vector_table`")?;
+                        if ckw != "count" {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("expected `count` in `vector_table`, found `{ckw}`"),
+                                csp,
+                            ));
+                        }
+                        self.expect(&TokenKind::Eq, "expected `=` after `count`")?;
+                        let count = match self.bump().kind {
+                            TokenKind::IntLit { value, .. } => value as u32,
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("expected integer entry count after `count =`, found `{other:?}`"),
+                                    csp,
+                                ));
+                                0
+                            }
+                        };
+                        self.eat(&TokenKind::Semi);
+                        vector_table = Some((base_addr, count, sp));
+                    }
+                    "rearm" => {
+                        self.expect(&TokenKind::FatArrow, "expected `=>` after `rearm`")?;
+                        default_rearm = self.parse_port_writes_block();
                     }
                     "source" => {
                         let (sname, _) = self.expect_ident("expected interrupt source name")?;
@@ -919,6 +962,8 @@ impl Parser {
             name,
             disable_asm,
             enable_asm,
+            vector_table,
+            default_rearm,
             sources,
             span: Span::new(start.file_id, start.start, end.end),
         })

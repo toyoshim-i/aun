@@ -62,6 +62,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_ovl_reserve = None;
                     let mut ignored_prefix = None;
                     let mut ignored_entry_fn = None;
+                    let mut ignored_no_startup = None;
                     let mut ignored_opt = OptTomlConfig::default();
                     let mut ignored_stack = aun_z80::stack_depth::StackContract::default();
                     if let Err(e) = parse_aun_toml(
@@ -76,6 +77,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                         &mut ignored_ovl_reserve,
                         &mut ignored_prefix,
                         &mut ignored_entry_fn,
+                        &mut ignored_no_startup,
                         &mut ignored_opt,
                         &mut ignored_stack,
                     ) {

@@ -292,6 +292,7 @@ pub(crate) fn parse_aun_toml(
     overlay_main_reserve: &mut Option<usize>,
     symbol_prefix: &mut Option<String>,
     entry_fn: &mut Option<String>,
+    no_startup: &mut Option<bool>,
     opt_cfg: &mut OptTomlConfig,
     stack_contract: &mut aun_z80::stack_depth::StackContract,
 ) -> Result<(), String> {
@@ -525,6 +526,24 @@ pub(crate) fn parse_aun_toml(
                         )
                     })?;
                     *entry_fn = Some(parsed);
+                }
+                "startup" => {
+                    let parsed = extract_toml_string(val).ok_or_else(|| {
+                        format!(
+                            "invalid `startup` in `{}`: `{val}` (expected \"default\" or \"none\")",
+                            manifest_path.display()
+                        )
+                    })?;
+                    match parsed.as_str() {
+                        "none" => *no_startup = Some(true),
+                        "default" => *no_startup = Some(false),
+                        _ => {
+                            return Err(format!(
+                                "invalid `startup` in `{}`: `{parsed}` (expected \"default\" or \"none\")",
+                                manifest_path.display()
+                            ));
+                        }
+                    }
                 }
                 _ => {}
             },

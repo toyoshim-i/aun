@@ -641,7 +641,12 @@ impl<'a> EmitCtx<'a> {
                         if let Some(target) = &program.target {
                             for ic in &target.interrupt_controllers {
                                 if let Some(src) = ic.sources.iter().find(|s| &s.name == src_name) {
-                                    for op in &src.rearm {
+                                    let ops = if !src.rearm.is_empty() {
+                                        &src.rearm
+                                    } else {
+                                        &ic.default_rearm
+                                    };
+                                    for op in ops {
                                         emit_port_write_op(op, self.asm)?;
                                     }
                                 }

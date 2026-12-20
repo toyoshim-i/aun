@@ -111,6 +111,9 @@ pub struct CompileOptions {
     /// Optional Level 2 disk cache directory for persisting address-independent
     /// Stage 1 overlay blob LIR across compiler invocations.
     pub disk_cache_dir: Option<std::path::PathBuf>,
+    /// When `true` (`startup = "none"` / `--no-startup`), omit `__aun_start`,
+    /// `__aun_startup_init`, and `__aun_init_rom` so `#[entry]` sits at `code_origin` (#828).
+    pub no_startup: bool,
 }
 
 impl Default for CompileOptions {
@@ -140,6 +143,7 @@ impl CompileOptions {
             allow_budget_overflow: false,
             stack_contract: stack_depth::StackContract::default(),
             disk_cache_dir: None,
+            no_startup: false,
         }
     }
 
@@ -163,6 +167,7 @@ impl CompileOptions {
             allow_budget_overflow: false,
             stack_contract: stack_depth::StackContract::default(),
             disk_cache_dir: None,
+            no_startup: false,
         }
     }
 }

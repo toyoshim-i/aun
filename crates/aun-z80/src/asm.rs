@@ -4,7 +4,10 @@ mod input;
 pub(crate) mod typed;
 use crate::lir::{Cond, LirInst};
 use input::InputLine;
-pub(crate) use input::{AssemblyInput, initializer_rom, startup_initializer};
+pub(crate) use input::{
+    AssemblyInput, build_im2_vector_table, initializer_rom, startup_initializer_size,
+    startup_initializer_with_im2,
+};
 
 use std::collections::{HashMap, HashSet};
 

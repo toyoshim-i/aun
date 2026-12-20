@@ -113,6 +113,8 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut toml_symbol_prefix: Option<String> = None;
     let mut cli_entry_fn: Option<String> = None;
     let mut toml_entry_fn: Option<String> = None;
+    let mut cli_no_startup: Option<bool> = None;
+    let mut toml_no_startup: Option<bool> = None;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
     let mut msg_format = MessageFormat::Human;
     let mut toml_opt_cfg = OptTomlConfig::default();
@@ -255,6 +257,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
             }
             a if a.starts_with("--entry-fn=") => {
                 cli_entry_fn = Some(a["--entry-fn=".len()..].to_string());
+                i += 1;
+            }
+            "--no-startup" => {
+                cli_no_startup = Some(true);
                 i += 1;
             }
             "--pack-effort=max" | "--pack-effort=fast" => {
@@ -415,6 +421,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                             &mut toml_overlay_main_reserve,
                             &mut toml_symbol_prefix,
                             &mut toml_entry_fn,
+                            &mut toml_no_startup,
                             &mut toml_opt_cfg,
                             &mut toml_stack_contract,
                         )?;
@@ -452,6 +459,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     opts.symbol_prefix = cli_symbol_prefix
         .or(toml_symbol_prefix)
         .filter(|s| !s.is_empty());
+    opts.no_startup = cli_no_startup.or(toml_no_startup).unwrap_or(false);
     opts.stack_contract = toml_stack_contract;
     if let Some(list) = explicit_checks {
         apply_checks_list(&mut opts, &list)?;
@@ -1660,6 +1668,7 @@ fn compute_level1_build_key(
     h.update_bool(o.relocatable_ram);
     h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
     h.update_bool(o.allow_budget_overflow);
+    h.update_bool(o.no_startup);
     h.update_u64(o.stack_contract.noreturn_switches.len() as u64);
     for s in &o.stack_contract.noreturn_switches {
         h.update_str(s);

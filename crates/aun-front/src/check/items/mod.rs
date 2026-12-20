@@ -194,6 +194,43 @@ impl Checker {
                     }
                 }
                 for ic in &t.interrupt_controllers {
+                    if let Some((base, count, vsp)) = ic.vector_table {
+                        if base > 0xFFFF {
+                            self.error(
+                                format!(
+                                    "`vector_table` base address 0x{base:X} in `{}` exceeds 16-bit range",
+                                    ic.name
+                                ),
+                                vsp,
+                            );
+                        }
+                        if count == 0 || count > 128 {
+                            self.error(
+                                format!(
+                                    "`vector_table` count {count} in `{}` must be in `1..=128`",
+                                    ic.name
+                                ),
+                                vsp,
+                            );
+                        }
+                        if base + count * 2 > 0x1_0000 {
+                            self.error(
+                                format!(
+                                    "`vector_table` at 0x{base:X} with {count} entries overflows 16-bit address space"
+                                ),
+                                vsp,
+                            );
+                        }
+                        if resolved_arch == TargetArch::Z80 && (base & 0xFF) != 0 {
+                            self.error(
+                                format!(
+                                    "Z80 IM 2 `vector_table` base address 0x{base:X} in `{}` must be 256-byte aligned",
+                                    ic.name
+                                ),
+                                vsp,
+                            );
+                        }
+                    }
                     for (sn, mode, vec_addr, _, ssp) in &ic.sources {
                         if !matches!(
                             mode.to_ascii_lowercase().as_str(),
@@ -218,6 +255,22 @@ impl Checker {
                                 ),
                                 *ssp,
                             );
+                        } else if let Some((base, count, _)) = ic.vector_table
+                            && matches!(mode.to_ascii_lowercase().as_str(), "im2" | "vector")
+                        {
+                            let valid_slot = *vec_addr < count;
+                            let valid_addr = *vec_addr >= base
+                                && *vec_addr < base + count * 2
+                                && (*vec_addr - base).is_multiple_of(2);
+                            if !valid_slot && !valid_addr {
+                                self.error(
+                                    format!(
+                                        "interrupt source `{sn}` vector {vec_addr} does not fit `vector_table @ 0x{base:04X}, count = {count}` (expected slot `0..{count}` or even address `0x{base:04X}..0x{:04X}`)",
+                                        base + count * 2
+                                    ),
+                                    *ssp,
+                                );
+                            }
                         }
                     }
                 }
@@ -285,6 +338,17 @@ impl Checker {
                                 .enable_asm
                                 .clone()
                                 .unwrap_or_else(|| default_enable.to_string()),
+                            vector_table: ic
+                                .vector_table
+                                .map(|(base, count, _)| (base as u16, count as u16)),
+                            default_rearm: ic
+                                .default_rearm
+                                .iter()
+                                .map(|(p, e)| PortWriteOp {
+                                    port: *p,
+                                    val_expr: e.clone(),
+                                })
+                                .collect(),
                             sources: ic
                                 .sources
                                 .iter()

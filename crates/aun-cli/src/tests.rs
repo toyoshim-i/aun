@@ -1220,6 +1220,54 @@ fn cli_issue171_entry_fn_in_toml_pins_code_origin_and_rejects_missing() {
 }
 
 #[test]
+fn cli_issue828_startup_none_in_toml_omits_aun_start_and_pins_entry() {
+    let tmp = std::env::temp_dir().join(format!("aun_cli_issue828_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    fs::write(
+        tmp.join("ipl.aun"),
+        r#"
+        volatile static mut OUT_REG: u8 @ 0xD000;
+        #[entry]
+        pub fn boot_main() -> u8 {
+            OUT_REG = 0x42u8;
+            0x42u8
+        }
+        "#,
+    )
+    .unwrap();
+    let toml_path = tmp.join("aun.toml");
+    fs::write(
+        &toml_path,
+        "entry = \"ipl.aun\"\nstartup = \"none\"\ncode_origin = 0xC000\nram_base = 0xD000\n",
+    )
+    .unwrap();
+    let out_dir = tmp.join("out");
+    let args: Vec<String> = [
+        "--release",
+        toml_path.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(cmd_build(&args), ExitCode::SUCCESS);
+    let sym_txt = fs::read_to_string(out_dir.join("ipl.sym")).unwrap();
+    assert!(
+        sym_txt.lines().any(|l| l.trim() == "0xC000 boot_main"),
+        "expected boot_main pinned at 0xC000:\n{sym_txt}"
+    );
+    assert!(
+        !sym_txt.contains("__aun_start") && !sym_txt.contains("__aun_startup_init"),
+        "startup = \"none\" must omit __aun_start / __aun_startup_init:\n{sym_txt}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn cli_issue532_fn_ptr_stack_verified_against_linked_s() {
     let tmp = std::env::temp_dir().join(format!("aun_cli_issue532_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);

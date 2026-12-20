@@ -1523,3 +1523,150 @@ pub fn main() -> u8 {
         "expected dynamic restore of VramB/VramR/VramG in draw_one_plane:\n{draw_asm}"
     );
 }
+
+#[test]
+fn issue828_vector_table_spurious_handler_and_dynamic_rearm() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    interrupt_controller IrqCtrl {
+        vector_table @ 0x0200, count = 8;
+        rearm => { io_out(0xE4, G_IRQ_LEVEL); }
+        source Vrtc @ im2(2);
+    }
+}
+
+static mut G_IRQ_LEVEL: u8 = 0x08u8;
+static mut VRTC_COUNT: u8 = 0u8;
+
+#[interrupt(Vrtc)]
+pub fn on_vrtc() {
+    VRTC_COUNT = VRTC_COUNT +% 1u8;
+}
+
+pub fn main() -> u8 {
+    VRTC_COUNT
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #828");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #828");
+
+    assert_eq!(out.symbols["__aun_vector_table"], 0x0200);
+    let on_vrtc_addr = out.symbols["on_vrtc"];
+    let spurious_addr = out.symbols["__aun_spurious_isr"];
+    let tbl_off = (0x0200 - out.code_origin) as usize;
+    for slot in 0..8usize {
+        let entry = u16::from_le_bytes([
+            out.resident_bin[tbl_off + slot * 2],
+            out.resident_bin[tbl_off + slot * 2 + 1],
+        ]);
+        let expected = if slot == 2 {
+            on_vrtc_addr
+        } else {
+            spurious_addr
+        };
+        assert_eq!(
+            entry, expected,
+            "IM 2 vector slot {slot} mismatch (got 0x{entry:04X}, expected 0x{expected:04X})"
+        );
+    }
+
+    // Check spurious handler emits push af / ld a, (G_IRQ_LEVEL) / out (0xE4), a / pop af / ei / reti
+    let spurious_asm = out
+        .asm_listing
+        .split("\n__aun_spurious_isr:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing __aun_spurious_isr:\n{}", out.asm_listing))
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        spurious_asm.contains("push af")
+            && spurious_asm.contains("ld a, (G_IRQ_LEVEL)")
+            && (spurious_asm.contains("out (0xE4), a") || spurious_asm.contains("out (228), a"))
+            && spurious_asm.contains("pop af")
+            && spurious_asm.contains("ei")
+            && spurious_asm.contains("reti"),
+        "unexpected __aun_spurious_isr:\n{spurious_asm}"
+    );
+
+    // Check on_vrtc inherits controller-level default rearm
+    let vrtc_asm = out
+        .asm_listing
+        .split("\non_vrtc:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        vrtc_asm.contains("ld a, (G_IRQ_LEVEL)")
+            && (vrtc_asm.contains("out (0xE4), a") || vrtc_asm.contains("out (228), a")),
+        "expected on_vrtc to inherit controller-level rearm:\n{vrtc_asm}"
+    );
+
+    // Check __aun_startup_init loads I = 0x02 and enables IM 2
+    let init_asm = out
+        .asm_listing
+        .split("\n__aun_startup_init:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        init_asm.contains("ld i, a") && init_asm.contains("im 2"),
+        "expected IM 2 setup in __aun_startup_init:\n{init_asm}"
+    );
+}
+
+#[test]
+fn issue828_no_startup_pins_entry_at_code_origin_without_stub() {
+    let src = r#"
+volatile static mut OUT_BYTE: u8 @ 0xD000;
+
+#[entry]
+pub fn boot_ipl() -> u8 {
+    OUT_BYTE = 0x5Au8;
+    0x5Au8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #828 no_startup");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0xC000,
+            ram_base: 0xD000,
+            no_startup: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #828 no_startup");
+
+    assert!(!out.symbols.contains_key("__aun_start"));
+    assert!(!out.symbols.contains_key("__aun_startup_init"));
+    assert_eq!(out.symbols["boot_ipl"], 0xC000);
+    assert!(
+        out.resident_bin.len() <= 256,
+        "expected boot sector <= 256B, got {}B",
+        out.resident_bin.len()
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[0xC000..0xC000 + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, 0xC000, 0, 50_000);
+    assert_eq!(cpu.a, 0x5Au8);
+    assert_eq!(cpu.ram[0xD000], 0x5Au8);
+}

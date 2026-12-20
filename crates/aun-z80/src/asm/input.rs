@@ -128,8 +128,30 @@ impl std::ops::Deref for AssemblyInput {
     }
 }
 
-pub(crate) fn startup_initializer(has_data: bool) -> AssemblyInput {
-    use crate::lir::{Reg16, SymExpr};
+pub(crate) fn startup_initializer_size(
+    has_data: bool,
+    im2_setup: Option<(u16, Option<u16>)>,
+) -> usize {
+    let mut sz = 1; // ret
+    if has_data {
+        sz += 11; // ld hl/de/bc (9) + ldir (2)
+    }
+    if let Some((_, copy_bytes)) = im2_setup {
+        if copy_bytes.is_some() {
+            sz += 11; // ld hl/de/bc (9) + ldir (2)
+        }
+        sz += 6; // ld a, hi (2) + ld i, a (2) + im 2 (2)
+    }
+    sz
+}
+
+/// Builds `__aun_startup_init`, optionally copying `__aun_init_rom`, copying a RAM-hosted
+/// IM 2 vector table (`Some((base, Some(byte_len)))`), and loading `I` + `IM 2` (#828).
+pub(crate) fn startup_initializer_with_im2(
+    has_data: bool,
+    im2_setup: Option<(u16, Option<u16>)>,
+) -> AssemblyInput {
+    use crate::lir::{Reg8, Reg16, SymExpr};
     let mut input = AssemblyInput::new();
     input.push_item(LirItem::Blank);
     input.push_item(LirItem::Label("__aun_startup_init".into()));
@@ -146,8 +168,186 @@ pub(crate) fn startup_initializer(has_data: bool) -> AssemblyInput {
         }
         input.push_item(LirItem::Inst(LirInst::Ldir));
     }
+    if let Some((base, copy_bytes)) = im2_setup {
+        if let Some(byte_len) = copy_bytes {
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Sym("__aun_vector_table_rom".into()),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::Addr(base),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::BC,
+                val: SymExpr::Addr(byte_len),
+            }));
+            input.push_item(LirItem::Inst(LirInst::Ldir));
+        }
+        input.push_item(LirItem::Inst(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: crate::lir::Op8::Imm((base >> 8) as u8),
+        }));
+        input.push_external_text("    ld i, a\n    im 2\n");
+    }
     input.push_item(LirItem::Inst(LirInst::Ret(None)));
     input
+}
+
+/// Result of synthesizing Z80 IM 2 `vector_table` + optional `__aun_spurious_isr` (#828).
+pub(crate) struct Im2TablePlan {
+    /// `(table_base, Some(byte_len) if RAM-copied else None if ROM-embedded)`.
+    pub setup: (u16, Option<u16>),
+    /// Items to append to `startup` when embedded directly at `.org base`.
+    pub startup_items: Vec<LirItem>,
+    /// Items to append to `body_items` (ROM table when RAM-copied + optional `__aun_spurious_isr`).
+    pub body_items: Vec<LirItem>,
+}
+
+/// Builds the Z80 IM 2 vector table and optional `__aun_spurious_isr` when the target declares
+/// `interrupt_controller { vector_table @ <base>, count = <N>; ... }` (#828).
+pub(crate) fn build_im2_vector_table(
+    program: &aun_ir::IrProgram,
+    code_origin: u16,
+    ram_base: u16,
+    symbol_prefix: Option<&str>,
+    has_startup_stub: bool,
+    no_startup: bool,
+) -> Result<Option<Im2TablePlan>, String> {
+    use crate::lir::{Reg8, Reg16, SymExpr};
+    let Some(target) = &program.target else {
+        return Ok(None);
+    };
+    let Some(ic) = target
+        .interrupt_controllers
+        .iter()
+        .find(|ic| ic.vector_table.is_some())
+    else {
+        return Ok(None);
+    };
+    let (base, count) = ic.vector_table.unwrap();
+    let mut slots: Vec<Option<String>> = vec![None; count as usize];
+    for func in &program.functions {
+        if func.is_test || func.blocks.is_empty() {
+            continue;
+        }
+        let Some(src_name) = &func.interrupt_source else {
+            continue;
+        };
+        let Some(src) = ic.sources.iter().find(|s| &s.name == src_name) else {
+            continue;
+        };
+        let slot_idx = if src.vector_addr < count {
+            src.vector_addr as usize
+        } else if src.vector_addr >= base
+            && src.vector_addr < base.wrapping_add(count * 2)
+            && (src.vector_addr - base).is_multiple_of(2)
+        {
+            ((src.vector_addr - base) / 2) as usize
+        } else {
+            continue;
+        };
+        let fn_sym = if let Some(exp) = &func.export_name {
+            exp.clone()
+        } else if let Some(pfx) = symbol_prefix {
+            format!("{pfx}{}", func.name)
+        } else {
+            func.name.clone()
+        };
+        slots[slot_idx] = Some(fn_sym);
+    }
+
+    let needs_spurious = slots.iter().any(Option::is_none);
+    let entries: Vec<SymExpr> = slots
+        .into_iter()
+        .map(|s| SymExpr::Sym(s.unwrap_or_else(|| "__aun_spurious_isr".to_string())))
+        .collect();
+
+    let mut body_items = Vec::new();
+    if needs_spurious {
+        body_items.push(LirItem::Blank);
+        body_items.push(LirItem::Label("__aun_spurious_isr".into()));
+        if !ic.default_rearm.is_empty() {
+            body_items.push(LirItem::Inst(LirInst::Push(Reg16::AF)));
+            for op in &ic.default_rearm {
+                let expr = op.val_expr.trim();
+                let parsed_byte = match expr.strip_prefix("0x").or_else(|| expr.strip_prefix("0X"))
+                {
+                    Some(hex) => u8::from_str_radix(hex, 16).ok(),
+                    None => expr.parse::<u8>().ok(),
+                };
+                if let Some(val) = parsed_byte {
+                    if val == 0 {
+                        body_items.push(LirItem::Inst(LirInst::Alu8 {
+                            op: crate::lir::AluOp8::Xor,
+                            src: crate::lir::Op8::Reg(Reg8::A),
+                        }));
+                    } else {
+                        body_items.push(LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: crate::lir::Op8::Imm(val),
+                        }));
+                    }
+                } else {
+                    let (sym, mask) = expr
+                        .split_once(['|', '&'])
+                        .map_or((expr, None), |(s, m)| (s.trim(), Some(m)));
+                    body_items.push(LirItem::Inst(LirInst::LdMem8 {
+                        dst: Reg8::A,
+                        addr: SymExpr::Sym(sym.to_string()),
+                    }));
+                    if let Some(mask) = mask {
+                        let m = mask.trim();
+                        let val = match m.strip_prefix("0x").or_else(|| m.strip_prefix("0X")) {
+                            Some(hex) => u8::from_str_radix(hex, 16).ok(),
+                            None => m.parse::<u8>().ok(),
+                        }
+                        .ok_or_else(|| format!("expected byte mask in port write `{expr}`"))?;
+                        body_items.push(LirItem::Inst(LirInst::Alu8 {
+                            op: if expr.contains('|') {
+                                crate::lir::AluOp8::Or
+                            } else {
+                                crate::lir::AluOp8::And
+                            },
+                            src: crate::lir::Op8::Imm(val),
+                        }));
+                    }
+                }
+                body_items.push(LirItem::Inst(LirInst::OutImmA(op.port)));
+            }
+            body_items.push(LirItem::Inst(LirInst::Pop(Reg16::AF)));
+        }
+        body_items.push(LirItem::Inst(LirInst::Ei));
+        body_items.push(LirItem::Inst(LirInst::Reti));
+    }
+
+    let min_embed = if has_startup_stub {
+        code_origin.saturating_add(6)
+    } else {
+        code_origin
+    };
+    let embed_direct =
+        !no_startup && base >= min_embed && base < ram_base && (base - code_origin) <= 0x0400;
+
+    let mut startup_items = Vec::new();
+    let setup = if embed_direct {
+        startup_items.push(LirItem::Org(base));
+        startup_items.push(LirItem::Label("__aun_vector_table".into()));
+        startup_items.push(LirItem::DataWords(entries));
+        startup_items.push(LirItem::Blank);
+        (base, None)
+    } else {
+        body_items.push(LirItem::Blank);
+        body_items.push(LirItem::Label("__aun_vector_table_rom".into()));
+        body_items.push(LirItem::DataWords(entries));
+        (base, Some(count * 2))
+    };
+
+    Ok(Some(Im2TablePlan {
+        setup,
+        startup_items,
+        body_items,
+    }))
 }
 pub(crate) fn initializer_rom(bytes: &[u8]) -> AssemblyInput {
     let mut input = AssemblyInput::new();

@@ -1904,3 +1904,71 @@ pub fn main() {
         "expected bank conflict when calling polymorphic fn from HighMainRam, got: {errs2:?}"
     );
 }
+
+#[test]
+fn issue828_vector_table_and_controller_default_rearm_validation() {
+    let ok_src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    interrupt_controller IrqCtrl {
+        vector_table @ 0x0200, count = 8;
+        rearm => { io_out(0xE4, G_IRQ_LEVEL); }
+        source Timer @ im2(1);
+        source Vrtc  @ im2(0x0204);
+    }
+}
+
+static mut G_IRQ_LEVEL: u8 = 0x08u8;
+static mut TICKS: u8 = 0u8;
+
+#[interrupt(Vrtc)]
+fn on_vrtc() {
+    TICKS = TICKS +% 1u8;
+}
+
+pub fn main() {}
+"#;
+    let f_ok = Parser::parse_str(0, ok_src).expect("should parse #828");
+    let prog = Checker::check_and_lower(&f_ok).expect("should check #828");
+    let ic = &prog.target.as_ref().unwrap().interrupt_controllers[0];
+    assert_eq!(ic.vector_table, Some((0x0200, 8)));
+    assert_eq!(ic.default_rearm.len(), 1);
+    assert_eq!(ic.default_rearm[0].port, 0xE4);
+    assert_eq!(ic.default_rearm[0].val_expr, "G_IRQ_LEVEL");
+
+    // Negative: unaligned Z80 vector_table base must fail.
+    let bad_align = r#"
+target pc88sr : z80 {
+    interrupt_controller IrqCtrl {
+        vector_table @ 0x0201, count = 8;
+        source Vrtc @ im2(2);
+    }
+}
+pub fn main() {}
+"#;
+    let f_ba = Parser::parse_str(0, bad_align).expect("should parse");
+    let errs_ba = Checker::check_and_lower(&f_ba).unwrap_err();
+    assert!(
+        errs_ba
+            .iter()
+            .any(|d| d.message.contains("256-byte aligned")),
+        "expected alignment diagnostic, got: {errs_ba:?}"
+    );
+
+    // Negative: out-of-range slot must fail.
+    let bad_slot = r#"
+target pc88sr : z80 {
+    interrupt_controller IrqCtrl {
+        vector_table @ 0x0200, count = 8;
+        source Bad @ im2(9);
+    }
+}
+pub fn main() {}
+"#;
+    let f_bs = Parser::parse_str(0, bad_slot).expect("should parse");
+    let errs_bs = Checker::check_and_lower(&f_bs).unwrap_err();
+    assert!(
+        errs_bs.iter().any(|d| d.message.contains("does not fit")),
+        "expected slot range diagnostic, got: {errs_bs:?}"
+    );
+}

@@ -352,12 +352,31 @@ fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> AssemblyInput {
 /// `listing` is `None` when no `resident_others` module contains a `_CODE` `.bndry`/`.align`,
 /// or when a PC cannot be statically measured; the caller then uses the standard linear
 /// layout. Every case that costs an aligned module its backfill is reported in `warnings`.
+#[cfg(test)]
 pub fn pack_resident_sections(
     code_origin: u16,
     startup_asm: &AssemblyInput,
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
+) -> PackOutcome {
+    pack_resident_sections_with_im2(
+        code_origin,
+        startup_asm,
+        body_items,
+        init_bytes,
+        resident_others,
+        None,
+    )
+}
+
+pub fn pack_resident_sections_with_im2(
+    code_origin: u16,
+    startup_asm: &AssemblyInput,
+    body_items: &[LirItem],
+    init_bytes: &[u8],
+    resident_others: &[(usize, &ExternalAsm)],
+    im2_setup: Option<(u16, Option<u16>)>,
 ) -> PackOutcome {
     let mut warnings = Vec::new();
     let listing = pack_listing(
@@ -366,6 +385,7 @@ pub fn pack_resident_sections(
         body_items,
         init_bytes,
         resident_others,
+        im2_setup,
         &mut warnings,
     );
     PackOutcome { listing, warnings }
@@ -391,6 +411,7 @@ fn pack_listing(
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
+    im2_setup: Option<(u16, Option<u16>)>,
     warnings: &mut Vec<String>,
 ) -> Option<AssemblyInput> {
     // Check whether any resident external module or Aun LIR chunk has an alignment > 1.
@@ -487,8 +508,8 @@ fn pack_listing(
 
     // Add `__aun_startup_init` and `__aun_init_rom` to the relocatable pool.
     {
-        let init_fn = asm::startup_initializer(!init_bytes.is_empty());
-        let init_fn_size = if init_bytes.is_empty() { 1 } else { 12 };
+        let init_fn = asm::startup_initializer_with_im2(!init_bytes.is_empty(), im2_setup);
+        let init_fn_size = asm::startup_initializer_size(!init_bytes.is_empty(), im2_setup);
         reloc_pool.push(RelocBlock {
             asm: init_fn,
             size: init_fn_size,

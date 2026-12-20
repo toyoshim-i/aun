@@ -566,6 +566,11 @@ pub struct IntCtrlDef {
     pub name: String,
     pub disable_asm: String,
     pub enable_asm: String,
+    /// Optional target-independent interrupt vector table `(base_addr, entry_count)` (#828).
+    pub vector_table: Option<(u16, u16)>,
+    /// Controller-level default rearm port writes applied to ISRs without per-source `rearm`
+    /// and to the synthesized spurious-interrupt handler (#828).
+    pub default_rearm: Vec<PortWriteOp>,
     pub sources: Vec<IntSourceDef>,
 }
 

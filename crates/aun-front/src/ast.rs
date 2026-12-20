@@ -134,6 +134,10 @@ pub struct IntCtrlDecl {
     pub name: String,
     pub disable_asm: Option<String>,
     pub enable_asm: Option<String>,
+    /// Optional `vector_table @ <addr>, count = <N>;` (#828).
+    pub vector_table: Option<(u32, u32, Span)>,
+    /// Optional controller-level default `rearm => ...;` (#828).
+    pub default_rearm: Vec<(u8, String)>,
     pub sources: Vec<IntCtrlSourceSpec>,
     pub span: Span,
 }
