@@ -1430,19 +1430,39 @@ impl<'a> EmitCtx<'a> {
                 banks,
                 needs_di,
             } => {
-                if *needs_di {
-                    emit_inst!(self.asm, Di).unwrap();
+                let key =
+                    crate::codegen::runtime::BankHelperKey::new(true, group, banks, *needs_di);
+                if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+                    && let Some(sym) = self.shared_bank_helpers.get(&key)
+                {
+                    emit_inst!(self.asm, Call, b::symbol(sym.clone())).unwrap();
+                } else {
+                    if *needs_di {
+                        emit_inst!(self.asm, Di).unwrap();
+                    }
+                    emit_bank_switch(self.program, group, banks, self.asm)?;
                 }
-                emit_bank_switch(self.program, group, banks, self.asm)?;
             }
             IrInst::BankExit {
                 group,
                 restore_banks,
                 restore_ei,
             } => {
-                emit_bank_switch(self.program, group, restore_banks, self.asm)?;
-                if *restore_ei {
-                    emit_inst!(self.asm, Ei).unwrap();
+                let key = crate::codegen::runtime::BankHelperKey::new(
+                    false,
+                    group,
+                    restore_banks,
+                    *restore_ei,
+                );
+                if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+                    && let Some(sym) = self.shared_bank_helpers.get(&key)
+                {
+                    emit_inst!(self.asm, Call, b::symbol(sym.clone())).unwrap();
+                } else {
+                    emit_bank_switch(self.program, group, restore_banks, self.asm)?;
+                    if *restore_ei {
+                        emit_inst!(self.asm, Ei).unwrap();
+                    }
                 }
             }
             IrInst::CriticalEnter => {

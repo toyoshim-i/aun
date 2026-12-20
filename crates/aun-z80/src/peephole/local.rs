@@ -2256,6 +2256,38 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         }
                     }
 
+                    // Rule 5c (#815): `call __aun_bank_exit_*; pop ix|iy; ret` -> `pop ix|iy; jp __aun_bank_exit_*`
+                    // Safe because `__aun_bank_exit_*` only touches AF/IO/EI, never IX/IY/stack.
+                    if !in_inline_asm
+                        && mnemonic == "call"
+                        && ops.len() == 1
+                        && ops[0].starts_with("__aun_bank_exit_")
+                        && let RuleKind::Inst {
+                            mnemonic: m2,
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
+                        && m2 == "pop"
+                        && ops2.len() == 1
+                        && matches!(ops2[0].as_str(), "ix" | "iy")
+                        && !lines[i + 1..ni].iter().any(|l| l.is_barrier())
+                        && let Some(n2) = next_non_comment(&kinds, ni + 1)
+                        && let RuleKind::Inst {
+                            mnemonic: m3,
+                            ops: ops3,
+                            ..
+                        } = &kinds[n2]
+                        && m3 == "ret"
+                        && ops3.is_empty()
+                        && !lines[ni + 1..n2].iter().any(|l| l.is_barrier())
+                    {
+                        out.push(lines[ni].clone());
+                        out.push(tail_jump(&ops[0], &lines[i], &lines[n2]));
+                        changed = true;
+                        i = n2 + 1;
+                        continue;
+                    }
+
                     // Rule 5: tail-call `call sym; ret` -> `jp sym`
                     if !in_inline_asm
                         && !sp_unknown

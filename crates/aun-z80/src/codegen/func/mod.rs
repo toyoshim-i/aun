@@ -2136,6 +2136,7 @@ pub(super) fn emit_function(
         val_offsets,
         opts: env.opts.clone(),
         shared_muls: env.shared_muls,
+        shared_bank_helpers: env.shared_bank_helpers,
         fused_skip_insts: &fused_skip_insts,
         fused_ix_step: &fused_ix_step,
         fused_reg_step: &fused_reg_step,

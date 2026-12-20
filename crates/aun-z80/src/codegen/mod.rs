@@ -210,6 +210,7 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub layout: &'a RamLayout,
     pub opts: CompileOptions,
     pub shared_muls: &'a BTreeSet<u16>,
+    pub shared_bank_helpers: &'a HashMap<runtime::BankHelperKey, String>,
     pub use_cmp_s16_helper: bool,
     pub use_memzero_helper: bool,
     pub use_mul16_helper: bool,
@@ -393,6 +394,7 @@ pub(super) struct EmitCtx<'a> {
     pub val_offsets: &'a [u16],
     pub opts: CompileOptions,
     pub shared_muls: &'a BTreeSet<u16>,
+    pub shared_bank_helpers: &'a HashMap<runtime::BankHelperKey, String>,
     pub fused_skip_insts: &'a HashSet<(usize, usize)>,
     pub fused_ix_step: &'a HashMap<ValueId, i16>,
     pub fused_reg_step: &'a HashMap<ValueId, i16>,
@@ -1306,6 +1308,7 @@ pub fn emit_z80_lir_with_overlays(
         .filter(|&(_, cnt)| cnt >= 2)
         .map(|(k, _)| k)
         .collect();
+    let shared_bank_helpers = runtime::collect_shared_bank_helpers(program, opts.code_origin);
 
     let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
@@ -1317,6 +1320,7 @@ pub fn emit_z80_lir_with_overlays(
         layout,
         opts: opts.clone(),
         shared_muls: &shared_muls,
+        shared_bank_helpers: &shared_bank_helpers,
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,
@@ -1471,6 +1475,7 @@ pub fn emit_z80_lir_with_overlays(
         runtime::emit_mul_hl_const(k, &mut asm);
         emit_inst!(asm, Ret).unwrap();
     }
+    runtime::emit_shared_bank_helpers(program, &shared_bank_helpers, &mut asm)?;
 
     // Emit state machine dispatch tables, SMC stubs, and transition bitmasks
     for mdef in &program.machines {
@@ -1741,6 +1746,11 @@ pub fn emit_overlay_blob_body_z80_lir(
 
     let mut runtime_needs = RuntimeNeeds::default();
     let empty_muls = BTreeSet::new();
+    let shared_bank_helpers: HashMap<runtime::BankHelperKey, String> =
+        runtime::collect_shared_bank_helpers(program, opts.code_origin)
+            .into_iter()
+            .filter(|(_, sym)| available_runtime_helpers.contains(sym))
+            .collect();
     let empty_resolved: HashMap<String, u16> = HashMap::new();
     let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
@@ -1752,6 +1762,7 @@ pub fn emit_overlay_blob_body_z80_lir(
         layout,
         opts: opts.clone(),
         shared_muls: &empty_muls,
+        shared_bank_helpers: &shared_bank_helpers,
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,
@@ -2060,6 +2071,7 @@ pub fn emit_overlay_z80_lir(
 
     let mut runtime_needs = RuntimeNeeds::default();
     let empty_muls = BTreeSet::new();
+    let empty_bank_helpers: HashMap<runtime::BankHelperKey, String> = HashMap::new();
     let plan = crate::overlay::partition_program(program, &[])?;
     let empty_resolved: HashMap<String, u16> = HashMap::new();
     let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, &plan) >= 3;
@@ -2072,6 +2084,7 @@ pub fn emit_overlay_z80_lir(
         layout,
         opts: opts.clone(),
         shared_muls: &empty_muls,
+        shared_bank_helpers: &empty_bank_helpers,
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,

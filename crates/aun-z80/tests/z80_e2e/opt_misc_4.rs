@@ -2322,3 +2322,94 @@ pub fn main() {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue815_size_mode_outlines_shared_bank_enter_exit_helpers() {
+    let src = r#"
+#[space(VramAlu)]
+volatile static mut GVRAM_ALU: [u8; 256] @ 0xC000;
+static mut _g_p32_base: u8 = 0x10u8;
+static mut _g_irq_level: u8 = 0x05u8;
+
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => {
+                io_out(0xF5, 0x00);
+                io_out(0xF1, _g_p32_base);
+                io_out(0xF5, 0x00);
+                io_out(0xF2, _g_irq_level);
+            }
+            VramAlu => {
+                io_out(0xF4, _g_p32_base | 0x40);
+                io_out(0xF4, 0x80);
+            }
+        }
+    }
+    interrupt_controller Pc88Int {
+        disable => asm!("di");
+        enable => asm!("ei");
+    }
+}
+
+#[inline(never)]
+pub fn f1(off: u16) {
+    with bank(VramAlu) {
+        io_out(0xF4u8, 0x07u8);
+        GVRAM_ALU[off] = 0xAAu8;
+    }
+}
+
+#[inline(never)]
+pub fn f2(off: u16) {
+    with bank(VramAlu) {
+        io_out(0xF4u8, 0x00u8);
+        GVRAM_ALU[off] = 0x55u8;
+    }
+}
+
+pub fn main() {
+    f1(1u16);
+    f2(2u16);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #815");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #815");
+    assert!(
+        out.asm_listing
+            .contains("__aun_bank_enter_HighWindow_VramAlu_di:")
+            && out
+                .asm_listing
+                .contains("__aun_bank_exit_HighWindow_HighMainRam_ei:")
+            && out
+                .asm_listing
+                .contains("call __aun_bank_enter_HighWindow_VramAlu_di")
+            && out
+                .asm_listing
+                .contains("jp __aun_bank_exit_HighWindow_HighMainRam_ei"),
+        "issue #815: size mode should share bank enter/exit helpers and tail-jump exit:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(cpu.ram[0xC001], 0xAA);
+    assert_eq!(cpu.ram[0xC002], 0x55);
+}
