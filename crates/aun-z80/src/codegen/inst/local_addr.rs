@@ -1463,7 +1463,31 @@ impl<'a> EmitCtx<'a> {
                         let lo = (baddr & 0xFF) as u32;
                         lo == 0 || (*len > 0 && lo + *len <= 256)
                     });
-                if aligned256_fixed_byte
+                let aligned256_sym_expr: Option<crate::lir::SymExpr> = if !aligned256_fixed_byte
+                    && idx_size == 1
+                    && *elem_size == 1
+                    && !need_bounds_check
+                    && let Some((sym, off)) = self.rom_addrs.get(base)
+                    && (*off & 0xFF) == 0
+                    && self.program.globals.iter().any(|g| {
+                        g.in_rom
+                            && !g.is_extern
+                            && g.name == *sym
+                            && g.align >= 256
+                            && g.align.is_multiple_of(256)
+                    }) {
+                    if *off == 0 {
+                        Some(crate::lir::SymExpr::Sym(sym.clone()))
+                    } else {
+                        i16::try_from(*off)
+                            .ok()
+                            .map(|o| crate::lir::SymExpr::SymOffset(sym.clone(), o))
+                    }
+                } else {
+                    None
+                };
+                let aligned256_sym_byte = aligned256_sym_expr.is_some();
+                if (aligned256_fixed_byte || aligned256_sym_byte)
                     && !is_ix_static_elem
                     && !is_outer_static_in_inner
                     && !is_iy_inner_static
@@ -1485,10 +1509,16 @@ impl<'a> EmitCtx<'a> {
                         &self.fa.escaped_locals,
                     )
                 {
-                    let baddr = self.const_addrs[base].0;
-                    let hi = (baddr >> 8) as u8;
-                    let lo = (baddr & 0xFF) as u8;
-                    self.aligned256_addrs.insert(*dst, (hi, lo, eff_index));
+                    let base_info = if let Some(sym) = aligned256_sym_expr {
+                        crate::codegen::Aligned256Base::SymHi(sym)
+                    } else {
+                        let baddr = self.const_addrs[base].0;
+                        crate::codegen::Aligned256Base::Fixed {
+                            hi: (baddr >> 8) as u8,
+                            lo: (baddr & 0xFF) as u8,
+                        }
+                    };
+                    self.aligned256_addrs.insert(*dst, (base_info, eff_index));
                     return Ok(());
                 }
                 if compact_ix_byte {
@@ -1523,6 +1553,19 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                     }
                     emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                } else if let Some(sym) = aligned256_sym_expr {
+                    if let Some(r) = reg_idx {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::arg(&r.reg8_name())).unwrap();
+                    } else {
+                        self.emit_load_a_from(eff_index);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                    }
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Inst(crate::lir::LirInst::Ld8SymHi {
+                            dst: Reg8::H,
+                            sym,
+                        }))
+                        .unwrap();
                 } else if two_elem_select {
                     // Load the 0/1 index into `A`.
                     if idx_size == 1 {
@@ -1693,8 +1736,12 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
-                // Add base address (already added for `compact_ix_byte` / `aligned256_fixed_byte` / `two_elem_select`)
-                if compact_ix_byte || aligned256_fixed_byte || two_elem_select {
+                // Add base address (already added for `compact_ix_byte` / `aligned256_*` / `two_elem_select`)
+                if compact_ix_byte
+                    || aligned256_fixed_byte
+                    || aligned256_sym_byte
+                    || two_elem_select
+                {
                 } else if let Some(&disp) = self.ix_addrs.get(base) {
                     emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();

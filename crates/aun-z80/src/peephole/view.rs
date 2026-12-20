@@ -354,6 +354,13 @@ pub(crate) fn instruction_view(inst: &LirInst) -> (&'static str, Ops) {
             "ld",
             Ops::Two([Operand::indirect(Reg16::HL), Operand::op8(*src)]),
         ),
+        LirInst::Ld8SymHi { dst, sym } => (
+            "ld",
+            Ops::Two([
+                Operand::r8(*dst),
+                Operand::imm(&SymExpr::Sym(format!(">{}", sym.format_zilog()))),
+            ]),
+        ),
         LirInst::Ld16Imm { dst, val } => ("ld", Ops::Two([Operand::r16(*dst), Operand::imm(val)])),
         LirInst::Ld16Mem { dst, addr } => {
             ("ld", Ops::Two([Operand::r16(*dst), Operand::memory(addr)]))

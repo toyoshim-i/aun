@@ -257,7 +257,7 @@ fn compute_used_ram_bytes(
                         used = used.max(off.saturating_add(2));
                     }
                 }
-                LirInst::Ld16Imm { val, .. } => {
+                LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
                     if let Some(off) = aun_ram_offset(val) {
                         record_ptr_addr(data_base.saturating_add(off), &mut used);
                     }
@@ -317,7 +317,9 @@ fn rewrite_items_for_init(items: &[LirItem], init_len: u16) -> Vec<LirItem> {
                 | LirInst::StMem8 { addr, .. }
                 | LirInst::Ld16Mem { addr, .. }
                 | LirInst::St16Mem { addr, .. } => rewrite_sym_expr_for_init(addr, init_len),
-                LirInst::Ld16Imm { val, .. } => rewrite_sym_expr_for_init(val, init_len),
+                LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
+                    rewrite_sym_expr_for_init(val, init_len)
+                }
                 _ => {}
             },
             LirItem::DataWords(words) => {

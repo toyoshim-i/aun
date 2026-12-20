@@ -159,38 +159,107 @@ impl<'a> EmitCtx<'a> {
                         .emit_region(crate::lir::LirRegion::VolatileBegin)
                         .unwrap();
                 }
-                if let Some(&(hi, lo, idx_v)) = self.aligned256_addrs.get(addr) {
-                    if let Some(&c_idx) = self.const_vals.get(&idx_v) {
-                        let fixed =
-                            ((hi as u16) << 8) | (lo.wrapping_add((c_idx & 0xFF) as u8) as u16);
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&fixed))).unwrap();
-                    } else if lo == 0
-                        && let Some(&reg_idx) =
-                            self.val_in_reg.get(&idx_v).filter(|r| r.byte_size() == 1)
-                    {
-                        self.clear_hl_tracking();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::arg(&reg_idx.reg8_name()))
-                            .unwrap();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
-                            .unwrap();
-                    } else {
-                        self.clear_hl_tracking();
-                        if let Some(&reg_idx) =
-                            self.val_in_reg.get(&idx_v).filter(|r| r.byte_size() == 1)
-                        {
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg_idx.reg8_name()))
+                if let Some((base_info, idx_v)) = self.aligned256_addrs.get(addr).cloned() {
+                    match base_info {
+                        crate::codegen::Aligned256Base::Fixed { hi, lo } => {
+                            if let Some(&c_idx) = self.const_vals.get(&idx_v) {
+                                let fixed = ((hi as u16) << 8)
+                                    | (lo.wrapping_add((c_idx & 0xFF) as u8) as u16);
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::arg(&fixed)))
+                                    .unwrap();
+                            } else if lo == 0
+                                && let Some(&reg_idx) =
+                                    self.val_in_reg.get(&idx_v).filter(|r| r.byte_size() == 1)
+                            {
+                                self.clear_hl_tracking();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::L),
+                                    b::arg(&reg_idx.reg8_name())
+                                )
                                 .unwrap();
-                        } else {
-                            self.emit_load_a_from(idx_v);
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
+                                    .unwrap();
+                            } else {
+                                self.clear_hl_tracking();
+                                if let Some(&reg_idx) =
+                                    self.val_in_reg.get(&idx_v).filter(|r| r.byte_size() == 1)
+                                {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r8(Reg8::A),
+                                        b::arg(&reg_idx.reg8_name())
+                                    )
+                                    .unwrap();
+                                } else {
+                                    self.emit_load_a_from(idx_v);
+                                }
+                                if lo != 0 {
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
+                                }
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
+                                    .unwrap();
+                            }
                         }
-                        if lo != 0 {
-                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
+                        crate::codegen::Aligned256Base::SymHi(sym) => {
+                            if let Some(&c_idx) = self.const_vals.get(&idx_v) {
+                                let off = (c_idx & 0xFF) as i16;
+                                let eff_sym = match sym {
+                                    crate::lir::SymExpr::Sym(s) if off == 0 => {
+                                        crate::lir::SymExpr::Sym(s)
+                                    }
+                                    crate::lir::SymExpr::Sym(s) => {
+                                        crate::lir::SymExpr::SymOffset(s, off)
+                                    }
+                                    crate::lir::SymExpr::SymOffset(s, base_off) => {
+                                        crate::lir::SymExpr::SymOffset(
+                                            s,
+                                            base_off.wrapping_add(off),
+                                        )
+                                    }
+                                    crate::lir::SymExpr::Addr(a) => {
+                                        crate::lir::SymExpr::Addr(a.wrapping_add(off as u16))
+                                    }
+                                };
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Inst(
+                                        crate::lir::LirInst::LdMem8 {
+                                            dst: Reg8::A,
+                                            addr: eff_sym,
+                                        },
+                                    ))
+                                    .unwrap();
+                            } else {
+                                self.clear_hl_tracking();
+                                if let Some(&reg_idx) =
+                                    self.val_in_reg.get(&idx_v).filter(|r| r.byte_size() == 1)
+                                {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r8(Reg8::L),
+                                        b::arg(&reg_idx.reg8_name())
+                                    )
+                                    .unwrap();
+                                } else {
+                                    self.emit_load_a_from(idx_v);
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                        .unwrap();
+                                }
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Inst(
+                                        crate::lir::LirInst::Ld8SymHi { dst: Reg8::H, sym },
+                                    ))
+                                    .unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
+                                    .unwrap();
+                            }
                         }
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
-                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
-                            .unwrap();
                     }
                     self.emit_store_dst_a(*dst);
                 } else if let Some(&disp) = self.ix_addrs.get(addr).filter(|&&d| {
@@ -704,7 +773,9 @@ impl<'a> EmitCtx<'a> {
                 if !narrow_volatile_hl_store {
                     self.invalidate_hl_on_store_ptr(*addr, sz);
                 }
-                if let Some(&(hi, lo, idx_v)) = self.aligned256_addrs.get(addr) {
+                if let Some((crate::codegen::Aligned256Base::Fixed { hi, lo }, idx_v)) =
+                    self.aligned256_addrs.get(addr).cloned()
+                {
                     if let Some(&c_idx) = self.const_vals.get(&idx_v) {
                         let fixed =
                             ((hi as u16) << 8) | (lo.wrapping_add((c_idx & 0xFF) as u8) as u16);

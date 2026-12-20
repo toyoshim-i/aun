@@ -373,6 +373,9 @@ impl LirInst {
                 e.indirect(*r, 0, 1, Write);
                 e.reads |= R::r8(Reg8::A);
             }
+            Self::Ld8SymHi { dst, .. } => {
+                e.writes |= R::r8(*dst);
+            }
             Self::LdMem8 { dst, addr } => {
                 e.memory(MemoryAddress::Fixed(addr), MemorySize::Bytes(1), Read);
                 e.writes |= R::r8(*dst);

@@ -207,7 +207,11 @@ impl<'a> StackDepths<'a> {
         };
         for it in items {
             match it {
-                LirItem::Inst(LirInst::Ld16Imm { val, .. }) => mark(val, true),
+                LirItem::Inst(
+                    LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. },
+                ) => {
+                    mark(val, true);
+                }
                 LirItem::Inst(
                     LirInst::Ld16Mem { addr, .. }
                     | LirInst::St16Mem { addr, .. }
@@ -2367,10 +2371,11 @@ pub fn address_taken_labels(items: &[LirItem]) -> HashSet<String> {
         }
     };
     for it in items {
-        match it {
-            LirItem::Inst(LirInst::Ld16Imm { val, .. }) => note(val),
-            LirItem::DataWords(ws) => ws.iter().for_each(&mut note),
-            _ => {}
+        if let LirItem::Inst(LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. }) = it
+        {
+            note(val);
+        } else if let LirItem::DataWords(ws) = it {
+            ws.iter().for_each(&mut note);
         }
     }
     out
@@ -2388,23 +2393,7 @@ mod tests {
 
     #[test]
     fn counts_pushes_calls_and_branches() {
-        let src = "\
-f:
-    push ix
-    jr z, f_bb1
-    push hl
-    call g
-    pop hl
-f_bb1:
-    pop ix
-    ret
-g:
-    push bc
-    push de
-    pop de
-    pop bc
-    ret
-";
+        let src = "f:\n    push ix\n    jr z, f_bb1\n    push hl\n    call g\n    pop hl\nf_bb1:\n    pop ix\n    ret\ng:\n    push bc\n    push de\n    pop de\n    pop bc\n    ret\n";
         // push ix (2) + push hl (2) + return address (2) + g's two pushes (4).
         assert_eq!(depth_of(src, "f"), Ok(10));
         assert_eq!(depth_of(src, "g"), Ok(4));

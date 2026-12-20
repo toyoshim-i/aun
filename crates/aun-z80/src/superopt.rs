@@ -444,6 +444,7 @@ fn tstates(inst: &LirInst) -> u32 {
         }
         LirInst::Inc8(_) | LirInst::Dec8(_) => 4,
         LirInst::Shift8 { .. } | LirInst::Set { .. } | LirInst::Res { .. } | LirInst::Neg => 8,
+        LirInst::Ld8SymHi { .. } => 7,
         LirInst::Ld16Imm { .. } => 10,
         LirInst::Add16 { .. } => 11,
         LirInst::SbcHl { .. } | LirInst::AdcHl { .. } => 15,

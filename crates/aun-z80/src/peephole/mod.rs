@@ -23,6 +23,7 @@ pub(crate) use isr_dedup::fold_identical_isr_clones;
 mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
+mod aligned256_lut;
 mod index_copy;
 mod local;
 mod loop_cursor_cold;
@@ -449,6 +450,12 @@ fn optimize_lines(
         },
     );
     bypass_single_jp_thunks(&mut out, fn_private_ranges, remat_info);
+    aligned256_lut::optimize_aligned256_lut_pairs(
+        &mut out,
+        fn_private_ranges,
+        fn_sb_ranges,
+        no_bc_fns,
+    );
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }

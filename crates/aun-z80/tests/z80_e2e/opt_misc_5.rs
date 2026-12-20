@@ -1064,3 +1064,100 @@ pub fn main() {
         assert_eq!(&cpu.ram[0xC000 + 50..0xC000 + 53], &[0, 0, 0]);
     }
 }
+
+#[test]
+fn issue825_align256_rom_lut_and_paired_inc_h() {
+    // Build a full 200-entry GVRAM Y-table (y * 80 + 0xC000).
+    let lo_vals: Vec<String> = (0u16..200)
+        .map(|y| format!("0x{:02X}u8", (0xC000u16 + y * 80) & 0xFF))
+        .collect();
+    let hi_vals: Vec<String> = (0u16..200)
+        .map(|y| format!("0x{:02X}u8", (0xC000u16 + y * 80) >> 8))
+        .collect();
+    let src = format!(
+        r#"
+#[align(256)]
+const GVRAM_Y_LO: [u8; 200] = [{}];
+#[align(256)]
+const GVRAM_Y_HI: [u8; 200] = [{}];
+
+#[inline(never)]
+pub fn lookup_one(y: u8 in 0..=199) -> u8 {{
+    GVRAM_Y_LO[y]
+}}
+
+#[inline(never)]
+pub fn calc_gvram_addr(y: u8 in 0..=199, col: u8) -> u16 {{
+    let lo: u8 = GVRAM_Y_LO[y];
+    let hi: u8 = GVRAM_Y_HI[y];
+    (((hi as u16) << 8u16) | (lo as u16)) +% (col as u16)
+}}
+
+pub fn main() -> u16 {{
+    let a = calc_gvram_addr(7u8, 5u8);
+    let b = lookup_one(7u8) as u16;
+    a +% b
+}}
+"#,
+        lo_vals.join(", "),
+        hi_vals.join(", ")
+    );
+    let mut prog = aun_front::compile_str(0, &src).expect("front #825");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #825");
+
+    // Both tables must be 256-byte aligned and adjacent (+0x0100 apart).
+    let lo_addr = out.symbols["GVRAM_Y_LO"];
+    let hi_addr = out.symbols["GVRAM_Y_HI"];
+    assert_eq!(lo_addr & 0xFF, 0, "GVRAM_Y_LO must be 256-byte aligned");
+    assert_eq!(
+        hi_addr,
+        lo_addr + 0x0100,
+        "paired #[align(256)] tables must sit on consecutive 256-byte pages"
+    );
+
+    let slice_fn = |name: &str| {
+        let marker = format!("\n{name}:\n");
+        out.asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}:\n{}", out.asm_listing))
+            .split("\n\n")
+            .next()
+            .unwrap()
+    };
+    let one_asm = slice_fn("lookup_one");
+    let calc_asm = slice_fn("calc_gvram_addr");
+    assert!(
+        one_asm.contains("ld l, a")
+            && one_asm.contains("ld h, >GVRAM_Y_LO")
+            && !one_asm.contains("add hl, de"),
+        "issue #825: lookup_one must use ld l, a; ld h, >GVRAM_Y_LO without add hl, de:\n{one_asm}"
+    );
+    assert!(
+        calc_asm.contains("ld l, a")
+            && calc_asm.contains("ld h, >GVRAM_Y_LO")
+            && calc_asm.contains("inc h")
+            && !calc_asm.contains("ld de, GVRAM_Y_")
+            && !calc_asm.contains("0x80"),
+        "issue #825: calc_gvram_addr must use ld h, >GVRAM_Y_LO + inc h with zero RAM spills:\n{calc_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let expected_addr = 0xC000u16 + 7 * 80 + 5;
+    let expected_lo = (0xC000u16 + 7 * 80) & 0xFF;
+    assert_eq!(cpu.hl(), expected_addr.wrapping_add(expected_lo));
+}

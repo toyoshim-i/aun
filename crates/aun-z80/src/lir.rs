@@ -355,6 +355,10 @@ pub enum LirInst {
         dst: Reg8,
         src: Op8,
     },
+    Ld8SymHi {
+        dst: Reg8,
+        sym: SymExpr,
+    },
     LdAInd16(Reg16),
     StInd16A(Reg16),
     LdMem8 {
@@ -473,6 +477,7 @@ impl LirInst {
     pub fn byte_len(&self) -> usize {
         match self {
             LirInst::Ld8 { src, .. } => 1 + src.extra_bytes(),
+            LirInst::Ld8SymHi { .. } => 2,
             LirInst::LdAInd16(_) | LirInst::StInd16A(_) => 1,
             LirInst::LdMem8 { .. } | LirInst::StMem8 { .. } => 3,
             LirInst::LdInd8 { src, .. } => 3 + usize::from(matches!(src, Op8::Imm(_))),
@@ -569,6 +574,9 @@ impl LirInst {
     pub fn format_zilog(&self) -> String {
         match self {
             LirInst::Ld8 { dst, src } => format!("ld {}, {}", dst.as_str(), src.format_zilog()),
+            LirInst::Ld8SymHi { dst, sym } => {
+                format!("ld {}, >{}", dst.as_str(), sym.format_zilog())
+            }
             LirInst::LdAInd16(r) => format!("ld a, ({})", r.as_str()),
             LirInst::StInd16A(r) => format!("ld ({}), a", r.as_str()),
             LirInst::LdMem8 { dst, addr } => {
@@ -667,6 +675,20 @@ impl LirInst {
     pub fn format_sdasz80(&self, ram_base: u16, ram_end: u16) -> String {
         match self {
             LirInst::Ld8 { dst, src } => format!("ld {}, {}", dst.as_str(), src.format_sdasz80()),
+            LirInst::Ld8SymHi { dst, sym } => {
+                let s = match sym {
+                    SymExpr::Addr(a) => format!("#>0x{a:04X}"),
+                    SymExpr::Sym(name) => format!("#>{name}"),
+                    SymExpr::SymOffset(name, off) => {
+                        if *off >= 0 {
+                            format!("#>({name} + {off})")
+                        } else {
+                            format!("#>({name} - {})", -(*off as i32))
+                        }
+                    }
+                };
+                format!("ld {}, {s}", dst.as_str())
+            }
             LirInst::LdMem8 { dst, addr } => format!(
                 "ld {}, {}",
                 dst.as_str(),
@@ -1407,6 +1429,17 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
 
     // 4. 8-bit register destination
     if let Some(d8) = Reg8::parse(dst) {
+        if let Some(rest) = src
+            .trim()
+            .strip_prefix("#>")
+            .or_else(|| src.trim().strip_prefix('>'))
+        {
+            let inner = strip_parens(rest.trim()).unwrap_or(rest.trim());
+            return LirInst::Ld8SymHi {
+                dst: d8,
+                sym: SymExpr::parse(inner),
+            };
+        }
         if let Some(op8) = parse_op8(src) {
             return LirInst::Ld8 { dst: d8, src: op8 };
         }

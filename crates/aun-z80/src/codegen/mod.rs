@@ -383,6 +383,15 @@ pub(super) enum HlBase {
     BcReg,
 }
 
+/// Base page representation for deferred 256-byte-aligned byte-table indexing (#825).
+#[derive(Clone, Debug)]
+pub(crate) enum Aligned256Base {
+    /// Fixed address `(hi, lo)` where `lo == 0 || lo + len <= 256`.
+    Fixed { hi: u8, lo: u8 },
+    /// 256-byte aligned ROM symbol (`.bndry 256`, guaranteed low byte == 0).
+    SymHi(crate::lir::SymExpr),
+}
+
 /// Mutable per-function / per-basic-block lowering state used while emitting a function.
 pub(super) struct EmitCtx<'a> {
     pub program: &'a IrProgram,
@@ -451,7 +460,7 @@ pub(super) struct EmitCtx<'a> {
     pub ix_val_loads: HashMap<ValueId, (i8, u16)>,
     pub iy_addrs: HashMap<ValueId, i8>,
     pub iy_bb_ptr_target: Option<ValueId>,
-    pub aligned256_addrs: HashMap<ValueId, (u8, u8, ValueId)>,
+    pub aligned256_addrs: HashMap<ValueId, (Aligned256Base, ValueId)>,
     pub val_in_reg: HashMap<ValueId, RegLoc>,
     pub shift_cse: HashMap<(u16, bool, bool), (u8, u16)>,
     pub index_cse: HashMap<(String, IndexKey, u16), u16>,
@@ -1650,23 +1659,77 @@ pub fn emit_z80_lir_with_overlays(
             _ => None,
         })
         .collect();
-    for (gid, g) in program.globals.iter().enumerate() {
-        if !g.in_rom
-            || g.is_extern
-            || plan.rom_global_owner.get(gid) != Some(&OverlayOwner::Resident)
-            || (g.name.starts_with("__aun_bcd_lit_") && !referenced_rom_gids.contains(&gid))
-        {
-            continue;
+    // Collect pairs of resident `#[align(256)]` ROM tables (<= 256 B) referenced in the same
+    // function so adjacent pairs can be emitted back-to-back on consecutive 256-byte pages,
+    // allowing paired lookups (`LO[y]` then `HI[y]`) to step with a single `inc h` (#825).
+    let mut fn_rom_refs: Vec<HashSet<usize>> = Vec::new();
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| !f.is_test && !f.blocks.is_empty())
+    {
+        let mut refs = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrGlobal { global, .. } = inst {
+                    refs.insert(*global as usize);
+                }
+            }
         }
-        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        if g.align > 1 {
-            asm.emit_item(crate::lir::LirItem::Bndry(g.align)).unwrap();
+        if refs.len() >= 2 {
+            fn_rom_refs.push(refs);
         }
+    }
+    let resident_rom_gids: Vec<usize> = program
+        .globals
+        .iter()
+        .enumerate()
+        .filter(|(gid, g)| {
+            g.in_rom
+                && !g.is_extern
+                && plan.rom_global_owner.get(*gid) == Some(&OverlayOwner::Resident)
+                && (!g.name.starts_with("__aun_bcd_lit_") || referenced_rom_gids.contains(gid))
+        })
+        .map(|(gid, _)| gid)
+        .collect();
+    let mut skip_next_bndry = false;
+    for (pos, &gid) in resident_rom_gids.iter().enumerate() {
+        let g = &program.globals[gid];
+        if !skip_next_bndry {
+            asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+            if g.align > 1 {
+                asm.emit_item(crate::lir::LirItem::Bndry(g.align)).unwrap();
+            }
+        }
+        skip_next_bndry = false;
         asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
             .unwrap();
         for chunk in g.init.chunks(16) {
             asm.emit_item(crate::lir::LirItem::DataBytes(chunk.to_vec()))
                 .unwrap();
+        }
+        if g.align >= 256
+            && g.align.is_multiple_of(256)
+            && g.init.len() <= 256
+            && let Some(&next_gid) = resident_rom_gids.get(pos + 1)
+        {
+            let next_g = &program.globals[next_gid];
+            if next_g.align >= 256
+                && next_g.align.is_multiple_of(256)
+                && next_g.init.len() <= 256
+                && fn_rom_refs
+                    .iter()
+                    .any(|refs| refs.contains(&gid) && refs.contains(&next_gid))
+            {
+                let mut pad = 256 - g.init.len();
+                while pad > 0 {
+                    let take = pad.min(16);
+                    asm.emit_item(crate::lir::LirItem::DataBytes(vec![0u8; take]))
+                        .unwrap();
+                    pad -= take;
+                }
+                skip_next_bndry = true;
+            }
         }
     }
 

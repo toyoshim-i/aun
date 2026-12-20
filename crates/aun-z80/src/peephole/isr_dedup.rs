@@ -139,7 +139,8 @@ fn span_is_frameless_and_pure(
             LirItem::Inst(inst) => match inst {
                 LirInst::LdMem8 { addr, .. }
                 | LirInst::Ld16Mem { addr, .. }
-                | LirInst::Ld16Imm { val: addr, .. } => {
+                | LirInst::Ld16Imm { val: addr, .. }
+                | LirInst::Ld8SymHi { sym: addr, .. } => {
                     if expr_touches_frame(addr, ram_base, frame_ranges) {
                         return false;
                     }
@@ -214,6 +215,10 @@ fn normalize_inst(inst: &LirInst, local_idx: &HashMap<&str, usize>) -> LirInst {
         LirInst::Ld16Imm { dst, val } => LirInst::Ld16Imm {
             dst: *dst,
             val: normalize_expr_for_inst(val, local_idx),
+        },
+        LirInst::Ld8SymHi { dst, sym } => LirInst::Ld8SymHi {
+            dst: *dst,
+            sym: normalize_expr_for_inst(sym, local_idx),
         },
         LirInst::Ld16Mem { dst, addr } => LirInst::Ld16Mem {
             dst: *dst,

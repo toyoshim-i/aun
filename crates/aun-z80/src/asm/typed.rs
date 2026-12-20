@@ -112,6 +112,7 @@ pub(crate) fn encode_lir(
                 ),
             }
         }
+        Ld8SymHi { dst, sym } => (vec![0x06 | (r8(*dst) << 3), (address(sym)? >> 8) as u8], 7),
         LdAInd16(r) | StInd16A(r) => {
             let op = match r {
                 Reg16::BC => 0x02,

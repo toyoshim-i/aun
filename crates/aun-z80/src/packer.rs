@@ -118,8 +118,26 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<LirChunk> {
     let mut last_meaningful_was_barrier = false;
 
     for item in body_items {
+        let keep_attached_page_label = matches!(item, LirItem::Label(_))
+            && cur_bytes > 0
+            && cur_bytes.is_multiple_of(256)
+            && cur
+                .iter()
+                .any(|it| matches!(it, LirItem::Bndry(a) if *a >= 256 && a.is_multiple_of(256)))
+            && cur.iter().all(|it| {
+                matches!(
+                    it,
+                    LirItem::Bndry(_)
+                        | LirItem::Label(_)
+                        | LirItem::DataBytes(_)
+                        | LirItem::DataWords(_)
+                        | LirItem::Comment(_)
+                        | LirItem::Blank
+                )
+            });
         let starts_new_chunk = cur_bytes > 0
             && last_meaningful_was_barrier
+            && !keep_attached_page_label
             && match item {
                 LirItem::Label(lbl) => is_splittable_top_label(lbl),
                 LirItem::Bndry(align) => *align > 1,

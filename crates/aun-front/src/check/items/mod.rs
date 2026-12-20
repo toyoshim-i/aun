@@ -1199,6 +1199,20 @@ impl Checker {
                         }
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
                             let export_name = self.parse_export_name(&c.attrs, "const");
+                            let mut align = 1u16;
+                            for attr in &c.attrs {
+                                if attr.name == "layout" {
+                                    let (_, a) = self.parse_layout_attr(attr);
+                                    if let Some(n) = a {
+                                        align = n;
+                                    }
+                                } else if attr.name == "align"
+                                    && let Some(n) =
+                                        attr.args.first().and_then(|s| s.parse::<u16>().ok())
+                                {
+                                    align = n;
+                                }
+                            }
                             let owner_state = c
                                 .attrs
                                 .iter()
@@ -1221,7 +1235,7 @@ impl Checker {
                                 volatile: false,
                                 fixed_addr: None,
                                 is_extern: false,
-                                align: 1,
+                                align,
                                 soa: false,
                                 space: space_attr,
                                 owner_state,
