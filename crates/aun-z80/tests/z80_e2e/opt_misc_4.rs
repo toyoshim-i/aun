@@ -1825,3 +1825,77 @@ pub fn main() {
     let col_addr = out.symbols["COLOR"] as usize;
     assert_eq!(&cpu.ram[col_addr..col_addr + 5], &[0, 7, 7, 0, 0]);
 }
+
+#[test]
+fn issue808_q8_8_shift_add_sinks_hl_spill_to_de_in_high_arm() {
+    let src = r#"
+static mut MODE: u8 = 0u8;
+static mut V: q8_8 = q8_8::from_raw(0i16);
+static mut OUT: [i16; 6] = [0i16; 6];
+
+#[inline(never)]
+fn scale(v: q8_8) -> q8_8 {
+    let fs: u8 = MODE;
+    if fs == 0u8 {
+        return v;
+    }
+    let q: q8_8 = v *% 0.25;
+    if fs >= 3u8 {
+        return v +% (q +% (q *% 0.25));
+    }
+    let base: q8_8 = if fs == 1u8 { q *% 0.5 } else { q };
+    v +% (base -% (base *% 0.125))
+}
+
+pub fn main() {
+    let vals: [i16; 2] = [0x0400i16, -0x0400i16];
+    MODE = 0u8; OUT[0] = scale(q8_8::from_raw(vals[0])).raw();
+    MODE = 1u8; OUT[1] = scale(q8_8::from_raw(vals[0])).raw();
+    MODE = 2u8; OUT[2] = scale(q8_8::from_raw(vals[0])).raw();
+    MODE = 3u8; OUT[3] = scale(q8_8::from_raw(vals[0])).raw();
+    MODE = 3u8; OUT[4] = scale(q8_8::from_raw(vals[1])).raw();
+    MODE = 1u8; OUT[5] = scale(q8_8::from_raw(vals[1])).raw();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #808");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #808");
+    let scale_asm = out
+        .asm_listing
+        .split("\nscale:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !scale_asm.contains("ld (__aun_ram +") && scale_asm.contains("ld d, h"),
+        "issue #808: `scale` must sink HL spill into high arm using DE without RAM store:\n{scale_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let out_addr = out.symbols["OUT"] as usize;
+    let got: Vec<i16> = (0..6)
+        .map(|i| i16::from_le_bytes([cpu.ram[out_addr + i * 2], cpu.ram[out_addr + i * 2 + 1]]))
+        .collect();
+    // 0x0400 = 1024:
+    // mode 0: 1024
+    // mode 1: q=256, base=128, 1024 + (128 - 16) = 1136
+    // mode 2: q=256, base=256, 1024 + (256 - 32) = 1248
+    // mode 3: q=256, 1024 + (256 + 64) = 1344
+    // -1024 mode 3: q=-256, -1024 + (-256 + -64) = -1344
+    // -1024 mode 1: q=-256, base=-128, -1024 + (-128 - -16) = -1136
+    assert_eq!(got, vec![1024, 1136, 1248, 1344, -1344, -1136]);
+}

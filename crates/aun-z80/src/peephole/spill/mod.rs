@@ -278,6 +278,9 @@ pub(super) fn promote_single_block_spills_to_regs(
     extra_8bit_regs: &[char],
     no_bc_fns: Option<&HashSet<String>>,
 ) -> (LineBuffer, bool) {
+    let (sunk_buf, sunk_changed) =
+        entry_hl::sink_private_hl_spill_to_single_pred_target(lines, fn_private_ranges);
+    let lines: &[LirLine] = if sunk_changed { &sunk_buf } else { lines };
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
@@ -288,7 +291,7 @@ pub(super) fn promote_single_block_spills_to_regs(
     let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
-    let mut changed = false;
+    let mut changed = sunk_changed;
 
     for (start, end, _) in fn_spans {
         let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
