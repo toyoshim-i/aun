@@ -1432,3 +1432,94 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
     assert_eq!(cpu.a, 0x2Du8);
 }
+
+#[test]
+fn issue826_bank_family_loop_and_polymorphic_nested_restore() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    bank_group High64K @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        bank VramR @ 0xC000..0xFFFF requires di;
+        bank VramG @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0x5F, 0x00); }
+            VramB => { io_out(0x5C, 0x00); }
+            VramR => { io_out(0x5D, 0x00); }
+            VramG => { io_out(0x5E, 0x00); }
+        }
+    }
+}
+
+volatile static mut VRAM_CELL: u8 @ 0xC000;
+static mut PLANE_VALS: [u8; 3] = [0x11u8, 0x22u8, 0x33u8];
+static mut STEP_IDX: u8 = 0u8;
+
+#[inline(never)]
+#[requires(bank(VramB | VramR | VramG), di)]
+pub fn draw_one_plane() {
+    let idx = STEP_IDX;
+    let v = with bank(HighMainRam) {
+        PLANE_VALS[idx]
+    };
+    VRAM_CELL = v;
+    STEP_IDX = idx +% 1u8;
+}
+
+pub fn main() -> u8 {
+    for plane in [VramB, VramR, VramG] {
+        with bank(plane) {
+            draw_one_plane();
+        }
+    }
+    STEP_IDX
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #826");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #826");
+
+    // 1. Single copy of `draw_one_plane` (not duplicated 3x per plane).
+    assert_eq!(
+        out.asm_listing.matches("\ndraw_one_plane:\n").count(),
+        1,
+        "expected single copy of draw_one_plane:\n{}",
+        out.asm_listing
+    );
+    let draw_asm = out
+        .asm_listing
+        .split("\ndraw_one_plane:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    // 2. Nested `with bank(HighMainRam)` inside `draw_one_plane` must NOT emit `ei`!
+    assert!(
+        !draw_asm.contains("\n    ei"),
+        "nested with bank(HighMainRam) inside di polymorphic fn must not emit ei:\n{draw_asm}"
+    );
+    // 3. `draw_one_plane` switches to HighMainRam (port 0x5F) and restores VramB/R/G (0x5C/0x5D/0x5E).
+    assert!(
+        draw_asm.contains("out (0x5F), a") || draw_asm.contains("out (95), a"),
+        "expected HighMainRam switch in draw_one_plane:\n{draw_asm}"
+    );
+    assert!(
+        (draw_asm.contains("out (0x5C), a") || draw_asm.contains("out (92), a"))
+            && (draw_asm.contains("out (0x5D), a") || draw_asm.contains("out (93), a"))
+            && (draw_asm.contains("out (0x5E), a") || draw_asm.contains("out (94), a")),
+        "expected dynamic restore of VramB/VramR/VramG in draw_one_plane:\n{draw_asm}"
+    );
+}

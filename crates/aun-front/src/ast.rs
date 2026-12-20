@@ -423,6 +423,13 @@ pub enum Stmt {
         unroll_pct: Option<u8>,
         span: Span,
     },
+    /// `for plane in [VramB, VramR, VramG] { with bank(plane) { ... } }` (#826).
+    ForBank {
+        var: String,
+        banks: Vec<String>,
+        body: Block,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

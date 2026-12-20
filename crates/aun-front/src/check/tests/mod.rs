@@ -1785,3 +1785,122 @@ fn aggregate_return_sret_lowering_and_extern_rejection() {
         "expected aggregate return rejection for extern asm, got: {errs:?}"
     );
 }
+
+#[test]
+fn issue826_bank_family_loop_and_polymorphic_requires_checking() {
+    let ok_src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    bank_group High64K @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        bank VramR @ 0xC000..0xFFFF requires di;
+        bank VramG @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0x5F, 0x00); }
+            VramB => { io_out(0x5C, 0x00); }
+            VramR => { io_out(0x5D, 0x00); }
+            VramG => { io_out(0x5E, 0x00); }
+        }
+    }
+}
+
+#[space(HighMainRam)]
+static mut SHARED: u8 = 0u8;
+
+#[requires(bank(VramB | VramR | VramG), di)]
+fn draw_plane(out_acc: &mut u8) {
+    let v = with bank(HighMainRam) { SHARED };
+    *out_acc = *out_acc +% v;
+}
+
+pub fn main() -> u8 {
+    let mut acc: u8 = 0u8;
+    for plane in [VramB, VramR, VramG] {
+        with bank(plane) {
+            draw_plane(&mut acc);
+        }
+    }
+    acc
+}
+"#;
+    let f_ok = Parser::parse_str(0, ok_src).expect("should parse #826");
+    let prog = Checker::check_and_lower(&f_ok).expect("should check #826");
+    aun_ir::verify::verify_program(&prog).expect("MIR should verify cleanly");
+    assert!(
+        prog.globals
+            .iter()
+            .any(|g| g.name == "__aun_dyn_bank_High64K"),
+        "expected hidden __aun_dyn_bank_High64K global for polymorphic bank function"
+    );
+
+    // Negative: calling a single-bank `VramB` function from a `VramB | VramR | VramG` loop must fail.
+    let bad_narrow = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    bank_group High64K @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        bank VramR @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0x5F, 0x00); }
+            VramB => { io_out(0x5C, 0x00); }
+            VramR => { io_out(0x5D, 0x00); }
+        }
+    }
+}
+
+#[requires(bank(VramB), di)]
+fn only_blue() {}
+
+pub fn main() {
+    for plane in [VramB, VramR] {
+        with bank(plane) {
+            only_blue();
+        }
+    }
+}
+"#;
+    let f_bad = Parser::parse_str(0, bad_narrow).expect("should parse");
+    let errs = Checker::check_and_lower(&f_bad).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("bank conflict")),
+        "expected bank conflict when calling single-bank fn from dynamic bank loop, got: {errs:?}"
+    );
+
+    // Negative: calling polymorphic `VramB | VramR` from default `HighMainRam` must fail.
+    let bad_caller = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    bank_group High64K @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramB @ 0xC000..0xFFFF requires di;
+        bank VramR @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0x5F, 0x00); }
+            VramB => { io_out(0x5C, 0x00); }
+            VramR => { io_out(0x5D, 0x00); }
+        }
+    }
+}
+
+#[requires(bank(VramB | VramR), di)]
+fn poly_vram() {}
+
+pub fn main() {
+    critical {
+        poly_vram();
+    }
+}
+"#;
+    let f_bad2 = Parser::parse_str(0, bad_caller).expect("should parse");
+    let errs2 = Checker::check_and_lower(&f_bad2).unwrap_err();
+    assert!(
+        errs2.iter().any(|d| d.message.contains("bank conflict")),
+        "expected bank conflict when calling polymorphic fn from HighMainRam, got: {errs2:?}"
+    );
+}

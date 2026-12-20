@@ -962,6 +962,11 @@ impl Resolver {
                     self.rewrite_block(mod_id, body, locals);
                     locals.pop();
                 }
+                Stmt::ForBank { var, body, .. } => {
+                    locals.push(HashSet::from([var.clone()]));
+                    self.rewrite_block(mod_id, body, locals);
+                    locals.pop();
+                }
                 Stmt::ForBcd {
                     var,
                     value: pool,

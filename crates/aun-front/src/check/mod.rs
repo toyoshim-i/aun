@@ -135,6 +135,9 @@ pub struct Checker {
     /// Cached synthesized helper IDs for `udiv_u64_u32` / `sdiv_i64_i32` intrinsics (#522).
     pub(super) udiv_u64_u32_fn: Option<u32>,
     pub(super) sdiv_i64_i32_fn: Option<u32>,
+    /// Hidden 1-byte active-bank ID globals for bank groups used with polymorphic
+    /// `#[requires(bank(A | B | ...))]` functions: `group_name -> (global_id, bank_names)` (#826).
+    pub(super) dyn_bank_globals: HashMap<String, (u32, Vec<String>)>,
 }
 
 impl Checker {
@@ -166,6 +169,64 @@ impl Checker {
                 self.check_static_targets(elem, val)
             }
             _ => {}
+        }
+    }
+
+    /// Synthesizes a 1-byte `__aun_dyn_bank_<group>` global for each `bank_group` referenced
+    /// by a polymorphic `#[requires(bank(A | B | ...))]` function so nested temporary bank
+    /// switches inside polymorphic helpers can restore the caller's active bank (#826).
+    fn prepare_dynamic_bank_globals(&mut self) {
+        let Some(target) = self.program.target.clone() else {
+            return;
+        };
+        let mut needed_groups: Vec<String> = Vec::new();
+        for f in &self.program.functions {
+            for req in &f.requires_banks {
+                if !req.contains('|') {
+                    continue;
+                }
+                let first = req.split('|').next().map(str::trim).unwrap_or("");
+                if let Some(bg) = target
+                    .bank_groups
+                    .iter()
+                    .find(|bg| bg.banks.iter().any(|b| b.name == first))
+                    && !needed_groups.contains(&bg.name)
+                {
+                    needed_groups.push(bg.name.clone());
+                }
+            }
+        }
+        for gname in needed_groups {
+            let Some(bg) = target.bank_groups.iter().find(|b| b.name == gname) else {
+                continue;
+            };
+            let bank_names: Vec<String> = bg.banks.iter().map(|b| b.name.clone()).collect();
+            let gid = self.program.globals.len() as u32;
+            let init_idx = bg
+                .default_banks
+                .first()
+                .and_then(|d| bank_names.iter().position(|n| n == d))
+                .unwrap_or(0) as u8;
+            self.program.globals.push(IrGlobal {
+                name: format!("__aun_dyn_bank_{gname}"),
+                ty: IrType::Int(IntType::U8),
+                is_pub: false,
+                mutable: true,
+                in_rom: false,
+                volatile: false,
+                fixed_addr: None,
+                is_extern: false,
+                align: 1,
+                soa: false,
+                space: None,
+                owner_state: None,
+                owned_by_irq: None,
+                export_name: None,
+                zero_on_enter: false,
+                export_asm_layout: None,
+                init: vec![init_idx],
+            });
+            self.dyn_bank_globals.insert(gname, (gid, bank_names));
         }
     }
 
@@ -229,8 +290,10 @@ impl Checker {
             naked_fn_extern_ids: HashMap::new(),
             udiv_u64_u32_fn: None,
             sdiv_i64_i32_fn: None,
+            dyn_bank_globals: HashMap::new(),
         };
         checker.collect_items(file);
+        checker.prepare_dynamic_bank_globals();
         // Static initializers do not go through expression lowering.
         for item in &file.items {
             if let Item::Static(st) = item
@@ -296,11 +359,17 @@ impl Checker {
     }
 }
 
+/// Active dynamic bank state: `(candidate_banks, Some((slot, idx_is_group_id)) | None)` (#826).
+type DynBankState = (Vec<String>, Option<(SlotId, bool)>);
+
 #[derive(Debug, Clone)]
 enum ScopeUnwindKind {
     Bank {
         group: String,
         prev_banks: Vec<String>,
+        /// When restoring back into a dynamically selected bank (`for plane in [...]` or
+        /// `#[requires(bank(A | B | ...))]`), carries the previous dynamic bank state (#826).
+        prev_dyn: Option<DynBankState>,
         restore_ei: bool,
     },
     Critical,
@@ -322,6 +391,10 @@ struct FnLowerer<'a> {
     pub(super) machine_ctx: Option<(u32, Option<u8>, bool)>,
     /// Current active banks per `bank_group` name.
     pub(super) active_banks: HashMap<String, Vec<String>>,
+    /// Active dynamic bank loops: `var_name -> (group_name, bank_list, idx_slot, req_di)` (#826).
+    pub(super) dynamic_bank_vars: HashMap<String, (String, Vec<String>, SlotId, bool)>,
+    /// Active dynamic bank selections per `bank_group` (#826).
+    pub(super) active_dynamic_banks: HashMap<String, DynBankState>,
     /// Active `with bank(...)` and `critical { ... }` scopes for LIFO unwinding on early return/break/continue/goto.
     pub(super) scope_unwind_stack: Vec<ScopeUnwindEntry>,
     /// Whether interrupts are statically known to be disabled (`di`).
@@ -406,16 +479,33 @@ impl<'a> FnLowerer<'a> {
             }
         }
         let mut active_banks = HashMap::new();
+        let mut active_dynamic_banks = HashMap::new();
         let func = &checker.program.functions[fn_idx];
         if let Some(target) = &checker.program.target {
             for bg in &target.bank_groups {
                 active_banks.insert(bg.name.clone(), bg.default_banks.clone());
             }
-            // #822: Apply `#[requires(bank(...))]` to the function body's initial `active_banks`,
-            // grouping required banks by their `bank_group` and replacing `bg.default_banks` for
-            // each referenced group (matching `with bank(...)` entry semantics).
+            // #822 / #826: Apply `#[requires(bank(...))]` to the function body's initial
+            // `active_banks` (supporting polymorphic `A | B | C` disjunctions).
             let mut req_by_group: HashMap<String, Vec<String>> = HashMap::new();
             for req_bank in &func.requires_banks {
+                if req_bank.contains('|') {
+                    let alts: Vec<String> = req_bank
+                        .split('|')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if let Some(first) = alts.first()
+                        && let Some(bg) = target
+                            .bank_groups
+                            .iter()
+                            .find(|bg| bg.banks.iter().any(|b| b.name == *first))
+                    {
+                        req_by_group.insert(bg.name.clone(), vec![req_bank.clone()]);
+                        active_dynamic_banks.insert(bg.name.clone(), (alts, None));
+                    }
+                    continue;
+                }
                 for bg in &target.bank_groups {
                     if bg.banks.iter().any(|b| b.name == *req_bank) {
                         let entry = req_by_group.entry(bg.name.clone()).or_default();
@@ -442,6 +532,8 @@ impl<'a> FnLowerer<'a> {
             loop_stack: Vec::new(),
             machine_ctx,
             active_banks,
+            dynamic_bank_vars: HashMap::new(),
+            active_dynamic_banks,
             scope_unwind_stack: Vec::new(),
             irq_disabled,
             current_isr_source,
@@ -620,12 +712,22 @@ impl<'a> FnLowerer<'a> {
                 ScopeUnwindKind::Bank {
                     group,
                     prev_banks,
+                    prev_dyn,
                     restore_ei,
-                } => self.emit(IrInst::BankExit {
-                    group,
-                    restore_banks: prev_banks,
-                    restore_ei,
-                }),
+                } => {
+                    if let Some((alts, slot_opt)) = prev_dyn {
+                        self.emit_restore_dynamic_bank(&group, &alts, slot_opt, restore_ei);
+                    } else {
+                        self.emit(IrInst::BankExit {
+                            group: group.clone(),
+                            restore_banks: prev_banks.clone(),
+                            restore_ei,
+                        });
+                        if let Some(first) = prev_banks.first() {
+                            self.emit_store_dyn_bank_global(&group, first);
+                        }
+                    }
+                }
                 ScopeUnwindKind::Critical => self.emit(IrInst::CriticalExit),
             }
         }
@@ -651,18 +753,178 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Writes the bank's group-local index into `__aun_dyn_bank_<group>` when that group has
+    /// polymorphic `#[requires(bank(A | B | ...))]` functions (#826).
+    pub(super) fn emit_store_dyn_bank_global(&mut self, group: &str, bank_name: &str) {
+        let Some((gid, bank_names)) = self.checker.dyn_bank_globals.get(group).cloned() else {
+            return;
+        };
+        let Some(pos) = bank_names.iter().position(|b| b == bank_name) else {
+            return;
+        };
+        let g_addr = self.fresh_val();
+        self.emit(IrInst::AddrGlobal {
+            dst: g_addr,
+            global: gid,
+        });
+        let val = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: val,
+            ty: IrType::Int(IntType::U8),
+            val: pos as i64,
+        });
+        self.emit(IrInst::StorePtr {
+            addr: g_addr,
+            val,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        });
+    }
+
+    /// Emits a small `u8` switch dispatching `BankEnter` across `alts` according to `idx_val`
+    /// (`0..alts.len()` when `idx_is_group_id == false`, or group-local bank indices when `true`).
+    pub(super) fn emit_dynamic_bank_dispatch(
+        &mut self,
+        group: &str,
+        alts: &[String],
+        idx_val: ValueId,
+        idx_is_group_id: bool,
+        restore_ei: bool,
+    ) {
+        if alts.is_empty() {
+            return;
+        }
+        let group_bank_names: Vec<String> = self
+            .checker
+            .dyn_bank_globals
+            .get(group)
+            .map(|(_, names)| names.clone())
+            .unwrap_or_default();
+        let done_bb = self.new_block();
+        for (i, bank_name) in alts.iter().enumerate() {
+            let is_last = i + 1 == alts.len();
+            if is_last {
+                self.emit(IrInst::BankEnter {
+                    group: group.to_string(),
+                    banks: vec![bank_name.clone()],
+                    needs_di: false,
+                });
+                self.emit_store_dyn_bank_global(group, bank_name);
+                if restore_ei {
+                    self.emit(IrInst::CriticalExit);
+                }
+                self.set_term(Terminator::Goto(done_bb));
+            } else {
+                let match_val = if idx_is_group_id {
+                    group_bank_names
+                        .iter()
+                        .position(|b| b == bank_name)
+                        .unwrap_or(i) as i64
+                } else {
+                    i as i64
+                };
+                let c_v = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: c_v,
+                    ty: IrType::Int(IntType::U8),
+                    val: match_val,
+                });
+                let cond = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: cond,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Checked,
+                    ty: IrType::Int(IntType::U8),
+                    lhs: idx_val,
+                    rhs: c_v,
+                    site_id: 0,
+                });
+                let arm_bb = self.new_block();
+                let next_bb = self.new_block();
+                self.set_term(Terminator::Branch {
+                    cond,
+                    then_bb: arm_bb,
+                    else_bb: next_bb,
+                });
+                self.cur_bb = arm_bb;
+                self.emit(IrInst::BankEnter {
+                    group: group.to_string(),
+                    banks: vec![bank_name.clone()],
+                    needs_di: false,
+                });
+                self.emit_store_dyn_bank_global(group, bank_name);
+                if restore_ei {
+                    self.emit(IrInst::CriticalExit);
+                }
+                self.set_term(Terminator::Goto(done_bb));
+                self.cur_bb = next_bb;
+            }
+        }
+        self.cur_bb = done_bb;
+    }
+
+    /// Restores a previously active dynamic bank (either from a local `for plane in [...]` /
+    /// saved slot or from the hidden `__aun_dyn_bank_<group>` global) (#826).
+    pub(super) fn emit_restore_dynamic_bank(
+        &mut self,
+        group: &str,
+        alts: &[String],
+        slot_opt: Option<(SlotId, bool)>,
+        restore_ei: bool,
+    ) {
+        if let Some((slot, idx_is_group_id)) = slot_opt {
+            let idx_val = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: idx_val,
+                slot,
+                ty: IrType::Int(IntType::U8),
+            });
+            self.emit_dynamic_bank_dispatch(group, alts, idx_val, idx_is_group_id, restore_ei);
+        } else if let Some((gid, _)) = self.checker.dyn_bank_globals.get(group) {
+            let gid = *gid;
+            let g_addr = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: g_addr,
+                global: gid,
+            });
+            let idx_val = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: idx_val,
+                addr: g_addr,
+                ty: IrType::Int(IntType::U8),
+                volatile: false,
+            });
+            self.emit_dynamic_bank_dispatch(group, alts, idx_val, true, restore_ei);
+        }
+    }
+
     pub(super) fn check_bank_mapped(&mut self, bank_name: &str, context: &str, span: Span) {
         let Some(target) = self.checker.program.target.clone() else {
             return;
         };
+        let req_alts: Vec<&str> = bank_name
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(&first_req) = req_alts.first() else {
+            return;
+        };
         for bg in &target.bank_groups {
-            if bg.banks.iter().any(|b| b.name == bank_name) {
-                let mapped = self
-                    .active_banks
-                    .get(&bg.name)
-                    .is_some_and(|list| list.iter().any(|b| b == bank_name));
+            if bg.banks.iter().any(|b| b.name == first_req) {
+                let cur = self.active_banks.get(&bg.name).cloned().unwrap_or_default();
+                let mapped = if let Some((dyn_alts, _)) = self.active_dynamic_banks.get(&bg.name) {
+                    // Every bank in the active dynamic set must satisfy one of `req_alts`.
+                    !dyn_alts.is_empty()
+                        && dyn_alts
+                            .iter()
+                            .all(|da| req_alts.iter().any(|ra| *ra == da))
+                } else {
+                    req_alts
+                        .iter()
+                        .any(|ra| cur.iter().any(|active| active == ra))
+                };
                 if !mapped {
-                    let cur = self.active_banks.get(&bg.name).cloned().unwrap_or_default();
                     self.checker.error(
                         format!(
                             "bank conflict: {context} requires bank `{bank_name}`, but `{}` currently has `{}` mapped",

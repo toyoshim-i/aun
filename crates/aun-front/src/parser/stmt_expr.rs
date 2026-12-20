@@ -181,6 +181,28 @@ impl Parser {
                     self.expect(&TokenKind::In, "expected `in` after loop variable")?;
                     let start_expr = self.parse_expr_no_struct()?;
                     if self.check(&TokenKind::LBrace)
+                        && let ExprKind::ArrayLit(elems) = &start_expr.kind
+                        && !elems.is_empty()
+                        && elems.iter().all(|e| matches!(e.kind, ExprKind::Ident(_)))
+                    {
+                        let banks: Vec<String> = elems
+                            .iter()
+                            .filter_map(|e| match &e.kind {
+                                ExprKind::Ident(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let body = self.parse_block()?;
+                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                        stmts.push(Stmt::ForBank {
+                            var,
+                            banks,
+                            body,
+                            span,
+                        });
+                        continue;
+                    }
+                    if self.check(&TokenKind::LBrace)
                         && let ExprKind::MethodCall {
                             receiver,
                             method,

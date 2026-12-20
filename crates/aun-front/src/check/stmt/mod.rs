@@ -1,4 +1,5 @@
 mod bitfield;
+mod for_bank;
 
 use super::*;
 
@@ -108,9 +109,10 @@ fn block_has_fn_call(block: &Block) -> bool {
         Stmt::Expr(e) => expr_has_fn_call(e),
         Stmt::While { cond, body, .. } => expr_has_fn_call(cond) || block_has_fn_call(body),
         Stmt::Loop { body, .. } => block_has_fn_call(body),
-        Stmt::For { body, .. } | Stmt::ForBcd { body, .. } | Stmt::ForPool { body, .. } => {
-            block_has_fn_call(body)
-        }
+        Stmt::For { body, .. }
+        | Stmt::ForBcd { body, .. }
+        | Stmt::ForPool { body, .. }
+        | Stmt::ForBank { body, .. } => block_has_fn_call(body),
         Stmt::Break(_) | Stmt::Continue(_) => false,
     }) || block.tail.as_deref().is_some_and(expr_has_fn_call)
 }
@@ -1690,6 +1692,12 @@ impl<'a> FnLowerer<'a> {
                 unroll_pct,
                 span,
             } => self.lower_for_pool(var, pool, *by_ref, body, *max_iters, *unroll_pct, *span),
+            Stmt::ForBank {
+                var,
+                banks,
+                body,
+                span,
+            } => self.lower_for_bank(var, banks, body, *span),
         }
     }
 

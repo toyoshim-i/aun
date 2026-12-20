@@ -1343,7 +1343,8 @@ fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
             | Stmt::Loop { .. }
             | Stmt::For { .. }
             | Stmt::ForBcd { .. }
-            | Stmt::ForPool { .. } => return false,
+            | Stmt::ForPool { .. }
+            | Stmt::ForBank { .. } => return false,
         }
     }
     if let Some(tail) = &body.tail {
@@ -1449,7 +1450,10 @@ fn block_may_mutate_bcd(block: &Block, target_name: Option<&str>) -> bool {
                     return true;
                 }
             }
-            Stmt::Loop { body, .. } | Stmt::For { body, .. } | Stmt::ForPool { body, .. } => {
+            Stmt::Loop { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForPool { body, .. }
+            | Stmt::ForBank { body, .. } => {
                 if block_may_mutate_bcd(body, target_name) {
                     return true;
                 }

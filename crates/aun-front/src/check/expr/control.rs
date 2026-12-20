@@ -255,6 +255,108 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Block(block) => self.lower_block(block, expected),
             ExprKind::WithBank { banks, body } => {
+                // #826: Dynamic bank variable from `for plane in [VramB, VramR, VramG]`.
+                if banks.len() == 1
+                    && let Some((group_name, alts, idx_slot, req_di)) =
+                        self.dynamic_bank_vars.get(&banks[0]).cloned()
+                {
+                    let prev_banks = self
+                        .active_banks
+                        .get(&group_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut prev_dyn = self.active_dynamic_banks.get(&group_name).cloned();
+                    // If nested inside a polymorphic `#[requires(bank(A | B))]` function whose
+                    // active bank lives in `__aun_dyn_bank_<group>`, save it before overwriting.
+                    if let Some((ref pd_alts, None)) = prev_dyn
+                        && let Some(&(gid, _)) = self.checker.dyn_bank_globals.get(&group_name)
+                    {
+                        let saved_slot = self.alloc_local_slot(
+                            format!("__saved_dyn_bank_{group_name}"),
+                            IrType::Int(IntType::U8),
+                            true,
+                        );
+                        let g_addr = self.fresh_val();
+                        self.emit(IrInst::AddrGlobal {
+                            dst: g_addr,
+                            global: gid,
+                        });
+                        let cur_id = self.fresh_val();
+                        self.emit(IrInst::LoadPtr {
+                            dst: cur_id,
+                            addr: g_addr,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot: saved_slot,
+                            val: cur_id,
+                            ty: IrType::Int(IntType::U8),
+                        });
+                        prev_dyn = Some((pd_alts.clone(), Some((saved_slot, true))));
+                    }
+                    let prev_di = self.irq_disabled;
+                    let needs_di = req_di && !prev_di;
+                    if needs_di {
+                        self.emit(IrInst::CriticalEnter);
+                    }
+                    let idx_val = self.fresh_val();
+                    self.emit(IrInst::LoadLocal {
+                        dst: idx_val,
+                        slot: idx_slot,
+                        ty: IrType::Int(IntType::U8),
+                    });
+                    self.emit_dynamic_bank_dispatch(&group_name, &alts, idx_val, false, false);
+                    self.active_banks
+                        .insert(group_name.clone(), vec![alts.join("|")]);
+                    self.active_dynamic_banks
+                        .insert(group_name.clone(), (alts, Some((idx_slot, false))));
+                    if req_di {
+                        self.irq_disabled = true;
+                    }
+                    self.scope_unwind_stack.push(ScopeUnwindEntry {
+                        kind: ScopeUnwindKind::Bank {
+                            group: group_name.clone(),
+                            prev_banks: prev_banks.clone(),
+                            prev_dyn: prev_dyn.clone(),
+                            restore_ei: needs_di,
+                        },
+                        loop_depth: self.loop_stack.len(),
+                    });
+
+                    let res = self.lower_block(body, expected);
+
+                    self.scope_unwind_stack.pop();
+                    self.active_banks
+                        .insert(group_name.clone(), prev_banks.clone());
+                    if let Some(pd) = prev_dyn.clone() {
+                        self.active_dynamic_banks.insert(group_name.clone(), pd);
+                    } else {
+                        self.active_dynamic_banks.remove(&group_name);
+                    }
+                    self.irq_disabled = prev_di;
+                    if !self.is_terminated() {
+                        if let Some((dyn_alts, dyn_slot)) = prev_dyn {
+                            self.emit_restore_dynamic_bank(
+                                &group_name,
+                                &dyn_alts,
+                                dyn_slot,
+                                needs_di,
+                            );
+                        } else {
+                            self.emit(IrInst::BankExit {
+                                group: group_name.clone(),
+                                restore_banks: prev_banks.clone(),
+                                restore_ei: needs_di,
+                            });
+                            if let Some(first) = prev_banks.first() {
+                                self.emit_store_dyn_bank_global(&group_name, first);
+                            }
+                        }
+                    }
+                    return res.or(Some((0, IrType::Unit)));
+                }
+
                 let target = self.checker.program.target.clone();
                 let mut found_group: Option<(String, bool)> = None;
                 if let Some(t) = target {
@@ -326,6 +428,37 @@ impl<'a> FnLowerer<'a> {
                     .get(&group_name)
                     .cloned()
                     .unwrap_or_default();
+                let mut prev_dyn = self.active_dynamic_banks.remove(&group_name);
+                // If temporarily switching away from a polymorphic `#[requires(bank(A | B))]`
+                // bank (whose active bank ID is in `__aun_dyn_bank_<group>`), save it in a local
+                // slot before writing the new bank ID into the global.
+                if let Some((ref pd_alts, None)) = prev_dyn
+                    && let Some(&(gid, _)) = self.checker.dyn_bank_globals.get(&group_name)
+                {
+                    let saved_slot = self.alloc_local_slot(
+                        format!("__saved_dyn_bank_{group_name}"),
+                        IrType::Int(IntType::U8),
+                        true,
+                    );
+                    let g_addr = self.fresh_val();
+                    self.emit(IrInst::AddrGlobal {
+                        dst: g_addr,
+                        global: gid,
+                    });
+                    let cur_id = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: cur_id,
+                        addr: g_addr,
+                        ty: IrType::Int(IntType::U8),
+                        volatile: false,
+                    });
+                    self.emit(IrInst::StoreLocal {
+                        slot: saved_slot,
+                        val: cur_id,
+                        ty: IrType::Int(IntType::U8),
+                    });
+                    prev_dyn = Some((pd_alts.clone(), Some((saved_slot, true))));
+                }
                 let prev_di = self.irq_disabled;
                 let needs_di = req_di && !prev_di;
 
@@ -334,6 +467,9 @@ impl<'a> FnLowerer<'a> {
                     banks: banks.clone(),
                     needs_di,
                 });
+                if banks.len() == 1 {
+                    self.emit_store_dyn_bank_global(&group_name, &banks[0]);
+                }
                 self.active_banks.insert(group_name.clone(), banks.clone());
                 if req_di {
                     self.irq_disabled = true;
@@ -342,6 +478,7 @@ impl<'a> FnLowerer<'a> {
                     kind: ScopeUnwindKind::Bank {
                         group: group_name.clone(),
                         prev_banks: prev_banks.clone(),
+                        prev_dyn: prev_dyn.clone(),
                         restore_ei: needs_di,
                     },
                     loop_depth: self.loop_stack.len(),
@@ -352,13 +489,23 @@ impl<'a> FnLowerer<'a> {
                 self.scope_unwind_stack.pop();
                 self.active_banks
                     .insert(group_name.clone(), prev_banks.clone());
+                if let Some(pd) = prev_dyn.clone() {
+                    self.active_dynamic_banks.insert(group_name.clone(), pd);
+                }
                 self.irq_disabled = prev_di;
                 if !self.is_terminated() {
-                    self.emit(IrInst::BankExit {
-                        group: group_name,
-                        restore_banks: prev_banks,
-                        restore_ei: needs_di,
-                    });
+                    if let Some((dyn_alts, dyn_slot)) = prev_dyn {
+                        self.emit_restore_dynamic_bank(&group_name, &dyn_alts, dyn_slot, needs_di);
+                    } else {
+                        self.emit(IrInst::BankExit {
+                            group: group_name.clone(),
+                            restore_banks: prev_banks.clone(),
+                            restore_ei: needs_di,
+                        });
+                        if let Some(first) = prev_banks.first() {
+                            self.emit_store_dyn_bank_global(&group_name, first);
+                        }
+                    }
                 }
                 res.or(Some((0, IrType::Unit)))
             }

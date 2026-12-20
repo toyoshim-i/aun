@@ -185,6 +185,7 @@ impl Parser {
                             }
                             TokenKind::Ident(s) => arg.push_str(&s),
                             TokenKind::Bank => arg.push_str("bank"),
+                            TokenKind::Pipe => arg.push('|'),
                             TokenKind::Target => arg.push_str("target"),
                             TokenKind::StrLit(s) => arg.push_str(&s),
                             TokenKind::ColonColon => arg.push_str("::"),
