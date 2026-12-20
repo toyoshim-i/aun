@@ -12,6 +12,14 @@ use crate::lir::{
     RegSet, SymExpr,
 };
 
+fn is_non_volatile_barrier(line: &LirLine) -> bool {
+    line.is_barrier()
+        && !matches!(
+            line.annotations.region,
+            Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+        )
+}
+
 fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Option<usize> {
     let mut i = from;
     while i <= end_incl {
@@ -179,15 +187,6 @@ fn match_stride_step(
     None
 }
 
-fn reg16_regs(r: Reg16) -> (Reg8, Reg8) {
-    match r {
-        Reg16::DE => (Reg8::D, Reg8::E),
-        Reg16::HL => (Reg8::H, Reg8::L),
-        Reg16::BC => (Reg8::B, Reg8::C),
-        _ => (Reg8::H, Reg8::L),
-    }
-}
-
 /// Forward worklist verifying that `pair` is dead (overwritten before read, or reaches
 /// `ret` / external tail `jp` whose live/uses annotation excludes `pair`) along all paths
 /// starting from `starts` inside `start..end`.
@@ -199,21 +198,19 @@ pub(super) fn is_regpair_dead_from(
     starts: &[usize],
     pair: Reg16,
 ) -> bool {
-    let mask = RegSet::r16(pair);
-    let (hi, lo) = reg16_regs(pair);
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut work: Vec<usize> = starts.to_vec();
+    let full_mask = RegSet::r16(pair);
+    let mut visited: HashSet<(usize, u16)> = HashSet::new();
+    let mut work: Vec<(usize, RegSet)> = starts.iter().map(|&s| (s, full_mask)).collect();
 
-    while let Some(mut cur) = work.pop() {
+    while let Some((mut cur, mut rem)) = work.pop() {
         while cur < end {
-            if !visited.insert(cur) {
+            if rem == RegSet::NONE {
                 break;
             }
-            let is_vol = matches!(
-                lines[cur].annotations.region,
-                Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-            );
-            if visited.len() > 256 || (lines[cur].is_barrier() && !is_vol) {
+            if !visited.insert((cur, rem.bits())) {
+                break;
+            }
+            if visited.len() > 256 || is_non_volatile_barrier(&lines[cur]) {
                 return false;
             }
             match &kinds[cur] {
@@ -236,7 +233,7 @@ pub(super) fn is_regpair_dead_from(
                             .annotations
                             .live
                             .as_ref()
-                            .is_none_or(|regs| regs.iter().any(|r| *r == hi || *r == lo))
+                            .is_none_or(|regs| regs.iter().any(|&r| rem.intersects(RegSet::r8(r))))
                         {
                             return false;
                         }
@@ -247,17 +244,18 @@ pub(super) fn is_regpair_dead_from(
                         continue;
                     }
                     let eff = inst.effects();
-                    if eff.reads.intersects(mask) {
+                    if eff.reads.intersects(rem) {
                         return false;
                     }
-                    if eff.writes.contains(mask) {
+                    rem = rem.without(eff.writes);
+                    if rem == RegSet::NONE {
                         break;
                     }
                     if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
                         let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
                         if let Some(tgt) = ops.last() {
                             if let Some(&tp) = label_pos.get(tgt.trim()) {
-                                work.push(tp);
+                                work.push((tp, rem));
                                 if is_uncond {
                                     break;
                                 }
@@ -268,7 +266,7 @@ pub(super) fn is_regpair_dead_from(
                             if is_uncond
                                 && mnemonic == "jp"
                                 && let Some(uses) = &lines[cur].annotations.uses
-                                && !uses.iter().any(|r| *r == hi || *r == lo)
+                                && !uses.iter().any(|&r| rem.intersects(RegSet::r8(r)))
                             {
                                 break;
                             }
@@ -381,6 +379,7 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
         }
 
         let mut insert_before: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
         let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
         let mut delete_indices: HashSet<usize> = HashSet::new();
         let mut claimed_ranges: Vec<(usize, usize)> = Vec::new();
@@ -429,16 +428,70 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
 
             let mut stride_val: Option<u16> = None;
             let mut inc_dec_de: Vec<(usize, LirInst)> = Vec::new();
+            let mut saw_ex_pair = false;
             let mut loop_deletes: Vec<usize> = Vec::new();
             let mut hl_kill_starts: HashSet<usize> = HashSet::new();
             let mut loop_ok = true;
-            let mut i = hdr + 1;
+            // #823: Also recognize a single-block loop wrapped in paired `ex de, hl; ...; ex de, hl`
+            // (e.g. `ex de, hl; ld (hl), 0xAA; inc hl; ex de, hl; djnz`) where no interior
+            // instruction touches `DE`. Hoisting `ex de, hl` before `hdr` keeps the pointer in `HL`.
+            let first_body_code = next_code_in_block(&kinds, hdr + 1, be.saturating_sub(1));
+            let last_body_code = ((hdr + 1)..be)
+                .rev()
+                .find(|&k| matches!(kinds[k], RuleKind::Inst { .. }));
+            if let (Some(f_idx), Some(l_idx)) = (first_body_code, last_body_code)
+                && f_idx < l_idx
+                && matches!(
+                    (&kinds[f_idx], &kinds[l_idx]),
+                    (
+                        RuleKind::Inst {
+                            inst: LirInst::ExDeHl,
+                            ..
+                        },
+                        RuleKind::Inst {
+                            inst: LirInst::ExDeHl,
+                            ..
+                        }
+                    )
+                )
+            {
+                let mut pair_ok = true;
+                for k in (f_idx + 1)..l_idx {
+                    if is_non_volatile_barrier(&lines[k]) {
+                        pair_ok = false;
+                        break;
+                    }
+                    match &kinds[k] {
+                        RuleKind::EmptyOrComment => {}
+                        RuleKind::Label(_) | RuleKind::Directive => {
+                            pair_ok = false;
+                            break;
+                        }
+                        RuleKind::Inst { inst, .. } => {
+                            let eff = inst.effects();
+                            if eff.reads.intersects(de_mask)
+                                || eff.writes.intersects(de_mask)
+                                || matches!(
+                                    eff.flow,
+                                    ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                                )
+                            {
+                                pair_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if pair_ok {
+                    saw_ex_pair = true;
+                    hl_kill_starts.insert(f_idx);
+                    loop_deletes.push(f_idx);
+                    loop_deletes.push(l_idx);
+                }
+            }
+            let mut i = if saw_ex_pair { be + 1 } else { hdr + 1 };
             while i <= be {
-                let is_vol = matches!(
-                    lines[i].annotations.region,
-                    Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-                );
-                if lines[i].is_barrier() && !is_vol {
+                if is_non_volatile_barrier(&lines[i]) {
                     loop_ok = false;
                     break;
                 }
@@ -522,7 +575,7 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
                     }
                 }
             }
-            if (stride_val.is_none() && inc_dec_de.is_empty())
+            if (!saw_ex_pair && stride_val.is_none() && inc_dec_de.is_empty())
                 || (stride_val.is_some() && !inc_dec_de.is_empty())
                 || !loop_ok
                 || loop_deletes.is_empty()
@@ -584,11 +637,20 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
             if !exit_ok {
                 continue;
             }
-            if !is_regpair_dead_from(lines, &kinds, &label_pos, end, &exit_starts, Reg16::DE)
-                || !is_regpair_dead_from(lines, &kinds, &label_pos, end, &exit_starts, Reg16::HL)
-            {
+            let hl_dead_after =
+                is_regpair_dead_from(lines, &kinds, &label_pos, end, &exit_starts, Reg16::HL);
+            let de_dead_after =
+                is_regpair_dead_from(lines, &kinds, &label_pos, end, &exit_starts, Reg16::DE);
+            if !hl_dead_after {
                 continue;
             }
+            let need_post_ex = if de_dead_after {
+                false
+            } else if stride_val.is_none() && exit_starts == [be + 1] {
+                true
+            } else {
+                continue;
+            };
 
             // Inspect preheader immediately preceding `hdr` in the same basic block to fold
             // `DE` initialization into `HL` directly where possible.
@@ -702,6 +764,12 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
             if !pre_insns.is_empty() {
                 insert_before.insert(hdr, pre_insns);
             }
+            if need_post_ex {
+                insert_after
+                    .entry(be)
+                    .or_default()
+                    .push(LirLine::from(LirInst::ExDeHl));
+            }
             for (idx, repl_inst) in inc_dec_de {
                 replace_line.insert(idx, LirLine::from(repl_inst));
             }
@@ -730,6 +798,11 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
                 out.push(rep.clone());
             } else {
                 out.push(line.clone());
+            }
+            if let Some(post) = insert_after.get(&i) {
+                for ins in post {
+                    out.push(ins.clone());
+                }
             }
         }
     }
@@ -984,7 +1057,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             };
             let mask = RegSet::r16(reg);
             for idx in (fs + 1)..fe {
-                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     return false;
                 }
                 match &kinds[idx] {
@@ -1093,7 +1166,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                 if is_vol_region {
                     continue;
                 }
-                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
                 }
@@ -1232,6 +1305,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             enum PreInit {
                 Imm(usize, SymExpr),
                 PushHlPopIx(usize, usize),
+                PushDePopIx(usize, usize),
                 DualHlDeToIxIy {
                     push_hl1: usize,
                     pop_ix: usize,
@@ -1255,7 +1329,9 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                     if matches!(kinds[q], RuleKind::EmptyOrComment) {
                         continue;
                     }
-                    if lines[q].is_barrier() || lines[q].inline_asm || replace_line.contains_key(&q)
+                    if is_non_volatile_barrier(&lines[q])
+                        || lines[q].inline_asm
+                        || replace_line.contains_key(&q)
                     {
                         return None;
                     }
@@ -1373,16 +1449,22 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             && disp == 0
                             && !replace_line.contains_key(&p)
                         {
-                            if let Some(q) = prev_non_empty(p)
-                                && matches!(
-                                    kinds[q],
+                            if let Some(q) = prev_non_empty(p) {
+                                match &kinds[q] {
                                     RuleKind::Inst {
                                         inst: LirInst::Push(Reg16::HL),
                                         ..
+                                    } => {
+                                        pre_init = Some(PreInit::PushHlPopIx(q, p));
                                     }
-                                )
-                            {
-                                pre_init = Some(PreInit::PushHlPopIx(q, p));
+                                    RuleKind::Inst {
+                                        inst: LirInst::Push(Reg16::DE),
+                                        ..
+                                    } => {
+                                        pre_init = Some(PreInit::PushDePopIx(q, p));
+                                    }
+                                    _ => {}
+                                }
                             }
                             break;
                         }
@@ -1466,6 +1548,35 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                 Some(PreInit::PushHlPopIx(push_idx, pop_idx)) => {
                     replace_line.insert(push_idx, None);
                     replace_line.insert(pop_idx, None);
+                }
+                Some(PreInit::PushDePopIx(push_idx, pop_idx)) => {
+                    if is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        pop_idx + 1,
+                        de_mask,
+                        FlagSet::NONE,
+                    ) {
+                        replace_line.insert(push_idx, Some(LirLine::from(LirInst::ExDeHl)));
+                        replace_line.insert(pop_idx, None);
+                    } else {
+                        replace_line.insert(
+                            push_idx,
+                            Some(LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::H,
+                                src: Op8::Reg(Reg8::D),
+                            })),
+                        );
+                        replace_line.insert(
+                            pop_idx,
+                            Some(LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::L,
+                                src: Op8::Reg(Reg8::E),
+                            })),
+                        );
+                    }
                 }
                 Some(PreInit::DualHlDeToIxIy {
                     push_hl1,
@@ -2076,7 +2187,7 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
             let mut store_i: Option<usize> = None;
             let mut body_ok = true;
             for idx in (hdr + 1)..be {
-                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
                 }

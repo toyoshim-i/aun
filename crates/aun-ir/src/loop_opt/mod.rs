@@ -202,6 +202,7 @@ pub fn optimize_mir_loops_with_policy(
             crate::opt::simplify_cfg(func);
         }
         if policy.pointer_osr {
+            bias_global_array_index_slots(func, is_release, false);
             osr_byte_copy_loops(func, globals, is_release);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
@@ -247,7 +248,7 @@ pub fn optimize_mir_loops_with_policy(
             narrow_live_u8_ranged_u16_ivs(func);
         }
         nonzero_guard::fold_dominated_nonzero_guards_with_ranges(func, local_ranges);
-        bias_global_array_index_slots(func, is_release);
+        bias_global_array_index_slots(func, is_release, true);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
             schedule_loads_near_use_with_context(func, structs, machines, globals, externs);

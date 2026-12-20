@@ -656,3 +656,180 @@ pub fn main() {
         "issue #819: set_pal_wpo must not use IX/IY or spill to __aun_ram:\n{wpo_asm}"
     );
 }
+
+#[test]
+fn issue823_if_guarded_sequential_volatile_inner_loops() {
+    let src = r#"
+static mut _g_p32_base: u8 = 0u8;
+
+#[space(VramAlu)]
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { io_out(0xF5, 0x00); io_out(0xF1, _g_p32_base); }
+            VramAlu => { io_out(0xF4, _g_p32_base | 0x40); }
+        }
+    }
+    interrupt_controller Pc88Int {
+        disable => asm!("di");
+        enable => asm!("ei");
+    }
+}
+
+#[inline(never)]
+pub fn fill_split(row_init: u16, h: u8, full: u8, trail: u8) {
+    let mut row: u16 = row_init;
+    with bank(VramAlu) {
+        for _r in 0u8..h {
+            let mut p: u16 = row;
+            if full != 0u8 {
+                io_out(0xF4u8, 7u8);
+                for x in 0u8..full {
+                    GVRAM_ALU[p +% (x as u16)] = 0xFFu8;
+                }
+                p = p +% (full as u16);
+            }
+            if trail != 0u8 {
+                io_out(0xF4u8, 0u8);
+                for x in 0u8..trail {
+                    GVRAM_ALU[p +% (x as u16)] = 0xAAu8;
+                }
+            }
+            row = row +% 80u16;
+        }
+    }
+}
+
+pub fn main() {
+    fill_split(82u16, 2u8, 3u8, 2u8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #823");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #823");
+    let fn_asm = out
+        .asm_listing
+        .split("\nfill_split:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    // 1. `+ 0xC000` must be hoisted before the outer row loop (at most once in the function).
+    // 2. Inner loops must walk HL directly (`inc hl\n    djnz`), never `ld l, e\n    ld h, d`.
+    // 3. Only 3 `jr z,` branches (outer `h == 0`, `full == 0`, `trail == 0`) — no redundant
+    //    inner loop zero-trip guards!
+    let c000_count = fn_asm.matches("0xC000").count();
+    let jr_z_count = fn_asm.matches("jr z,").count();
+    assert!(
+        c000_count <= 1
+            && !fn_asm.contains("ld l, e\n    ld h, d")
+            && fn_asm.matches("inc hl\n    djnz").count() >= 2
+            && jr_z_count <= 3,
+        "issue #823: fill_split must hoist +0xC000 once, walk HL in both inner loops, and elide dominated 0-trip guards (0xC000={c000_count}, jr_z={jr_z_count}):\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(
+        &cpu.ram[0xC000 + 82..0xC000 + 87],
+        &[0xFF, 0xFF, 0xFF, 0xAA, 0xAA]
+    );
+    assert_eq!(
+        &cpu.ram[0xC000 + 162..0xC000 + 167],
+        &[0xFF, 0xFF, 0xFF, 0xAA, 0xAA]
+    );
+}
+
+#[test]
+fn issue823_live_pointer_iv_stays_in_hl_across_volatile_loop() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+
+#[inline(never)]
+pub fn fill_split_live_ptr(row_init: u16, h: u8, full: u8, trail: u8) {
+    let mut row: u16 = row_init;
+    for _r in 0u8..h {
+        let mut p: u16 = row;
+        if full != 0u8 {
+            for _x in 0u8..full {
+                GVRAM_ALU[p] = 0xFFu8;
+                p = p +% 1u16;
+            }
+        }
+        GVRAM_ALU[p] = 0x55u8;
+        p = p +% 1u16;
+        if trail != 0u8 {
+            for _x in 0u8..trail {
+                GVRAM_ALU[p] = 0xAAu8;
+                p = p +% 1u16;
+            }
+        }
+        row = row +% 80u16;
+    }
+}
+
+pub fn main() {
+    fill_split_live_ptr(82u16, 2u8, 3u8, 2u8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #823 live ptr");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #823 live ptr");
+    let fn_asm = out
+        .asm_listing
+        .split("\nfill_split_live_ptr:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    let c000_count = fn_asm.matches("0xC000").count();
+    assert!(
+        c000_count <= 1
+            && !fn_asm.contains("push ix")
+            && !fn_asm.contains("push iy")
+            && fn_asm.matches("inc hl\n    djnz").count() >= 2,
+        "issue #823: live-pointer IV loops must hoist +0xC000 once and walk HL without IX/IY or per-iter RAM spill (0xC000={c000_count}):\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(
+        &cpu.ram[0xC000 + 82..0xC000 + 88],
+        &[0xFF, 0xFF, 0xFF, 0x55, 0xAA, 0xAA]
+    );
+    assert_eq!(
+        &cpu.ram[0xC000 + 162..0xC000 + 168],
+        &[0xFF, 0xFF, 0xFF, 0x55, 0xAA, 0xAA]
+    );
+}

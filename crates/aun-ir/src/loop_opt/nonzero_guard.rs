@@ -205,7 +205,16 @@ fn match_zero_cmp_in_bb(
     bb: &BasicBlock,
     cond: ValueId,
 ) -> Option<(SlotId, bool)> {
+    // Seed with function-wide `ConstInt`s so `ConstInt(0)` hoisted to an entry/dominating
+    // block is still recognized when matching `if n != 0` inside a loop body (#823).
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+        }
+    }
     let mut slot_consts: HashMap<SlotId, i64> = HashMap::new();
     let mut cmp_idx = None;
     let mut cmp_info = None;

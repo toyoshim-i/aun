@@ -112,7 +112,11 @@ pub(super) fn keep_djnz_cursor_in_hl(
             let mut store_i: Option<usize> = None;
             let mut body_ok = true;
             for idx in (hdr + 1)..be {
-                if lines[idx].is_barrier() || lines[idx].inline_asm {
+                let is_vol = matches!(
+                    lines[idx].annotations.region,
+                    Some(crate::lir::LirRegion::VolatileBegin | crate::lir::LirRegion::VolatileEnd)
+                );
+                if (lines[idx].is_barrier() && !is_vol) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
                 }

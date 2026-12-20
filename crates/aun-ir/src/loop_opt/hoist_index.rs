@@ -339,7 +339,11 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
 /// ```
 /// Wrapping 16-bit addition is associative, so `(base +% row) +% stride == base +% (row +% stride)`
 /// and `(base +% row) +% k == base +% (row +% k)`. (#817)
-pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) -> bool {
+pub fn bias_global_array_index_slots(
+    func: &mut IrFunction,
+    is_release: bool,
+    allow_offset_index: bool,
+) -> bool {
     if !is_release || func.blocks.is_empty() {
         return false;
     }
@@ -377,34 +381,116 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
         }
     }
 
-    // Collect candidate non-escaped u16 local slots (excluding parameters).
+    // Collect candidate non-escaped u16 local slots (excluding parameters) and group them
+    // into connected components linked by direct copies (`p = row`) or additive transfers
+    // (`p = row +%/ -% step`) so multi-slot chains like `row -> p -> GVRAM_ALU[p +% x]`
+    // hoist `+ base` once before the outer loop (#823).
+    let mut cand_slots: HashSet<SlotId> = HashSet::new();
+    for (slot_idx, local) in func.locals.iter().enumerate() {
+        if slot_idx >= func.param_count
+            && !escaped.get(slot_idx).copied().unwrap_or(true)
+            && local.ty == IrType::Int(IntType::U16)
+        {
+            cand_slots.insert(slot_idx as SlotId);
+        }
+    }
+    let mut val_to_cand_slot: HashMap<ValueId, SlotId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { dst, slot, .. } = inst
+                && cand_slots.contains(slot)
+            {
+                val_to_cand_slot.insert(*dst, *slot);
+            }
+        }
+    }
+    let mut adj: HashMap<SlotId, Vec<SlotId>> = HashMap::new();
+    for &s in &cand_slots {
+        adj.entry(s).or_default();
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let IrInst::StoreLocal {
+                slot: dst_s, val, ..
+            } = inst
+                && cand_slots.contains(dst_s)
+            {
+                let mut link_src: Option<SlotId> = None;
+                if let Some(&src_s) = val_to_cand_slot.get(val) {
+                    link_src = Some(src_s);
+                } else if let Some(&(dbi, dii)) = def_site.get(val)
+                    && dbi == bi
+                    && let IrInst::BinOp {
+                        op: IrBinOp::Add | IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(IntType::U16),
+                        lhs,
+                        rhs,
+                        ..
+                    } = &func.blocks[dbi].insts[dii]
+                {
+                    let ls = val_to_cand_slot.get(lhs).copied();
+                    let rs = val_to_cand_slot.get(rhs).copied();
+                    let is_add = matches!(
+                        func.blocks[dbi].insts[dii],
+                        IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            ..
+                        }
+                    );
+                    if ls.is_some() && rs.is_none() {
+                        link_src = ls;
+                    } else if is_add && ls.is_none() && rs.is_some() {
+                        link_src = rs;
+                    }
+                }
+                if let Some(src_s) = link_src
+                    && src_s != *dst_s
+                {
+                    adj.entry(*dst_s).or_default().push(src_s);
+                    adj.entry(src_s).or_default().push(*dst_s);
+                }
+            }
+        }
+    }
+
+    let mut visited_slots: HashSet<SlotId> = HashSet::new();
+    let mut sorted_cands: Vec<SlotId> = cand_slots.iter().copied().collect();
+    sorted_cands.sort_unstable();
+
     let mut any_changed = false;
     let mut next_val = func.next_val;
     let mut init_rewrites: HashMap<(usize, usize), u32> = HashMap::new();
     let mut index_removals: HashSet<(usize, usize)> = HashSet::new();
     let mut value_remap: HashMap<ValueId, ValueId> = HashMap::new();
 
-    for (slot_idx, local) in func.locals.iter().enumerate() {
-        if slot_idx < func.param_count {
+    for start_slot in sorted_cands {
+        if !visited_slots.insert(start_slot) {
             continue;
         }
-        if escaped.get(slot_idx).copied().unwrap_or(true) {
-            continue;
+        let mut group: HashSet<SlotId> = HashSet::new();
+        let mut stack = vec![start_slot];
+        group.insert(start_slot);
+        while let Some(s) = stack.pop() {
+            if let Some(nbrs) = adj.get(&s) {
+                for &nb in nbrs {
+                    if visited_slots.insert(nb) {
+                        group.insert(nb);
+                        stack.push(nb);
+                    }
+                }
+            }
         }
-        if local.ty != IrType::Int(IntType::U16) {
-            continue;
-        }
-        let slot = slot_idx as SlotId;
 
         let mut load_vals: HashSet<ValueId> = HashSet::new();
         let mut store_sites: Vec<(usize, usize, ValueId)> = Vec::new();
         for (bi, bb) in func.blocks.iter().enumerate() {
             for (ii, inst) in bb.insts.iter().enumerate() {
                 match inst {
-                    IrInst::LoadLocal { dst, slot: s, .. } if *s == slot => {
+                    IrInst::LoadLocal { dst, slot: s, .. } if group.contains(s) => {
                         load_vals.insert(*dst);
                     }
-                    IrInst::StoreLocal { slot: s, val, .. } if *s == slot => {
+                    IrInst::StoreLocal { slot: s, val, .. } if group.contains(s) => {
                         store_sites.push((bi, ii, *val));
                     }
                     _ => {}
@@ -415,16 +501,20 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
             continue;
         }
 
-        // Classify every store to `slot` as either an additive self-update
-        // (`slot = load(slot) +%/ -% step`) or an initialization store.
-        let mut update_binop_vals: HashSet<ValueId> = HashSet::new();
+        // Classify every store to any slot in `group` as an internal copy (`p = row`),
+        // an internal additive update (`p = p +%/ -% step`), or an external init store.
+        let mut copy_store_sites: HashSet<(usize, usize)> = HashSet::new();
         let mut init_stores: Vec<(usize, usize)> = Vec::new();
         let mut store_valid = true;
         for &(bi, ii, val) in &store_sites {
+            if load_vals.contains(&val) {
+                copy_store_sites.insert((bi, ii));
+                continue;
+            }
             if let Some(&(dbi, dii)) = def_site.get(&val)
                 && dbi == bi
                 && let IrInst::BinOp {
-                    dst,
+                    dst: _,
                     op: IrBinOp::Add | IrBinOp::Sub,
                     mode: ArithMode::Wrapping,
                     ty: IrType::Int(IntType::U16),
@@ -448,12 +538,9 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
                     break;
                 }
                 if lhs_is_self || (is_add && rhs_is_self) {
-                    // Only treat as self-update if `dst` is solely stored back into `slot`.
-                    let uses = use_sites.get(dst).map(Vec::as_slice).unwrap_or(&[]);
-                    if uses == [(bi, Some(ii))] {
-                        update_binop_vals.insert(*dst);
-                        continue;
-                    }
+                    // Internal update; the `'loads` loop verifies all uses of `dst` are
+                    // either stores into `group` or unchecked byte `IndexAddr`s on `gid`.
+                    continue;
                 }
             }
             init_stores.push((bi, ii));
@@ -462,8 +549,9 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
             continue;
         }
 
-        // Verify every use of every `LoadLocal(slot)` is either:
-        // 1. An additive self-update in `update_binop_vals`,
+        // Verify every use of every `LoadLocal(s)` (`s in group`) is either:
+        // 0. An internal copy `StoreLocal { slot in group, val: lv }`,
+        // 1. An internal additive update in `update_binop_vals`,
         // 2. Direct `IndexAddr { base: AddrGlobal(gid), index: v, elem_size: 1, len: 0 }`, or
         // 3. `off = v +%/ -% k` whose only uses are `IndexAddr { base: AddrGlobal(gid), index: off, elem_size: 1, len: 0 }`.
         let mut target_global: Option<u32> = None;
@@ -479,13 +567,15 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
                     all_uses_ok = false;
                     break 'loads;
                 };
+                if copy_store_sites.contains(&(ubi, uii)) {
+                    continue;
+                }
                 match &func.blocks[ubi].insts[uii] {
                     IrInst::IndexAddr {
                         dst,
                         base,
                         index,
                         elem_size: 1,
-                        len: 0,
                         ..
                     } if *index == lv => {
                         let Some(&gid) = addr_globals.get(base) else {
@@ -510,9 +600,6 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
                         rhs,
                         ..
                     } if matches!(op, IrBinOp::Add | IrBinOp::Sub) => {
-                        if update_binop_vals.contains(dst) {
-                            continue;
-                        }
                         let lhs_is_self = load_vals.contains(lhs);
                         let rhs_is_self = load_vals.contains(rhs);
                         if lhs_is_self && rhs_is_self {
@@ -523,7 +610,9 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
                             all_uses_ok = false;
                             break 'loads;
                         }
-                        // Every use of `dst` must be an unchecked byte `IndexAddr` on the same global.
+                        // Every use of `dst` must be either a store back into `group` or
+                        // (when `allow_offset_index` is true) an unchecked byte `IndexAddr`
+                        // on the same global (#823).
                         let off_uses = use_sites.get(dst).map(Vec::as_slice).unwrap_or(&[]);
                         if off_uses.is_empty() {
                             continue;
@@ -533,28 +622,33 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
                                 all_uses_ok = false;
                                 break 'loads;
                             };
-                            if let IrInst::IndexAddr {
-                                dst: idst,
-                                base,
-                                index,
-                                elem_size: 1,
-                                len: 0,
-                                ..
-                            } = &func.blocks[obi].insts[oii]
-                                && *index == *dst
-                                && let Some(&gid) = addr_globals.get(base)
-                            {
-                                if let Some(prev) = target_global
-                                    && prev != gid
-                                {
+                            match &func.blocks[obi].insts[oii] {
+                                IrInst::StoreLocal { slot, val, .. }
+                                    if group.contains(slot) && *val == *dst => {}
+                                IrInst::IndexAddr {
+                                    dst: idst,
+                                    base,
+                                    index,
+                                    elem_size: 1,
+                                    ..
+                                } if allow_offset_index && *index == *dst => {
+                                    let Some(&gid) = addr_globals.get(base) else {
+                                        all_uses_ok = false;
+                                        break 'loads;
+                                    };
+                                    if let Some(prev) = target_global
+                                        && prev != gid
+                                    {
+                                        all_uses_ok = false;
+                                        break 'loads;
+                                    }
+                                    target_global = Some(gid);
+                                    index_sites.push((obi, oii, *idst, *dst));
+                                }
+                                _ => {
                                     all_uses_ok = false;
                                     break 'loads;
                                 }
-                                target_global = Some(gid);
-                                index_sites.push((obi, oii, *idst, *dst));
-                            } else {
-                                all_uses_ok = false;
-                                break 'loads;
                             }
                         }
                     }
@@ -570,6 +664,36 @@ pub fn bias_global_array_index_slots(func: &mut IrFunction, is_release: bool) ->
             continue;
         };
         if !all_uses_ok || index_sites.is_empty() {
+            continue;
+        }
+        // Skip groups whose indexed addresses feed `LoadPtr` (directly or via an OSR
+        // pointer slot) so `lower_volatile_copies` / `nested_ldir` (`VRAM[dst] = VRAM[src]`)
+        // still see the `IndexAddr(AddrGlobal, ...)` pattern they match (#823).
+        let mut ptr_slots_reading_load: HashSet<SlotId> = HashSet::new();
+        for bb in &func.blocks {
+            let mut slot_loads: HashMap<ValueId, SlotId> = HashMap::new();
+            for inst in &bb.insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                    slot_loads.insert(*dst, *slot);
+                } else if let IrInst::LoadPtr { addr, .. } = inst
+                    && let Some(&s) = slot_loads.get(addr)
+                {
+                    ptr_slots_reading_load.insert(s);
+                }
+            }
+        }
+        let any_feeds_load = index_sites.iter().any(|&(_, _, idst, _)| {
+            use_sites.get(&idst).is_some_and(|uses| {
+                uses.iter().any(|&(ubi, uii_opt)| {
+                    uii_opt.is_some_and(|uii| match &func.blocks[ubi].insts[uii] {
+                        IrInst::LoadPtr { .. } => true,
+                        IrInst::StoreLocal { slot, .. } => ptr_slots_reading_load.contains(slot),
+                        _ => false,
+                    })
+                })
+            })
+        });
+        if any_feeds_load {
             continue;
         }
 
