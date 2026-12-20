@@ -934,7 +934,8 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 | IrInst::BankEnter { .. }
                 | IrInst::BankExit { .. }
                 | IrInst::CriticalEnter
-                | IrInst::CriticalExit => {
+                | IrInst::CriticalExit
+                | IrInst::DelayCycles { .. } => {
                     exact_state.clear();
                     pending_base.clear();
                     pending_field.clear();

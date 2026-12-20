@@ -1373,3 +1373,62 @@ pub fn main() -> u8 {
     let expected = calc(0).wrapping_add(calc(1)).wrapping_add(calc(7));
     assert_eq!(cpu.a, expected);
 }
+
+#[test]
+fn issue829_delay_cycles_emits_protected_nop_and_djnz_waits() {
+    let src = r#"
+volatile static mut REG_ADDR: u8 @ 0xC000;
+volatile static mut REG_DATA: u8 @ 0xC001;
+
+#[inline(never)]
+pub fn opn_write(reg: u8, val: u8) -> u8 {
+    REG_ADDR = reg;
+    delay_cycles(17u16);
+    REG_DATA = val;
+    delay_cycles(80u16);
+    reg +% val
+}
+
+pub fn main() -> u8 {
+    opn_write(0x28u8, 0x05u8)
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #829 delay_cycles");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #829 delay_cycles");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nopn_write:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing opn_write:\n{}", out.asm_listing))
+        .split("\n\n")
+        .next()
+        .unwrap();
+    // 17 T-states -> 5 NOPs (20 T-states); 80 T-states -> push bc; ld b, 5; djnz .; pop bc (88 T-states).
+    assert_eq!(
+        fn_asm.matches("\n    nop").count(),
+        5,
+        "expected 5 NOPs for delay_cycles(17):\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("djnz "),
+        "expected compact djnz loop for delay_cycles(80):\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(cpu.a, 0x2Du8);
+}

@@ -1495,6 +1495,40 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
             }
+            IrInst::DelayCycles { cycles } => {
+                // Emit the shortest cycle-accurate Z80 wait sequence >= `cycles` T-states (#829),
+                // wrapped in `AsmBegin`/`AsmEnd` so peephole passes never strip or fold the wait.
+                let mut rem = *cycles;
+                if rem > 0 {
+                    self.asm
+                        .emit_region(crate::lir::LirRegion::AsmBegin)
+                        .unwrap();
+                    // For >= 36 T-states, a `push bc; ld b, k; djnz .; pop bc` loop costs
+                    // 11 + 7 + (13*k - 5) + 10 = 13*k + 23 T-states in 7 bytes without clobbering
+                    // any registers (max k = 255 -> 3338 T-states per loop).
+                    while rem >= 36 {
+                        let k = ((rem - 23).div_ceil(13)).min(255) as u8;
+                        let covered = 13u32 * u32::from(k) + 23;
+                        let lbl = self.fresh_label("delay");
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(lbl.clone()))
+                            .unwrap();
+                        emit_inst!(self.asm, Djnz, b::symbol(lbl)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        rem = rem.saturating_sub(covered);
+                    }
+                    // Remaining 1..=35 T-states: emit `ceil(rem / 4)` NOPs (4 T-states, 1 byte each).
+                    let nops = rem.div_ceil(4);
+                    for _ in 0..nops {
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Inst(crate::lir::LirInst::Nop))
+                            .unwrap();
+                    }
+                    self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
+                }
+            }
             IrInst::QueuePush {
                 dst,
                 queue_addr,

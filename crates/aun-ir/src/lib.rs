@@ -1752,6 +1752,10 @@ pub enum IrInst {
     CriticalEnter,
     /// Exits a `critical { ... }` section by re-enabling interrupts (`ei`).
     CriticalExit,
+    /// Hardware timing delay of at least `cycles` target CPU cycles (preserved through DCE/peephole, #829).
+    DelayCycles {
+        cycles: u32,
+    },
     /// Lock-free SPSC ring buffer push: returns `true` if enqueued, `false` if full.
     QueuePush {
         dst: ValueId,

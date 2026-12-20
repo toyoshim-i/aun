@@ -394,6 +394,7 @@ pub fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
+            | IrInst::DelayCycles { .. }
             | IrInst::InlineAsm { .. }
             | IrInst::PortIn { .. }
             | IrInst::PortOut { .. }

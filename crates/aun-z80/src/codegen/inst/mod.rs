@@ -207,6 +207,7 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
+            | IrInst::DelayCycles { .. }
             | IrInst::InlineAsm { .. } => {
                 self.shift_cse.clear();
                 self.index_cse.clear();
@@ -263,6 +264,7 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
+            | IrInst::DelayCycles { .. }
             | IrInst::QueuePush { .. }
             | IrInst::QueuePop { .. }
             | IrInst::QueueIsEmpty { .. }

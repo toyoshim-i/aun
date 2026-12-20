@@ -1179,7 +1179,8 @@ impl Interpreter {
                     | IrInst::BankEnter { .. }
                     | IrInst::BankExit { .. }
                     | IrInst::CriticalEnter
-                    | IrInst::CriticalExit => {}
+                    | IrInst::CriticalExit
+                    | IrInst::DelayCycles { .. } => {}
                     IrInst::QueuePush {
                         dst,
                         queue_addr,

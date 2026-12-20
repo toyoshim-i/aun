@@ -466,6 +466,40 @@ impl<'a> FnLowerer<'a> {
                         });
                         return Some((dst, IrType::Bool));
                     }
+                    if name == "delay_cycles" {
+                        if args.len() != 1 {
+                            self.checker.error(
+                                "`delay_cycles` expects 1 compile-time constant argument (cycles)",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        match self
+                            .checker
+                            .eval_const_expr(&args[0], &IrType::Int(IntType::U32))
+                        {
+                            Some(n) if (0..=65535).contains(&n) => {
+                                self.emit(IrInst::DelayCycles { cycles: n as u32 });
+                                return Some((0, IrType::Unit));
+                            }
+                            Some(n) => {
+                                self.checker.error(
+                                    format!(
+                                        "`delay_cycles({n})` cycle count must be in `0..=65535`"
+                                    ),
+                                    args[0].span,
+                                );
+                                return None;
+                            }
+                            None => {
+                                self.checker.error(
+                                    "`delay_cycles` requires a compile-time constant integer argument",
+                                    args[0].span,
+                                );
+                                return None;
+                            }
+                        }
+                    }
                     if matches!(
                         name.as_str(),
                         "mem_read_u8"
