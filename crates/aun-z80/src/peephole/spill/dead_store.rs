@@ -1091,17 +1091,24 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
 ) -> (LineBuffer, bool) {
     let (mut cur, mut any_changed) =
         coalesce_forward_store_copies_once(lines, fn_private_ranges, fn_sb_ranges);
-    if !any_changed {
-        return (cur, false);
-    }
     for _ in 0..7 {
+        if !any_changed {
+            break;
+        }
         let (next, changed) =
             coalesce_forward_store_copies_once(&cur, fn_private_ranges, fn_sb_ranges);
         cur = next;
         if !changed {
             break;
         }
-        any_changed = true;
+    }
+    if !fn_private_ranges.is_empty() {
+        let (next, changed) =
+            coalesce_cross_bb_private_slot_copies(&cur, fn_private_ranges, fn_sb_ranges);
+        if changed {
+            cur = next;
+            any_changed = true;
+        }
     }
     (cur, any_changed)
 }
@@ -1390,6 +1397,623 @@ fn coalesce_forward_store_copies_once(
     }
 
     (out, changed)
+}
+
+/// Coalesces single-def, single-use private scratch slots into destination local slots
+/// (such as struct-literal fields) across basic blocks (#818):
+/// ```asm
+///     ld (S1), r1       ; sole write to non-address-taken private slot S1
+///     ...               ; branches/straight-line ops not touching or aliasing S2
+///     ld r2, (S1)       ; sole read of S1
+///     ld (S2), r2       ; copy into private local slot S2 (e.g. local struct field)
+/// ```
+/// Rewrites `ld (S1), r1` directly to `ld (S2), r1` and removes the redundant copy.
+fn coalesce_cross_bb_private_slot_copies(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let label_pos = build_label_positions(&kinds);
+    let label_pos_ref: HashMap<&str, usize> =
+        label_pos.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
+
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
+    let mut any_changed = false;
+
+    for (start, end, range_opt) in fn_spans {
+        let Some(priv_ranges) = range_opt.filter(|r| !r.is_empty()) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let (sb_lo, sb_hi) = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied().unwrap_or((0, 0)),
+            _ => (0, 0),
+        };
+        let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, priv_ranges)
+        else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+
+        let mut guarded = vec![false; end - start];
+        let mut in_guard = false;
+        for idx in start..end {
+            let t = lines[idx].annotations.region;
+            if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+                in_guard = true;
+            } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
+                in_guard = false;
+            }
+            guarded[idx - start] = in_guard;
+        }
+
+        // Map each line index in `start..end` to its basic block id.
+        let mut line_to_blk = vec![usize::MAX; end - start];
+        for (bid, &(bs, be)) in cfg.blk_ranges.iter().enumerate() {
+            for idx in bs..be {
+                line_to_blk[idx - start] = bid;
+            }
+        }
+
+        // Track per-BB HL-indirect private byte store chains (`ld hl, <priv>; ld (hl), x; inc hl; ...`)
+        // whose HL value never escapes beyond the local store chain.
+        let mut known_hl_store: HashMap<usize, MemAddr> = HashMap::new();
+        let mut known_hl_setup: HashSet<usize> = HashSet::new();
+        let hl_mask = crate::lir::RegSet::r16(crate::lir::Reg16::HL);
+        for &(bs, be) in &cfg.blk_ranges {
+            let mut cur_hl: Option<(usize, MemAddr)> = None;
+            let mut chain_escaped = false;
+            for (idx, kind) in kinds.iter().enumerate().take(be).skip(bs) {
+                let RuleKind::Inst {
+                    mnemonic,
+                    ops,
+                    inst,
+                } = kind
+                else {
+                    continue;
+                };
+                if mnemonic == "ld" && ops.len() == 2 && ops[0].trim().eq_ignore_ascii_case("hl") {
+                    // Previous HL chain is overwritten cleanly without escaping!
+                    if let Some((setup_idx, _)) = cur_hl.take()
+                        && !chain_escaped
+                    {
+                        known_hl_setup.insert(setup_idx);
+                    }
+                    chain_escaped = false;
+                    let priv_addr = if uchiguri_base.is_none() {
+                        immediate_value(&ops[1])
+                            .filter(|&imm| in_ranges(imm, priv_ranges))
+                            .map(MemAddr::Fixed)
+                    } else {
+                        uchiguri_base.and_then(|base| {
+                            uchiguri_immediate(&ops[1])
+                                .filter(|&off| in_ranges(base.wrapping_add(off), priv_ranges))
+                                .map(MemAddr::Uchiguri)
+                        })
+                    };
+                    if let Some(addr) = priv_addr {
+                        cur_hl = Some((idx, addr));
+                    }
+                    continue;
+                }
+                if let Some((setup_idx, addr)) = cur_hl {
+                    if mnemonic == "ld"
+                        && ops.len() == 2
+                        && ops[0].trim().eq_ignore_ascii_case("(hl)")
+                    {
+                        known_hl_store.insert(idx, addr);
+                        continue;
+                    }
+                    if mnemonic == "inc"
+                        && ops.len() == 1
+                        && ops[0].trim().eq_ignore_ascii_case("hl")
+                    {
+                        cur_hl = Some((setup_idx, addr.add(1)));
+                        continue;
+                    }
+                    let eff = inst.effects();
+                    let overwrites_hl =
+                        eff.writes.contains(hl_mask) && !eff.reads.intersects(hl_mask);
+                    if overwrites_hl {
+                        if !chain_escaped {
+                            known_hl_setup.insert(setup_idx);
+                        }
+                        cur_hl = None;
+                        chain_escaped = false;
+                    } else if eff.reads.intersects(hl_mask) || eff.writes.intersects(hl_mask) {
+                        chain_escaped = true;
+                        cur_hl = None;
+                    }
+                }
+            }
+            if let Some((setup_idx, _)) = cur_hl
+                && !chain_escaped
+                && reg_hl_dead_after(&kinds, &label_pos, be)
+            {
+                known_hl_setup.insert(setup_idx);
+            }
+        }
+
+        // Check whether every `ld rr, &priv` in the function is either a local HL store chain
+        // or immediately passed to a direct `call`/`jp` (the standard `ext_draw(&op)` pattern).
+        let mut priv_addr_imm_sites: HashSet<usize> = HashSet::new();
+        let mut priv_addr_escapes_to_reg = false;
+        for idx in start..end {
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                && mnemonic == "ld"
+                && ops.len() == 2
+            {
+                let takes_priv = if uchiguri_base.is_none() {
+                    immediate_value(&ops[1]).is_some_and(|imm| in_ranges(imm, priv_ranges))
+                } else {
+                    uchiguri_immediate(&ops[1]).is_some()
+                };
+                if takes_priv && !known_hl_setup.contains(&idx) {
+                    priv_addr_imm_sites.insert(idx);
+                    let dst_r = ops[0].trim().to_ascii_lowercase();
+                    let next_is_direct_call_or_jp =
+                        next_non_comment(&kinds, idx + 1).is_some_and(|ni| {
+                            ni < end
+                                && matches!(
+                                    &kinds[ni],
+                                    RuleKind::Inst { mnemonic: nm, ops: nops, .. }
+                                        if matches!(nm.as_str(), "call" | "jp")
+                                            && nops.len() == 1
+                                            && !nops[0].trim().starts_with('(')
+                                )
+                        });
+                    if !(matches!(dst_r.as_str(), "hl" | "de" | "bc") && next_is_direct_call_or_jp)
+                    {
+                        priv_addr_escapes_to_reg = true;
+                    }
+                }
+            }
+        }
+
+        // Record all direct writes and reads per private byte address.
+        let mut byte_writes: HashMap<MemAddr, Vec<(usize, MemAddr, u16, String)>> = HashMap::new();
+        let mut byte_reads: HashMap<MemAddr, Vec<(usize, MemAddr, u16, String)>> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let RuleKind::Inst { mnemonic, ops, .. } = kind else {
+                continue;
+            };
+            if mnemonic != "ld" || ops.len() != 2 {
+                continue;
+            }
+            if let Some(addr) = memory_address(&ops[0]) {
+                let r = ops[1].trim().to_ascii_lowercase();
+                let sz = match r.as_str() {
+                    "a" => 1u16,
+                    "hl" | "de" | "bc" | "ix" | "iy" | "sp" => 2u16,
+                    _ => 0u16,
+                };
+                if sz > 0 && in_private_ranges(addr, uchiguri_base, priv_ranges) {
+                    for off in 0..sz {
+                        byte_writes.entry(addr.add(off)).or_default().push((
+                            idx,
+                            addr,
+                            sz,
+                            r.clone(),
+                        ));
+                    }
+                }
+            } else if let Some(addr) = memory_address(&ops[1]) {
+                let r = ops[0].trim().to_ascii_lowercase();
+                let sz = match r.as_str() {
+                    "a" => 1u16,
+                    "hl" | "de" | "bc" | "ix" | "iy" | "sp" => 2u16,
+                    _ => 0u16,
+                };
+                if sz > 0 && in_private_ranges(addr, uchiguri_base, priv_ranges) {
+                    for off in 0..sz {
+                        byte_reads.entry(addr.add(off)).or_default().push((
+                            idx,
+                            addr,
+                            sz,
+                            r.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut replace: HashMap<usize, Option<LirLine>> = HashMap::new();
+        let mut touched: HashSet<usize> = HashSet::new();
+        let mut claimed_s2_bytes: HashSet<MemAddr> = HashSet::new();
+
+        for load_idx in start..end {
+            if guarded[load_idx - start] || touched.contains(&load_idx) {
+                continue;
+            }
+            let RuleKind::Inst { mnemonic, ops, .. } = &kinds[load_idx] else {
+                continue;
+            };
+            if mnemonic != "ld" || ops.len() != 2 {
+                continue;
+            }
+            let r2 = ops[0].trim().to_ascii_lowercase();
+            let sz: u16 = match r2.as_str() {
+                "a" => 1,
+                "hl" | "de" | "bc" => 2,
+                _ => continue,
+            };
+            let Some(s1) = memory_address(&ops[1]) else {
+                continue;
+            };
+            // S1 must be strictly in `safe_ranges` (private, never address-taken).
+            let s1_safe =
+                (0..sz).all(|off| in_private_ranges(s1.add(off), uchiguri_base, &cfg.safe_ranges));
+            if !s1_safe {
+                continue;
+            }
+            // Immediately followed in the same basic block by either:
+            // (a) `ld (S2), r2`, or
+            // (b) for `r2 == "a"`: `ld hl, S2; ld (hl), a` (HL-indirect store setup).
+            let Some(next1) = next_non_comment(&kinds, load_idx + 1) else {
+                continue;
+            };
+            if next1 >= end
+                || guarded[next1 - start]
+                || touched.contains(&next1)
+                || line_to_blk[next1 - start] != line_to_blk[load_idx - start]
+            {
+                continue;
+            }
+            let (copy_idx, s2, s2_sym) = match &kinds[next1] {
+                RuleKind::Inst {
+                    mnemonic: cm,
+                    ops: cops,
+                    inst: LirInst::StMem8 { addr: sym, .. } | LirInst::St16Mem { addr: sym, .. },
+                } if cm == "ld"
+                    && cops.len() == 2
+                    && cops[1].trim().eq_ignore_ascii_case(&r2)
+                    && memory_address(&cops[0]).is_some() =>
+                {
+                    (next1, memory_address(&cops[0]).unwrap(), sym.clone())
+                }
+                RuleKind::Inst {
+                    mnemonic: cm,
+                    ops: cops,
+                    inst: LirInst::Ld16Imm { val: sym, .. },
+                } if r2 == "a"
+                    && cm == "ld"
+                    && cops.len() == 2
+                    && cops[0].trim().eq_ignore_ascii_case("hl") =>
+                {
+                    let Some(next2) = next_non_comment(&kinds, next1 + 1) else {
+                        continue;
+                    };
+                    if next2 >= end
+                        || guarded[next2 - start]
+                        || touched.contains(&next2)
+                        || line_to_blk[next2 - start] != line_to_blk[load_idx - start]
+                    {
+                        continue;
+                    }
+                    let is_hl_store_a = matches!(
+                        &kinds[next2],
+                        RuleKind::Inst { mnemonic: m2, ops: o2, .. }
+                            if m2 == "ld"
+                                && o2.len() == 2
+                                && o2[0].trim().eq_ignore_ascii_case("(hl)")
+                                && o2[1].trim().eq_ignore_ascii_case("a")
+                    );
+                    let Some(&addr) = known_hl_store.get(&next2) else {
+                        continue;
+                    };
+                    if !is_hl_store_a {
+                        continue;
+                    }
+                    (next2, addr, sym.clone())
+                }
+                _ => continue,
+            };
+            if s2 == s1 || mem_ranges_overlap(s1, sz, s2, sz) {
+                continue;
+            }
+            let s2_in_priv =
+                (0..sz).all(|off| in_private_ranges(s2.add(off), uchiguri_base, priv_ranges));
+            // Allow S2 in private RAM OR in `__aun_ram` (e.g. an escaped local struct literal
+            // whose `&op` is passed to a call after initialization). When `!s2_in_priv`, we
+            // additionally require that every path from `store_idx` reaches `load_idx`.
+            let s2_is_uchiguri = matches!(s2, MemAddr::Uchiguri(_));
+            if (!s2_in_priv && !s2_is_uchiguri)
+                || (0..sz).any(|off| claimed_s2_bytes.contains(&s2.add(off)))
+            {
+                continue;
+            }
+
+            // Verify S1..S1+sz has `load_idx` as its sole read and exactly one matching-width
+            // direct write `store_idx` across the entire function, and no RMW touches.
+            let sole_read = (0..sz).all(|off| {
+                byte_reads.get(&s1.add(off)).is_some_and(|v| {
+                    v.len() == 1 && v[0].0 == load_idx && v[0].1 == s1 && v[0].2 == sz
+                })
+            });
+            if !sole_read {
+                continue;
+            }
+            let Some(w0) = byte_writes.get(&s1).filter(|v| v.len() == 1).map(|v| &v[0]) else {
+                continue;
+            };
+            let (store_idx, w_addr, w_sz, ref r1) = *w0;
+            if w_addr != s1
+                || w_sz != sz
+                || guarded[store_idx - start]
+                || touched.contains(&store_idx)
+            {
+                continue;
+            }
+            let sole_write = (0..sz).all(|off| {
+                byte_writes
+                    .get(&s1.add(off))
+                    .is_some_and(|v| v.len() == 1 && v[0].0 == store_idx)
+            });
+            if !sole_write {
+                continue;
+            }
+            if cfg
+                .hl_rmw_insts
+                .values()
+                .any(|&a| mem_ranges_overlap(a, 1, s1, sz))
+            {
+                continue;
+            }
+
+            // Walk all CFG paths starting right after `store_idx` (stopping at `load_idx`)
+            // and verify S2 is never touched, aliased, or clobbered before `load_idx`, and
+            // `store_idx` is not re-entered before reaching `load_idx`.
+            let store_bb = line_to_blk[store_idx - start];
+            let copy_bb = line_to_blk[load_idx - start];
+            if store_bb == usize::MAX || copy_bb == usize::MAX {
+                continue;
+            }
+            // Never move a store to a single-block (`fn_sb_ranges`) scratch slot into an
+            // earlier basic block — `eliminate_dead_bb_scratch_stores` treats SB slots as
+            // dead across every basic block boundary.
+            if store_bb != copy_bb && addr_in_sb(s2, uchiguri_base, sz, sb_lo, sb_hi) {
+                continue;
+            }
+            let s2_safe =
+                (0..sz).all(|off| in_private_ranges(s2.add(off), uchiguri_base, &cfg.safe_ranges));
+
+            let inst_ok = |k: usize| -> bool {
+                if guarded[k - start] {
+                    return false;
+                }
+                if inst_touches_mem_range_sz(&kinds[k], s2, sz) {
+                    return false;
+                }
+                if cfg
+                    .hl_rmw_insts
+                    .get(&k)
+                    .is_some_and(|&a| mem_ranges_overlap(a, 1, s2, sz))
+                {
+                    return false;
+                }
+                if let RuleKind::Inst {
+                    mnemonic: km,
+                    ops: kops,
+                    inst,
+                } = &kinds[k]
+                {
+                    if matches!(
+                        km.as_str(),
+                        "call" | "rst" | "halt" | "in" | "out" | "reti" | "retn"
+                    ) {
+                        return false;
+                    }
+                    if km == "jp" && kops.len() == 1 && kops[0].trim().starts_with('(') {
+                        return false;
+                    }
+                    if !s2_safe {
+                        if priv_addr_imm_sites.contains(&k) {
+                            return false;
+                        }
+                        if let Some(&hl_addr) = known_hl_store.get(&k) {
+                            if mem_ranges_overlap(hl_addr, 1, s2, sz) {
+                                return false;
+                            }
+                            return true;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown {
+                            return false;
+                        }
+                        let has_indirect_write = eff.memory.iter().flatten().any(|m| {
+                            matches!(
+                                m.kind,
+                                crate::lir::MemoryKind::Write | crate::lir::MemoryKind::ReadWrite
+                            ) && !matches!(m.address, crate::lir::MemoryAddress::Fixed(_))
+                        });
+                        if has_indirect_write {
+                            return false;
+                        }
+                        if !s2_in_priv || priv_addr_escapes_to_reg {
+                            let has_indirect_read = eff.memory.iter().flatten().any(|m| {
+                                matches!(
+                                    m.kind,
+                                    crate::lir::MemoryKind::Read
+                                        | crate::lir::MemoryKind::ReadWrite
+                                ) && !matches!(m.address, crate::lir::MemoryAddress::Fixed(_))
+                            });
+                            if has_indirect_read {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+
+            let mut path_ok = true;
+            let mut reached_copy = false;
+            if store_bb == copy_bb {
+                if store_idx >= load_idx {
+                    continue;
+                }
+                for k in (store_idx + 1)..load_idx {
+                    if !inst_ok(k) {
+                        path_ok = false;
+                        break;
+                    }
+                }
+                reached_copy = true;
+            } else {
+                // Check remainder of `store_bb` after `store_idx`.
+                for k in (store_idx + 1)..cfg.eff_ends[store_bb] {
+                    if !inst_ok(k) {
+                        path_ok = false;
+                        break;
+                    }
+                }
+                if path_ok {
+                    if !s2_in_priv && cfg.succs[store_bb].is_empty() {
+                        path_ok = false;
+                    }
+                    let mut worklist: Vec<usize> = cfg.succs[store_bb].clone();
+                    let mut visited: HashSet<usize> = HashSet::new();
+                    while path_ok && let Some(bid) = worklist.pop() {
+                        if bid == store_bb {
+                            // Can loop back to `store_idx` before hitting `load_idx`.
+                            path_ok = false;
+                            break;
+                        }
+                        if !visited.insert(bid) {
+                            continue;
+                        }
+                        let (bs, _) = cfg.blk_ranges[bid];
+                        if bid == copy_bb {
+                            reached_copy = true;
+                            for k in bs..load_idx {
+                                if !inst_ok(k) {
+                                    path_ok = false;
+                                    break;
+                                }
+                            }
+                            if !path_ok {
+                                break;
+                            }
+                            // Stop walking past `load_idx`.
+                            continue;
+                        }
+                        for k in bs..cfg.eff_ends[bid] {
+                            if !inst_ok(k) {
+                                path_ok = false;
+                                break;
+                            }
+                        }
+                        if !path_ok {
+                            break;
+                        }
+                        if !s2_in_priv && cfg.succs[bid].is_empty() {
+                            // Non-private (escaped local) S2 must not be written speculatively
+                            // on a path that exits without reaching `copy_idx`.
+                            path_ok = false;
+                            break;
+                        }
+                        for &s in &cfg.succs[bid] {
+                            worklist.push(s);
+                        }
+                    }
+                }
+            }
+            if !path_ok || !reached_copy {
+                continue;
+            }
+
+            let reg_dead = match r2.as_str() {
+                "a" => reg_a_dead_after(&kinds, &label_pos, copy_idx + 1),
+                "hl" => reg_hl_dead_after(&kinds, &label_pos, copy_idx + 1),
+                "de" => super::super::loop_hl::is_regpair_dead_from(
+                    lines,
+                    &kinds,
+                    &label_pos_ref,
+                    end,
+                    &[copy_idx + 1],
+                    crate::lir::Reg16::DE,
+                ),
+                "bc" => super::super::loop_hl::is_regpair_dead_from(
+                    lines,
+                    &kinds,
+                    &label_pos_ref,
+                    end,
+                    &[copy_idx + 1],
+                    crate::lir::Reg16::BC,
+                ),
+                _ => false,
+            };
+
+            touched.insert(store_idx);
+            touched.insert(load_idx);
+            touched.insert(copy_idx);
+            for off in 0..sz {
+                claimed_s2_bytes.insert(s2.add(off));
+            }
+            let new_store = match r1.as_str() {
+                "a" => LirInst::StMem8 {
+                    addr: s2_sym.clone(),
+                    src: crate::lir::Reg8::A,
+                },
+                "hl" => LirInst::St16Mem {
+                    addr: s2_sym.clone(),
+                    src: crate::lir::Reg16::HL,
+                },
+                "de" => LirInst::St16Mem {
+                    addr: s2_sym.clone(),
+                    src: crate::lir::Reg16::DE,
+                },
+                "bc" => LirInst::St16Mem {
+                    addr: s2_sym.clone(),
+                    src: crate::lir::Reg16::BC,
+                },
+                _ => continue,
+            };
+            replace.insert(store_idx, Some(LirLine::from(new_store)));
+            if reg_dead {
+                replace.insert(load_idx, None);
+                replace.insert(copy_idx, None);
+            } else {
+                let new_load = match r2.as_str() {
+                    "a" => LirInst::LdMem8 {
+                        dst: crate::lir::Reg8::A,
+                        addr: s2_sym,
+                    },
+                    "hl" => LirInst::Ld16Mem {
+                        dst: crate::lir::Reg16::HL,
+                        addr: s2_sym,
+                    },
+                    "de" => LirInst::Ld16Mem {
+                        dst: crate::lir::Reg16::DE,
+                        addr: s2_sym,
+                    },
+                    "bc" => LirInst::Ld16Mem {
+                        dst: crate::lir::Reg16::BC,
+                        addr: s2_sym,
+                    },
+                    _ => continue,
+                };
+                replace.insert(load_idx, Some(LirLine::from(new_load)));
+                replace.insert(copy_idx, None);
+            }
+            any_changed = true;
+        }
+
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
+            if let Some(repl) = replace.remove(&idx) {
+                if let Some(line) = repl {
+                    out.push(line);
+                }
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    (out, any_changed)
 }
 
 /// Re-reads an index-relative word instead of spilling it:

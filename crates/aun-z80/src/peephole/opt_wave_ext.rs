@@ -284,6 +284,55 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                     FlagSet::ALL,
                 )
             {
+                // Tier 3a-self: `push af; <M_prefix>; ld r_tmp, a; pop af; <comm_alu> r_tmp`
+                // -> `ld r_tmp, a; <M_prefix>; <comm_alu> r_tmp` when `M_prefix` does not touch
+                // `r_tmp` and `r_tmp` is dead after `alu_idx`. Reuses `r_tmp` itself so no extra
+                // free register is required (and `BC` preservation is unaffected).
+                let last_m_idx = ((push_idx + 1)..pop_idx)
+                    .rev()
+                    .find(|&k| matches!(kinds[k], RuleKind::Inst { .. }));
+                let next_after_pop = next_inst_idx(lines, &kinds, pop_idx + 1, fn_e);
+                if let (Some(lm), Some(alu_idx)) = (last_m_idx, next_after_pop)
+                    && let Some(&LirInst::Ld8 {
+                        dst: r_tmp,
+                        src: Op8::Reg(Reg8::A),
+                    }) = inst_of(&lines[lm])
+                    && is_gpr8(r_tmp)
+                    && let Some(&LirInst::Alu8 {
+                        op,
+                        src: Op8::Reg(alu_r),
+                    }) = inst_of(&lines[alu_idx])
+                    && alu_r == r_tmp
+                    && is_commutative_alu8(op)
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        alu_idx + 1,
+                        RegSet::r8(r_tmp),
+                        FlagSet::NONE,
+                    )
+                    && summarize_straight_line_slice(lines, &kinds, push_idx + 1, lm).is_some_and(
+                        |pre| !(pre.upward_reads | pre.writes).intersects(RegSet::r8(r_tmp)),
+                    )
+                {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: r_tmp,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    for line in &lines[(push_idx + 1)..lm] {
+                        out.push(line.clone());
+                    }
+                    out.push(LirLine::from(LirInst::Alu8 {
+                        op,
+                        src: Op8::Reg(r_tmp),
+                    }));
+                    changed = true;
+                    i = alu_idx + 1;
+                    continue;
+                }
+
                 let m_touched = m_sum.upward_reads | m_sum.writes;
                 let candidates = [Reg8::D, Reg8::H, Reg8::L, Reg8::B, Reg8::C, Reg8::E];
                 let free_reg = candidates.into_iter().find(|&r| {

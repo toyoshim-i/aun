@@ -113,7 +113,10 @@ impl<'a> EmitCtx<'a> {
                 | IrInst::AddrFn { .. }
                 | IrInst::FieldAddr { .. }
                 | IrInst::IndexAddr { .. }
-                | IrInst::LoadPtr { .. }
+                | IrInst::LoadPtr {
+                    volatile: false,
+                    ..
+                }
                 | IrInst::StorePtr { .. }
                 | IrInst::Cast { .. }
                 | IrInst::Assert { .. }

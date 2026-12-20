@@ -680,7 +680,7 @@ fn optimize_chunk_intra(
             no_bc_fns,
             remat_info.map(|ri| &ri.rom_const_syms),
         );
-        let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
+        let (next1c, changed1c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
             (next1b, false)
         } else {
             coalesce_forward_store_copies(&next1b, fn_private_ranges, fn_sb_ranges)

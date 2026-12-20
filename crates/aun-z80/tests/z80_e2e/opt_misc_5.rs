@@ -264,3 +264,134 @@ pub fn main() {
         assert_eq!(cpu.ram[base + 2], 0x00, "row {r} col 2");
     }
 }
+
+#[test]
+fn issue818_coalesce_single_use_spills_into_struct_literal_slots() {
+    let src = r#"
+pub struct Op {
+    col: u8,
+    y: u8,
+    clr: u8,
+    mode: u8,
+    save_ptr: u16,
+    body_ptr: u16,
+    core_ptr: u16,
+}
+
+static mut LAST_OP: [u8; 10] = [0u8; 10];
+
+#[inline(never)]
+pub fn capture_op(op: &Op) {
+    LAST_OP[0] = op.col;
+    LAST_OP[1] = op.y;
+    LAST_OP[2] = op.clr;
+    LAST_OP[3] = op.mode;
+    LAST_OP[4] = op.save_ptr as u8;
+    LAST_OP[5] = (op.save_ptr >> 8u16) as u8;
+    LAST_OP[6] = op.body_ptr as u8;
+    LAST_OP[7] = (op.body_ptr >> 8u16) as u8;
+    LAST_OP[8] = op.core_ptr as u8;
+    LAST_OP[9] = (op.core_ptr >> 8u16) as u8;
+}
+
+static mut G_SAVE: u16 = 0xD000u16;
+const TBL_A: [u8; 80] = [0u8; 80];
+const TBL_B: [u8; 80] = [0u8; 80];
+const TBL_C: [u8; 80] = [0u8; 80];
+
+#[inline(never)]
+pub fn build_and_draw(x_px: u8, y_px: u8, clr: u8, use_alt: bool) {
+    let sx: u16 = (x_px as u16) +% 13u16;
+    let col: u8 = (sx >> 3u16) as u8;
+    let bit: u8 = (sx as u8) & 7u8;
+    let save_ptr: u16 = G_SAVE;
+    G_SAVE = save_ptr +% 10u16;
+    let off: u16 = (bit as u16) *% 10u16;
+    let body_ptr: u16 = (if use_alt { addr_of(TBL_B) } else { addr_of(TBL_A) }) +% off;
+    let core_ptr: u16 = (if use_alt { addr_of(TBL_C) } else { addr_of(TBL_B) }) +% off;
+    let op: Op = Op {
+        col: col,
+        y: y_px,
+        clr: clr,
+        mode: 1u8,
+        save_ptr: save_ptr,
+        body_ptr: body_ptr,
+        core_ptr: core_ptr,
+    };
+    capture_op(&op);
+}
+
+pub fn main() {
+    build_and_draw(20u8, 42u8, 0x05u8, true);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #818");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #818");
+    let fn_asm = out
+        .asm_listing
+        .split("\nbuild_and_draw:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    // Single-use spilled locals (col, y_px, clr, save_ptr) must be written directly into `op`'s
+    // struct-literal slots without RAM-to-RAM spill copies in `build_and_draw_bb6`.
+    let bb6_asm = fn_asm
+        .split("build_and_draw_bb6:\n")
+        .nth(1)
+        .unwrap_or(fn_asm);
+    let ram_copy_pairs = bb6_asm
+        .lines()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| {
+            let l0 = w[0].trim();
+            let l1 = w[1].trim();
+            (l0.starts_with("ld hl, (__aun_ram")
+                && l1.starts_with("ld (__aun_ram")
+                && l1.ends_with(", hl"))
+                || (l0.starts_with("ld a, (__aun_ram")
+                    && (l1.starts_with("ld (__aun_ram") || l1.starts_with("ld hl, __aun_ram")))
+        })
+        .count();
+    assert_eq!(
+        ram_copy_pairs, 0,
+        "issue #818: expected 0 RAM-to-RAM spill->struct copies in build_and_draw_bb6, got {ram_copy_pairs}:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let last_op = out.symbols["LAST_OP"] as usize;
+    // x_px=20 -> sx=33 -> col=4, bit=1 -> off=10; y=42, clr=5, mode=1, save_ptr=0xD000
+    assert_eq!(cpu.ram[last_op], 4);
+    assert_eq!(cpu.ram[last_op + 1], 42);
+    assert_eq!(cpu.ram[last_op + 2], 5);
+    assert_eq!(cpu.ram[last_op + 3], 1);
+    assert_eq!(
+        u16::from_le_bytes([cpu.ram[last_op + 4], cpu.ram[last_op + 5]]),
+        0xD000
+    );
+    let tbl_b = out.symbols["TBL_B"];
+    let tbl_c = out.symbols["TBL_C"];
+    assert_eq!(
+        u16::from_le_bytes([cpu.ram[last_op + 6], cpu.ram[last_op + 7]]),
+        tbl_b.wrapping_add(10)
+    );
+    assert_eq!(
+        u16::from_le_bytes([cpu.ram[last_op + 8], cpu.ram[last_op + 9]]),
+        tbl_c.wrapping_add(10)
+    );
+}
