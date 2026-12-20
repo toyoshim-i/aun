@@ -861,10 +861,11 @@ pub fn compile_z80_with_external_asms(
     };
 
     let fn_tstates = compute_resident_fn_tstates(program, &plan, &assembled);
-    let mut stack_analysis = analyze_program_stack(
+    let mut stack_analysis = pipeline_overlay::analyze_program_stack(
         program,
         external_asms,
         &plan,
+        &overlays,
         &opts,
         resident_lir,
         blob_lir,
@@ -2248,79 +2249,6 @@ fn compute_resident_fn_tstates(
         fn_tstates.insert(name.clone(), ts);
     }
     fn_tstates
-}
-
-fn analyze_program_stack(
-    program: &IrProgram,
-    external_asms: &[ExternalAsm],
-    plan: &overlay::OverlayPlan,
-    opts: &CompileOptions,
-    resident_lir: Vec<lir::LirItem>,
-    mut blob_lir: HashMap<usize, Vec<lir::LirItem>>,
-    layout_warnings: &mut Vec<String>,
-) -> stack_depth::StackAnalysis {
-    let mut final_items = resident_lir;
-    let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
-    blob_ids.sort_unstable();
-    for bi in blob_ids {
-        final_items.extend(blob_lir.remove(&bi).unwrap_or_default());
-    }
-    for (ei, ext) in external_asms.iter().enumerate() {
-        let is_startup = ext.is_startup || overlay::contains_header_area(&ext.source);
-        if !is_startup {
-            final_items.extend(stack_depth::parse_external_asm_for_stack(ei, &ext.source));
-        }
-    }
-    stack_depth::append_naked_stack_items(&mut final_items, program, external_asms.len());
-    let mut stack_analysis = stack_depth::analyze_program_with_contract(
-        &final_items,
-        program,
-        &[],
-        &opts.stack_contract,
-    );
-    for (ei, ext) in external_asms.iter().enumerate() {
-        if plan.ext_asm_owner.get(ei) == Some(&overlay::OverlayOwner::Resident)
-            && (ext.is_startup || overlay::contains_header_area(&ext.source))
-        {
-            let key = format!("<startup:{}>", ext.name);
-            if let Some(&bytes) = opts
-                .stack_contract
-                .extern_bytes
-                .get(&key)
-                .or_else(|| opts.stack_contract.extern_bytes.get(&ext.name))
-            {
-                stack_analysis.note_assumption(
-                    key,
-                    format!("declared stack({bytes}) in aun.toml [stack.externs]"),
-                    Some(bytes),
-                );
-            } else {
-                stack_analysis.note_unknown(
-                    key,
-                    "external startup is outside the analyzed typed code".into(),
-                );
-            }
-        }
-    }
-    if let Some(first) = stack_analysis.unknowns.first() {
-        let budget_note = if program
-            .target
-            .as_ref()
-            .is_some_and(|target| !target.stacks.is_empty())
-        {
-            "; declared stack budget is unverified"
-        } else {
-            ""
-        };
-        layout_warnings.push(format!(
-            "stack upper bound is {} ({} unresolved symbols){budget_note}; {}: {}",
-            stack_analysis,
-            stack_analysis.unknowns.len(),
-            first.symbol,
-            first.reason
-        ));
-    }
-    stack_analysis
 }
 
 #[allow(clippy::too_many_arguments)]

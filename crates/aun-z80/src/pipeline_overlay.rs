@@ -985,6 +985,266 @@ pub(crate) fn verify_pinned_entry(
     Ok(())
 }
 
+/// Parses a compiler-generated transition trampoline label:
+/// - `__aun_tr_m{mid}_f{from}_t{to}_{s}_{c}` -> `Some((mid, Some(from), to))`
+/// - `__aun_tr_m{mid}_dyn_t{to}_{s}_{c}` -> `Some((mid, None, to))`
+fn parse_trampoline_label(lbl: &str) -> Option<(usize, Option<u8>, u8)> {
+    let rest = lbl.strip_prefix("__aun_tr_m")?;
+    let (mid_s, rest) = rest.split_once('_')?;
+    let mid: usize = mid_s.parse().ok()?;
+    let (from_state, rest) = if let Some(after_dyn) = rest.strip_prefix("dyn_") {
+        (None, after_dyn)
+    } else if let Some(after_f) = rest.strip_prefix('f') {
+        let (f_s, after) = after_f.split_once('_')?;
+        (Some(f_s.parse::<u8>().ok()?), after)
+    } else {
+        return None;
+    };
+    let after_t = rest.strip_prefix('t')?;
+    let (to_s, _) = after_t.split_once('_')?;
+    let to_state: u8 = to_s.parse().ok()?;
+    Some((mid, from_state, to_state))
+}
+
+/// Resolves raw numeric overlay addresses (`call 0x949B` / `jp 0x949B`) inside Resident LIR
+/// back to symbolic overlay function names for static stack-depth analysis (#821).
+///
+/// Inside transition trampolines (`__aun_tr_*`), resolves `on_exit` / `on_enter` hooks
+/// unambiguously by matching against the machine's states for that transition. Outside
+/// trampolines (e.g. direct narrowed calls to overlay methods), resolves unique addresses
+/// directly and synthesizes a zero-stack multi-way dispatch stub if multiple overlay
+/// functions happen to share the same numeric address.
+pub(crate) fn resolve_resident_overlay_targets_for_stack(
+    program: &IrProgram,
+    overlays: &[crate::OverlayOutput],
+    resident_lir: &mut Vec<lir::LirItem>,
+) {
+    if overlays.is_empty() {
+        return;
+    }
+    let mut fn_syms: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        if !f.is_test && !f.blocks.is_empty() {
+            fn_syms.insert(analysis::z80_sym(&f.name));
+        }
+    }
+    for ef in &program.externs {
+        fn_syms.insert(ef.name.clone());
+    }
+
+    let mut sym_to_addr: HashMap<String, u16> = HashMap::new();
+    let mut addr_to_syms: HashMap<u16, Vec<String>> = HashMap::new();
+    for ovl in overlays {
+        for (sym, &addr) in &ovl.symbols {
+            if !fn_syms.contains(sym) {
+                continue;
+            }
+            sym_to_addr.insert(sym.clone(), addr);
+            let entry = addr_to_syms.entry(addr).or_default();
+            if !entry.contains(sym) {
+                entry.push(sym.clone());
+            }
+        }
+    }
+    if sym_to_addr.is_empty() {
+        return;
+    }
+    for syms in addr_to_syms.values_mut() {
+        syms.sort();
+    }
+
+    let mut cur_trampoline: Option<(usize, Option<u8>, u8)> = None;
+    let mut ambig_stubs: HashMap<String, Vec<String>> = HashMap::new();
+
+    for item in resident_lir.iter_mut() {
+        match item {
+            lir::LirItem::Label(lbl) => {
+                if let Some(tr) = parse_trampoline_label(lbl) {
+                    cur_trampoline = Some(tr);
+                } else if !lbl.starts_with("__aun_tr_") {
+                    cur_trampoline = None;
+                }
+            }
+            lir::LirItem::Inst(
+                lir::LirInst::Call { target, .. } | lir::LirInst::Jp { target, .. },
+            ) => {
+                let Some(hex) = target
+                    .strip_prefix("0x")
+                    .or_else(|| target.strip_prefix("0X"))
+                else {
+                    continue;
+                };
+                let Ok(addr) = u16::from_str_radix(hex, 16) else {
+                    continue;
+                };
+                // 1. Inside a transition trampoline: match exact `on_exit`/`on_enter` hooks
+                //    belonging to this transition's machine and states.
+                if let Some((mid, from_state, to_state)) = cur_trampoline
+                    && let Some(mdef) = program.machines.get(mid)
+                {
+                    let mut tr_matches: Vec<String> = Vec::new();
+                    let mut push_if_addr = |fid: u32| {
+                        let sym = analysis::z80_sym(&program.functions[fid as usize].name);
+                        if sym_to_addr.get(&sym) == Some(&addr) && !tr_matches.contains(&sym) {
+                            tr_matches.push(sym);
+                        }
+                    };
+                    if let Some(from) = from_state {
+                        let lca = mdef.lca(from, to_state);
+                        for anc in mdef.ancestors(from) {
+                            if lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
+                                && let Some(exit_fn) = mdef.states[anc as usize].on_exit
+                            {
+                                push_if_addr(exit_fn);
+                            }
+                        }
+                        for anc in mdef.ancestors(to_state) {
+                            if lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
+                                && let Some(enter_fn) = mdef.states[anc as usize].on_enter
+                            {
+                                push_if_addr(enter_fn);
+                            }
+                        }
+                    } else {
+                        for st in &mdef.states {
+                            if let Some(exit_fn) = st.on_exit {
+                                push_if_addr(exit_fn);
+                            }
+                        }
+                        for anc in mdef.ancestors(to_state) {
+                            if let Some(enter_fn) = mdef.states[anc as usize].on_enter {
+                                push_if_addr(enter_fn);
+                            }
+                        }
+                    }
+                    if tr_matches.len() == 1 {
+                        *target = tr_matches.pop().unwrap();
+                        continue;
+                    }
+                    if tr_matches.len() > 1 {
+                        tr_matches.sort();
+                        let stub = format!("__aun_ovl_tr_{mid}_{to_state}_{addr:04X}");
+                        ambig_stubs.entry(stub.clone()).or_insert(tr_matches);
+                        *target = stub;
+                        continue;
+                    }
+                }
+                // 2. General Resident -> Overlay direct call/jump.
+                if let Some(syms) = addr_to_syms.get(&addr) {
+                    if syms.len() == 1 {
+                        *target = syms[0].clone();
+                    } else if syms.len() > 1 {
+                        let stub = format!("__aun_ovl_addr_{addr:04X}");
+                        ambig_stubs
+                            .entry(stub.clone())
+                            .or_insert_with(|| syms.clone());
+                        *target = stub;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Emit zero-stack multi-target stubs only for stack-depth analysis (never in real binary).
+    let mut stub_names: Vec<String> = ambig_stubs.keys().cloned().collect();
+    stub_names.sort();
+    for stub in stub_names {
+        let targets = &ambig_stubs[&stub];
+        resident_lir.push(lir::LirItem::Label(stub));
+        for (idx, sym) in targets.iter().enumerate() {
+            let cond = if idx + 1 < targets.len() {
+                Some(lir::Cond::Z)
+            } else {
+                None
+            };
+            resident_lir.push(lir::LirItem::Inst(lir::LirInst::Jp {
+                cond,
+                target: sym.clone(),
+            }));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_program_stack(
+    program: &IrProgram,
+    external_asms: &[crate::ExternalAsm],
+    plan: &overlay::OverlayPlan,
+    overlays: &[crate::OverlayOutput],
+    opts: &CompileOptions,
+    mut resident_lir: Vec<lir::LirItem>,
+    mut blob_lir: HashMap<usize, Vec<lir::LirItem>>,
+    layout_warnings: &mut Vec<String>,
+) -> crate::stack_depth::StackAnalysis {
+    resolve_resident_overlay_targets_for_stack(program, overlays, &mut resident_lir);
+    let mut final_items = resident_lir;
+    let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
+    blob_ids.sort_unstable();
+    for bi in blob_ids {
+        final_items.extend(blob_lir.remove(&bi).unwrap_or_default());
+    }
+    for (ei, ext) in external_asms.iter().enumerate() {
+        let is_startup = ext.is_startup || overlay::contains_header_area(&ext.source);
+        if !is_startup {
+            final_items.extend(crate::stack_depth::parse_external_asm_for_stack(
+                ei,
+                &ext.source,
+            ));
+        }
+    }
+    crate::stack_depth::append_naked_stack_items(&mut final_items, program, external_asms.len());
+    let mut stack_analysis = crate::stack_depth::analyze_program_with_contract(
+        &final_items,
+        program,
+        &[],
+        &opts.stack_contract,
+    );
+    for (ei, ext) in external_asms.iter().enumerate() {
+        if plan.ext_asm_owner.get(ei) == Some(&overlay::OverlayOwner::Resident)
+            && (ext.is_startup || overlay::contains_header_area(&ext.source))
+        {
+            let key = format!("<startup:{}>", ext.name);
+            if let Some(&bytes) = opts
+                .stack_contract
+                .extern_bytes
+                .get(&key)
+                .or_else(|| opts.stack_contract.extern_bytes.get(&ext.name))
+            {
+                stack_analysis.note_assumption(
+                    key,
+                    format!("declared stack({bytes}) in aun.toml [stack.externs]"),
+                    Some(bytes),
+                );
+            } else {
+                stack_analysis.note_unknown(
+                    key,
+                    "external startup is outside the analyzed typed code".into(),
+                );
+            }
+        }
+    }
+    if let Some(first) = stack_analysis.unknowns.first() {
+        let budget_note = if program
+            .target
+            .as_ref()
+            .is_some_and(|target| !target.stacks.is_empty())
+        {
+            "; declared stack budget is unverified"
+        } else {
+            ""
+        };
+        layout_warnings.push(format!(
+            "stack upper bound is {} ({} unresolved symbols){budget_note}; {}: {}",
+            stack_analysis,
+            stack_analysis.unknowns.len(),
+            first.symbol,
+            first.reason
+        ));
+    }
+    stack_analysis
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

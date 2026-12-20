@@ -395,3 +395,99 @@ pub fn main() {
         tbl_c.wrapping_add(10)
     );
 }
+
+#[test]
+fn issue821_swap_boundary_on_enter_preserves_static_stack_analysis() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF80..0xBFFF;
+}
+
+static mut ENTER_LOG: u8 = 0u8;
+
+#[strict_transitions]
+#[dispatch(patchable)]
+machine Game {
+    initial Boot;
+    state Boot;
+    #[swap_boundary(MainRam)]
+    state Stage1;
+    #[swap_boundary(MainRam)]
+    state Stage2;
+
+    transitions {
+        Boot -> Stage1;
+        Stage1 -> Stage2;
+        Stage2 -> Boot;
+    }
+
+    on Boot {
+        fn tick(&mut self) {}
+    }
+
+    on Stage1 {
+        fn on_enter(&mut self) {
+            ENTER_LOG = ENTER_LOG +% 1u8;
+        }
+        fn on_exit(&mut self) {
+            ENTER_LOG = ENTER_LOG +% 10u8;
+        }
+        fn tick(&mut self) {}
+    }
+
+    on Stage2 {
+        fn on_enter(&mut self) {
+            ENTER_LOG = ENTER_LOG +% 2u8;
+        }
+        fn tick(&mut self) {}
+    }
+}
+
+static mut G_GAME: Game = Game::new();
+
+fn on_swap(_ops: &const [LoadOp]) {}
+
+pub fn main() {
+    match G_GAME {
+        Boot(s) => s.goto(Stage1 {}),
+        _ => {}
+    }
+    match G_GAME {
+        Stage1(s) => s.goto(Stage2 {}),
+        _ => {}
+    }
+    G_GAME.tick();
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #821");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xB000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #821");
+    assert!(
+        out.stack_analysis.unknowns.is_empty(),
+        "issue #821: overlay on_enter/on_exit must resolve cleanly in static stack analysis, got unknowns: {:?}\nwarnings: {:?}",
+        out.stack_analysis.unknowns,
+        out.memory_report.layout_warnings
+    );
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "issue #821: expected statically verified max_stack_bytes, got None"
+    );
+    assert!(
+        !out.memory_report
+            .layout_warnings
+            .iter()
+            .any(|w| w.contains("outside the analyzed code") || w.contains("unknown")),
+        "issue #821: unexpected stack warnings: {:?}",
+        out.memory_report.layout_warnings
+    );
+}
