@@ -667,6 +667,83 @@ pub(crate) fn inject_descendant_narrowed_state_syms(
     }
 }
 
+/// #844: Builds `probe_blob`'s visible symbol table with `0xBEEF` placeholders for ancestor,
+/// co-resident sibling, and descendant narrowed-match state symbols.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_probe_visible_syms(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
+    bi: usize,
+    res_syms: &HashMap<String, u16>,
+    is_internal_lir_sym: impl Fn(&str) -> bool,
+    has_ix_entry_label: impl Fn(usize) -> bool,
+    effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
+    collect_ext_asm_syms: impl Fn(usize) -> Vec<String>,
+) -> HashMap<String, u16> {
+    let blob = &plan.blobs[bi];
+    let mdef = &program.machines[blob.machine_id as usize];
+    let mut vis: HashMap<String, u16> = res_syms
+        .iter()
+        .filter(|(k, _)| !is_internal_lir_sym(k))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    for aid in mdef.ancestors(blob.state_id) {
+        for &sbi in plan.blobs_for_state(blob.machine_id, aid) {
+            if sbi == bi {
+                continue;
+            }
+            for &fid in &plan.blobs[sbi].fn_ids {
+                let f = &program.functions[fid];
+                vis.entry(analysis::z80_sym(&f.name)).or_insert(0xBEEF);
+                if has_ix_entry_label(fid) {
+                    vis.entry(format!("{}__ix", analysis::z80_sym(&f.name)))
+                        .or_insert(0xBEEF);
+                }
+                if let Some(alias) = effective_fn_alias(f) {
+                    vis.entry(alias).or_insert(0xBEEF);
+                }
+            }
+            for &gid in &plan.blobs[sbi].rom_global_ids {
+                vis.entry(program.globals[gid].name.clone())
+                    .or_insert(0xBEEF);
+            }
+            for &ext_idx in &plan.blobs[sbi].ext_asm_indices {
+                for sym in collect_ext_asm_syms(ext_idx) {
+                    vis.entry(sym).or_insert(0xBEEF);
+                }
+            }
+            if plan.is_primary_blob(sbi) {
+                for (&eid, body) in &program.naked_bodies {
+                    let ef = &program.externs[eid as usize];
+                    if ef.owner_state == Some((blob.machine_id, aid)) {
+                        let sym = body
+                            .export_name
+                            .clone()
+                            .unwrap_or_else(|| analysis::z80_sym(&ef.name));
+                        vis.entry(sym).or_insert(0xBEEF);
+                    }
+                }
+            }
+        }
+    }
+    let empty_local = HashMap::new();
+    let empty_wave: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
+    let mut dummy_inherited = HashSet::new();
+    inject_descendant_narrowed_state_syms(
+        program,
+        plan,
+        bi,
+        &empty_local,
+        &empty_wave,
+        &empty_wave,
+        has_ix_entry_label,
+        effective_fn_alias,
+        &mut vis,
+        &mut dummy_inherited,
+    );
+    vis
+}
+
 /// #841: Returns all SMC state-method / on_exit symbols referenced by any machine state's SMC
 /// table that is NOT emitted inside `stream` (e.g., child `#[swap_boundary]` overlay tables
 /// referencing a parent state's inherited forwarding method in Resident or an ancestor overlay).
@@ -732,6 +809,38 @@ pub(crate) fn overlay_protected_smc_syms(
     stream: &lir::LirEmission,
 ) -> HashSet<String> {
     let mut protected = external_smc_table_syms(program, stream);
+    let local_labels: HashSet<&str> = stream
+        .lines()
+        .iter()
+        .filter_map(|l| match &l.item {
+            lir::LirItem::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
+        })
+        .collect();
+    // #844: Preserve any state method defined in this blob that is directly called (e.g. via
+    // narrowed `match`) from a function living outside this blob (Resident or ancestor boundary).
+    for caller in &program.functions {
+        if caller.blocks.is_empty() {
+            continue;
+        }
+        let caller_sym = analysis::z80_sym(&caller.name);
+        if local_labels.contains(caller_sym.as_str()) {
+            continue;
+        }
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                if let aun_ir::IrInst::Call { func: cid, .. } = inst
+                    && let Some(callee) = program.functions.get(*cid as usize)
+                    && callee.owner_state.is_some()
+                {
+                    let sym = analysis::z80_sym(&callee.name);
+                    if local_labels.contains(sym.as_str()) {
+                        protected.insert(sym);
+                    }
+                }
+            }
+        }
+    }
     let Some(mdef) = program.machines.get(machine_id as usize) else {
         return protected;
     };

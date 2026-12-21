@@ -1315,52 +1315,16 @@ fn link_overlays(
                           res_syms: &HashMap<String, u16>|
          -> Result<(usize, HashMap<String, u16>), String> {
             let blob = &cur_plan.blobs[bi];
-            let mdef = &program.machines[blob.machine_id as usize];
-            let mut vis: HashMap<String, u16> = res_syms
-                .iter()
-                .filter(|(k, _)| !is_internal_lir_sym(k))
-                .map(|(k, &v)| (k.clone(), v))
-                .collect();
-            // Provide 0xBEEF placeholders for ancestor & co-resident sibling symbols during size probing.
-            for aid in mdef.ancestors(blob.state_id) {
-                for &sbi in cur_plan.blobs_for_state(blob.machine_id, aid) {
-                    if sbi == bi {
-                        continue;
-                    }
-                    for &fid in &cur_plan.blobs[sbi].fn_ids {
-                        let f = &program.functions[fid];
-                        vis.entry(analysis::z80_sym(&f.name)).or_insert(0xBEEF);
-                        if has_ix_entry_label(fid) {
-                            vis.entry(format!("{}__ix", analysis::z80_sym(&f.name)))
-                                .or_insert(0xBEEF);
-                        }
-                        if let Some(alias) = effective_fn_alias(f) {
-                            vis.entry(alias).or_insert(0xBEEF);
-                        }
-                    }
-                    for &gid in &cur_plan.blobs[sbi].rom_global_ids {
-                        vis.entry(program.globals[gid].name.clone())
-                            .or_insert(0xBEEF);
-                    }
-                    for &ext_idx in &cur_plan.blobs[sbi].ext_asm_indices {
-                        for sym in collect_ext_asm_syms(ext_idx) {
-                            vis.entry(sym).or_insert(0xBEEF);
-                        }
-                    }
-                    if cur_plan.is_primary_blob(sbi) {
-                        for (&eid, body) in &program.naked_bodies {
-                            let ef = &program.externs[eid as usize];
-                            if ef.owner_state == Some((blob.machine_id, aid)) {
-                                let sym = body
-                                    .export_name
-                                    .clone()
-                                    .unwrap_or_else(|| analysis::z80_sym(&ef.name));
-                                vis.entry(sym).or_insert(0xBEEF);
-                            }
-                        }
-                    }
-                }
-            }
+            let vis = pipeline_overlay::build_probe_visible_syms(
+                program,
+                cur_plan,
+                bi,
+                res_syms,
+                is_internal_lir_sym,
+                has_ix_entry_label,
+                &effective_fn_alias,
+                collect_ext_asm_syms,
+            );
             let compiled = pipeline_overlay::compile_overlay_blob(
                 &ovl_compile_env,
                 cur_plan,

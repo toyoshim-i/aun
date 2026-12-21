@@ -579,3 +579,90 @@ pub fn bad() -> u8 { 1u8 }
         "issue #843: #[overlay(clone)] on pub fn must be rejected"
     );
 }
+
+#[test]
+fn issue844_probe_blob_and_narrowed_match_forwarding_stub_preservation() {
+    let src = r#"
+target Custom : z80 {
+    space MainRam @ 0x0100..0x7FFF;
+    space HighRam @ 0x8000..0xBFFF;
+    stack MainStack @ 0xDF00..0xDFFF;
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary(MainRam, HighRam)]
+        state System;
+        #[swap_boundary(MainRam, HighRam)]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::System -> Play::Stage1;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        fn tick(&mut self) -> u8 { play_run() }
+    }
+    on Play::System {
+        // State-only 1-line forwarding stub (not in Boot / not in SMC table),
+        // called exclusively via narrowed `match` from ancestor `Game::Play`.
+        fn sys_stage_end(&mut self, mode: u8) -> u8 {
+            sys_stage_end_impl(mode)
+        }
+    }
+    on Play::Stage1 {
+        fn tick(&mut self) -> u8 { 7u8 }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[overlay(Game::Play::System)]
+#[inline(never)]
+fn sys_stage_end_impl(mode: u8) -> u8 {
+    mode +% 13u8
+}
+
+#[overlay(Game::Play)]
+fn play_run() -> u8 {
+    match G_GAME {
+        Play::System(s) => s.sys_stage_end(29u8),
+        _ => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    G_GAME.tick()
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #844");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0xC000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+        .expect("issue #844: probe_blob and narrowed-match 1-line forwarding stub must compile");
+    let sys_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name.contains("System"))
+        .expect("System overlay");
+    assert!(
+        sys_blob
+            .asm_listing
+            .contains("Game__Play__System__sys_stage_end:"),
+        "issue #844: 1-line narrowed-match stub label must be preserved:\n{}",
+        sys_blob.asm_listing
+    );
+}
