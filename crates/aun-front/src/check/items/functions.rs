@@ -1492,16 +1492,22 @@ impl Checker {
         zero_on_enter: bool,
         span: Span,
     ) -> Option<(IrType, Vec<u8>)> {
-        let IrType::Pool { elem, capacity } = ty else {
-            self.error(
-                "`#[layout(soa)]` requires a `Pool<Struct, N>` with a struct element type",
-                span,
-            );
-            return None;
+        let (elem, capacity, is_pool) = match ty {
+            IrType::Pool { elem, capacity } => (elem.as_ref(), *capacity, true),
+            IrType::Array { elem, len } if *len > 0 && *len <= u32::from(u16::MAX) => {
+                (elem.as_ref(), *len as u16, false)
+            }
+            _ => {
+                self.error(
+                    "`#[layout(soa)]` requires a `Pool<Struct, N>` or `[Struct; N]` with a struct element type",
+                    span,
+                );
+                return None;
+            }
         };
-        let IrType::Struct(sid) = elem.as_ref() else {
+        let IrType::Struct(sid) = elem else {
             self.error(
-                "`#[layout(soa)]` requires a `Pool<Struct, N>` with a struct element type",
+                "`#[layout(soa)]` requires a `Pool<Struct, N>` or `[Struct; N]` with a struct element type",
                 span,
             );
             return None;
@@ -1521,23 +1527,17 @@ impl Checker {
             );
             return None;
         }
-        // Note: `pool_gid` will be pushed by caller right after this function returns, so
-        // field globals start at `pool_gid + 1`! Wait: we must push field globals AFTER
-        // the caller pushes the pool global so `pool_gid` matches its index in `program.globals`!
         let mut fields = Vec::with_capacity(sdef.fields.len());
         let mut next_gid = pool_gid + 1;
         for (fname, fty, foff) in &sdef.fields {
             fields.push((fname.clone(), next_gid, fty.clone(), *foff));
             next_gid += 1;
         }
-        self.soa_pools.insert(
-            pool_gid,
-            SoaPoolInfo {
-                struct_id: *sid,
-                capacity: *capacity,
-                fields,
-            },
-        );
+        let info = SoaPoolInfo {
+            struct_id: *sid,
+            capacity,
+            fields,
+        };
         let _ = (
             pool_name,
             is_mut,
@@ -1547,14 +1547,20 @@ impl Checker {
             owned_by_irq,
             zero_on_enter,
         );
-        let bm_bytes = usize::from(capacity.div_ceil(8));
-        Some((
-            IrType::Pool {
-                elem: Box::new(IrType::Unit),
-                capacity: *capacity,
-            },
-            vec![0u8; bm_bytes],
-        ))
+        if is_pool {
+            self.soa_pools.insert(pool_gid, info);
+            let bm_bytes = usize::from(capacity.div_ceil(8));
+            Some((
+                IrType::Pool {
+                    elem: Box::new(IrType::Unit),
+                    capacity,
+                },
+                vec![0u8; bm_bytes],
+            ))
+        } else {
+            self.soa_arrays.insert(pool_gid, info);
+            Some((IrType::Unit, Vec::new()))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1569,7 +1575,12 @@ impl Checker {
         owned_by_irq: Option<String>,
         zero_on_enter: bool,
     ) {
-        let Some(info) = self.soa_pools.get(&pool_gid).cloned() else {
+        let Some(info) = self
+            .soa_pools
+            .get(&pool_gid)
+            .or_else(|| self.soa_arrays.get(&pool_gid))
+            .cloned()
+        else {
             return;
         };
         for (fname, expected_gid, fty, _) in &info.fields {

@@ -1282,6 +1282,26 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    pub(in crate::check) fn resolve_soa_array_gid(&self, expr: &Expr) -> Option<(u32, bool)> {
+        let ExprKind::Ident(name) = &expr.kind else {
+            return None;
+        };
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
+        if let Some((gid, _, is_mut)) = self.lookup_state_global(name)
+            && self.checker.soa_arrays.contains_key(&gid)
+        {
+            return Some((gid, is_mut));
+        }
+        if let Some(&(gid, _, is_mut)) = self.checker.global_ids.get(name)
+            && self.checker.soa_arrays.contains_key(&gid)
+        {
+            return Some((gid, is_mut));
+        }
+        None
+    }
+
     pub(in crate::check) fn try_lower_soa_field_lvalue(
         &mut self,
         base: &Expr,
@@ -1397,6 +1417,55 @@ impl<'a> FnLowerer<'a> {
                 site_id,
             });
             return Some(Some((elem_addr, fty.clone(), want_mut, false)));
+        }
+
+        // Case 3: `ARR[idx].field` where `ARR` is a `#[layout(soa)]` `[Struct; N]` global.
+        if let ExprKind::Index {
+            base: arr_base_expr,
+            index: idx_expr,
+        } = &base.kind
+            && let Some((arr_gid, is_mut)) = self.resolve_soa_array_gid(arr_base_expr)
+        {
+            if let ExprKind::Ident(name) = &arr_base_expr.kind {
+                self.check_global_irq_ownership(arr_gid, name, arr_base_expr.span);
+                if let Some(space) = self.checker.program.globals[arr_gid as usize].space.clone() {
+                    self.check_bank_mapped(&space, &format!("accessing `{name}`"), span);
+                }
+            }
+            let soa = self.checker.soa_arrays[&arr_gid].clone();
+            let Some((_, fgid, fty, _)) = soa.fields.iter().find(|(n, _, _, _)| n == field) else {
+                let sname = self.checker.program.structs[soa.struct_id as usize]
+                    .name
+                    .clone();
+                self.checker
+                    .error(format!("struct `{sname}` has no field `{field}`"), span);
+                return Some(None);
+            };
+            let Some((idx_val, idx_ty)) = self.lower_expr(idx_expr, None) else {
+                return Some(None);
+            };
+            if !matches!(idx_ty, IrType::Int(_)) {
+                self.checker
+                    .error("array index must be an integer", idx_expr.span);
+                return Some(None);
+            }
+            let arr_base = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: arr_base,
+                global: *fgid,
+            });
+            let fsz = self.checker.program.type_size(fty);
+            let site_id = self.checker.program.intern_site(span);
+            let elem_addr = self.fresh_val();
+            self.emit(IrInst::IndexAddr {
+                dst: elem_addr,
+                base: arr_base,
+                index: idx_val,
+                elem_size: fsz,
+                len: u32::from(soa.capacity),
+                site_id,
+            });
+            return Some(Some((elem_addr, fty.clone(), is_mut, false)));
         }
 
         None

@@ -133,6 +133,8 @@ pub struct Checker {
     pub(super) fixed_mul_hooks: HashMap<(IntType, u8), u32>,
     /// Metadata for `#[layout(soa)]` `Pool<Struct, N>` globals (#103).
     pub(super) soa_pools: HashMap<u32, SoaPoolInfo>,
+    /// Metadata for `#[layout(soa)]` `[Struct; N]` array globals.
+    pub(super) soa_arrays: HashMap<u32, SoaPoolInfo>,
     /// Hidden recursion-depth counter globals for `#[reentrant(max_depth = N)]` functions:
     /// `fn_id -> (global_id, max_depth)` (#130).
     pub(super) reentrant_depth_globals: HashMap<u32, (u32, u16)>,
@@ -438,6 +440,7 @@ impl Checker {
             type_exit_fns: HashMap::new(),
             fixed_mul_hooks: HashMap::new(),
             soa_pools: HashMap::new(),
+            soa_arrays: HashMap::new(),
             reentrant_depth_globals: HashMap::new(),
             naked_fn_extern_ids: HashMap::new(),
             udiv_u64_u32_fn: None,

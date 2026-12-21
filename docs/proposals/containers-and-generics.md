@@ -8,9 +8,9 @@ category: guide
 
 > [!NOTE]
 > **Status: Steps 1–5 Complete as of v0.9.9.**
-> Target-independent `fn(...) -> ...` pointers, Level-1 reference returns & active borrow tracking, core primitives (`const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`, `enum_count` including type-level const expressions, `enum_is_dense_zero`, `default`, `reset_value`, `unsafe exit_value`, struct `fn on_exit`, `ctz`/`clz`/`popcnt`), `#[track_caller]`, field-level `#[align(N)]` with global alignment propagation, traitless AST generics (`<T, const N: Int>`), scalar-state `#[iterable]`, LSP generic formatting, and 13 bundled on-demand static containers (`Vec`, `Ring`, `BitSet`, `EnumMap`, `EnumSet`, `LinearMap`, `SortedMap`, `BinaryHeap`, `IndexedHeap`, `HashMap`, `HashSet`, `FenwickTree`, `DisjointSet`) are implemented and verified.
+> Target-independent `fn(...) -> ...` pointers, Level-1 reference returns & active borrow tracking, core primitives (`const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`, `enum_count` including type-level const expressions, `enum_is_dense_zero`, `default`, `reset_value`, `unsafe exit_value`, struct `fn on_exit`, `ctz`/`clz`/`popcnt`, `hash_u32` for scalar and `[u8; M]` keys), `#[track_caller]`, field-level `#[align(N)]` with global alignment propagation, generalized `#[layout(soa, align(256))]` on `[Struct; N]` static arrays, traitless AST generics (`<T, const N: Int>`), scalar-state `#[iterable]`, LSP generic formatting, and 13 bundled on-demand static containers (`Vec`, `Ring`, `BitSet`, `EnumMap`, `EnumSet`, `LinearMap`, `SortedMap`, `BinaryHeap`, `IndexedHeap`, `HashMap`, `HashSet`, `FenwickTree`, `DisjointSet`) are implemented and verified.
 >
-> **Future Extensions (Deferred Beyond Steps 1–5)**: `BTreeMap<K, V, N>`, `HierarchicalBitSet<N>`, `HashMap`/`HashSet` `[u8; M]` array keys, `u16`-indexed large-capacity (`N > 255`) container variants, and `bounds_assert!`. See [Language Reference](../language-reference.md) for current normative syntax.
+> **Future Extensions (Deferred Beyond Steps 1–5)**: `BTreeMap<K, V, N>`, `HierarchicalBitSet<N>`, `u16`-indexed large-capacity (`N > 255`) container variants, and `bounds_assert!`. See [Language Reference](../language-reference.md) for current normative syntax.
 
 ---
 

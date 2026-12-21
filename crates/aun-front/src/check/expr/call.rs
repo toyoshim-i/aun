@@ -95,6 +95,9 @@ impl<'a> FnLowerer<'a> {
                     if matches!(name.as_str(), "ctz" | "clz" | "popcnt") {
                         return self.lower_bit_intrinsic(name, args, expr.span);
                     }
+                    if name == "hash_u32" {
+                        return self.lower_hash_u32_intrinsic(args, expr.span);
+                    }
                     if name == "likely" || name == "unlikely" {
                         if args.len() != 1 {
                             self.checker.error(

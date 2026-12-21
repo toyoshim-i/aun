@@ -2119,6 +2119,13 @@ impl<'a> FnLowerer<'a> {
                 )
             }
             ExprKind::Index { base, index } => {
+                if self.resolve_soa_array_gid(base).is_some() {
+                    self.checker.error(
+                        "cannot take whole-struct reference to element of `#[layout(soa)]` array; access individual fields (e.g. `arr[i].field`)",
+                        expr.span,
+                    );
+                    return None;
+                }
                 // Avoid taking `AddrLocal` + `LoadPtr` on local `&[T; N]`/`&mut [T; N]`/slice
                 // variables so they stay unescaped for mem2reg/LICM/regalloc (#279).
                 let is_local_ref_or_slice = matches!(

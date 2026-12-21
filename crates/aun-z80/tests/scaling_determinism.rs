@@ -254,3 +254,51 @@ fn z80_field_level_align256_container_places_global_on_256b_page() {
         "256B-aligned PageVec::get should index without 16-bit add:\n{lookup_body}"
     );
 }
+
+#[test]
+fn z80_generalized_soa_array_align256_places_field_arrays_on_pages() {
+    let src = r#"
+        struct Enemy { x: u8, y: u8, hp: u8 }
+
+        static mut PAD: u8 = 1u8;
+
+        #[layout(soa, align(256))]
+        static mut ENEMIES: [Enemy; 16];
+
+        pub fn get_enemy_x(i: u8) -> u8 {
+            ENEMIES[i].x
+        }
+
+        pub fn main() -> u8 {
+            PAD = 2u8;
+            ENEMIES[3].x = 40u8;
+            ENEMIES[3].hp = 5u8;
+            get_enemy_x(3u8) +% ENEMIES[3].hp +% PAD
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front soa array");
+    let out = compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 compile");
+    for sym in ["__soa_ENEMIES_x", "__soa_ENEMIES_y", "__soa_ENEMIES_hp"] {
+        let addr = out
+            .symbols
+            .get(sym)
+            .copied()
+            .unwrap_or_else(|| panic!("missing SoA field symbol {sym}"));
+        assert_eq!(
+            addr & 0xFF,
+            0,
+            "SoA field array {sym} must be 256B-aligned, got 0x{addr:04X}"
+        );
+    }
+    let fn_start = out.asm_listing.find("get_enemy_x:").expect("get_enemy_x");
+    let fn_asm = &out.asm_listing[fn_start..];
+    let fn_end = fn_asm[1..]
+        .find("\nmain:")
+        .map(|o| o + 1)
+        .unwrap_or(fn_asm.len());
+    let fn_body = &fn_asm[..fn_end];
+    assert!(
+        !fn_body.contains("add hl,"),
+        "256B-aligned SoA array lookup should index without 16-bit add:\n{fn_body}"
+    );
+}

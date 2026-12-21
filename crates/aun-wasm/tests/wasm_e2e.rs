@@ -1321,3 +1321,44 @@ fn wasm_e2e_hash_set() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(44));
 }
+
+#[test]
+fn wasm_e2e_hash_map_and_set_byte_array_keys() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        pub fn run() -> u32 {
+            let k1: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+            let k2: [u8; 4] = [5u8, 6u8, 7u8, 8u8];
+            let k3: [u8; 4] = [9u8, 10u8, 11u8, 12u8];
+
+            let mut hm: HashMap<[u8; 4], u16, 8> = HashMap::<[u8; 4], u16, 8>::new();
+            let _ = hm.insert(k1, 100u16);
+            let _ = hm.insert(k2, 200u16);
+            let _ = hm.insert(k3, 300u16);
+            let _ = hm.insert(k2, 250u16); // overwrite existing [u8; 4] key
+            let _ = hm.remove(k1);
+
+            let s2: u8 = hm.find_slot(k2);
+            let s3: u8 = hm.find_slot(k3);
+            let miss: u8 = hm.find_slot(k1);
+            let v2: u32 = *hm.get_slot(s2) as u32; // 250
+            let v3: u32 = *hm.get_slot(s3) as u32; // 300
+
+            let mut hs: HashSet<[u8; 4], 8> = HashSet::<[u8; 4], 8>::new();
+            let _ = hs.insert(k1);
+            let _ = hs.insert(k2);
+            let _ = hs.insert(k1); // duplicate
+            let _ = hs.remove(k1);
+            let has2: u32 = if hs.contains(k2) { 1u32 } else { 0u32 };
+            let no1: u32 = if !hs.contains(k1) { 1u32 } else { 0u32 };
+
+            // 250 + 300 + 8 (miss==N) + 1 + 1 + 1 (hs.len) = 561
+            v2 +% v3 +% (miss as u32) +% has2 +% no1 +% (hs.len() as u32)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm byte-array hash");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm byte-array hash");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(561));
+}

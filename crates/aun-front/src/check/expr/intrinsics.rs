@@ -428,4 +428,316 @@ impl<'a> FnLowerer<'a> {
             .insert(res, IntRange::new(0, i64::from(bits)));
         Some((res, u8_ty))
     }
+
+    /// Lowers `hash_u32(val)` for scalar keys (`Int`/`Bool`/`Enum`/`Fixed`/`Handle`) or
+    /// fixed byte-array keys (`[u8; M]`, passed by value or `&[u8; M]`), returning a `u32` hash.
+    pub(super) fn lower_hash_u32_intrinsic(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        if args.len() != 1 {
+            self.checker
+                .error("`hash_u32()` expects exactly 1 argument", span);
+            return None;
+        }
+        let (val, ty) = self.lower_expr(&args[0], None)?;
+        let u32_ty = IrType::Int(IntType::U32);
+        let (eff_val, eff_ty, is_ptr) = match ty {
+            IrType::Ref { inner, .. } => (val, *inner, true),
+            other => (val, other, false),
+        };
+
+        // 1. Scalar key: Knuth multiplicative 32-bit hash.
+        if matches!(
+            eff_ty,
+            IrType::Int(_)
+                | IrType::Bool
+                | IrType::Enum { .. }
+                | IrType::Fixed { .. }
+                | IrType::Handle(_)
+        ) {
+            let scalar = if is_ptr {
+                let ld = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: ld,
+                    addr: eff_val,
+                    ty: eff_ty.clone(),
+                    volatile: false,
+                });
+                ld
+            } else {
+                eff_val
+            };
+            let wide = if eff_ty == u32_ty {
+                scalar
+            } else {
+                let cast = self.fresh_val();
+                self.emit(IrInst::Cast {
+                    dst: cast,
+                    val: scalar,
+                    from_ty: eff_ty,
+                    to_ty: u32_ty.clone(),
+                });
+                cast
+            };
+            let mult = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: mult,
+                ty: u32_ty.clone(),
+                val: 2_654_435_761,
+            });
+            let hashed = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: hashed,
+                op: IrBinOp::Mul,
+                mode: ArithMode::Wrapping,
+                ty: u32_ty.clone(),
+                lhs: wide,
+                rhs: mult,
+                site_id: 0,
+            });
+            return Some((hashed, u32_ty));
+        }
+
+        // 2. Fixed byte array `[u8; M]`: 32-bit FNV-1a over all `M` bytes.
+        if let IrType::Array { ref elem, len } = eff_ty
+            && **elem == IrType::Int(IntType::U8)
+        {
+            let u8_ty = IrType::Int(IntType::U8);
+            let mut h = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: h,
+                ty: u32_ty.clone(),
+                val: 2_166_136_261,
+            });
+            if len == 0 {
+                return Some((h, u32_ty));
+            }
+            let prime = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: prime,
+                ty: u32_ty.clone(),
+                val: 16_777_619,
+            });
+            if len <= 16 {
+                for i in 0..len {
+                    let baddr = if i == 0 {
+                        eff_val
+                    } else {
+                        let fa = self.fresh_val();
+                        self.emit(IrInst::FieldAddr {
+                            dst: fa,
+                            base: eff_val,
+                            byte_offset: i as u16,
+                        });
+                        fa
+                    };
+                    let b = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: b,
+                        addr: baddr,
+                        ty: u8_ty.clone(),
+                        volatile: false,
+                    });
+                    let bw = self.fresh_val();
+                    self.emit(IrInst::Cast {
+                        dst: bw,
+                        val: b,
+                        from_ty: u8_ty.clone(),
+                        to_ty: u32_ty.clone(),
+                    });
+                    let xored = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: xored,
+                        op: IrBinOp::BitXor,
+                        mode: ArithMode::Wrapping,
+                        ty: u32_ty.clone(),
+                        lhs: h,
+                        rhs: bw,
+                        site_id: 0,
+                    });
+                    let next = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: next,
+                        op: IrBinOp::Mul,
+                        mode: ArithMode::Wrapping,
+                        ty: u32_ty.clone(),
+                        lhs: xored,
+                        rhs: prime,
+                        site_id: 0,
+                    });
+                    h = next;
+                }
+                return Some((h, u32_ty));
+            }
+
+            // General MIR loop for larger `[u8; M]` arrays.
+            let u16_ty = IrType::Int(IntType::U16);
+            let h_slot = self.alloc_local_slot(
+                format!("__hash_acc_{}", self.func().next_val),
+                u32_ty.clone(),
+                true,
+            );
+            let i_slot = self.alloc_local_slot(
+                format!("__hash_idx_{}", self.func().next_val),
+                u16_ty.clone(),
+                true,
+            );
+            self.emit(IrInst::StoreLocal {
+                slot: h_slot,
+                val: h,
+                ty: u32_ty.clone(),
+            });
+            let z16 = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: z16,
+                ty: u16_ty.clone(),
+                val: 0,
+            });
+            self.emit(IrInst::StoreLocal {
+                slot: i_slot,
+                val: z16,
+                ty: u16_ty.clone(),
+            });
+            let head_bb = self.new_block();
+            let body_bb = self.new_block();
+            let exit_bb = self.new_block();
+            self.set_term(Terminator::Goto(head_bb));
+
+            self.cur_bb = head_bb;
+            let cur_i = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: cur_i,
+                slot: i_slot,
+                ty: u16_ty.clone(),
+            });
+            let len_v = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: len_v,
+                ty: u16_ty.clone(),
+                val: i64::from(len),
+            });
+            let cond = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cond,
+                op: IrBinOp::Lt,
+                mode: ArithMode::Wrapping,
+                ty: u16_ty.clone(),
+                lhs: cur_i,
+                rhs: len_v,
+                site_id: 0,
+            });
+            self.set_term(Terminator::Branch {
+                cond,
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            });
+
+            self.cur_bb = body_bb;
+            let bi = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: bi,
+                slot: i_slot,
+                ty: u16_ty.clone(),
+            });
+            let elem_addr = self.fresh_val();
+            self.emit(IrInst::IndexAddr {
+                dst: elem_addr,
+                base: eff_val,
+                index: bi,
+                elem_size: 1,
+                len,
+                site_id: 0,
+            });
+            let b = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: b,
+                addr: elem_addr,
+                ty: u8_ty.clone(),
+                volatile: false,
+            });
+            let bw = self.fresh_val();
+            self.emit(IrInst::Cast {
+                dst: bw,
+                val: b,
+                from_ty: u8_ty,
+                to_ty: u32_ty.clone(),
+            });
+            let cur_h = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: cur_h,
+                slot: h_slot,
+                ty: u32_ty.clone(),
+            });
+            let xored = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: xored,
+                op: IrBinOp::BitXor,
+                mode: ArithMode::Wrapping,
+                ty: u32_ty.clone(),
+                lhs: cur_h,
+                rhs: bw,
+                site_id: 0,
+            });
+            let lp_prime = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: lp_prime,
+                ty: u32_ty.clone(),
+                val: 16_777_619,
+            });
+            let next_h = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: next_h,
+                op: IrBinOp::Mul,
+                mode: ArithMode::Wrapping,
+                ty: u32_ty.clone(),
+                lhs: xored,
+                rhs: lp_prime,
+                site_id: 0,
+            });
+            self.emit(IrInst::StoreLocal {
+                slot: h_slot,
+                val: next_h,
+                ty: u32_ty.clone(),
+            });
+            let one16 = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: one16,
+                ty: u16_ty.clone(),
+                val: 1,
+            });
+            let next_i = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: next_i,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: u16_ty.clone(),
+                lhs: bi,
+                rhs: one16,
+                site_id: 0,
+            });
+            self.emit(IrInst::StoreLocal {
+                slot: i_slot,
+                val: next_i,
+                ty: u16_ty,
+            });
+            self.set_term(Terminator::Goto(head_bb));
+
+            self.cur_bb = exit_bb;
+            let res = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: res,
+                slot: h_slot,
+                ty: u32_ty.clone(),
+            });
+            return Some((res, u32_ty));
+        }
+
+        self.checker.error(
+            format!("`hash_u32()` requires a scalar or `[u8; M]` key type, found `{eff_ty:?}`"),
+            args[0].span,
+        );
+        None
+    }
 }

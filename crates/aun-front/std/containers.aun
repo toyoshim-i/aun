@@ -456,7 +456,7 @@ impl<K, V, const N: u8> HashMap<K, V, N> {
 
     pub fn slot_for(&self, key: K) -> u8 {
         let mask: u8 = (N - 1) as u8;
-        let h: u8 = ((key as u32) *% 2654435761u32 >> 24u32) as u8;
+        let h: u8 = (hash_u32(&key) >> 24u32) as u8;
         h & mask
     }
 
@@ -1073,7 +1073,7 @@ impl<K, const N: u8> HashSet<K, N> {
 
     pub fn slot_for(&self, key: K) -> u8 {
         let mask: u8 = (N - 1) as u8;
-        let h: u8 = ((key as u32) *% 2654435761u32 >> 24u32) as u8;
+        let h: u8 = (hash_u32(&key) >> 24u32) as u8;
         h & mask
     }
 
