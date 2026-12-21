@@ -873,6 +873,51 @@ impl Parser {
                         span: Span::new(tok.span.file_id, tok.span.start, end.end),
                     });
                 }
+                // const_assert!(cond) / const_assert!(cond, "message")
+                if name == "const_assert" && self.eat(&TokenKind::Bang) {
+                    self.expect(&TokenKind::LParen, "expected `(` after `const_assert!`")?;
+                    let cond = self.parse_expr(0)?;
+                    let message = if self.eat(&TokenKind::Comma) {
+                        match self.bump().kind {
+                            TokenKind::StrLit(s) => Some(s),
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!(
+                                        "expected string literal message in `const_assert!`, found `{other:?}`"
+                                    ),
+                                    tok.span,
+                                ));
+                                return None;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let end = self.expect(&TokenKind::RParen, "expected `)`")?.span;
+                    return Some(Expr {
+                        kind: ExprKind::ConstAssert {
+                            cond: Box::new(cond),
+                            message,
+                        },
+                        span: Span::new(tok.span.file_id, tok.span.start, end.end),
+                    });
+                }
+                // Type-parameterized built-in intrinsics: sizeof::<T>(), enum_count::<E>(), default::<T>()
+                if matches!(name.as_str(), "sizeof" | "enum_count" | "default")
+                    && self.check(&TokenKind::ColonColon)
+                    && matches!(self.peek_at(1), TokenKind::Lt)
+                {
+                    self.bump(); // ::
+                    self.bump(); // <
+                    let ty = self.parse_type()?;
+                    self.expect(&TokenKind::Gt, "expected `>` after type argument")?;
+                    self.expect(&TokenKind::LParen, "expected `(` after type argument")?;
+                    let end = self.expect(&TokenKind::RParen, "expected `)`")?.span;
+                    return Some(Expr {
+                        kind: ExprKind::TypeIntrinsic { name, ty },
+                        span: Span::new(tok.span.file_id, tok.span.start, end.end),
+                    });
+                }
                 // is_state!(expr, [mod::]Machine::State)
                 if name == "is_state" && self.eat(&TokenKind::Bang) {
                     self.expect(&TokenKind::LParen, "expected `(` after `is_state!`")?;
@@ -979,6 +1024,22 @@ impl Parser {
                 })
             }
             TokenKind::If => self.parse_if(),
+            TokenKind::Default => {
+                let tok = self.bump();
+                self.expect(&TokenKind::ColonColon, "expected `::` after `default`")?;
+                self.expect(&TokenKind::Lt, "expected `<` after `default::`")?;
+                let ty = self.parse_type()?;
+                self.expect(&TokenKind::Gt, "expected `>` after type argument")?;
+                self.expect(&TokenKind::LParen, "expected `(` after `default::<T>`")?;
+                let end = self.expect(&TokenKind::RParen, "expected `)`")?.span;
+                Some(Expr {
+                    kind: ExprKind::TypeIntrinsic {
+                        name: "default".to_string(),
+                        ty,
+                    },
+                    span: Span::new(tok.span.file_id, tok.span.start, end.end),
+                })
+            }
             TokenKind::Match => self.parse_match(),
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
@@ -1030,6 +1091,7 @@ impl Parser {
 
     fn parse_if(&mut self) -> Option<Expr> {
         let start = self.bump().span; // if
+        let is_const = self.eat(&TokenKind::Const);
         let cond = self.parse_expr_no_struct()?;
         let then_block = self.parse_block()?;
         let mut end = then_block.span.end;
@@ -1049,12 +1111,21 @@ impl Parser {
         } else {
             None
         };
-        Some(Expr {
-            kind: ExprKind::If {
+        let kind = if is_const {
+            ExprKind::IfConst {
                 cond: Box::new(cond),
                 then_block,
                 else_branch,
-            },
+            }
+        } else {
+            ExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_branch,
+            }
+        };
+        Some(Expr {
+            kind,
             span: Span::new(start.file_id, start.start, end),
         })
     }

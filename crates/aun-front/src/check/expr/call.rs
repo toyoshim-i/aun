@@ -50,6 +50,51 @@ impl<'a> FnLowerer<'a> {
                     ) {
                         return self.bcd_intrinsic(name, args, expr.span);
                     }
+                    if name == "reset_value" || name == "exit_value" {
+                        if name == "exit_value" && self.unsafe_depth == 0 {
+                            self.checker.error(
+                                "`exit_value` is unsafe and requires an `unsafe { ... }` block or `unsafe fn` (E009)",
+                                expr.span,
+                            );
+                        }
+                        if args.len() != 1 {
+                            self.checker.error(
+                                format!("`{name}()` expects exactly 1 `&mut T` argument"),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let (ptr, pty) = self.lower_expr(&args[0], None)?;
+                        let inner_ty = match pty {
+                            IrType::Ref {
+                                mutable: true,
+                                inner,
+                            } => *inner,
+                            other => {
+                                self.checker.error(
+                                    format!(
+                                        "`{name}()` requires a `&mut T` argument, found `{other:?}`"
+                                    ),
+                                    args[0].span,
+                                );
+                                return None;
+                            }
+                        };
+                        if let Some(exit_fid) = self.checker.ensure_type_exit_fn(&inner_ty) {
+                            self.emit(IrInst::Call {
+                                dst: None,
+                                func: exit_fid,
+                                args: vec![ptr],
+                            });
+                        }
+                        if name == "reset_value" {
+                            self.emit_default_bytes_to_addr(ptr, &inner_ty, expr.span);
+                        }
+                        return Some((0, IrType::Unit));
+                    }
+                    if matches!(name.as_str(), "ctz" | "clz" | "popcnt") {
+                        return self.lower_bit_intrinsic(name, args, expr.span);
+                    }
                     if name == "likely" || name == "unlikely" {
                         if args.len() != 1 {
                             self.checker.error(

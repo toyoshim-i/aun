@@ -566,6 +566,19 @@ pub enum ExprKind {
         then_block: Block,
         else_branch: Option<Box<Expr>>,
     },
+    IfConst {
+        cond: Box<Expr>,
+        then_block: Block,
+        else_branch: Option<Box<Expr>>,
+    },
+    ConstAssert {
+        cond: Box<Expr>,
+        message: Option<String>,
+    },
+    TypeIntrinsic {
+        name: String,
+        ty: TypeExpr,
+    },
     Block(Block),
     WithBank {
         banks: Vec<String>,

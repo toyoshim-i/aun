@@ -1,5 +1,6 @@
 mod call;
 pub(super) mod control;
+mod intrinsics;
 mod method_call;
 mod struct_init;
 
@@ -520,6 +521,23 @@ impl<'a> FnLowerer<'a> {
                     );
                     return None;
                 }
+                if name == "TARGET_PTR_BITS" || name == "TARGET_PTR_BYTES" {
+                    let bytes = i64::from(self.checker.program.data_layout().pointer_bytes);
+                    let val = if name == "TARGET_PTR_BITS" {
+                        bytes * 8
+                    } else {
+                        bytes
+                    };
+                    let dst = self.fresh_val();
+                    let ty = IrType::Int(IntType::U8);
+                    self.emit(IrInst::ConstInt {
+                        dst,
+                        ty: ty.clone(),
+                        val,
+                    });
+                    self.val_ranges.insert(dst, IntRange::singleton(val));
+                    return Some((dst, ty));
+                }
                 if let Some((cty, cval)) = self.checker.consts.get(name).cloned() {
                     let dst = self.fresh_val();
                     if cty == IrType::Bool {
@@ -1001,6 +1019,9 @@ impl<'a> FnLowerer<'a> {
             | ExprKind::ArrayRepeat { .. }
             | ExprKind::Match { .. }
             | ExprKind::If { .. }
+            | ExprKind::IfConst { .. }
+            | ExprKind::ConstAssert { .. }
+            | ExprKind::TypeIntrinsic { .. }
             | ExprKind::Block(_)
             | ExprKind::WithBank { .. }
             | ExprKind::Critical { .. }

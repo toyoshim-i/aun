@@ -737,6 +737,11 @@ impl Resolver {
                 cond,
                 then_block,
                 else_branch,
+            }
+            | ExprKind::IfConst {
+                cond,
+                then_block,
+                else_branch,
             } => {
                 self.rewrite_expr(mod_id, cond, locals);
                 let mut sub = locals.to_vec();
@@ -789,8 +794,11 @@ impl Resolver {
                     segments[0] = entry.mangled;
                 }
             }
-            ExprKind::Assert { cond } => {
+            ExprKind::Assert { cond } | ExprKind::ConstAssert { cond, .. } => {
                 self.rewrite_expr(mod_id, cond, locals);
+            }
+            ExprKind::TypeIntrinsic { ty, .. } => {
+                self.rewrite_type(mod_id, ty, span);
             }
             ExprKind::InlineAsm {
                 template,

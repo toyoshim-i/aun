@@ -795,6 +795,99 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some((0, IrType::Unit))
             }
+            ExprKind::ConstAssert { cond, message } => {
+                match self.checker.eval_const_expr(cond, &IrType::Bool) {
+                    Some(v) if v != 0 => {}
+                    Some(_) => {
+                        let msg = message
+                            .clone()
+                            .unwrap_or_else(|| "compile-time assertion failed".to_string());
+                        self.checker
+                            .error(format!("const_assert! failed: {msg}"), expr.span);
+                    }
+                    None => {
+                        self.checker.error(
+                            "`const_assert!` condition must be a compile-time constant expression",
+                            cond.span,
+                        );
+                    }
+                }
+                Some((0, IrType::Unit))
+            }
+            ExprKind::IfConst {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let Some(val) = self.checker.eval_const_expr(cond, &IrType::Bool) else {
+                    self.checker.error(
+                        "`if const` condition must be a compile-time constant expression",
+                        cond.span,
+                    );
+                    return None;
+                };
+                if val != 0 {
+                    self.lower_block(then_block, expected)
+                        .or(Some((0, IrType::Unit)))
+                } else if let Some(eb) = else_branch {
+                    self.lower_expr(eb, expected).or(Some((0, IrType::Unit)))
+                } else {
+                    Some((0, IrType::Unit))
+                }
+            }
+            ExprKind::TypeIntrinsic { name, ty } => match name.as_str() {
+                "sizeof" => {
+                    let resolved = self.checker.resolve_type(ty, expr.span, false);
+                    let sz = i64::from(self.checker.program.type_size_u32(&resolved));
+                    let dst = self.fresh_val();
+                    let rty = IrType::Int(IntType::U16);
+                    self.emit(IrInst::ConstInt {
+                        dst,
+                        ty: rty.clone(),
+                        val: sz,
+                    });
+                    self.val_ranges.insert(dst, IntRange::singleton(sz));
+                    Some((dst, rty))
+                }
+                "enum_count" => {
+                    let resolved = self.checker.resolve_type(ty, expr.span, false);
+                    let count = match resolved {
+                        IrType::Enum { name: ename, .. } => self
+                            .checker
+                            .enums
+                            .get(&ename)
+                            .map(|(_, variants)| variants.len() as i64)
+                            .unwrap_or(0),
+                        other => {
+                            self.checker.error(
+                                format!(
+                                    "`enum_count::<E>()` requires an enum type, found `{other:?}`"
+                                ),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                    };
+                    let dst = self.fresh_val();
+                    let rty = IrType::Int(IntType::U16);
+                    self.emit(IrInst::ConstInt {
+                        dst,
+                        ty: rty.clone(),
+                        val: count,
+                    });
+                    self.val_ranges.insert(dst, IntRange::singleton(count));
+                    Some((dst, rty))
+                }
+                "default" => {
+                    let resolved = self.checker.resolve_type(ty, expr.span, false);
+                    self.emit_default_value(&resolved, expr.span)
+                }
+                other => {
+                    self.checker
+                        .error(format!("unknown type intrinsic `{other}`"), expr.span);
+                    None
+                }
+            },
             ExprKind::InlineAsm {
                 template,
                 inputs,

@@ -541,7 +541,16 @@ The following features are implemented in the toolchain for real-world module mi
   | `io_bit_in` | `io_bit_in(addr: u8, bit: u8) -> bool` | No | Interceptable via interpreter I/O handler / mock |
   | `io_bit_out` | `io_bit_out(addr: u8, bit: u8, val: bool)` | No | Interceptable via interpreter I/O handler / mock |
   | `assert!` | `assert!(cond: bool)` | No | Traps test on `false` (also feeds VRP) |
+  | `const_assert!` | `const_assert!(cond [, "msg"])` | No | Compile-time constant assertion (fails compilation on `false`) |
+  | `if const` | `if const cond { ... } else { ... }` | No | Compile-time branch; only the taken branch is type-checked and lowered |
+  | `TARGET_PTR_BITS` / `TARGET_PTR_BYTES` | `u8` compile-time constants | No | Target pointer width in bits (`16`/`32`/`64`) or bytes (`2`/`4`/`8`) |
+  | `sizeof::<T>()` / `enum_count::<E>()` | `() -> u16` (const-evaluable) | No | Byte size of `T` / declared variant count of enum `E` |
+  | `default::<T>()` | `() -> T` | No | Constructs the universal default value of `T` |
+  | `reset_value` | `reset_value(p: &mut T)` | No | Runs recursive `on_exit` hooks for `T` and overwrites `*p` with `default::<T>()` |
+  | `exit_value` | `exit_value(p: &mut T)` | **Yes** | Runs recursive `on_exit` hooks only (0-instruction no-op if `T` has no exit hooks; caller must not re-read/re-exit before reinitialization) |
+  | `ctz` / `clz` / `popcnt` | `(x: u8 \| u16 \| u32) -> u8` | No | Trailing zeros (`ctz(0) == bits`), leading zeros (`clz(0) == bits`), population count |
   | `is_state!` | `is_state!(expr, Machine::State) -> bool` | No | Evaluates current FSM state tag |
+- **Custom Struct `on_exit` Hooks**: A `struct` may define `fn on_exit(&mut self)` in an `impl` block. When present, `Pool::free`, enclosing `state` exits, `reset_value`, and `exit_value` call that custom hook instead of automatically traversing every field (allowing containers to exit only live slots `0..self.len`).
 - **State Inspection & Assertions**: `is_state!(expr, Machine::State)` and `assert!(cond)`. `assert!(cond)` traps on violation in debug builds and `aun test`, and the optimizer uses the asserted condition to refine subsequent value ranges (including across control-flow edges) in **both** debug and release builds. It does not apply facts before the assertion or to changed/reloaded values. Violating an `assert!` in a release build (where runtime traps are stripped) is undefined behavior.
 - **Range Annotations (`T in a..=b` / `T in a..b`) & Type Aliases (`type Name = ...;`)**: Any integer or fixed-point type position (parameters, return types, locals, struct fields, and `type` aliases such as `type Vol = u8 in 0..=15;` or `type Unit = q8_8 in -1.0..=1.0;`) accepts a closed (`a..=b`) or half-open (`a..b`) range annotation, with literals or `const` identifiers (optionally negated) as bounds. Range annotations are refinement constraints on the underlying representation (operators still compute in the base width). Widening assignments are implicit; narrowing assignments require the frontend's fixed range inference (constants, ranged values, `& mask`, `>> n`, `% k`, interval arithmetic, and constant-comparison `if` narrowing) to prove containment, or an explicit conversion:
   - `x as| T` — saturating clamp to the target range (supports `_` to infer from context).

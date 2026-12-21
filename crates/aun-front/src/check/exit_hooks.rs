@@ -174,10 +174,18 @@ impl Checker {
                     .iter()
                     .any(|(_, fty, _)| self.type_has_on_exit_rec(fty, visiting))
             }
-            IrType::Struct(sid) => self.program.structs[*sid as usize]
-                .fields
-                .iter()
-                .any(|(_, fty, _)| self.type_has_on_exit_rec(fty, visiting)),
+            IrType::Struct(sid) => {
+                let sname = &self.program.structs[*sid as usize].name;
+                let custom = format!("{sname}::on_exit");
+                if self.fn_sigs.contains_key(&custom) {
+                    true
+                } else {
+                    self.program.structs[*sid as usize]
+                        .fields
+                        .iter()
+                        .any(|(_, fty, _)| self.type_has_on_exit_rec(fty, visiting))
+                }
+            }
             IrType::Array { elem, len } => *len > 0 && self.type_has_on_exit_rec(elem, visiting),
             _ => false,
         };
@@ -403,6 +411,18 @@ impl Checker {
     }
 
     fn build_struct_exit_fn(&mut self, sid: u32, wrapped: &mut [bool]) -> Option<u32> {
+        let sname = self.program.structs[sid as usize].name.clone();
+        let custom = format!("{sname}::on_exit");
+        if let Some(sig) = self.fn_sigs.get(&custom).cloned() {
+            let expected_self = IrType::Ref {
+                mutable: true,
+                inner: Box::new(IrType::Struct(sid)),
+            };
+            if sig.params.len() == 1 && sig.params[0] == expected_self && sig.ret_ty == IrType::Unit
+            {
+                return Some(sig.id);
+            }
+        }
         let fields: Vec<(IrType, u16)> = self.program.structs[sid as usize]
             .fields
             .iter()

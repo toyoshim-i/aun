@@ -925,3 +925,91 @@ fn level1_reference_returns_and_active_borrow_tracking() {
         );
     }
 }
+
+#[test]
+fn step3a_core_primitives_typecheck_and_rejections() {
+    // 1. const_assert!, if const (dead branch skipped), TARGET_PTR_BITS/BYTES,
+    //    sizeof, enum_count, default, reset_value, unsafe exit_value, struct on_exit, ctz/clz/popcnt.
+    let ok_src = r#"
+        enum Dir : u8 { Up = 0, Down = 1, Left = 2, Right = 3 }
+
+        struct Item {
+            x: u8 = 7u8,
+            y: u16 = 300u16,
+        }
+
+        static mut EXITS: u8 = 0u8;
+
+        struct CustomBox {
+            count: u8,
+        }
+
+        impl CustomBox {
+            fn on_exit(&mut self) {
+                EXITS = EXITS +% self.count;
+            }
+        }
+
+        pub fn run(v: u8, w: u16) -> u16 {
+            const_assert!(sizeof::<Item>() == 3 && enum_count::<Dir>() == 4, "layout check");
+            const_assert!(TARGET_PTR_BITS == 16 && TARGET_PTR_BYTES == 2);
+
+            let picked: u16 = if const TARGET_PTR_BITS == 16 {
+                sizeof::<Item>() +% enum_count::<Dir>()
+            } else {
+                // Dead branch: intentionally invalid call must not be typechecked.
+                nonexistent_dead_branch_fn(123u8)
+            };
+
+            let mut it: Item = default::<Item>();
+            reset_value(&mut it);
+
+            let mut cb = CustomBox { count: 3u8 };
+            unsafe { exit_value(&mut cb); }
+            reset_value(&mut cb);
+
+            let b: u8 = ctz(v) +% clz(v) +% popcnt(w);
+            picked +% (b as u16) +% (it.x as u16) +% it.y
+        }
+    "#;
+    crate::compile_str(0, ok_src).expect("Step 3a primitives should compile");
+
+    // 2. Failing const_assert! reports custom message.
+    let err_ca = crate::compile_str(
+        0,
+        r#"
+            pub fn main() {
+                const_assert!(1 == 2, "must fail");
+            }
+        "#,
+    )
+    .expect_err("false const_assert! must fail");
+    assert!(err_ca.iter().any(|e| e.message.contains("must fail")));
+
+    // 3. exit_value outside unsafe is rejected (E009).
+    let err_exit = crate::compile_str(
+        0,
+        r#"
+            pub fn main() {
+                let mut x: u8 = 1u8;
+                exit_value(&mut x);
+            }
+        "#,
+    )
+    .expect_err("exit_value outside unsafe must fail");
+    assert!(err_exit.iter().any(|e| e.message.contains("unsafe")));
+
+    // 4. ctz/clz/popcnt reject signed integers.
+    let err_bit = crate::compile_str(
+        0,
+        r#"
+            pub fn main(x: i8) -> u8 { ctz(x) }
+        "#,
+    )
+    .expect_err("ctz on signed integer must fail");
+    assert!(
+        err_bit
+            .iter()
+            .any(|e| e.message.contains("unsigned integer"))
+    );
+}

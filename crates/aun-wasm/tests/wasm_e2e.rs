@@ -895,3 +895,78 @@ fn level1_ref_return_executes_on_wasm_vm() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[7]).unwrap(), Some(67));
 }
+
+#[test]
+fn step3a_primitives_and_struct_on_exit_execute_on_wasm_vm() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        enum Color : u8 { Red = 0, Green = 1, Blue = 2 }
+
+        static mut EXIT_COUNT: u32 = 0u32;
+
+        struct Item {
+            tag: u8,
+        }
+
+        impl Item {
+            fn on_exit(&mut self) {
+                EXIT_COUNT = EXIT_COUNT +% (self.tag as u32);
+            }
+        }
+
+        struct MiniVec2 {
+            buf: [Item; 2],
+            len: u8,
+        }
+
+        impl MiniVec2 {
+            fn on_exit(&mut self) {
+                let n = self.len;
+                for i in 0u8..n {
+                    unsafe { exit_value(&mut self.buf[i]); }
+                }
+            }
+        }
+
+        pub fn test_bits(x: u8, y: u16) -> u32 {
+            const_assert!(TARGET_PTR_BITS == 32 && TARGET_PTR_BYTES == 4);
+            const_assert!(enum_count::<Color>() == 3);
+            let a = ctz(x) as u32;
+            let b = clz(x) as u32;
+            let c = popcnt(y) as u32;
+            let d = if const TARGET_PTR_BITS == 32 {
+                sizeof::<Color>() as u32
+            } else {
+                invalid_dead_fn()
+            };
+            (a << 16u32) | (b << 8u32) | (c +% d)
+        }
+
+        pub fn test_exits() -> u32 {
+            EXIT_COUNT = 0u32;
+            let mut v: MiniVec2 = default::<MiniVec2>();
+            v.buf[0].tag = 10u8;
+            v.buf[1].tag = 99u8;
+            // Only index 0 is live (`len == 1`); custom `on_exit` must skip index 1!
+            v.len = 1u8;
+            reset_value(&mut v);
+            EXIT_COUNT
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm step3a");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm step3a");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    // x = 0x10 (0b0001_0000): ctz=4, clz=3; y = 0xA501 (popcnt=5) + sizeof::<Color>()=1 => 6
+    assert_eq!(
+        vm.call_export("test_bits", &[0x10, 0xA501]).unwrap(),
+        Some((4 << 16) | (3 << 8) | 6)
+    );
+    // x = 0: ctz=8, clz=8; y = 0 (popcnt=0) + 1 => 1
+    assert_eq!(
+        vm.call_export("test_bits", &[0, 0]).unwrap(),
+        Some((8 << 16) | (8 << 8) | 1)
+    );
+    // Custom struct on_exit exits only buf[0] (note=10), skipping buf[1] (note=99).
+    assert_eq!(vm.call_export("test_exits", &[]).unwrap(), Some(10));
+}

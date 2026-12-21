@@ -58,11 +58,18 @@ impl Checker {
                     name: path[0].clone(),
                     repr: *repr,
                 }),
-            ExprKind::Ident(name) => self
-                .consts
-                .get(name)
-                .map(|(ty, _)| ty.clone())
-                .or_else(|| self.const_decl_types.get(name).cloned()),
+            ExprKind::Ident(name) => {
+                if name == "TARGET_PTR_BITS" || name == "TARGET_PTR_BYTES" {
+                    return Some(IrType::Int(IntType::U8));
+                }
+                self.consts
+                    .get(name)
+                    .map(|(ty, _)| ty.clone())
+                    .or_else(|| self.const_decl_types.get(name).cloned())
+            }
+            ExprKind::TypeIntrinsic { name, .. } if name == "sizeof" || name == "enum_count" => {
+                Some(IrType::Int(IntType::U16))
+            }
             ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty, expr.span, false)),
             ExprKind::IntLit { suffix, .. } => Some(if let Some(suffix) = suffix {
                 self.resolve_type(&TypeExpr::Named(suffix.clone()), expr.span, false)
@@ -209,14 +216,75 @@ impl Checker {
                     None
                 }
             }
-            ExprKind::Ident(name) => self.consts.get(name).map(|(_, v)| *v),
+            ExprKind::Ident(name) => {
+                if name == "TARGET_PTR_BITS" {
+                    return Some(i64::from(self.program.data_layout().pointer_bytes) * 8);
+                }
+                if name == "TARGET_PTR_BYTES" {
+                    return Some(i64::from(self.program.data_layout().pointer_bytes));
+                }
+                self.consts.get(name).map(|(_, v)| *v)
+            }
+            ExprKind::TypeIntrinsic { name, ty } => match name.as_str() {
+                "sizeof" => {
+                    let resolved = self.resolve_type(ty, expr.span, false);
+                    Some(i64::from(self.program.type_size_u32(&resolved)))
+                }
+                "enum_count" => {
+                    let resolved = self.resolve_type(ty, expr.span, false);
+                    match resolved {
+                        IrType::Enum { name: ename, .. } => self
+                            .enums
+                            .get(&ename)
+                            .map(|(_, variants)| variants.len() as i64),
+                        other => {
+                            self.error(
+                                format!(
+                                    "`enum_count::<E>()` requires an enum type, found `{other:?}`"
+                                ),
+                                expr.span,
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            },
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
             } => self.eval_const_expr(inner, expected_ty).map(|v| -v),
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => {
+                if *expected_ty == IrType::Bool {
+                    self.eval_const_expr(inner, &IrType::Bool)
+                        .map(|v| if v == 0 { 1 } else { 0 })
+                } else {
+                    self.eval_const_expr(inner, expected_ty).map(|v| !v)
+                }
+            }
             ExprKind::Binary { op, lhs, rhs, .. } => {
-                let l = self.eval_const_expr(lhs, expected_ty)?;
-                let r = self.eval_const_expr(rhs, expected_ty)?;
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let l = self.eval_const_expr(lhs, &IrType::Bool)? != 0;
+                    let r = self.eval_const_expr(rhs, &IrType::Bool)? != 0;
+                    return Some(if matches!(op, BinOp::And) {
+                        i64::from(l && r)
+                    } else {
+                        i64::from(l || r)
+                    });
+                }
+                let cmp_ty = if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) {
+                    IrType::Int(IntType::I32)
+                } else {
+                    expected_ty.clone()
+                };
+                let l = self.eval_const_expr(lhs, &cmp_ty)?;
+                let r = self.eval_const_expr(rhs, &cmp_ty)?;
                 match op {
                     BinOp::Add => l.checked_add(r),
                     BinOp::Sub => l.checked_sub(r),
@@ -228,6 +296,12 @@ impl Checker {
                     BinOp::BitXor => Some(l ^ r),
                     BinOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
                     BinOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
+                    BinOp::Eq => Some(i64::from(l == r)),
+                    BinOp::Ne => Some(i64::from(l != r)),
+                    BinOp::Lt => Some(i64::from(l < r)),
+                    BinOp::Le => Some(i64::from(l <= r)),
+                    BinOp::Gt => Some(i64::from(l > r)),
+                    BinOp::Ge => Some(i64::from(l >= r)),
                     _ => None,
                 }
             }
@@ -484,6 +558,26 @@ impl Checker {
                     };
                     let off = *offset as usize;
                     let fsz = self.program.type_size(fty) as usize;
+                    out[off..off + fsz].copy_from_slice(&fb[..fsz]);
+                }
+                Some(out)
+            }
+            IrType::Machine(mid) => {
+                let mdef = &self.program.machines[*mid as usize];
+                let mut out = vec![0u8; mdef.total_size as usize];
+                let tag_off = mdef.tag_offset as usize;
+                if tag_off < out.len() {
+                    out[tag_off] = mdef.initial_state;
+                }
+                let shared: Vec<(String, IrType, u16)> = mdef.shared_fields.clone();
+                for (fname, fty, offset) in shared {
+                    let frange = self
+                        .machine_shared_field_ranges
+                        .get(&(*mid, fname))
+                        .copied();
+                    let fb = self.default_bytes_for_type(&fty, frange)?;
+                    let off = offset as usize;
+                    let fsz = self.program.type_size(&fty) as usize;
                     out[off..off + fsz].copy_from_slice(&fb[..fsz]);
                 }
                 Some(out)
