@@ -902,6 +902,257 @@ fn fmt_owner(program: &IrProgram, owner: OverlayOwner) -> String {
     }
 }
 
+/// Clones internal helpers marked `#[overlay(clone)]` / `#[overlay_clone]` (together with their
+/// exclusive private transitive callees) into each calling `#[swap_boundary]` overlay instead of
+/// letting multi-boundary LCA promotion pull their code and Uchiguri frame RAM into Resident (#843).
+pub fn clone_overlay_helpers(program: &mut IrProgram) {
+    if program.overlay_clone_fns.is_empty()
+        || !program.machines.iter().any(|m| {
+            m.states
+                .iter()
+                .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+        })
+    {
+        return;
+    }
+
+    let Ok(plan) = partition_program(program, &[]) else {
+        return;
+    };
+    let mut fn_owner = plan.fn_owner;
+
+    // Collect address-taken functions (cannot safely rewrite indirect calls to per-boundary clones).
+    let mut addr_taken: HashSet<usize> = HashSet::new();
+    for func in &program.functions {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrFn {
+                    target: IrFnTarget::Fn(cid),
+                    ..
+                } = inst
+                {
+                    addr_taken.insert(*cid as usize);
+                }
+            }
+        }
+    }
+
+    // Build direct call-graph adjacency (`callers_of` and `callees_of`).
+    let mut callers_of: Vec<HashSet<usize>> = vec![HashSet::new(); program.functions.len()];
+    let mut callees_of: Vec<HashSet<usize>> = vec![HashSet::new(); program.functions.len()];
+    for (fi, func) in program.functions.iter().enumerate() {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::Call { func: cid, .. } = inst {
+                    let c = *cid as usize;
+                    if c < program.functions.len() {
+                        callers_of[c].insert(fi);
+                        callees_of[fi].insert(c);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut roots: Vec<usize> = program
+        .overlay_clone_fns
+        .iter()
+        .map(|&id| id as usize)
+        .collect();
+    roots.sort_unstable();
+
+    let is_clonable = |prog: &IrProgram, addr_taken: &HashSet<usize>, fi: usize| -> bool {
+        let Some(f) = prog.functions.get(fi) else {
+            return false;
+        };
+        !f.is_pub
+            && !f.is_test
+            && !f.blocks.is_empty()
+            && f.owner_state.is_none()
+            && f.interrupt_source.is_none()
+            && !prog.isr_entries.contains_key(&(fi as u32))
+            && prog.entry_fn != Some(fi as u32)
+            && !addr_taken.contains(&fi)
+    };
+
+    for root in roots {
+        if !is_clonable(program, &addr_taken, root) {
+            continue;
+        }
+
+        // Expand `cluster` to include private transitive callees whose callers are all inside `cluster`.
+        let mut cluster: HashSet<usize> = HashSet::new();
+        cluster.insert(root);
+        loop {
+            let mut added = false;
+            let snapshot: Vec<usize> = cluster.iter().copied().collect();
+            for u in snapshot {
+                for &v in &callees_of[u] {
+                    if cluster.contains(&v) || !is_clonable(program, &addr_taken, v) {
+                        continue;
+                    }
+                    if callers_of[v].iter().all(|c| cluster.contains(c)) {
+                        cluster.insert(v);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Gather external callers and their boundary owners.
+        let mut ext_callers: Vec<usize> = Vec::new();
+        let mut ext_seen: HashSet<usize> = HashSet::new();
+        for &u in &cluster {
+            for &c in &callers_of[u] {
+                if !cluster.contains(&c) && ext_seen.insert(c) {
+                    ext_callers.push(c);
+                }
+            }
+        }
+
+        let mut boundaries: std::collections::BTreeSet<(u32, u8)> =
+            std::collections::BTreeSet::new();
+        let mut has_resident_caller = false;
+        for &c in &ext_callers {
+            match fn_owner.get(c).copied().unwrap_or(OverlayOwner::Resident) {
+                OverlayOwner::Resident => {
+                    has_resident_caller = true;
+                    break;
+                }
+                OverlayOwner::Boundary(mid, sid) => {
+                    boundaries.insert((mid, sid));
+                }
+            }
+        }
+        if has_resident_caller || boundaries.len() < 2 {
+            continue;
+        }
+
+        let mut cluster_vec: Vec<usize> = cluster.iter().copied().collect();
+        cluster_vec.sort_unstable();
+
+        // Clone `cluster` once per calling boundary and rewrite callers owned by that boundary.
+        for (mid, sid) in boundaries {
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            for &orig_idx in &cluster_vec {
+                let new_id = program.functions.len() as u32;
+                remap.insert(orig_idx as u32, new_id);
+                let mut cloned = program.functions[orig_idx].clone();
+                cloned.id = new_id;
+                cloned.name = format!("{}__ovlclone_{mid}_{sid}", cloned.name);
+                cloned.overlay_state = None;
+                cloned.export_name = None;
+                program.functions.push(cloned);
+                fn_owner.push(OverlayOwner::Boundary(mid, sid));
+                callers_of.push(HashSet::new());
+                callees_of.push(HashSet::new());
+
+                let orig_u32 = orig_idx as u32;
+                if let Some(&fid) = program.fn_source_files.get(&orig_u32) {
+                    program.fn_source_files.insert(new_id, fid);
+                }
+                if let Some(&goal) = program.fn_opt_goals.get(&orig_u32) {
+                    program.fn_opt_goals.insert(new_id, goal);
+                }
+                if let Some(sp) = program.fn_spaces.get(&orig_u32).cloned() {
+                    program.fn_spaces.insert(new_id, sp);
+                }
+                if program.fn_cold.contains(&orig_u32) {
+                    program.fn_cold.insert(new_id);
+                }
+                if program.enum_match_fns.contains(&orig_u32) {
+                    program.enum_match_fns.insert(new_id);
+                }
+                if program.fixed_abi_fns.contains(&orig_u32) {
+                    program.fixed_abi_fns.insert(new_id);
+                }
+                if let Some(sp) = program.fixed_abi_stack_params.get(&orig_u32).cloned() {
+                    program.fixed_abi_stack_params.insert(new_id, sp);
+                }
+                if let Some(&rb) = program.reentrant_budgets.get(&orig_u32) {
+                    program.reentrant_budgets.insert(new_id, rb);
+                }
+                let local_sp: Vec<(SlotId, String)> = program
+                    .local_spaces
+                    .iter()
+                    .filter(|&(&(f, _), _)| f == orig_u32)
+                    .map(|(&(_, s), v)| (s, v.clone()))
+                    .collect();
+                for (s, v) in local_sp {
+                    program.local_spaces.insert((new_id, s), v);
+                }
+                let local_rg: Vec<(SlotId, (i64, i64))> = program
+                    .local_ranges
+                    .iter()
+                    .filter(|&(&(f, _), _)| f == orig_u32)
+                    .map(|(&(_, s), &v)| (s, v))
+                    .collect();
+                for (s, v) in local_rg {
+                    program.local_ranges.insert((new_id, s), v);
+                }
+            }
+
+            // Rewrite intra-cluster calls inside the newly created clones and record graph edges.
+            for &orig_idx in &cluster_vec {
+                let new_idx = remap[&(orig_idx as u32)] as usize;
+                for bb in &mut program.functions[new_idx].blocks {
+                    for inst in &mut bb.insts {
+                        if let IrInst::Call { func: cid, .. } = inst {
+                            if let Some(&mapped) = remap.get(cid) {
+                                *cid = mapped;
+                            }
+                            let c = *cid as usize;
+                            if c < callers_of.len() {
+                                callers_of[c].insert(new_idx);
+                                callees_of[new_idx].insert(c);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rewrite external callers owned by `(mid, sid)` to call the `(mid, sid)` clones.
+            for &caller_idx in &ext_callers {
+                if fn_owner[caller_idx] != OverlayOwner::Boundary(mid, sid) {
+                    continue;
+                }
+                for bb in &mut program.functions[caller_idx].blocks {
+                    for inst in &mut bb.insts {
+                        if let IrInst::Call { func: cid, .. } = inst
+                            && let Some(&mapped) = remap.get(cid)
+                        {
+                            let old_c = *cid as usize;
+                            *cid = mapped;
+                            callers_of[old_c].remove(&caller_idx);
+                            callees_of[caller_idx].remove(&old_c);
+                            callers_of[mapped as usize].insert(caller_idx);
+                            callees_of[caller_idx].insert(mapped as usize);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clear original bodies now that all external callers have been redirected to clones.
+        for &orig_idx in &cluster_vec {
+            let old_callees: Vec<usize> = callees_of[orig_idx].drain().collect();
+            for c in old_callees {
+                callers_of[c].remove(&orig_idx);
+            }
+            let orig = &mut program.functions[orig_idx];
+            orig.blocks.clear();
+            orig.locals.clear();
+            orig.param_count = 0;
+            orig.next_val = 0;
+        }
+    }
+
+    program.overlay_clone_fns.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -455,6 +455,11 @@ where
         });
     }
 
+    if !prog.overlay_clone_fns.is_empty() {
+        let _t = crate::timings::phase("ir::overlay_clone");
+        crate::overlay::clone_overlay_helpers(&mut prog);
+    }
+
     if profile.uses_uchiguri_static_frames {
         let _t = crate::timings::phase("ir::split_isr");
         crate::call_graph::split_isr_shared_reentrant_fns(&mut prog);

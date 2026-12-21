@@ -407,3 +407,175 @@ pub fn main() -> u8 {
         }
     }
 }
+
+#[test]
+fn issue843_overlay_clone_keeps_shared_cold_helper_and_ram_out_of_resident_and_sibling_leaves() {
+    let make_src = |attr: &str| {
+        format!(
+            r#"
+#[dispatch(patchable)]
+machine Game {{
+    state Boot;
+    #[swap_boundary]
+    state Front {{
+        #[swap_boundary]
+        state AnimTest;
+        initial AnimTest;
+    }}
+    #[swap_boundary]
+    state Play {{
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage5B;
+        initial System;
+    }}
+    initial Boot;
+    transitions {{
+        Boot -> Front;
+        Boot -> Play;
+        Play::System -> Play::Stage5B;
+    }}
+
+    on Boot {{
+        fn tick(&mut self) -> u8 {{ 0u8 }}
+    }}
+    on Front::AnimTest {{
+        fn tick(&mut self) -> u8 {{ r2p_load(11u8) }}
+    }}
+    on Play::System {{
+        fn tick(&mut self) -> u8 {{ r2p_load(22u8) }}
+    }}
+    on Play::Stage5B {{
+        fn tick(&mut self) -> u8 {{
+            let mut stage_buf: [u8; 64] = [0u8; 64];
+            let mut i: u8 = 0u8;
+            while i < 64u8 {{
+                stage_buf[i] = i +% 7u8;
+                i = i +% 1u8;
+            }}
+            stage_buf[63u8]
+        }}
+    }}
+}}
+
+static mut G_GAME: Game;
+
+#[inline(never)]
+fn r2p_decode_row(seed: u8) -> u8 {{
+    let mut row: [u8; 64] = [0u8; 64];
+    let mut i: u8 = 0u8;
+    let mut acc: u8 = seed;
+    while i < 64u8 {{
+        acc = acc +% i +% 3u8;
+        row[i] = acc;
+        i = i +% 1u8;
+    }}
+    row[63u8] ^ row[0u8]
+}}
+
+{attr}
+#[inline(never)]
+fn r2p_load(seed: u8) -> u8 {{
+    let a: u8 = r2p_decode_row(seed);
+    let b: u8 = r2p_decode_row(seed +% 1u8);
+    a +% b
+}}
+
+pub fn main() -> u8 {{
+    G_GAME.goto(Front);
+    let x: u8 = G_GAME.tick();
+    G_GAME.goto(Play);
+    let y: u8 = G_GAME.tick();
+    G_GAME.goto(Play::Stage5B);
+    let z: u8 = G_GAME.tick();
+    x +% y +% z
+}}
+"#
+        )
+    };
+
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+
+    let prog_shared = aun_front::compile_str(0, &make_src("")).expect("front #843 shared");
+    let res_shared = aun_z80::compile_z80_with_options(&prog_shared, &[], opts.clone())
+        .expect("compile #843 shared");
+
+    let prog_cloned =
+        aun_front::compile_str(0, &make_src("#[overlay(clone)]")).expect("front #843 cloned");
+    let res_cloned = aun_z80::compile_z80_with_options(&prog_cloned, &[], opts.clone())
+        .expect("compile #843 cloned");
+
+    assert!(
+        res_cloned.max_stack_bytes.is_some(),
+        "issue #843: cloned overlay helpers must preserve static stack analysis"
+    );
+    assert!(
+        !res_cloned.asm_listing.contains("r2p_load")
+            && !res_cloned.asm_listing.contains("r2p_decode_row"),
+        "issue #843: #[overlay(clone)] helper and its private callee must not be promoted to Resident:\n{}",
+        res_cloned.asm_listing
+    );
+    assert!(
+        res_cloned.resident_bin.len() < res_shared.resident_bin.len(),
+        "issue #843: Resident code size must shrink when helper is cloned into leaf overlays ({} vs {})",
+        res_cloned.resident_bin.len(),
+        res_shared.resident_bin.len()
+    );
+    assert!(
+        res_cloned.ram_bytes + 64 <= res_shared.ram_bytes,
+        "issue #843: peak Uchiguri RAM must shrink by at least 64 bytes when cloned helper overlaps Stage5B ({} vs {})",
+        res_cloned.ram_bytes,
+        res_shared.ram_bytes
+    );
+
+    // Verify clones landed only in the two calling leaf overlays (`AnimTest` and `System`),
+    // not in sibling `Stage5B`.
+    let mut anim_has_clone = false;
+    let mut sys_has_clone = false;
+    for blob in &res_cloned.overlays {
+        if blob.state_name.contains("AnimTest") {
+            anim_has_clone = blob.asm_listing.contains("r2p_load__ovlclone_")
+                && blob.asm_listing.contains("r2p_decode_row__ovlclone_");
+        } else if blob.state_name.contains("System") {
+            sys_has_clone = blob.asm_listing.contains("r2p_load__ovlclone_")
+                && blob.asm_listing.contains("r2p_decode_row__ovlclone_");
+        } else if blob.state_name.contains("Stage5B") {
+            assert!(
+                !blob.asm_listing.contains("r2p_load")
+                    && !blob.asm_listing.contains("r2p_decode_row"),
+                "issue #843: non-calling sibling overlay Stage5B must not receive cloned helper:\n{}",
+                blob.asm_listing
+            );
+        }
+    }
+    assert!(
+        anim_has_clone && sys_has_clone,
+        "issue #843: both calling leaf overlays (AnimTest={anim_has_clone}, System={sys_has_clone}) must receive cloned helpers"
+    );
+
+    // Alias attribute `#[overlay_clone]` must behave identically.
+    let prog_alias =
+        aun_front::compile_str(0, &make_src("#[overlay_clone]")).expect("front #843 alias");
+    let res_alias =
+        aun_z80::compile_z80_with_options(&prog_alias, &[], opts).expect("compile #843 alias");
+    assert!(
+        !res_alias.asm_listing.contains("r2p_load")
+            && !res_alias.asm_listing.contains("r2p_decode_row"),
+        "issue #843: #[overlay_clone] alias must keep helper out of Resident"
+    );
+
+    // `#[overlay(clone)]` on `pub fn` must be rejected cleanly at frontend check time.
+    let bad_pub = r#"
+#[overlay(clone)]
+pub fn bad() -> u8 { 1u8 }
+"#;
+    assert!(
+        aun_front::compile_str(0, bad_pub).is_err(),
+        "issue #843: #[overlay(clone)] on pub fn must be rejected"
+    );
+}

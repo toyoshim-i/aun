@@ -870,12 +870,20 @@ impl Checker {
             ret_ty
         };
 
+        let mut is_overlay_clone = f.attrs.iter().any(|a| a.name == "overlay_clone");
         let owner_state = f
             .attrs
             .iter()
             .find(|a| a.name == "overlay")
             .and_then(|a| a.args.first())
-            .and_then(|arg| self.resolve_overlay_owner_state(arg, f.span));
+            .and_then(|arg| {
+                if arg.trim() == "clone" {
+                    is_overlay_clone = true;
+                    None
+                } else {
+                    self.resolve_overlay_owner_state(arg, f.span)
+                }
+            });
         let mock_target = f
             .attrs
             .iter()
@@ -1067,8 +1075,8 @@ impl Checker {
                     }
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
-                | "overlay" | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding"
-                | "cfg" => {}
+                | "overlay" | "overlay_clone" | "mock" | "budget" | "requires" | "export_name"
+                | "fixed_rounding" | "cfg" => {}
                 other => {
                     self.error(
                         format!(
@@ -1149,6 +1157,23 @@ impl Checker {
         });
         if f.span.file_id != u16::MAX {
             self.program.fn_source_files.insert(id, f.span.file_id);
+        }
+        if is_overlay_clone {
+            if f.is_pub
+                || self.program.functions[id as usize]
+                    .interrupt_source
+                    .is_some()
+                || self.program.isr_entries.contains_key(&id)
+            {
+                self.error(
+                    format!(
+                        "`#[overlay(clone)]` is only allowed on internal non-ISR helper functions (`{sig_name}`)"
+                    ),
+                    f.span,
+                );
+            } else {
+                self.program.overlay_clone_fns.insert(id);
+            }
         }
         if !specialize_params.is_empty() {
             self.program.specialize_params.insert(id, specialize_params);
