@@ -1962,3 +1962,130 @@ pub fn main() -> u8 {
     assert_eq!(cpu.a, 12);
     assert_eq!(&cpu.ram[0x9100..0x9108], &[1, 2, 3, 4, 11, 12, 13, 14]);
 }
+
+#[test]
+fn issue834_align256_lut_pair_no_ram_spill_and_rrca_carry_after_spill() {
+    let src = r#"
+#[align(256)]
+const Y_LO: [u8; 200] = [
+    0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8, 128u8, 208u8,
+    32u8, 112u8, 192u8, 16u8, 96u8, 176u8, 0u8, 80u8, 160u8, 240u8,
+    64u8, 144u8, 224u8, 48u8, 128u8, 208u8, 32u8, 112u8, 192u8, 16u8,
+    96u8, 176u8, 0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8,
+    128u8, 208u8, 32u8, 112u8, 192u8, 16u8, 96u8, 176u8, 0u8, 80u8,
+    160u8, 240u8, 64u8, 144u8, 224u8, 48u8, 128u8, 208u8, 32u8, 112u8,
+    192u8, 16u8, 96u8, 176u8, 0u8, 80u8, 160u8, 240u8, 64u8, 144u8,
+    224u8, 48u8, 128u8, 208u8, 32u8, 112u8, 192u8, 16u8, 96u8, 176u8,
+    0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8, 128u8, 208u8,
+    32u8, 112u8, 192u8, 16u8, 96u8, 176u8, 0u8, 80u8, 160u8, 240u8,
+    64u8, 144u8, 224u8, 48u8, 128u8, 208u8, 32u8, 112u8, 192u8, 16u8,
+    96u8, 176u8, 0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8,
+    128u8, 208u8, 32u8, 112u8, 192u8, 16u8, 96u8, 176u8, 0u8, 80u8,
+    160u8, 240u8, 64u8, 144u8, 224u8, 48u8, 128u8, 208u8, 32u8, 112u8,
+    192u8, 16u8, 96u8, 176u8, 0u8, 80u8, 160u8, 240u8, 64u8, 144u8,
+    224u8, 48u8, 128u8, 208u8, 32u8, 112u8, 192u8, 16u8, 96u8, 176u8,
+    0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8, 128u8, 208u8,
+    32u8, 112u8, 192u8, 16u8, 96u8, 176u8, 0u8, 80u8, 160u8, 240u8,
+    64u8, 144u8, 224u8, 48u8, 128u8, 208u8, 32u8, 112u8, 192u8, 16u8,
+    96u8, 176u8, 0u8, 80u8, 160u8, 240u8, 64u8, 144u8, 224u8, 48u8
+];
+
+#[align(256)]
+const Y_HI: [u8; 200] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8,
+    6u8, 6u8, 6u8, 7u8, 7u8, 7u8, 8u8, 8u8, 8u8, 9u8,
+    9u8, 9u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 11u8, 12u8,
+    12u8, 12u8, 13u8, 13u8, 13u8, 14u8, 14u8, 14u8, 15u8, 15u8,
+    15u8, 15u8, 16u8, 16u8, 16u8, 17u8, 17u8, 17u8, 18u8, 18u8,
+    18u8, 19u8, 19u8, 19u8, 20u8, 20u8, 20u8, 20u8, 21u8, 21u8,
+    21u8, 22u8, 22u8, 22u8, 23u8, 23u8, 23u8, 24u8, 24u8, 24u8,
+    25u8, 25u8, 25u8, 25u8, 26u8, 26u8, 26u8, 27u8, 27u8, 27u8,
+    28u8, 28u8, 28u8, 29u8, 29u8, 29u8, 30u8, 30u8, 30u8, 30u8,
+    31u8, 31u8, 31u8, 32u8, 32u8, 32u8, 33u8, 33u8, 33u8, 34u8,
+    34u8, 34u8, 35u8, 35u8, 35u8, 35u8, 36u8, 36u8, 36u8, 37u8,
+    37u8, 37u8, 38u8, 38u8, 38u8, 39u8, 39u8, 39u8, 40u8, 40u8,
+    40u8, 40u8, 41u8, 41u8, 41u8, 42u8, 42u8, 42u8, 43u8, 43u8,
+    43u8, 44u8, 44u8, 44u8, 45u8, 45u8, 45u8, 45u8, 46u8, 46u8,
+    46u8, 47u8, 47u8, 47u8, 48u8, 48u8, 48u8, 49u8, 49u8, 49u8,
+    50u8, 50u8, 50u8, 50u8, 51u8, 51u8, 51u8, 52u8, 52u8, 52u8,
+    53u8, 53u8, 53u8, 54u8, 54u8, 54u8, 55u8, 55u8, 55u8, 55u8,
+    56u8, 56u8, 56u8, 57u8, 57u8, 57u8, 58u8, 58u8, 58u8, 59u8,
+    59u8, 59u8, 60u8, 60u8, 60u8, 60u8, 61u8, 61u8, 61u8, 62u8
+];
+
+static mut SINK_MASK: u8 = 0u8;
+
+#[inline(never)]
+pub fn gvram_off_lut(y: u8 in 0..=199, col: u8) -> u16 {
+    let lo: u8 = Y_LO[y];
+    let hi: u8 = Y_HI[y];
+    (((hi as u16) << 8u16) | (lo as u16)) +% (col as u16)
+}
+
+#[inline(never)]
+pub fn step_rot_wrap(mask0: u8, off0: u16, n: u8) -> u16 {
+    let mut mask: u8 = mask0;
+    let mut off: u16 = off0;
+    for _i in 0u8..n {
+        mask = (mask >> 1u8) | (mask << 7u8);
+        SINK_MASK = mask;
+        if (mask & 0x80u8) != 0u8 {
+            off = off +% 1u16;
+        }
+    }
+    off
+}
+
+pub fn main() -> u16 {
+    let base = gvram_off_lut(4u8, 5u8);
+    step_rot_wrap(0x01u8, base, 2u8)
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #834");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #834");
+
+    let lut_asm = out
+        .asm_listing
+        .split("\ngvram_off_lut:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !lut_asm.contains("__aun_ram") && lut_asm.contains("ld h, (hl)"),
+        "issue #834: expected zero-spill aligned256 LUT pair assembly:\n{lut_asm}"
+    );
+
+    let rot_asm = out
+        .asm_listing
+        .split("\nstep_rot_wrap:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        rot_asm.contains("rrca") && !rot_asm.contains("and 0x80") && rot_asm.contains("jr nc"),
+        "issue #834: expected rrca + jr nc without `and 0x80`:\n{rot_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    // y=4 -> 320, col=5 -> 325; mask=0x01 -> rrca -> 0x80 (wrap +1 -> 326) -> rrca -> 0x40 (no wrap)
+    assert_eq!(cpu.hl(), 326);
+}
