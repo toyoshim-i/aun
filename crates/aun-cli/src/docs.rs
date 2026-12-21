@@ -12,7 +12,12 @@ pub fn create_doc_engine() -> DocEngine {
             CategoryConfig::new("guide", "Guides"),
             CategoryConfig::new("rule", "Diagnostic Rules"),
         ]);
-    engine.add_pages(include!(concat!(env!("OUT_DIR"), "/agent_man_pages.rs")));
+    let pages = include!(concat!(env!("OUT_DIR"), "/agent_man_pages.rs"));
+    engine.add_pages(
+        pages
+            .into_iter()
+            .filter(|(path, _)| !path.contains("/proposals/") && !path.contains("\\proposals\\")),
+    );
     engine
 }
 
