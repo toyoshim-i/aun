@@ -2089,3 +2089,55 @@ pub fn main() -> u16 {
     // y=4 -> 320, col=5 -> 325; mask=0x01 -> rrca -> 0x80 (wrap +1 -> 326) -> rrca -> 0x40 (no wrap)
     assert_eq!(cpu.hl(), 326);
 }
+
+#[test]
+fn issue835_delay_cycles_nop_only_preserves_param_e_without_ram_spill() {
+    let src = r#"
+#[inline(never)]
+pub fn opn_write_repro(reg: u8, val: u8) {
+    for _i in 0u8..16u8 {
+        if (unsafe { io_in(0x44u8) } & 0x80u8) == 0u8 {
+            break;
+        }
+    }
+    unsafe { io_out(0x44u8, reg); }
+    delay_cycles(17u16);
+    unsafe { io_out(0x45u8, val); }
+}
+
+pub fn main() {
+    opn_write_repro(0x28u8, 0x05u8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #835");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #835");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nopn_write_repro:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert_eq!(
+        fn_asm.matches("\n    nop").count(),
+        5,
+        "issue #835: expected 5 NOPs for delay_cycles(17):\n{fn_asm}"
+    );
+    let after_reg_out = fn_asm.split("out (0x44), a").nth(1).unwrap_or(fn_asm);
+    assert!(
+        !after_reg_out.contains("__aun_ram"),
+        "issue #835: NOP-only delay_cycles(17) must not spill/reload param `val` via __aun_ram:\n{fn_asm}"
+    );
+}

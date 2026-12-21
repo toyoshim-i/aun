@@ -1500,8 +1500,11 @@ impl<'a> EmitCtx<'a> {
                 // wrapped in `AsmBegin`/`AsmEnd` so peephole passes never strip or fold the wait.
                 let mut rem = *cycles;
                 if rem > 0 {
+                    // #835: Explicitly annotate empty `uses` and empty `clobbers` so peephole
+                    // and interprocedural callee summaries preserve live registers (e.g. `E`)
+                    // across NOP-only and BC-preserving `delay_cycles` sequences.
                     self.asm
-                        .emit_region(crate::lir::LirRegion::AsmBegin)
+                        .emit_asm_begin(Some(Vec::new()), Some(Vec::new()))
                         .unwrap();
                     // For >= 36 T-states, a `push bc; ld b, k; djnz .; pop bc` loop costs
                     // 11 + 7 + (13*k - 5) + 10 = 13*k + 23 T-states in 7 bytes without clobbering

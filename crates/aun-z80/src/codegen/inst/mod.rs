@@ -207,7 +207,6 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
-            | IrInst::DelayCycles { .. }
             | IrInst::InlineAsm { .. } => {
                 self.shift_cse.clear();
                 self.index_cse.clear();
@@ -286,10 +285,10 @@ impl<'a> EmitCtx<'a> {
             for line in &self.asm.lines()[asm_len_before..] {
                 if line.inline_asm
                     || line.annotations.barrier
-                    || matches!(
+                    || (matches!(
                         line.annotations.region,
-                        Some(crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd)
-                    )
+                        Some(crate::lir::LirRegion::AsmBegin)
+                    ) && line.annotations.clobbers.as_deref() != Some(&[]))
                 {
                     hl_clobbered = true;
                     break;
