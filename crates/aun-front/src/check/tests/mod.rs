@@ -1166,11 +1166,6 @@ fn nested_hsm_tree_state_buffers_and_boundary_checks() {
 
             fn app_swap(ops: &const [LoadOp]) {}
 
-            #[overlay(App::InGame)]
-            extern "asm" {
-                fn physics_step(v: u8 in A) clobbers(AF);
-            }
-
             machine App {
                 total_score: u16,
 
@@ -1182,6 +1177,10 @@ fn nested_hsm_tree_state_buffers_and_boundary_checks() {
                     lives: u8,
                     #[space(HighMainRam)]
                     static mut ITEM_BUF: [u8; 64];
+
+                    extern "asm" {
+                        fn physics_step(v: u8 in A) clobbers(AF);
+                    }
 
                     #[swap_boundary]
                     state Stage1 {

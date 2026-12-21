@@ -1251,7 +1251,6 @@ const KEYWORDS: &[&str] = &[
     "mod",
     "mut",
     "on",
-    "overlay_slot",
     "pub",
     "requires",
     "return",

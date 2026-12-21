@@ -1347,11 +1347,12 @@ fn add_wrap(a: u16, b: u16) -> u16 {
     add_impl(a, b)
 }
 
-#[overlay(M::A)]
-#[inline(never)]
-fn ovl_compute(x: i16, y: i16) {
-    OVL_MUL = fmul_q88(x, y);
-    OVL_WRAP = add_wrap(x as u16, y as u16);
+impl M::A {
+    #[inline(never)]
+    fn ovl_compute(x: i16, y: i16) {
+        OVL_MUL = fmul_q88(x, y);
+        OVL_WRAP = add_wrap(x as u16, y as u16);
+    }
 }
 
 machine M {

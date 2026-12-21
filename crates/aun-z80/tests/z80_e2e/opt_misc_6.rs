@@ -40,11 +40,12 @@ machine Game {
 
 static mut G_GAME: Game;
 
-#[overlay(Game::Play)]
-fn play_run() -> u8 {
-    match G_GAME {
-        Play::System(s) => s.sys_boot_init(41u8),
-        _ => 0u8,
+impl Game::Play {
+    fn play_run() -> u8 {
+        match G_GAME {
+            Play::System(s) => s.sys_boot_init(41u8),
+            _ => 0u8,
+        }
     }
 }
 
@@ -100,11 +101,12 @@ machine Game {
 
 static mut G_GAME: Game;
 
-#[overlay(Game::Front)]
-fn front_bad() -> u8 {
-    match G_GAME {
-        Play::System(s) => s.sys_boot_init(1u8),
-        _ => 0u8,
+impl Game::Front {
+    fn front_bad() -> u8 {
+        match G_GAME {
+            Play::System(s) => s.sys_boot_init(1u8),
+            _ => 0u8,
+        }
     }
 }
 
@@ -192,9 +194,10 @@ machine Game {
 
 static mut G_GAME: Game;
 
-#[overlay(Game::Play)]
-#[inline(never)]
-fn play_run() -> u8 { 9u8 }
+impl Game::Play {
+    #[inline(never)]
+    fn play_run() -> u8 { 9u8 }
+}
 
 pub fn main() -> u8 {
     G_GAME.goto(Play);
@@ -510,11 +513,12 @@ fn play_shared(x: u8) -> u8 {
     x +% 17u8
 }
 
-// Explicitly pinned to `Play` via `#[overlay(Game::Play)]`: must NOT be cloned.
-#[overlay(Game::Play)]
-#[inline(never)]
-fn explicit_play_helper(x: u8) -> u8 {
-    x +% 31u8
+// Explicitly pinned to `Play` via `impl Game::Play`: must NOT be cloned.
+impl Game::Play {
+    #[inline(never)]
+    fn explicit_play_helper(x: u8) -> u8 {
+        x +% 31u8
+    }
 }
 
 pub fn main() -> u8 {
@@ -572,7 +576,9 @@ pub fn main() -> u8 {
         } else if blob.state_name == "Play" {
             play_ok = blob.asm_listing.contains("play_shared:")
                 && !blob.asm_listing.contains("play_shared__ovlclone_")
-                && blob.asm_listing.contains("explicit_play_helper:")
+                && blob
+                    .asm_listing
+                    .contains("Game__Play__explicit_play_helper:")
                 && !blob.asm_listing.contains("explicit_play_helper__ovlclone_")
                 && !blob.asm_listing.contains("r2p_load");
         } else if blob.state_name.contains("System") {
@@ -649,17 +655,19 @@ machine Game {
 
 static mut G_GAME: Game;
 
-#[overlay(Game::Play::System)]
-#[inline(never)]
-fn sys_stage_end_impl(mode: u8) -> u8 {
-    mode +% 13u8
+impl Game::Play::System {
+    #[inline(never)]
+    fn sys_stage_end_impl(mode: u8) -> u8 {
+        mode +% 13u8
+    }
 }
 
-#[overlay(Game::Play)]
-fn play_run() -> u8 {
-    match G_GAME {
-        Play::System(s) => s.sys_stage_end(29u8),
-        _ => 0u8,
+impl Game::Play {
+    fn play_run() -> u8 {
+        match G_GAME {
+            Play::System(s) => s.sys_stage_end(29u8),
+            _ => 0u8,
+        }
     }
 }
 
@@ -727,13 +735,14 @@ machine Game {
 
 static mut G_GAME: Game;
 
-#[overlay(Game::Play)]
-#[inline(never)]
-fn play_run() -> u8 {
-    match G_GAME {
-        Play::System(s) => s.sys_step(),
-        Play::Stage1(s) => s.stage_step(),
-        _ => 0u8,
+impl Game::Play {
+    #[inline(never)]
+    fn play_run() -> u8 {
+        match G_GAME {
+            Play::System(s) => s.sys_step(),
+            Play::Stage1(s) => s.stage_step(),
+            _ => 0u8,
+        }
     }
 }
 

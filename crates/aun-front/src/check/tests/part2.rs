@@ -2037,17 +2037,18 @@ fn issue268_infers_for_loop_and_conjunction_if_ranges() {
 fn asm_interp_resolves_state_scoped_statics() {
     let src = r#"
         struct St { a: u8, b: u16 }
-        #[overlay(App::Stage1)]
-        #[naked]
-        pub fn f() clobbers(A) {
-            unsafe {
-                asm!("ld a, ({App::Stage1::S1.b})", "ld a, ({S1.b})", "ret");
-            }
-        }
         machine App {
             state Title;
             #[swap_boundary]
-            state Stage1 { static mut S1: St; }
+            state Stage1 {
+                static mut S1: St;
+                #[naked]
+                fn f() clobbers(A) {
+                    unsafe {
+                        asm!("ld a, ({App::Stage1::S1.b})", "ld a, ({S1.b})", "ret");
+                    }
+                }
+            }
             transitions { Title -> Stage1; Stage1 -> Title; }
             on Stage1 {
                 fn step(&mut self) {
@@ -2315,7 +2316,7 @@ fn issue541_impl_machine_diagnostics() {
         "unexpected errors: {errs:?}"
     );
 
-    // 5. Contradicting explicit `#[overlay(...)]` inside `on <State>`.
+    // 5. Retired `#[overlay(...)]` attribute inside `on <State>` is rejected.
     let bad_overlay = r#"
         machine M {
             #[swap_boundary] state A;
@@ -2330,10 +2331,11 @@ fn issue541_impl_machine_diagnostics() {
             }
         }
     "#;
-    let errs = crate::compile_str(0, bad_overlay).expect_err("contradicting overlay attr");
+    let errs = crate::compile_str(0, bad_overlay).expect_err("retired overlay attr");
     assert!(
-        errs.iter()
-            .any(|d| d.message.contains("contradicts its enclosing `on A`")),
+        errs.iter().any(|d| d
+            .message
+            .contains("unknown or unsupported attribute `#[overlay]`")),
         "unexpected errors: {errs:?}"
     );
 }

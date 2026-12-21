@@ -591,9 +591,10 @@ fn z80_e2e_hsm_auto_uchiguri_overlays_and_loadop_swap() {
             fn hal_set_copy_len(len: u16 in HL) clobbers(HL);
         }
 
-        #[overlay(App::InGame)]
-        extern "asm" {
-            fn ext_ingame_bonus() -> u8 in A clobbers(AF);
+        impl App::InGame {
+            extern "asm" {
+                fn ext_ingame_bonus() -> u8 in A clobbers(AF);
+            }
         }
 
         fn log_step(v: u16) {
@@ -903,7 +904,6 @@ fn z80_rejects_cross_overlay_direct_call() {
         }
         fn noop_swap(_ops: &const [LoadOp]) {}
 
-        #[overlay(App::Stage1)]
         extern "asm" {
             fn s1_only() -> u8 in A clobbers(AF);
         }
@@ -1619,9 +1619,10 @@ fn z80_e2e_issue56_state_buffers_high_space_zero_on_enter_and_asm_layout() {
             fn hal_set_copy_len(len: u16 in HL) clobbers(HL);
         }
 
-        #[overlay(Game::Stage2)]
-        extern "asm" {
-            fn _s2_asm_touch() clobbers(AF, HL);
+        impl Game::Stage2 {
+            extern "asm" {
+                fn _s2_asm_touch() clobbers(AF, HL);
+            }
         }
 
         static mut OBS_BEFORE_ENTER: u16 = 0xFFFFu16;
@@ -1847,20 +1848,21 @@ fn z80_e2e_issue482_and_483_naked_overlay_const_and_state_static_interp() {
         const ASM_ONLY_LUT: [u8; 64] = [7u8; 64];
         const AUN_USED_LUT: [u8; 64] = [9u8; 64];
 
-        #[overlay(App::Stage1)]
-        #[naked]
-        pub fn stage1_lookup(i: u8 in A) -> u8 in A clobbers(A, D, E, H, L, F) {
-            unsafe {
-                asm!(
-                    "ld hl, {ASM_ONLY_LUT}",
-                    "ld e, a",
-                    "ld d, #0",
-                    "add hl, de",
-                    "ld a, ({App::Stage1::S1.b})",
-                    "ld a, ({S1.b})",
-                    "ld a, (hl)",
-                    "ret",
-                );
+        impl App::Stage1 {
+            #[naked]
+            fn stage1_lookup(i: u8 in A) -> u8 in A clobbers(A, D, E, H, L, F) {
+                unsafe {
+                    asm!(
+                        "ld hl, {ASM_ONLY_LUT}",
+                        "ld e, a",
+                        "ld d, #0",
+                        "add hl, de",
+                        "ld a, ({App::Stage1::S1.b})",
+                        "ld a, ({S1.b})",
+                        "ld a, (hl)",
+                        "ret",
+                    );
+                }
             }
         }
 

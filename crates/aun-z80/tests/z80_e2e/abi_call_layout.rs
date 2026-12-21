@@ -1916,28 +1916,28 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
             let _ = ops.len();
         }
 
-        #[overlay(Game::StageA)]
-        #[inline(never)]
-        fn ovl_five_args(a: u8, b: u8, c: u8, d: u8, e: u8) -> u8 {
-            ACC = ACC +% a +% b +% c +% d +% e;
-            ACC
-        }
+        impl Game::StageA {
+            #[inline(never)]
+            fn ovl_five_args(a: u8, b: u8, c: u8, d: u8, e: u8) -> u8 {
+                ACC = ACC +% a +% b +% c +% d +% e;
+                ACC
+            }
 
-        #[overlay(Game::StageA)]
-        #[inline(never)]
-        fn ovl_mut_obj(p: &mut Obj, k: u8) -> u8 {
-            p.x = p.x +% k;
-            p.y = p.y +% p.vx;
-            p.vx = p.vx +% 1u8;
-            p.vy = p.vy +% k;
-            p.flags = p.flags ^ k;
-            p.x +% p.y +% p.vx +% p.vy +% p.flags
-        }
+            #[inline(never)]
+            fn ovl_mut_obj(p: &mut Obj, k: u8) -> u8 {
+                p.x = p.x +% k;
+                p.y = p.y +% p.vx;
+                p.vx = p.vx +% 1u8;
+                p.vy = p.vy +% k;
+                p.flags = p.flags ^ k;
+                p.x +% p.y +% p.vx +% p.vy +% p.flags
+            }
 
-        #[overlay(Game::StageA)]
-        #[inline(never)]
-        pub fn ovl_pub_three(a: u8, b: u8, c: u8) -> u8 {
-            a +% b +% c
+            #[inline(never)]
+            #[export_name = "ovl_pub_three"]
+            fn ovl_pub_three(a: u8, b: u8, c: u8) -> u8 {
+                a +% b +% c
+            }
         }
 
         machine Game {
@@ -1982,7 +1982,7 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
         let idx = opt
             .functions
             .iter()
-            .position(|f| f.name == name)
+            .position(|f| f.name == name || f.name.ends_with(&format!("::{name}")))
             .unwrap_or_else(|| panic!("missing fn {name}"));
         &analysis.fns[idx]
     };

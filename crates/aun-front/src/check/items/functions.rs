@@ -1,52 +1,6 @@
 use super::*;
 
 impl Checker {
-    pub(super) fn resolve_overlay_owner_state(
-        &mut self,
-        arg: &str,
-        span: Span,
-    ) -> Option<(u32, u8)> {
-        if let Some((mname, sname)) = arg.split_once("::")
-            && let Some(&mid) = self.machine_ids.get(mname)
-            && let Some(st) = self.program.machines[mid as usize]
-                .states
-                .iter()
-                .find(|s| s.name == sname)
-        {
-            return Some((mid, st.id));
-        }
-        // Try nested `[mod::]Machine::State...` if module prefix is present
-        let segs: Vec<&str> = arg.split("::").collect();
-        for split in (1..segs.len()).rev() {
-            let m_cand = segs[..split].join("::");
-            if let Some(&mid) = self.machine_ids.get(&m_cand) {
-                let s_cand = segs[split..].join("::");
-                if let Some(st) = self.program.machines[mid as usize]
-                    .states
-                    .iter()
-                    .find(|s| s.name == s_cand)
-                {
-                    return Some((mid, st.id));
-                }
-            }
-        }
-        // Fallback: unambiguous single state name across machines
-        let mut matches = Vec::new();
-        for m in &self.program.machines {
-            if let Some(st) = m.states.iter().find(|s| s.name == arg) {
-                matches.push((m.id, st.id));
-            }
-        }
-        if matches.len() == 1 {
-            return Some(matches[0]);
-        }
-        self.error(
-            format!("unknown state `{arg}` in `#[overlay({arg})]`"),
-            span,
-        );
-        None
-    }
-
     pub(in crate::check) fn register_naked_fn_decl(
         &mut self,
         sig_name: &str,
@@ -106,7 +60,7 @@ impl Checker {
         let mut requires_banks = Vec::new();
         let mut wcet_tstates = None;
         let mut stack_bytes = None;
-        let mut ef_owner_state = owner_state;
+        let ef_owner_state = owner_state;
         for attr in &f.attrs {
             match attr.name.as_str() {
                 "requires" => {
@@ -153,28 +107,6 @@ impl Checker {
                                 format!("invalid `#[stack({arg})]` byte budget on `{sig_name}`"),
                                 attr.span,
                             );
-                        }
-                    }
-                }
-                "overlay" => {
-                    if let Some(arg) = attr.args.first()
-                        && let Some((emid, esid)) =
-                            self.resolve_overlay_owner_state(arg.trim(), attr.span)
-                    {
-                        if let Some((omid, osid)) = owner_state
-                            && (emid != omid
-                                || !self.program.machines[omid as usize]
-                                    .ancestors(osid)
-                                    .contains(&esid))
-                        {
-                            self.error(
-                                format!(
-                                    "explicit `#[overlay({arg})]` on naked state method `{sig_name}` contradicts its enclosing `on` block"
-                                ),
-                                attr.span,
-                            );
-                        } else {
-                            ef_owner_state = Some((emid, esid));
                         }
                     }
                 }
@@ -738,12 +670,6 @@ impl Checker {
                     entry_attr.span,
                 );
             }
-            if f.attrs.iter().any(|a| a.name == "overlay") {
-                self.error(
-                    format!("`#[entry]` function `{sig_name}` cannot be placed in an overlay"),
-                    entry_attr.span,
-                );
-            }
             if let Some(prev_id) = self.program.entry_fn {
                 let prev_name = self
                     .program
@@ -870,12 +796,7 @@ impl Checker {
             ret_ty
         };
 
-        let owner_state = f
-            .attrs
-            .iter()
-            .find(|a| a.name == "overlay")
-            .and_then(|a| a.args.first())
-            .and_then(|arg| self.resolve_overlay_owner_state(arg, f.span));
+        let owner_state = None;
         let mock_target = f
             .attrs
             .iter()
@@ -1070,8 +991,7 @@ impl Checker {
                     self.program.track_caller_fns.insert(id);
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
-                | "overlay" | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding"
-                | "cfg" => {}
+                | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding" | "cfg" => {}
                 other => {
                     self.error(
                         format!(
@@ -1208,6 +1128,12 @@ impl Checker {
                 ),
                 f.span,
             );
+            return;
+        }
+        if f.attrs.iter().any(|a| a.name == "naked") {
+            let naked_sym = mangled.replace("::", "__");
+            let _eid = self.register_naked_fn_decl(&naked_sym, f, Some((mid, sid)));
+            self.state_fns.insert((mid, sid, f.name.clone()), naked_sym);
             return;
         }
         let fid = self.register_fn_decl(&mangled, f);
@@ -1355,23 +1281,21 @@ impl Checker {
                 init: Vec::new(),
             });
         }
+        for attr in &block.attrs {
+            if attr.name != "no_callback" && attr.name != "cfg" {
+                self.error(
+                    format!(
+                        "unknown or unsupported attribute `#[{}]` on `extern \"asm\"` block",
+                        attr.name
+                    ),
+                    attr.span,
+                );
+            }
+        }
         let block_no_cb = block.attrs.iter().any(|a| a.name == "no_callback");
-        let block_owner_state = block
-            .attrs
-            .iter()
-            .find(|a| a.name == "overlay")
-            .and_then(|a| a.args.first())
-            .and_then(|arg| self.resolve_overlay_owner_state(arg, block.span))
-            .or(default_owner_state);
         for ef in &block.fns {
             let no_callback = block_no_cb || ef.attrs.iter().any(|a| a.name == "no_callback");
-            let ef_owner_state = ef
-                .attrs
-                .iter()
-                .find(|a| a.name == "overlay")
-                .and_then(|a| a.args.first())
-                .and_then(|arg| self.resolve_overlay_owner_state(arg, ef.span))
-                .or(block_owner_state);
+            let ef_owner_state = default_owner_state;
             let mut wcet_tstates: Option<u32> = None;
             let mut stack_bytes: Option<u16> = None;
             let mut max_iters: Option<u32> = None;
@@ -1493,7 +1417,7 @@ impl Checker {
                             }
                         }
                     }
-                    "overlay" | "no_callback" | "fixed_mul" | "cfg" => {}
+                    "no_callback" | "fixed_mul" | "cfg" => {}
                     other => {
                         self.error(
                             format!(
@@ -1790,11 +1714,15 @@ impl Checker {
                         for (sid, f) in st_fns {
                             if let Some(mangled) =
                                 self.state_fns.get(&(mid, sid, f.name.clone())).cloned()
-                                && let Some(sig) = self.fn_sigs.get(&mangled).cloned()
-                                && lowered_fids.insert(sig.id)
                             {
-                                let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
-                                lowerer.lower_fn(&f);
+                                if f.attrs.iter().any(|a| a.name == "naked") {
+                                    self.lower_naked_fn_body(&mangled, &f, Some((mid, sid)));
+                                } else if let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                                    && lowered_fids.insert(sig.id)
+                                {
+                                    let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
+                                    lowerer.lower_fn(&f);
+                                }
                             }
                         }
                     }
@@ -1810,10 +1738,13 @@ impl Checker {
                                 .state_fns
                                 .get(&(mid, sid, method.name.clone()))
                                 .cloned()
-                                && let Some(sig) = self.fn_sigs.get(&mangled).cloned()
                             {
-                                let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
-                                lowerer.lower_fn(method);
+                                if method.attrs.iter().any(|a| a.name == "naked") {
+                                    self.lower_naked_fn_body(&mangled, method, Some((mid, sid)));
+                                } else if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+                                    let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
+                                    lowerer.lower_fn(method);
+                                }
                             }
                         }
                         continue;

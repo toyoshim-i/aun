@@ -423,7 +423,11 @@ impl ProgramAnalysis {
         for mdef in &program.machines {
             let prefix = format!("{}::", mdef.name);
             for (i, func) in program.functions.iter().enumerate() {
-                if func.name.starts_with(&prefix) {
+                if func
+                    .name
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.contains("::"))
+                {
                     machine_method_fns.insert(i);
                 }
             }

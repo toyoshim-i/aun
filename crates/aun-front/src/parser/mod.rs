@@ -605,7 +605,6 @@ impl Parser {
         let mut stacks = Vec::new();
         let mut bank_groups = Vec::new();
         let mut interrupt_controllers = Vec::new();
-        let mut overlay_slots = Vec::new();
         let mut on_swap_fn = None;
         let mut reserved_regs = Vec::new();
         let mut allow_regs = Vec::new();
@@ -644,39 +643,6 @@ impl Parser {
                 TokenKind::InterruptController => {
                     if let Some(ic) = self.parse_interrupt_controller() {
                         interrupt_controllers.push(ic);
-                    }
-                }
-                TokenKind::Hash => {
-                    let slot_attrs = self.parse_attrs();
-                    let mut slot_space = None;
-                    for attr in &slot_attrs {
-                        if attr.name == "space" && attr.args.len() == 1 {
-                            slot_space = Some(attr.args[0].clone());
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                format!(
-                                    "only `#[space(Name)]` is supported on `overlay_slot`, found `#[{}]`",
-                                    attr.name
-                                ),
-                                attr.span,
-                            ));
-                        }
-                    }
-                    if self.check(&TokenKind::OverlaySlot) {
-                        if let Some(os) = self.parse_overlay_slot(slot_space) {
-                            overlay_slots.push(os);
-                        }
-                    } else {
-                        let sp = self.peek().span;
-                        self.diagnostics.push(Diagnostic::error(
-                            "attributes inside `target` are only supported on `overlay_slot`",
-                            sp,
-                        ));
-                    }
-                }
-                TokenKind::OverlaySlot => {
-                    if let Some(os) = self.parse_overlay_slot(None) {
-                        overlay_slots.push(os);
                     }
                 }
                 TokenKind::Ident(s) if s == "reserved_regs" || s == "allow_regs" => {
@@ -740,7 +706,6 @@ impl Parser {
             stacks,
             bank_groups,
             interrupt_controllers,
-            overlay_slots,
             on_swap_fn,
             reserved_regs,
             allow_regs,
@@ -1016,64 +981,6 @@ impl Parser {
             default_rearm,
             sources,
             span: Span::new(start.file_id, start.start, end.end),
-        })
-    }
-
-    fn parse_overlay_slot(&mut self, attr_space: Option<String>) -> Option<OverlaySlotDecl> {
-        let start = self.bump().span; // overlay_slot
-        let (name, _) = self.expect_ident("expected overlay_slot name")?;
-        self.expect(&TokenKind::At, "expected `@`")?;
-        let (lo, hi) = self.parse_addr_range()?;
-        let space = if self.check(&TokenKind::In) {
-            let sp = self.peek().span;
-            self.diagnostics.push(Diagnostic::error(
-                "overlay slot space placement uses `#[space(Name)] overlay_slot ...` instead of `in Name`",
-                sp,
-            ));
-            self.bump();
-            Some(self.expect_ident("expected space or bank name")?.0)
-        } else {
-            attr_space
-        };
-        let mut load_fn = None;
-        if self.eat(&TokenKind::LBrace) {
-            while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "load") {
-                    self.bump();
-                    if self.eat(&TokenKind::LParen) {
-                        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                            self.bump();
-                        }
-                        self.eat(&TokenKind::RParen);
-                    }
-                    if self.eat(&TokenKind::FatArrow)
-                        && let TokenKind::Ident(fn_name) = self.bump().kind
-                    {
-                        load_fn = Some(fn_name);
-                    }
-                    while !self.check(&TokenKind::Semi)
-                        && !self.check(&TokenKind::RBrace)
-                        && !self.check(&TokenKind::Eof)
-                    {
-                        self.bump();
-                    }
-                    self.eat(&TokenKind::Semi);
-                } else {
-                    self.bump();
-                }
-            }
-            self.expect(&TokenKind::RBrace, "expected `}`")?;
-        } else {
-            self.eat(&TokenKind::Semi);
-        }
-        let end = self.tokens[self.pos.saturating_sub(1)].span.end;
-        Some(OverlaySlotDecl {
-            name,
-            start: lo,
-            end: hi,
-            space,
-            load_fn,
-            span: Span::new(start.file_id, start.start, end),
         })
     }
 

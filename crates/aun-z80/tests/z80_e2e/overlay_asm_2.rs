@@ -1426,7 +1426,8 @@ _a_step::
         ld a, #1
         jp _a_on_hit
 "#;
-    for extra_attr in ["", "#[export_name(\"_a_on_hit\")]"] {
+    {
+        let extra_attr = "#[export_name = \"_a_on_hit\"]";
         let src = format!(
             r#"
             target t : z80 {{
@@ -1436,18 +1437,17 @@ _a_step::
             }}
             fn swap(ops: &const [LoadOp]) {{ let _n: u16 = ops.len(); }}
             static mut HITS: u8 = 0u8;
-            #[no_callback]
-            extern "asm" {{
-                #[overlay(M::A)]
-                fn _a_step() clobbers(A, B, C, D, E, H, L, F);
-            }}
-            #[overlay(M::A)]
-            fn a_helper() {{ HITS = HITS +% 1u8; }}
-            #[overlay(M::A)]
-            {extra_attr}
-            pub fn a_on_hit(k: u8) {{
-                HITS = HITS +% k;
-                a_helper();
+            impl M::A {{
+                #[no_callback]
+                extern "asm" {{
+                    fn _a_step() clobbers(A, B, C, D, E, H, L, F);
+                }}
+                fn a_helper() {{ HITS = HITS +% 1u8; }}
+                {extra_attr}
+                fn a_on_hit(k: u8) {{
+                    HITS = HITS +% k;
+                    a_helper();
+                }}
             }}
             machine M {{
                 #[swap_boundary]
@@ -1507,17 +1507,16 @@ fn z80_e2e_issue180_multi_space_spilled_fn_calls_primary_overlay_asm() {
 
         static mut ACC: u8 = 0u8;
 
-        #[no_callback]
-        extern "asm" {
-            #[overlay(Game::Stage5A)]
-            fn _stage5a_phys_enter() clobbers(A, H, L);
-        }
+        impl Game::Stage5A {
+            #[no_callback]
+            extern "asm" {
+                fn _stage5a_phys_enter() clobbers(A, H, L);
+            }
 
-        #[overlay(Game::Stage5A)]
-        #[inline(never)]
-        fn big_stage5a_helper(x: u8) -> u8 {
-            _stage5a_phys_enter();
-            let mut a: u8 = x +% 1u8;
+            #[inline(never)]
+            fn big_stage5a_helper(x: u8) -> u8 {
+                _stage5a_phys_enter();
+                let mut a: u8 = x +% 1u8;
             a = a +% 2u8;
             a = a +% 3u8;
             a = a +% 4u8;
@@ -1527,6 +1526,7 @@ fn z80_e2e_issue180_multi_space_spilled_fn_calls_primary_overlay_asm() {
             a = a +% 8u8;
             ACC = ACC +% a;
             a
+        }
         }
 
         machine Game {
@@ -1604,21 +1604,21 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
         fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
         static mut HITS: u8 = 0u8;
 
-        #[no_callback]
-        extern "asm" {
-            #[overlay(Game::Play::Stage1)]
-            fn _s1_step() clobbers(A, B, C, D, E, H, L, F);
-        }
+        impl Game::Play::Stage1 {
+            #[no_callback]
+            extern "asm" {
+                fn _s1_step() clobbers(A, B, C, D, E, H, L, F);
+            }
 
-        #[overlay(Game::Play::Stage1)]
-        pub fn stage1_asm_on_target_hit(v: u8) {
-            HITS = HITS +% v;
-        }
+            #[export_name = "_stage1_asm_on_target_hit"]
+            fn stage1_asm_on_target_hit(v: u8) {
+                HITS = HITS +% v;
+            }
 
-        #[overlay(Game::Play::Stage1)]
-        #[export_name("_stage1_exp_hit")]
-        pub fn stage1_exp_hit_impl(v: u8) {
-            HITS = HITS +% v;
+            #[export_name = "_stage1_exp_hit"]
+            fn stage1_exp_hit_impl(v: u8) {
+                HITS = HITS +% v;
+            }
         }
 
         machine Game {
@@ -2294,17 +2294,16 @@ fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
 
         static mut ACC: u8 = 0u8;
 
-        #[overlay(Game::Stage3)]
-        #[naked]
-        fn stage3_naked_gvram() clobbers(A, H, L) {{
-            asm!("{nops}ret");
-        }}
+        impl Game::Stage3 {{
+            #[naked]
+            fn stage3_naked_gvram() clobbers(A, H, L) {{
+                asm!("{nops}ret");
+            }}
 
-        #[overlay(Game::Stage3)]
-        #[inline(never)]
-        fn s3_impulse_jiggle(x: u8) -> u8 {{
-            stage3_naked_gvram();
-            let mut a: u8 = x +% 1u8;
+            #[inline(never)]
+            fn s3_impulse_jiggle(x: u8) -> u8 {{
+                stage3_naked_gvram();
+                let mut a: u8 = x +% 1u8;
             a = a +% 2u8;
             a = a +% 3u8;
             a = a +% 4u8;
@@ -2314,6 +2313,7 @@ fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
             a = a +% 8u8;
             ACC = ACC +% a;
             a
+        }}
         }}
 
         machine Game {{

@@ -403,9 +403,7 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
                 source Vrtc @ im2(0xF302) { rearm => io_out(0xE4, 0x07); }
             }
 
-            overlay_slot SceneCode @ 0x8000..0x9FFF {
-                load(id: OverlayId) => hal_load_overlay(id, 0x8000);
-            }
+            on_swap(ops: &const [LoadOp]) => hal_load_overlay(ops);
         }
 
         #[space(HighMainRam)]
@@ -413,8 +411,9 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
 
         extern "asm" {
             fn gfx_clear_alu(col: u8 in A) requires bank(VramAlu), di clobbers(AF);
-            fn hal_load_overlay(id: u8 in A) clobbers(AF, BC, DE, HL);
         }
+
+        fn hal_load_overlay(_ops: &const [LoadOp]) {}
 
         #[interrupt(Vrtc)]
         fn on_vrtc() {
@@ -422,8 +421,8 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
         }
 
         machine App {
-            #[overlay(SceneCode)] state Title { cursor: u8 };
-            #[overlay(SceneCode)] state Stage1 { lives: u8 };
+            #[swap_boundary] state Title { cursor: u8 };
+            #[swap_boundary] state Stage1 { lives: u8 };
             transitions {
                 Title  -> Stage1;
                 Stage1 -> Title;

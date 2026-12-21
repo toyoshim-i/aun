@@ -182,17 +182,6 @@ impl Checker {
                         }
                     }
                 }
-                for os in &t.overlay_slots {
-                    if os.start > 0xFFFF || os.end > 0xFFFF {
-                        self.error(
-                            format!(
-                                "overlay_slot `{}` range 0x{:X}..0x{:X} exceeds 16-bit overlay range",
-                                os.name, os.start, os.end
-                            ),
-                            os.span,
-                        );
-                    }
-                }
                 for ic in &t.interrupt_controllers {
                     if let Some((base, count, vsp)) = ic.vector_table {
                         if base > 0xFFFF {
@@ -367,17 +356,7 @@ impl Checker {
                                 .collect(),
                         })
                         .collect(),
-                    overlay_slots: t
-                        .overlay_slots
-                        .iter()
-                        .map(|os| OverlaySlotDef {
-                            name: os.name.clone(),
-                            start: os.start as u16,
-                            end: os.end as u16,
-                            space: os.space.clone(),
-                            load_fn: os.load_fn.clone(),
-                        })
-                        .collect(),
+                    overlay_slots: Vec::new(),
                     on_swap_fn: t.on_swap_fn.clone(),
                     reserved_regs: t.reserved_regs.clone(),
                     allow_regs: t.allow_regs.clone(),
@@ -913,28 +892,14 @@ impl Checker {
                         }
                         let own_size = soff - base_off;
 
-                        let overlay_slot = st
-                            .attrs
-                            .iter()
-                            .find(|a| a.name == "overlay")
-                            .and_then(|a| a.args.first().cloned());
-                        if let Some(ref slot_name) = overlay_slot {
-                            if anc_slot == Some(slot_name.as_str()) {
+                        for attr in &st.attrs {
+                            if attr.name != "swap_boundary" && attr.name != "cfg" {
                                 checker.error(
                                     format!(
-                                        "nested state `{qname}` cannot share overlay slot `{slot_name}` with an ancestor"
+                                        "unknown or unsupported attribute `#[{}]` on state `{qname}`",
+                                        attr.name
                                     ),
-                                    st.span,
-                                );
-                            }
-                            if let Some(target) = &checker.program.target
-                                && !target.overlay_slots.iter().any(|s| &s.name == slot_name)
-                            {
-                                checker.error(
-                                    format!(
-                                        "unknown overlay slot `{slot_name}` in `#[overlay({slot_name})]`"
-                                    ),
-                                    st.span,
+                                    attr.span,
                                 );
                             }
                         }
@@ -981,7 +946,7 @@ impl Checker {
                             on_enter: None,
                             on_exit: None,
                             methods: HashMap::new(),
-                            overlay_slot: overlay_slot.clone(),
+                            overlay_slot: None,
                             swap_boundary,
                             code_space,
                             extra_code_spaces,
@@ -1000,7 +965,7 @@ impl Checker {
                             pending_extern_asms.push((sid, blk.clone()));
                         }
 
-                        let next_anc_slot = overlay_slot.as_deref().or(anc_slot);
+                        let next_anc_slot = anc_slot;
                         let mut max_child_size = 0u16;
                         for child in &st.children {
                             let csz = flatten_state(
@@ -1319,12 +1284,14 @@ impl Checker {
                                 }
                             }
                             align = align.max(self.type_align(&ty));
-                            let owner_state = c
-                                .attrs
-                                .iter()
-                                .find(|a| a.name == "overlay")
-                                .and_then(|a| a.args.first().map(String::as_str))
-                                .and_then(|arg| self.resolve_overlay_owner_state(arg, c.span));
+                            for attr in &c.attrs {
+                                if attr.name == "overlay" {
+                                    self.error(
+                                        format!("unknown or unsupported attribute `#[overlay]` on const `{}`", c.name),
+                                        attr.span,
+                                    );
+                                }
+                            }
                             let id = self.program.globals.len() as u32;
                             if let Some(er) = self.resolve_array_elem_range(&c.ty, c.span) {
                                 self.global_elem_ranges.insert(id, er);
@@ -1344,7 +1311,7 @@ impl Checker {
                                 align,
                                 soa: false,
                                 space: space_attr,
-                                owner_state,
+                                owner_state: None,
                                 owned_by_irq: None,
                                 export_name,
                                 zero_on_enter: false,
@@ -1479,12 +1446,18 @@ impl Checker {
                         storage_ty = bty;
                         storage_init = binit;
                     }
-                    let owner_state = st
-                        .attrs
-                        .iter()
-                        .find(|a| a.name == "overlay")
-                        .and_then(|a| a.args.first().map(String::as_str))
-                        .and_then(|arg| self.resolve_overlay_owner_state(arg, st.span));
+                    for attr in &st.attrs {
+                        if attr.name == "overlay" {
+                            self.error(
+                                format!(
+                                    "unknown or unsupported attribute `#[overlay]` on static `{}`",
+                                    st.name
+                                ),
+                                attr.span,
+                            );
+                        }
+                    }
+                    let owner_state = None;
                     if let Some(er) = self.resolve_array_elem_range(&st.ty, st.span) {
                         self.global_elem_ranges.insert(id, er);
                         if st.init.is_some() {

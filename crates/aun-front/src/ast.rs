@@ -147,7 +147,6 @@ pub struct TargetDecl {
     pub stacks: Vec<(String, u32, u32, Span)>,
     pub bank_groups: Vec<BankGroupDecl>,
     pub interrupt_controllers: Vec<IntCtrlDecl>,
-    pub overlay_slots: Vec<OverlaySlotDecl>,
     pub on_swap_fn: Option<String>,
     pub reserved_regs: Vec<String>,
     pub allow_regs: Vec<String>,
@@ -178,16 +177,6 @@ pub struct IntCtrlDecl {
     /// Optional controller-level default `rearm => ...;` (#828).
     pub default_rearm: Vec<(u8, String)>,
     pub sources: Vec<IntCtrlSourceSpec>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
-pub struct OverlaySlotDecl {
-    pub name: String,
-    pub start: u32,
-    pub end: u32,
-    pub space: Option<String>,
-    pub load_fn: Option<String>,
     pub span: Span,
 }
 
