@@ -666,3 +666,79 @@ pub fn main() -> u8 {
         sys_blob.asm_listing
     );
 }
+
+#[test]
+fn issue845_preserve_inherited_parent_boundary_smc_forwarding_stub() {
+    let src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::System -> Play::Stage1;
+    }
+
+    on Boot {
+        fn app_run(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        // 1-line forwarding stub inherited by child boundaries Play::System and Play::Stage1.
+        fn app_run(&mut self) -> u8 { play_run() }
+    }
+    on Play::System {
+        fn sys_step(&mut self) -> u8 { 10u8 }
+    }
+    on Play::Stage1 {
+        fn stage_step(&mut self) -> u8 { 20u8 }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[overlay(Game::Play)]
+#[inline(never)]
+fn play_run() -> u8 {
+    match G_GAME {
+        Play::System(s) => s.sys_step(),
+        Play::Stage1(s) => s.stage_step(),
+        _ => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    let a: u8 = G_GAME.app_run();
+    G_GAME.goto(Play::Stage1);
+    let b: u8 = G_GAME.app_run();
+    a +% b
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #845");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect(
+        "issue #845: inherited parent-boundary 1-line SMC forwarding stub must not be stripped",
+    );
+    let play_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name == "Play")
+        .expect("Play overlay");
+    assert!(
+        play_blob.asm_listing.contains("Game__Play__app_run:"),
+        "issue #845: Game__Play__app_run must be preserved for child SMC tables:\n{}",
+        play_blob.asm_listing
+    );
+}

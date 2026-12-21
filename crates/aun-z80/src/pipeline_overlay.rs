@@ -784,17 +784,23 @@ pub(crate) fn external_smc_table_syms(
             if local_labels.contains(tbl_lbl.as_str()) {
                 continue;
             }
-            for &fid in st.methods.values().chain(st.on_exit.iter()) {
-                if let Some(f) = program.functions.get(fid as usize) {
-                    protected.insert(analysis::z80_sym(&f.name));
+            // #845: Walk ancestors of `st` so methods/on_exit inherited from a parent state
+            // (and emitted into `st`'s external SMC table) are also protected.
+            for aid in mdef.ancestors(st.id) {
+                if let Some(ast) = mdef.states.get(aid as usize) {
+                    for &fid in ast.methods.values().chain(ast.on_exit.iter()) {
+                        if let Some(f) = program.functions.get(fid as usize) {
+                            protected.insert(analysis::z80_sym(&f.name));
+                        }
+                    }
                 }
-            }
-            for ((mid, _), st_map) in &program.naked_state_methods {
-                if *mid == mdef.id
-                    && let Some(&eid) = st_map.get(&st.id)
-                    && let Some(ef) = program.externs.get(eid as usize)
-                {
-                    protected.insert(analysis::z80_sym(&ef.name));
+                for ((mid, _), st_map) in &program.naked_state_methods {
+                    if *mid == mdef.id
+                        && let Some(&eid) = st_map.get(&aid)
+                        && let Some(ef) = program.externs.get(eid as usize)
+                    {
+                        protected.insert(analysis::z80_sym(&ef.name));
+                    }
                 }
             }
         }
