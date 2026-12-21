@@ -211,6 +211,7 @@ pub struct StateDecl {
     pub children: Vec<StateDecl>,
     pub initial_child: Option<String>,
     pub statics: Vec<StaticDecl>,
+    pub fns: Vec<FnDecl>,
     pub span: Span,
 }
 

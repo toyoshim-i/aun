@@ -1184,6 +1184,9 @@ impl Resolver {
                                 resolver.rewrite_expr(mod_id, init, &[]);
                             }
                         }
+                        for f in &mut st.fns {
+                            resolver.rewrite_fn_body_only(mod_id, f, false);
+                        }
                         for ch in &mut st.children {
                             rewrite_state_tree(resolver, mod_id, ch);
                         }

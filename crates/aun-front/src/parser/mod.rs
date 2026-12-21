@@ -1080,6 +1080,7 @@ impl Parser {
         let mut children = Vec::new();
         let mut initial_child = None;
         let mut statics = Vec::new();
+        let mut fns = Vec::new();
         if self.eat(&TokenKind::LBrace) {
             while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
                 let child_attrs = self.parse_attrs();
@@ -1098,6 +1099,28 @@ impl Parser {
                     if let Some(ch) = self.parse_state_decl(child_attrs) {
                         children.push(ch);
                     }
+                    continue;
+                }
+                if self.check(&TokenKind::Fn)
+                    || matches!(self.peek_kind(), TokenKind::Pub | TokenKind::Unsafe)
+                {
+                    let (fpub, fexp) = self.eat_visibility();
+                    let funsafe = self.eat(&TokenKind::Unsafe);
+                    if self.check(&TokenKind::Fn) {
+                        if let Some(f) = self.parse_fn(child_attrs, fpub, fexp, funsafe) {
+                            fns.push(f);
+                        }
+                        continue;
+                    }
+                    let span = self.peek().span;
+                    self.diagnostics.push(Diagnostic::error(
+                        format!(
+                            "expected `fn` after visibility/unsafe inside `state`, found `{:?}`",
+                            self.peek_kind()
+                        ),
+                        span,
+                    ));
+                    self.bump();
                     continue;
                 }
                 if matches!(self.peek_kind(), TokenKind::Ident(id) if id == "initial") {
@@ -1126,6 +1149,7 @@ impl Parser {
             children,
             initial_child,
             statics,
+            fns,
             span: Span::new(sstart.file_id, sstart.start, end),
         })
     }

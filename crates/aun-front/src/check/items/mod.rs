@@ -869,6 +869,7 @@ impl Checker {
                         state_name_to_id: &mut HashMap<String, u8>,
                         init_child_names: &mut Vec<Option<String>>,
                         pending_statics: &mut Vec<(u8, StaticDecl)>,
+                        pending_fns: &mut Vec<(u8, FnDecl)>,
                         state_limit_reported: &mut bool,
                     ) -> u16 {
                         if states.len() >= 32 {
@@ -987,6 +988,9 @@ impl Checker {
                         for sd in &st.statics {
                             pending_statics.push((sid, sd.clone()));
                         }
+                        for f in &st.fns {
+                            pending_fns.push((sid, f.clone()));
+                        }
 
                         let next_anc_slot = overlay_slot.as_deref().or(anc_slot);
                         let mut max_child_size = 0u16;
@@ -1003,6 +1007,7 @@ impl Checker {
                                 state_name_to_id,
                                 init_child_names,
                                 pending_statics,
+                                pending_fns,
                                 state_limit_reported,
                             );
                             max_child_size = max_child_size.max(csz);
@@ -1012,6 +1017,7 @@ impl Checker {
                         total_sub
                     }
 
+                    let mut pending_fns: Vec<(u8, FnDecl)> = Vec::new();
                     let mut max_state_size = 0u16;
                     for st in &m.states {
                         let sub_sz = flatten_state(
@@ -1026,6 +1032,7 @@ impl Checker {
                             &mut state_name_to_id,
                             &mut init_child_names,
                             &mut pending_statics,
+                            &mut pending_fns,
                             &mut state_limit_reported,
                         );
                         max_state_size = max_state_size.max(sub_sz);
@@ -1152,6 +1159,7 @@ impl Checker {
                     }
 
                     self.pending_state_statics.insert(id, pending_statics);
+                    self.pending_state_fns.insert(id, pending_fns);
 
                     let def = &mut self.program.machines[id as usize];
                     def.shared_fields = shared_fields;
@@ -1650,6 +1658,11 @@ impl Checker {
                             }
                         }
                     }
+                    if let Some(st_fns) = self.pending_state_fns.get(&mid).cloned() {
+                        for (sid, f) in st_fns {
+                            self.register_state_private_fn(mid, sid, &f);
+                        }
+                    }
                     // Register shared methods (from `machine` body and any `impl Machine` blocks)
                     let extra_impls = machine_impls.get(&mid).map(Vec::as_slice).unwrap_or(&[]);
                     for (method, from_impl) in m.methods.iter().map(|m| (m, false)).chain(
@@ -2084,6 +2097,21 @@ impl Checker {
                 Item::Impl(imp) => {
                     if self.machine_ids.contains_key(&imp.target) {
                         // Already merged into the target `Item::Machine` above (#541).
+                        continue;
+                    }
+                    if let Some((mid, sid)) = self.resolve_impl_state_target(&imp.target) {
+                        for ob in &imp.on_blocks {
+                            self.error(
+                                format!(
+                                    "`on` blocks are not allowed inside `impl {}`; define dispatch methods in `impl {}`",
+                                    imp.target, self.program.machines[mid as usize].name
+                                ),
+                                ob.span,
+                            );
+                        }
+                        for method in &imp.methods {
+                            self.register_state_private_fn(mid, sid, method);
+                        }
                         continue;
                     }
                     if let Some((tname, tty)) = self.resolve_impl_target(&imp.target, imp.span) {

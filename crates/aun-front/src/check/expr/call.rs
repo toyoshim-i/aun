@@ -778,7 +778,24 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
 
-                    let Some(sig) = self.checker.fn_sigs.get(name).cloned() else {
+                    let state_sig = self
+                        .machine_ctx
+                        .and_then(|(m, s, _)| s.map(|id| (m, id)))
+                        .or_else(|| self.func().owner_state)
+                        .and_then(|(mid, sid)| {
+                            let mdef = &self.checker.program.machines[mid as usize];
+                            for anc in mdef.ancestors(sid).into_iter().rev() {
+                                if let Some(mangled) =
+                                    self.checker.state_fns.get(&(mid, anc, name.clone()))
+                                    && let Some(sig) = self.checker.fn_sigs.get(mangled)
+                                {
+                                    return Some(sig.clone());
+                                }
+                            }
+                            None
+                        });
+                    let Some(sig) = state_sig.or_else(|| self.checker.fn_sigs.get(name).cloned())
+                    else {
                         if matches!(name.as_str(), "udiv_u64_u32" | "sdiv_i64_i32") {
                             let is_signed = name == "sdiv_i64_i32";
                             if args.len() != 3 {
@@ -823,8 +840,17 @@ impl<'a> FnLowerer<'a> {
                             });
                             return Some((dst, ret_ty));
                         }
-                        self.checker
-                            .error(format!("undefined function `{name}`"), expr.span);
+                        if self.checker.state_fns.keys().any(|(_, _, n)| n == name) {
+                            self.checker.error(
+                                format!(
+                                    "state-scoped private function `{name}` is not accessible from this state/context"
+                                ),
+                                expr.span,
+                            );
+                        } else {
+                            self.checker
+                                .error(format!("undefined function `{name}`"), expr.span);
+                        }
                         return None;
                     };
                     return self.lower_fn_sig_call(name, sig, Vec::new(), args, 0, expr.span);

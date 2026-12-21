@@ -1159,6 +1159,75 @@ impl Checker {
         id
     }
 
+    /// Resolves `impl Machine::State` / `impl Machine::Parent::Child` to `(machine_id, state_id)` (#849).
+    pub(super) fn resolve_impl_state_target(&self, target: &str) -> Option<(u32, u8)> {
+        let (mname, sname) = target.split_once("::")?;
+        let &mid = self.machine_ids.get(mname)?;
+        let sid = self.program.machines[mid as usize]
+            .states
+            .iter()
+            .find(|s| s.name == sname)?
+            .id;
+        Some((mid, sid))
+    }
+
+    /// Registers a state-scoped private helper function defined in `state S { fn ... }` or
+    /// `impl Machine::State { fn ... }` without adding it to the machine's dispatch table (#849).
+    pub(super) fn register_state_private_fn(&mut self, mid: u32, sid: u8, f: &FnDecl) {
+        let mname = self.program.machines[mid as usize].name.clone();
+        let sname = self.program.machines[mid as usize].states[sid as usize]
+            .name
+            .clone();
+        if f.is_pub {
+            self.error(
+                format!(
+                    "state-scoped helper `{}` in `{mname}::{sname}` is private to its state and cannot be `pub`",
+                    f.name
+                ),
+                f.span,
+            );
+        }
+        if f.params.first().is_some_and(|p| p.name == "self") {
+            self.error(
+                format!(
+                    "state-scoped helper `{}` in `{mname}::{sname}` cannot take `self`; use `on {sname} {{ ... }}` for machine dispatch methods",
+                    f.name
+                ),
+                f.span,
+            );
+            return;
+        }
+        let mangled = format!("{mname}::{sname}::{}", f.name);
+        if self.state_fns.contains_key(&(mid, sid, f.name.clone()))
+            || self.fn_sigs.contains_key(&mangled)
+        {
+            self.error(
+                format!(
+                    "duplicate state-scoped helper `{}` in `{mname}::{sname}`",
+                    f.name
+                ),
+                f.span,
+            );
+            return;
+        }
+        let fid = self.register_fn_decl(&mangled, f);
+        self.program.functions[fid as usize].is_pub = false;
+        self.program.functions[fid as usize].owner_state = Some((mid, sid));
+        let bnd_overlay = {
+            let mdef = &self.program.machines[mid as usize];
+            mdef.enclosing_boundary(sid).and_then(|bsid| {
+                mdef.states[bsid as usize]
+                    .overlay_slot
+                    .clone()
+                    .map(|sl| (sl, mdef.states[bsid as usize].name.clone()))
+            })
+        };
+        if let Some(ovl) = bnd_overlay {
+            self.program.functions[fid as usize].overlay_state = Some(ovl);
+        }
+        self.state_fns.insert((mid, sid, f.name.clone()), mangled);
+    }
+
     pub(in crate::check) fn lower_functions(&mut self, file: &File) {
         let mut machine_impls: HashMap<u32, Vec<&ImplDecl>> = HashMap::new();
         for item in &file.items {
@@ -1283,10 +1352,36 @@ impl Checker {
                             }
                         }
                     }
+                    if let Some(st_fns) = self.pending_state_fns.remove(&mid) {
+                        for (sid, f) in st_fns {
+                            if let Some(mangled) =
+                                self.state_fns.get(&(mid, sid, f.name.clone())).cloned()
+                                && let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                                && lowered_fids.insert(sig.id)
+                            {
+                                let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
+                                lowerer.lower_fn(&f);
+                            }
+                        }
+                    }
                     self.current_self_machine = None;
                 }
                 Item::Impl(imp) => {
                     if self.machine_ids.contains_key(&imp.target) {
+                        continue;
+                    }
+                    if let Some((mid, sid)) = self.resolve_impl_state_target(&imp.target) {
+                        for method in &imp.methods {
+                            if let Some(mangled) = self
+                                .state_fns
+                                .get(&(mid, sid, method.name.clone()))
+                                .cloned()
+                                && let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                            {
+                                let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
+                                lowerer.lower_fn(method);
+                            }
+                        }
                         continue;
                     }
                     let target_opt = if let Some(&sid) = self.struct_ids.get(&imp.target) {

@@ -325,6 +325,9 @@ impl Monomorphizer {
                 self.rewrite_expr(init, type_subst, const_subst, &HashMap::new());
             }
         }
+        for f in &mut st.fns {
+            self.rewrite_fn(f, type_subst, const_subst);
+        }
         for ch in &mut st.children {
             self.rewrite_state_decl(ch, type_subst, const_subst);
         }

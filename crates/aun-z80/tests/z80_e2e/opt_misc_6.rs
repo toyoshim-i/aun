@@ -840,3 +840,154 @@ pub fn main() -> u16 {
         out.stack_analysis
     );
 }
+
+#[test]
+fn issue849_state_scoped_private_helpers_in_state_and_impl_blocks() {
+    let src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        static mut G_RND: u8 = 0u8;
+
+        #[inline(never)]
+        fn play_rng() -> u8 {
+            G_RND = G_RND +% 3u8;
+            G_RND
+        }
+
+        #[swap_boundary]
+        state Stage1;
+        #[swap_boundary]
+        state Stage2;
+        initial Stage1;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::Stage1 -> Play::Stage2;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Play::Stage1 {
+        fn tick(&mut self) -> u8 { stage1_helper(10u8) }
+    }
+    on Play::Stage2 {
+        fn tick(&mut self) -> u8 { play_rng() +% 1u8 }
+    }
+}
+
+impl Game::Play::Stage1 {
+    #[inline(never)]
+    fn stage1_helper(x: u8) -> u8 {
+        x +% play_rng()
+    }
+}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    let a: u8 = G_GAME.tick();
+    G_GAME.goto(Play::Stage2);
+    let b: u8 = G_GAME.tick();
+    a +% b
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #849");
+    // Verify private helpers did NOT pollute the machine's dispatch method tables.
+    let game = &prog.machines[0];
+    for st in &game.states {
+        assert!(
+            !st.methods.contains_key("play_rng") && !st.methods.contains_key("stage1_helper"),
+            "issue #849: state-private helpers must not enter machine dispatch tables"
+        );
+    }
+
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #849");
+    assert!(
+        !out.asm_listing.contains("play_rng") && !out.asm_listing.contains("stage1_helper"),
+        "issue #849: state-private helpers must not be placed in Resident:\n{}",
+        out.asm_listing
+    );
+    let play_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name == "Play")
+        .expect("Play overlay");
+    assert!(
+        play_blob.asm_listing.contains("Game__Play__play_rng:"),
+        "issue #849: state Play helper must live in Play overlay:\n{}",
+        play_blob.asm_listing
+    );
+    let s1_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name.contains("Stage1"))
+        .expect("Stage1 overlay");
+    assert!(
+        s1_blob
+            .asm_listing
+            .contains("Game__Play__Stage1__stage1_helper:"),
+        "issue #849: impl Game::Play::Stage1 helper must live in Stage1 overlay:\n{}",
+        s1_blob.asm_listing
+    );
+
+    // Negative check 1: Resident calling state-private helper must fail.
+    let bad_res = r#"
+machine Game {
+    state Play {
+        fn secret() -> u8 { 1u8 }
+    }
+    initial Play;
+}
+pub fn main() -> u8 { secret() }
+"#;
+    assert!(
+        aun_front::compile_str(0, bad_res).is_err(),
+        "issue #849: Resident must not be able to call state-private helper"
+    );
+
+    // Negative check 2: Sibling state calling another state's private helper must fail.
+    let bad_sib = r#"
+machine Game {
+    state A { fn a_priv() -> u8 { 1u8 } }
+    state B;
+    initial A;
+    on B { fn tick(&mut self) -> u8 { a_priv() } }
+}
+pub fn main() -> u8 { 0u8 }
+"#;
+    assert!(
+        aun_front::compile_str(0, bad_sib).is_err(),
+        "issue #849: sibling state must not be able to call another state's private helper"
+    );
+
+    // Negative check 3: `pub fn` and `&mut self` inside `impl Machine::State` must fail.
+    let bad_pub = r#"
+machine Game { state A; initial A; }
+impl Game::A { pub fn nope() -> u8 { 1u8 } }
+pub fn main() -> u8 { 0u8 }
+"#;
+    assert!(
+        aun_front::compile_str(0, bad_pub).is_err(),
+        "issue #849: pub fn in impl Machine::State must be rejected"
+    );
+    let bad_self = r#"
+machine Game { state A; initial A; }
+impl Game::A { fn nope(&mut self) -> u8 { 1u8 } }
+pub fn main() -> u8 { 0u8 }
+"#;
+    assert!(
+        aun_front::compile_str(0, bad_self).is_err(),
+        "issue #849: self receiver in impl Machine::State must be rejected"
+    );
+}
