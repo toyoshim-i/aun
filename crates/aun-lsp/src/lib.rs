@@ -945,4 +945,76 @@ fn test_foo() {
             "expected aun.runTest codelens, got: {lenses:?}"
         );
     }
+
+    #[test]
+    fn lsp_formats_generics_and_hides_monomorphized_names() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_generics.aun").unwrap();
+        let src = "\
+struct Box<T, const N: u8> {
+    items: [T; N],
+}
+
+type SmallBox<T> = Box<T, 4>;
+
+fn clamp_u<T>(x: T, lo: T) -> T {
+    if x < lo { lo } else { x }
+}
+
+pub fn main() -> u8 {
+    let mut v: Vec<u8, 4> = Vec::<u8, 4>::new();
+    let _ = v.push(clamp_u(3u8, 1u8));
+    let _b: SmallBox<u8> = default::<SmallBox<u8>>();
+    *v.get(0u8)
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let _ = state.open_document(uri.clone(), src.to_string());
+
+        // Document symbols should expose user generic items and never leak monomorphized names.
+        let DocumentSymbolResponse::Nested(syms) =
+            state.document_symbols(&uri).expect("document symbols")
+        else {
+            panic!("expected nested document symbols");
+        };
+        let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Box"), "expected Box in outline: {names:?}");
+        assert!(
+            names.contains(&"SmallBox"),
+            "expected SmallBox in outline: {names:?}"
+        );
+        assert!(
+            names.contains(&"clamp_u"),
+            "expected clamp_u in outline: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("__")),
+            "synthesized monomorphized names must not appear in outline: {names:?}"
+        );
+
+        // Hover on `Box`, `SmallBox`, and `clamp_u` should format generic parameters.
+        let hover_text = |line: u32, col: u32| -> String {
+            let h = state
+                .hover(&uri, Position::new(line, col))
+                .expect("expected hover");
+            match h.contents {
+                lsp_types::HoverContents::Markup(m) => m.value,
+                _ => String::new(),
+            }
+        };
+        let box_h = hover_text(0, 7);
+        assert!(
+            box_h.contains("struct Box<T, const N: u8>"),
+            "expected generic struct signature in hover, got: {box_h}"
+        );
+        let alias_h = hover_text(4, 5);
+        assert!(
+            alias_h.contains("type SmallBox<T>"),
+            "expected generic type alias signature in hover, got: {alias_h}"
+        );
+        let fn_h = hover_text(6, 3);
+        assert!(
+            fn_h.contains("fn clamp_u<T>"),
+            "expected generic fn signature in hover, got: {fn_h}"
+        );
+    }
 }

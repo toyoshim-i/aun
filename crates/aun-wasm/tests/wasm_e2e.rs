@@ -1245,3 +1245,51 @@ fn wasm_e2e_enum_map_and_enum_set() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(56));
 }
+
+#[test]
+fn wasm_e2e_generic_vec_matches_concrete_size() {
+    let concrete_src = r#"
+        target dsp : wasm32 {}
+        struct ConcreteVec { buf: [u8; 8], len: u8 in 0..=8 }
+        impl ConcreteVec {
+            pub fn new() -> Self { Self { .. } }
+            pub fn push(&mut self, val: u8) -> bool {
+                if self.len < 8u8 {
+                    self.buf[self.len] = val;
+                    self.len = (self.len +% 1u8) as! u8 in 0..=8;
+                    true
+                } else { false }
+            }
+            #[inline(always)]
+            pub fn get(&self, i: u8) -> &u8 { assert!(i < self.len); &self.buf[i] }
+        }
+        pub fn run() -> u32 {
+            let mut v: ConcreteVec = ConcreteVec::new();
+            let _ = v.push(10u8);
+            let _ = v.push(20u8);
+            (*v.get(0u8) +% *v.get(1u8)) as u32
+        }
+    "#;
+    let generic_src = r#"
+        target dsp : wasm32 {}
+        pub fn run() -> u32 {
+            let mut v: Vec<u8, 8> = Vec::<u8, 8>::new();
+            let _ = v.push(10u8);
+            let _ = v.push(20u8);
+            (*v.get(0u8) +% *v.get(1u8)) as u32
+        }
+    "#;
+    let c_prog = aun_front::compile_str(0, concrete_src).expect("concrete front");
+    let g_prog = aun_front::compile_str(0, generic_src).expect("generic front");
+    let c_out = compile_wasm(&c_prog, CompileOptions::release()).expect("concrete wasm");
+    let g_out = compile_wasm(&g_prog, CompileOptions::release()).expect("generic wasm");
+    assert_eq!(
+        c_out.wasm_bytes.len(),
+        g_out.wasm_bytes.len(),
+        "generic Vec<u8, 8> should match concrete ConcreteVec Wasm size (concrete={}B, generic={}B)",
+        c_out.wasm_bytes.len(),
+        g_out.wasm_bytes.len()
+    );
+    let mut vm = WasmVm::instantiate(&g_out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(30));
+}

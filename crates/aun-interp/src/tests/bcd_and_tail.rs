@@ -835,4 +835,80 @@ mod bcd_fast_boundary_tests {
             prog.call_site_ids
         );
     }
+
+    #[test]
+    fn static_containers_machine_on_exit_hook_counts() {
+        let src = r#"
+            static mut EXITS: u8 = 0u8;
+
+            machine Voice {
+                id: u8,
+                state Playing {}
+                state Silent {}
+                initial Playing;
+                on Playing {
+                    fn on_exit(&mut self) {
+                        EXITS = EXITS +% 1u8;
+                    }
+                }
+            }
+
+            static mut VPOOL: Pool<Vec<Voice, 4>, 2>;
+
+            #[test]
+            fn test_vec_ring_hashmap_and_pool_exits() {
+                EXITS = 0u8;
+
+                // 1. Vec: push (0), pop_into extraction (0), pop_discard (+1), clear of 2 (+2) => 3
+                let mut v: Vec<Voice, 4> = Vec::<Voice, 4>::new();
+                let _ = v.push(Voice::new());
+                let _ = v.push(Voice::new());
+                assert!(EXITS == 0u8);
+                let mut extracted: Voice = Voice::new();
+                assert!(v.pop_into(&mut extracted));
+                assert!(EXITS == 0u8);
+                assert!(v.pop_discard());
+                assert!(EXITS == 1u8);
+                let _ = v.push(Voice::new());
+                let _ = v.push(Voice::new());
+                v.clear();
+                assert!(EXITS == 3u8);
+
+                // 2. Ring: 4 pushes (0), 2 overwrites (+2), clear of 4 (+4) => 9
+                let mut r: Ring<Voice, 4> = Ring::<Voice, 4>::new();
+                for _i in 0u8..4u8 {
+                    r.push_overwrite(Voice::new());
+                }
+                assert!(EXITS == 3u8);
+                r.push_overwrite(Voice::new());
+                r.push_overwrite(Voice::new());
+                assert!(EXITS == 5u8);
+                r.clear();
+                assert!(EXITS == 9u8);
+
+                // 3. HashMap: 2 inserts (0), remove(1) (+1), clear of 1 remaining (+1) => 11
+                let mut hm: HashMap<u8, Voice, 4> = HashMap::<u8, Voice, 4>::new();
+                assert!(hm.insert(1u8, Voice::new()));
+                assert!(hm.insert(2u8, Voice::new()));
+                assert!(EXITS == 9u8);
+                assert!(hm.remove(1u8));
+                assert!(EXITS == 10u8);
+                hm.clear();
+                assert!(EXITS == 11u8);
+
+                // 4. Enclosing Pool<Vec<Voice, 4>, 2>: only the 2 live elements exit on free (+2) => 13
+                let h = VPOOL.alloc_or_panic(Vec::<Voice, 4>::new());
+                let _ = VPOOL.get_mut(h).push(Voice::new());
+                let _ = VPOOL.get_mut(h).push(Voice::new());
+                assert!(EXITS == 11u8);
+                VPOOL.free(h);
+                assert!(EXITS == 13u8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile machine containers");
+        let mut interp = Interpreter::new();
+        let results = interp.run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

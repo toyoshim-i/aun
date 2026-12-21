@@ -88,3 +88,107 @@ fn z80_parallel_determinism_and_near_linear_scaling() {
         ratio
     );
 }
+
+#[test]
+fn z80_generic_containers_parallel_determinism_and_overhead_parity() {
+    let generic_src = r#"
+        enum Dir : u8 { N, E, S, W }
+
+        fn clamp_val<T>(x: T, lo: T, hi: T) -> T {
+            if x < lo { lo } else if x > hi { hi } else { x }
+        }
+
+        pub fn main() -> u8 {
+            let mut v: Vec<u8, 8> = Vec::<u8, 8>::new();
+            let _ = v.push(clamp_val(12u8, 0u8, 10u8));
+            let _ = v.push(5u8);
+            let mut sum: u8 = 0u8;
+            for x in v {
+                sum = sum +% *x;
+            }
+            let mut em: EnumMap<Dir, u8> = EnumMap::<Dir, u8>::new();
+            em.set(Dir::E, 7u8);
+            let mut es: EnumSet<Dir> = EnumSet::<Dir>::new();
+            es.insert(Dir::E);
+            for d in es {
+                sum = sum +% *em.get(d);
+            }
+            let mut bs: BitSet<16> = BitSet::<16>::new();
+            bs.set(3u8);
+            bs.set(11u8);
+            sum +% bs.count_ones()
+        }
+    "#;
+    let prog = aun_front::compile_str(0, generic_src).expect("front generic determinism");
+    let opts = CompileOptions::release();
+    let prev_jobs = aun_ir::parallel::jobs();
+
+    aun_ir::parallel::set_jobs(1);
+    let out_j1 = compile_z80_with_options(&prog, &[], opts.clone()).expect("generic jobs=1");
+    aun_ir::parallel::set_jobs(4);
+    let out_j4 = compile_z80_with_options(&prog, &[], opts.clone()).expect("generic jobs=4");
+    aun_ir::parallel::set_jobs(prev_jobs);
+
+    assert_eq!(
+        out_j1.resident_bin, out_j4.resident_bin,
+        "generic container resident_bin must be bit-identical between --jobs=1 and --jobs=4"
+    );
+    assert_eq!(
+        out_j1.asm_listing, out_j4.asm_listing,
+        "generic container asm_listing must be identical between --jobs=1 and --jobs=4"
+    );
+    assert_eq!(
+        out_j1.symbols, out_j4.symbols,
+        "generic container symbols must be identical between --jobs=1 and --jobs=4"
+    );
+
+    // Concrete vs. Generic Z80 code-size parity check on Vec<u8, 8>.
+    let concrete_vec_src = r#"
+        struct ConcreteVec {
+            buf: [u8; 8],
+            len: u8 in 0..=8,
+        }
+        impl ConcreteVec {
+            pub fn new() -> Self { Self { .. } }
+            pub fn push(&mut self, val: u8) -> bool {
+                if self.len < 8u8 {
+                    self.buf[self.len] = val;
+                    self.len = (self.len +% 1u8) as! u8 in 0..=8;
+                    true
+                } else {
+                    false
+                }
+            }
+            #[inline(always)]
+            pub fn get(&self, i: u8) -> &u8 {
+                assert!(i < self.len);
+                &self.buf[i]
+            }
+        }
+        pub fn main() -> u8 {
+            let mut v: ConcreteVec = ConcreteVec::new();
+            let _ = v.push(10u8);
+            let _ = v.push(20u8);
+            *v.get(0u8) +% *v.get(1u8)
+        }
+    "#;
+    let generic_vec_src = r#"
+        pub fn main() -> u8 {
+            let mut v: Vec<u8, 8> = Vec::<u8, 8>::new();
+            let _ = v.push(10u8);
+            let _ = v.push(20u8);
+            *v.get(0u8) +% *v.get(1u8)
+        }
+    "#;
+    let c_prog = aun_front::compile_str(0, concrete_vec_src).expect("concrete front");
+    let g_prog = aun_front::compile_str(0, generic_vec_src).expect("generic front");
+    let c_out = compile_z80_with_options(&c_prog, &[], opts.clone()).expect("concrete z80");
+    let g_out = compile_z80_with_options(&g_prog, &[], opts).expect("generic z80");
+    assert_eq!(
+        c_out.resident_bin.len(),
+        g_out.resident_bin.len(),
+        "generic Vec<u8, 8> should match concrete ConcreteVec Z80 binary size (concrete={}B, generic={}B)",
+        c_out.resident_bin.len(),
+        g_out.resident_bin.len()
+    );
+}
