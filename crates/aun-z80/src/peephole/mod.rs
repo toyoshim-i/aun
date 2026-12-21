@@ -29,6 +29,7 @@ pub(crate) use exx_shadow::{build_di_leaf_fns, promote_di_leaf_spills_to_exx};
 mod index_copy;
 mod local;
 mod loop_bresenham;
+mod loop_bresenham_ix;
 mod loop_cursor_cold;
 mod loop_djnz;
 mod loop_hl;
@@ -863,6 +864,8 @@ fn optimize_chunk_inter(
     lines = loop_bresenham::lower_u8_countdown_break_to_djnz(&lines);
     lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
+    lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines);
+    lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
     lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
@@ -1131,7 +1134,7 @@ pub(super) fn clobbers_all_flags(kind: &RuleKind) -> bool {
             ..
         } | LirInst::Neg
             | LirInst::Shift8 {
-                op: ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla,
+                op: ShiftOp::Rlc | ShiftOp::Rrc | ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla,
                 ..
             }
     ) || matches!(

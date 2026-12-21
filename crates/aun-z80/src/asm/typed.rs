@@ -233,6 +233,8 @@ pub(crate) fn encode_lir(
         }
         Shift8 { op, target } => cb(
             match op {
+                ShiftOp::Rlc => 0x00,
+                ShiftOp::Rrc => 0x08,
                 ShiftOp::Rl => 0x10,
                 ShiftOp::Rr => 0x18,
                 ShiftOp::Sla => 0x20,
@@ -370,6 +372,8 @@ mod tests {
             if !matches!(src, Op8::Imm(_)) {
                 instructions.extend([LirInst::Inc8(*src), LirInst::Dec8(*src)]);
                 for op in [
+                    ShiftOp::Rlc,
+                    ShiftOp::Rrc,
                     ShiftOp::Rl,
                     ShiftOp::Rr,
                     ShiftOp::Sla,

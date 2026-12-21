@@ -323,6 +323,8 @@ pub fn exec(inst: &LirInst, st: &mut State) -> bool {
             let v = st.r[i];
             let cin = f & FC;
             let (n, c) = match op {
+                ShiftOp::Rlc => (v.rotate_left(1), v >> 7),
+                ShiftOp::Rrc => (v.rotate_right(1), v & 1),
                 ShiftOp::Sla => (v << 1, v >> 7),
                 ShiftOp::Sra => ((v >> 1) | (v & 0x80), v & 1),
                 ShiftOp::Srl => (v >> 1, v & 1),

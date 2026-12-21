@@ -2433,11 +2433,12 @@ pub fn main() -> u8 {
     // (4) `djnz` loop tail instead of `ld a, b; or a; ret z; ... dec b; jr`
     assert!(
         fn_asm.contains("djnz xl_xmajor_solid_")
-            && fn_asm.contains("sub d\n    ld c, a\n    jr nc,")
+            && (fn_asm.contains("sub d\n    ld c, a\n    jr nc,")
+                || fn_asm.contains("sub (ix + 0)\n    jr nc,"))
             && !fn_asm.contains("cp d")
-            && fn_asm.contains("rrca\n    ld e, a")
+            && (fn_asm.contains("rrca\n    ld e, a") || fn_asm.contains("rrc c\n    jr nc,"))
             && !fn_asm.contains("ld hl, (__aun_ram + 895)"),
-        "issue #838: xl_xmajor_solid must use djnz, single sub d + jr nc, HL cursor, and no post-rrca mask spill:\n{fn_asm}"
+        "issue #838: xl_xmajor_solid must use djnz, single sub + jr nc, HL cursor, and no post-rrca mask spill:\n{fn_asm}"
     );
 
     let mut cpu = Z80::new();

@@ -330,6 +330,8 @@ impl AluOp8 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShiftOp {
+    Rlc,
+    Rrc,
     Sla,
     Sra,
     Srl,
@@ -340,6 +342,8 @@ pub enum ShiftOp {
 impl ShiftOp {
     pub fn as_str(self) -> &'static str {
         match self {
+            ShiftOp::Rlc => "rlc",
+            ShiftOp::Rrc => "rrc",
             ShiftOp::Sla => "sla",
             ShiftOp::Sra => "sra",
             ShiftOp::Srl => "srl",
@@ -1294,6 +1298,8 @@ fn parse_inst(code: &str) -> LirInst {
         }
         ("sla" | "sra" | "srl" | "rl" | "rr", [op]) => {
             let sop = match mnem.as_str() {
+                "rlc" => ShiftOp::Rlc,
+                "rrc" => ShiftOp::Rrc,
                 "sla" => ShiftOp::Sla,
                 "sra" => ShiftOp::Sra,
                 "srl" => ShiftOp::Srl,
