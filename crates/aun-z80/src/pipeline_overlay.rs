@@ -1288,6 +1288,65 @@ pub(crate) fn resolve_resident_overlay_targets_for_stack(
     }
 }
 
+/// #842: Scopes labels that are defined in multiple mutually exclusive overlay blobs (such as
+/// runtime helpers `__aun_udiv8`/`__aun_urem8`/`__aun_udiv16`/`__aun_urem16` emitted into
+/// sibling `#[swap_boundary]` overlays when Resident does not use them) to their owning blob
+/// during whole-program stack analysis so they never collide with `"is defined more than once"`.
+fn scope_duplicate_overlay_labels_for_stack(
+    resident_lir: &[lir::LirItem],
+    blob_lir: &mut HashMap<usize, Vec<lir::LirItem>>,
+) {
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for item in resident_lir {
+        if let lir::LirItem::Label(lbl) = item {
+            *label_counts.entry(lbl.clone()).or_default() += 1;
+        }
+    }
+    for items in blob_lir.values() {
+        for item in items {
+            if let lir::LirItem::Label(lbl) = item {
+                *label_counts.entry(lbl.clone()).or_default() += 1;
+            }
+        }
+    }
+    for (&bi, items) in blob_lir.iter_mut() {
+        let local_dups: HashSet<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                lir::LirItem::Label(lbl) if label_counts.get(lbl).copied().unwrap_or(0) > 1 => {
+                    Some(lbl.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if local_dups.is_empty() {
+            continue;
+        }
+        let rename = |s: &mut String| {
+            if local_dups.contains(s.as_str()) {
+                *s = format!("{s}__ovl_{bi}");
+            }
+        };
+        for item in items.iter_mut() {
+            match item {
+                lir::LirItem::Label(lbl) => rename(lbl),
+                lir::LirItem::Inst(inst) => match inst {
+                    lir::LirInst::Call { target, .. }
+                    | lir::LirInst::Jp { target, .. }
+                    | lir::LirInst::Jr { target, .. }
+                    | lir::LirInst::Djnz(target) => rename(target),
+                    lir::LirInst::Ld16Imm {
+                        val: lir::SymExpr::Sym(s) | lir::SymExpr::SymOffset(s, _),
+                        ..
+                    } => rename(s),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_program_stack(
     program: &IrProgram,
@@ -1300,6 +1359,7 @@ pub(crate) fn analyze_program_stack(
     layout_warnings: &mut Vec<String>,
 ) -> crate::stack_depth::StackAnalysis {
     resolve_resident_overlay_targets_for_stack(program, overlays, &mut resident_lir);
+    scope_duplicate_overlay_labels_for_stack(&resident_lir, &mut blob_lir);
     let mut final_items = resident_lir;
     let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
     blob_ids.sort_unstable();

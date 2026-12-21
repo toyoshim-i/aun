@@ -205,3 +205,63 @@ pub fn main() -> u8 {
     aun_z80::compile_z80_with_options(&prog2, &[], opts)
         .expect("issue #841: nested #[swap_boundary] parent SMC forwarding stub must stay defined");
 }
+
+#[test]
+fn issue842_sibling_swap_boundary_runtime_helpers_do_not_break_stack_analysis() {
+    let src = r#"
+#[dispatch(patchable)]
+machine App {
+    state Boot;
+    #[swap_boundary]
+    state ModeA;
+    #[swap_boundary]
+    state ModeB;
+    initial Boot;
+
+    on Boot {
+        fn run(&mut self, x: u8, y: u8) -> u8 { x +% y }
+    }
+    on ModeA {
+        fn run(&mut self, x: u8, y: u8) -> u8 {
+            if y == 0u8 { return 0u8; }
+            (x / y) +% ((x as u16 / (y as u16)) as u8)
+        }
+    }
+    on ModeB {
+        fn run(&mut self, x: u8, y: u8) -> u8 {
+            if y == 0u8 { return 0u8; }
+            (x % y) +% ((x as u16 % (y as u16)) as u8)
+        }
+    }
+}
+
+static mut G_APP: App;
+
+pub fn main() -> u8 {
+    G_APP.goto(ModeA);
+    let a = G_APP.run(17u8, 5u8);
+    G_APP.goto(ModeB);
+    a +% G_APP.run(17u8, 5u8)
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #842");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #842");
+    assert!(
+        out.stack_analysis.unknowns.is_empty(),
+        "issue #842: sibling overlay runtime helpers must not cause duplicate-symbol stack unknowns: {:?}",
+        out.stack_analysis.unknowns
+    );
+    assert!(
+        !out.memory_report
+            .layout_warnings
+            .iter()
+            .any(|w| w.contains("defined more than once")),
+        "issue #842: unexpected duplicate symbol warning: {:?}",
+        out.memory_report.layout_warnings
+    );
+}
