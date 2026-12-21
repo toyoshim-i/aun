@@ -73,16 +73,19 @@ Aun splits overlay management cleanly between what static analysis can prove and
   - Packs mutually exclusive sibling blobs top-down into the same target `space` / bank without manual slot addresses.
   - Lays out state-scoped `static mut` buffers (`state S { #[space(Bank)] static mut BUF: ...; }`) as a sibling-sharing tree inside their target RAM/bank space.
   - Emits safe Resident transition trampolines (`__aun_tr_*`) that tail-jump out of an active overlay before swapping, ensuring running code never overwrites itself.
-
-### Organizing State Helpers: `on State` vs. `state S` / `impl Machine::State` vs. Top-Level `fn`
-
-- **`on <State> { fn ... }`**: Reserve strictly for dispatched machine methods (`&self`/`&mut self`) and `on_enter` / `on_exit` lifecycle hooks.
-- **`state S { ... }` / `impl Machine::State { ... }`**: Use for private helper functions (`fn` / `#[naked] fn`), ROM `const` tables, and `extern "asm"` declarations owned by a state (or shared by a parent state and its descendants). They do not pollute SMC dispatch tables, automatically live in `S`'s overlay, can directly access `S`'s `static mut` buffers, and are hidden from `Resident` and sibling states. Use `impl Machine::State { ... }` when splitting large scenes/stages into separate `.aun` files.
-- **Unannotated top-level `fn` (including library helpers)**: Leave unannotated when a utility is shared across unrelated sibling scenes (e.g., `Front::Oped` and `Play::System`). Aun clones it only into the calling overlays' minimal cover without taxing `Resident` or tight sibling leaves. If you explicitly want a single shared copy in a parent boundary for disk/ROM deduplication, move it into `impl Machine::Parent { ... }`.
 - **Application / HAL (runtime)**:
   - Reads data from disk, cartridge ROM, or RAM disk.
   - Handles decompression (ZX0, LZ, RLE) and direct VRAM/hardware transfers.
   - Implements `on_swap(ops: &const [LoadOp])` to fulfill the exact `&const [LoadOp]` list passed by each transition, and uses `on_enter` for state-specific VRAM or custom binary resource setup.
+
+### Organizing State Helpers: `on State` vs. `state S` / `impl Machine::State` vs. Top-Level `fn`
+
+| Placement | Use for | Overlay & RAM behavior |
+| :--- | :--- | :--- |
+| `on <State> { fn ... }` | Dispatched machine methods (`&self`/`&mut self`) and `on_enter` / `on_exit` hooks | Enters dispatch / SMC table; placed in `State`'s enclosing `#[swap_boundary]` |
+| `state S { ... }` / `impl Machine::State { ... }` | Private `fn` / `#[naked] fn`, ROM `const`, and `extern "asm"` owned by `S` (use `impl Machine::State` for separate files) | Does **not** pollute SMC tables; placed once in `S`'s overlay; can directly access `S`'s `static mut` buffers; hidden from `Resident` and sibling states |
+| `impl Machine::Parent { ... }` | Helpers intentionally shared across all children of `Parent` for disk/ROM deduplication (even if `Parent` itself does not call them) | Placed once in `Parent`'s overlay; children call it directly with full WPO register ABI (no trampoline) |
+| Unannotated top-level `fn` (incl. libraries) | General utilities shared across unrelated sibling scenes (e.g. `Front::Oped` and `Play::System`) | Single copy if a minimum ancestor `P ∈ S` calls it (incl. `Resident`); otherwise automatically cloned into the minimal covering calling boundaries so `Resident` and non-calling siblings pay **0 B** code and RAM |
 
 ### Where to Place `#[swap_boundary]`
 
