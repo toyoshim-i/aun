@@ -18,8 +18,12 @@ static mut SWAP_OPS_TOTAL: u8;
 
 extern "asm" {
     fn hal_swap_copy_blob(blob_id: u8 in A, dst: u16 in DE) clobbers(AF, BC, DE, HL);
-    #[overlay(App::InGame)]
-    fn ext_ingame_bonus() -> u8 in A clobbers(AF);
+}
+
+impl App::InGame {
+    extern "asm" {
+        fn ext_ingame_bonus() -> u8 in A clobbers(AF);
+    }
 }
 
 fn app_swap(ops: &const [LoadOp]) {
