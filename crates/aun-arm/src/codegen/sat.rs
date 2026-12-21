@@ -148,13 +148,14 @@ fn parse_i32_cmp(
     Some((x, dir, idx))
 }
 
-/// Extracts `(x, cmp_int_ty, BoundDir, cmp_idx)` from a signed (`i8`/`i16`/`i32`) or narrow
-/// unsigned (`u8`/`u16`) comparison defining `cond` (#653).
-/// Excludes `u32` because Thumb-2 `usat` treats its input as signed 32-bit.
+/// Extracts `(x, cmp_int_ty, BoundDir, cmp_idx)` from a signed (`i8`/`i16`/`i32`) or
+/// unsigned (`u8`/`u16`, or `u32` with non-negative `i32` bound for VRP-narrowed #793 clamps)
+/// comparison defining `cond` (#653).
 fn parse_int_cmp(
     insts: &[IrInst],
     cond: ValueId,
     consts: &HashMap<ValueId, (i64, IntType)>,
+    allow_u32_pos: bool,
 ) -> Option<(ValueId, IntType, BoundDir, usize)> {
     let (idx, inst) = insts
         .iter()
@@ -170,25 +171,31 @@ fn parse_int_cmp(
     else {
         return None;
     };
-    if matches!(it, IntType::U32) {
+    if matches!(it, IntType::U32) && !allow_u32_pos {
         return None;
     }
-    let to_i32 = |c: i64| -> i32 {
+    let to_i32 = |c: i64| -> Option<i32> {
         match it {
-            IntType::I8 => i32::from(c as i8),
-            IntType::I16 => i32::from(c as i16),
-            IntType::I32 => c as i32,
-            IntType::U8 => i32::from(c as u8),
-            IntType::U16 => i32::from(c as u16),
-            IntType::U32 => unreachable!(),
+            IntType::I8 => Some(i32::from(c as i8)),
+            IntType::I16 => Some(i32::from(c as i16)),
+            IntType::I32 => Some(c as i32),
+            IntType::U8 => Some(i32::from(c as u8)),
+            IntType::U16 => Some(i32::from(c as u16)),
+            IntType::U32 => {
+                if (0..=i64::from(i32::MAX)).contains(&c) {
+                    Some(c as i32)
+                } else {
+                    None
+                }
+            }
         }
     };
     let (x, eff_op, k) = if let Some(&(c, ct)) = consts.get(&rhs)
-        && ct == it
+        && (ct == it || (it == IntType::U32 && ct == IntType::I32))
     {
-        (lhs, op, to_i32(c))
+        (lhs, op, to_i32(c)?)
     } else if let Some(&(c, ct)) = consts.get(&lhs)
-        && ct == it
+        && (ct == it || (it == IntType::U32 && ct == IntType::I32))
     {
         let swapped = match op {
             IrBinOp::Lt => IrBinOp::Gt,
@@ -197,7 +204,7 @@ fn parse_int_cmp(
             IrBinOp::Ge => IrBinOp::Le,
             _ => return None,
         };
-        (rhs, swapped, to_i32(c))
+        (rhs, swapped, to_i32(c)?)
     } else {
         return None;
     };
@@ -854,7 +861,7 @@ impl<'a> Codegen<'a> {
                 continue;
             }
             let Some((x_outer, src_it, dir_o_raw, cmp_o_i)) =
-                parse_int_cmp(insts, cond_outer, &const_i64)
+                parse_int_cmp(insts, cond_outer, &const_i64, false)
             else {
                 continue;
             };
@@ -966,13 +973,10 @@ impl<'a> Codegen<'a> {
                 continue;
             };
             let Some((x_inner, src_it_i, dir_i_raw, cmp_i_i)) =
-                parse_int_cmp(insts, cond_inner, &const_i64)
+                parse_int_cmp(insts, cond_inner, &const_i64, src_it == IntType::I32)
             else {
                 continue;
             };
-            if x_outer != x_inner || src_it != src_it_i {
-                continue;
-            }
             let Some(dir_i) = (if inner_inv {
                 dir_i_raw.invert()
             } else {
@@ -980,6 +984,14 @@ impl<'a> Codegen<'a> {
             }) else {
                 continue;
             };
+            let types_ok = src_it == src_it_i
+                || (src_it == IntType::I32
+                    && src_it_i == IntType::U32
+                    && matches!(dir_o, BoundDir::Lt(lo) if lo >= 0)
+                    && matches!(dir_i, BoundDir::Gt(hi) if hi >= 0));
+            if x_outer != x_inner || !types_ok {
+                continue;
+            }
             let (k_lo, lo_b, k_hi, hi_b) = match (dir_o, dir_i) {
                 (BoundDir::Lt(lo_b), BoundDir::Gt(hi_b)) => (k_outer_raw, lo_b, k_inner_raw, hi_b),
                 (BoundDir::Gt(hi_b), BoundDir::Lt(lo_b)) => (k_inner_raw, lo_b, k_outer_raw, hi_b),

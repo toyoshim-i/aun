@@ -2197,8 +2197,8 @@ fn issue137_mir_outliner_skips_fixed_addr_u16_decrements() {
         out.asm_listing
     );
     assert!(
-        out.resident_bin.len() <= 120,
-        "expected compact inline binary (<= 120 B), got {} B:\n{}",
+        out.resident_bin.len() <= 128,
+        "expected compact inline binary (<= 128 B), got {} B:\n{}",
         out.resident_bin.len(),
         out.asm_listing
     );

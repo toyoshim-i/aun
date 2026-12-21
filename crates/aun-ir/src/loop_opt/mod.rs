@@ -207,13 +207,14 @@ pub fn optimize_mir_loops_with_policy(
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
             hoist_loop_invariant_index_offsets(func, is_release, pointer_bytes);
-            reduce_loop_index_addrs_with_config(
+            reduce_loop_index_addrs_impl(
                 func,
                 globals,
                 is_release,
                 pointer_bytes,
                 policy.max_osr_ptrs_per_loop,
                 policy.osr_multi_array_unrolled,
+                !policy.u32_countup_to_countdown,
             );
             hoist_dead_counted_loop_phi_ivs(func, is_release);
             hoist_dead_counted_loop_slot_ivs(func, is_release);

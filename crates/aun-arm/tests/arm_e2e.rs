@@ -2380,11 +2380,9 @@ fn rp2350_e2e_issues343_to_346_arm_p1_wave() {
         .split("// fn ")
         .next()
         .unwrap_or("");
-    assert!(
-        (clamp_asm.contains("it lt") || clamp_asm.contains("ite lt"))
-            && (clamp_asm.contains("it gt") || clamp_asm.contains("ite gt")),
-        "issue #344: expected IT if-converted clamp in sdm_clamp:\n{clamp_asm}"
-    );
+    let has_lt = clamp_asm.contains("it lt") || clamp_asm.contains("ite lt");
+    let has_hi = clamp_asm.contains("t gt") || clamp_asm.contains("t hi");
+    assert!(has_lt && has_hi, "issue #344: IT clamp:\n{clamp_asm}");
 
     let mut vm = ThumbVm::new();
     vm.load_flash(&out.resident_bin);

@@ -634,7 +634,7 @@ fn peephole_arm_chunk(asm: &str) -> String {
     );
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
     let it = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&merged));
-    let sat2 = collapse_it_sat_clamps(&it);
+    let sat2 = crate::peephole_loop::collapse_it_sat_clamps(&it);
     let cse = crate::peephole_dsp::cse_frame_loads(&sat2);
     let dead_cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
@@ -645,7 +645,7 @@ fn peephole_arm_chunk(asm: &str) -> String {
     // Post-IT-clamp sat/DSP pass (#366).
     let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
     let it2 = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded));
-    let sat3 = collapse_it_sat_clamps(&it2);
+    let sat3 = crate::peephole_loop::collapse_it_sat_clamps(&it2);
     let final_dsp = if sat3 != it2 {
         crate::peephole_dsp::fuse_cortex_m33_dsp(&sat3)
     } else {
@@ -1056,12 +1056,12 @@ fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
                             .iter()
                             .map(String::as_str)
                             .collect();
-                        let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
                         if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
                             && rx2 == rx_arm2
                             && p2 + n2 < n
                             && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[p2 + n2])
-                            && br2_cc == expected_br2
+                            && (br2_cc == if br1_cc == "ge" { "le" } else { "ge" }
+                                || (br1_cc == "ge" && bound1 >= 0 && br2_cc == "ls"))
                         {
                             let (lo, hi) = if br1_cc == "ge" {
                                 (bound1, bound2)
@@ -1331,12 +1331,12 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
                         .iter()
                         .map(String::as_str)
                         .collect();
-                    let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
                     if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
                         && rx2 == rx_arm2
                         && a2_body + n2 < n
                         && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[a2_body + n2])
-                        && br2_cc == expected_br2
+                        && (br2_cc == if br1_cc == "ge" { "le" } else { "ge" }
+                            || (br1_cc == "ge" && bound1 >= 0 && br2_cc == "ls"))
                     {
                         let (lo, hi) = if br1_cc == "ge" {
                             (bound1, bound2)
@@ -1492,35 +1492,6 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
         }
         out.push_str(&kept[idx]);
         out.push('\n');
-    }
-    out
-}
-
-/// Collapses already-IT-converted `[0, 2^k - 1]` clamps into `usat rX, #k, rX` (#292).
-fn collapse_it_sat_clamps(asm: &str) -> String {
-    let lines: Vec<&str> = asm.lines().collect();
-    let n = lines.len();
-    let mut out = String::with_capacity(asm.len());
-    let mut i = 0usize;
-    while i < n {
-        if i + 5 < n
-            && let Some((rx, 0)) = parse_cmp_reg_imm(lines[i])
-            && lines[i + 1].trim() == "it lt"
-            && lines[i + 2].trim() == format!("movlt {rx}, #0")
-            && let Some((rx2, hi)) = parse_cmp_reg_imm(lines[i + 3])
-            && rx2 == rx
-            && lines[i + 4].trim() == "it gt"
-            && lines[i + 5].trim() == format!("movgt {rx}, #{hi}")
-            && let Some(("usat", k)) = sat_op_for_bounds(0, hi as i32)
-        {
-            let _ =
-                std::fmt::Write::write_fmt(&mut out, format_args!("    usat {rx}, #{k}, {rx}\n"));
-            i += 6;
-            continue;
-        }
-        out.push_str(lines[i]);
-        out.push('\n');
-        i += 1;
     }
     out
 }

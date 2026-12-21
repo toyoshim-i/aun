@@ -2124,7 +2124,7 @@ pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps(asm: &str) -> String {
             i += 1;
             continue;
         };
-        if br2_mn != exp_br2 {
+        if br2_mn != exp_br2 && !(br1_mn == "bge" && b1 >= 0 && br2_mn == "bls") {
             i += 1;
             continue;
         }

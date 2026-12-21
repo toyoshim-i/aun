@@ -112,22 +112,26 @@ where
 
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let parent_cache_dir = crate::disk_cache::active_cache_dir();
 
     std::thread::scope(|s| {
         for _ in 0..workers {
             let next_idx = &next_idx;
             let slots = &slots;
             let f = &f;
+            let cache_dir = parent_cache_dir.clone();
             s.spawn(move || {
                 let _guard = WorkerGuard::enter();
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
+                crate::disk_cache::with_active_cache_dir(cache_dir, || {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let val = f(i, &items[i]);
+                        *slots[i].lock().unwrap() = Some(val);
                     }
-                    let val = f(i, &items[i]);
-                    *slots[i].lock().unwrap() = Some(val);
-                }
+                });
             });
         }
     });
@@ -158,6 +162,7 @@ where
     let next_idx = AtomicUsize::new(0);
     let in_slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
     let out_slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let parent_cache_dir = crate::disk_cache::active_cache_dir();
 
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -165,21 +170,24 @@ where
             let in_slots = &in_slots;
             let out_slots = &out_slots;
             let f = &f;
+            let cache_dir = parent_cache_dir.clone();
             s.spawn(move || {
                 let _guard = WorkerGuard::enter();
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
+                crate::disk_cache::with_active_cache_dir(cache_dir, || {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let item = in_slots[i]
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("unique index taken once");
+                        let val = f(i, item);
+                        *out_slots[i].lock().unwrap() = Some(val);
                     }
-                    let item = in_slots[i]
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("unique index taken once");
-                    let val = f(i, item);
-                    *out_slots[i].lock().unwrap() = Some(val);
-                }
+                });
             });
         }
     });

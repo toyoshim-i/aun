@@ -2087,7 +2087,9 @@ dir_fn_lp:
             "issue #640 Form 2: expected both direct inc/dec folded to ld hl + inc/dec (hl):\n{got_d}"
         );
 
-        // 3. Soundness: if A is live afterward (e.g. returned in A), MUST NOT fold Form 1 or Form 2.
+        // 3. Soundness when A is live afterward (e.g. returned in A):
+        //    - Form 1 still folds to `inc (hl); ld a, (hl)` (saves 1 B while preserving A & flags).
+        //    - Form 2 MUST NOT fold when A is live.
         let live_a_ind = "\
 live_a_ind:
     ld a, (hl)
@@ -2095,8 +2097,23 @@ live_a_ind:
     ld (hl), a
     ret ; @live=a
 ";
-        let (_, changed_la) = run_fold(live_a_ind);
-        assert!(!changed_la, "issue #640: must not fold when A is live");
+        let (got_la, changed_la) = run_fold(live_a_ind);
+        assert!(
+            changed_la && got_la.contains("inc (hl)\n    ld a, (hl)\n    ret"),
+            "issue #640: Form 1 with live A should fold to `inc (hl); ld a, (hl)`:\n{got_la}"
+        );
+        let live_a_dir = "\
+live_a_dir:
+    ld a, (0xECC8)
+    inc a
+    ld (0xECC8), a
+    ret ; @live=a
+";
+        let (_, changed_lad) = run_fold(live_a_dir);
+        assert!(
+            !changed_lad,
+            "issue #640: Form 2 must not fold when A is live"
+        );
 
         // 4. Soundness: if HL is live afterward (e.g. returned in HL), MUST NOT fold Form 2,
         //    but Form 1 STILL folds because `inc (hl)` preserves HL!

@@ -730,6 +730,178 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
     res
 }
 
+fn parse_cmp_imm_local(line: &str) -> Option<(&str, u32)> {
+    let rest = line.trim().strip_prefix("cmp ")?;
+    let (rx, imm) = rest.split_once(',')?;
+    let v = imm.trim().strip_prefix('#')?.parse::<u32>().ok()?;
+    Some((rx.trim(), v))
+}
+
+fn usat_bits_for_max(hi: u32) -> Option<u32> {
+    let span = hi.checked_add(1)?;
+    if span.is_power_of_two() && span.trailing_zeros() >= 1 && span.trailing_zeros() <= 31 {
+        Some(span.trailing_zeros())
+    } else {
+        None
+    }
+}
+
+fn parse_it_mov_imm<'a>(line: &'a str, mn: &str) -> Option<(&'a str, u32)> {
+    let rest = line.trim().strip_prefix(mn)?.strip_prefix(' ')?;
+    let (rd, imm) = rest.split_once(',')?;
+    let v = imm.trim().strip_prefix('#')?.parse::<u32>().ok()?;
+    Some((rd.trim(), v))
+}
+
+fn parse_it_mov_reg<'a>(line: &'a str, mn: &str) -> Option<(&'a str, &'a str)> {
+    let rest = line.trim().strip_prefix(mn)?.strip_prefix(' ')?;
+    let (rd, rs) = rest.split_once(',')?;
+    Some((rd.trim(), rs.trim()))
+}
+
+fn reg_token_in(s: &str, reg: &str) -> bool {
+    let b = s.as_bytes();
+    let rb = reg.as_bytes();
+    let mut pos = 0;
+    while pos + rb.len() <= b.len() {
+        if &b[pos..pos + rb.len()] == rb {
+            let before_ok = pos == 0 || !b[pos - 1].is_ascii_alphanumeric();
+            let after_ok = pos + rb.len() == b.len() || !b[pos + rb.len()].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// Conservative forward check within the current basic block: returns true if `reg` is
+/// unconditionally overwritten before any read (or at a function return if caller-saved `r0..r3, r12`).
+fn reg_dead_after_in_block(rest: &[&str], reg: &str) -> bool {
+    for &l in rest {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('.') {
+            continue;
+        }
+        if t.ends_with(':') {
+            return false;
+        }
+        if t.starts_with("pop ") || t == "bx lr" {
+            return matches!(reg, "r1" | "r2" | "r3" | "r12");
+        }
+        if t.starts_with("it") || t.starts_with("b") || t.starts_with("cb") {
+            return false;
+        }
+        let Some((mn, ops)) = t.split_once(' ') else {
+            return false;
+        };
+        if matches!(
+            mn,
+            "str" | "strh" | "strb" | "cmp" | "cmn" | "tst" | "teq" | "push" | "bl" | "blx"
+        ) {
+            if reg_token_in(ops, reg) {
+                return false;
+            }
+            continue;
+        }
+        if let Some((dst, rhs)) = ops.split_once(',') {
+            if reg_token_in(rhs, reg) {
+                return false;
+            }
+            if dst.trim() == reg {
+                return true;
+            }
+        } else if reg_token_in(ops, reg) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Collapses already-IT-converted `[0, 2^k - 1]` clamps (including VRP-unsigned `hi`/`ls`
+/// upper-bound sequences emitted after #793) into single-cycle `usat rD, #k, rX` (#292, #629, #631, #632).
+pub(crate) fn collapse_it_sat_clamps(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let n = lines.len();
+    let mut out = String::with_capacity(asm.len());
+    let mut i = 0usize;
+    while i < n {
+        // Pattern 1: `cmp rX, #0; it lt; movlt rX, #0; cmp rX, #hi; it gt/hi; movgt/movhi rX, #hi`
+        if i + 5 < n
+            && let Some((rx, 0)) = parse_cmp_imm_local(lines[i])
+            && lines[i + 1].trim() == "it lt"
+            && lines[i + 2].trim() == format!("movlt {rx}, #0")
+            && let Some((rx2, hi)) = parse_cmp_imm_local(lines[i + 3])
+            && rx2 == rx
+            && matches!(lines[i + 4].trim(), "it gt" | "it hi")
+            && (lines[i + 5].trim() == format!("movgt {rx}, #{hi}")
+                || lines[i + 5].trim() == format!("movhi {rx}, #{hi}"))
+            && let Some(k) = usat_bits_for_max(hi)
+        {
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!("    usat {rx}, #{k}, {rx}\n"));
+            i += 6;
+            continue;
+        }
+
+        // Pattern 2 (7 lines):
+        //   cmp rX, #hi; ite hi/gt; movhi/movgt rD, #hi; movls/movle rD, rX;
+        //   cmp rX, #0; it lt; movlt rD, #0
+        // Pattern 3 (8 lines):
+        //   cmp rX, #hi; ite hi/gt; movhi/movgt rT, #hi; movls/movle rT, rX;
+        //   cmp rX, #0; ite lt; movlt rD, #0; movge rD, rT   (when rT == rD or rT dead afterward)
+        if i + 6 < n
+            && let Some((rx, hi)) = parse_cmp_imm_local(lines[i])
+            && let Some(k) = usat_bits_for_max(hi)
+            && let Some((m_hi, m_ls)) = match lines[i + 1].trim() {
+                "ite hi" => Some(("movhi", "movls")),
+                "ite gt" => Some(("movgt", "movle")),
+                _ => None,
+            }
+            && let Some((rt, v_hi)) = parse_it_mov_imm(lines[i + 2], m_hi)
+            && v_hi == hi
+            && let Some((rt2, rs2)) = parse_it_mov_reg(lines[i + 3], m_ls)
+            && rt2 == rt
+            && rs2 == rx
+            && let Some((rx2, 0)) = parse_cmp_imm_local(lines[i + 4])
+            && rx2 == rx
+        {
+            if lines[i + 5].trim() == "it lt"
+                && let Some((rd, 0)) = parse_it_mov_imm(lines[i + 6], "movlt")
+                && rd == rt
+            {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("    usat {rd}, #{k}, {rx}\n"),
+                );
+                i += 7;
+                continue;
+            }
+            if i + 7 < n
+                && lines[i + 5].trim() == "ite lt"
+                && let Some((rd, 0)) = parse_it_mov_imm(lines[i + 6], "movlt")
+                && let Some((rd2, rs_t)) = parse_it_mov_reg(lines[i + 7], "movge")
+                && rd2 == rd
+                && rs_t == rt
+                && (rt == rd || reg_dead_after_in_block(&lines[i + 8..], rt))
+            {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("    usat {rd}, #{k}, {rx}\n"),
+                );
+                i += 8;
+                continue;
+            }
+        }
+
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

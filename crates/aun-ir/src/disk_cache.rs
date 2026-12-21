@@ -490,6 +490,13 @@ pub fn write_fn_bytes(cache_dir: &Path, key: &str, data: &[u8]) -> Result<(), St
     Ok(())
 }
 
+thread_local! {
+    /// Per-thread override installed by [`with_active_cache_dir`] (and inherited by scoped
+    /// `parallel::par_*` worker threads) so concurrent tests never pollute each other's cache dir.
+    static TLS_CACHE_DIR: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn active_cache_lock() -> &'static RwLock<Option<PathBuf>> {
     static ACTIVE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
     ACTIVE.get_or_init(|| RwLock::new(None))
@@ -497,25 +504,25 @@ fn active_cache_lock() -> &'static RwLock<Option<PathBuf>> {
 
 /// Returns the active disk cache directory for the current build scope, if enabled.
 pub fn active_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = TLS_CACHE_DIR.with(|c| c.borrow().clone()) {
+        return dir;
+    }
     active_cache_lock().read().ok()?.clone()
 }
 
-/// Runs `f` with `dir` installed as the process-wide active disk cache directory
-/// (visible to scoped parallel worker threads) and restores the previous value on exit.
+/// Runs `f` with `dir` installed as the thread-scoped active disk cache directory
+/// (inherited by scoped parallel worker threads) and restores the previous value on exit.
 pub fn with_active_cache_dir<T>(dir: Option<PathBuf>, f: impl FnOnce() -> T) -> T {
-    struct Guard(Option<PathBuf>);
+    struct Guard(Option<Option<PathBuf>>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            if let Ok(mut g) = active_cache_lock().write() {
-                *g = self.0.take();
-            }
+            TLS_CACHE_DIR.with(|c| {
+                *c.borrow_mut() = self.0.take();
+            });
         }
     }
-    let prev = active_cache_lock()
-        .write()
-        .ok()
-        .map(|mut g| std::mem::replace(&mut *g, dir));
-    let _guard = Guard(prev.flatten());
+    let prev = TLS_CACHE_DIR.with(|c| c.borrow_mut().replace(dir));
+    let _guard = Guard(prev);
     f()
 }
 
