@@ -1497,3 +1497,152 @@ pub fn main() -> u8 {
         "issue #853: cross-blob outliner call must resolve static stack depth cleanly"
     );
 }
+
+#[test]
+fn issue854_nested_swap_boundary_overlaps_non_concurrent_resident_frames() {
+    // Resident's `swap_loader` (called only during `on_swap`) has a 48-byte local array frame
+    // that is non-concurrent with `Play`'s `physics_step` (48-byte local array) and `Stage1`'s
+    // `stage_work` (48-byte local array). With #854, 2-level `#[swap_boundary]` must reuse
+    // Resident's dead frame pool instead of stacking 48 + 48 + 48 non-overlapping bytes!
+    let make_src = |parent_boundary: &str| {
+        format!(
+            r#"
+target pc88sr : z80 {{
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}}
+
+static mut G_OUT: u8 = 0u8;
+
+#[inline(never)]
+fn app_swap(ops: &const [LoadOp]) {{
+    let mut buf: [u8; 48] = [0u8; 48];
+    let n: u8 = ops.len() as u8;
+    let mut i: u8 = 0u8;
+    while i < 48u8 {{
+        buf[i as u16] = i +% n;
+        i = i +% 1u8;
+    }}
+    G_OUT = G_OUT +% buf[47];
+}}
+
+#[dispatch(patchable)]
+machine Game {{
+    state Boot;
+    {parent_boundary}
+    state Play {{
+        #[inline(never)]
+        fn physics_step(seed: u8) -> u8 {{
+            let mut work: [u8; 48] = [0u8; 48];
+            let mut i: u8 = 0u8;
+            while i < 48u8 {{
+                work[i as u16] = seed +% i;
+                i = i +% 1u8;
+            }}
+            work[0] +% work[47]
+        }}
+        #[swap_boundary]
+        state Stage1 {{
+            #[inline(never)]
+            fn stage_work(seed: u8) -> u8 {{
+                let mut tmp: [u8; 48] = [0u8; 48];
+                let mut i: u8 = 0u8;
+                while i < 48u8 {{
+                    tmp[i as u16] = seed ^ i;
+                    i = i +% 1u8;
+                }}
+                tmp[1] +% tmp[46]
+            }}
+        }}
+        initial Stage1;
+    }}
+    initial Boot;
+    transitions {{
+        Boot -> Play;
+    }}
+    on Boot {{
+        fn tick(&mut self, seed: u8) -> u8 {{
+            let _ = seed;
+            goto Play;
+        }}
+    }}
+    on Play::Stage1 {{
+        fn tick(&mut self, seed: u8) -> u8 {{
+            let a: u8 = physics_step(seed);
+            let b: u8 = stage_work(seed);
+            a +% b +% G_OUT
+        }}
+    }}
+}}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u8 {{
+    let _ = G_GAME.tick(1u8);
+    G_GAME.tick(7u8)
+}}
+"#
+        )
+    };
+
+    let compile_case = |parent_boundary: &str| {
+        let src = make_src(parent_boundary);
+        let prog = aun_front::compile_str(0, &src).expect("front #854");
+        let opts = CompileOptions {
+            code_origin: 0x0100,
+            auto_ram_base: true,
+            ..CompileOptions::release()
+        };
+        aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #854")
+    };
+
+    let out_1lvl = compile_case("");
+    let out_2lvl = compile_case("#[swap_boundary]");
+
+    let floor_1lvl = out_1lvl
+        .overlays
+        .iter()
+        .find(|o| o.state_name.contains("Stage1"))
+        .expect("1lvl Stage1")
+        .budget_end;
+    let floor_2lvl = out_2lvl
+        .overlays
+        .iter()
+        .find(|o| o.state_name.contains("Stage1"))
+        .expect("2lvl Stage1")
+        .budget_end;
+
+    // Adding `#[swap_boundary]` on `Play` must NOT lower `Stage1`'s MainRam ceiling by 48+ B!
+    assert!(
+        floor_2lvl + 16 >= floor_1lvl,
+        "issue #854: 2-level Stage1 budget_end (0x{floor_2lvl:04X}) regressed below 1-level (0x{floor_1lvl:04X}); 1lvl ram_base=0x{:04X}, 2lvl ram_base=0x{:04X}",
+        out_1lvl.ram_base,
+        out_2lvl.ram_base
+    );
+
+    // Also verify Play::physics_step and Stage1::stage_work reuse Resident's dead frame pool
+    // (their frames sit >= out_2lvl.ram_base instead of pushing Stage1's ceiling down by 96 B).
+    let phys_frame = out_2lvl
+        .fn_frames
+        .iter()
+        .find(|f| f.name.contains("physics_step"))
+        .expect("physics_step frame");
+    let stage_frame = out_2lvl
+        .fn_frames
+        .iter()
+        .find(|f| f.name.contains("stage_work"))
+        .expect("stage_work frame");
+    assert!(
+        phys_frame.locals_base >= out_2lvl.ram_base,
+        "issue #854: Play::physics_step (0x{:04X}) should overlap Resident dead frame pool (>= 0x{:04X})",
+        phys_frame.locals_base,
+        out_2lvl.ram_base
+    );
+    assert!(
+        stage_frame.locals_base >= out_2lvl.ram_base,
+        "issue #854: Stage1::stage_work (0x{:04X}) should overlap Resident dead frame pool (>= 0x{:04X})",
+        stage_frame.locals_base,
+        out_2lvl.ram_base
+    );
+}

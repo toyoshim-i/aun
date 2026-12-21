@@ -898,6 +898,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
     let mut fn_sb_scratch_ranges = HashMap::new();
     let mut fn_outer_ix_spill_addrs = HashMap::new();
     let mut fn_frames = Vec::new();
+    let mut placed_res_main: Vec<(usize, u16, u16)> = Vec::new();
     let mut main_end = overlay_base;
 
     for i in 0..n {
@@ -925,6 +926,9 @@ pub fn allocate_uchiguri_with_overlay_plan(
             fn_sb_scratch_ranges.insert(func.id, (sb_lo, sb_hi));
         }
         let fn_end = fn_base.wrapping_add(frame_sizes[i]);
+        if frame_sizes[i] > 0 {
+            placed_res_main.push((i, fn_base, fn_end));
+        }
         main_end = main_end.max(fn_end);
         fn_frames.push(FnRamFrame {
             func_id: func.id,
@@ -1008,8 +1012,71 @@ pub fn allocate_uchiguri_with_overlay_plan(
     // 7. Pack per-`#[swap_boundary]` primary-space RAM regions (state buffers + boundary-local
     //    function frames) downward from each boundary's window ceiling (`ram_base` for top-level
     //    boundaries, or `parent_boundary_ram_base` for nested child boundaries, #778).
+    //    #854: Boundary-local main-thread functions first reuse non-conflicting dead gaps inside
+    //    Resident's main-thread frame pool (`overlay_base..main_end`) and strict ancestor
+    //    boundaries' overflow frame pools before allocating new downward boundary RAM, preserving
+    //    ISR isolation, state buffers, and active caller/callee frames.
     let mut boundary_ram_regions: HashMap<(u32, u8), (u16, u16)> = HashMap::new();
     if !primary_boundaries.is_empty() {
+        let mut reach: Vec<Vec<bool>> = vec![vec![false; n]; n];
+        for (u, r_u) in reach.iter_mut().enumerate() {
+            let mut stack: Vec<usize> = callees[u].clone();
+            while let Some(v) = stack.pop() {
+                if !r_u[v] {
+                    r_u[v] = true;
+                    stack.extend_from_slice(&callees[v]);
+                }
+            }
+        }
+        let mut cb_reachable = vec![false; n];
+        for &v in &pub_callbacks {
+            mark_reach(v, &callees, &mut cb_reachable);
+        }
+        let cb_conflict = |u: usize, v: usize| -> bool {
+            if pub_callbacks.is_empty() || !trans_callback_extern[u] || !cb_reachable[v] {
+                return false;
+            }
+            let f = &program.functions[u];
+            !is_ext_callback_root(f) || f.name == "main" || !trans_callback_extern[v]
+        };
+        let frames_conflict = |u: usize, v: usize| -> bool {
+            u == v || reach[u][v] || reach[v][u] || cb_conflict(u, v) || cb_conflict(v, u)
+        };
+        let find_first_fit =
+            |pool_lo: u16, pool_hi: u16, size: u16, forbidden: &[(u16, u16)]| -> Option<u16> {
+                if size == 0 || pool_hi <= pool_lo || pool_hi - pool_lo < size {
+                    return None;
+                }
+                let mut ivs: Vec<(u16, u16)> = forbidden
+                    .iter()
+                    .filter_map(|&(lo, hi)| {
+                        if hi <= pool_lo || lo >= pool_hi {
+                            None
+                        } else {
+                            Some((lo.max(pool_lo), hi.min(pool_hi)))
+                        }
+                    })
+                    .collect();
+                ivs.sort_unstable();
+                let mut cur = pool_lo;
+                for (flo, fhi) in ivs {
+                    if flo >= cur && flo - cur >= size {
+                        return Some(cur);
+                    }
+                    if fhi > cur {
+                        cur = fhi;
+                    }
+                }
+                if pool_hi >= cur && pool_hi - cur >= size {
+                    Some(cur)
+                } else {
+                    None
+                }
+            };
+
+        type PlacedFrame = (usize, u16, u16);
+        let mut boundary_placed: HashMap<(u32, u8), Vec<PlacedFrame>> = HashMap::new();
+        let mut boundary_frame_pools: HashMap<(u32, u8), (u16, u16)> = HashMap::new();
         let mut sorted_boundaries: Vec<(u32, u8)> = primary_boundaries.iter().copied().collect();
         sorted_boundaries.sort_by_key(|&(mid, sid)| {
             (
@@ -1049,83 +1116,81 @@ pub fn allocate_uchiguri_with_overlay_plan(
                 0
             };
 
-            // 7b. Relative layout of boundary-local function frames (bottom-up call-tree DFS
-            //     traversing through Resident/other boundaries with size 0).
-            let b_frame_sizes: Vec<u16> = (0..n)
-                .map(|i| {
-                    if !program.functions[i].is_test
+            // 7b. Place boundary-local main-thread frames: first-fit into dead gaps of Resident's
+            //     main-thread frame pool and strict ancestor boundary frame pools (#854),
+            //     overflowing only the remaining frames into this boundary's downward RAM region.
+            let mut reusable_pools: Vec<(u16, u16)> = Vec::new();
+            if main_end > overlay_base {
+                reusable_pools.push((overlay_base, main_end));
+            }
+            let mut anc_placed: Vec<(usize, u16, u16)> = placed_res_main.clone();
+            let mut cur_anc = parent_primary_boundary(mid, b_sid);
+            while let Some(p_key) = cur_anc {
+                if let Some(&pool) = boundary_frame_pools.get(&p_key)
+                    && pool.1 > pool.0
+                {
+                    reusable_pools.push(pool);
+                }
+                if let Some(p_placed) = boundary_placed.get(&p_key) {
+                    anc_placed.extend_from_slice(p_placed);
+                }
+                cur_anc = parent_primary_boundary(p_key.0, p_key.1);
+            }
+
+            let mut b_fns: Vec<usize> = (0..n)
+                .filter(|&i| {
+                    !program.functions[i].is_test
                         && !in_any_isr[i]
                         && fn_to_boundary.get(&i) == Some(&b_key)
-                    {
-                        frame_sizes[i]
-                    } else {
-                        0
-                    }
+                        && frame_sizes[i] > 0
                 })
                 .collect();
-            let mut b_state = vec![0u8; n];
-            let mut b_fn_offset = vec![0u16; n];
-            for i in 0..n {
-                if !program.functions[i].is_test {
-                    dfs(
-                        i,
-                        program,
-                        &callees,
-                        &b_frame_sizes,
-                        &mut b_state,
-                        &mut b_fn_offset,
-                    )?;
-                }
-            }
-            if !pub_callbacks.is_empty() {
-                for u in 0..n {
-                    let f = &program.functions[u];
-                    if f.is_test || program.is_isr_root(f) || !trans_callback_extern[u] {
-                        continue;
+            b_fns.sort_by_key(|&i| (std::cmp::Reverse(frame_sizes[i]), i));
+
+            let mut reused_addrs: HashMap<usize, u16> = HashMap::new();
+            let mut b_placed_abs: Vec<(usize, u16, u16)> = Vec::new();
+            let mut overflow_rel: Vec<(usize, u16, u16)> = Vec::new();
+            let mut overflow_rel_map: HashMap<usize, u16> = HashMap::new();
+            for &u in &b_fns {
+                let sz = frame_sizes[u];
+                let mut forb_abs: Vec<(u16, u16)> = Vec::new();
+                for &(v, lo, hi) in anc_placed.iter().chain(b_placed_abs.iter()) {
+                    if frames_conflict(u, v) {
+                        forb_abs.push((lo, hi));
                     }
-                    let cb_max_end = pub_callbacks
-                        .iter()
-                        .filter(|&&v| {
-                            v != u
-                                && (!is_ext_callback_root(f)
-                                    || f.name == "main"
-                                    || !trans_callback_extern[v])
-                        })
-                        .map(|&v| b_fn_offset[v].saturating_add(b_frame_sizes[v]))
-                        .max()
-                        .unwrap_or(0);
-                    b_fn_offset[u] = b_fn_offset[u].max(cb_max_end);
                 }
-                for _ in 0..n {
-                    let mut changed = false;
-                    for u in 0..n {
-                        for &v in &callees[u] {
-                            let req = b_fn_offset[v].saturating_add(b_frame_sizes[v]);
-                            if req > b_fn_offset[u] {
-                                b_fn_offset[u] = req;
-                                changed = true;
-                            }
-                        }
-                    }
-                    if !changed {
+                let mut placed = None;
+                for &(pool_lo, pool_hi) in &reusable_pools {
+                    if let Some(addr) = find_first_fit(pool_lo, pool_hi, sz, &forb_abs) {
+                        placed = Some(addr);
                         break;
                     }
                 }
+                if let Some(addr) = placed {
+                    reused_addrs.insert(u, addr);
+                    b_placed_abs.push((u, addr, addr.wrapping_add(sz)));
+                } else {
+                    let mut forb_rel: Vec<(u16, u16)> = Vec::new();
+                    for &(v, rlo, rhi) in &overflow_rel {
+                        if frames_conflict(u, v) {
+                            forb_rel.push((rlo, rhi));
+                        }
+                    }
+                    let rel = find_first_fit(0, u16::MAX, sz, &forb_rel).unwrap_or(0);
+                    overflow_rel.push((u, rel, rel.saturating_add(sz)));
+                    overflow_rel_map.insert(u, rel);
+                }
             }
-            let b_frames_size: u16 = (0..n)
-                .filter(|&i| b_frame_sizes[i] > 0)
-                .map(|i| b_fn_offset[i].saturating_add(b_frame_sizes[i]))
-                .max()
-                .unwrap_or(0);
+            let b_frames_size: u16 = overflow_rel.iter().map(|&(_, _, hi)| hi).max().unwrap_or(0);
 
             let b_size = state_bufs_end.saturating_add(b_frames_size);
-            if b_size == 0 {
-                boundary_ram_regions.insert(b_key, (b_ceiling, b_ceiling));
-                continue;
-            }
-            let raw_base = b_ceiling.saturating_sub(b_size);
-            let aligned_base = raw_base & !(max_b_align.max(1) - 1);
-            let b_ram_base = aligned_base.max(primary_sp_start);
+            let b_ram_base = if b_size == 0 {
+                b_ceiling
+            } else {
+                let raw_base = b_ceiling.saturating_sub(b_size);
+                let aligned_base = raw_base & !(max_b_align.max(1) - 1);
+                aligned_base.max(primary_sp_start)
+            };
 
             for (gid, rel) in rel_global_addrs {
                 global_addrs.insert(gid, b_ram_base.wrapping_add(rel));
@@ -1135,6 +1200,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
                 global_entries.push(ge);
             }
             let b_frames_base = b_ram_base.wrapping_add(state_bufs_end);
+            let mut this_placed: Vec<(usize, u16, u16)> = Vec::with_capacity(b_fns.len());
             for i in 0..n {
                 if program.functions[i].is_test
                     || in_any_isr[i]
@@ -1143,7 +1209,16 @@ pub fn allocate_uchiguri_with_overlay_plan(
                     continue;
                 }
                 let func = &program.functions[i];
-                let fn_base = b_frames_base.wrapping_add(b_fn_offset[i]);
+                let fn_base = if let Some(&addr) = reused_addrs.get(&i) {
+                    addr
+                } else if let Some(&rel) = overflow_rel_map.get(&i) {
+                    b_frames_base.wrapping_add(rel)
+                } else {
+                    b_frames_base
+                };
+                if frame_sizes[i] > 0 {
+                    this_placed.push((i, fn_base, fn_base.wrapping_add(frame_sizes[i])));
+                }
                 for (slot_idx, &rel) in local_rel_offsets[i].iter().enumerate() {
                     let sid = slot_idx as SlotId;
                     let addr = canonical_slot_override
@@ -1171,6 +1246,13 @@ pub fn allocate_uchiguri_with_overlay_plan(
                     scratch_size: scratch_sizes[i],
                     stack_depth: None,
                 });
+            }
+            boundary_placed.insert(b_key, this_placed);
+            if b_frames_size > 0 {
+                boundary_frame_pools.insert(
+                    b_key,
+                    (b_frames_base, b_frames_base.wrapping_add(b_frames_size)),
+                );
             }
             boundary_ram_regions.insert(b_key, (b_ram_base, b_ceiling));
         }
