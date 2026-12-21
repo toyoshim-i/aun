@@ -136,6 +136,5 @@ fn is_unsafe_intrinsic(name: &str) -> bool {
             | "mem_write_u16"
             | "mem_read_u16_volatile"
             | "mem_write_u16_volatile"
-            | "call_u16"
     )
 }

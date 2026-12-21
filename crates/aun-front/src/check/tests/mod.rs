@@ -443,15 +443,18 @@ fn lowers_addr_of_fn_fixed_calls_stack_args_and_volatile() {
                 fn _c_stack_fn(a: u8 in a, b: u8 in l, c: u8 in stack, d: u16 in stack) -> u16 in de;
             }
 
+            type VoidFn = fn();
+            type U8Cb = extern "asm" fn(u8 in a);
+
             fn my_fn() {}
 
             pub fn entry(f: u8) -> u16 {
-                let p0: u16 = addr_of(my_fn);
-                let p1: u16 = addr_of(_ext_cb);
+                let p0: VoidFn = my_fn;
+                let p1: U8Cb = _ext_cb;
                 let p2: u16 = addr_of(_bios_chput);
                 _bios_chput(0x41u8);
-                unsafe { call_u16(p0) };
-                unsafe { call_u16(p1, 7u8) };
+                p0();
+                p1(7u8);
                 let v1 = _g_vrtc_ticks +% LOCAL_TICK;
                 let v2 = unsafe { mem_read_u8_volatile(0x0099u16) };
                 unsafe { mem_write_u16_volatile(0xF000u16, p2) };

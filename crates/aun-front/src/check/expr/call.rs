@@ -711,57 +711,6 @@ impl<'a> FnLowerer<'a> {
                         let (addr, _, _) = self.lower_lvalue(&args[0])?;
                         return Some((addr, ptr_ty));
                     }
-                    if name == "call_u16" {
-                        if self.unsafe_depth == 0 {
-                            self.checker.error(
-                                "`call_u16` is unsafe and requires an `unsafe { ... }` block or `unsafe fn`",
-                                expr.span,
-                            );
-                        }
-                        if !(1..=3).contains(&args.len()) {
-                            self.checker.error(
-                                "`call_u16` expects 1 to 3 arguments (addr: u16, [arg0], [arg1])",
-                                expr.span,
-                            );
-                            return None;
-                        }
-                        let u16_ty = IrType::Int(IntType::U16);
-                        let (raw_addr, aty) = self.lower_expr(&args[0], Some(&u16_ty))?;
-                        let Some((addr, _)) =
-                            self.coerce_value(raw_addr, aty.clone(), &u16_ty, args[0].span)
-                        else {
-                            self.checker.error(
-                                format!("`call_u16` target must be `u16`, found `{aty:?}`"),
-                                args[0].span,
-                            );
-                            return None;
-                        };
-                        let mut call_args = Vec::with_capacity(args.len() - 1);
-                        for (idx, aexpr) in args[1..].iter().enumerate() {
-                            let (av, at) = self.lower_expr(aexpr, None)?;
-                            let sz = self.checker.program.type_size(&at);
-                            let valid = if idx == 0 {
-                                matches!(sz, 1 | 2 | 4)
-                            } else {
-                                matches!(sz, 1 | 2)
-                            };
-                            if !valid {
-                                self.checker.error(
-                                    format!("unsupported argument size {sz}B for `call_u16`"),
-                                    aexpr.span,
-                                );
-                                return None;
-                            }
-                            call_args.push((av, at));
-                        }
-                        self.emit(IrInst::CallIndirect {
-                            dst: None,
-                            addr,
-                            args: call_args,
-                            sig: None,
-                        });
-                        return Some((0, IrType::Unit));
-                    }
 
                     if self
                         .lookup_var(name)

@@ -1218,6 +1218,7 @@ fn z80_e2e_issue155_call_u16_uses_jp_hl_without_iy_save() {
     // #155: `call_u16(fp, u8_arg)` (0 args or 1-byte arg in A) has HL free and should
     // dispatch through `__aun_jp_hl` (`jp (hl)`) with zero `push iy` / `pop iy` overhead.
     let src = r#"
+        type CbU8 = extern "asm" fn(u8 in a);
         static mut FP: u16 = 0u16;
         static mut V: u8 = 0u8;
         static mut ACC: u8 = 0u8;
@@ -1228,8 +1229,9 @@ fn z80_e2e_issue155_call_u16_uses_jp_hl_without_iy_save() {
         }
 
         pub fn run() -> u8 {
-            unsafe { call_u16(FP, V) };
-            unsafe { call_u16(FP, V +% 1u8) };
+            let f: CbU8 = unsafe { CbU8::from_raw(FP) };
+            f(V);
+            f(V +% 1u8);
             ACC
         }
     "#;

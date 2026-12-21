@@ -48,20 +48,24 @@ _ext_cb::
             unsafe { mem_write_u16_volatile(0xF202u16, v +% (_VDP_TICK as u16)) };
         }
 
+        type U8Fn = extern "asm" fn(u8 in a);
+        type U16Fn = fn(u16);
+        type PairFn = fn(&mut Pair);
+
         pub fn check_issue10(flag: u8) -> u16 {
             _bios_poke(0x42u8);
-            let poke_addr: u16 = addr_of(_bios_poke);
-            unsafe { call_u16(poke_addr, 0x77u8) };
+            let poke_fn: U8Fn = _bios_poke;
+            poke_fn(0x77u8);
 
-            let cb_addr: u16 = addr_of(_ext_cb);
-            unsafe { call_u16(cb_addr, 5u8) };
+            let cb_fn: U8Fn = unsafe { U8Fn::from_raw(addr_of(_ext_cb)) };
+            cb_fn(5u8);
 
-            let h_addr: u16 = addr_of(helper_u16);
-            unsafe { call_u16(h_addr, 0x1200u16) };
+            let h_fn: U16Fn = helper_u16;
+            h_fn(0x1200u16);
 
             let mut p = Pair { a: 10u16, b: 20u16 };
-            let bp_addr: u16 = addr_of(bump_pair);
-            unsafe { call_u16(bp_addr, &mut p) };
+            let bp_fn: PairFn = bump_pair;
+            bp_fn(&mut p);
 
             let mut acc: u16 = 0u16;
             let mut i: u8 = 0u8;

@@ -1090,11 +1090,13 @@ fn issue131_unsafe_boundary_blocks_and_fn() {
         unsafe fn raw_poke(addr: u16, val: u8) {
             mem_write_u8(addr, val);
         }
+        type CbFn = extern "asm" fn(u8 in a);
         pub fn run(addr: u16, fp: u16) -> u8 {
             let h = Helper { base: addr };
             unsafe {
                 raw_poke(addr, 7u8);
-                call_u16(fp, 1u8);
+                let f: CbFn = CbFn::from_raw(fp);
+                f(1u8);
                 h.read() +% mem_read_u8(addr +% 1u16)
             }
         }
@@ -1107,7 +1109,7 @@ fn issue131_unsafe_boundary_blocks_and_fn() {
         "pub fn f(a: u16) -> u16 { mem_read_u16(a) }",
         "pub fn f(a: u16) { mem_write_u8(a, 1u8); }",
         "pub fn f(a: u16) { mem_write_u16(a, 1u16); }",
-        "pub fn f(fp: u16) { call_u16(fp); }",
+        "type Cb = extern \"asm\" fn(); pub fn f(fp: u16) { let c = Cb::from_raw(fp); c(); }",
         "unsafe fn g() {} pub fn f() { g(); }",
         "struct S { x: u8 } impl S { unsafe fn g(&self) {} } pub fn f(s: &S) { s.g(); }",
     ] {
