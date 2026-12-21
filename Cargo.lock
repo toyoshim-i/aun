@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "aun-6502"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "aun-65816"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "aun-aarch64"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "aun-arm"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "aun-cli"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "agent-man",
  "aun-6502",
@@ -123,14 +123,14 @@ dependencies = [
 
 [[package]]
 name = "aun-front"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-ir",
 ]
 
 [[package]]
 name = "aun-i8086"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aun-interp"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -147,15 +147,15 @@ dependencies = [
 
 [[package]]
 name = "aun-ir"
-version = "0.9.0"
+version = "0.9.9"
 
 [[package]]
 name = "aun-link"
-version = "0.9.0"
+version = "0.9.9"
 
 [[package]]
 name = "aun-lsp"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aun-m68k"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "aun-mcs51"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aun-pi32v2"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "aun-spc700"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "aun-wasm"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "aun-z80"
-version = "0.9.0"
+version = "0.9.9"
 dependencies = [
  "aun-front",
  "aun-ir",
