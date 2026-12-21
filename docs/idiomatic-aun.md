@@ -165,9 +165,10 @@ Aun combines compiler built-ins with on-demand bundled `.aun` containers (all he
 - **Dynamic spawn/free entities**: `Pool<T, N>` + 1-byte `Handle<T>` (built-in; supports Debug UAF checks and SoA).
 - **ISR ↔ main communication**: `Queue<T, N>` (built-in; compile-time SPSC safety).
 - **Sequential lists / stacks / overwriting history**: `Vec<T, N>` (`#[iterable]`, Level-1 `get_mut`/`as_mut_slice`) and `Ring<T, N>` (`push_overwrite`, `get_ago`).
-- **Flag sets & bitmasks**: `BitSet<N>` (`#[iterable]` fast `ctz` traversal).
+- **Flag sets & enum tables**: `BitSet<N>` (`#[iterable]` fast `ctz` traversal), `EnumMap<E, V>`, and `EnumSet<E>` (`#[iterable]`, dense zero-based enums).
 - **Key-value lookups**: `LinearMap<K, V, N>` (small `N <= 16`), `SortedMap<K, V, N>` ($O(\log N)$ binary search), or `HashMap<K, V, N>` (power-of-two open addressing with backward-shift deletion).
 - **Priority queues & algorithmic structures**: `BinaryHeap<K, V, N>`, `IndexedHeap<K, N>` ($O(\log N)$ `decrease_key` & removal), `FenwickTree<T, N>` ($O(\log N)$ prefix sums), and `DisjointSet<N>` (Union-Find).
+- **Page-aligned 8-bit buffers**: Annotate hot byte-array fields inside custom structs/containers with `#[align(256)]` to propagate 256-byte alignment to enclosing statics and enable zero-add page-aligned indexing on Z80.
 
 ### Explicit Widths, Overflow Semantics, and Fixed Point
 
