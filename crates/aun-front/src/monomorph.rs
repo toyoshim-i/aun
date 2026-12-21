@@ -25,6 +25,7 @@ struct Monomorphizer {
     fn_templates: HashMap<String, FnDecl>,
     type_alias_templates: HashMap<String, TypeAliasDecl>,
     scalar_consts: HashMap<String, i64>,
+    enum_counts: HashMap<String, i64>,
     global_tys: HashMap<String, TypeExpr>,
     /// Mangled struct name -> (template_name, concrete_args) for reverse unification in fn inference.
     mangled_struct_origin: HashMap<String, (String, Vec<ConcreteArg>)>,
@@ -151,6 +152,7 @@ impl Monomorphizer {
             fn_templates: HashMap::new(),
             type_alias_templates: HashMap::new(),
             scalar_consts: HashMap::new(),
+            enum_counts: HashMap::new(),
             global_tys: HashMap::new(),
             mangled_struct_origin: HashMap::new(),
             instantiated_structs: HashMap::new(),
@@ -178,10 +180,17 @@ impl Monomorphizer {
 
     fn collect_scalar_consts(&mut self, items: &[Item]) {
         for item in items {
-            if let Item::Const(c) = item
-                && let Some(v) = self.eval_simple_expr(&c.value)
-            {
-                self.scalar_consts.insert(c.name.clone(), v);
+            match item {
+                Item::Const(c) => {
+                    if let Some(v) = self.eval_simple_expr(&c.value) {
+                        self.scalar_consts.insert(c.name.clone(), v);
+                    }
+                }
+                Item::Enum(e) => {
+                    self.enum_counts
+                        .insert(e.name.clone(), e.variants.len() as i64);
+                }
+                _ => {}
             }
         }
     }
@@ -207,6 +216,7 @@ impl Monomorphizer {
     fn eval_const_ast(
         &self,
         expr: &ConstAstExpr,
+        type_subst: &HashMap<String, TypeExpr>,
         const_subst: &HashMap<String, i64>,
     ) -> Option<i64> {
         match expr {
@@ -215,12 +225,22 @@ impl Monomorphizer {
                 .get(n)
                 .copied()
                 .or_else(|| self.scalar_consts.get(n).copied()),
+            ConstAstExpr::EnumCount(ty) => {
+                let resolved = match ty.as_ref() {
+                    TypeExpr::Named(n) => type_subst.get(n).unwrap_or(ty.as_ref()),
+                    other => other,
+                };
+                match resolved {
+                    TypeExpr::Named(ename) => self.enum_counts.get(ename).copied(),
+                    _ => None,
+                }
+            }
             ConstAstExpr::Neg(inner) => self
-                .eval_const_ast(inner, const_subst)
+                .eval_const_ast(inner, type_subst, const_subst)
                 .and_then(i64::checked_neg),
             ConstAstExpr::BinOp { op, lhs, rhs } => {
-                let l = self.eval_const_ast(lhs, const_subst)?;
-                let r = self.eval_const_ast(rhs, const_subst)?;
+                let l = self.eval_const_ast(lhs, type_subst, const_subst)?;
+                let r = self.eval_const_ast(rhs, type_subst, const_subst)?;
                 eval_binop(*op, l, r)
             }
         }
@@ -365,7 +385,7 @@ impl Monomorphizer {
                     return None;
                 }
                 (GenericParam::Const { name, .. }, GenericArg::Const(c)) => {
-                    if let Some(v) = self.eval_const_ast(c, const_subst) {
+                    if let Some(v) = self.eval_const_ast(c, type_subst, const_subst) {
                         out.push(ConcreteArg::Const(v));
                     } else {
                         self.error(
@@ -379,7 +399,7 @@ impl Monomorphizer {
                 }
                 (GenericParam::Const { name, .. }, GenericArg::Type(TypeExpr::Named(ident))) => {
                     let c = ConstAstExpr::Name(ident.clone());
-                    if let Some(v) = self.eval_const_ast(&c, const_subst) {
+                    if let Some(v) = self.eval_const_ast(&c, type_subst, const_subst) {
                         out.push(ConcreteArg::Const(v));
                     } else {
                         self.error(
@@ -642,7 +662,7 @@ impl Monomorphizer {
             }
             TypeExpr::ArrayConst { elem, len } => {
                 self.rewrite_type(elem, type_subst, const_subst, span);
-                if let Some(v) = self.eval_const_ast(len, const_subst) {
+                if let Some(v) = self.eval_const_ast(len, type_subst, const_subst) {
                     if v < 0 || v > i64::from(u32::MAX) {
                         self.error(format!("array length `{v}` out of valid range"), span);
                     } else {
@@ -1006,6 +1026,7 @@ impl Monomorphizer {
             ExprKind::TypeIntrinsic { name, ty } => match name.as_str() {
                 "default" => Some(ty.clone()),
                 "sizeof" | "enum_count" => Some(TypeExpr::Named("u16".into())),
+                "enum_is_dense_zero" => Some(TypeExpr::Named("bool".into())),
                 _ => None,
             },
             _ => None,

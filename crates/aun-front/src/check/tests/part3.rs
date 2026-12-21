@@ -1149,4 +1149,37 @@ fn step4_bundled_containers_and_iterable_rejections() {
     )
     .expect_err("for loop over non-#[iterable] struct must fail");
     assert!(err_iter.iter().any(|e| e.message.contains("#[iterable]")));
+
+    // 3. EnumMap / EnumSet reject sparse and nonzero-based enums at compile time.
+    let err_sparse = crate::compile_str(
+        0,
+        r#"
+            enum Sparse : u8 { A = 0, B = 2 }
+            pub fn main() {
+                let _m: EnumMap<Sparse, u8> = EnumMap::<Sparse, u8>::new();
+            }
+        "#,
+    )
+    .expect_err("sparse enum must be rejected by EnumMap");
+    assert!(
+        err_sparse
+            .iter()
+            .any(|e| e.message.contains("dense, zero-based"))
+    );
+
+    let err_nonzero = crate::compile_str(
+        0,
+        r#"
+            enum OneBased : u8 { A = 1, B = 2 }
+            pub fn main() {
+                let _s: EnumSet<OneBased> = EnumSet::<OneBased>::new();
+            }
+        "#,
+    )
+    .expect_err("nonzero-based enum must be rejected by EnumSet");
+    assert!(
+        err_nonzero
+            .iter()
+            .any(|e| e.message.contains("dense, zero-based"))
+    );
 }

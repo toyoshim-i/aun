@@ -15,6 +15,8 @@ const BUNDLED_NAMES: &[&str] = &[
     "Vec",
     "Ring",
     "BitSet",
+    "EnumMap",
+    "EnumSet",
     "LinearMap",
     "SortedMap",
     "BinaryHeap",
@@ -51,13 +53,17 @@ pub(crate) fn inject_needed_stdlib(file: &mut File) {
         collect_item_refs(item, &mut referenced);
     }
 
-    let needed: HashSet<&str> = BUNDLED_NAMES
+    let mut needed: HashSet<&str> = BUNDLED_NAMES
         .iter()
         .copied()
         .filter(|name| referenced.contains(*name) && !user_defined.contains(*name))
         .collect();
     if needed.is_empty() {
         return;
+    }
+    // `EnumSet` is backed by `BitSet`; pull in `BitSet` transitively unless shadowed.
+    if needed.contains("EnumSet") && !user_defined.contains("BitSet") {
+        needed.insert("BitSet");
     }
 
     let Ok(std_file) = Parser::parse_str(u16::MAX, STD_CONTAINERS_SRC) else {

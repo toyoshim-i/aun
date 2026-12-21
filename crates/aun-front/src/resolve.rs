@@ -106,7 +106,7 @@ impl Resolver {
         self.generic_scope.pop();
     }
 
-    fn rewrite_const_ast_expr(&mut self, mod_id: usize, expr: &mut ConstAstExpr) {
+    fn rewrite_const_ast_expr(&mut self, mod_id: usize, expr: &mut ConstAstExpr, span: Span) {
         match expr {
             ConstAstExpr::Int(_) => {}
             ConstAstExpr::Name(name) => {
@@ -116,10 +116,11 @@ impl Resolver {
                     *name = entry.mangled;
                 }
             }
-            ConstAstExpr::Neg(inner) => self.rewrite_const_ast_expr(mod_id, inner),
+            ConstAstExpr::EnumCount(ty) => self.rewrite_type(mod_id, ty, span),
+            ConstAstExpr::Neg(inner) => self.rewrite_const_ast_expr(mod_id, inner, span),
             ConstAstExpr::BinOp { lhs, rhs, .. } => {
-                self.rewrite_const_ast_expr(mod_id, lhs);
-                self.rewrite_const_ast_expr(mod_id, rhs);
+                self.rewrite_const_ast_expr(mod_id, lhs, span);
+                self.rewrite_const_ast_expr(mod_id, rhs, span);
             }
         }
     }
@@ -128,7 +129,7 @@ impl Resolver {
         for arg in args {
             match arg {
                 GenericArg::Type(t) => self.rewrite_type(mod_id, t, span),
-                GenericArg::Const(c) => self.rewrite_const_ast_expr(mod_id, c),
+                GenericArg::Const(c) => self.rewrite_const_ast_expr(mod_id, c, span),
             }
         }
     }
@@ -638,7 +639,7 @@ impl Resolver {
             }
             TypeExpr::ArrayConst { elem, len } => {
                 self.rewrite_type(mod_id, elem, span);
-                self.rewrite_const_ast_expr(mod_id, len);
+                self.rewrite_const_ast_expr(mod_id, len, span);
             }
             TypeExpr::Generic { name, args } => {
                 let mut head = TypeExpr::Named(name.clone());

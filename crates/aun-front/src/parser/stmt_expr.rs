@@ -924,9 +924,11 @@ impl Parser {
                         span: Span::new(tok.span.file_id, tok.span.start, end.end),
                     });
                 }
-                // Type-parameterized built-in intrinsics: sizeof::<T>(), enum_count::<E>(), default::<T>()
-                if matches!(name.as_str(), "sizeof" | "enum_count" | "default")
-                    && self.check(&TokenKind::ColonColon)
+                // Type-parameterized built-in intrinsics: sizeof::<T>(), enum_count::<E>(), enum_is_dense_zero::<E>(), default::<T>()
+                if matches!(
+                    name.as_str(),
+                    "sizeof" | "enum_count" | "enum_is_dense_zero" | "default"
+                ) && self.check(&TokenKind::ColonColon)
                     && matches!(self.peek_at(1), TokenKind::Lt)
                 {
                     self.bump(); // ::

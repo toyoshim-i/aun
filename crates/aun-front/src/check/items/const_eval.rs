@@ -70,6 +70,9 @@ impl Checker {
             ExprKind::TypeIntrinsic { name, .. } if name == "sizeof" || name == "enum_count" => {
                 Some(IrType::Int(IntType::U16))
             }
+            ExprKind::TypeIntrinsic { name, .. } if name == "enum_is_dense_zero" => {
+                Some(IrType::Bool)
+            }
             ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty, expr.span, false)),
             ExprKind::IntLit { suffix, .. } => Some(if let Some(suffix) = suffix {
                 self.resolve_type(&TypeExpr::Named(suffix.clone()), expr.span, false)
@@ -241,6 +244,23 @@ impl Checker {
                             self.error(
                                 format!(
                                     "`enum_count::<E>()` requires an enum type, found `{other:?}`"
+                                ),
+                                expr.span,
+                            );
+                            None
+                        }
+                    }
+                }
+                "enum_is_dense_zero" => {
+                    let resolved = self.resolve_type(ty, expr.span, false);
+                    match resolved {
+                        IrType::Enum { name: ename, .. } => {
+                            Some(i64::from(self.is_enum_dense_zero(&ename)))
+                        }
+                        other => {
+                            self.error(
+                                format!(
+                                    "`enum_is_dense_zero::<E>()` requires an enum type, found `{other:?}`"
                                 ),
                                 expr.span,
                             );
@@ -605,6 +625,28 @@ impl Checker {
             return None;
         }
         Some(scaled)
+    }
+
+    pub(in crate::check) fn is_enum_dense_zero(&self, ename: &str) -> bool {
+        let Some((_, variants)) = self.enums.get(ename) else {
+            return false;
+        };
+        let n = variants.len() as i64;
+        if n == 0 {
+            return false;
+        }
+        let mut seen = vec![false; variants.len()];
+        for &v in variants.values() {
+            if v < 0 || v >= n {
+                return false;
+            }
+            let idx = v as usize;
+            if seen[idx] {
+                return false;
+            }
+            seen[idx] = true;
+        }
+        true
     }
 }
 

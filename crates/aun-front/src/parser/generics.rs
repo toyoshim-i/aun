@@ -80,18 +80,23 @@ impl Parser {
     fn starts_const_generic_arg(&self) -> bool {
         match self.peek_kind() {
             TokenKind::IntLit { .. } | TokenKind::Minus | TokenKind::LParen => true,
-            TokenKind::Ident(_) => matches!(
-                self.peek_at(1),
-                TokenKind::Plus
-                    | TokenKind::Minus
-                    | TokenKind::Star
-                    | TokenKind::Slash
-                    | TokenKind::Percent
-                    | TokenKind::Amp
-                    | TokenKind::Pipe
-                    | TokenKind::Caret
-                    | TokenKind::Shl
-            ),
+            TokenKind::Ident(name) => {
+                if name == "enum_count" && matches!(self.peek_at(1), TokenKind::ColonColon) {
+                    return true;
+                }
+                matches!(
+                    self.peek_at(1),
+                    TokenKind::Plus
+                        | TokenKind::Minus
+                        | TokenKind::Star
+                        | TokenKind::Slash
+                        | TokenKind::Percent
+                        | TokenKind::Amp
+                        | TokenKind::Pipe
+                        | TokenKind::Caret
+                        | TokenKind::Shl
+                )
+            }
             _ => false,
         }
     }
@@ -116,7 +121,20 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                ConstAstExpr::Name(name)
+                if name == "enum_count"
+                    && self.check(&TokenKind::ColonColon)
+                    && matches!(self.peek_at(1), TokenKind::Lt)
+                {
+                    self.bump(); // ::
+                    self.bump(); // <
+                    let ty = self.parse_type()?;
+                    self.expect_generic_gt("expected `>` after `enum_count` type argument")?;
+                    self.expect(&TokenKind::LParen, "expected `(` after `enum_count::<E>`")?;
+                    self.expect(&TokenKind::RParen, "expected `)` after `enum_count::<E>(`")?;
+                    ConstAstExpr::EnumCount(Box::new(ty))
+                } else {
+                    ConstAstExpr::Name(name)
+                }
             }
             other => {
                 let sp = self.peek().span;

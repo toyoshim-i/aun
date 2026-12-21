@@ -59,6 +59,7 @@ pub enum GenericParam {
 pub enum ConstAstExpr {
     Int(i64),
     Name(String),
+    EnumCount(Box<TypeExpr>),
     Neg(Box<ConstAstExpr>),
     BinOp {
         op: BinOp,

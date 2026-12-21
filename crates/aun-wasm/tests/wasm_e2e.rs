@@ -1210,3 +1210,38 @@ fn step5_indexed_heap_sorted_map_and_fenwick_execute_on_wasm_vm() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(225));
 }
+
+#[test]
+fn wasm_e2e_enum_map_and_enum_set() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        enum Dir : u8 { North, East, South, West }
+
+        pub fn run() -> u32 {
+            let mut costs: EnumMap<Dir, u16> = EnumMap::<Dir, u16>::new();
+            costs.set(Dir::North, 10u16);
+            costs.set(Dir::East, 25u16);
+            costs.set(Dir::West, 40u16);
+            let p: &mut u16 = costs.get_mut(Dir::South);
+            *p = 15u16;
+
+            let mut active: EnumSet<Dir> = EnumSet::<Dir>::new();
+            active.insert(Dir::North);
+            active.insert(Dir::South);
+            active.insert(Dir::West);
+            active.remove(Dir::South);
+
+            let mut sum: u32 = 0u32;
+            for d in active {
+                sum = sum +% (*costs.get(d) as u32);
+            }
+            // active = {North(10), West(40)}, count = 2, len = 4 -> 50 + 2 + 4 = 56
+            sum +% (active.count() as u32) +% (costs.len() as u32)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm enum containers");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm enum containers");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(56));
+}

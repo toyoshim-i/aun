@@ -878,6 +878,24 @@ impl<'a> FnLowerer<'a> {
                     self.val_ranges.insert(dst, IntRange::singleton(count));
                     Some((dst, rty))
                 }
+                "enum_is_dense_zero" => {
+                    let resolved = self.checker.resolve_type(ty, expr.span, false);
+                    let dense = match resolved {
+                        IrType::Enum { name: ename, .. } => self.checker.is_enum_dense_zero(&ename),
+                        other => {
+                            self.checker.error(
+                                format!(
+                                    "`enum_is_dense_zero::<E>()` requires an enum type, found `{other:?}`"
+                                ),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                    };
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::ConstBool { dst, val: dense });
+                    Some((dst, IrType::Bool))
+                }
                 "default" => {
                     let resolved = self.checker.resolve_type(ty, expr.span, false);
                     self.emit_default_value(&resolved, expr.span)
