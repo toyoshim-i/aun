@@ -20,6 +20,7 @@ fn synth_extra_flags(
     owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
+    external_outliners: &[outliner::ExternalOutliner],
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     h ^= u64::from(reuse_dispatch) | (u64::from(size_mode) << 1);
@@ -53,6 +54,26 @@ fn synth_extra_flags(
             }
             h ^= 0xff;
             h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    if !external_outliners.is_empty() {
+        h ^= 0xfc;
+        h = h.wrapping_mul(0x100000001b3);
+        for ext in external_outliners {
+            for &b in ext.sym.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xfb;
+            h = h.wrapping_mul(0x100000001b3);
+            for inst in &ext.seq {
+                for b in format!("{inst:?}").bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h ^= 0xfa;
+                h = h.wrapping_mul(0x100000001b3);
+            }
         }
     }
     h
@@ -214,6 +235,7 @@ fn compute_blob_disk_key(
     owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
+    external_outliners: &[outliner::ExternalOutliner],
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
 ) -> Option<String> {
     if !env.synth_cache.has_disk_dir() {
@@ -223,7 +245,7 @@ fn compute_blob_disk_key(
     use std::collections::BTreeMap;
 
     let mut h = Sha256::new();
-    h.update_str("z80-blob-stage1-v2");
+    h.update_str("z80-blob-stage1-v3");
     h.update_str(aun_ir::disk_cache::compiler_fingerprint());
 
     // 1. BlobContentKey & Stage 1 flags
@@ -233,6 +255,11 @@ fn compute_blob_disk_key(
     h.update_str(&content_key.space_name);
     h.update_bool(content_key.is_primary);
     h.update_u64(content_key.extra_flags);
+    h.update_u64(external_outliners.len() as u64);
+    for ext in external_outliners {
+        h.update_str(&ext.sym);
+        h.update_str(&format!("{:?}", ext.seq));
+    }
     // #814: Explicitly hash owned ROM globals and external ASM indices so multi-space
     // spilling a `const` global out of a primary blob always invalidates the disk key.
     let mut rom_gids = blob.rom_global_ids.clone();
@@ -667,6 +694,78 @@ pub(crate) fn inject_descendant_narrowed_state_syms(
     }
 }
 
+/// #853: Collects reusable `__aun_out_*` outliner helpers from Resident, ancestor boundary
+/// blobs, and already-compiled co-resident primary/earlier blobs of the same state, injecting
+/// their concrete addresses into `visible_syms` and `inherited_names`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_external_outliners_for_blob(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
+    bi: usize,
+    res_outliners: &[outliner::ExternalOutliner],
+    res_syms: &HashMap<String, u16>,
+    local_outliners: &HashMap<usize, Vec<outliner::ExternalOutliner>>,
+    local_outliner_addrs: &HashMap<usize, HashMap<String, u16>>,
+    wave_blob_outliners: &[Vec<outliner::ExternalOutliner>],
+    wave_blob_outliner_addrs: &[HashMap<String, u16>],
+    visible_syms: &mut HashMap<String, u16>,
+    inherited_names: &mut HashSet<String>,
+) -> Vec<outliner::ExternalOutliner> {
+    let blob = &plan.blobs[bi];
+    let mdef = &program.machines[blob.machine_id as usize];
+    let mut catalog: Vec<outliner::ExternalOutliner> = Vec::new();
+    let mut seen_seqs: HashSet<Vec<lir::LirInst>> = HashSet::new();
+    for ext in res_outliners {
+        if let Some(&addr) = res_syms.get(&ext.sym)
+            && seen_seqs.insert(ext.seq.clone())
+        {
+            visible_syms.insert(ext.sym.clone(), addr);
+            inherited_names.insert(ext.sym.clone());
+            catalog.push(ext.clone());
+        }
+    }
+    for aid in mdef.ancestors(blob.state_id) {
+        for &abi in plan.blobs_for_state(blob.machine_id, aid) {
+            if abi == bi {
+                continue;
+            }
+            let (src_cat, src_addrs) = if let (Some(c), Some(a)) =
+                (local_outliners.get(&abi), local_outliner_addrs.get(&abi))
+            {
+                (c.as_slice(), a)
+            } else {
+                (
+                    wave_blob_outliners[abi].as_slice(),
+                    &wave_blob_outliner_addrs[abi],
+                )
+            };
+            for ext in src_cat {
+                if let Some(&addr) = src_addrs.get(&ext.sym)
+                    && seen_seqs.insert(ext.seq.clone())
+                {
+                    visible_syms.insert(ext.sym.clone(), addr);
+                    inherited_names.insert(ext.sym.clone());
+                    catalog.push(ext.clone());
+                }
+            }
+        }
+    }
+    catalog
+}
+
+/// #853: Extracts concrete addresses of a blob's own `__aun_out_ovl{id}_*` helpers from its
+/// assembled symbol table.
+pub(crate) fn extract_own_outliner_addrs(
+    assembled_syms: &HashMap<String, u16>,
+    out_prefix: &str,
+) -> HashMap<String, u16> {
+    assembled_syms
+        .iter()
+        .filter(|(k, _)| k.starts_with(out_prefix))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect()
+}
+
 /// #844: Builds `probe_blob`'s visible symbol table with `0xBEEF` placeholders for ancestor,
 /// co-resident sibling, and descendant narrowed-match state symbols.
 #[allow(clippy::too_many_arguments)]
@@ -675,6 +774,7 @@ pub(crate) fn build_probe_visible_syms(
     plan: &overlay::OverlayPlan,
     bi: usize,
     res_syms: &HashMap<String, u16>,
+    res_outliners: &[outliner::ExternalOutliner],
     is_internal_lir_sym: impl Fn(&str) -> bool,
     has_ix_entry_label: impl Fn(usize) -> bool,
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
@@ -687,6 +787,11 @@ pub(crate) fn build_probe_visible_syms(
         .filter(|(k, _)| !is_internal_lir_sym(k))
         .map(|(k, &v)| (k.clone(), v))
         .collect();
+    for ext in res_outliners {
+        if let Some(&addr) = res_syms.get(&ext.sym) {
+            vis.insert(ext.sym.clone(), addr);
+        }
+    }
     for aid in mdef.ancestors(blob.state_id) {
         for &sbi in plan.blobs_for_state(blob.machine_id, aid) {
             if sbi == bi {
@@ -886,6 +991,7 @@ pub(crate) fn prewarm_overlay_blobs(
     plan: &overlay::OverlayPlan,
     blob_indices: &[usize],
     res_syms: &HashMap<String, u16>,
+    res_outliners: &[outliner::ExternalOutliner],
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
 ) -> Result<(), String> {
     if blob_indices.len() <= 1 {
@@ -908,6 +1014,7 @@ pub(crate) fn prewarm_overlay_blobs(
                 &owned_smc_states,
                 reuse_dispatch,
                 size_mode,
+                res_outliners,
             );
             let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
             let disk_key = compute_blob_disk_key(
@@ -918,6 +1025,7 @@ pub(crate) fn prewarm_overlay_blobs(
                 &owned_smc_states,
                 reuse_dispatch,
                 size_mode,
+                res_outliners,
                 effective_fn_alias,
             );
             env.synth_cache.get_or_synthesize_with_disk(
@@ -935,6 +1043,7 @@ pub(crate) fn prewarm_overlay_blobs(
                         &owned_smc_states,
                         reuse_dispatch,
                         size_mode,
+                        res_outliners,
                         effective_fn_alias,
                     )
                 },
@@ -957,6 +1066,7 @@ fn synthesize_overlay_blob_stage1(
     owned_smc_states: &[u8],
     reuse_dispatch: bool,
     size_mode: bool,
+    external_outliners: &[outliner::ExternalOutliner],
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
 ) -> Result<SynthesizedOverlayBlob, String> {
     let raw_ovl = codegen::emit_overlay_blob_body_z80_lir(
@@ -1004,11 +1114,12 @@ fn synthesize_overlay_blob_stage1(
         Some(&mut ovl_lir_annots),
     );
     let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-    outliner::outline_lir_for_program(
+    outliner::outline_lir_for_program_with_catalog(
         env.program,
         &mut ovl_lir_items,
         env.forbidden_calls,
         &out_prefix,
+        external_outliners,
         Some(&mut ovl_lir_annots),
     );
     superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
@@ -1088,6 +1199,7 @@ pub(crate) fn compile_overlay_blob(
     blob: &overlay::LoadOpSpec,
     origin: u16,
     visible_syms: &HashMap<String, u16>,
+    external_outliners: &[outliner::ExternalOutliner],
     effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
     timing_phase: &'static str,
     build_listing: bool,
@@ -1106,6 +1218,7 @@ pub(crate) fn compile_overlay_blob(
         &owned_smc_states,
         reuse_dispatch,
         size_mode,
+        external_outliners,
     );
     let key = BlobContentKey::from_spec(blob, is_primary_blob, extra_flags);
     let disk_key = compute_blob_disk_key(
@@ -1116,6 +1229,7 @@ pub(crate) fn compile_overlay_blob(
         &owned_smc_states,
         reuse_dispatch,
         size_mode,
+        external_outliners,
         effective_fn_alias,
     );
 
@@ -1134,6 +1248,7 @@ pub(crate) fn compile_overlay_blob(
                 &owned_smc_states,
                 reuse_dispatch,
                 size_mode,
+                external_outliners,
                 effective_fn_alias,
             )
         },
@@ -1582,6 +1697,60 @@ pub(crate) fn analyze_program_stack(
         ));
     }
     stack_analysis
+}
+
+/// Computes per-function T-state sums for resident functions and outliner helpers.
+pub(crate) fn compute_resident_fn_tstates(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
+    assembled: &asm::AsmOutput,
+) -> HashMap<String, u32> {
+    let mut top_syms: Vec<(u16, String)> = Vec::new();
+    for f in &program.functions {
+        let sym = analysis::z80_sym(&f.name);
+        if !f.is_test
+            && !plan.is_fn_in_overlay(f.id as usize)
+            && let Some(&addr) = assembled.code_symbols.get(&sym)
+        {
+            top_syms.push((addr, f.name.clone()));
+        }
+    }
+    for e in &program.externs {
+        if let Some(&addr) = assembled.code_symbols.get(&e.name) {
+            top_syms.push((addr, e.name.clone()));
+        }
+    }
+    for sym_rt in [
+        "__aun_start",
+        "__aun_startup_init",
+        "__aun_init_rom",
+        "__aun_panic",
+        "__aun_jtbl_dispatch",
+    ] {
+        if let Some(&addr) = assembled.code_symbols.get(sym_rt) {
+            top_syms.push((addr, sym_rt.to_string()));
+        }
+    }
+    for (sym, &addr) in &assembled.code_symbols {
+        if sym.starts_with("__aun_out_") {
+            top_syms.push((addr, sym.clone()));
+        }
+    }
+    top_syms.sort_by_key(|(addr, _)| *addr);
+    top_syms.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+    let mut fn_tstates: HashMap<String, u32> = HashMap::new();
+    for (idx, (start, name)) in top_syms.iter().enumerate() {
+        let end = top_syms.get(idx + 1).map(|(a, _)| *a).unwrap_or(u16::MAX);
+        let ts: u32 = assembled
+            .inst_tstates
+            .iter()
+            .filter(|(pc, _)| *pc >= *start && *pc < end)
+            .map(|(_, t)| *t as u32)
+            .sum();
+        fn_tstates.insert(name.clone(), ts);
+    }
+    fn_tstates
 }
 
 #[cfg(test)]

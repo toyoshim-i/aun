@@ -913,7 +913,7 @@ pub fn compile_z80_with_external_asms(
         OverlayLinkResult::default()
     };
 
-    let fn_tstates = compute_resident_fn_tstates(program, &plan, &assembled);
+    let fn_tstates = pipeline_overlay::compute_resident_fn_tstates(program, &plan, &assembled);
     let mut stack_analysis = pipeline_overlay::analyze_program_stack(
         program,
         external_asms,
@@ -1312,7 +1312,8 @@ fn link_overlays(
         let probe_blob = |cur_plan: &overlay::OverlayPlan,
                           bi: usize,
                           origin: u16,
-                          res_syms: &HashMap<String, u16>|
+                          res_syms: &HashMap<String, u16>,
+                          res_outliners: &[outliner::ExternalOutliner]|
          -> Result<(usize, HashMap<String, u16>), String> {
             let blob = &cur_plan.blobs[bi];
             let vis = pipeline_overlay::build_probe_visible_syms(
@@ -1320,6 +1321,7 @@ fn link_overlays(
                 cur_plan,
                 bi,
                 res_syms,
+                res_outliners,
                 is_internal_lir_sym,
                 has_ix_entry_label,
                 &effective_fn_alias,
@@ -1331,6 +1333,7 @@ fn link_overlays(
                 blob,
                 origin,
                 &vis,
+                res_outliners,
                 &effective_fn_alias,
                 "z80::probe_blob",
                 false,
@@ -1349,6 +1352,7 @@ fn link_overlays(
         );
         let run_multi_space_spill = |cur_res_end: u16,
                                      cur_res_syms: &HashMap<String, u16>,
+                                     cur_res_outliners: &[outliner::ExternalOutliner],
                                      extra_margins: &HashMap<(u32, u8), usize>|
          -> Result<MultiSpaceSpillResult, String> {
             let mut cur_plan = base_plan
@@ -1380,6 +1384,7 @@ fn link_overlays(
                 &cur_plan,
                 &primary_bis,
                 cur_res_syms,
+                cur_res_outliners,
                 &effective_fn_alias,
             )?;
 
@@ -1430,8 +1435,13 @@ fn link_overlays(
                 let margin = extra_margins.get(&(mid, sid)).copied().unwrap_or(0);
                 let max_p_raw = base_max_p_raw.saturating_sub(margin);
 
-                let (mut cur_p_size, p_syms) =
-                    probe_blob(&cur_plan, primary_bi, p_orig, cur_res_syms)?;
+                let (mut cur_p_size, p_syms) = probe_blob(
+                    &cur_plan,
+                    primary_bi,
+                    p_orig,
+                    cur_res_syms,
+                    cur_res_outliners,
+                )?;
 
                 if state_blobs.len() >= 2 && (p_orig > p_end || cur_p_size > max_p_raw) {
                     let sym_sizes = mem_report::compute_symbol_size_map(
@@ -1575,7 +1585,8 @@ fn link_overlays(
                                     return Ok(None);
                                 }
                                 move_item(plan, primary_bi, sbi, item);
-                                let (actual_sec_size, _) = probe_blob(plan, sbi, so, cur_res_syms)?;
+                                let (actual_sec_size, _) =
+                                    probe_blob(plan, sbi, so, cur_res_syms, cur_res_outliners)?;
                                 if align_up_usize(actual_sec_size, ovl_align) <= lim {
                                     slot.2 = actual_sec_size;
                                     cand_used[ci] = true;
@@ -1649,8 +1660,13 @@ fn link_overlays(
                     // Refine using exact re-probed primary size (accounts for LIR/outliner delta).
                     let refine_limit = cands.len().clamp(4, 16);
                     for _ in 0..refine_limit {
-                        let (new_p_size, _) =
-                            probe_blob(&cur_plan, primary_bi, p_orig, cur_res_syms)?;
+                        let (new_p_size, _) = probe_blob(
+                            &cur_plan,
+                            primary_bi,
+                            p_orig,
+                            cur_res_syms,
+                            cur_res_outliners,
+                        )?;
                         cur_p_size = new_p_size;
                         if p_orig <= p_end && cur_p_size <= max_p_raw {
                             break;
@@ -1704,9 +1720,11 @@ fn link_overlays(
         let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
         let mut spill_decisions_map: HashMap<(u32, u8), Vec<mem_report::OverlaySpillDecision>> =
             HashMap::new();
+        let mut res_outliners =
+            outliner::extract_outliner_catalog(resident_lir, "__aun_out_", forbidden_calls);
         if has_multi_space {
             let (spilled_plan, probed_sizes, skipped_notes, decisions) =
-                run_multi_space_spill(res_end, &assembled.symbols, &extra_margins)?;
+                run_multi_space_spill(res_end, &assembled.symbols, &res_outliners, &extra_margins)?;
             *plan = spilled_plan;
             last_spill_res_end = Some(res_end);
             last_probed_primary_sizes = probed_sizes;
@@ -1720,10 +1738,16 @@ fn link_overlays(
         let mut iter = 0usize;
         let mut has_multi_space_state = plan.state_blob_indices.values().any(|v| v.len() > 1);
         let mut prev_blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
+        let mut prev_outliner_addrs: Vec<HashMap<String, u16>> =
+            vec![HashMap::new(); plan.blobs.len()];
         while iter < max_iters {
             let mut resolved_overlay_syms: HashMap<String, u16> = HashMap::new();
             let mut resolved_blob_spans: Vec<(u16, u16)> = vec![(0, 0); plan.blobs.len()];
             let mut blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
+            let mut blob_outliners: Vec<Vec<outliner::ExternalOutliner>> =
+                vec![Vec::new(); plan.blobs.len()];
+            let mut blob_outliner_addrs: Vec<HashMap<String, u16>> =
+                vec![HashMap::new(); plan.blobs.len()];
             let mut pass_overlays_slots: Vec<Option<OverlayOutput>> = vec![None; plan.blobs.len()];
             let mut pass_report_entries: Vec<Option<OverlayBudgetEntry>> =
                 vec![None; plan.blobs.len()];
@@ -1735,10 +1759,17 @@ fn link_overlays(
                 let wave_blob_syms_ref = &blob_syms;
                 let wave_prev_syms_ref = &prev_blob_syms;
                 let wave_res_syms_ref = &assembled.symbols;
+                let wave_res_outliners_ref = &res_outliners;
+                let wave_blob_outliners_ref = &blob_outliners;
+                let wave_blob_outliner_addrs_ref = &blob_outliner_addrs;
                 let wave_plan_ref = &*plan;
 
                 let group_results = aun_ir::parallel::par_map_indexed(wave, |_, state_bis| {
                     let mut local_syms: HashMap<usize, HashMap<String, u16>> = HashMap::new();
+                    let mut local_outliners: HashMap<usize, Vec<outliner::ExternalOutliner>> =
+                        HashMap::new();
+                    let mut local_outliner_addrs: HashMap<usize, HashMap<String, u16>> =
+                        HashMap::new();
                     let mut out = Vec::with_capacity(state_bis.len());
                     for &bi in state_bis {
                         let blob = &wave_plan_ref.blobs[bi];
@@ -1883,18 +1914,46 @@ fn link_overlays(
                             &mut inherited_names,
                         );
 
+                        let external_outliners =
+                            pipeline_overlay::collect_external_outliners_for_blob(
+                                program,
+                                wave_plan_ref,
+                                bi,
+                                wave_res_outliners_ref,
+                                wave_res_syms_ref,
+                                &local_outliners,
+                                &local_outliner_addrs,
+                                wave_blob_outliners_ref,
+                                wave_blob_outliner_addrs_ref,
+                                &mut visible_syms,
+                                &mut inherited_names,
+                            );
+
                         let compiled = pipeline_overlay::compile_overlay_blob(
                             &ovl_compile_env,
                             wave_plan_ref,
                             blob,
                             origin,
                             &visible_syms,
+                            &external_outliners,
                             &effective_fn_alias,
                             "z80::overlay_blob",
                             true,
                         )?;
 
+                        let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
+                        let own_outliners = outliner::extract_outliner_catalog(
+                            compiled.input.generated_items(),
+                            &out_prefix,
+                            forbidden_calls,
+                        );
+                        let own_outliner_addrs = pipeline_overlay::extract_own_outliner_addrs(
+                            &compiled.assembled.symbols,
+                            &out_prefix,
+                        );
                         if state_bis.len() > 1 {
+                            local_outliners.insert(bi, own_outliners.clone());
+                            local_outliner_addrs.insert(bi, own_outliner_addrs.clone());
                             let mut own = HashMap::new();
                             for (k, &v) in &compiled.assembled.symbols {
                                 if !wave_res_syms_ref.contains_key(k)
@@ -1913,7 +1972,15 @@ fn link_overlays(
                             local_syms.insert(bi, own);
                         }
 
-                        out.push((bi, origin, budget_end, inherited_names, compiled));
+                        out.push((
+                            bi,
+                            origin,
+                            budget_end,
+                            inherited_names,
+                            compiled,
+                            own_outliners,
+                            own_outliner_addrs,
+                        ));
                     }
                     Ok::<_, String>(out)
                 });
@@ -1922,9 +1989,20 @@ fn link_overlays(
                 for res in group_results {
                     wave_items.extend(res?);
                 }
-                wave_items.sort_by_key(|(bi, _, _, _, _)| *bi);
+                wave_items.sort_by_key(|(bi, ..)| *bi);
 
-                for (bi, origin, budget_end, inherited_names, compiled) in wave_items {
+                for (
+                    bi,
+                    origin,
+                    budget_end,
+                    inherited_names,
+                    compiled,
+                    own_outliners,
+                    own_outliner_addrs,
+                ) in wave_items
+                {
+                    blob_outliners[bi] = own_outliners;
+                    blob_outliner_addrs[bi] = own_outliner_addrs;
                     let blob = &plan.blobs[bi];
                     let mdef = &program.machines[blob.machine_id as usize];
                     let ovl_input = compiled.input;
@@ -1997,7 +2075,12 @@ fn link_overlays(
                                 *entry = (*entry).max(needed_margin);
                             }
                             let (new_plan, new_probed_sizes, new_skipped_notes, new_decisions) =
-                                run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
+                                run_multi_space_spill(
+                                    res_end,
+                                    &assembled.symbols,
+                                    &res_outliners,
+                                    &next_margins,
+                                )?;
                             if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
                                 *plan = new_plan;
                                 extra_margins = next_margins;
@@ -2189,12 +2272,16 @@ fn link_overlays(
                 .map(|o| o.expect("every overlay blob produces an output"))
                 .collect();
 
-            let syms_converged = blob_syms == prev_blob_syms;
+            let syms_converged =
+                blob_syms == prev_blob_syms && blob_outliner_addrs == prev_outliner_addrs;
             prev_blob_syms = blob_syms;
+            prev_outliner_addrs = blob_outliner_addrs;
 
             // Pass 3: re-assemble Resident with concrete overlay addresses & LoadOp (dst, size)
             let (new_full_asm, new_assembled, new_layout_warnings, new_lir) =
                 build_resident(plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
+            res_outliners =
+                outliner::extract_outliner_catalog(&new_lir, "__aun_out_", forbidden_calls);
             *resident_lir = new_lir;
             let new_res_end = new_assembled
                 .origin
@@ -2228,59 +2315,6 @@ fn link_overlays(
         blob_inputs,
         overlay_report_entries,
     })
-}
-
-fn compute_resident_fn_tstates(
-    program: &IrProgram,
-    plan: &overlay::OverlayPlan,
-    assembled: &asm::AsmOutput,
-) -> HashMap<String, u32> {
-    let mut top_syms: Vec<(u16, String)> = Vec::new();
-    for f in &program.functions {
-        let sym = analysis::z80_sym(&f.name);
-        if !f.is_test
-            && !plan.is_fn_in_overlay(f.id as usize)
-            && let Some(&addr) = assembled.code_symbols.get(&sym)
-        {
-            top_syms.push((addr, f.name.clone()));
-        }
-    }
-    for e in &program.externs {
-        if let Some(&addr) = assembled.code_symbols.get(&e.name) {
-            top_syms.push((addr, e.name.clone()));
-        }
-    }
-    for sym_rt in [
-        "__aun_start",
-        "__aun_startup_init",
-        "__aun_init_rom",
-        "__aun_panic",
-        "__aun_jtbl_dispatch",
-    ] {
-        if let Some(&addr) = assembled.code_symbols.get(sym_rt) {
-            top_syms.push((addr, sym_rt.to_string()));
-        }
-    }
-    for (sym, &addr) in &assembled.code_symbols {
-        if sym.starts_with("__aun_out_") {
-            top_syms.push((addr, sym.clone()));
-        }
-    }
-    top_syms.sort_by_key(|(addr, _)| *addr);
-    top_syms.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-
-    let mut fn_tstates: HashMap<String, u32> = HashMap::new();
-    for (idx, (start, name)) in top_syms.iter().enumerate() {
-        let end = top_syms.get(idx + 1).map(|(a, _)| *a).unwrap_or(u16::MAX);
-        let ts: u32 = assembled
-            .inst_tstates
-            .iter()
-            .filter(|(pc, _)| *pc >= *start && *pc < end)
-            .map(|(_, t)| *t as u32)
-            .sum();
-        fn_tstates.insert(name.clone(), ts);
-    }
-    fn_tstates
 }
 
 #[allow(clippy::too_many_arguments)]

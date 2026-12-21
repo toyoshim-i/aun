@@ -5,7 +5,10 @@
 //! (accounting for `call` overhead + helper `ret`/tail-`jp`) decrease, and collapses
 //! trailing `call target; ret` sequences into `jp target`.
 
+mod catalog;
 mod inline_args;
+
+pub use catalog::{ExternalOutliner, extract_outliner_catalog};
 
 use crate::lir::{
     ControlFlow, IndexReg, LirInst, LirItem, LirRegion, MemoryKind, Op8, Reg8, Reg16, RegSet,
@@ -887,6 +890,27 @@ pub fn outline_lir_for_program(
     items: &mut Vec<LirItem>,
     forbidden_calls: &HashSet<String>,
     helper_prefix: &str,
+    annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    outline_lir_for_program_with_catalog(
+        program,
+        items,
+        forbidden_calls,
+        helper_prefix,
+        &[],
+        annots,
+    )
+}
+
+/// Like [`outline_lir_for_program`], also allowing sequences that match an already-emitted
+/// helper in `external_catalog` (Resident, ancestor overlay, or same-state primary blob) to
+/// emit `call <ext.sym>` at 0 B helper body cost (#853).
+pub fn outline_lir_for_program_with_catalog(
+    program: &aun_ir::IrProgram,
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    helper_prefix: &str,
+    external_catalog: &[ExternalOutliner],
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     let size_mode = program.opt_goal == aun_ir::OptGoal::Size;
@@ -918,10 +942,11 @@ pub fn outline_lir_for_program(
         );
     }
     created
-        + outline_lir_with_goal_and_annots(
+        + outline_lir_with_goal_and_annots_and_catalog(
             items,
             forbidden_calls,
             helper_prefix,
+            external_catalog,
             annots,
             size_mode,
             &protected_fns,
@@ -932,6 +957,26 @@ pub fn outline_lir_with_goal_and_annots(
     items: &mut Vec<LirItem>,
     forbidden_calls: &HashSet<String>,
     helper_prefix: &str,
+    annots: Option<&mut Vec<crate::superopt::Annot>>,
+    size_mode: bool,
+    hot_fns: &HashSet<String>,
+) -> usize {
+    outline_lir_with_goal_and_annots_and_catalog(
+        items,
+        forbidden_calls,
+        helper_prefix,
+        &[],
+        annots,
+        size_mode,
+        hot_fns,
+    )
+}
+
+fn outline_lir_with_goal_and_annots_and_catalog(
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    helper_prefix: &str,
+    external_catalog: &[ExternalOutliner],
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
     size_mode: bool,
     hot_fns: &HashSet<String>,
@@ -1126,8 +1171,94 @@ pub fn outline_lir_with_goal_and_annots(
             sink: Vec<usize>,
             /// Helper body (the window minus `hoist` and `sink`).
             seq: Vec<LirInst>,
+            /// Existing ancestor/primary helper symbol to reuse at 0 B body cost (#853).
+            reuse_sym: Option<String>,
         }
         let mut best: Option<BestCand> = None;
+
+        // #853: Evaluate matches against already-emitted ancestor / same-state-primary
+        // outliner helpers first (0 B helper body cost, profitable even for 1 site).
+        for ext in external_catalog {
+            let len = ext.seq.len();
+            if !(MIN_LEN..=MAX_LEN).contains(&len) {
+                continue;
+            }
+            let mut key = [0u32; 16];
+            let mut all_present = true;
+            for (k, inst) in ext.seq.iter().enumerate() {
+                if let Some(&id) = intern_map.get(inst) {
+                    key[k] = id;
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                continue;
+            }
+            let Some(positions) = occs.get(&(len as u8, key)) else {
+                continue;
+            };
+            if positions.is_empty() {
+                continue;
+            }
+            let seq_bytes: usize = ext.seq.iter().map(LirInst::byte_len).sum();
+            let ends_with_call = matches!(ext.seq.last(), Some(LirInst::Call { cond: None, .. }));
+            let any_loop_hot = positions
+                .iter()
+                .any(|&p| hot.item_fn[p].is_some_and(|fid| hot.loop_hot[fid]));
+            let min_seq_bytes = if size_mode {
+                if !any_loop_hot {
+                    4
+                } else if ends_with_call {
+                    5
+                } else {
+                    10
+                }
+            } else if !ends_with_call && any_loop_hot {
+                10
+            } else {
+                7
+            };
+            if seq_bytes < min_seq_bytes {
+                continue;
+            }
+            let count = positions.len();
+            let savings = (count * seq_bytes) as isize - (count * 3) as isize;
+            if savings < 1 {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some(b) => {
+                    (
+                        savings,
+                        seq_bytes,
+                        std::cmp::Reverse(positions[0]),
+                        std::cmp::Reverse(0usize),
+                        len,
+                    ) > (
+                        b.savings,
+                        b.seq_bytes,
+                        std::cmp::Reverse(b.positions[0]),
+                        std::cmp::Reverse(b.hoist.len() + b.sink.len()),
+                        b.len,
+                    )
+                }
+            };
+            if better {
+                best = Some(BestCand {
+                    savings,
+                    seq_bytes,
+                    positions: positions.clone(),
+                    len,
+                    hoist: Vec::new(),
+                    sink: Vec::new(),
+                    seq: ext.seq.clone(),
+                    reuse_sym: Some(ext.sym.clone()),
+                });
+            }
+        }
 
         let exact = occs
             .into_iter()
@@ -1349,6 +1480,7 @@ pub fn outline_lir_with_goal_and_annots(
                     hoist,
                     sink,
                     seq: slice,
+                    reuse_sym: None,
                 });
             }
         }
@@ -1357,8 +1489,14 @@ pub fn outline_lir_with_goal_and_annots(
             break;
         };
 
-        let helper_name = format!("{helper_prefix}{helper_id}");
-        helper_id += 1;
+        let is_reused = chosen.reuse_sym.is_some();
+        let helper_name = if let Some(sym) = chosen.reuse_sym {
+            sym
+        } else {
+            let name = format!("{helper_prefix}{helper_id}");
+            helper_id += 1;
+            name
+        };
         let len = chosen.len;
 
         // Replace non-overlapping occurrences in `items`, keeping hoisted loads in front of the
@@ -1402,22 +1540,24 @@ pub fn outline_lir_with_goal_and_annots(
             *a = na;
         }
 
-        // Emit outlined helper body.
-        helpers.push(LirItem::Blank);
-        helpers.push(LirItem::Label(helper_name));
-        if let Some(LirInst::Call { cond: None, target }) = chosen.seq.last() {
-            for inst in &chosen.seq[..(chosen.seq.len() - 1)] {
-                helpers.push(LirItem::Inst(inst.clone()));
+        // Emit outlined helper body (skipped when reusing an ancestor/primary helper, #853).
+        if !is_reused {
+            helpers.push(LirItem::Blank);
+            helpers.push(LirItem::Label(helper_name));
+            if let Some(LirInst::Call { cond: None, target }) = chosen.seq.last() {
+                for inst in &chosen.seq[..(chosen.seq.len() - 1)] {
+                    helpers.push(LirItem::Inst(inst.clone()));
+                }
+                helpers.push(LirItem::Inst(LirInst::Jp {
+                    cond: None,
+                    target: target.clone(),
+                }));
+            } else {
+                for inst in chosen.seq {
+                    helpers.push(LirItem::Inst(inst));
+                }
+                helpers.push(LirItem::Inst(LirInst::Ret(None)));
             }
-            helpers.push(LirItem::Inst(LirInst::Jp {
-                cond: None,
-                target: target.clone(),
-            }));
-        } else {
-            for inst in chosen.seq {
-                helpers.push(LirItem::Inst(inst));
-            }
-            helpers.push(LirItem::Inst(LirInst::Ret(None)));
         }
     }
 

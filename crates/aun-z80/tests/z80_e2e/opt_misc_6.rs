@@ -1366,3 +1366,134 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn issue853_overlay_reuses_resident_and_ancestor_outliner_helpers() {
+    // Resident creates an `__aun_out_*` helper for a repeated sequence (`sink_mix` setup +
+    // global stores). The child `#[swap_boundary]` overlay uses the exact same sequence once
+    // (or twice) and must reuse Resident's `__aun_out_*` helper at 0 B new helper cost instead
+    // of duplicating it as `__aun_out_ovl*`.
+    let src = r#"
+target TestTgt : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => my_swap(ops);
+}
+
+static mut G_A: u8 = 0u8;
+static mut G_B: u8 = 0u8;
+static mut G_C: u8 = 0u8;
+static mut G_D: u8 = 0u8;
+static mut G_ACC: u8 = 0u8;
+
+#[inline(never)]
+fn sink_mix(x: u8) {
+    G_ACC = G_ACC +% x;
+}
+
+#[inline(never)]
+fn res_seq_a() {
+    G_A = 0x11u8;
+    G_B = 0x22u8;
+    G_C = 0x33u8;
+    G_D = 0x44u8;
+    sink_mix(0x55u8);
+}
+
+#[inline(never)]
+fn res_seq_b() {
+    G_A = 0x11u8;
+    G_B = 0x22u8;
+    G_C = 0x33u8;
+    G_D = 0x44u8;
+    sink_mix(0x55u8);
+}
+
+#[inline(never)]
+fn res_seq_c() {
+    G_A = 0x11u8;
+    G_B = 0x22u8;
+    G_C = 0x33u8;
+    G_D = 0x44u8;
+    sink_mix(0x55u8);
+}
+
+fn my_swap(ops: &const [LoadOp]) {
+    G_ACC = G_ACC +% (ops.len() as u8);
+}
+
+#[dispatch(patchable)]
+machine Mode {
+    state Idle;
+    #[swap_boundary]
+    state Active {
+        #[inline(never)]
+        fn child_work() {
+            G_A = 0x11u8;
+            G_B = 0x22u8;
+            G_C = 0x33u8;
+            G_D = 0x44u8;
+            sink_mix(0x55u8);
+        }
+    }
+    initial Idle;
+    transitions {
+        Idle -> Active;
+    }
+    on Idle {
+        fn run(&mut self) -> u8 {
+            goto Active;
+        }
+    }
+    on Active {
+        fn run(&mut self) -> u8 {
+            child_work();
+            G_ACC
+        }
+    }
+}
+
+static mut G_MODE: Mode;
+
+pub fn main() -> u8 {
+    res_seq_a();
+    res_seq_b();
+    res_seq_c();
+    let _ = G_MODE.run();
+    G_MODE.run()
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #853");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #853");
+    assert!(
+        out.asm_listing.contains("__aun_out_0:"),
+        "expected Resident to emit __aun_out_0:\n{}",
+        out.asm_listing
+    );
+    let active_ovl = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name.contains("Active"))
+        .expect("Active overlay");
+    assert!(
+        active_ovl.asm_listing.contains("call __aun_out_0")
+            || active_ovl.asm_listing.contains("jp __aun_out_0"),
+        "issue #853: Active overlay must reuse Resident's __aun_out_0 helper:\n{}",
+        active_ovl.asm_listing
+    );
+    assert!(
+        !active_ovl.asm_listing.contains("__aun_out_ovl"),
+        "issue #853: Active overlay should not duplicate Resident's outliner locally:\n{}",
+        active_ovl.asm_listing
+    );
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "issue #853: cross-blob outliner call must resolve static stack depth cleanly"
+    );
+}
