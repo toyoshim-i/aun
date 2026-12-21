@@ -423,10 +423,10 @@ fn z80_e2e_issue51_load_sinking_reordering_and_hl_walk() {
         }
 
         #[inline(never)]
-        pub fn alias_barrier_check(b: &mut Ball, alias: &mut u8) -> u8 {
-            let before: u8 = b.x_px;
+        pub fn alias_barrier_check(bi: u8, alias: &mut u8) -> u8 {
+            let before: u8 = BALLS[bi as u16].x_px;
             *alias = 0x55u8;
-            if b.flag == 0u8 {
+            if BALLS[bi as u16].flag == 0u8 {
                 return 0xAAu8;
             }
             before
@@ -469,7 +469,7 @@ fn z80_e2e_issue51_load_sinking_reordering_and_hl_walk() {
             // Alias barrier test: `before` must reflect value BEFORE `*alias = 0x55`!
             BALLS[2].x_px = 0x11u8;
             BALLS[2].flag = 1u8;
-            let got: u8 = alias_barrier_check(&mut BALLS[2], &mut BALLS[2].x_px);
+            let got: u8 = alias_barrier_check(2u8, &mut BALLS[2].x_px);
             if got != 0x11u8 || BALLS[2].x_px != 0x55u8 {
                 return 0xE106u16;
             }
