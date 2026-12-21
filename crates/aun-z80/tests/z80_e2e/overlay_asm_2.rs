@@ -2285,7 +2285,7 @@ fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
     let src = format!(
         r#"
         target t : z80 {{
-            space MainRam @ 0x0100..0x0218;
+            space MainRam @ 0x0100..0x0238;
             space HighMainRam @ 0xD000..0xDFFF;
             stack MainStack @ 0xBF80..0xBFFF;
             on_swap(ops: &const [LoadOp]) => swap(ops);

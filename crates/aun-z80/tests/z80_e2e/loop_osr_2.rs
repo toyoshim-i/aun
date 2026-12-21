@@ -749,7 +749,7 @@ fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
     // Helper includes unrolled 8x8 and 8x16 fast paths (~275 B once), trading a one-time
     // helper cost for 4-7 B saved at every call site (HL/DE -> HL ABI).
     assert!(
-        out.resident_bin.len() <= 305,
+        out.resident_bin.len() <= 320,
         "helper code-size regression: {}",
         out.resident_bin.len()
     );

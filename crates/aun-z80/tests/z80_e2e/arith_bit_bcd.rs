@@ -1582,7 +1582,7 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
     //  - `on_swap` receives both co-resident `LoadOp` entries on a single `goto(Stage3)`.
     let src = r#"
         target pc88_multi : z80 {
-            space MainRam : flat @ 0x0100..0x032F;
+            space MainRam : flat @ 0x0100..0x035F;
             space Stage3High : flat @ 0xD600..0xDF7F;
             bank_group HighWindow @ 0xC000..0xFFFF {
                 bank MainHigh @ 0xC000..0xEFFF;

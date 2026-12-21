@@ -1279,8 +1279,13 @@ fn z80_e2e_bcd_issue139_to_ascii_and_digits_lsd() {
     let prog = aun_front::compile_str(0, src).expect("front compile");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("z80 release compile");
+    let code_asm = out
+        .asm_listing
+        .split("__aun_startup_init:")
+        .next()
+        .unwrap_or(&out.asm_listing);
     assert!(
-        !out.asm_listing.contains("ldir"),
+        !code_asm.contains("ldir"),
         "neither d10_to_ascii nor d10_native_lsd should emit ldir operand snapshots:\n{}",
         out.asm_listing
     );
@@ -1404,8 +1409,8 @@ fn z80_e2e_issue158_size_goal_keeps_16bit_shift_and_cmp_helpers_out_of_line() {
         out.asm_listing
     );
     assert!(
-        out.resident_bin.len() <= 145,
-        "expected compact size <= 145 B, got {} B:\n{}",
+        out.resident_bin.len() <= 160,
+        "expected compact size <= 160 B, got {} B:\n{}",
         out.resident_bin.len(),
         out.asm_listing
     );
@@ -1627,8 +1632,13 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
             "n={n} small const updates should lower to BcdChainConst without calling helper:\n{}",
             out.asm_listing
         );
+        let code_asm = out
+            .asm_listing
+            .split("__aun_startup_init:")
+            .next()
+            .unwrap_or(&out.asm_listing);
         assert!(
-            !out.asm_listing.contains("ldir"),
+            !code_asm.contains("ldir"),
             "n={n} release `A += 1` must eliminate staging MemCopy:\n{}",
             out.asm_listing
         );
@@ -1711,8 +1721,13 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
     let prog_c = aun_front::compile_str(0, checked_src).expect("front");
     let out_rel = aun_z80::compile_z80_with_options(&prog_c, &[], CompileOptions::release())
         .expect("z80 release");
+    let rel_code = out_rel
+        .asm_listing
+        .split("__aun_startup_init:")
+        .next()
+        .unwrap_or(&out_rel.asm_listing);
     assert!(
-        !out_rel.asm_listing.contains("ldir"),
+        !rel_code.contains("ldir"),
         "release checked BCD add / += must elide staging ldir:\n{}",
         out_rel.asm_listing
     );

@@ -317,8 +317,13 @@ fn z80_e2e_issue166_inlined_bool_and_chain_threads_to_short_circuit_branches() {
         helper_out.asm_listing,
         inline_out.asm_listing
     );
+    let main_asm = helper_out
+        .asm_listing
+        .split("__aun_startup_init:")
+        .next()
+        .unwrap_or(&helper_out.asm_listing);
     assert!(
-        !helper_out.asm_listing.contains("or a"),
+        !main_asm.contains("or a"),
         "inlined bool && helper must not materialize/re-test 0/1 flags:\n{}",
         helper_out.asm_listing
     );

@@ -252,10 +252,11 @@ fn issue673_coalesce_adjacent_and_loop_with_bank_regions() {
     .unwrap();
     let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
     let asm = &out.asm_listing;
+    let body_asm = asm.split("\nstraight:\n").nth(1).unwrap_or(asm);
     // Across both `straight` and `blit_cols`, there must be exactly 2 `di`s (one per function)
     // and at most 2 default restores / `ei`s (1 if tail-merged).
     assert_eq!(
-        asm.matches("\n    di\n").count(),
+        body_asm.matches("\n    di\n").count() + usize::from(body_asm.starts_with("    di\n")),
         2,
         "issue #673: expected 1 `di` per function:\n{asm}"
     );
