@@ -500,7 +500,26 @@ impl Parser {
         let generics = self.parse_optional_generic_params()?;
         self.expect(&TokenKind::LBrace, "expected `{`")?;
         let mut fields = Vec::new();
+        let mut field_aligns = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let fattrs = self.parse_attrs();
+            let mut falign: Option<u16> = None;
+            for attr in fattrs {
+                if attr.name == "align" {
+                    match attr.args.first().and_then(|s| s.parse::<u16>().ok()) {
+                        Some(n) if n >= 1 && n.is_power_of_two() => falign = Some(n),
+                        _ => self.diagnostics.push(Diagnostic::error(
+                            "`#[align(N)]` on a struct field requires a power-of-two byte alignment",
+                            attr.span,
+                        )),
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("unsupported attribute `#[{}]` on struct field", attr.name),
+                        attr.span,
+                    ));
+                }
+            }
             let (fname, fspan) = self.expect_ident("expected field name")?;
             self.expect(&TokenKind::Colon, "expected `:` after field name")?;
             let fty = self.parse_type()?;
@@ -510,6 +529,7 @@ impl Parser {
                 None
             };
             fields.push((fname, fty, default, fspan));
+            field_aligns.push(falign);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -521,6 +541,7 @@ impl Parser {
             name,
             generics,
             fields,
+            field_aligns,
             span: Span::new(start.file_id, start.start, end.end),
         })
     }

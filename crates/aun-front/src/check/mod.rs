@@ -96,6 +96,7 @@ pub struct Checker {
     /// Evaluated constant default bytes for struct fields with explicit initializers.
     pub(super) struct_field_default_bytes: HashMap<(u32, String), Vec<u8>>,
     pub(super) bit_structs: HashMap<u32, Vec<BitFieldInfo>>,
+    pub(super) struct_aligns: HashMap<u32, u16>,
     pub(super) type_aliases: HashMap<String, (IrType, Option<IntRange>)>,
     pub(super) type_alias_elem_ranges: HashMap<String, IntRange>,
     pub(super) fn_param_ranges: HashMap<u32, Vec<Option<IntRange>>>,
@@ -409,6 +410,7 @@ impl Checker {
             struct_field_defaults: Vec::new(),
             struct_field_default_bytes: HashMap::new(),
             bit_structs: HashMap::new(),
+            struct_aligns: HashMap::new(),
             type_aliases: HashMap::new(),
             type_alias_elem_ranges: HashMap::new(),
             fn_param_ranges: HashMap::new(),

@@ -784,8 +784,14 @@ impl Checker {
                         self.bit_structs.insert(id, bit_fields);
                     } else {
                         let mut offset = 0u16;
+                        let mut max_align = s
+                            .attrs
+                            .iter()
+                            .filter(|a| a.name == "align")
+                            .filter_map(|a| a.args.first().and_then(|v| v.parse::<u16>().ok()))
+                            .fold(1u16, u16::max);
                         let mut fields = Vec::new();
-                        for (fname, fty, fdefault, fspan) in &s.fields {
+                        for (fi, (fname, fty, fdefault, fspan)) in s.fields.iter().enumerate() {
                             let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
                             if let Some(dexpr) = fdefault {
                                 self.struct_field_defaults.push((
@@ -804,9 +810,19 @@ impl Checker {
                                 self.struct_field_elem_ranges
                                     .insert((id, fname.clone()), er);
                             }
+                            let explicit_align =
+                                s.field_aligns.get(fi).copied().flatten().unwrap_or(1);
+                            let field_align = explicit_align.max(self.type_align(&ir_ty));
+                            if field_align > 1 {
+                                offset = offset.div_ceil(field_align) * field_align;
+                                max_align = max_align.max(field_align);
+                            }
                             let fsize = self.program.type_size(&ir_ty);
                             fields.push((fname.clone(), ir_ty, offset));
                             offset += fsize;
+                        }
+                        if max_align > 1 {
+                            self.struct_aligns.insert(id, max_align);
                         }
                         let def = &mut self.program.structs[id as usize];
                         def.fields = fields;
@@ -1277,6 +1293,7 @@ impl Checker {
                                     align = n;
                                 }
                             }
+                            align = align.max(self.type_align(&ty));
                             let owner_state = c
                                 .attrs
                                 .iter()
@@ -1355,6 +1372,7 @@ impl Checker {
                             space_attr = Some(sp.clone());
                         }
                     }
+                    align = align.max(self.type_align(&ty));
                     let effective_space = st.space.clone().or(space_attr);
                     if let Some(ref sname) = effective_space
                         && self.program.target.is_some()
@@ -1519,6 +1537,7 @@ impl Checker {
                                     space_attr = Some(sp.clone());
                                 }
                             }
+                            align = align.max(self.type_align(&ty));
                             let effective_space = st.space.clone().or(space_attr);
                             if let Some(ref sname) = effective_space
                                 && self.program.target.is_some()

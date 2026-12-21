@@ -192,3 +192,65 @@ fn z80_generic_containers_parallel_determinism_and_overhead_parity() {
         g_out.resident_bin.len()
     );
 }
+
+#[test]
+fn z80_field_level_align256_container_places_global_on_256b_page() {
+    let src = r#"
+        struct PageVec<T, const N: u8> {
+            #[align(256)]
+            buf: [T; N],
+            len: u8 in 0..=N,
+        }
+
+        impl<T, const N: u8> PageVec<T, N> {
+            pub fn push(&mut self, v: T) {
+                if self.len < N {
+                    self.buf[self.len] = v;
+                    self.len = (self.len +% 1u8) as! u8 in 0..=N;
+                }
+            }
+            #[inline(always)]
+            pub fn get(&self, i: u8) -> u8 {
+                self.buf[i]
+            }
+        }
+
+        static mut PAD: u8 = 1u8;
+        static mut PV: PageVec<u8, 16>;
+
+        pub fn lookup(i: u8) -> u8 {
+            PV.get(i)
+        }
+
+        pub fn main() -> u8 {
+            PAD = 3u8;
+            PV.push(11u8);
+            PV.push(22u8);
+            lookup(1u8) +% PAD
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front align256 container");
+    let out = compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 compile");
+    let pv_addr = out
+        .symbols
+        .get("PV")
+        .copied()
+        .expect("PV symbol in Z80 output");
+    assert_eq!(
+        pv_addr & 0xFF,
+        0,
+        "PV must be placed on a 256-byte page boundary, got 0x{pv_addr:04X}"
+    );
+    // Zero-multiply page-aligned byte indexing: `lookup` uses `ld h, <page>` + `ld l, a` (no `add hl, de`).
+    let lookup_start = out.asm_listing.find("lookup:").expect("lookup label");
+    let lookup_asm = &out.asm_listing[lookup_start..];
+    let lookup_end = lookup_asm[1..]
+        .find("\nmain:")
+        .map(|o| o + 1)
+        .unwrap_or(lookup_asm.len());
+    let lookup_body = &lookup_asm[..lookup_end];
+    assert!(
+        !lookup_body.contains("add hl,"),
+        "256B-aligned PageVec::get should index without 16-bit add:\n{lookup_body}"
+    );
+}

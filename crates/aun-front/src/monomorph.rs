@@ -477,6 +477,7 @@ impl Monomorphizer {
             name: mangled.clone(),
             generics: Vec::new(),
             fields: template.fields,
+            field_aligns: template.field_aligns,
             span: template.span,
         };
         for (_, fty, default, fspan) in &mut concrete_struct.fields {

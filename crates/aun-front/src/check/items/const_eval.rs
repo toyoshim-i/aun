@@ -648,6 +648,14 @@ impl Checker {
         }
         true
     }
+
+    pub(in crate::check) fn type_align(&self, ty: &IrType) -> u16 {
+        match ty {
+            IrType::Struct(sid) => self.struct_aligns.get(sid).copied().unwrap_or(1),
+            IrType::Array { elem, .. } => self.type_align(elem),
+            _ => 1,
+        }
+    }
 }
 
 fn encode_int_le(val: i64, it: IntType) -> Vec<u8> {

@@ -1183,3 +1183,36 @@ fn step4_bundled_containers_and_iterable_rejections() {
             .any(|e| e.message.contains("dense, zero-based"))
     );
 }
+
+#[test]
+fn step5_field_level_align_pads_offset_and_propagates_to_globals() {
+    let src = r#"
+        struct AlignedBuf<T, const N: u8> {
+            len: u8,
+            #[align(256)]
+            buf: [T; N],
+        }
+
+        static mut BUF: AlignedBuf<u8, 16>;
+
+        pub fn main() -> u8 {
+            BUF.buf[0] = 7u8;
+            BUF.len = 1u8;
+            BUF.buf[0]
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("field-level #[align(256)] should compile");
+    let g = prog
+        .globals
+        .iter()
+        .find(|g| g.name == "BUF")
+        .expect("BUF global");
+    assert_eq!(g.align, 256, "BUF global should inherit align(256)");
+    let aun_ir::IrType::Struct(sid) = g.ty else {
+        panic!("expected Struct type for BUF");
+    };
+    let sdef = &prog.structs[sid as usize];
+    assert_eq!(sdef.fields[0].2, 0, "len at offset 0");
+    assert_eq!(sdef.fields[1].2, 256, "buf padded to offset 256");
+    assert_eq!(sdef.size, 272, "total struct size 256 + 16 = 272");
+}

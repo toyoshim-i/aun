@@ -255,6 +255,7 @@ pub struct StructDecl {
     pub name: String,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<(String, TypeExpr, Option<Expr>, Span)>,
+    pub field_aligns: Vec<Option<u16>>,
     pub span: Span,
 }
 
