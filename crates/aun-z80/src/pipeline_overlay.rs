@@ -1403,57 +1403,99 @@ pub(crate) fn resolve_resident_overlay_targets_for_stack(
     }
 }
 
-/// #842: Scopes labels that are defined in multiple mutually exclusive overlay blobs (such as
-/// runtime helpers `__aun_udiv8`/`__aun_urem8`/`__aun_udiv16`/`__aun_urem16` emitted into
+/// #842 / #846: Scopes labels that are defined in multiple mutually exclusive overlay blobs (such
+/// as runtime helpers `__aun_udiv8`/`__aun_urem8`/`__aun_udiv16`/`__aun_urem16` emitted into
 /// sibling `#[swap_boundary]` overlays when Resident does not use them) to their owning blob
-/// during whole-program stack analysis so they never collide with `"is defined more than once"`.
+/// during whole-program stack analysis so they never collide with `"is defined more than once"`,
+/// and rewrites references in descendant/co-resident overlay blobs to their nearest ancestor
+/// blob's `{label}__ovl_{ancestor_bi}`.
 fn scope_duplicate_overlay_labels_for_stack(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
     resident_lir: &[lir::LirItem],
     blob_lir: &mut HashMap<usize, Vec<lir::LirItem>>,
 ) {
     let mut label_counts: HashMap<String, usize> = HashMap::new();
+    let mut resident_defs: HashSet<String> = HashSet::new();
     for item in resident_lir {
         if let lir::LirItem::Label(lbl) = item {
             *label_counts.entry(lbl.clone()).or_default() += 1;
+            resident_defs.insert(lbl.clone());
         }
     }
-    for items in blob_lir.values() {
+    let mut blob_defs: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (&bi, items) in blob_lir.iter() {
+        let mut defs = HashSet::new();
         for item in items {
             if let lir::LirItem::Label(lbl) = item {
                 *label_counts.entry(lbl.clone()).or_default() += 1;
+                defs.insert(lbl.clone());
             }
         }
+        blob_defs.insert(bi, defs);
     }
     for (&bi, items) in blob_lir.iter_mut() {
-        let local_dups: HashSet<String> = items
-            .iter()
-            .filter_map(|item| match item {
-                lir::LirItem::Label(lbl) if label_counts.get(lbl).copied().unwrap_or(0) > 1 => {
-                    Some(lbl.clone())
-                }
-                _ => None,
-            })
+        let local_defs = blob_defs.get(&bi);
+        let local_dups: HashSet<String> = local_defs
+            .into_iter()
+            .flat_map(|defs| defs.iter())
+            .filter(|lbl| label_counts.get(*lbl).copied().unwrap_or(0) > 1)
+            .cloned()
             .collect();
-        if local_dups.is_empty() {
+        let mut ref_rename: HashMap<String, String> = HashMap::new();
+        for lbl in &local_dups {
+            ref_rename.insert(lbl.clone(), format!("{lbl}__ovl_{bi}"));
+        }
+        // #846: Descendant (and co-resident) overlays inherit runtime helpers from their nearest
+        // ancestor blob; rewrite their references to that ancestor's scoped label.
+        if let Some(blob) = plan.blobs.get(bi)
+            && let Some(mdef) = program.machines.get(blob.machine_id as usize)
+        {
+            for anc_sid in mdef.ancestors(blob.state_id).into_iter().rev() {
+                for &abi in plan.blobs_for_state(blob.machine_id, anc_sid) {
+                    if abi == bi {
+                        continue;
+                    }
+                    let Some(adefs) = blob_defs.get(&abi) else {
+                        continue;
+                    };
+                    for lbl in adefs {
+                        if label_counts.get(lbl).copied().unwrap_or(0) > 1
+                            && !resident_defs.contains(lbl)
+                            && !local_defs.is_some_and(|d| d.contains(lbl))
+                        {
+                            ref_rename
+                                .entry(lbl.clone())
+                                .or_insert_with(|| format!("{lbl}__ovl_{abi}"));
+                        }
+                    }
+                }
+            }
+        }
+        if local_dups.is_empty() && ref_rename.is_empty() {
             continue;
         }
-        let rename = |s: &mut String| {
-            if local_dups.contains(s.as_str()) {
-                *s = format!("{s}__ovl_{bi}");
+        let rename_ref = |s: &mut String| {
+            if let Some(mapped) = ref_rename.get(s.as_str()) {
+                *s = mapped.clone();
             }
         };
         for item in items.iter_mut() {
             match item {
-                lir::LirItem::Label(lbl) => rename(lbl),
+                lir::LirItem::Label(lbl) => {
+                    if local_dups.contains(lbl.as_str()) {
+                        *lbl = format!("{lbl}__ovl_{bi}");
+                    }
+                }
                 lir::LirItem::Inst(inst) => match inst {
                     lir::LirInst::Call { target, .. }
                     | lir::LirInst::Jp { target, .. }
                     | lir::LirInst::Jr { target, .. }
-                    | lir::LirInst::Djnz(target) => rename(target),
+                    | lir::LirInst::Djnz(target) => rename_ref(target),
                     lir::LirInst::Ld16Imm {
                         val: lir::SymExpr::Sym(s) | lir::SymExpr::SymOffset(s, _),
                         ..
-                    } => rename(s),
+                    } => rename_ref(s),
                     _ => {}
                 },
                 _ => {}
@@ -1474,7 +1516,7 @@ pub(crate) fn analyze_program_stack(
     layout_warnings: &mut Vec<String>,
 ) -> crate::stack_depth::StackAnalysis {
     resolve_resident_overlay_targets_for_stack(program, overlays, &mut resident_lir);
-    scope_duplicate_overlay_labels_for_stack(&resident_lir, &mut blob_lir);
+    scope_duplicate_overlay_labels_for_stack(program, plan, &resident_lir, &mut blob_lir);
     let mut final_items = resident_lir;
     let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
     blob_ids.sort_unstable();

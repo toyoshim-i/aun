@@ -1224,7 +1224,13 @@ impl<'a> StackDepths<'a> {
                         note_unknown(format!("`{entry}` contains unparsed `{text}`"));
                         break;
                     }
-                    // Preserve the existing conservative fallthrough at HALT.
+                    ControlFlow::Halt
+                        if (i > 0
+                            && matches!(items.get(i - 1), Some(LirItem::Inst(LirInst::Di))))
+                            || entry.starts_with("__aun_panic") =>
+                    {
+                        break;
+                    }
                     ControlFlow::Next | ControlFlow::Halt => {}
                 }
                 i += 1;

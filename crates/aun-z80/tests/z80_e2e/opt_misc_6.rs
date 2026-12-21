@@ -742,3 +742,78 @@ pub fn main() -> u8 {
         play_blob.asm_listing
     );
 }
+
+#[test]
+fn issue846_child_overlay_inherits_scoped_runtime_helper_and_overlay_panic_stack() {
+    let src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Front {
+        #[swap_boundary]
+        state Oped;
+        initial Oped;
+    }
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state Stage1;
+        initial Stage1;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Front;
+        Boot -> Play;
+    }
+
+    on Boot {
+        fn tick(&mut self, a: u16, b: u16) -> u16 { a +% b }
+    }
+    on Front::Oped {
+        fn tick(&mut self, a: u16, b: u16) -> u16 {
+            assert!(b != 0u16);
+            a / b
+        }
+    }
+    on Play {
+        fn tick(&mut self, a: u16, b: u16) -> u16 {
+            let q: u16 = a / b;
+            match G_GAME {
+                Play::Stage1(s) => s.stage_div(q, b),
+                _ => q,
+            }
+        }
+    }
+    on Play::Stage1 {
+        fn stage_div(&mut self, a: u16, b: u16) -> u16 {
+            // Inherits `__aun_udiv16` from ancestor `Play`, which also duplicates with `Front::Oped`.
+            a / b
+        }
+    }
+}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u16 {
+    G_GAME.goto(Front);
+    let x: u16 = G_GAME.tick(100u16, 7u16);
+    G_GAME.goto(Play);
+    let y: u16 = G_GAME.tick(200u16, 3u16);
+    x +% y
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #846");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        check_asserts: true,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #846");
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "issue #846: child overlay calling ancestor's scoped __aun_udiv16 and overlay __aun_panic must resolve stack cleanly; unknowns: {:?}",
+        out.stack_analysis
+    );
+}
