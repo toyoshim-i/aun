@@ -1583,21 +1583,22 @@ impl Checker {
             return;
         }
         let n = self.program.functions.len();
+        let addr_taken = aun_ir::call_graph::AddrTakenTargets::collect(&self.program);
         let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut has_non_isr_caller = vec![false; n];
         let mut has_isr_caller = vec![false; n];
-        let mut is_machine_or_addr_taken = vec![false; n];
+        let mut is_machine_or_non_isr_addr_taken = vec![false; n];
 
         for m in &self.program.machines {
             for st in &m.states {
                 if let Some(fid) = st.on_enter {
-                    is_machine_or_addr_taken[fid as usize] = true;
+                    is_machine_or_non_isr_addr_taken[fid as usize] = true;
                 }
                 if let Some(fid) = st.on_exit {
-                    is_machine_or_addr_taken[fid as usize] = true;
+                    is_machine_or_non_isr_addr_taken[fid as usize] = true;
                 }
                 for &fid in st.methods.values() {
-                    is_machine_or_addr_taken[fid as usize] = true;
+                    is_machine_or_non_isr_addr_taken[fid as usize] = true;
                 }
             }
         }
@@ -1615,11 +1616,25 @@ impl Checker {
                                 has_non_isr_caller[c] = true;
                             }
                         }
+                        IrInst::CallIndirect { sig, .. } => {
+                            addr_taken.for_indirect_call(&self.program, *sig, |c| {
+                                if c < n {
+                                    callees[i].push(c);
+                                    if caller_is_isr {
+                                        has_isr_caller[c] = true;
+                                    } else {
+                                        has_non_isr_caller[c] = true;
+                                    }
+                                }
+                            });
+                        }
                         IrInst::AddrFn {
                             target: IrFnTarget::Fn(cid),
                             ..
                         } if (*cid as usize) < n => {
-                            is_machine_or_addr_taken[*cid as usize] = true;
+                            if !caller_is_isr {
+                                is_machine_or_non_isr_addr_taken[*cid as usize] = true;
+                            }
                         }
                         IrInst::StateTransition { machine_id, .. } => {
                             let m = &self.program.machines[*machine_id as usize];
@@ -1691,7 +1706,7 @@ impl Checker {
             if f.is_pub
                 || f.is_test
                 || f.name == "main"
-                || is_machine_or_addr_taken[i]
+                || is_machine_or_non_isr_addr_taken[i]
                 || has_non_isr_caller[i]
                 || !has_isr_caller[i]
             {

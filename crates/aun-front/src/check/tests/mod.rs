@@ -1635,6 +1635,18 @@ fn critical_owned_by_and_spsc_queue_checks() {
                 "#,
             "SPSC safety violation",
         ),
+        // Multi-producer via indirect call (`extern "asm" fn`) from ISR + direct push in main
+        (
+            r#"
+                type F = extern "asm" fn() clobbers(AF, BC, DE, HL);
+                static mut Q: Queue<u8, 4>;
+                fn send() { let _ = Q.push(1u8); }
+                #[interrupt(Vrtc)]
+                fn isr() { let cb: F = send; cb(); }
+                fn main() { let _ = Q.push(2u8); }
+                "#,
+            "SPSC safety violation",
+        ),
     ] {
         let f = Parser::parse_str(0, bad_src).expect("negative test should parse");
         let errs = Checker::check_and_lower(&f).unwrap_err();
@@ -1643,6 +1655,18 @@ fn critical_owned_by_and_spsc_queue_checks() {
             "expected `{expected_err}` for:\n{bad_src}\ngot: {errs:?}"
         );
     }
+
+    // Positive control: single producer via indirect call solely inside ISR, consumer in main
+    let ok_indirect = r#"
+        type F = extern "asm" fn() clobbers(AF, BC, DE, HL);
+        static mut Q: Queue<u8, 4>;
+        fn send() { let _ = Q.push(1u8); }
+        #[interrupt(Vrtc)]
+        fn isr() { let cb: F = send; cb(); }
+        fn main() { let mut x: u8 = 0u8; let _ = Q.pop(&mut x); }
+    "#;
+    let ok_f = Parser::parse_str(0, ok_indirect).expect("positive indirect SPSC should parse");
+    Checker::check_and_lower(&ok_f).expect("single-producer indirect ISR push should pass SPSC");
 }
 
 #[test]
