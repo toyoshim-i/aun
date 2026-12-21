@@ -138,6 +138,9 @@ pub struct Checker {
     /// Hidden 1-byte active-bank ID globals for bank groups used with polymorphic
     /// `#[requires(bank(A | B | ...))]` functions: `group_name -> (global_id, bank_names)` (#826).
     pub(super) dyn_bank_globals: HashMap<String, (u32, Vec<String>)>,
+    /// Synthesized outlined dynamic bank-switch helper `__aun_bank_switch_<group>(id: u8)` per
+    /// `bank_group`: `group_name -> (fn_id, group_bank_names)` (#833).
+    pub(super) dyn_bank_switch_fns: HashMap<String, (u32, Vec<String>)>,
 }
 
 impl Checker {
@@ -230,6 +233,145 @@ impl Checker {
         }
     }
 
+    /// Lazily synthesizes a single `#[inline(never)]` helper `__aun_bank_switch_<group>(id: u8)`
+    /// that switches `group` to the bank at group-local index `id` (and updates
+    /// `__aun_dyn_bank_<group>` when present) so dynamic bank call sites emit a compact call
+    /// instead of repeating the switch dispatch inline (#833).
+    pub(super) fn ensure_dyn_bank_switch_fn(&mut self, group: &str) -> Option<(u32, Vec<String>)> {
+        if let Some(existing) = self.dyn_bank_switch_fns.get(group) {
+            return Some(existing.clone());
+        }
+        let target = self.program.target.clone()?;
+        let bg = target.bank_groups.iter().find(|b| b.name == group)?;
+        let bank_names: Vec<String> = bg.banks.iter().map(|b| b.name.clone()).collect();
+        let switchable: Vec<(usize, String)> = bank_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                bg.switches
+                    .iter()
+                    .any(|(combo, _)| combo.len() == 1 && combo[0] == **name)
+            })
+            .map(|(i, n)| (i, n.clone()))
+            .collect();
+        if switchable.is_empty() {
+            return None;
+        }
+        let fid = self.program.functions.len() as u32;
+        let mut func = IrFunction {
+            id: fid,
+            name: format!("__aun_bank_switch_{group}"),
+            is_pub: false,
+            inline_hint: InlineHint::Never,
+            is_hot: false,
+            branch_hints: Default::default(),
+            unroll_hints: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "id".to_string(),
+                ty: IrType::Int(IntType::U8),
+                mutable: false,
+            }],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock::default()],
+            next_val: 0,
+        };
+        let alloc_val = |f: &mut IrFunction| -> ValueId {
+            let v = f.next_val;
+            f.next_val += 1;
+            v
+        };
+        let new_bb = |f: &mut IrFunction| -> BlockId {
+            let id = f.blocks.len() as BlockId;
+            f.blocks.push(BasicBlock {
+                id,
+                insts: Vec::new(),
+                term: Terminator::Unreachable,
+            });
+            id
+        };
+        let id_val = alloc_val(&mut func);
+        func.blocks[0].insts.push(IrInst::LoadLocal {
+            dst: id_val,
+            slot: 0,
+            ty: IrType::Int(IntType::U8),
+        });
+        if let Some(&(gid, _)) = self.dyn_bank_globals.get(group) {
+            let g_addr = alloc_val(&mut func);
+            func.blocks[0].insts.push(IrInst::AddrGlobal {
+                dst: g_addr,
+                global: gid,
+            });
+            func.blocks[0].insts.push(IrInst::StorePtr {
+                addr: g_addr,
+                val: id_val,
+                ty: IrType::Int(IntType::U8),
+                volatile: false,
+            });
+        }
+        let mut cur_bb: BlockId = 0;
+        for (idx, (pos, bname)) in switchable.iter().enumerate() {
+            let is_last = idx + 1 == switchable.len();
+            if is_last {
+                func.blocks[cur_bb as usize].insts.push(IrInst::BankEnter {
+                    group: group.to_string(),
+                    banks: vec![bname.clone()],
+                    needs_di: false,
+                });
+                func.blocks[cur_bb as usize].term = Terminator::Return(None);
+            } else {
+                let c_v = alloc_val(&mut func);
+                let cond = alloc_val(&mut func);
+                let arm_bb = new_bb(&mut func);
+                let next_bb = new_bb(&mut func);
+                func.blocks[cur_bb as usize].insts.push(IrInst::ConstInt {
+                    dst: c_v,
+                    ty: IrType::Int(IntType::U8),
+                    val: *pos as i64,
+                });
+                func.blocks[cur_bb as usize].insts.push(IrInst::BinOp {
+                    dst: cond,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Checked,
+                    ty: IrType::Int(IntType::U8),
+                    lhs: id_val,
+                    rhs: c_v,
+                    site_id: 0,
+                });
+                func.blocks[cur_bb as usize].term = Terminator::Branch {
+                    cond,
+                    then_bb: arm_bb,
+                    else_bb: next_bb,
+                };
+                func.blocks[arm_bb as usize].insts.push(IrInst::BankEnter {
+                    group: group.to_string(),
+                    banks: vec![bname.clone()],
+                    needs_di: false,
+                });
+                func.blocks[arm_bb as usize].term = Terminator::Return(None);
+                cur_bb = next_bb;
+            }
+        }
+        self.program.functions.push(func);
+        self.dyn_bank_switch_fns
+            .insert(group.to_string(), (fid, bank_names.clone()));
+        Some((fid, bank_names))
+    }
+
     fn record_stack_check(&mut self, sig: FnSig, id: u32) {
         let Some(bytes) = self.program.fn_ptr_sigs[id as usize].stack_bytes else {
             return;
@@ -291,6 +433,7 @@ impl Checker {
             udiv_u64_u32_fn: None,
             sdiv_i64_i32_fn: None,
             dyn_bank_globals: HashMap::new(),
+            dyn_bank_switch_fns: HashMap::new(),
         };
         checker.collect_items(file);
         checker.prepare_dynamic_bank_globals();
@@ -793,6 +936,59 @@ impl<'a> FnLowerer<'a> {
     ) {
         if alts.is_empty() {
             return;
+        }
+        // #833: Prefer calling the shared outlined `__aun_bank_switch_<group>(id: u8)` helper
+        // whenever `idx_val` is already a group-local bank ID or `alts` maps contiguously to
+        // group-local bank IDs (e.g. `[VramB, VramR, VramG]` -> `1, 2, 3`).
+        if let Some((switch_fid, group_bank_names)) = self.checker.ensure_dyn_bank_switch_fn(group)
+        {
+            let call_arg = if idx_is_group_id {
+                Some(idx_val)
+            } else {
+                let positions: Option<Vec<usize>> = alts
+                    .iter()
+                    .map(|a| group_bank_names.iter().position(|b| b == a))
+                    .collect();
+                if let Some(pos) = positions
+                    && !pos.is_empty()
+                    && pos.iter().enumerate().all(|(k, &p)| p == pos[0] + k)
+                {
+                    if pos[0] == 0 {
+                        Some(idx_val)
+                    } else {
+                        let off = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: off,
+                            ty: IrType::Int(IntType::U8),
+                            val: pos[0] as i64,
+                        });
+                        let gid_v = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: gid_v,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: idx_val,
+                            rhs: off,
+                            site_id: 0,
+                        });
+                        Some(gid_v)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(arg) = call_arg {
+                self.emit(IrInst::Call {
+                    dst: None,
+                    func: switch_fid,
+                    args: vec![arg],
+                });
+                if restore_ei {
+                    self.emit(IrInst::CriticalExit);
+                }
+                return;
+            }
         }
         let group_bank_names: Vec<String> = self
             .checker

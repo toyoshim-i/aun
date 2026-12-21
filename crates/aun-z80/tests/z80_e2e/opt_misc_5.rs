@@ -1511,16 +1511,52 @@ pub fn main() -> u8 {
         !draw_asm.contains("\n    ei"),
         "nested with bank(HighMainRam) inside di polymorphic fn must not emit ei:\n{draw_asm}"
     );
-    // 3. `draw_one_plane` switches to HighMainRam (port 0x5F) and restores VramB/R/G (0x5C/0x5D/0x5E).
+    // 3. `draw_one_plane` switches to HighMainRam (port 0x5F) and restores VramB/R/G via the
+    //    shared outlined `__aun_bank_switch_High64K` helper (#826/#833).
     assert!(
         draw_asm.contains("out (0x5F), a") || draw_asm.contains("out (95), a"),
         "expected HighMainRam switch in draw_one_plane:\n{draw_asm}"
     );
     assert!(
-        (draw_asm.contains("out (0x5C), a") || draw_asm.contains("out (92), a"))
-            && (draw_asm.contains("out (0x5D), a") || draw_asm.contains("out (93), a"))
-            && (draw_asm.contains("out (0x5E), a") || draw_asm.contains("out (94), a")),
-        "expected dynamic restore of VramB/VramR/VramG in draw_one_plane:\n{draw_asm}"
+        draw_asm.contains("call __aun_bank_switch_High64K"),
+        "expected outlined __aun_bank_switch_High64K call in draw_one_plane:\n{draw_asm}"
+    );
+    let sw_asm = out
+        .asm_listing
+        .split("\n__aun_bank_switch_High64K:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing __aun_bank_switch_High64K:\n{}", out.asm_listing))
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        (sw_asm.contains("out (0x5C), a") || sw_asm.contains("out (92), a"))
+            && (sw_asm.contains("out (0x5D), a") || sw_asm.contains("out (93), a"))
+            && (sw_asm.contains("out (0x5E), a") || sw_asm.contains("out (94), a")),
+        "expected VramB/VramR/VramG switch arms in __aun_bank_switch_High64K:\n{sw_asm}"
+    );
+    // 4. #833: `main` hoists `di` before the `for plane in [...]` loop and restores HighMainRam + `ei` once after.
+    let main_asm = out
+        .asm_listing
+        .split("\nmain:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert_eq!(
+        main_asm.lines().filter(|l| l.trim() == "di").count(),
+        1,
+        "issue #833: expected single hoisted di in main:\n{main_asm}"
+    );
+    assert_eq!(
+        main_asm.lines().filter(|l| l.trim() == "ei").count(),
+        1,
+        "issue #833: expected single hoisted ei in main:\n{main_asm}"
+    );
+    assert!(
+        main_asm.contains("call __aun_bank_switch_High64K"),
+        "issue #833: expected outlined dynamic switch call in main:\n{main_asm}"
     );
 }
 
