@@ -409,174 +409,197 @@ pub fn main() -> u8 {
 }
 
 #[test]
-fn issue843_overlay_clone_keeps_shared_cold_helper_and_ram_out_of_resident_and_sibling_leaves() {
-    let make_src = |attr: &str| {
-        format!(
-            r#"
+fn issue848_default_minimal_cover_cloning_and_retire_overlay_clone() {
+    let src = r#"
 #[dispatch(patchable)]
-machine Game {{
+machine Game {
     state Boot;
     #[swap_boundary]
-    state Front {{
+    state Front {
+        #[swap_boundary]
+        state Oped;
         #[swap_boundary]
         state AnimTest;
-        initial AnimTest;
-    }}
+        initial Oped;
+    }
     #[swap_boundary]
-    state Play {{
+    state Play {
         #[swap_boundary]
         state System;
         #[swap_boundary]
         state Stage5B;
         initial System;
-    }}
+    }
     initial Boot;
-    transitions {{
+    transitions {
         Boot -> Front;
         Boot -> Play;
+        Front::Oped -> Front::AnimTest;
         Play::System -> Play::Stage5B;
-    }}
+    }
 
-    on Boot {{
-        fn tick(&mut self) -> u8 {{ 0u8 }}
-    }}
-    on Front::AnimTest {{
-        fn tick(&mut self) -> u8 {{ r2p_load(11u8) }}
-    }}
-    on Play::System {{
-        fn tick(&mut self) -> u8 {{ r2p_load(22u8) }}
-    }}
-    on Play::Stage5B {{
-        fn tick(&mut self) -> u8 {{
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Front::Oped {
+        fn tick(&mut self) -> u8 { gvram_put_row(5u8) }
+    }
+    on Front::AnimTest {
+        fn tick(&mut self) -> u8 { r2p_load(11u8) }
+    }
+    on Play {
+        fn tick(&mut self) -> u8 {
+            let base: u8 = play_shared(3u8);
+            let sub: u8 = match G_GAME {
+                Play::System(s) => s.sys_run(),
+                Play::Stage5B(s) => s.stage_run(),
+                _ => 0u8,
+            };
+            base +% sub
+        }
+    }
+    on Play::System {
+        fn sys_run(&mut self) -> u8 {
+            r2p_load(22u8) +% play_shared(4u8) +% explicit_play_helper(1u8)
+        }
+    }
+    on Play::Stage5B {
+        fn stage_run(&mut self) -> u8 {
             let mut stage_buf: [u8; 64] = [0u8; 64];
             let mut i: u8 = 0u8;
-            while i < 64u8 {{
+            while i < 64u8 {
                 stage_buf[i] = i +% 7u8;
                 i = i +% 1u8;
-            }}
-            stage_buf[63u8]
-        }}
-    }}
-}}
+            }
+            stage_buf[63u8] +% explicit_play_helper(2u8)
+        }
+    }
+}
 
 static mut G_GAME: Game;
 
+// Declared BEFORE `r2p_load` (lower fn_id) to test fixed-point / caller-before-callee order (#847/#848).
 #[inline(never)]
-fn r2p_decode_row(seed: u8) -> u8 {{
+fn gvram_put_row(v: u8) -> u8 {
+    (v +% 9u8) ^ 0x5Au8
+}
+
+#[inline(never)]
+fn r2p_decode_row(seed: u8) -> u8 {
     let mut row: [u8; 64] = [0u8; 64];
     let mut i: u8 = 0u8;
     let mut acc: u8 = seed;
-    while i < 64u8 {{
+    while i < 64u8 {
         acc = acc +% i +% 3u8;
         row[i] = acc;
         i = i +% 1u8;
-    }}
-    row[63u8] ^ row[0u8]
-}}
+    }
+    gvram_put_row(row[63u8] ^ row[0u8])
+}
 
-{attr}
 #[inline(never)]
-fn r2p_load(seed: u8) -> u8 {{
+fn r2p_load(seed: u8) -> u8 {
     let a: u8 = r2p_decode_row(seed);
     let b: u8 = r2p_decode_row(seed +% 1u8);
     a +% b
-}}
+}
 
-pub fn main() -> u8 {{
+// Called from both `Play` and `Play::System` (`Play ∈ S`): must NOT be cloned, single copy in `Play`.
+#[inline(never)]
+fn play_shared(x: u8) -> u8 {
+    x +% 17u8
+}
+
+// Explicitly pinned to `Play` via `#[overlay(Game::Play)]`: must NOT be cloned.
+#[overlay(Game::Play)]
+#[inline(never)]
+fn explicit_play_helper(x: u8) -> u8 {
+    x +% 31u8
+}
+
+pub fn main() -> u8 {
     G_GAME.goto(Front);
-    let x: u8 = G_GAME.tick();
+    let a: u8 = G_GAME.tick();
+    G_GAME.goto(Front::AnimTest);
+    let b: u8 = G_GAME.tick();
     G_GAME.goto(Play);
-    let y: u8 = G_GAME.tick();
+    let c: u8 = G_GAME.tick();
     G_GAME.goto(Play::Stage5B);
-    let z: u8 = G_GAME.tick();
-    x +% y +% z
-}}
-"#
-        )
-    };
+    let d: u8 = G_GAME.tick();
+    a +% b +% c +% d
+}
+"#;
 
     let opts = CompileOptions {
         code_origin: 0x0100,
         ram_base: 0x8000,
         ..CompileOptions::release()
     };
-
-    let prog_shared = aun_front::compile_str(0, &make_src("")).expect("front #843 shared");
-    let res_shared = aun_z80::compile_z80_with_options(&prog_shared, &[], opts.clone())
-        .expect("compile #843 shared");
-
-    let prog_cloned =
-        aun_front::compile_str(0, &make_src("#[overlay(clone)]")).expect("front #843 cloned");
-    let res_cloned = aun_z80::compile_z80_with_options(&prog_cloned, &[], opts.clone())
-        .expect("compile #843 cloned");
+    let prog = aun_front::compile_str(0, src).expect("front #848");
+    let res = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #848");
 
     assert!(
-        res_cloned.max_stack_bytes.is_some(),
-        "issue #843: cloned overlay helpers must preserve static stack analysis"
+        res.max_stack_bytes.is_some(),
+        "issue #848: default minimal-cover cloning must preserve static stack analysis"
     );
-    assert!(
-        !res_cloned.asm_listing.contains("r2p_load")
-            && !res_cloned.asm_listing.contains("r2p_decode_row"),
-        "issue #843: #[overlay(clone)] helper and its private callee must not be promoted to Resident:\n{}",
-        res_cloned.asm_listing
-    );
-    assert!(
-        res_cloned.resident_bin.len() < res_shared.resident_bin.len(),
-        "issue #843: Resident code size must shrink when helper is cloned into leaf overlays ({} vs {})",
-        res_cloned.resident_bin.len(),
-        res_shared.resident_bin.len()
-    );
-    assert!(
-        res_cloned.ram_bytes + 64 <= res_shared.ram_bytes,
-        "issue #843: peak Uchiguri RAM must shrink by at least 64 bytes when cloned helper overlaps Stage5B ({} vs {})",
-        res_cloned.ram_bytes,
-        res_shared.ram_bytes
-    );
+    for forbidden in [
+        "r2p_load",
+        "r2p_decode_row",
+        "gvram_put_row",
+        "play_shared",
+        "explicit_play_helper",
+    ] {
+        assert!(
+            !res.asm_listing.contains(forbidden),
+            "issue #848: `{forbidden}` must not be hoisted into Resident:\n{}",
+            res.asm_listing
+        );
+    }
 
-    // Verify clones landed only in the two calling leaf overlays (`AnimTest` and `System`),
-    // not in sibling `Stage5B`.
-    let mut anim_has_clone = false;
-    let mut sys_has_clone = false;
-    for blob in &res_cloned.overlays {
-        if blob.state_name.contains("AnimTest") {
-            anim_has_clone = blob.asm_listing.contains("r2p_load__ovlclone_")
-                && blob.asm_listing.contains("r2p_decode_row__ovlclone_");
+    let mut oped_ok = false;
+    let mut anim_ok = false;
+    let mut play_ok = false;
+    let mut sys_ok = false;
+    let mut stage5b_ok = false;
+    for blob in &res.overlays {
+        if blob.state_name.contains("Oped") {
+            oped_ok = blob.asm_listing.contains("gvram_put_row__ovlclone_")
+                && !blob.asm_listing.contains("r2p_load");
+        } else if blob.state_name.contains("AnimTest") {
+            anim_ok = blob.asm_listing.contains("r2p_load__ovlclone_")
+                && blob.asm_listing.contains("r2p_decode_row__ovlclone_")
+                && blob.asm_listing.contains("gvram_put_row__ovlclone_");
+        } else if blob.state_name == "Play" {
+            play_ok = blob.asm_listing.contains("play_shared:")
+                && !blob.asm_listing.contains("play_shared__ovlclone_")
+                && blob.asm_listing.contains("explicit_play_helper:")
+                && !blob.asm_listing.contains("explicit_play_helper__ovlclone_")
+                && !blob.asm_listing.contains("r2p_load");
         } else if blob.state_name.contains("System") {
-            sys_has_clone = blob.asm_listing.contains("r2p_load__ovlclone_")
-                && blob.asm_listing.contains("r2p_decode_row__ovlclone_");
+            sys_ok = blob.asm_listing.contains("r2p_load__ovlclone_")
+                && blob.asm_listing.contains("r2p_decode_row__ovlclone_")
+                && blob.asm_listing.contains("gvram_put_row__ovlclone_")
+                && !blob.asm_listing.contains("play_shared__ovlclone_");
         } else if blob.state_name.contains("Stage5B") {
-            assert!(
-                !blob.asm_listing.contains("r2p_load")
-                    && !blob.asm_listing.contains("r2p_decode_row"),
-                "issue #843: non-calling sibling overlay Stage5B must not receive cloned helper:\n{}",
-                blob.asm_listing
-            );
+            stage5b_ok = !blob.asm_listing.contains("r2p_load")
+                && !blob.asm_listing.contains("r2p_decode_row")
+                && !blob.asm_listing.contains("gvram_put_row")
+                && !blob.asm_listing.contains("explicit_play_helper__ovlclone_");
         }
     }
     assert!(
-        anim_has_clone && sys_has_clone,
-        "issue #843: both calling leaf overlays (AnimTest={anim_has_clone}, System={sys_has_clone}) must receive cloned helpers"
+        oped_ok && anim_ok && play_ok && sys_ok && stage5b_ok,
+        "issue #848: unexpected overlay placement (oped={oped_ok}, anim={anim_ok}, play={play_ok}, sys={sys_ok}, stage5b={stage5b_ok})"
     );
 
-    // Alias attribute `#[overlay_clone]` must behave identically.
-    let prog_alias =
-        aun_front::compile_str(0, &make_src("#[overlay_clone]")).expect("front #843 alias");
-    let res_alias =
-        aun_z80::compile_z80_with_options(&prog_alias, &[], opts).expect("compile #843 alias");
+    // Retired `#[overlay(clone)]` and `#[overlay_clone]` must now be rejected.
     assert!(
-        !res_alias.asm_listing.contains("r2p_load")
-            && !res_alias.asm_listing.contains("r2p_decode_row"),
-        "issue #843: #[overlay_clone] alias must keep helper out of Resident"
+        aun_front::compile_str(0, "#[overlay(clone)]\nfn f() -> u8 { 1u8 }").is_err(),
+        "issue #848: retired #[overlay(clone)] must be rejected"
     );
-
-    // `#[overlay(clone)]` on `pub fn` must be rejected cleanly at frontend check time.
-    let bad_pub = r#"
-#[overlay(clone)]
-pub fn bad() -> u8 { 1u8 }
-"#;
     assert!(
-        aun_front::compile_str(0, bad_pub).is_err(),
-        "issue #843: #[overlay(clone)] on pub fn must be rejected"
+        aun_front::compile_str(0, "#[overlay_clone]\nfn f() -> u8 { 1u8 }").is_err(),
+        "issue #848: retired #[overlay_clone] must be rejected"
     );
 }
 

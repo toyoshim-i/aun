@@ -455,7 +455,11 @@ where
         });
     }
 
-    if !prog.overlay_clone_fns.is_empty() {
+    if prog.machines.iter().any(|m| {
+        m.states
+            .iter()
+            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+    }) {
         let _t = crate::timings::phase("ir::overlay_clone");
         crate::overlay::clone_overlay_helpers(&mut prog);
     }

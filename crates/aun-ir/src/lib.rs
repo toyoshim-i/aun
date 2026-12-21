@@ -1068,9 +1068,6 @@ pub struct IrProgram {
     pub sites: Vec<Span>,
     /// Functions marked `#[isr_entry]` / `#[isr_entry(prio = N)]` (C-called ISR roots) -> priority.
     pub isr_entries: HashMap<u32, u8>,
-    /// Internal helper functions marked `#[overlay(clone)]` / `#[overlay_clone]` to be cloned
-    /// into each calling `#[swap_boundary]` overlay instead of promoted to Resident LCA (#843).
-    pub overlay_clone_fns: std::collections::HashSet<u32>,
     /// Explicit interrupt priority overrides for `#[interrupt(Src, prio = N)]`.
     pub isr_priorities: HashMap<u32, u8>,
     /// Explicit recursion depth budgets for `#[reentrant(max_depth = N)]` functions.
