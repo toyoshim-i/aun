@@ -60,7 +60,7 @@ Every byte in `Resident` (or a parent `#[swap_boundary]` such as `InGame`) shrin
 - Unannotated internal helpers called only from incomparable sibling boundaries (`LCA(S) ∉ S`) are automatically cloned into their minimal covering boundaries so they do not bloat `Resident` or non-calling parents.
 - Inspect the **LCA-promoted to Resident** section of `--memory-report` for remaining Resident items (`pub` / `#[export_name]` / ISR / `AddrFn` / asm-called functions, ROM `const` tables, or helpers also called directly from `Resident`).
 - Prefer `pub(crate)` or private `fn` over `pub fn` for internal utilities so they are eligible for minimal-cover cloning instead of being pinned in `Resident`.
-- Put state-specific private helpers in `state S { fn ... }` or `impl Machine::State { fn ... }` (rather than pinning them to a parent or `Resident`), and only place a helper in a parent `impl Machine::Parent { ... }` / `#[overlay(Machine::Parent)]` when you intentionally want ROM/disk deduplication across all children of `Parent`.
+- Put state-specific private helpers, ROM `const` tables, and `extern "asm"` declarations in `state S { ... }` or `impl Machine::State { ... }` (rather than pinning them to a parent or `Resident`), and only place a helper in a parent `impl Machine::Parent { ... }` when you intentionally want ROM/disk deduplication across all children of `Parent`.
 - Move scene-specific logic, `const` tables, and external `.s` modules (`[overlay_asm]`) out of Resident / parent states into deeper `#[swap_boundary]` leaf states so siblings reuse the same address window.
 - For singleton scene FSMs, mark the machine `#[dispatch(patchable)]`: Aun places per-state handler tables inside each overlay blob and drops unused `*_vtbl_*` tables from Resident.
 

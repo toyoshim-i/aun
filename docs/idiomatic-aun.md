@@ -50,7 +50,7 @@ Choose between **hierarchical nesting (`state Parent { state Child ... }`)** and
 
 - **Use a nested `state` subtree** when child states represent sub-modes of the parent and **share parent context and lifetime** (for example `App::InGame::{Stage1, Stage2, Boss}` all sharing `score`, `lives`, and an `ITEM_BUF`).
   - Moving from `InGame::Stage1` to `InGame::Stage2` keeps `InGame`'s fields and `InGame`'s code/buffers live—only `Stage1`'s `on_exit` and `Stage2`'s `on_enter` run (LCA differential hooks).
-  - **Model cross-transition carry-over and mutually exclusive scratch data with parent/sibling state-scoped `static mut` buffers** rather than manually overlaying structs onto a resident `[u8; N]` scratch array with `unsafe`. Placing a carry-over record in a shared parent state (e.g. `state Stage5 { static mut CARRY: FusionCarry in WorkRam; state Stage5A { ... } state Stage5B { ... } }`) keeps it alive across `Stage5A -> Stage5B` while *Uchiguri* automatically overlays it with sibling states' buffers in the same RAM space with zero `unsafe`.
+  - **Model cross-transition carry-over and mutually exclusive scratch data with parent/sibling state-scoped `static mut` buffers** rather than manually overlaying structs onto a resident `[u8; N]` scratch array with `unsafe`. Placing a carry-over record in a shared parent state (e.g. `state Stage5 { #[space(WorkRam)] static mut CARRY: FusionCarry; state Stage5A { ... } state Stage5B { ... } }`) keeps it alive across `Stage5A -> Stage5B` while *Uchiguri* automatically overlays it with sibling states' buffers in the same RAM space with zero `unsafe`.
 - **Use separate `machine` fields** when behaviors run **concurrently and independently** (for example `player_move: MoveMachine` alongside `weapon: WeaponMachine` inside an `InGame` state).
 
 ### Static `goto` vs. Dynamic `.goto()` and `#[strict_transitions]`
@@ -68,17 +68,17 @@ Choose between **hierarchical nesting (`state Parent { state Child ... }`)** and
 Aun splits overlay management cleanly between what static analysis can prove and what depends on target hardware/storage formats:
 
 - **Compiler / Linker (static)**:
-  - Places state-owned code (`on <State>`, `state S { fn ... }`, `impl Machine::State { fn ... }`, `#[overlay(Machine::State)]`, `[overlay_asm]`) into its owning `#[swap_boundary]` blob.
+  - Places state-owned code (`on <State>`, `state S { fn / const / extern "asm" }`, `impl Machine::State { fn / const / extern "asm" }`, `[overlay_asm]`) into its owning `#[swap_boundary]` blob.
   - For unannotated internal helpers called from multiple boundaries `S`: keeps one shared copy when a single minimum ancestor `P ∈ S` calls it (including `Resident`), and automatically clones into the **minimal covering subset of `S`** when `LCA(S) ∉ S` (incomparable sibling boundaries) so unrelated sibling overlays never pay code or *Uchiguri* RAM for helpers they do not call.
   - Packs mutually exclusive sibling blobs top-down into the same target `space` / bank without manual slot addresses.
-  - Lays out state-scoped `static mut` buffers (`state S { static mut BUF: ... in Bank; }`) as a sibling-sharing tree inside their target RAM/bank space.
+  - Lays out state-scoped `static mut` buffers (`state S { #[space(Bank)] static mut BUF: ...; }`) as a sibling-sharing tree inside their target RAM/bank space.
   - Emits safe Resident transition trampolines (`__aun_tr_*`) that tail-jump out of an active overlay before swapping, ensuring running code never overwrites itself.
 
 ### Organizing State Helpers: `on State` vs. `state S` / `impl Machine::State` vs. Top-Level `fn`
 
 - **`on <State> { fn ... }`**: Reserve strictly for dispatched machine methods (`&self`/`&mut self`) and `on_enter` / `on_exit` lifecycle hooks.
-- **`state S { fn ... }` / `impl Machine::State { fn ... }`**: Use for private helper functions owned by a state (or shared by a parent state and its descendants). They do not pollute SMC dispatch tables, automatically live in `S`'s overlay, can directly access `S`'s `static mut` buffers, and are hidden from `Resident` and sibling states. Use `impl Machine::State { ... }` when splitting large scenes/stages into separate `.aun` files.
-- **Unannotated top-level `fn` (including library helpers)**: Leave unannotated when a utility is shared across unrelated sibling scenes (e.g., `Front::Oped` and `Play::System`). Aun clones it only into the calling overlays' minimal cover without taxing `Resident` or tight sibling leaves. If you explicitly want a single shared copy in a parent boundary for disk/ROM deduplication, move it into `impl Machine::Parent { ... }` or annotate it with `#[overlay(Machine::Parent)]`.
+- **`state S { ... }` / `impl Machine::State { ... }`**: Use for private helper functions (`fn` / `#[naked] fn`), ROM `const` tables, and `extern "asm"` declarations owned by a state (or shared by a parent state and its descendants). They do not pollute SMC dispatch tables, automatically live in `S`'s overlay, can directly access `S`'s `static mut` buffers, and are hidden from `Resident` and sibling states. Use `impl Machine::State { ... }` when splitting large scenes/stages into separate `.aun` files.
+- **Unannotated top-level `fn` (including library helpers)**: Leave unannotated when a utility is shared across unrelated sibling scenes (e.g., `Front::Oped` and `Play::System`). Aun clones it only into the calling overlays' minimal cover without taxing `Resident` or tight sibling leaves. If you explicitly want a single shared copy in a parent boundary for disk/ROM deduplication, move it into `impl Machine::Parent { ... }`.
 - **Application / HAL (runtime)**:
   - Reads data from disk, cartridge ROM, or RAM disk.
   - Handles decompression (ZX0, LZ, RLE) and direct VRAM/hardware transfers.
@@ -107,18 +107,21 @@ machine App {
     #[swap_boundary]
     state InGame {
         score: u16,
-        static mut STAGE_SHARED: [u8; 256] in HighMainRam; // Shared across Stage1/Stage2
+        #[space(HighMainRam)]
+        static mut STAGE_SHARED: [u8; 256]; // Shared across Stage1/Stage2
 
         #[swap_boundary]
         state Stage1 {
             hp: u8,
-            static mut ENEMY_SCRATCH: [u8; 512] in HighMainRam;
+            #[space(HighMainRam)]
+            static mut ENEMY_SCRATCH: [u8; 512];
         };
 
         #[swap_boundary]
         state Stage2 {
             wave: u8,
-            static mut BOSS_SCRATCH: [u8; 512] in HighMainRam; // Overlaid with ENEMY_SCRATCH
+            #[space(HighMainRam)]
+            static mut BOSS_SCRATCH: [u8; 512]; // Overlaid with ENEMY_SCRATCH
         };
 
         initial Stage1;
@@ -195,7 +198,7 @@ For the full container catalog, `on_exit` rules, generics, and OOP abstraction p
 
 ### Bank Switching and Interrupt Discipline
 
-- Bind banked globals/buffers (`in HighMainRam` or state-scoped `static mut ... in HighMainRam`) and bank-dependent `extern "asm"` routines (`requires bank(VramAlu), di`) cleanly so bank mismatches become compile-time errors (see [E004](rules/E004.md)).
+- Bind banked globals/buffers (`#[space(HighMainRam)] static mut ...;`) and bank-dependent `extern "asm"` routines (`requires bank(VramAlu), di`) cleanly so bank mismatches become compile-time errors (see [E004](rules/E004.md)).
 - Protect ISR-owned shared state with `#[owned_by(IrqSource)]` so main-thread reads/writes require `critical { ... }` (which automatically elides redundant `di`/`ei` when nested or already inside an ISR), and use lock-free `Queue<T, N>` rings (`push`/`pop`/`is_empty`/`len`) for zero-`di` single-producer/single-consumer ISR-to-main communication.
 - Annotate time-critical entry points (such as VBlank handlers) with `#[budget(8000T)]` or `#[budget(vblank = 4500T)]` and bound loops with `#[max_iters(N)]` so static WCET verification catches timing regressions at compile time.
 - If two mutually exclusive routines share a switchable window, keep `with bank(...)` tightly scoped around the hardware access rather than holding an overlapping bank across unrelated logic.

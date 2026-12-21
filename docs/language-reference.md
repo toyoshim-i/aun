@@ -205,10 +205,12 @@ unsafe fn poke(addr: u16, val: u8) {
     mem_write_u8(addr, val);
 }
 
-pub fn update_vram(addr: u16, cb: u16) -> u8 {
+pub fn update_vram(addr: u16, cb_addr: u16) -> u8 {
+    type CbFn = extern "asm" fn();
     unsafe {
         poke(addr, 0x20u8);
-        call_u16(cb);
+        let cb: CbFn = CbFn::from_raw(cb_addr);
+        cb();
         mem_read_u8(addr)
     }
 }
@@ -216,7 +218,6 @@ pub fn update_vram(addr: u16, cb: u16) -> u8 {
 
 - **Operations requiring `unsafe`** (see [E009](rules/E009.md) / `aun explain E009`):
   - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`.
-  - Raw untyped indirect calls: `call_u16`.
   - Constructing a typed function pointer (`extern "asm" fn(...)`) or storable volatile pointer (`&volatile T` / `&mut volatile T`) from a raw `u16` address via `Alias::from_raw(addr)`.
   - Calling any user-defined `unsafe fn` or `unsafe` method.
 - **Operations that remain safe**:
@@ -250,7 +251,8 @@ Aun achieves static memory safety with **zero lifetime annotations** by restrict
 `Pool<T, N>` is a statically allocated fixed-capacity object pool. The current implementation supports `1 <= N <= 255`; capacities of 256 or more and 2-byte handles are not yet implemented and are rejected.
 
 ```aun
-#[layout(soa, align(256))]
+#[layout(soa)]
+#[align(256)]
 static mut BALLS: Pool<Ball, 16>;
 ```
 
@@ -269,9 +271,9 @@ static mut BALLS: Pool<Ball, 16>;
 - `for h in pool.iter_handles() { ... }` / `for item in pool.iter_mut() { ... }` visit the live slots in ascending index order. `h` is a `Handle<T>`; `item` is a `&mut T` and needs a mutable pool. `break`, `continue` and `#[max_iters(N)]` work as in other loops.
   - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
 
-### 4.3 `#[layout(soa, align(256))]`
+### 4.3 `#[layout(soa)]` + `#[align(N)]`
 
-- Transforms `Pool<Struct, N>` (for non-`#[bits]` structs) into a bitmap global plus one contiguous array per struct field, each aligned to `align(N)` (e.g. a 256-byte boundary `0xXX00`).
+- `#[layout(soa)]` transforms `Pool<Struct, N>` or `[Struct; N]` (for non-`#[bits]` structs) into a bitmap global (for `Pool`) plus one contiguous array per struct field; pair with `#[align(N)]` (e.g. `#[align(256)]`) to align each field array to a 256-byte boundary `0xXX00`.
 - Individual fields are accessed via `pool.get(h).field`, `pool.get_mut(h).field`, or `for b in pool.iter_mut() { b.field ... }`. Because fields are stored in separate arrays, taking a whole-struct `&Struct` / `&mut Struct` reference to an SoA pool element is rejected at compile time.
 - Example (Z80): accessing `pool[h].field` compiles to:
   ```z80
@@ -337,11 +339,11 @@ machine Ball {
   - `on StateA | StateB { ... }` shares a single handler body across the listed states (only shared machine fields and transitions permitted from every listed state are accessible inside the block).
   - `on _ { ... }` defines a fallback handler block for any state that does not provide a more specific `on <State>` handler for a dispatched method.
 - **Splitting handlers across modules (`impl Machine`)**: `on <State> { ... }` blocks (including `on StateA | StateB` and `on _`) and shared `fn` methods may also be written outside the `machine` body in one or more `impl Machine { ... }` blocks in the same or other modules (`use game::Game; impl Game { on Play::Stage1 { ... } }` or `impl game::Game { ... }`). Multiple `on <State>` blocks for the same state merge cleanly across the `machine` body and `impl` blocks; defining the same method (or `on_enter`/`on_exit`) twice for the same state is a compile-time error. Methods in external `impl Machine { on <State> { ... } }` blocks inherit identical state narrowing, state-scoped `static mut` visibility, static `goto` checking, and automatic `#[swap_boundary]` overlay placement.
-- **State-scoped private helper functions (`state S { fn ... }` / `impl Machine::State { fn ... }`)**: Keep `on <State> { ... }` strictly for dispatched methods and `on_enter`/`on_exit` lifecycle hooks. Internal helper functions belonging to a state may be declared without `self` directly inside `state S { fn helper(...) -> T { ... } }` (symmetric with `state S { static mut ...; }`) or in a separate `impl Machine::State { fn helper(...) -> T { ... } }` block (for multi-file state modules). State-scoped helpers:
-  - Do **not** enter the machine's dispatch/SMC table and cannot be `pub` or take `self`.
-  - Automatically receive `owner_state = Some((Machine, State))`, placing them in `State`'s `#[swap_boundary]` overlay without repeating `#[overlay(Machine::State)]`.
-  - Can directly access `State` and ancestor state-scoped `static` / `static mut` variables and call other state-scoped helpers in `State` or its ancestors.
-  - Are callable directly by bare name from `State` and its descendant states; calling them from `Resident` or sibling states is a compile-time error.
+- **State-scoped items (`state S { ... }` / `impl Machine::State { ... }`)**: Keep `on <State> { ... }` strictly for dispatched methods and `on_enter`/`on_exit` lifecycle hooks. State-scoped private helper functions (`fn` / `#[naked] fn`, without `self`), ROM `const` tables, and `extern "asm" { ... }` blocks may be declared directly inside `state S { ... }` (symmetric with `state S { static mut ...; }`) or in a separate `impl Machine::State { ... }` block (for multi-file state modules). State-scoped items:
+  - Do **not** enter the machine's dispatch/SMC table; state-private `fn` helpers cannot be `pub` or take `self` (use `#[export_name = "..."]` when a state-owned `.s` file needs to call a state helper by linker symbol).
+  - Automatically receive `owner_state = Some((Machine, State))`, placing them in `State`'s `#[swap_boundary]` overlay.
+  - Can directly access `State` and ancestor state-scoped `static` / `const` items and call other state-scoped helpers / `extern "asm"` routines in `State` or its ancestors.
+  - Are callable/accessible directly by bare name from `State` and its descendant states; accessing them from `Resident` or sibling states is a compile-time error.
 - If a state does not define a dispatched method `step`, either an `on _ { ... }` wildcard handler or a shared `fn step(&mut self, ...)` in the `machine` body is called; otherwise missing handlers are a compile-time error (exhaustiveness).
 - Special lifecycle hooks:
   - `fn on_enter(&mut self)`: runs after the state tag and state-local fields are initialized.
@@ -487,7 +489,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 - Template interpolations resolve at compile time: `{G_STATE}`, `{G_STATE.field}`, `{offset_of(Type, field)}`, `{sizeof(Type)}`, `{CONST}`, `{Enum::Variant}`, `{fn_name}`, and `{Machine::method}` (for dispatched state methods on a `#[dispatch(patchable)]` machine that have an explicit ABI: `#[naked]` with register annotations, a non-naked `self`-less state method with explicit Z80 standard register annotations `in REG` / `-> T in REG`, or a 0-argument void method without `self`, resolving to the patchable dispatch entry symbol). Module imports and qualified paths (e.g. `use game::Game; asm!("call {Game::step}")` or `asm!("call {game::Game::step}")`) are supported in `{...}` interpolations.
 - Non-naked Z80 functions and `#[dispatch(patchable)]` `self`-less state methods may pin the fixed Z80 standard register ABI via `in REG` on all parameters and `-> T in REG` on non-unit returns (up to 2 scalar parameters: param 0 in `A` / `HL` / `DEHL`, param 1 in `E` / `DE` when param 0 is 1–2 bytes; return in `A` / `HL` / `DEHL`). Clobbers remain compiler-computed (`clobbers(...)` and custom register placements still require `#[naked]`).
 - Numeric (`1$:`) and dot-local (`.Ldone:`) labels are mangled uniquely per expansion site, and `;` comments are preserved in multi-line templates.
-- `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[overlay(...)]`, `#[requires(...)]`, `#[export_name = "..."]`, typed `extern "asm" fn` pointers, and direct `#[dispatch(patchable)]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).
+- `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[requires(...)]`, `#[export_name = "..."]`, state-scoped placement inside `state S` / `impl Machine::State`, typed `extern "asm" fn` pointers, and direct `#[dispatch(patchable)]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).
 
 ---
 
@@ -495,21 +497,20 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 
 | Attribute | Target | Effect |
 | :--- | :--- | :--- |
-| `#[layout(soa, align(N))]` / `#[layout(align(N))]` | `Pool` / `static` | Aligns storage to `N` bytes and (with `soa` on `Pool<Struct, N>`) lays out each struct field as a separate contiguous array (see 4.3) |
-| `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
+| `#[layout(soa)]` | `Pool` / `static` array | Lays out each struct field of `Pool<Struct, N>` or `[Struct; N]` as a separate contiguous array (combine with `#[align(N)]` for page-aligned indexing; see 4.3) |
+| `#[align(N)]` | `static` / `const` / `struct` / field | Forces address or field-offset alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[dispatch(patchable)]` | `machine` | Permits RAM-resident patchable jump-table dispatch (`JP xxxx` on Z80; rejected on Harvard ROM targets such as MCS-51) |
-| `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, typed fn pointer target, and direct `#[dispatch(patchable)]` state method |
+| `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, state-scoped helper, typed fn pointer target, and direct `#[dispatch(patchable)]` state method |
 | `#[inline]` / `#[inline(always\|never)]` | `fn` | Overrides automatic inlining heuristic (`always` forces inlining up to budget; `never` keeps out-of-line) |
 | `#[hot]` / `#[cold]` | `fn` | Marks a function as speed-critical (`#[hot]`, prioritizes inlining in `speed` mode) or rarely executed (`#[cold]`, never inlined); mutually exclusive |
-| `#[specialize(p1, ...)]` | `fn` | Explicitly specializes a function per compile-time constant argument for the named scalar (`bool`, integer, `enum`) parameter(s) under both `speed` and `size` goals (up to 8 clones per callee); supported on resident and `#[overlay(...)]` functions; incompatible with `#[reentrant]`, `#[interrupt]`, and `on State` methods |
+| `#[specialize(p1, ...)]` | `fn` | Explicitly specializes a function per compile-time constant argument for the named scalar (`bool`, integer, `enum`) parameter(s) under both `speed` and `size` goals (up to 8 clones per callee); supported on resident and state-scoped functions; incompatible with `#[reentrant]`, `#[interrupt]`, and `on State` methods |
 | `#[reentrant]` / `#[reentrant(max_depth = N)]` | `fn` | Allows recursion / main+ISR sharing; with `max_depth = N` (`1..=255`) and a terminating entry `if !recursion_budget_ok() { return ...; }` guard, enforces a finite recursion depth counter so static stack analysis proves a finite stack bound |
 | `#[swap_boundary]` / `#[swap_boundary(Space, ...)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (one or more co-resident target spaces/banks). Unannotated internal helpers called from incomparable sibling boundaries (`LCA(S) ∉ S`) are automatically cloned into their minimal covering boundaries rather than hoisted into `Resident` or a non-calling parent; helpers with a single minimum ancestor caller (`P ∈ S`) remain a single copy in `P` |
-| `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or explicitly pins a `fn`/`extern "asm"` block to a state/parent overlay blob (for top-level helpers; prefer `state S { fn ... }` / `impl Machine::State { fn ... }` for state-private helpers) |
 | `#[isr_entry]` | `fn` | Marks an external-C-invoked ISR root in `--format sdasz80` builds for *Uchiguri* RAM isolation |
 | `#[entry]` | `pub fn` | Pins the resident function as the first function at `code_origin` in `--format bin` builds (at most one per program; also configurable via `entry_fn = "..."` in `aun.toml` or `--entry-fn`) |
-| `#[space(Name)]` | `static` / `static mut` / `let` | Places a static global or local binding in a `space` / `bank` explicitly declared in the `target` block |
-| `#[export_name = "..."]` / `#[export_name("...")]` | `fn` / `static` | Overrides the exported linker/C ABI symbol name in binary and `sdasz80` builds |
+| `#[space(Name)]` | `static` / `static mut` / `const` / `let` / `fn` | Places a static global, aggregate const, local binding, or function in a `space` / `bank` explicitly declared in the `target` block |
+| `#[export_name = "..."]` | `fn` / `static` / `const` | Overrides the exported linker/C ABI symbol name in binary and `sdasz80` builds |
 | `#[export_asm_layout]` / `#[export_asm_layout("PREFIX")]` | `static` / `struct` / `enum` | Exports assembly equates into linked `.s` files (`--format bin`) and `<stem>.layout.inc` (`--format sdasz80`): addresses & `{PFX}_SIZE` / `{PFX}_OFF_{FIELD}` for statics/structs, and `{PFX}_{UPPER_SNAKE_VARIANT}` (16-bit range) for enums |
 | `#[owned_by(Source)]` | `static mut` | Grants direct access to the named `#[interrupt(Source)]` ISR; requires `critical { ... }` (or `di`) elsewhere |
 | `#[requires(di)]` | `fn` | Requires interrupts disabled at every call site (`critical { ... }`, `with bank(... requires di)`, or ISR) |
@@ -521,7 +522,6 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[unroll(P%)]` | `while` / `loop` / `for` | Sets a local loop-unrolling efficiency target (`P` in `0..=100`): `0%` disables unrolling, `100%` requests full unrolling, and `1%..=99%` chooses the smallest exact divisor achieving at least `P%` useful work (`B / (B + J/U)`). Overrides file-level `size`/`speed` defaults locally |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
-| `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |
 | `#[interrupt(SourceName)]` / `#[interrupt(SourceName, using(RegSet))]` | `fn` | Marks an ISR bound to an `interrupt_controller` source; optional `using(RegSet)` selects a hardware register set on targets that support banked ISR register files (e.g. `using(bank1)`..`using(bank3)` on MCS-51) |
 | `#[test]` | `fn` | Marks a host unit test executed by `aun test` (excluded from target builds) |
 | `#[cfg(test)]` | any item | Includes the item only under `aun test` builds |
@@ -564,7 +564,6 @@ The following features are implemented in the toolchain for real-world module mi
   | `mem_read_u16` / `mem_read_u16_volatile` | `(addr: u16) -> u16` | **Yes** | Reads little-endian `u16` from interpreter virtual memory (not mockable) |
   | `mem_write_u8` / `mem_write_u8_volatile` | `(addr: u16, val: u8)` | **Yes** | Writes byte to interpreter virtual memory (not mockable) |
   | `mem_write_u16` / `mem_write_u16_volatile` | `(addr: u16, val: u16)` | **Yes** | Writes little-endian `u16` to interpreter virtual memory (not mockable) |
-  | `call_u16` | `call_u16(addr: u16, args...)` | **Yes** | Dispatches through function address table in interpreter (not mockable) |
   | `io_in` | `io_in(addr: u8) -> u8` | No | Interceptable via interpreter I/O handler / mock |
   | `io_out` | `io_out(addr: u8, val: u8)` | No | Interceptable via interpreter I/O handler / mock |
   | `io_bit_in` | `io_bit_in(addr: u8, bit: u8) -> bool` | No | Interceptable via interpreter I/O handler / mock |
@@ -584,7 +583,7 @@ The following features are implemented in the toolchain for real-world module mi
   - Annotating a struct's `impl` block with `#[iterable]` and defining `__iter_init(&self) -> S`, `__iter_has(&self, st: S) -> bool`, `__iter_next(&self, st: S) -> S`, and `__iter_get(&self, st: S) -> Item` (plus optional `__iter_get_mut(&mut self, st: S) -> &mut Item`) enables zero-allocation `for x in c` / `for x in c.iter()` / `for x in c.iter_mut()` loops without Level-2 reference-holding iterators.
   - The compiler bundles on-demand static containers (loaded automatically when referenced unless shadowed by user definitions): `Vec<T, N>`, `Ring<T, N>`, `BitSet<N>`, `EnumMap<E, V>`, `EnumSet<E>` (dense zero-based enums), `LinearMap<K, V, N>`, `SortedMap<K, V, N>`, `BinaryHeap<K, V, N>`, `IndexedHeap<K, N>`, `HashMap<K, V, N>` / `HashSet<K, N>` (power-of-two open addressing with backward-shift deletion), `FenwickTree<T, N>`, and `DisjointSet<N>` (Union-Find).
 - **Caller-Site Diagnostics (`#[track_caller]`)**: Annotating a function or method with `#[track_caller]` propagates the caller's source location into `assert!` / panic traps both during host `aun test` execution and across MIR inlining (used by bundled container accessors such as `Vec::get`, `BitSet::set`, `EnumMap::get`, and `EnumSet::insert`).
-- **Field-Level Alignment (`#[align(N)]`) & Generalized `#[layout(soa, align(256))]`**: Struct fields may carry a power-of-two `#[align(N)]` attribute (e.g. `#[align(256)] buf: [u8; 16]`), padding the field offset to `N` and propagating alignment to `static`, `const`, and state-scoped `static` globals. `#[layout(soa)]` / `#[layout(soa, align(256))]` applies to both `Pool<Struct, N>` and `[Struct; N]` static arrays, synthesizing per-field aligned arrays (`__soa_<NAME>_<field>`) accessed via `ARR[i].field` (enabling zero-add page-aligned byte indexing on 8-bit targets such as Z80).
+- **Field-Level Alignment (`#[align(N)]`) & Generalized `#[layout(soa)]`**: Struct fields may carry a power-of-two `#[align(N)]` attribute (e.g. `#[align(256)] buf: [u8; 16]`), padding the field offset to `N` and propagating alignment to `static`, `const`, and state-scoped `static` globals. `#[layout(soa)]` (optionally paired with `#[align(256)]`) applies to both `Pool<Struct, N>` and `[Struct; N]` static arrays, synthesizing per-field aligned arrays (`__soa_<NAME>_<field>`) accessed via `ARR[i].field` (enabling zero-add page-aligned byte indexing on 8-bit targets such as Z80).
 - **Custom Struct `on_exit` Hooks**: A `struct` may define `fn on_exit(&mut self)` in an `impl` block. When present, `Pool::free`, enclosing `state` exits, `reset_value`, and `exit_value` call that custom hook instead of automatically traversing every field (allowing containers to exit only live slots `0..self.len`).
 - **State Inspection & Assertions**: `is_state!(expr, Machine::State)` and `assert!(cond)`. `assert!(cond)` traps on violation in debug builds and `aun test`, and the optimizer uses the asserted condition to refine subsequent value ranges (including across control-flow edges) in **both** debug and release builds. It does not apply facts before the assertion or to changed/reloaded values. Violating an `assert!` in a release build (where runtime traps are stripped) is undefined behavior.
 - **Range Annotations (`T in a..=b` / `T in a..b`) & Type Aliases (`type Name = ...;`)**: Any integer or fixed-point type position (parameters, return types, locals, struct fields, and `type` aliases such as `type Vol = u8 in 0..=15;` or `type Unit = q8_8 in -1.0..=1.0;`) accepts a closed (`a..=b`) or half-open (`a..b`) range annotation, with literals or `const` identifiers (optionally negated) as bounds. Range annotations are refinement constraints on the underlying representation (operators still compute in the base width). Widening assignments are implicit; narrowing assignments require the frontend's fixed range inference (constants, ranged values, `& mask`, `>> n`, `% k`, interval arithmetic, and constant-comparison `if` narrowing) to prove containment, or an explicit conversion:

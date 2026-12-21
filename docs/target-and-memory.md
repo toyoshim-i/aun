@@ -145,14 +145,6 @@ and alignment padding. The corresponding `__aun_overlay_m<M>_s<S>_lma`,
 `_vma` and `_size` symbols identify the Flash source, SRAM destination and
 byte count.
 
-For explicit fixed-window slots, legacy `overlay_slot` is also supported (with optional `in Space`):
-```aun
-overlay_slot SceneCode @ 0x8000..0x9FFF in MainRam {
-    load(id: OverlayId) => hal_load_overlay(id, 0x8000);
-}
-```
-- Declares a fixed RAM window into which mutually exclusive overlay binaries (`ovl_<name>.bin`) are loaded on demand.
-
 ---
 
 ## 2. Static Memory Allocation & *Uchiguri* (RAM Overlay)
@@ -160,7 +152,7 @@ overlay_slot SceneCode @ 0x8000..0x9FFF in MainRam {
 Aun eliminates stack frames by placing local variables, temporaries, and state-machine fields at fixed RAM addresses, then overlaying non-simultaneous lifetimes.
 
 ### 2.1 Allocation Classes
-1. **Persistent Globals (`static` / `static mut`)**: Live for the entire program (or entire overlay state lifetime if scoped to an `#[overlay]` state). Never overlaid with anything else.
+1. **Persistent Globals (`static` / `static mut`)**: Live for the entire program (or entire state lifetime if scoped inside a `state S { ... }` block). Never overlaid with anything else.
 2. **State-Local Fields**: Fields declared inside `state S { ... }` of a `machine`. Mutually exclusive states of the same `machine` do not interfere with each other and share the same base RAM slice (`sizeof(machine) = sizeof(shared) + sizeof(tag) + max_i(sizeof(state_i))`).
    - Nested HSMs apply this rule recursively at every level of the state tree.
 3. **Function Locals & Call-Frame Temporaries**:
@@ -261,13 +253,13 @@ machine App {
 ```
 
 ### 4.1 Placement, Auto-Layout, and Safety Rules
-1. **Resident core & swap trampolines**: Shared `App` fields, the active leaf state tag, `on_swap` / `load` handlers, ISRs, ROM `LoadOp` tables (`__aun_swap_m*_t*`), and deduplicated Resident transition trampolines (`__aun_tr_*`) are placed in resident `MainRam`.
+1. **Resident core & swap trampolines**: Shared `App` fields, the active leaf state tag, `on_swap` handlers, ISRs, ROM `LoadOp` tables (`__aun_swap_m*_t*`), and deduplicated Resident transition trampolines (`__aun_tr_*`) are placed in resident `MainRam`.
 2. **Minimal-cover overlay placement & tree *Uchiguri* code layout**:
-   - **State-owned items**: `on <State>` methods, state-scoped private helpers (`state S { fn ... }` / `impl Machine::State { fn ... }`), explicitly pinned `#[overlay(Machine::State)]` functions, and external `.s` modules (`#[overlay(State)] extern "asm"`, `--asm StatePath=file.s`, or `[overlay_asm]` in `aun.toml`) are placed in their owning state's enclosing `#[swap_boundary]` / `#[swap_boundary(SpaceA, SpaceB, ...)]` (or `#[overlay(Slot)]`) blob.
+   - **State-owned items**: `on <State>` methods, state-scoped items inside `state S { ... }` or `impl Machine::State { ... }` (`fn`, `#[naked] fn`, `const`, `extern "asm"`), and external `.s` modules (`--asm StatePath=file.s`, or `[overlay_asm]` in `aun.toml`) are placed in their owning state's enclosing `#[swap_boundary]` / `#[swap_boundary(SpaceA, SpaceB, ...)]` blob.
    - **Unannotated internal helpers** (`owner_state == None`, non-`pub`, non-ISR, non-`#[entry]`, non-`#[export_name]`, non-`AddrFn`, non-asm-called): let `S` be the set of calling boundaries (treating `Resident` as root).
      - If `S` has a single minimum ancestor `P ∈ S` (e.g. `Resident ∈ S`, or `InGame ∈ S` with all other callers under `InGame`), a single copy is placed in `P` (zero cloning).
      - Otherwise (`LCA(S) ∉ S`, i.e., incomparable sibling boundaries such as `Front::Oped` and `Play::System`, or `Stage5A` and `Stage5B`), the compiler automatically clones the helper (and chains of such helpers, in fixed-point order) into the **minimal covering subset of `S`** and drops the original so `Resident` / non-calling parent overlays pay **0 B code and 0 B Uchiguri frame RAM**.
-     - To intentionally share a helper in a parent overlay for ROM/disk deduplication when the parent itself does not call it, define it as a state-scoped private helper inside `state Parent { fn ... }` / `impl Machine::Parent { fn ... }` (or annotate it with `#[overlay(Machine::Parent)]`).
+     - To intentionally share a helper in a parent overlay for ROM/disk deduplication when the parent itself does not call it, define it inside `state Parent { fn ... }` / `impl Machine::Parent { fn ... }`.
    - Single-address-required items (`pub`, ISR, `AddrFn` targets, asm-called functions) and ROM constants follow call-graph LCA placement.
    - Code and constants are linked top-down in primary `space` immediately after resident code (`res_end`) or in their requested secondary space/bank (`Space`), so mutually exclusive siblings (such as `InGame::Stage1` and `InGame::Stage2`) share exact execution addresses below their parent `InGame` without manual slot addresses.
    - **Multi-space co-resident boundaries (`#[swap_boundary(PrimarySpace, SpillSpace, ...)]`)**: A single boundary state may declare multiple disjoint code spaces. All segments of that state are loaded together in one `on_swap(ops)` call and can call each other bidirectionally without triggering cross-overlay errors (`E005`). When `PrimarySpace` overflows, bank-safe pure functions and ROM `const` tables automatically bin-pack into `SpillSpace`, while bank-switching (`requires bank(...)` / `with bank(...)`), `requires(di)`, inline asm, I/O port, and `[overlay_asm]` items remain pinned in `PrimarySpace`.
@@ -277,12 +269,12 @@ machine App {
      use `aun build --pack-effort=max` to retry with the full search budget.
      Both modes verify the assembled sizes before accepting a placement.
    - Direct calls or external `.s` references across mutually exclusive boundary subtrees are **compile-time errors**.
-   - State-scoped `static mut` buffers (`state S { static mut BUF: ... in Bank; }`) obey the same sibling-sharing tree layout inside their target RAM space/bank and are accessible only inside `S` and its descendants.
+   - State-scoped `static mut` buffers (`state S { #[space(Bank)] static mut BUF: ...; }`) obey the same sibling-sharing tree layout inside their target RAM space/bank and are accessible only inside `S` and its descendants.
 3. **LCA Differential Transition Sequence (generated in resident memory)**:
    1. Evaluate and stage transition payload fields into dedicated Uchiguri staging RAM outside any overlay window.
    2. When a `goto` occurs at tail position inside an overlay method, tail-jump (`jp __aun_tr_*`) out of the overlay so the return PC on the hardware stack always stays in intact Resident/Ancestor code.
    3. Run bottom-up `on_exit()` hooks from the active leaf up to `LCA(from, to)`.
-   4. Invoke `target.on_swap(ops)` once with the contiguous `&const [LoadOp]` suffix slice covering `(LCA(from, to) .. to]` (skipping shared ancestors such as `InGame` during `Stage1 -> Stage2`), or invoke legacy `overlay_slot.load(...)` hooks.
+   4. Invoke `target.on_swap(ops)` once with the contiguous `&const [LoadOp]` suffix slice covering `(LCA(from, to) .. to]` (skipping shared ancestors such as `InGame` during `Stage1 -> Stage2`).
    5. Copy staged payload fields via `ldir`, write the new leaf tag, patch `#[dispatch(patchable)]` dispatch stubs if enabled, and run top-down `on_enter()` hooks along `(LCA(from, to) .. to]`.
 
 ---
@@ -291,7 +283,7 @@ machine App {
 
 A successful `aun build` produces:
 - `<stem>.bin`: Resident binary image linked at its target base address.
-- `ovl_<sanitized_state>.bin` / `ovl_<sanitized_state>.asm`: One binary and assembly image per `#[swap_boundary]` / `#[overlay]` blob (`::` sanitized to `__`).
+- `ovl_<sanitized_state>.bin` / `ovl_<sanitized_state>.asm`: One binary and assembly image per `#[swap_boundary]` blob (`::` sanitized to `__`).
 - `<stem>.asm`: Complete human-readable target assembly listing (with source line comments and backend-specific annotations such as Z80 T-states).
 - `<stem>.sym`: Symbol table mapping every function, static variable, state handler, and panic `site_id` to its address, bank/overlay ID, and source location (`file:line:col`).
 - `<stem>.manifest.json`: Machine-readable build report containing:
