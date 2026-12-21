@@ -1893,24 +1893,18 @@ impl Checker {
         Some(prefix)
     }
 
-    /// Returns `(soa, align)` requested by `#[layout(...)]`, rejecting any unknown argument.
+    /// Returns `(soa, None)` requested by `#[layout(soa)]`, rejecting any unknown argument
+    /// (use `#[align(N)]` for alignment).
     pub(super) fn parse_layout_attr(&mut self, attr: &Attr) -> (bool, Option<u16>) {
         let mut soa = false;
-        let mut align = None;
         for arg in &attr.args {
             if arg == "soa" {
                 soa = true;
-            } else if let Some(n) = arg
-                .strip_prefix("align(")
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.parse::<u16>().ok())
-            {
-                align = Some(n);
             } else {
                 self.error(format!("unknown `#[layout]` argument `{arg}`"), attr.span);
             }
         }
-        (soa, align)
+        (soa, None)
     }
 
     #[allow(clippy::too_many_arguments)]

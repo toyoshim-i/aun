@@ -1116,7 +1116,7 @@ const ATTRIBUTE_COMPLETIONS: &[(&str, &str)] = &[
     ),
     ("checks(off)", "Disable debug runtime checks in item"),
     (
-        "export_name(\"...\")",
+        "export_name = \"...\"",
         "Override exported linker symbol name",
     ),
     ("panic_handler", "Define custom runtime panic handler"),

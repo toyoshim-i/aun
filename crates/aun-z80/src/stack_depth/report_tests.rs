@@ -353,7 +353,7 @@ fn issues493_to_495_naked_dot_rel_and_inline_arg_stack_analysis() {
             unsafe { asm!("jr .+2", clobbers()); }
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             delay();
             OUT = rand16();
@@ -426,7 +426,7 @@ fn issues505_506_callee_cleanup_returns_and_inline_argument_callers() {
                 asm!("pop hl", "ld a, (hl)", "inc hl", "push hl", "ld ({OUT}), a", "ret");
             }
         }
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             unsafe { asm!("call {ia_byte}", ".db 0x05", clobbers(A, H, L, F)); }
         }
@@ -443,7 +443,7 @@ fn issues505_506_callee_cleanup_returns_and_inline_argument_callers() {
         fn take_arg() clobbers(A, B, C, H, L, F) {
             unsafe { asm!("pop hl", "pop bc", "jp (hl)"); }
         }
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             unsafe {
                 asm!("ld bc, 7", "push bc", "call {take_arg}", clobbers(A, B, C, H, L, F));
@@ -581,7 +581,7 @@ fn issue514_escape_resumes_in_each_callers_frame() {
                 "jp .Ldone", ".Ltail:", "or a", "ret nz", "pop hl", "jp .Ldone",
                 ".Ldone:", "pop hl", "ret"); }
         }
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() { draw(); }
     "#,
     )
@@ -606,7 +606,7 @@ fn issue513_compiled_nested_inline_reader_has_known_stack() {
         fn nested() clobbers(A, H, L, F) {
             unsafe { asm!("pop hl", "call {read2}", "push hl", "ld ({OUT}), a", "ret"); }
         }
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() { unsafe { asm!("call {nested}", ".dw 0x0105", clobbers(A, H, L, F)); } }
     "#,
     )
@@ -691,7 +691,7 @@ fn issue518_computed_jump_into_local_block_keeps_frame_depth() {
                 );
             }
         }
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() { copy_n(3u8); OUT = DST[0]; }
     "#,
     )
@@ -833,7 +833,7 @@ fn copy_n(n: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() { copy_n(5u8); OUT = DST[0]; }
 "#,
     )
@@ -891,7 +891,7 @@ fn use_srl3() clobbers(A, B, D, E, H, L, F) {
     unsafe { asm!("jp _run5_use_srl3"); }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() { use_srl3(); }
 "#,
     )
@@ -923,7 +923,7 @@ fn blip(ch: u8 in A, ticks: u16 in stack) clobbers(A, B, C, D, E, H, L, F) {
 
 static mut CB: BlipFn = blip;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     let mut i: u8 = 0u8;
     while i < 3u8 {
@@ -965,7 +965,7 @@ fn blip(ch: u8 in A) clobbers(A, B, C, D, E, H, L, F) {
 
 static mut CB: BlipFn = blip;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     let mut i: u8 = 0u8;
     while i < 3u8 {
@@ -1115,7 +1115,7 @@ static mut CB: BlipFn;
     // Branch join where both arms assign checked callbacks -> verified (no assumption).
     let both_arms = format!(
         "{header}
-#[export_name(\"_main\")]
+#[export_name = \"_main\"]
 pub fn main() {{
     if FLAG != 0u8 {{
         CB = blip1;
@@ -1142,7 +1142,7 @@ pub fn main() {{
     // Branch join where one arm leaves CB unassigned -> must keep assumption.
     let one_arm = format!(
         "{header}
-#[export_name(\"_main\")]
+#[export_name = \"_main\"]
 pub fn main() {{
     if FLAG != 0u8 {{
         CB = blip1;
@@ -1165,7 +1165,7 @@ pub fn main() {{
     // Local non-escaping struct called inside a loop -> verified across loop back-edge.
     let local_loop = format!(
         "{header}
-#[export_name(\"_main\")]
+#[export_name = \"_main\"]
 pub fn main() {{
     let mut api: Api = Api {{ pad: 0u8, cb: blip1 }};
     if FLAG != 0u8 {{
@@ -1192,7 +1192,7 @@ pub fn main() {{
     // Global CB called inside a loop: callee could mutate global CB on back-edge -> keep assumption.
     let global_loop = format!(
         "{header}
-#[export_name(\"_main\")]
+#[export_name = \"_main\"]
 pub fn main() {{
     CB = blip1;
     let mut i: u8 = 0u8;
@@ -1221,7 +1221,7 @@ fn touch(p: &mut Api) {{
     p.pad = 1u8;
 }}
 
-#[export_name(\"_main\")]
+#[export_name = \"_main\"]
 pub fn main() {{
     let mut api: Api = Api {{ pad: 0u8, cb: blip1 }};
     touch(&mut api);
@@ -1321,7 +1321,7 @@ main:
 fn issue531_compiled_relocated_loader_stub_needs_no_mangled_contracts() {
     let make_src = |extra_helper_inst: &str| {
         format!(
-            r#"#[export_name("_launch_chain_toc")]
+            r#"#[export_name = "_launch_chain_toc"]
 pub fn launch_chain_toc() {{
     unsafe {{
         asm!(
@@ -1506,7 +1506,7 @@ extern "asm" {
 
 static mut CB: TickFn = _ext_tick;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     CB(3u8);
     OUT = 1u8;
@@ -1571,7 +1571,7 @@ extern "asm" {
 struct Api { pad: u8, cb: TickFn }
 static mut API: Api;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     if FLAG != 0u8 {
         API.cb = _ext_tick;
@@ -1665,7 +1665,7 @@ extern "asm" {{
 struct ClearTallyApi {{ ssg_blip: SsgBlipFn }}
 static mut API: ClearTallyApi;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {{
     if FLAG != 0u8 {{
         API.ssg_blip = _mdxnt_ssg_blip;

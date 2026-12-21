@@ -167,7 +167,7 @@ fn issue680_nested_row_loop_selects_ldir() {
             }
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             rows_a(G_DP, 16u16, G_W, G_H);
         }
@@ -275,7 +275,7 @@ fn issue678_volatile_copy_ldir_keeps_args_in_regs_and_matches_indexed() {
             }
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             copy_a(G_SRC, G_DST, G_W);
             copy_b(G_SRC, G_DST +% 16u16, G_W);
@@ -381,7 +381,7 @@ fn issue679_typed_volatile_array_copy_lowers_to_ldir_and_nonvolatile_walks_ptr()
             }
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             row_copy(G_COL as u16, 80u16 +% (G_COL as u16), G_W);
             blit_masked(G_COL as u16, G_W, 0x0Fu8);
@@ -493,7 +493,7 @@ fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
             }
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             copy_rows(80u16, G_W, G_H);
         }
@@ -639,7 +639,7 @@ pub fn orb(col: u8, y: u8) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     orb(io_in(0x10u8), io_in(0x11u8));
 }
@@ -712,7 +712,7 @@ pub fn copy_rows(d0: u16, w: u8, h: u8, up: bool) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     copy_rows(G_D0, G_W, G_H, G_UP != 0u8);
 }
@@ -839,7 +839,7 @@ pub fn copy_rows(d0: u16, w: u8, h: u8, up: bool) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     copy_rows(G_D0, G_W, G_H, G_UP != 0u8);
 }
@@ -930,7 +930,7 @@ pub fn vshift(col: u8, y: u8, w: u8, h: u8, dir: i8) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     vshift(io_in(1u8), io_in(2u8), io_in(3u8), io_in(4u8), io_in(5u8) as i8);
 }
@@ -1006,7 +1006,7 @@ pub fn copy_rows_nz(d0: u16, w: u8, h: u8, up: bool) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     copy_rows_nz(G_D0, G_W, G_H, G_UP != 0u8);
 }
@@ -1255,7 +1255,7 @@ pub fn load(op: &Op) {
     }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     for i in 0u16..256u16 {
         SEC[i] = (i as u8) ^ 0xA5u8;
@@ -1360,7 +1360,7 @@ fn opn_write_c(reg: u8, val: u8) {
     io_out(0x45u8, val);
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     opn_write(io_in(1u8), io_in(2u8));
     opn_write_c(io_in(3u8), io_in(4u8));
@@ -1423,7 +1423,7 @@ fn clamp_i16(v: i16, lo: i16, hi: i16) -> i16 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     let ch: u8 = IN_CH & 3u8;
     OUT_B0 = fetch_u8(&SONG, &mut CHS[ch]);
@@ -1538,7 +1538,7 @@ fn take_plain(p: Plain) -> u8 {
     p.v
 }
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {
     let a: u8 = consume(StepFlags { is_fm: true, is_se: false, can_out: true });
     let f: StepFlags = StepFlags { is_fm: false, is_se: true, can_out: true };
@@ -1614,7 +1614,7 @@ fn apply() {{
 pub fn play_bgm() {{ S_BGM_CMD = PendingCmd::Play; S_PENDING = true; }}
 pub fn play_se() {{ S_SE_CMD = PendingCmd::Play; S_PENDING = true; }}
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {{
     play_se();
     loop {{ apply(); }}
@@ -1670,7 +1670,7 @@ fn issue771_runtime_stride_vshift_u8_and_u16_ldi_run_and_zero_guard() {
         static mut OUT_UP: u8 = 0u8;
         static mut OUT_DOWN: u8 = 0u8;
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {{
             let mut i: u16 = 0u16;
             while i < 320u16 {{
@@ -1801,7 +1801,7 @@ fn issue773_inclusive_max_range_terminates_on_z80() {
             n
         }
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             COUNT = 0u16;
             SIGNED_COUNT = 0u16;
@@ -1891,7 +1891,7 @@ fn issue775_caller_does_not_keep_hl_live_across_callee_using_l_scratch() {
         static mut OP: Op = Op { x: 1u8, y: 2u8, n: 3u8, dst: 0x1234u16 };
         static mut OUT: u16 = 0u16;
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             OUT = run(&OP);
         }
@@ -1951,7 +1951,7 @@ fn issue777_strided_column_store_folds_base_and_keeps_cursors_in_regs() {
 
         static mut BUF: [u8; 200];
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             for i in 0u8..4u8 {
                 BUF[i] = 0x11u8 +% i;
@@ -2043,7 +2043,7 @@ fn issue779_three_u8_accumulators_and_single_token_load() {
 
         static mut LINE: [u8; 176];
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             // 4 tokens for col 0:
             //   t0 = 0b10_01_11 = 0x27 -> b=10, r=01, g=11
@@ -2197,7 +2197,7 @@ fn z80_e2e_issue778_per_boundary_ram_and_local_frame_packing() {
 
         static mut G: Game = Game::new();
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             G = Game::new();
             G.tick(5u8);
@@ -2429,7 +2429,7 @@ fn issue780_two_iv_loop_k_and_c_stay_distinct() {
 
         static mut G: Game = Game::new();
 
-        #[export_name("_main")]
+        #[export_name = "_main"]
         pub fn main() {
             G = Game::new();
             G.run();

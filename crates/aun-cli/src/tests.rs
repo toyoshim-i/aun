@@ -710,7 +710,7 @@ pub static mut COUNTER: u16 = 0x1234u16;
 
 pub static mut UNPREFIXED_OK: u8 = 0x5Au8;
 
-#[export_name("_stage1_on_target_hit")]
+#[export_name = "_stage1_on_target_hit"]
 pub fn hit_handler() -> u16 {
 COUNTER
 }
@@ -1312,7 +1312,7 @@ extern "asm" {{
 
 static mut CB: TickFn;
 
-#[export_name("_main")]
+#[export_name = "_main"]
 pub fn main() {{
     if FLAG != 0u8 {{
         CB = _ext_tick;

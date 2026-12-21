@@ -1798,12 +1798,12 @@ fn non_zero_static_mut_rejected_on_banked_and_state_scoped() {
 }
 
 #[test]
-fn export_name_attribute_eq_and_call_forms() {
+fn export_name_attribute_eq_form_and_reject_call_form() {
     let ok_src = r#"
             #[export_name = "_custom_g"]
             pub static mut G: u16 = 0x1234u16;
 
-            #[export_name("stage1_on_target_hit")]
+            #[export_name = "stage1_on_target_hit"]
             pub fn on_hit() -> u16 { G }
 
             fn main() {}
@@ -1814,6 +1814,11 @@ fn export_name_attribute_eq_and_call_forms() {
     assert_eq!(g.export_name.as_deref(), Some("_custom_g"));
     let func = prog.functions.iter().find(|f| f.name == "on_hit").unwrap();
     assert_eq!(func.export_name.as_deref(), Some("stage1_on_target_hit"));
+
+    assert!(
+        Parser::parse_str(0, "#[export_name(\"old_call\")] pub fn bad() {}").is_err(),
+        "retired #[export_name(\"...\")] call form must be rejected"
+    );
 
     let bad_src = r#"
             #[export_name = ""]

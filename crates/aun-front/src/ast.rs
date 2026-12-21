@@ -272,7 +272,6 @@ pub struct StaticDecl {
     pub is_mut: bool,
     pub name: String,
     pub ty: TypeExpr,
-    pub space: Option<String>,
     pub fixed_addr: Option<Expr>,
     pub init: Option<Expr>,
     pub span: Span,

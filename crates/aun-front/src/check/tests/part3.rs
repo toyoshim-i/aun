@@ -1216,10 +1216,10 @@ fn step5_field_level_align_pads_offset_and_propagates_to_globals() {
     assert_eq!(sdef.fields[1].2, 256, "buf padded to offset 256");
     assert_eq!(sdef.size, 272, "total struct size 256 + 16 = 272");
 
-    // Generalized #[layout(soa, align(256))] on `[Struct; N]` rejects whole-struct refs.
+    // Generalized #[layout(soa)] #[align(256)] on `[Struct; N]` rejects whole-struct refs.
     let bad_soa_arr = r#"
         struct Enemy { x: u8, hp: u8 }
-        #[layout(soa, align(256))]
+        #[layout(soa)] #[align(256)]
         static mut ENEMIES: [Enemy; 8];
         fn take(e: &Enemy) -> u8 { e.x }
         pub fn main() -> u8 { take(&ENEMIES[0]) }

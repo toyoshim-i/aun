@@ -262,7 +262,7 @@ fn z80_generalized_soa_array_align256_places_field_arrays_on_pages() {
 
         static mut PAD: u8 = 1u8;
 
-        #[layout(soa, align(256))]
+        #[layout(soa)] #[align(256)]
         static mut ENEMIES: [Enemy; 16];
 
         pub fn get_enemy_x(i: u8) -> u8 {

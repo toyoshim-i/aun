@@ -238,9 +238,11 @@ impl SymbolIndex {
                     let mut_kw = if s.is_mut { "mut " } else { "" };
                     let vol_kw = if s.is_volatile { "volatile " } else { "" };
                     let space = s
-                        .space
-                        .as_deref()
-                        .map(|sp| format!(" in {sp}"))
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "space")
+                        .and_then(|a| a.args.first())
+                        .map(|sp| format!(" #[space({sp})]"))
                         .unwrap_or_default();
                     self.push(SymbolEntry {
                         name: s.name.clone(),

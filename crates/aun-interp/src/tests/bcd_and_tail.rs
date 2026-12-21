@@ -693,7 +693,7 @@ mod bcd_fast_boundary_tests {
             vx: u8,
         }
 
-        #[layout(soa, align(256))]
+        #[layout(soa)] #[align(256)]
         static mut BULLETS: Pool<Bullet, 8>;
 
         #[test]

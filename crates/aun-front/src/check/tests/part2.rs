@@ -490,15 +490,23 @@ fn issue103_unimplemented_layout_arguments_are_rejected() {
             "unrelated error for {body}: {errors:?}"
         );
     }
-    // Valid SoA and align-only pools compile, and SoA synthesizes per-field arrays.
+    // Valid SoA and #[align(N)] pools compile, and SoA synthesizes per-field arrays.
     for body in [
         "#[layout(soa)] static mut P: Pool<E, 2>;",
-        "#[layout(soa, align(256))] static mut P: Pool<E, 2>;",
-        "#[layout(align(256))] static mut P: Pool<E, 2>;",
-        "machine M { initial A; state A { #[layout(align(256))] static mut Q: Pool<u8, 2>; } transitions {} }",
+        "#[layout(soa)] #[align(256)] static mut P: Pool<E, 2>;",
+        "#[align(256)] static mut P: Pool<E, 2>;",
+        "machine M { initial A; state A { #[align(256)] static mut Q: Pool<u8, 2>; } transitions {} }",
     ] {
         crate::compile_str(0, &format!("{prefix} {body}")).expect(body);
     }
+    // Retired `#[layout(align(N))]` must be rejected in favor of `#[align(N)]`.
+    assert!(
+        crate::compile_str(
+            0,
+            &format!("{prefix} #[layout(align(256))] static mut P: Pool<E, 2>;")
+        )
+        .is_err()
+    );
     // Whole-struct reference to an SoA pool element must be rejected.
     let bad_ref = format!(
         "{prefix} #[layout(soa)] static mut P: Pool<E, 2>; fn take(e: &E) -> u8 {{ e.v }} pub fn f(h: Handle<E>) -> u8 {{ take(P.get(h)) }}"

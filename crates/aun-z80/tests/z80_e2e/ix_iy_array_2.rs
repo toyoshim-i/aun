@@ -1743,7 +1743,7 @@ fn z80_e2e_issue103_soa_pool_aligned_field_arrays() {
             vx: u8,
         }
 
-        #[layout(soa, align(256))]
+        #[layout(soa)] #[align(256)]
         static mut BULLETS: Pool<Bullet, 8>;
 
         pub fn main() -> u16 {

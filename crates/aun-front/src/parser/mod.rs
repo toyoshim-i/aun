@@ -165,6 +165,12 @@ impl Parser {
                     }
                 }
             } else if self.eat(&TokenKind::LParen) {
+                if name == "export_name" {
+                    self.diagnostics.push(Diagnostic::error(
+                        "use `#[export_name = \"...\"]` instead of `#[export_name(\"...\")]`",
+                        start,
+                    ));
+                }
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
                     let mut arg = String::new();
                     let mut depth = 0usize;
@@ -1290,7 +1296,6 @@ impl Parser {
         let (name, _) = self.expect_ident("expected static variable name")?;
         self.expect(&TokenKind::Colon, "expected `:`")?;
         let ty = self.parse_type()?;
-        let space = None;
         let fixed_addr = if self.eat(&TokenKind::At) {
             Some(self.parse_expr(0)?)
         } else {
@@ -1310,7 +1315,6 @@ impl Parser {
             is_mut,
             name,
             ty,
-            space,
             fixed_addr,
             init,
             span: Span::new(start.file_id, start.start, end.end),

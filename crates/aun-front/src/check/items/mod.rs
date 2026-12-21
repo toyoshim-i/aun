@@ -1365,7 +1365,7 @@ impl Checker {
                         }
                     }
                     align = align.max(self.type_align(&ty));
-                    let effective_space = st.space.clone().or(space_attr);
+                    let effective_space = space_attr;
                     if let Some(ref sname) = effective_space
                         && self.program.target.is_some()
                         && self.resolve_addr_space(sname).is_none()
@@ -1536,7 +1536,7 @@ impl Checker {
                                 }
                             }
                             align = align.max(self.type_align(&ty));
-                            let effective_space = st.space.clone().or(space_attr);
+                            let effective_space = space_attr;
                             if let Some(ref sname) = effective_space
                                 && self.program.target.is_some()
                                 && self.resolve_addr_space(sname).is_none()
