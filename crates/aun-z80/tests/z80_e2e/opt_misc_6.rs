@@ -1109,3 +1109,145 @@ pub fn main() -> u8 {
         play_blob.asm_listing
     );
 }
+
+#[test]
+fn issue851_nested_swap_boundary_preserves_wpo_register_abi_and_ancestor_inlining() {
+    let src = r#"
+struct Obj {
+    x: u8,
+    y: u8,
+    vx: u8,
+    vy: u8,
+    flags: u8,
+}
+
+static mut OBJ: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
+static mut ACC: u8 = 0u8;
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state Stage1;
+        #[swap_boundary]
+        state Stage2;
+        initial Stage1;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::Stage1 -> Play::Stage2;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Play::Stage1 {
+        fn tick(&mut self) -> u8 {
+            let a: u8 = play_five_args(1u8, 2u8, 3u8, 4u8, 5u8);
+            let b: u8 = play_mut_obj(&mut OBJ, 2u8);
+            let c: u8 = play_tiny_inline(a);
+            a +% b +% c
+        }
+    }
+    on Play::Stage2 {
+        fn tick(&mut self) -> u8 {
+            let a: u8 = play_five_args(6u8, 7u8, 8u8, 9u8, 10u8);
+            let b: u8 = play_mut_obj(&mut OBJ, 3u8);
+            let c: u8 = play_tiny_inline(b);
+            a +% b +% c
+        }
+    }
+}
+
+impl Game::Play {
+    #[inline(never)]
+    fn play_five_args(a: u8, b: u8, c: u8, d: u8, e: u8) -> u8 {
+        ACC = ACC +% a +% b +% c +% d +% e;
+        ACC
+    }
+
+    #[inline(never)]
+    fn play_mut_obj(p: &mut Obj, k: u8) -> u8 {
+        p.x = p.x +% k;
+        p.y = p.y +% p.vx;
+        p.vx = p.vx +% 1u8;
+        p.vy = p.vy +% k;
+        p.flags = p.flags ^ k;
+        p.x +% p.y +% p.vx +% p.vy +% p.flags
+    }
+
+    #[inline(always)]
+    fn play_tiny_inline(x: u8) -> u8 {
+        (x +% 1u8) ^ 0x5Au8
+    }
+}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    let a: u8 = G_GAME.tick();
+    G_GAME.goto(Play::Stage2);
+    let b: u8 = G_GAME.tick();
+    a +% b
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #851");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let opt = aun_ir::pipeline::prepare(
+        &prog,
+        aun_ir::TargetArch::Z80,
+        &aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        ),
+    )
+    .into_program();
+    let analysis = aun_z80::analysis::ProgramAnalysis::analyze(&opt);
+
+    let find_fa = |suffix: &str| {
+        let idx = opt
+            .functions
+            .iter()
+            .position(|f| f.name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing fn {suffix}"));
+        &analysis.fns[idx]
+    };
+
+    let fa_five = find_fa("::play_five_args");
+    assert!(
+        fa_five.uses_reg_param2,
+        "issue #851: parent-boundary play_five_args called by child boundaries must keep uses_reg_param2"
+    );
+    assert!(
+        !fa_five.extra_reg_params.is_empty(),
+        "issue #851: parent-boundary play_five_args called by child boundaries must keep extra_reg_params"
+    );
+
+    let fa_obj = find_fa("::play_mut_obj");
+    assert!(
+        fa_obj.ix_in_reg,
+        "issue #851: parent-boundary play_mut_obj called by child boundaries must pass &mut Obj in IX"
+    );
+
+    // Ancestor `#[inline(always)]` helper must inline into child boundaries `Stage1` and `Stage2`.
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #851");
+    for blob in &out.overlays {
+        if blob.state_name.contains("Stage1") || blob.state_name.contains("Stage2") {
+            assert!(
+                !blob
+                    .asm_listing
+                    .contains("call Game__Play__play_tiny_inline"),
+                "issue #851: ancestor #[inline(always)] helper must inline into {}:\n{}",
+                blob.state_name,
+                blob.asm_listing
+            );
+        }
+    }
+}

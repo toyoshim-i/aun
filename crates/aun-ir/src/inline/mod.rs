@@ -758,6 +758,23 @@ fn callee_has_inlineable_call(
 /// `Call` or `ExternCall` (e.g. a 3–5 argument helper forwarding to an `extern "asm"` routine
 /// or out-of-line callee). Inlining such wrappers replaces the outer call + spilled-arg setup
 /// directly with the inner call, shrinking both code size and call overhead (#550).
+/// Returns `true` when `anc` is guaranteed to be resident whenever `desc` executes:
+/// `anc == desc`, `anc == Resident`, or `anc` is an ancestor `#[swap_boundary]` of `desc` (#851).
+fn is_ancestor_placement(program: &IrProgram, anc: FnPlacement, desc: FnPlacement) -> bool {
+    if anc == desc || anc == FnPlacement::Resident {
+        return true;
+    }
+    match (anc, desc) {
+        (FnPlacement::Boundary(amid, asid), FnPlacement::Boundary(dmid, dsid)) if amid == dmid => {
+            program
+                .machines
+                .get(amid as usize)
+                .is_some_and(|m| m.is_ancestor(asid, dsid))
+        }
+        _ => false,
+    }
+}
+
 fn is_small_forwarding_wrapper(
     program: &IrProgram,
     callee: &IrFunction,
@@ -812,15 +829,20 @@ fn is_small_forwarding_wrapper(
         return false;
     }
     if callee_placement != caller_placement {
-        if callee_placement != FnPlacement::Resident {
+        if !is_ancestor_placement(program, callee_placement, caller_placement) {
             return false;
         }
         if let Some(fid) = inner_fn_opt {
-            let inner_ok = placements.get(fid as usize).copied() == Some(FnPlacement::Resident)
-                && program
-                    .functions
-                    .get(fid as usize)
-                    .is_some_and(|f| f.overlay_state.is_none() && f.owner_state.is_none());
+            let inner_pl = placements
+                .get(fid as usize)
+                .copied()
+                .unwrap_or(FnPlacement::Resident);
+            let inner_ok = is_ancestor_placement(program, inner_pl, caller_placement)
+                && (inner_pl != FnPlacement::Resident
+                    || program
+                        .functions
+                        .get(fid as usize)
+                        .is_some_and(|f| f.overlay_state.is_none() && f.owner_state.is_none()));
             if !inner_ok {
                 return false;
             }
@@ -880,7 +902,7 @@ fn should_inline_site(
     }
     let _ = caller_bb_id;
 
-    if callee_placement != FnPlacement::Resident && callee_placement != caller_placement {
+    if !is_ancestor_placement(program, callee_placement, caller_placement) {
         return false;
     }
     if callee_placement == FnPlacement::Resident
@@ -947,7 +969,7 @@ fn should_inline_site(
         return false;
     }
     if caller_in_overlay
-        && callee_placement == FnPlacement::Resident
+        && callee_placement != caller_placement
         && !is_tiny_leaf
         && !is_hot_small_leaf
         && !is_forwarding_wrapper

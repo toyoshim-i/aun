@@ -538,6 +538,21 @@ impl ProgramAnalysis {
             OverlayKey::Resident
         };
 
+        let is_ancestor_or_same = |anc: &OverlayKey, desc: &OverlayKey| -> bool {
+            if anc == desc || matches!(anc, OverlayKey::Resident) {
+                return true;
+            }
+            match (anc, desc) {
+                (OverlayKey::State(amid, asid), OverlayKey::State(dmid, dsid)) if amid == dmid => {
+                    program
+                        .machines
+                        .get(*amid as usize)
+                        .is_some_and(|m| m.is_ancestor(*asid, *dsid))
+                }
+                _ => false,
+            }
+        };
+
         let n = program.functions.len();
         let fn_overlay_keys: Vec<OverlayKey> =
             program.functions.iter().map(fn_overlay_key).collect();
@@ -546,14 +561,16 @@ impl ProgramAnalysis {
         for (caller_idx, caller_callees) in callees.iter().enumerate() {
             for &cidx in caller_callees {
                 has_direct_caller[cidx] = true;
-                if fn_overlay_keys[caller_idx] != fn_overlay_keys[cidx] {
+                // #851: A child boundary calling an ancestor boundary needs no trampoline because
+                // the ancestor overlay is always resident while the descendant runs.
+                if !is_ancestor_or_same(&fn_overlay_keys[cidx], &fn_overlay_keys[caller_idx]) {
                     all_callers_same_overlay[cidx] = false;
                 }
             }
         }
-        // Private same-overlay functions share a single overlay boundary with every direct caller
-        // and need no cross-overlay trampoline, so they can safely use the WPO private register
-        // ABI (`uses_reg_param2`, `extra_reg_params`, `ix_in_reg`, #594).
+        // Private same-overlay / ancestor-overlay functions need no cross-overlay trampoline from
+        // any direct caller, so they can safely use the WPO private register ABI
+        // (`uses_reg_param2`, `extra_reg_params`, `ix_in_reg`, #594, #851).
         let same_overlay_abi_ok: Vec<bool> = (0..n)
             .map(|i| {
                 fn_overlay_keys[i] == OverlayKey::Resident
@@ -569,8 +586,7 @@ impl ProgramAnalysis {
             {
                 return false;
             }
-            fn_overlay_keys[callee_idx] == OverlayKey::Resident
-                || fn_overlay_keys[caller_idx] == fn_overlay_keys[callee_idx]
+            is_ancestor_or_same(&fn_overlay_keys[callee_idx], &fn_overlay_keys[caller_idx])
         };
 
         let mut strict_and_cands: Vec<(Option<IxStaticElem>, Vec<IxStaticElem>)> =
