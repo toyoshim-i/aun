@@ -1153,3 +1153,1121 @@ pub(super) fn continue_hl_across_djnz_loops(lines: &[LirLine]) -> LineBuffer {
 
     out
 }
+
+#[derive(Clone, PartialEq, Eq)]
+enum LdirLenSpec {
+    Const(u16),
+    U8Mem(SymExpr),
+    U16Mem(SymExpr),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Stride2D {
+    Slot(SymExpr),
+    EqualsWidth,
+    Const(u16),
+}
+
+fn is_private_aun_ram(sym: &SymExpr) -> bool {
+    matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram")
+}
+
+fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
+    let LirItem::Inst(inst) = &line.item else {
+        return false;
+    };
+    let exact = sym.format_zilog();
+    if line.contains(&exact) {
+        return true;
+    }
+    if let SymExpr::SymOffset(s, off) = sym {
+        let plus1 = SymExpr::SymOffset(s.clone(), off + 1).format_zilog();
+        if line.contains(&plus1) {
+            return true;
+        }
+        if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
+            let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
+            if line.contains(&minus1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scans backward from `ldir_pos` within the same basic block to identify the `src` (`HL`),
+/// `dst` (`DE`), and `len` (`BC`) loaded for `ldir`, plus whether `A` still holds `(M_cnt)`
+/// on entry to `ldir` and the earliest instruction index belonging to the setup.
+fn analyze_ldir_setup(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    start: usize,
+    ldir_pos: usize,
+) -> (
+    Option<SymExpr>,
+    Option<SymExpr>,
+    Option<LdirLenSpec>,
+    bool,
+    Option<usize>,
+) {
+    let mut src_mem: Option<SymExpr> = None;
+    let mut dst_mem: Option<SymExpr> = None;
+    let mut hl_done = false;
+    let mut de_done = false;
+    let mut b_val: Option<u8> = None;
+    let mut c_from_a = false;
+    let mut c_const: Option<u8> = None;
+    let mut bc_done = false;
+    let mut len_spec: Option<LdirLenSpec> = None;
+    let mut a_written_since_c = false;
+    let mut a_holds_cnt = false;
+    let mut a_loaded_from_hl = false;
+    let mut setup_first: Option<usize> = None;
+
+    let mut i = ldir_pos;
+    while i > start {
+        i -= 1;
+        match &kinds[i] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) | RuleKind::Directive => break,
+            RuleKind::Inst { inst, .. } => {
+                let eff = inst.effects();
+                if eff.flow != ControlFlow::Next || eff.unknown {
+                    break;
+                }
+                match inst {
+                    LirInst::Push(Reg16::BC) => {
+                        setup_first = Some(i);
+                        break;
+                    }
+                    LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    } if !hl_done => {
+                        src_mem = Some(addr.clone());
+                        hl_done = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld16Mem {
+                        dst: Reg16::DE,
+                        addr,
+                    } if !de_done => {
+                        dst_mem = Some(addr.clone());
+                        de_done = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld16Imm {
+                        dst: Reg16::BC,
+                        val: SymExpr::Addr(k),
+                    } if !bc_done && b_val.is_none() && !c_from_a && c_const.is_none() => {
+                        len_spec = Some(LdirLenSpec::Const(*k));
+                        bc_done = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld16Mem {
+                        dst: Reg16::BC,
+                        addr,
+                    } if !bc_done && b_val.is_none() && !c_from_a && c_const.is_none() => {
+                        len_spec = Some(LdirLenSpec::U16Mem(addr.clone()));
+                        bc_done = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(val),
+                    } if !bc_done && b_val.is_none() => {
+                        b_val = Some(*val);
+                        if let Some(c) = c_const {
+                            len_spec = Some(LdirLenSpec::Const(u16::from_le_bytes([c, *val])));
+                            bc_done = true;
+                        }
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::Imm(val),
+                    } if !bc_done && !c_from_a && c_const.is_none() => {
+                        c_const = Some(*val);
+                        if let Some(b) = b_val {
+                            len_spec = Some(LdirLenSpec::Const(u16::from_le_bytes([*val, b])));
+                            bc_done = true;
+                        }
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::Reg(Reg8::A),
+                    } if !bc_done && !c_from_a && c_const.is_none() => {
+                        c_from_a = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::LdMem8 { dst: Reg8::A, addr }
+                        if c_from_a && !bc_done && b_val == Some(0) =>
+                    {
+                        len_spec = Some(LdirLenSpec::U8Mem(addr.clone()));
+                        a_holds_cnt = !a_written_since_c;
+                        bc_done = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::HlInd,
+                    } if c_from_a && !bc_done && b_val == Some(0) && !a_loaded_from_hl => {
+                        a_loaded_from_hl = true;
+                        setup_first = Some(i);
+                    }
+                    LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val,
+                    } if a_loaded_from_hl && !bc_done => {
+                        len_spec = Some(LdirLenSpec::U8Mem(val.clone()));
+                        a_holds_cnt = !a_written_since_c;
+                        bc_done = true;
+                        setup_first = Some(i);
+                    }
+                    _ => {
+                        if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                            hl_done = true;
+                        }
+                        if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                            de_done = true;
+                        }
+                        if eff.writes.intersects(RegSet::r16(Reg16::BC)) {
+                            bc_done = true;
+                        }
+                        if eff.writes.intersects(RegSet::r8(Reg8::A)) {
+                            if !c_from_a {
+                                a_written_since_c = true;
+                            } else if !bc_done {
+                                bc_done = true;
+                            }
+                        }
+                        let writes_mem = matches!(
+                            inst,
+                            LirInst::StMem8 { .. }
+                                | LirInst::St16Mem { .. }
+                                | LirInst::StHlInd8 { .. }
+                                | LirInst::LdInd8 { .. }
+                                | LirInst::StInd16A(_)
+                        );
+                        if let Some(s) = &src_mem
+                            && writes_mem
+                            && sym_overlaps_word(&lines[i], s)
+                        {
+                            src_mem = None;
+                        }
+                        if let Some(d) = &dst_mem
+                            && writes_mem
+                            && sym_overlaps_word(&lines[i], d)
+                        {
+                            dst_mem = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (src_mem, dst_mem, len_spec, a_holds_cnt, setup_first)
+}
+
+/// Matches a single pointer-stride update `(M_ptr) = (M_ptr) + stride` starting at `start_pos`:
+///   `ld hl, (M_ptr); <load stride into DE>; add hl, de; ld (M_ptr), hl`
+/// or:
+///   `<load stride into DE>; ld hl, (M_ptr); add hl, de; ld (M_ptr), hl`
+/// Returns `(next_pos, M_ptr, stride, touches_a, new_a_holds_w)`.
+fn match_ptr_add_update(
+    kinds: &[RuleKind],
+    end: usize,
+    start_pos: usize,
+    len_spec: Option<&LdirLenSpec>,
+    a_holds_w: bool,
+) -> Option<(usize, SymExpr, Stride2D, bool, bool)> {
+    let mut pos = start_pos;
+    let next_code = |p: usize| -> Option<usize> {
+        let mut q = p;
+        while q < end {
+            match &kinds[q] {
+                RuleKind::EmptyOrComment => q += 1,
+                RuleKind::Inst { .. } => return Some(q),
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut ptr_sym: Option<SymExpr> = None;
+    let mut stride: Option<Stride2D> = None;
+    let mut touches_a = false;
+    let mut cur_a_holds_w = a_holds_w;
+    let mut saw_d_zero = false;
+    let mut saw_e_from_a = false;
+    let mut saw_hl_w_sym = false;
+
+    for _ in 0..8 {
+        let idx = next_code(pos)?;
+        let RuleKind::Inst { inst, .. } = &kinds[idx] else {
+            return None;
+        };
+        match inst {
+            LirInst::Ld16Mem {
+                dst: Reg16::HL,
+                addr,
+            } if ptr_sym.is_none() => {
+                ptr_sym = Some(addr.clone());
+                saw_hl_w_sym = false;
+                pos = idx + 1;
+            }
+            LirInst::Ld16Mem {
+                dst: Reg16::DE,
+                addr,
+            } if stride.is_none() && !saw_d_zero && !saw_e_from_a => {
+                if matches!(len_spec, Some(LdirLenSpec::U16Mem(w)) if w == addr) {
+                    stride = Some(Stride2D::EqualsWidth);
+                } else {
+                    stride = Some(Stride2D::Slot(addr.clone()));
+                }
+                pos = idx + 1;
+            }
+            LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::Addr(val),
+            } if stride.is_none() && !saw_d_zero && !saw_e_from_a => {
+                if matches!(len_spec, Some(LdirLenSpec::Const(w)) if w == val) {
+                    stride = Some(Stride2D::EqualsWidth);
+                } else {
+                    stride = Some(Stride2D::Const(*val));
+                }
+                pos = idx + 1;
+            }
+            LirInst::LdMem8 { dst: Reg8::A, addr }
+                if stride.is_none()
+                    && matches!(len_spec, Some(LdirLenSpec::U8Mem(w)) if w == addr) =>
+            {
+                touches_a = true;
+                cur_a_holds_w = true;
+                pos = idx + 1;
+            }
+            LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val,
+            } if stride.is_none()
+                && ptr_sym.is_none()
+                && matches!(len_spec, Some(LdirLenSpec::U8Mem(w)) if w == val) =>
+            {
+                saw_hl_w_sym = true;
+                pos = idx + 1;
+            }
+            LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            } if saw_hl_w_sym && stride.is_none() => {
+                touches_a = true;
+                cur_a_holds_w = true;
+                pos = idx + 1;
+            }
+            LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::HlInd,
+            } if saw_hl_w_sym && stride.is_none() && !saw_e_from_a => {
+                saw_e_from_a = true;
+                if saw_d_zero {
+                    stride = Some(Stride2D::EqualsWidth);
+                }
+                pos = idx + 1;
+            }
+            LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Imm(0),
+            } if stride.is_none() && !saw_d_zero => {
+                saw_d_zero = true;
+                if saw_e_from_a {
+                    stride = Some(Stride2D::EqualsWidth);
+                }
+                pos = idx + 1;
+            }
+            LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::A),
+            } if stride.is_none() && !saw_e_from_a && cur_a_holds_w => {
+                saw_e_from_a = true;
+                if saw_d_zero {
+                    stride = Some(Stride2D::EqualsWidth);
+                }
+                pos = idx + 1;
+            }
+            LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::DE,
+            } if ptr_sym.is_some() && stride.is_some() => {
+                let st_idx = next_code(idx + 1)?;
+                let RuleKind::Inst {
+                    inst:
+                        LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL,
+                        },
+                    ..
+                } = &kinds[st_idx]
+                else {
+                    return None;
+                };
+                if ptr_sym.as_ref() != Some(addr) {
+                    return None;
+                }
+                return Some((
+                    st_idx + 1,
+                    addr.clone(),
+                    stride.unwrap(),
+                    touches_a,
+                    cur_a_holds_w,
+                ));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Reuses post-`ldir` `HL` (`src + len`) and `DE` (`dst + len`) when straight-line code
+/// immediately following `ldir` advances `src` and/or `dst` by `len` (#836).
+pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut i = start;
+        while i < end {
+            if !matches!(
+                &kinds[i],
+                RuleKind::Inst {
+                    inst: LirInst::Ldir,
+                    ..
+                }
+            ) {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            let (src_mem, dst_mem, len_spec, a_holds_cnt, _) =
+                analyze_ldir_setup(lines, &kinds, start, i);
+            if (src_mem.is_none() && dst_mem.is_none()) || len_spec.is_none() {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            if src_mem.is_some() && src_mem == dst_mem {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            // Copy `ldir`, trailing `AsmEnd`/comments, and optional `pop bc` (which preserves HL/DE).
+            let mut after = i + 1;
+            let mut de_intact = true;
+            while after < end && matches!(&kinds[after], RuleKind::EmptyOrComment) {
+                after += 1;
+            }
+            if after < end
+                && matches!(
+                    &kinds[after],
+                    RuleKind::Inst {
+                        inst: LirInst::Pop(Reg16::BC),
+                        ..
+                    }
+                )
+            {
+                after += 1;
+            } else if after < end
+                && matches!(
+                    &kinds[after],
+                    RuleKind::Inst {
+                        inst: LirInst::Pop(Reg16::DE),
+                        ..
+                    }
+                )
+            {
+                de_intact = false;
+                after += 1;
+            }
+
+            // Match 1 or 2 consecutive `ptr += len` updates.
+            let mut matched: Vec<(bool, SymExpr)> = Vec::new(); // (is_src, sym)
+            let mut cur = after;
+            let mut cur_a = a_holds_cnt;
+            let mut any_touches_a = false;
+            for _ in 0..2 {
+                let Some((next_pos, sym, stride, touches_a, new_a)) =
+                    match_ptr_add_update(&kinds, end, cur, len_spec.as_ref(), cur_a)
+                else {
+                    break;
+                };
+                if stride != Stride2D::EqualsWidth {
+                    break;
+                }
+                let is_src = if src_mem.as_ref() == Some(&sym) && !matched.iter().any(|(s, _)| *s) {
+                    true
+                } else if de_intact
+                    && dst_mem.as_ref() == Some(&sym)
+                    && !matched.iter().any(|(s, _)| !*s)
+                {
+                    false
+                } else {
+                    break;
+                };
+                matched.push((is_src, sym));
+                any_touches_a |= touches_a;
+                cur_a = new_a;
+                cur = next_pos;
+            }
+
+            if matched.is_empty() {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            // Verify flags and DE (and A if modified without already holding cnt) are dead after `cur`.
+            let flags_dead = is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                cur,
+                RegSet::NONE,
+                FlagSet::ALL,
+            );
+            let de_dead = is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                cur,
+                RegSet::r16(Reg16::DE),
+                FlagSet::NONE,
+            );
+            let a_ok = !any_touches_a
+                || a_holds_cnt
+                || is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    cur,
+                    RegSet::r8(Reg8::A),
+                    FlagSet::NONE,
+                );
+            if !flags_dead || !de_dead || !a_ok {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            let hl_live_after = !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                cur,
+                RegSet::r16(Reg16::HL),
+                FlagSet::NONE,
+            );
+
+            // Emit `ldir` .. `after` verbatim.
+            for line in lines.iter().take(after).skip(i) {
+                out.push(line.clone());
+            }
+
+            // Emit direct stores from post-`ldir` HL / DE (store HL before any `ex de, hl`).
+            let last_is_dst = !matched.last().unwrap().0;
+            for &(is_src, ref sym) in &matched {
+                if is_src {
+                    out.push(LirLine::from(LirInst::St16Mem {
+                        addr: sym.clone(),
+                        src: Reg16::HL,
+                    }));
+                }
+            }
+            for &(is_src, ref sym) in &matched {
+                if !is_src {
+                    if last_is_dst && hl_live_after {
+                        out.push(LirLine::from(LirInst::ExDeHl));
+                        out.push(LirLine::from(LirInst::St16Mem {
+                            addr: sym.clone(),
+                            src: Reg16::HL,
+                        }));
+                    } else {
+                        out.push(LirLine::from(LirInst::St16Mem {
+                            addr: sym.clone(),
+                            src: Reg16::DE,
+                        }));
+                    }
+                }
+            }
+            i = cur;
+        }
+    }
+
+    out
+}
+
+/// Keeps both `src` (`HL`) and `dst` (`DE`) pointers (and `u8` row width `C`) live across a
+/// single-block 2D rectangular `djnz` + `ldir` loop, adding only `stride - width` after `ldir`
+/// while `BC` is free between `ldir` and `pop bc` (#836).
+pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut applied = false;
+
+        for (be_abs, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if applied {
+                break;
+            }
+            let (target, latch_start_abs) = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => (target.as_str(), be_abs),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(Cond::NZ),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(Cond::NZ),
+                            target,
+                        },
+                    ..
+                } => {
+                    let mut q = be_abs;
+                    let mut dec_b = None;
+                    while q > start {
+                        q -= 1;
+                        if matches!(kinds[q], RuleKind::EmptyOrComment) {
+                            continue;
+                        }
+                        if matches!(
+                            kinds[q],
+                            RuleKind::Inst {
+                                inst: LirInst::Dec8(Op8::Reg(Reg8::B)),
+                                ..
+                            }
+                        ) {
+                            dec_b = Some(q);
+                        }
+                        break;
+                    }
+                    let Some(db) = dec_b else {
+                        continue;
+                    };
+                    (target.as_str(), db)
+                }
+                _ => continue,
+            };
+            let Some(&hdr_abs) = label_pos.get(target) else {
+                continue;
+            };
+            if hdr_abs >= be_abs {
+                continue;
+            }
+
+            // Reject any external jump into `[hdr_abs..=be_abs]` (so `hdr_abs` is entered from
+            // outside strictly via fallthrough from `hdr_abs - 1`), and reject any outer loop
+            // wrapping `hdr_abs..=be_abs`.
+            let bad_cfg = kinds
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(start)
+                .any(|(idx, k)| {
+                    if idx >= hdr_abs && idx <= be_abs {
+                        // Reject internal branches/calls inside the loop body.
+                        if idx != be_abs
+                            && matches!(
+                                k,
+                                RuleKind::Inst {
+                                    inst: LirInst::Call { .. }
+                                        | LirInst::Jp { .. }
+                                        | LirInst::Jr { .. }
+                                        | LirInst::Djnz(_)
+                                        | LirInst::Ret(_),
+                                    ..
+                                }
+                            )
+                        {
+                            return true;
+                        }
+                        return false;
+                    }
+                    let RuleKind::Inst { inst, .. } = k else {
+                        return false;
+                    };
+                    let tgt = match inst {
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                        _ => None,
+                    };
+                    let Some(&tp) = tgt.and_then(|t| label_pos.get(t)) else {
+                        return false;
+                    };
+                    // External jump into loop OR backward jump from after loop to before/at loop.
+                    (tp >= hdr_abs && tp <= be_abs) || (idx > be_abs && tp <= hdr_abs)
+                });
+            if bad_cfg {
+                continue;
+            }
+
+            // Locate `push bc`, `ldir`, and `pop bc` inside `hdr_abs..be_abs`.
+            let mut ldir_pos = None;
+            for (idx, k) in kinds.iter().enumerate().take(be_abs).skip(hdr_abs + 1) {
+                if matches!(
+                    k,
+                    RuleKind::Inst {
+                        inst: LirInst::Ldir,
+                        ..
+                    }
+                ) {
+                    if ldir_pos.is_some() {
+                        ldir_pos = None;
+                        break;
+                    }
+                    ldir_pos = Some(idx);
+                }
+            }
+            let Some(ldir_pos) = ldir_pos else {
+                continue;
+            };
+
+            let (Some(m_src), Some(m_dst), Some(len_spec), a_holds_cnt, Some(setup_first)) =
+                analyze_ldir_setup(lines, &kinds, hdr_abs + 1, ldir_pos)
+            else {
+                continue;
+            };
+            if m_src == m_dst || !is_private_aun_ram(&m_src) || !is_private_aun_ram(&m_dst) {
+                continue;
+            }
+            // Require `setup_first` to be `push bc`, and any instructions between `hdr_abs` and
+            // `setup_first` to be dead pre-ldir residue (e.g. `xor a`, `ld hl, sym`, `ld a, (hl)`
+            // whose writes to A/HL/flags are overwritten before read in `setup_first..=ldir_pos`).
+            if !matches!(
+                &kinds[setup_first],
+                RuleKind::Inst {
+                    inst: LirInst::Push(Reg16::BC),
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let mut pre_dead_ok = true;
+            for k in kinds.iter().take(setup_first).skip(hdr_abs + 1) {
+                let RuleKind::Inst { inst, .. } = k else {
+                    continue;
+                };
+                match inst {
+                    LirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        src: Op8::Reg(Reg8::A),
+                    }
+                    | LirInst::Ld16Imm { dst: Reg16::HL, .. }
+                    | LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::HlInd,
+                    }
+                    | LirInst::LdMem8 { dst: Reg8::A, .. } => {}
+                    _ => {
+                        pre_dead_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !pre_dead_ok {
+                continue;
+            }
+
+            // Require `pop bc` immediately after `ldir` (skipping regions/comments).
+            let mut pos = ldir_pos + 1;
+            while pos < be_abs && matches!(&kinds[pos], RuleKind::EmptyOrComment) {
+                pos += 1;
+            }
+            if !matches!(
+                &kinds[pos],
+                RuleKind::Inst {
+                    inst: LirInst::Pop(Reg16::BC),
+                    ..
+                }
+            ) {
+                continue;
+            }
+            pos += 1;
+
+            // Match the two pointer stride updates (`M_src` and `M_dst`, in either order).
+            let Some((pos2, sym1, st1, _, a1)) =
+                match_ptr_add_update(&kinds, latch_start_abs, pos, Some(&len_spec), a_holds_cnt)
+            else {
+                continue;
+            };
+            let Some((pos3, sym2, st2, _, _)) =
+                match_ptr_add_update(&kinds, latch_start_abs, pos2, Some(&len_spec), a1)
+            else {
+                continue;
+            };
+            // Verify no other instructions remain before the loop latch (`djnz` / `dec b; jr nz`).
+            if (pos3..latch_start_abs).any(|k| matches!(kinds[k], RuleKind::Inst { .. })) {
+                continue;
+            }
+
+            let (src_stride, dst_stride) = if sym1 == m_src && sym2 == m_dst {
+                (st1, st2)
+            } else if sym1 == m_dst && sym2 == m_src {
+                (st2, st1)
+            } else {
+                continue;
+            };
+
+            // Validate width & stride slots.
+            let u8_w_mem = match &len_spec {
+                LdirLenSpec::U8Mem(m_w) if is_private_aun_ram(m_w) => Some(m_w.clone()),
+                _ => None,
+            };
+            let const_w = match &len_spec {
+                LdirLenSpec::Const(k) if *k >= 1 => Some(*k),
+                _ => None,
+            };
+            if u8_w_mem.is_none() && const_w.is_none() {
+                continue;
+            }
+
+            // Any `Stride2D::Slot(m_s)` must be a private `__aun_ram` word slot distinct from
+            // `m_src`/`m_dst`/`m_w`, and never read after `be_abs` (so we can subtract `w` in-place
+            // in the preheader).
+            let stride_slot_ok = |st: &Stride2D| -> bool {
+                let Stride2D::Slot(m_s) = st else {
+                    return true;
+                };
+                if !is_private_aun_ram(m_s) || *m_s == m_src || *m_s == m_dst {
+                    return false;
+                }
+                if let Some(m_w) = &u8_w_mem
+                    && sym_overlaps_word(
+                        &LirLine::from(LirInst::LdMem8 {
+                            dst: Reg8::A,
+                            addr: m_w.clone(),
+                        }),
+                        m_s,
+                    )
+                {
+                    return false;
+                }
+                // Ensure `m_s` is never referenced after `be_abs`.
+                !((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_s))
+            };
+            if !stride_slot_ok(&src_stride) || !stride_slot_ok(&dst_stride) {
+                continue;
+            }
+
+            // Exit liveness: `DE`, `A`, flags must be dead after `djnz`. `HL` may be live after
+            // `djnz` (originally held `sym2`, the last updated pointer); we restore `HL = sym2` on
+            // exit if live. Only hoist `u8` width into `C` across `djnz` when `C` is dead on exit.
+            let exit_dead_regs = RegSet::r16(Reg16::DE) | RegSet::r8(Reg8::A);
+            if !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be_abs + 1,
+                exit_dead_regs,
+                FlagSet::ALL,
+            ) {
+                continue;
+            }
+            let hoist_c_u8 = u8_w_mem.is_some()
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be_abs + 1,
+                    RegSet::r8(Reg8::C),
+                    FlagSet::NONE,
+                );
+            let hl_live_after = !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be_abs + 1,
+                RegSet::r16(Reg16::HL),
+                FlagSet::NONE,
+            );
+
+            let src_live_after = ((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_src));
+            let dst_live_after = ((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_dst));
+
+            // Build preheader setup (inserted immediately before `hdr_abs:`).
+            let mut pre: Vec<LirLine> = Vec::new();
+            let mut adjusted_slots: Vec<SymExpr> = Vec::new();
+
+            if let Some(m_w) = &u8_w_mem {
+                let need_de_w = matches!(src_stride, Stride2D::Slot(_))
+                    || matches!(dst_stride, Stride2D::Slot(_));
+                if hoist_c_u8 || need_de_w {
+                    pre.push(LirLine::from(LirInst::LdMem8 {
+                        dst: Reg8::A,
+                        addr: m_w.clone(),
+                    }));
+                }
+                if hoist_c_u8 {
+                    pre.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                }
+                if need_de_w {
+                    pre.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: Op8::Imm(0),
+                    }));
+                    pre.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                }
+                for st in [&src_stride, &dst_stride] {
+                    if let Stride2D::Slot(m_s) = st
+                        && !adjusted_slots.contains(m_s)
+                    {
+                        pre.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr: m_s.clone(),
+                        }));
+                        pre.push(LirLine::from(LirInst::Alu8 {
+                            op: AluOp8::Or,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        pre.push(LirLine::from(LirInst::SbcHl { src: Reg16::DE }));
+                        pre.push(LirLine::from(LirInst::St16Mem {
+                            addr: m_s.clone(),
+                            src: Reg16::HL,
+                        }));
+                        adjusted_slots.push(m_s.clone());
+                    }
+                }
+            } else if let Some(w_const) = const_w {
+                let need_de_w = matches!(src_stride, Stride2D::Slot(_))
+                    || matches!(dst_stride, Stride2D::Slot(_));
+                if need_de_w {
+                    pre.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val: SymExpr::Addr(w_const),
+                    }));
+                }
+                for st in [&src_stride, &dst_stride] {
+                    if let Stride2D::Slot(m_s) = st
+                        && !adjusted_slots.contains(m_s)
+                    {
+                        pre.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr: m_s.clone(),
+                        }));
+                        pre.push(LirLine::from(LirInst::Alu8 {
+                            op: AluOp8::Or,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        pre.push(LirLine::from(LirInst::SbcHl { src: Reg16::DE }));
+                        pre.push(LirLine::from(LirInst::St16Mem {
+                            addr: m_s.clone(),
+                            src: Reg16::HL,
+                        }));
+                        adjusted_slots.push(m_s.clone());
+                    }
+                }
+            }
+
+            pre.push(LirLine::from(LirInst::Ld16Mem {
+                dst: Reg16::HL,
+                addr: m_src.clone(),
+            }));
+            pre.push(LirLine::from(LirInst::Ld16Mem {
+                dst: Reg16::DE,
+                addr: m_dst.clone(),
+            }));
+
+            // Build new tight loop body!
+            let emit_add_adj =
+                |buf: &mut Vec<LirLine>, st: &Stride2D, len: &LdirLenSpec| match (st, len) {
+                    (Stride2D::EqualsWidth, _) => {}
+                    (Stride2D::Slot(m_s), _) => {
+                        buf.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::BC,
+                            addr: m_s.clone(),
+                        }));
+                        buf.push(LirLine::from(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::BC,
+                        }));
+                    }
+                    (Stride2D::Const(k), LdirLenSpec::Const(w)) => {
+                        let adj = k.wrapping_sub(*w);
+                        if adj != 0 {
+                            buf.push(LirLine::from(LirInst::Ld16Imm {
+                                dst: Reg16::BC,
+                                val: SymExpr::Addr(adj),
+                            }));
+                            buf.push(LirLine::from(LirInst::Add16 {
+                                dst: Reg16::HL,
+                                src: Reg16::BC,
+                            }));
+                        }
+                    }
+                    (Stride2D::Const(k), LdirLenSpec::U8Mem(m_w)) => {
+                        let k_lo = (*k & 0xFF) as u8;
+                        let k_hi = (*k >> 8) as u8;
+                        buf.push(LirLine::from(LirInst::LdMem8 {
+                            dst: Reg8::A,
+                            addr: m_w.clone(),
+                        }));
+                        buf.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::C,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        buf.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Imm(k_lo),
+                        }));
+                        buf.push(LirLine::from(LirInst::Alu8 {
+                            op: AluOp8::Sub,
+                            src: Op8::Reg(Reg8::C),
+                        }));
+                        buf.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::C,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        if k_hi == 0 {
+                            buf.push(LirLine::from(LirInst::Alu8 {
+                                op: AluOp8::Sbc,
+                                src: Op8::Reg(Reg8::A),
+                            }));
+                        } else {
+                            buf.push(LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Imm(k_hi),
+                            }));
+                            buf.push(LirLine::from(LirInst::Alu8 {
+                                op: AluOp8::Sbc,
+                                src: Op8::Imm(0),
+                            }));
+                        }
+                        buf.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::B,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        buf.push(LirLine::from(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::BC,
+                        }));
+                    }
+                    _ => unreachable!(),
+                };
+
+            let mut body: Vec<LirLine> = Vec::new();
+            body.push(lines[hdr_abs].clone()); // label
+            body.push(LirLine::from(LirInst::Push(Reg16::BC)));
+            if hoist_c_u8 {
+                body.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Imm(0),
+                }));
+            } else if let Some(m_w) = &u8_w_mem {
+                body.push(LirLine::from(LirInst::LdMem8 {
+                    dst: Reg8::A,
+                    addr: m_w.clone(),
+                }));
+                body.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                body.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Imm(0),
+                }));
+            } else if let Some(w_const) = const_w {
+                body.push(LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::BC,
+                    val: SymExpr::Addr(w_const),
+                }));
+            }
+            body.push(LirLine::from(LirInst::Ldir));
+            emit_add_adj(&mut body, &src_stride, &len_spec);
+            let need_dst_adj = match (&dst_stride, &len_spec) {
+                (Stride2D::EqualsWidth, _) => false,
+                (Stride2D::Const(k), LdirLenSpec::Const(w)) => k.wrapping_sub(*w) != 0,
+                _ => true,
+            };
+            if need_dst_adj {
+                body.push(LirLine::from(LirInst::ExDeHl));
+                emit_add_adj(&mut body, &dst_stride, &len_spec);
+                body.push(LirLine::from(LirInst::ExDeHl));
+            }
+            body.push(LirLine::from(LirInst::Pop(Reg16::BC)));
+            for line in lines.iter().take(be_abs + 1).skip(latch_start_abs) {
+                body.push(line.clone());
+            }
+
+            let mut post: Vec<LirLine> = Vec::new();
+            if src_live_after {
+                post.push(LirLine::from(LirInst::St16Mem {
+                    addr: m_src.clone(),
+                    src: Reg16::HL,
+                }));
+            }
+            if dst_live_after {
+                post.push(LirLine::from(LirInst::St16Mem {
+                    addr: m_dst.clone(),
+                    src: Reg16::DE,
+                }));
+            }
+            if hl_live_after && sym2 == m_dst {
+                post.push(LirLine::from(LirInst::ExDeHl));
+            }
+
+            let hdr_rel = hdr_abs - start;
+            let be_rel = be_abs - start;
+            let mut new_fn = Vec::with_capacity(fn_lines.len() + pre.len() + post.len());
+            new_fn.extend_from_slice(&fn_lines[..hdr_rel]);
+            new_fn.extend(pre);
+            new_fn.extend(body);
+            new_fn.extend(post);
+            new_fn.extend_from_slice(&fn_lines[(be_rel + 1)..]);
+            fn_lines = new_fn;
+            applied = true;
+        }
+
+        for line in fn_lines {
+            out.push(line);
+        }
+    }
+
+    out
+}

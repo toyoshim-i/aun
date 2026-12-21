@@ -846,6 +846,7 @@ pub(super) fn lower_strided_ldi_loops(
             )
         {
             guard_bb.term = Terminator::Goto(m.body);
+            super::prune_dead_pure_insts_in_block(f, m.guard);
         }
     }
 }

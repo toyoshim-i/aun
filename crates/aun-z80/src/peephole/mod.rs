@@ -856,6 +856,8 @@ fn optimize_chunk_inter(
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
+    lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
+    lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
     lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);

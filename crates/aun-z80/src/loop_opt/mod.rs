@@ -180,6 +180,86 @@ fn is_slot_proven_nonzero_by_dom(f: &IrFunction, target_bb: BlockId, slot: SlotI
     false
 }
 
+/// Drops pure instructions in `block_id` whose `dst` value is never used anywhere in `f` (#836).
+pub(super) fn prune_dead_pure_insts_in_block(f: &mut IrFunction, block_id: BlockId) {
+    let mut external_uses: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    for bb in &f.blocks {
+        if bb.id == block_id {
+            match bb.term {
+                Terminator::Branch { cond, .. } => {
+                    external_uses.insert(cond);
+                }
+                Terminator::Return(Some(v)) => {
+                    external_uses.insert(v);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                external_uses.insert(v);
+            });
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                external_uses.insert(cond);
+            }
+            Terminator::Return(Some(v)) => {
+                external_uses.insert(v);
+            }
+            _ => {}
+        }
+    }
+    let Some(bb) = f.blocks.iter_mut().find(|b| b.id == block_id) else {
+        return;
+    };
+    let mut live = external_uses;
+    let mut keep = vec![false; bb.insts.len()];
+    for (idx, inst) in bb.insts.iter().enumerate().rev() {
+        let is_pure = match inst {
+            IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. }
+            | IrInst::AddrGlobal { .. }
+            | IrInst::LoadLocal { .. }
+            | IrInst::UnOp { .. }
+            | IrInst::Cast { .. }
+            | IrInst::FieldAddr { .. }
+            | IrInst::IndexAddr { .. } => true,
+            IrInst::BinOp { op, mode, .. } => {
+                matches!(
+                    op,
+                    IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor
+                        | IrBinOp::Shl
+                        | IrBinOp::Shr
+                ) || (*mode == ArithMode::Wrapping && !matches!(op, IrBinOp::Div | IrBinOp::Rem))
+            }
+            _ => false,
+        };
+        let needed = !is_pure || inst.dst().is_some_and(|d| live.contains(&d));
+        if needed {
+            keep[idx] = true;
+            inst.for_each_use(|v| {
+                live.insert(v);
+            });
+        }
+    }
+    let mut i = 0;
+    bb.insts.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+}
+
 /// Select LDIR / unrolled LDI after scheduling, leaving any needed zero-trip guard intact.
 pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
     let local_ranges = program.local_ranges.clone();
@@ -438,6 +518,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 && matches!(guard_bb.term, Terminator::Branch { then_bb, .. } if then_bb == copy.body)
             {
                 guard_bb.term = Terminator::Goto(copy.body);
+                prune_dead_pure_insts_in_block(f, copy.guard);
             }
         }
         strided_ldi::lower_strided_ldi_loops(f, is_speed, &local_ranges);

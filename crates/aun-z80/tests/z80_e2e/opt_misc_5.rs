@@ -2141,3 +2141,140 @@ pub fn main() {
         "issue #835: NOP-only delay_cycles(17) must not spill/reload param `val` via __aun_ram:\n{fn_asm}"
     );
 }
+
+#[test]
+fn issue836_ldir_2d_rect_and_row_run_post_state_reuse() {
+    let src = r#"
+static mut VRAM: [u8; 320] @ 0xC000;
+static mut BUF: [u8; 64] @ 0xD000;
+
+#[inline(never)]
+fn copy_rect_2d_ldir(gv_in: u16, buf_in: u16, w: u8, h: u8, is_restore: bool) -> u16 {
+    if w == 0u8 || h == 0u8 {
+        return if is_restore { buf_in } else { gv_in };
+    }
+    let mut src: u16 = if is_restore { buf_in } else { gv_in };
+    let mut dst: u16 = if is_restore { gv_in } else { buf_in };
+    let ss: u16 = if is_restore { w as u16 } else { 80u16 };
+    let ds: u16 = if is_restore { 80u16 } else { w as u16 };
+    unsafe {
+        for _r in 0u8..h {
+            for x in 0u8..w {
+                mem_write_u8(dst +% (x as u16), mem_read_u8(src +% (x as u16)));
+            }
+            src = src +% ss;
+            dst = dst +% ds;
+        }
+    }
+    if is_restore { src } else { dst }
+}
+
+#[inline(never)]
+fn blit_row_run_ldir(src_in: u16, dst_in: u16, cnt: u8) -> u16 {
+    let mut src: u16 = src_in;
+    let mut dst: u16 = dst_in;
+    unsafe {
+        for i in 0u8..cnt {
+            mem_write_u8(dst +% (i as u16), mem_read_u8(src +% (i as u16)));
+        }
+        src = src +% (cnt as u16);
+        dst = dst +% (cnt as u16);
+    }
+    src +% dst
+}
+
+pub fn main() -> u16 {
+    for i in 0u8..4u8 {
+        VRAM[i as u16] = 0x10u8 +% i;
+        VRAM[80u16 +% (i as u16)] = 0x20u8 +% i;
+        VRAM[160u16 +% (i as u16)] = 0x30u8 +% i;
+    }
+    let end_buf = copy_rect_2d_ldir(0xC000u16, 0xD000u16, 4u8, 3u8, false);
+    // Restore to row 1 (offset 80 + 10)
+    let end_src = copy_rect_2d_ldir(0xC00Au16, 0xD000u16, 4u8, 3u8, true);
+    let run_sum = blit_row_run_ldir(0xD000u16, 0xC100u16, 4u8);
+    end_buf +% end_src +% run_sum
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #836");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #836");
+
+    let copy_asm = out
+        .asm_listing
+        .split("\ncopy_rect_2d_ldir:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let run_asm = out
+        .asm_listing
+        .split("\nblit_row_run_ldir:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+
+    // Check 2D rect loop: no dead pre-ldir `xor a`, keeps HL/DE/C live across `djnz`, uses `ld b, 0x00; ldir`.
+    let loop_body = copy_asm
+        .split("push bc\n    ld b, 0x00\n    ldir")
+        .nth(1)
+        .unwrap_or("")
+        .split("djnz ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        copy_asm.contains("push bc\n    ld b, 0x00\n    ldir")
+            && !loop_body.contains("ld de, (__aun_ram")
+            && !loop_body.contains("ld hl, (__aun_ram")
+            && !loop_body.contains("xor a"),
+        "issue #836: copy_rect_2d_ldir must keep HL/DE/C live across djnz without per-row src/dst reloads:\n{copy_asm}"
+    );
+    // Check row-run streaming: reuses post-LDIR HL/DE instead of reloading and adding cnt.
+    assert!(
+        run_asm.contains("ldir") && !run_asm.contains("add hl, de\n    ld (__aun_ram"),
+        "issue #836: blit_row_run_ldir must reuse post-LDIR HL/DE:\n{run_asm}"
+    );
+
+    // Execute on Z80 emulator and verify exact memory & return value!
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    // BUF should have the 3x4 saved rect:
+    assert_eq!(
+        &cpu.ram[0xD000..0xD00C],
+        &[
+            0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0x33
+        ]
+    );
+    // VRAM at 0xC00A, 0xC00A+80, 0xC00A+160 should have the restored 3x4 rect:
+    assert_eq!(&cpu.ram[0xC00A..0xC00E], &[0x10, 0x11, 0x12, 0x13]);
+    assert_eq!(
+        &cpu.ram[0xC00A + 80..0xC00E + 80],
+        &[0x20, 0x21, 0x22, 0x23]
+    );
+    assert_eq!(
+        &cpu.ram[0xC00A + 160..0xC00E + 160],
+        &[0x30, 0x31, 0x32, 0x33]
+    );
+    // blit_row_run_ldir copied 4 bytes from 0xD000 to 0xC100:
+    assert_eq!(&cpu.ram[0xC100..0xC104], &[0x10, 0x11, 0x12, 0x13]);
+    // Return value: end_buf (0xD00C) + end_src (0xD00C) + run_sum (0xD004 + 0xC104):
+    let expected: u16 = 0xD00Cu16
+        .wrapping_add(0xD00Cu16)
+        .wrapping_add(0xD004u16.wrapping_add(0xC104u16));
+    assert_eq!(cpu.hl(), expected, "return value mismatch");
+}
