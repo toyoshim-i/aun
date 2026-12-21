@@ -65,19 +65,20 @@ fn recognize(
         Terminator::Goto(yes) if yes == bb.id => None,
         _ => return None,
     };
-    let (src, dst, counter, count, const_count, is_cursor, is_ascending) =
-        if let Some((src, dst, counter, count, const_count, asc)) =
+    let (src, dst, src_is_cursor, dst_is_cursor, counter, count, const_count, is_ascending) =
+        if let Some((src, dst, sc, dc, counter, count, const_count, asc)) =
             match_body(f, bb, guard, cond, check, cfg)
         {
-            (src, dst, counter, count, const_count, true, asc)
+            (src, dst, sc, dc, counter, count, const_count, asc)
         } else if let Some(chk) = check
             && let Some((src, dst, counter, count)) =
                 match_indexed_body(f, bb, guard, cond, chk, cfg)
         {
-            (src, dst, counter, count, None, false, true)
+            (src, dst, false, false, counter, count, None, true)
         } else {
             return None;
         };
+    let is_cursor = src_is_cursor || dst_is_cursor;
     if src == counter
         || dst == counter
         || (is_cursor && (src == dst || (const_count.is_none() && (count == src || count == dst))))
@@ -91,11 +92,14 @@ fn recognize(
     // or remove an SSA definition used on an outgoing edge.
     // A cursor or counter slot that is coalesced with an outer-loop variable
     // is still safe to replace as long as it is dead on entry to `exit` (#680).
-    let mutated: &[SlotId] = if is_cursor {
-        &[src, dst, counter]
-    } else {
-        &[counter]
-    };
+    let mut mutated: Vec<SlotId> = Vec::with_capacity(3);
+    if src_is_cursor {
+        mutated.push(src);
+    }
+    if dst_is_cursor {
+        mutated.push(dst);
+    }
+    mutated.push(counter);
     if mutated
         .iter()
         .any(|&s| is_slot_live_at_block_entry(f, cfg, exit, s))
@@ -172,6 +176,7 @@ fn is_slot_live_at_block_entry(
     false
 }
 
+#[allow(clippy::type_complexity)]
 fn match_body(
     f: &IrFunction,
     bb: &BasicBlock,
@@ -179,7 +184,16 @@ fn match_body(
     cond: ValueId,
     check: Option<ValueId>,
     cfg: &cfg::Cfg,
-) -> Option<(SlotId, SlotId, SlotId, SlotId, Option<u16>, bool)> {
+) -> Option<(
+    SlotId,
+    SlotId,
+    bool,
+    bool,
+    SlotId,
+    SlotId,
+    Option<u16>,
+    bool,
+)> {
     use IrInst::*;
     let const_val_of = |v: ValueId| -> Option<i64> {
         f.blocks
@@ -204,6 +218,7 @@ fn match_body(
         match inst {
             ConstInt { .. }
             | LoadLocal { .. }
+            | Cast { .. }
             | BinOp { .. }
             | IndexAddr { elem_size: 1, .. }
             | FieldAddr { byte_offset: 1, .. } => {}
@@ -238,19 +253,25 @@ fn match_body(
 
     let (ld_idx, byte, s_addr) = load_ptr?;
     let (st_idx, d_addr, st_val) = store_ptr?;
-    if ld_idx >= st_idx || st_val != byte || store_locals.len() != 3 {
+    if ld_idx >= st_idx || st_val != byte || !(2..=3).contains(&store_locals.len()) {
         return None;
     }
 
-    let &(s_ld_idx, s_inst) = def_map.get(&s_addr)?;
-    let LoadLocal { slot: src, .. } = *s_inst else {
-        return None;
+    let direct_slot = |addr_v: ValueId| -> Option<(usize, SlotId)> {
+        let &(i, inst) = def_map.get(&addr_v)?;
+        match *inst {
+            LoadLocal { slot, .. } => Some((i, slot)),
+            _ => None,
+        }
     };
-    let &(d_ld_idx, d_inst) = def_map.get(&d_addr)?;
-    let LoadLocal { slot: dst, .. } = *d_inst else {
+    let s_direct = direct_slot(s_addr);
+    let d_direct = direct_slot(d_addr);
+    if s_direct.is_none() && d_direct.is_none() {
         return None;
-    };
-    if src == dst {
+    }
+    if let (Some((_, s)), Some((_, d))) = (s_direct, d_direct)
+        && s == d
+    {
         return None;
     }
 
@@ -300,12 +321,18 @@ fn match_body(
     let mut dst_updated = false;
     let mut counter_store: Option<(usize, SlotId, ValueId)> = None;
     for &(si, slot, val) in &store_locals {
-        if slot == src && !src_updated {
+        if let Some((s_ld_idx, src)) = s_direct
+            && slot == src
+            && !src_updated
+        {
             if si <= s_ld_idx || !is_unit_step_ptr(val, src, si) {
                 return None;
             }
             src_updated = true;
-        } else if slot == dst && !dst_updated {
+        } else if let Some((d_ld_idx, dst)) = d_direct
+            && slot == dst
+            && !dst_updated
+        {
             if si <= d_ld_idx || !is_unit_step_ptr(val, dst, si) {
                 return None;
             }
@@ -316,7 +343,7 @@ fn match_body(
             return None;
         }
     }
-    if !src_updated || !dst_updated {
+    if s_direct.is_some() != src_updated || d_direct.is_some() != dst_updated {
         return None;
     }
     let (counter_st_idx, counter, next) = counter_store?;
@@ -340,6 +367,76 @@ fn match_body(
             ci < counter_st_idx && matches!(cinst, LoadLocal { slot, .. } if *slot == counter)
         })
     {
+        return None;
+    }
+
+    // Resolve any indexed side (`base +% (counter as u16)` or `base +% counter`, #832).
+    let match_indexed_side = |addr_v: ValueId| -> Option<SlotId> {
+        if op != IrBinOp::Add {
+            return None;
+        }
+        let (_, inst) = *def_map.get(&addr_v)?;
+        let BinOp {
+            op: IrBinOp::Add,
+            ty: IrType::Int(IntType::U16),
+            lhs,
+            rhs,
+            ..
+        } = *inst
+        else {
+            return None;
+        };
+        let is_cnt = |v: ValueId| -> bool {
+            let Some(&(vi, i)) = def_map.get(&v) else {
+                return false;
+            };
+            if vi >= counter_st_idx {
+                return false;
+            }
+            match i {
+                LoadLocal {
+                    slot,
+                    ty: IrType::Int(IntType::U16),
+                    ..
+                } => *slot == counter,
+                Cast {
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                    ..
+                } => def_map.get(val).is_some_and(|&(ci, cinst)| {
+                    ci < counter_st_idx
+                        && matches!(cinst, LoadLocal { slot, .. } if *slot == counter)
+                }),
+                _ => false,
+            }
+        };
+        let base_v = if is_cnt(rhs) {
+            lhs
+        } else if is_cnt(lhs) {
+            rhs
+        } else {
+            return None;
+        };
+        let (_, base_inst) = *def_map.get(&base_v)?;
+        match *base_inst {
+            LoadLocal {
+                slot,
+                ty: IrType::Int(IntType::U16),
+                ..
+            } if slot != counter => Some(slot),
+            _ => None,
+        }
+    };
+    let src = match s_direct {
+        Some((_, s)) => s,
+        None => match_indexed_side(s_addr)?,
+    };
+    let dst = match d_direct {
+        Some((_, d)) => d,
+        None => match_indexed_side(d_addr)?,
+    };
+    if src == dst {
         return None;
     }
 
@@ -465,7 +562,16 @@ fn match_body(
             }
             _ => return None,
         };
-        (count, None)
+        let cc = if op == IrBinOp::Sub {
+            match const_val_of(init) {
+                Some(k) if (1..=65535).contains(&k) => Some(k as u16),
+                Some(0) if f.locals[counter as usize].ty == IrType::Int(IntType::U8) => Some(256),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (count, cc)
     } else {
         // Unconditional entry (`Terminator::Goto(bb.id)`): constant trip count (e.g. `0..8`)
         // or proven-nonzero runtime count (#743).
@@ -476,6 +582,11 @@ fn match_body(
                     && (1..=65535).contains(&k)
                 {
                     (counter, Some(k as u16))
+                } else if const_val_of(init) == Some(0)
+                    && f.locals[counter as usize].ty == IrType::Int(IntType::U8)
+                {
+                    // #832: Narrowed `0u16..256u16` countdown wraps `0u8 -> 255 -> ... -> 0` (256 trips).
+                    (counter, Some(256))
                 } else {
                     (counter, None)
                 }
@@ -496,7 +607,16 @@ fn match_body(
             _ => return None,
         }
     };
-    Some((src, dst, counter, count, const_count, op == IrBinOp::Add))
+    Some((
+        src,
+        dst,
+        src_updated,
+        dst_updated,
+        counter,
+        count,
+        const_count,
+        op == IrBinOp::Add,
+    ))
 }
 
 /// Recognizes the indexed volatile-copy form (#678):

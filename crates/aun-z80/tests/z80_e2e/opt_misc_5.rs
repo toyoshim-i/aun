@@ -1843,3 +1843,86 @@ pub fn main() -> u8 {
     assert_eq!(cpu.a, 0x00, "BSS should be zeroed by __aun_startup_init");
     assert_eq!(&cpu.ram[bss_addr..bss_addr + 4], &[0, 0, 0, 0]);
 }
+
+#[test]
+fn issue832_ldir_for_mixed_index_addr_mem_write_and_256b_copy() {
+    let src = r#"
+volatile static mut GVRAM_PLANE: [u8; 16000] @ 0xC000;
+
+#[inline(never)]
+pub fn save_rect(base: u16, dst: u16, w: u8, h: u8) {
+    if w == 0u8 { return; }
+    let mut row: u16 = base;
+    let mut d: u16 = dst;
+    for _r in 0u8..h {
+        for x in 0u8..w {
+            unsafe { mem_write_u8(d +% (x as u16), GVRAM_PLANE[row +% (x as u16)]); }
+        }
+        row = row +% 80u16;
+        d = d +% (w as u16);
+    }
+}
+
+#[inline(never)]
+pub fn copy_256(src: u16, dst: u16) {
+    for i in 0u16..256u16 {
+        unsafe { mem_write_u8(dst +% i, mem_read_u8(src +% i)); }
+    }
+}
+
+pub fn main() -> u8 {
+    save_rect(0u16, 0x9000u16, 4u8, 2u8);
+    copy_256(0x9000u16, 0x9100u16);
+    unsafe { mem_read_u8(0x9105u16) }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #832");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #832");
+
+    let save_asm = out
+        .asm_listing
+        .split("\nsave_rect:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        save_asm.contains("ldir"),
+        "issue #832: expected mixed IndexAddr + mem_write_u8 save_rect to lower to LDIR:\n{save_asm}"
+    );
+
+    let copy256_asm = out
+        .asm_listing
+        .split("\ncopy_256:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        copy256_asm.contains("ldir"),
+        "issue #832: expected 0u16..256u16 copy_256 to lower to LDIR:\n{copy256_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Row 0 at 0xC000: 1, 2, 3, 4; Row 1 at 0xC050: 11, 12, 13, 14
+    cpu.ram[0xC000..0xC004].copy_from_slice(&[1, 2, 3, 4]);
+    cpu.ram[0xC050..0xC054].copy_from_slice(&[11, 12, 13, 14]);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(cpu.a, 12);
+    assert_eq!(&cpu.ram[0x9100..0x9108], &[1, 2, 3, 4, 11, 12, 13, 14]);
+}

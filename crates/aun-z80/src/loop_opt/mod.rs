@@ -124,6 +124,62 @@ pub(crate) fn ldi_run_template(count: u16) -> String {
     s
 }
 
+/// Returns `true` if a dominating `if slot == 0 { return/exit }` branch proves `slot != 0`
+/// on entry to `target_bb` without any intervening store to `slot` (#832).
+fn is_slot_proven_nonzero_by_dom(f: &IrFunction, target_bb: BlockId, slot: SlotId) -> bool {
+    let cfg = aun_ir::cfg::Cfg::build(f);
+    let mut_in_fn = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot));
+    if mut_in_fn {
+        return false;
+    }
+    for dom_bb in &f.blocks {
+        if dom_bb.id == target_bb || !cfg.dominates(dom_bb.id, target_bb) {
+            continue;
+        }
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = dom_bb.term
+        else {
+            continue;
+        };
+        let Some(IrInst::BinOp { op, lhs, rhs, .. }) =
+            dom_bb.insts.iter().rev().find(|i| i.dst() == Some(cond))
+        else {
+            continue;
+        };
+        let is_slot = |v: ValueId| {
+            dom_bb.insts.iter().any(
+                |i| matches!(i, IrInst::LoadLocal { dst, slot: s, .. } if *dst == v && *s == slot),
+            )
+        };
+        let is_zero = |v: ValueId| {
+            dom_bb
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { dst, val: 0, .. } if *dst == v))
+        };
+        let nz_arm = match op {
+            IrBinOp::Eq if (is_slot(*lhs) && is_zero(*rhs)) || (is_slot(*rhs) && is_zero(*lhs)) => {
+                else_bb
+            }
+            IrBinOp::Ne if (is_slot(*lhs) && is_zero(*rhs)) || (is_slot(*rhs) && is_zero(*lhs)) => {
+                then_bb
+            }
+            _ => continue,
+        };
+        if cfg.dominates(nz_arm, target_bb) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Select LDIR / unrolled LDI after scheduling, leaving any needed zero-trip guard intact.
 pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
     let local_ranges = program.local_ranges.clone();
@@ -350,10 +406,25 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     }
                 }
             }
-            let count_range = copy
+            let mut count_range = copy
                 .const_count
                 .map(|k| (i64::from(k), i64::from(k)))
                 .or_else(|| resolve_slot_range(f, &local_ranges, copy.count));
+            if count_range.is_none_or(|(lo, _)| lo == 0)
+                && is_slot_proven_nonzero_by_dom(f, copy.guard, copy.count)
+            {
+                let hi = count_range.map_or_else(
+                    || {
+                        if f.locals[copy.count as usize].ty == u8_ty {
+                            255
+                        } else {
+                            65535
+                        }
+                    },
+                    |(_, h)| h,
+                );
+                count_range = Some((1, hi));
+            }
             let collapsed = nested_ldir::optimize_nested_ldir_row_loop(
                 f,
                 &copy,

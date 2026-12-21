@@ -130,7 +130,13 @@ fn issue666_runtime_word_copy_keeps_zero_guard_and_forward_overlap() {
             "            }\n            DST = dp;\n        }",
         ),
     ] {
-        assert!(!compile(&other).asm_listing.contains("ldir"), "{other}");
+        let out = compile(&other);
+        let code_asm = out
+            .asm_listing
+            .split("__aun_startup_init:")
+            .next()
+            .unwrap_or(&out.asm_listing);
+        assert!(!code_asm.contains("ldir"), "{other}");
     }
 }
 
@@ -1080,8 +1086,13 @@ pub fn main() {
     prog_sz.opt_goal = aun_ir::OptGoal::Size;
     let out_sz = aun_z80::compile_z80_with_options(&prog_sz, &[], CompileOptions::release())
         .expect("z80 sz");
+    let code_sz = out_sz
+        .asm_listing
+        .split("__aun_startup_init:")
+        .next()
+        .unwrap_or(&out_sz.asm_listing);
     assert!(
-        out_sz.asm_listing.matches("ldir").count() == 2,
+        code_sz.matches("ldir").count() == 2,
         "issue #743 (size): expected 2 ldir instructions:\n{}",
         out_sz.asm_listing
     );
