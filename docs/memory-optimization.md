@@ -53,12 +53,14 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
 - Look for large `const` tables or debug/demo helpers in `--memory-report` that are still reachable only from a single demo/test branch and remove or gate them behind `#[cfg(test)]`.
 - Use `pub(crate)` for helpers shared across Aun modules, and reserve `pub` (or `#[export_name]`) strictly for entry points called from `.s` files or separately built units. `pub` exports a linker symbol and pins the external calling convention, whereas `pub(crate)` keeps the helper eligible for internal WPO calling conventions, inlining, and dead-code elimination.
 
-## Step 3: Fix Resident & Parent FSM Bloat (LCA Demotion)
+## Step 3: Fix Resident & Parent FSM Bloat
 
 Every byte in `Resident` (or a parent `#[swap_boundary]` such as `InGame`) shrinks the remaining window for **every** child overlay sharing that `space`.
 
-- Inspect the **LCA-promoted to Resident** section of `--memory-report`.
-- If a helper is pinned in `Resident` because of one stray call from an unrelated state (e.g., `Title` or `Result` calling an `InGame` helper), break that dependency or move the cold caller into the appropriate subtree.
+- Unannotated internal helpers called only from incomparable sibling boundaries (`LCA(S) ∉ S`) are automatically cloned into their minimal covering boundaries so they do not bloat `Resident` or non-calling parents.
+- Inspect the **LCA-promoted to Resident** section of `--memory-report` for remaining Resident items (`pub` / `#[export_name]` / ISR / `AddrFn` / asm-called functions, ROM `const` tables, or helpers also called directly from `Resident`).
+- Prefer `pub(crate)` or private `fn` over `pub fn` for internal utilities so they are eligible for minimal-cover cloning instead of being pinned in `Resident`.
+- Put state-specific private helpers in `state S { fn ... }` or `impl Machine::State { fn ... }` (rather than pinning them to a parent or `Resident`), and only place a helper in a parent `impl Machine::Parent { ... }` / `#[overlay(Machine::Parent)]` when you intentionally want ROM/disk deduplication across all children of `Parent`.
 - Move scene-specific logic, `const` tables, and external `.s` modules (`[overlay_asm]`) out of Resident / parent states into deeper `#[swap_boundary]` leaf states so siblings reuse the same address window.
 - For singleton scene FSMs, mark the machine `#[dispatch(patchable)]`: Aun places per-state handler tables inside each overlay blob and drops unused `*_vtbl_*` tables from Resident.
 

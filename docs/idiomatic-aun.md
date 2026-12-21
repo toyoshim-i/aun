@@ -68,10 +68,17 @@ Choose between **hierarchical nesting (`state Parent { state Child ... }`)** and
 Aun splits overlay management cleanly between what static analysis can prove and what depends on target hardware/storage formats:
 
 - **Compiler / Linker (static)**:
-  - Partitions functions, ROM constants, private sub-machines, and state-owned `.s` modules across the HSM tree by **call-graph LCA**—helper code called by both `Stage1` and `Stage2` is promoted automatically into `InGame` (or resident memory if `Title` also calls it).
+  - Places state-owned code (`on <State>`, `state S { fn ... }`, `impl Machine::State { fn ... }`, `#[overlay(Machine::State)]`, `[overlay_asm]`) into its owning `#[swap_boundary]` blob.
+  - For unannotated internal helpers called from multiple boundaries `S`: keeps one shared copy when a single minimum ancestor `P ∈ S` calls it (including `Resident`), and automatically clones into the **minimal covering subset of `S`** when `LCA(S) ∉ S` (incomparable sibling boundaries) so unrelated sibling overlays never pay code or *Uchiguri* RAM for helpers they do not call.
   - Packs mutually exclusive sibling blobs top-down into the same target `space` / bank without manual slot addresses.
   - Lays out state-scoped `static mut` buffers (`state S { static mut BUF: ... in Bank; }`) as a sibling-sharing tree inside their target RAM/bank space.
   - Emits safe Resident transition trampolines (`__aun_tr_*`) that tail-jump out of an active overlay before swapping, ensuring running code never overwrites itself.
+
+### Organizing State Helpers: `on State` vs. `state S` / `impl Machine::State` vs. Top-Level `fn`
+
+- **`on <State> { fn ... }`**: Reserve strictly for dispatched machine methods (`&self`/`&mut self`) and `on_enter` / `on_exit` lifecycle hooks.
+- **`state S { fn ... }` / `impl Machine::State { fn ... }`**: Use for private helper functions owned by a state (or shared by a parent state and its descendants). They do not pollute SMC dispatch tables, automatically live in `S`'s overlay, can directly access `S`'s `static mut` buffers, and are hidden from `Resident` and sibling states. Use `impl Machine::State { ... }` when splitting large scenes/stages into separate `.aun` files.
+- **Unannotated top-level `fn` (including library helpers)**: Leave unannotated when a utility is shared across unrelated sibling scenes (e.g., `Front::Oped` and `Play::System`). Aun clones it only into the calling overlays' minimal cover without taxing `Resident` or tight sibling leaves. If you explicitly want a single shared copy in a parent boundary for disk/ROM deduplication, move it into `impl Machine::Parent { ... }` or annotate it with `#[overlay(Machine::Parent)]`.
 - **Application / HAL (runtime)**:
   - Reads data from disk, cartridge ROM, or RAM disk.
   - Handles decompression (ZX0, LZ, RLE) and direct VRAM/hardware transfers.
