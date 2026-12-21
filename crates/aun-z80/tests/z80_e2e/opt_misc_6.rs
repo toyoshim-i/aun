@@ -121,3 +121,87 @@ pub fn main() -> u8 {
         "expected illegal cross-overlay call, got: {err}"
     );
 }
+
+#[test]
+fn issue841_preserve_parent_state_smc_forwarding_stubs_for_child_swap_boundary_tables() {
+    // Case 1: Resident parent state (`Play`) with child `#[swap_boundary]` states inheriting
+    // a 3-byte tail-call forwarding method (`app_run -> play_run`).
+    let src_resident_parent = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+
+    on Boot {
+        fn app_run(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        fn app_run(&mut self) -> u8 { play_run() }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[inline(never)]
+fn play_run() -> u8 { 7u8 }
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    G_GAME.app_run()
+}
+"#;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let prog1 = aun_front::compile_str(0, src_resident_parent).expect("front #841 case 1");
+    aun_z80::compile_z80_with_options(&prog1, &[], opts.clone()).expect(
+        "issue #841: Resident parent SMC forwarding stub must stay defined for child overlays",
+    );
+
+    // Case 2: Nested `#[swap_boundary]` parent state (`Play`) with child `#[swap_boundary]` states.
+    let src_nested_parent = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+
+    on Boot {
+        fn app_run(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        fn app_run(&mut self) -> u8 { play_run() }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[overlay(Game::Play)]
+#[inline(never)]
+fn play_run() -> u8 { 9u8 }
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    G_GAME.app_run()
+}
+"#;
+    let prog2 = aun_front::compile_str(0, src_nested_parent).expect("front #841 case 2");
+    aun_z80::compile_z80_with_options(&prog2, &[], opts)
+        .expect("issue #841: nested #[swap_boundary] parent SMC forwarding stub must stay defined");
+}

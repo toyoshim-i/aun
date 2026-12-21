@@ -667,13 +667,71 @@ pub(crate) fn inject_descendant_narrowed_state_syms(
     }
 }
 
+/// #841: Returns all SMC state-method / on_exit symbols referenced by any machine state's SMC
+/// table that is NOT emitted inside `stream` (e.g., child `#[swap_boundary]` overlay tables
+/// referencing a parent state's inherited forwarding method in Resident or an ancestor overlay).
+pub(crate) fn external_smc_table_syms(
+    program: &IrProgram,
+    stream: &lir::LirEmission,
+) -> HashSet<String> {
+    let mut protected = HashSet::new();
+    let local_labels: HashSet<&str> = stream
+        .lines()
+        .iter()
+        .filter_map(|l| match &l.item {
+            lir::LirItem::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
+        })
+        .collect();
+    for mdef in &program.machines {
+        if !mdef.smc {
+            continue;
+        }
+        let has_boundaries = mdef
+            .states
+            .iter()
+            .any(|s| s.swap_boundary || s.overlay_slot.is_some());
+        if !has_boundaries {
+            continue;
+        }
+        for st in &mdef.states {
+            let in_boundary = mdef.ancestors(st.id).into_iter().any(|aid| {
+                mdef.states
+                    .get(aid as usize)
+                    .is_some_and(|a| a.swap_boundary || a.overlay_slot.is_some())
+            });
+            if !in_boundary {
+                continue;
+            }
+            let tbl_lbl = format!("{}_smc_tbl_s{}", mdef.name, st.id);
+            if local_labels.contains(tbl_lbl.as_str()) {
+                continue;
+            }
+            for &fid in st.methods.values().chain(st.on_exit.iter()) {
+                if let Some(f) = program.functions.get(fid as usize) {
+                    protected.insert(analysis::z80_sym(&f.name));
+                }
+            }
+            for ((mid, _), st_map) in &program.naked_state_methods {
+                if *mid == mdef.id
+                    && let Some(&eid) = st_map.get(&st.id)
+                    && let Some(ef) = program.externs.get(eid as usize)
+                {
+                    protected.insert(analysis::z80_sym(&ef.name));
+                }
+            }
+        }
+    }
+    protected
+}
+
 pub(crate) fn overlay_protected_smc_syms(
     program: &IrProgram,
     machine_id: u32,
     state_id: u8,
     stream: &lir::LirEmission,
 ) -> HashSet<String> {
-    let mut protected = HashSet::new();
+    let mut protected = external_smc_table_syms(program, stream);
     let Some(mdef) = program.machines.get(machine_id as usize) else {
         return protected;
     };

@@ -294,7 +294,8 @@ pub fn compile_z80_sdasz80(
         Some(&analysis.remat_info(program, &layout)),
         program.opt_goal == aun_ir::OptGoal::Size,
     );
-    let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
+    let res_protected = pipeline_overlay::external_smc_table_syms(program, &opt_asm);
+    let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &res_protected);
     let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
     let di_leaf_fns = peephole::build_di_leaf_fns(program, &analysis);
     let opt_asm = peephole::promote_di_leaf_spills_to_exx(
@@ -535,8 +536,9 @@ impl<'a> PipelineEnv<'a> {
             Some(&self.analysis.remat_info(self.program, cur_layout)),
             self.program.opt_goal == aun_ir::OptGoal::Size,
         );
+        let res_protected = pipeline_overlay::external_smc_table_syms(self.program, &opt_asm);
         let opt_asm =
-            peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &HashSet::new());
+            peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &res_protected);
         let opt_asm =
             peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
         let di_leaf_fns = peephole::build_di_leaf_fns(self.program, &self.analysis);
