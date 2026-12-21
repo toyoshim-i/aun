@@ -2278,3 +2278,85 @@ pub fn main() -> u16 {
         .wrapping_add(0xD004u16.wrapping_add(0xC104u16));
     assert_eq!(cpu.hl(), expected, "return value mismatch");
 }
+
+#[test]
+fn issue837_sp_xor8_fast_fuses_sla_jr_nc_and_avoids_ix_rmw_and_ram_spills() {
+    let src = r#"
+static mut VRAM: [u8; 700] @ 0xC000;
+static mut DELTA: [u8; 16] @ 0xD000;
+
+#[inline(never)]
+fn sp_xor8_fast(g_in: u16, p_in: u16, fm_in: u8) -> u16 {
+    let mut g: u16 = g_in;
+    let mut p: u16 = p_in;
+    let mut fm: u8 = fm_in;
+    unsafe {
+        for _k in 0u8..8u8 {
+            if (fm & 0x80u8) != 0u8 {
+                mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                p = p +% 1u16;
+            }
+            fm = fm << 1u8;
+            g = g +% 80u16;
+        }
+    }
+    p
+}
+
+pub fn main() -> u16 {
+    for r in 0u8..8u8 {
+        VRAM[(r as u16) * 80u16] = 0xA0u8 +% r;
+    }
+    DELTA[0] = 0x0Fu8;
+    DELTA[1] = 0xF0u8;
+    DELTA[2] = 0x55u8;
+    // Bitmask 0b1010_0001 -> rows 0, 2, 7 XORed with DELTA[0..3]
+    sp_xor8_fast(0xC000u16, 0xD000u16, 0xA1u8)
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #837");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #837");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nsp_xor8_fast:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+
+    assert!(
+        fn_asm.contains("sla c\n    jr nc,")
+            && fn_asm.contains("xor (hl)\n    ld (hl), a")
+            && fn_asm.contains("add hl, de\n    djnz")
+            && !fn_asm.contains("__aun_ram")
+            && !fn_asm.contains("add ix, de"),
+        "issue #837: sp_xor8_fast must fuse sla c; jr nc, hoist DE=80, keep g in HL and p in IX with 0 RAM spills:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert_eq!(
+        cpu.hl(),
+        0xD003,
+        "returned p must advance by popcount(0xA1)=3"
+    );
+    assert_eq!(cpu.ram[0xC000], 0xA0 ^ 0x0F);
+    assert_eq!(cpu.ram[0xC000 + 80], 0xA1);
+    assert_eq!(cpu.ram[0xC000 + 160], 0xA2 ^ 0xF0);
+    assert_eq!(cpu.ram[0xC000 + 560], 0xA7 ^ 0x55);
+}

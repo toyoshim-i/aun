@@ -32,6 +32,7 @@ mod loop_cursor_cold;
 mod loop_djnz;
 mod loop_hl;
 mod loop_ldir;
+mod loop_shift_ptr;
 mod loop_u8_spill;
 mod opt_wave;
 mod opt_wave_ext;
@@ -853,6 +854,8 @@ fn optimize_chunk_inter(
     lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
+    lines = loop_shift_ptr::fuse_msb_lsb_test_and_shift(&lines);
+    lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
