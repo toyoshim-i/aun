@@ -1,6 +1,67 @@
 use super::super::*;
 
 impl<'a> FnLowerer<'a> {
+    pub(in crate::check) fn extract_borrow_places(&self, expr: &Expr) -> Vec<BorrowPlace> {
+        match &expr.kind {
+            ExprKind::Ref { mutable, expr } => {
+                let mut places = self.extract_place_paths(expr);
+                for p in &mut places {
+                    p.mutable = *mutable;
+                }
+                places
+            }
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    if let Some(aliases) = self.ref_aliases.get(&v.slot) {
+                        return aliases.clone();
+                    }
+                    match v.ty {
+                        IrType::Ref { mutable, .. }
+                        | IrType::Slice { mutable, .. }
+                        | IrType::VolatileRef { mutable, .. } => {
+                            return vec![BorrowPlace {
+                                root: name.clone(),
+                                fields: Vec::new(),
+                                mutable,
+                            }];
+                        }
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn extract_place_paths(&self, expr: &Expr) -> Vec<BorrowPlace> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name)
+                    && let Some(aliases) = self.ref_aliases.get(&v.slot)
+                {
+                    return aliases.clone();
+                }
+                vec![BorrowPlace {
+                    root: name.clone(),
+                    fields: Vec::new(),
+                    mutable: false,
+                }]
+            }
+            ExprKind::Field { base, field } => {
+                let mut ps = self.extract_place_paths(base);
+                for p in &mut ps {
+                    p.fields.push(field.clone());
+                }
+                ps
+            }
+            ExprKind::Deref(inner) | ExprKind::SliceIndex { base: inner, .. } => {
+                self.extract_place_paths(inner)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn lower_call_expr(
         &mut self,
         expr: &Expr,
@@ -8,20 +69,28 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<(ValueId, IrType)> {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
-                // Check second-class borrow aliasing across call arguments (AD-3)
-                let borrows: Vec<(BorrowPlace, Span)> = args
+                // Check second-class borrow aliasing across call arguments (AD-3),
+                // resolving local reference aliases (`let r = &mut a; f(r, &mut a)`).
+                let arg_borrows: Vec<(Vec<BorrowPlace>, Span)> = args
                     .iter()
-                    .filter_map(|a| Self::extract_borrow_place(a).map(|p| (p, a.span)))
+                    .filter_map(|a| {
+                        let ps = self.extract_borrow_places(a);
+                        (!ps.is_empty()).then_some((ps, a.span))
+                    })
                     .collect();
-                for i in 0..borrows.len() {
-                    for j in (i + 1)..borrows.len() {
-                        if borrows[i].0.conflicts_with(&borrows[j].0) {
+                for i in 0..arg_borrows.len() {
+                    for j in (i + 1)..arg_borrows.len() {
+                        if let Some(conflict) = arg_borrows[i]
+                            .0
+                            .iter()
+                            .find(|pi| arg_borrows[j].0.iter().any(|pj| pi.conflicts_with(pj)))
+                        {
                             self.checker.error(
                                 format!(
                                     "aliasing violation: conflicting borrow of `{}` in function call (AD-3)",
-                                    borrows[i].0.root
+                                    conflict.root
                                 ),
-                                borrows[j].1,
+                                arg_borrows[j].1,
                             );
                         }
                     }

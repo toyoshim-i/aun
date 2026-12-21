@@ -930,7 +930,16 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     (raw_val, init_ty)
                 };
+                let init_borrows = self.extract_borrow_places(init);
                 let slot = self.alloc_local(name.clone(), final_ty.clone(), *mutable);
+                if !init_borrows.is_empty()
+                    && matches!(
+                        final_ty,
+                        IrType::Ref { .. } | IrType::Slice { .. } | IrType::VolatileRef { .. }
+                    )
+                {
+                    self.ref_aliases.insert(slot, init_borrows);
+                }
                 if let Some(sp) = space {
                     let fid = self.func().id;
                     self.checker
@@ -1046,6 +1055,19 @@ impl<'a> FnLowerer<'a> {
                     };
                     self.check_range_assign(final_val, &v.ty, target_range, *span);
                     self.narrowed_locals.remove(&v.slot);
+                    if *op == AssignOp::Assign
+                        && matches!(v.ty, IrType::Ref { .. } | IrType::VolatileRef { .. })
+                    {
+                        let rhs_borrows = self.extract_borrow_places(value);
+                        if !rhs_borrows.is_empty() {
+                            let entry = self.ref_aliases.entry(v.slot).or_default();
+                            for p in rhs_borrows {
+                                if !entry.contains(&p) {
+                                    entry.push(p);
+                                }
+                            }
+                        }
+                    }
                     self.emit(IrInst::StoreLocal {
                         slot: v.slot,
                         val: final_val,
@@ -2268,36 +2290,6 @@ impl<'a> FnLowerer<'a> {
                     .error("expression is not an addressable place", expr.span);
                 None
             }
-        }
-    }
-
-    pub(super) fn extract_borrow_place(expr: &Expr) -> Option<BorrowPlace> {
-        match &expr.kind {
-            ExprKind::Ref { mutable, expr } => {
-                let mut place = Self::extract_place_path(expr)?;
-                place.mutable = *mutable;
-                Some(place)
-            }
-            _ => None,
-        }
-    }
-
-    fn extract_place_path(expr: &Expr) -> Option<BorrowPlace> {
-        match &expr.kind {
-            ExprKind::Ident(name) => Some(BorrowPlace {
-                root: name.clone(),
-                fields: Vec::new(),
-                mutable: false,
-            }),
-            ExprKind::Field { base, field } => {
-                let mut p = Self::extract_place_path(base)?;
-                p.fields.push(field.clone());
-                Some(p)
-            }
-            ExprKind::Deref(inner) | ExprKind::SliceIndex { base: inner, .. } => {
-                Self::extract_place_path(inner)
-            }
-            _ => None,
         }
     }
 

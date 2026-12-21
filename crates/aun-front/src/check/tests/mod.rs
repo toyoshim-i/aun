@@ -28,27 +28,83 @@ fn reject_mutable_aliasing_allow_disjoint_fields() {
     let src = r#"
             struct Pair { a: u8, b: u8 }
             fn swap(x: &mut u8, y: &mut u8) { let t: u8 = *x; *x = *y; *y = t; }
+            fn read2(x: &u8, y: &u8) -> u8 { *x +% *y }
             fn ok() {
                 let mut p: Pair = Pair { a: 1, b: 2 };
                 swap(&mut p.a, &mut p.b);
+                let r = &mut p.a;
+                swap(r, &mut p.b);
+                let mut v: u8 = 3;
+                let s = &v;
+                let _ = read2(s, &v);
             }
         "#;
     let file = Parser::parse_str(0, src).unwrap();
-    Checker::check_and_lower(&file).expect("disjoint field borrows should pass");
+    Checker::check_and_lower(&file).expect("disjoint field & shared borrows should pass");
 
-    let bad_src = r#"
+    for bad_src in [
+        r#"
             fn swap(x: &mut u8, y: &mut u8) {}
             fn bad() {
                 let mut a: u8 = 1;
                 swap(&mut a, &mut a);
             }
-        "#;
-    let bad_file = Parser::parse_str(0, bad_src).unwrap();
-    let errs = Checker::check_and_lower(&bad_file).unwrap_err();
-    assert!(
-        errs.iter()
-            .any(|d| d.message.contains("aliasing violation"))
-    );
+        "#,
+        // Local mutable reference alias passed alongside `&mut a`
+        r#"
+            fn f(x: &mut u8, y: &mut u8) { *x = 2; *y = 3; }
+            fn bad() {
+                let mut a: u8 = 1;
+                let r = &mut a;
+                f(r, &mut a);
+            }
+        "#,
+        // Chained local reference alias (`let r2 = r;`)
+        r#"
+            fn f(x: &mut u8, y: &mut u8) { *x = 2; *y = 3; }
+            fn bad() {
+                let mut a: u8 = 1;
+                let r = &mut a;
+                let r2 = r;
+                f(r2, &mut a);
+            }
+        "#,
+        // Immutable local alias + mutable borrow of same root
+        r#"
+            fn f(x: &u8, y: &mut u8) { *y = *x; }
+            fn bad() {
+                let mut a: u8 = 1;
+                let r = &a;
+                f(r, &mut a);
+            }
+        "#,
+        // Conflicting field alias (`let r = &mut p.a; swap(r, &mut p.a)`)
+        r#"
+            struct Pair { a: u8, b: u8 }
+            fn swap(x: &mut u8, y: &mut u8) {}
+            fn bad() {
+                let mut p: Pair = Pair { a: 1, b: 2 };
+                let r = &mut p.a;
+                swap(r, &mut p.a);
+            }
+        "#,
+        // Mutable reference parameter aliased across two call arguments
+        r#"
+            fn f(x: &mut u8, y: &mut u8) {}
+            fn bad(x: &mut u8) {
+                f(x, x);
+            }
+        "#,
+    ] {
+        let bad_file = Parser::parse_str(0, bad_src).unwrap();
+        let errs = Checker::check_and_lower(&bad_file)
+            .expect_err(&format!("expected aliasing error for:\n{bad_src}"));
+        assert!(
+            errs.iter()
+                .any(|d| d.message.contains("aliasing violation")),
+            "expected aliasing violation for:\n{bad_src}\ngot: {errs:?}"
+        );
+    }
 }
 
 #[test]

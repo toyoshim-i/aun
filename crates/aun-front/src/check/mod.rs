@@ -573,6 +573,9 @@ struct FnLowerer<'a> {
     /// Local `Cursor` / `CursorMut` split scalar slots:
     /// `ptr_slot -> (rem_slot, is_cursor_mut)` (#189).
     pub(super) cursor_locals: HashMap<SlotId, (SlotId, bool)>,
+    /// Borrow-place provenance for local reference bindings (`let r = &mut a;`) used to
+    /// enforce AD-3 exclusivity across aliases in call arguments.
+    pub(super) ref_aliases: HashMap<SlotId, Vec<BorrowPlace>>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -691,6 +694,7 @@ impl<'a> FnLowerer<'a> {
             soa_elem_vars: HashMap::new(),
             rdepth_active: None,
             cursor_locals: HashMap::new(),
+            ref_aliases: HashMap::new(),
         }
     }
 
