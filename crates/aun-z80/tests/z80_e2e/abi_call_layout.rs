@@ -2317,3 +2317,68 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
     assert_eq!(cpu.a, 0, "issue #608 runtime failed at check {}", cpu.a);
 }
+
+#[test]
+fn target_independent_fn_ptr_executes_on_z80_vm() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+        }
+
+        #[stack(16)]
+        type BinOp = fn(u8, u8) -> u8;
+
+        fn add_op(a: u8, b: u8) -> u8 {
+            let tmp: u8 = a +% b;
+            tmp
+        }
+
+        fn sub_op(a: u8, b: u8) -> u8 {
+            let tmp: u8 = a -% b;
+            tmp
+        }
+
+        fn apply(op: BinOp, a: u8, b: u8) -> u8 {
+            let saved: u8 = a +% 1u8;
+            let res: u8 = op(a, b);
+            res +% (saved -% a)
+        }
+
+        pub fn main() -> u16 {
+            let r1: u8 = apply(add_op, 10u8, 5u8);
+            let r2: u8 = apply(sub_op, 20u8, 7u8);
+            ((r1 as u16) << 8u16) | (r2 as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front fn ptr z80");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 fn ptr");
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "#[stack(16)] on target-independent fn ptr should keep static stack bounded: {:?}",
+        out.stack_analysis.unknowns
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), (16u16 << 8) | 14u16);
+}

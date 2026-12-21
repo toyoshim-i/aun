@@ -827,3 +827,29 @@ pub fn check(len: u32, gain: i32) -> i32 {
         }
     }
 }
+
+#[test]
+fn target_independent_fn_ptr_executes_on_wasm_vm() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        type TriOp = fn(u32, u32, u32) -> u32;
+
+        fn sum3(a: u32, b: u32, c: u32) -> u32 { a +% b +% c }
+        fn mul_add(a: u32, b: u32, c: u32) -> u32 { (a *% b) +% c }
+
+        fn dispatch(sel: u8, a: u32, b: u32, c: u32) -> u32 {
+            let f: TriOp = if sel == 0u8 { sum3 } else { mul_add };
+            f(a, b, c)
+        }
+
+        pub fn run(sel: u8, a: u32, b: u32, c: u32) -> u32 {
+            dispatch(sel, a, b, c)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm fn ptr");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm fn ptr");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[0, 10, 20, 30]).unwrap(), Some(60));
+    assert_eq!(vm.call_export("run", &[1, 6, 7, 5]).unwrap(), Some(47));
+}

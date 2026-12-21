@@ -25,6 +25,161 @@ impl Checker {
         id
     }
 
+    pub(in crate::check) fn build_aun_fn_ptr_sig(
+        &mut self,
+        param_tys: Vec<IrType>,
+        ret_ty: Option<IrType>,
+        requires_di: bool,
+        requires_banks: Vec<String>,
+        span: Span,
+    ) -> IrFnPtrSig {
+        let arch = self
+            .program
+            .target
+            .as_ref()
+            .map(|t| t.arch.as_str())
+            .unwrap_or("z80");
+
+        match arch {
+            "z80" => {
+                let mut resolved_params = Vec::with_capacity(param_tys.len());
+                if param_tys.len() > 2 {
+                    self.error(
+                        format!(
+                            "target-independent `fn(...)` pointer on `z80` supports at most 2 register parameters, found {}",
+                            param_tys.len()
+                        ),
+                        span,
+                    );
+                }
+                for (idx, pty) in param_tys.into_iter().enumerate() {
+                    let sz = self.program.type_size(&pty);
+                    let reg = match (idx, sz) {
+                        (0, 1) => "A",
+                        (0, 2) => "HL",
+                        (1, 1) => "E",
+                        (1, 2) => "DE",
+                        _ => {
+                            if idx < 2 {
+                                self.error(
+                                    format!(
+                                        "`fn(...)` parameter {idx} size {sz}B is not register-passed on `z80`"
+                                    ),
+                                    span,
+                                );
+                            }
+                            ""
+                        }
+                    };
+                    resolved_params.push((pty, reg.to_string()));
+                }
+                let resolved_ret = ret_ty.map(|rty| {
+                    let sz = self.program.type_size(&rty);
+                    let reg = match sz {
+                        1 => "A",
+                        2 => "HL",
+                        4 => "DEHL",
+                        _ => {
+                            self.error(
+                                format!(
+                                    "`fn(...)` return type `{rty:?}` ({sz}B) is not register-returned on `z80`"
+                                ),
+                                span,
+                            );
+                            ""
+                        }
+                    };
+                    (rty, reg.to_string())
+                });
+                IrFnPtrSig {
+                    params: resolved_params,
+                    ret: resolved_ret,
+                    clobbers: Some(vec![
+                        "AF".to_string(),
+                        "BC".to_string(),
+                        "DE".to_string(),
+                        "HL".to_string(),
+                    ]),
+                    requires_di,
+                    requires_banks,
+                    wcet_tstates: None,
+                    stack_bytes: None,
+                }
+            }
+            "mcs51" => {
+                let mut next_r1 = 7u8;
+                let mut next_r2 = 2u8;
+                let resolved_params = param_tys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, pty)| {
+                        let sz = self.program.type_size(&pty);
+                        let reg = match (idx, sz) {
+                            (0, 1) => "A".to_string(),
+                            (0, 2) => "DPTR".to_string(),
+                            (0, 4) => "R2R3R4R5".to_string(),
+                            (_, 1) => {
+                                let r = format!("R{next_r1}");
+                                next_r1 = next_r1.saturating_sub(1);
+                                r
+                            }
+                            (_, 2) => {
+                                let r = format!("R{}R{}", next_r2, next_r2 + 1);
+                                next_r2 = (next_r2 + 2).min(6);
+                                r
+                            }
+                            _ => "R2R3R4R5".to_string(),
+                        };
+                        (pty, reg)
+                    })
+                    .collect();
+                let resolved_ret = ret_ty.map(|rty| {
+                    let sz = self.program.type_size(&rty);
+                    let reg = match sz {
+                        1 => "A",
+                        2 => "DPTR",
+                        4 => "R2R3R4R5",
+                        _ => {
+                            self.error(
+                                format!(
+                                    "`fn(...)` return type `{rty:?}` ({sz}B) is not register-returned on `mcs51`"
+                                ),
+                                span,
+                            );
+                            ""
+                        }
+                    };
+                    (rty, reg.to_string())
+                });
+                IrFnPtrSig {
+                    params: resolved_params,
+                    ret: resolved_ret,
+                    clobbers: None,
+                    requires_di,
+                    requires_banks,
+                    wcet_tstates: None,
+                    stack_bytes: None,
+                }
+            }
+            _ => {
+                let resolved_params = param_tys
+                    .into_iter()
+                    .map(|pty| (pty, String::new()))
+                    .collect();
+                let resolved_ret = ret_ty.map(|rty| (rty, String::new()));
+                IrFnPtrSig {
+                    params: resolved_params,
+                    ret: resolved_ret,
+                    clobbers: None,
+                    requires_di,
+                    requires_banks,
+                    wcet_tstates: None,
+                    stack_bytes: None,
+                }
+            }
+        }
+    }
+
     pub(in crate::check) fn resolve_type(
         &mut self,
         ty: &TypeExpr,
@@ -364,29 +519,49 @@ impl Checker {
                 }
             }
             TypeExpr::FnPtr {
+                is_extern_asm,
                 params,
                 ret,
                 requires_di,
                 requires_banks,
                 clobbers,
             } => {
-                let resolved_params: Vec<(IrType, String)> = params
-                    .iter()
-                    .map(|(pty, reg)| (self.resolve_type(pty, span, true), reg.clone()))
-                    .collect();
-                let resolved_ret = ret
-                    .as_ref()
-                    .map(|(rty, reg)| (self.resolve_type(rty, span, false), reg.clone()));
-                let sig = IrFnPtrSig {
-                    params: resolved_params,
-                    ret: resolved_ret,
-                    clobbers: clobbers.clone(),
-                    requires_di: *requires_di,
-                    requires_banks: requires_banks.clone(),
-                    wcet_tstates: None,
-                    stack_bytes: None,
-                };
-                IrType::FnPtr(self.intern_fn_ptr_sig(sig))
+                if *is_extern_asm {
+                    let resolved_params: Vec<(IrType, String)> = params
+                        .iter()
+                        .map(|(pty, reg)| (self.resolve_type(pty, span, true), reg.clone()))
+                        .collect();
+                    let resolved_ret = ret
+                        .as_ref()
+                        .map(|(rty, reg)| (self.resolve_type(rty, span, false), reg.clone()));
+                    let sig = IrFnPtrSig {
+                        params: resolved_params,
+                        ret: resolved_ret,
+                        clobbers: clobbers.clone(),
+                        requires_di: *requires_di,
+                        requires_banks: requires_banks.clone(),
+                        wcet_tstates: None,
+                        stack_bytes: None,
+                    };
+                    IrType::FnPtr(self.intern_fn_ptr_sig(sig))
+                } else {
+                    let param_tys: Vec<IrType> = params
+                        .iter()
+                        .map(|(pty, _)| self.resolve_type(pty, span, true))
+                        .collect();
+                    let ret_ty = ret.as_ref().and_then(|(rty, _)| {
+                        let resolved = self.resolve_type(rty, span, false);
+                        (resolved != IrType::Unit).then_some(resolved)
+                    });
+                    let sig = self.build_aun_fn_ptr_sig(
+                        param_tys,
+                        ret_ty,
+                        *requires_di,
+                        requires_banks.clone(),
+                        span,
+                    );
+                    IrType::FnPtr(self.intern_fn_ptr_sig(sig))
+                }
             }
             TypeExpr::ConstSlice(inner) => {
                 let inner_ty = self.resolve_type(inner, span, false);

@@ -1945,11 +1945,81 @@ impl Parser {
                     }
                 }
                 Some(TypeExpr::FnPtr {
+                    is_extern_asm: true,
                     params,
                     ret,
                     requires_di,
                     requires_banks,
                     clobbers: has_clobbers.then_some(clobbers),
+                })
+            }
+            TokenKind::Fn => {
+                self.bump(); // fn
+                self.expect(&TokenKind::LParen, "expected `(` in function pointer type")?;
+                let mut params = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    if matches!(self.peek_kind(), TokenKind::Ident(_))
+                        && matches!(self.peek_at(1), TokenKind::Colon)
+                    {
+                        self.bump(); // optional param name
+                        self.bump(); // :
+                    }
+                    let ty = self.parse_type()?;
+                    if self.check(&TokenKind::In) {
+                        let sp = self.peek().span;
+                        self.diagnostics.push(Diagnostic::error(
+                            "register bindings (`in <REG>`) are only allowed on `extern \"asm\" fn(...)` pointers; omit `in` for target-independent `fn(...)` pointers",
+                            sp,
+                        ));
+                        return None;
+                    }
+                    params.push((ty, String::new()));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected `)` in function pointer type")?;
+                let ret = if self.eat(&TokenKind::Arrow) {
+                    let rty = self.parse_type()?;
+                    if self.check(&TokenKind::In) {
+                        let sp = self.peek().span;
+                        self.diagnostics.push(Diagnostic::error(
+                            "register bindings (`in <REG>`) are only allowed on `extern \"asm\" fn(...)` pointers; omit `in` for target-independent `fn(...)` pointers",
+                            sp,
+                        ));
+                        return None;
+                    }
+                    Some((Box::new(rty), String::new()))
+                } else {
+                    None
+                };
+                let mut requires_di = false;
+                let mut requires_banks = Vec::new();
+                while self.eat(&TokenKind::Requires) {
+                    loop {
+                        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "di") {
+                            self.bump();
+                            requires_di = true;
+                        } else if self.eat(&TokenKind::Bank) {
+                            self.expect(&TokenKind::LParen, "expected `(` after `bank`")?;
+                            let (bname, _) = self.expect_ident("expected bank name")?;
+                            self.expect(&TokenKind::RParen, "expected `)`")?;
+                            requires_banks.push(bname);
+                        } else {
+                            break;
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                Some(TypeExpr::FnPtr {
+                    is_extern_asm: false,
+                    params,
+                    ret,
+                    requires_di,
+                    requires_banks,
+                    clobbers: None,
                 })
             }
             TokenKind::LBracket => {

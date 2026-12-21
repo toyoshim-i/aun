@@ -10,7 +10,7 @@ category: guide
 > **Status: Draft Design Proposal — Not Yet Implemented.**
 > None of the new syntax, attributes, intrinsics, or container types proposed in this document exist in the current `aun` compiler.
 >
-> **Available today**: fixed arrays `[T; N]`, `Pool<T, N>` + `Handle<T>`, SPSC `Queue<T, N>`, `Cursor` / `CursorMut`, `#[bits]`, `bcd<N>`, `machine` / `state`, and `extern "asm" fn(...)` pointers (see [Language Reference](../language-reference.md)).
+> **Available today**: fixed arrays `[T; N]`, `Pool<T, N>` + `Handle<T>`, SPSC `Queue<T, N>`, `Cursor` / `CursorMut`, `#[bits]`, `bcd<N>`, `machine` / `state`, target-independent `fn(...) -> ...` pointers (Step 1 implemented), and `extern "asm" fn(...)` pointers (see [Language Reference](../language-reference.md)).
 > Everything else below is a **proposed specification and phased implementation plan** subject to change.
 
 ---
@@ -119,7 +119,7 @@ Use existing MIR passes (VRP, OSR, GVN, LICM, inlining) as the baseline for code
 
 ## 4. Proposed Language Specification
 
-### 4.1 Target-Independent Function Pointers (`fn(...) -> ...`)
+### 4.1 Target-Independent Function Pointers (`fn(...) -> ...`) — Implemented (Step 1)
 
 Currently, function pointers require explicit register bindings via `extern "asm" fn(...)` (e.g., `extern "asm" fn(id: u8 in A) clobbers(...)`), which ties pure Aun callbacks to a single ISA.
 
@@ -196,7 +196,7 @@ All core language work stays inside `crates/aun-front` (and `crates/aun-lsp` for
 
 | Phase | Scope | Primary Crates / Modules | Verification |
 | :--- | :--- | :--- | :--- |
-| **Step 1: Target-Independent `fn(...)`** | Parse `fn(T, ...) -> R` type syntax; map to target standard indirect ABI; reuse shared indirect targets for *Uchiguri* and SPSC reachability. | `aun-front/{ast,parser,check}`, backend *Uchiguri* call-graph builders | SPSC regression (§5.1), host `aun test` + multi-target codegen/VM tests (Z80, ARM, Wasm) confirming non-overlapping *Uchiguri* frames |
+| **Step 1: Target-Independent `fn(...)` (Implemented)** | Parse `fn(T, ...) -> R` type syntax; map to target standard indirect ABI; reuse shared indirect targets for *Uchiguri* and SPSC reachability. | `aun-front/{ast,parser,check}`, `aun-lsp` | SPSC regression (§5.1), host `aun test` + multi-target codegen/VM tests (Z80, Wasm) confirming non-overlapping *Uchiguri* frames |
 | **Step 2: Level-1 Reference Returns** | Allow single-input reference returns in `check/items/types.rs` and `check/items/functions.rs`; enforce callee root provenance and caller block-level active-borrow tracking. | `aun-front/src/check/{items,stmt,expr}` | Alias regression (§5.1), positive tests (`get`, `get_mut`, `as_mut_slice`, chained returns) and negative tests (dangling local return, `&self -> &mut R`, overlapping mutation while local ref is live) |
 | **Step 3: Traitless AST Generics & Core Primitives** | Add `<T, const N: Int>` to `struct`/`impl`/`fn`/`type`; implement deterministic AST monomorphizer, argument type inference, turbofish, instantiation-trace diagnostics, `if const`, `const_assert!`, `default`/`sizeof`/`enum_count`, `reset_value`/`unsafe exit_value`, struct `fn on_exit`, and bit intrinsics (`ctz`/`clz`/`popcnt`). | `aun-front/{ast,parser,resolve,check}`, `aun-ir` (bit intrinsics if lowered late) | Determinism test (`--jobs 1` == `--jobs N`), range-annotation preservation tests, hook-count tests for extraction, discard, relocation and enclosing state/pool exit (§3.1.1), `if const` target-branch tests |
 | **Step 4: `#[iterable]` & Bundled Containers** | Implement scalar-state `#[iterable]` lowering in `aun-front`; embed on-demand stdlib `.aun` modules via `include_str!`; implement & benchmark initial container suite (`Vec`, `Ring`, `BitSet`, `EnumMap`, `HashMap`, `BinaryHeap`, `IndexedHeap`). | `aun-front`, new `std/` `.aun` sources, `bench/` | Capacity limits, sparse enum rejection, full hash tables and per-container `aun test` suites + Z80/ARM/Wasm code-size & cycle benchmarks against hand-written equivalents |

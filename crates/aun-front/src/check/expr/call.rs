@@ -1314,7 +1314,7 @@ impl<'a> FnLowerer<'a> {
             return Some((dst, IrType::FnPtr(sig_id)));
         }
 
-        // Regular Aun `fn`: verify it matches the standard Z80 register ABI for the target `FnPtr`.
+        // Regular Aun `fn`: verify it matches the target's indirect ABI for `FnPtr`.
         let ir_fn = self.checker.program.functions[fn_sig.id as usize].clone();
         if fn_sig.params.len() != target.params.len() {
             self.checker.error(
@@ -1327,122 +1327,154 @@ impl<'a> FnLowerer<'a> {
             );
             return None;
         }
-        if fn_sig.params.len() > 2 {
-            self.checker.error(
-                format!(
-                    "Aun function `{name}` with {} parameters cannot be coerced to `extern \"asm\" fn` pointer (max 2 register parameters)",
-                    fn_sig.params.len()
-                ),
-                span,
-            );
-            return None;
-        }
-        let expected_regs: Vec<&str> = match fn_sig.params.len() {
-            0 => vec![],
-            1 => {
-                let s0 = self.checker.program.type_size(&fn_sig.params[0]);
-                match s0 {
-                    1 => vec!["A"],
-                    2 => vec!["HL"],
-                    _ => {
-                        self.checker.error(
-                            format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
-                            span,
-                        );
-                        return None;
-                    }
-                }
-            }
-            2 => {
-                let s0 = self.checker.program.type_size(&fn_sig.params[0]);
-                let s1 = self.checker.program.type_size(&fn_sig.params[1]);
-                if ir_fn.is_pub && s0 == 2 && s1 == 1 {
-                    self.checker.error(
-                        format!(
-                            "`pub fn {name}` with (2B, 1B) parameters uses SDCC stack passing for param 1 and cannot be coerced to register-passed `extern \"asm\" fn` pointer"
-                        ),
-                        span,
-                    );
-                    return None;
-                }
-                let r0 = match s0 {
-                    1 => "A",
-                    2 => "HL",
-                    _ => {
-                        self.checker.error(
-                            format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
-                            span,
-                        );
-                        return None;
-                    }
-                };
-                let r1 = match s1 {
-                    1 => "E",
-                    2 => "DE",
-                    _ => {
-                        self.checker.error(
-                            format!("Aun function `{name}` parameter 1 size {s1}B is not register-passed"),
-                            span,
-                        );
-                        return None;
-                    }
-                };
-                vec![r0, r1]
-            }
-            _ => unreachable!(),
-        };
-        for (i, ((fty, exp_reg), (tty, treg))) in fn_sig
-            .params
-            .iter()
-            .zip(expected_regs.iter())
-            .zip(target.params.iter())
-            .enumerate()
-        {
-            if fty != tty || !exp_reg.eq_ignore_ascii_case(treg) {
+        let target_arch = self
+            .checker
+            .program
+            .target
+            .as_ref()
+            .map(|t| t.arch.as_str())
+            .unwrap_or("z80");
+        if target_arch == "z80" {
+            if fn_sig.params.len() > 2 {
                 self.checker.error(
                     format!(
-                        "parameter {i} of `{name}` (`{fty:?} in {exp_reg}`) does not match function pointer type (`{tty:?} in {treg}`)"
+                        "Aun function `{name}` with {} parameters cannot be coerced to function pointer on `z80` (max 2 register parameters)",
+                        fn_sig.params.len()
                     ),
                     span,
                 );
                 return None;
             }
-        }
-        let expected_ret: Option<(IrType, &str)> = if fn_sig.ret_ty == IrType::Unit {
-            None
-        } else {
-            let rsz = self.checker.program.type_size(&fn_sig.ret_ty);
-            let rreg = match rsz {
-                1 => "A",
-                2 => "HL",
-                4 => "DEHL",
-                _ => {
+            let expected_regs: Vec<&str> = match fn_sig.params.len() {
+                0 => vec![],
+                1 => {
+                    let s0 = self.checker.program.type_size(&fn_sig.params[0]);
+                    match s0 {
+                        1 => vec!["A"],
+                        2 => vec!["HL"],
+                        _ => {
+                            self.checker.error(
+                                format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
+                                span,
+                            );
+                            return None;
+                        }
+                    }
+                }
+                2 => {
+                    let s0 = self.checker.program.type_size(&fn_sig.params[0]);
+                    let s1 = self.checker.program.type_size(&fn_sig.params[1]);
+                    if ir_fn.is_pub && s0 == 2 && s1 == 1 {
+                        self.checker.error(
+                            format!(
+                                "`pub fn {name}` with (2B, 1B) parameters uses SDCC stack passing for param 1 and cannot be coerced to register-passed function pointer"
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                    let r0 = match s0 {
+                        1 => "A",
+                        2 => "HL",
+                        _ => {
+                            self.checker.error(
+                                format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    let r1 = match s1 {
+                        1 => "E",
+                        2 => "DE",
+                        _ => {
+                            self.checker.error(
+                                format!("Aun function `{name}` parameter 1 size {s1}B is not register-passed"),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    vec![r0, r1]
+                }
+                _ => unreachable!(),
+            };
+            for (i, ((fty, exp_reg), (tty, treg))) in fn_sig
+                .params
+                .iter()
+                .zip(expected_regs.iter())
+                .zip(target.params.iter())
+                .enumerate()
+            {
+                if fty != tty || !exp_reg.eq_ignore_ascii_case(treg) {
                     self.checker.error(
                         format!(
-                            "Aun function `{name}` return type `{:?}` is not register-returned",
-                            fn_sig.ret_ty
+                            "parameter {i} of `{name}` (`{fty:?} in {exp_reg}`) does not match function pointer type (`{tty:?} in {treg}`)"
                         ),
                         span,
                     );
                     return None;
                 }
+            }
+            let expected_ret: Option<(IrType, &str)> = if fn_sig.ret_ty == IrType::Unit {
+                None
+            } else {
+                let rsz = self.checker.program.type_size(&fn_sig.ret_ty);
+                let rreg = match rsz {
+                    1 => "A",
+                    2 => "HL",
+                    4 => "DEHL",
+                    _ => {
+                        self.checker.error(
+                            format!(
+                                "Aun function `{name}` return type `{:?}` is not register-returned",
+                                fn_sig.ret_ty
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                };
+                Some((fn_sig.ret_ty.clone(), rreg))
             };
-            Some((fn_sig.ret_ty.clone(), rreg))
-        };
-        let ret_ok = match (&expected_ret, &target.ret) {
-            (None, None) => true,
-            (Some((et, er)), Some((tt, tr))) => et == tt && er.eq_ignore_ascii_case(tr),
-            _ => false,
-        };
-        if !ret_ok {
-            self.checker.error(
-                format!(
-                    "return type/register of `{name}` (`{expected_ret:?}`) does not match function pointer type (`{:?}`)",
-                    target.ret
-                ),
-                span,
-            );
-            return None;
+            let ret_ok = match (&expected_ret, &target.ret) {
+                (None, None) => true,
+                (Some((et, er)), Some((tt, tr))) => et == tt && er.eq_ignore_ascii_case(tr),
+                _ => false,
+            };
+            if !ret_ok {
+                self.checker.error(
+                    format!(
+                        "return type/register of `{name}` (`{expected_ret:?}`) does not match function pointer type (`{:?}`)",
+                        target.ret
+                    ),
+                    span,
+                );
+                return None;
+            }
+        } else {
+            for (i, (fty, (tty, _))) in fn_sig.params.iter().zip(target.params.iter()).enumerate() {
+                if fty != tty {
+                    self.checker.error(
+                        format!(
+                            "parameter {i} of `{name}` (`{fty:?}`) does not match function pointer type (`{tty:?}`)"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+            }
+            let expected_ret = (fn_sig.ret_ty != IrType::Unit).then_some(&fn_sig.ret_ty);
+            let target_ret = target.ret.as_ref().map(|(tt, _)| tt);
+            if expected_ret != target_ret {
+                self.checker.error(
+                    format!(
+                        "return type of `{name}` (`{expected_ret:?}`) does not match function pointer type (`{target_ret:?}`)"
+                    ),
+                    span,
+                );
+                return None;
+            }
         }
         if ir_fn.requires_di && !target.requires_di {
             self.checker.error(
@@ -1464,7 +1496,9 @@ impl<'a> FnLowerer<'a> {
                 return None;
             }
         }
-        if let Some(target_cs) = &target.clobbers {
+        if target_arch == "z80"
+            && let Some(target_cs) = &target.clobbers
+        {
             // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved
             // for address-taken functions).
             let needed =

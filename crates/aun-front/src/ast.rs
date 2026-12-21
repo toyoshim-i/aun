@@ -323,6 +323,7 @@ pub enum TypeExpr {
         inner: Box<TypeExpr>,
     },
     FnPtr {
+        is_extern_asm: bool,
         params: Vec<(TypeExpr, String)>,
         ret: Option<(Box<TypeExpr>, String)>,
         requires_di: bool,

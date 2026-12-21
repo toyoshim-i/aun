@@ -395,23 +395,30 @@ extern "asm" {
 - Register bindings are target-specific (for example, on Z80: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`; see each backend guide for its register set).
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
 - **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `#[space(Space)]` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
-- **Typed `extern "asm"` Function Pointers** (pointer-sized scalar: 2 bytes on 16-bit targets, 4 bytes on `m68k`/`arm`, storable in `struct` / `state` / arrays / `static`):
+- **Typed Function Pointers (`fn(...)` and `extern "asm" fn(...)`)** (pointer-sized scalar: 2 bytes on 16-bit targets, 4 bytes on `m68k`/`arm`/`pi32v2`/`wasm32`, storable in `struct` / `state` / arrays / `static`):
   ```aun
+  // Target-independent Aun function pointers (automatic target indirect ABI):
+  type ByteOp = fn(u8, u8) -> u8;
+  type BankedCb = fn(id: u8) requires bank(VramAlu), di;
+
+  // Register-explicit assembly FFI function pointers:
   #[stack(16)]
   #[wcet(200T)]
   type SfxPlayFn = extern "asm" fn(id: u8 in A) clobbers(AF, BC, DE, HL);
   type ReadByteFn = extern "asm" fn(p: &u8 in HL) -> u8 in A clobbers(AF, BC, DE, HL);
 
   struct ApiTable {
+      combine: ByteOp,
       sfx_play: SfxPlayFn,
       read_byte: ReadByteFn,
       vblank_flag: &volatile u8,
       ctrl_reg: &mut volatile u8,
   }
   ```
-  - Calls (`fp(args...)` or struct-field calls `api.sfx_play(args...)`) are **safe** (no `unsafe`), load arguments into their declared registers, check `requires bank(...), di`, honor `clobbers(...)` in IPRA/regalloc, and capture any declared return register.
-  - Matching `extern "asm" fn` items and standard-ABI Aun functions (up to 2 register params `A`/`HL` [, `E`/`DE`], register return `A`/`HL`/`DEHL`, covering `AF, BC, DE, HL` clobbers) coerce safely to the function pointer type (bare or via `addr_of(fn)`).
-  - `unsafe { Alias::from_raw(addr) }` constructs a function pointer from a raw address (`u16` on 16-bit targets, `u32` on `m68k`/`arm`); `.addr()` extracts the underlying target-width address.
+  - **Target-independent `fn(T, ...) -> R` pointers** omit register bindings and `clobbers(...)`, automatically using the target's standard indirect calling convention (on Z80: up to 2 register parameters `A`/`HL` [, `E`/`DE`], register return `A`/`HL`/`DEHL`, clobbering `AF, BC, DE, HL`; on 32/64-bit and `wasm32`: arbitrary scalar/reference parameter counts). Use `fn(...)` for pure Aun callbacks and portable API tables, and reserve `extern "asm" fn(...)` for register-explicit assembly FFI.
+  - Calls (`fp(args...)` or struct-field calls `api.sfx_play(args...)`) are **safe** (no `unsafe`), load arguments into their ABI registers, check `requires bank(...), di`, honor `clobbers(...)` in IPRA/regalloc, and capture any declared return register.
+  - Matching Aun functions (and matching `extern "asm" fn` items) coerce safely to the function pointer type (bare or via `addr_of(fn)`).
+  - `unsafe { Alias::from_raw(addr) }` constructs a function pointer from a raw address (`u16` on 16-bit targets, `u32` on 32-bit targets); `.addr()` extracts the underlying target-width address.
   - Optional `#[stack(N)]` and `#[wcet(cyclesT)]` attributes on a function-pointer `type` alias attach static stack/WCET contracts to indirect calls through that type.
 - **Storable Volatile Pointers (`&volatile T` / `&mut volatile T`)** (pointer-sized scalar, storable in `struct` / `state` / arrays / `static` for scalar `T` — `bool`, integers, enums, fixed-point, `Handle`):
   - Created safely via `&X` / `&mut X` on a `volatile static mut` global (with `&mut volatile T` coercing to `&volatile T`), or via `unsafe { Alias::from_raw(addr) }`.

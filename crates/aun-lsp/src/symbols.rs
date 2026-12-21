@@ -792,17 +792,35 @@ pub fn format_type(ty: &ast::TypeExpr) -> String {
         } => {
             format!("&volatile {}", format_type(inner))
         }
-        ast::TypeExpr::FnPtr { params, ret, .. } => {
-            let ps = params
-                .iter()
-                .map(|(t, r)| format!("{} in {r}", format_type(t)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rs = ret
-                .as_ref()
-                .map(|(t, r)| format!(" -> {} in {r}", format_type(t)))
-                .unwrap_or_default();
-            format!("extern \"asm\" fn({ps}){rs}")
+        ast::TypeExpr::FnPtr {
+            is_extern_asm,
+            params,
+            ret,
+            ..
+        } => {
+            if *is_extern_asm {
+                let ps = params
+                    .iter()
+                    .map(|(t, r)| format!("{} in {r}", format_type(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rs = ret
+                    .as_ref()
+                    .map(|(t, r)| format!(" -> {} in {r}", format_type(t)))
+                    .unwrap_or_default();
+                format!("extern \"asm\" fn({ps}){rs}")
+            } else {
+                let ps = params
+                    .iter()
+                    .map(|(t, _)| format_type(t))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rs = ret
+                    .as_ref()
+                    .map(|(t, _)| format!(" -> {}", format_type(t)))
+                    .unwrap_or_default();
+                format!("fn({ps}){rs}")
+            }
         }
         ast::TypeExpr::ConstSlice(inner) => format!("&const [{}]", format_type(inner)),
         ast::TypeExpr::Slice {

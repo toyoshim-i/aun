@@ -579,3 +579,154 @@ fn issue795_fixed_point_range_annotations_and_saturating_casts() {
         "empty fixed-point range must be rejected"
     );
 }
+
+#[test]
+fn target_independent_fn_ptr_typecheck_and_spsc_regression() {
+    // 1. Z80 target-independent fn(...) pointers: 0/1/2 args, named/unnamed params,
+    //    ranged params (`u8 in 0..=15`), explicit `-> ()`, `requires di`, `#[stack]`/`#[wcet]`,
+    //    struct fields, and direct/field calls.
+    let ok_z80 = r#"
+        #[stack(12)]
+        #[wcet(120T)]
+        type ByteOp = fn(u8, u8) -> u8;
+        type NamedOp = fn(x: u8 in 0..=15) -> u8;
+        type VoidCb = fn(u8) -> ();
+        type DiCb = fn() requires di;
+
+        struct Ops {
+            combine: ByteOp,
+            clamp: NamedOp,
+            notify: VoidCb,
+            on_di: DiCb,
+        }
+
+        fn add_u8(a: u8, b: u8) -> u8 { a +% b }
+        fn id_ranged(x: u8) -> u8 { x }
+        fn nop_u8(_x: u8) {}
+        #[requires(di)]
+        fn di_work() {}
+
+        pub fn run(x: u8, y: u8) -> u8 {
+            let ops = Ops {
+                combine: add_u8,
+                clamp: id_ranged,
+                notify: nop_u8,
+                on_di: di_work,
+            };
+            let cb: ByteOp = add_u8;
+            let s = cb(x, y);
+            ops.notify(s);
+            ops.combine(ops.clamp(s & 0x0Fu8), 1u8)
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_z80).expect("target-independent fn ptr should compile");
+    assert!(
+        prog.fn_ptr_sigs
+            .iter()
+            .any(|s| s.stack_bytes == Some(12) && s.wcet_tstates == Some(120)),
+        "#[stack] and #[wcet] must attach to target-independent fn ptr"
+    );
+
+    // 2. Non-Z80 target (wasm32): 3+ parameters work seamlessly.
+    let ok_wasm = r#"
+        target mod_w : wasm32 {}
+        type TriFn = fn(u32, u32, u32) -> u32;
+        fn sum3(a: u32, b: u32, c: u32) -> u32 { a +% b +% c }
+        pub fn run(a: u32, b: u32, c: u32) -> u32 {
+            let f: TriFn = sum3;
+            f(a, b, c)
+        }
+    "#;
+    crate::compile_str(0, ok_wasm).expect("3-arg fn ptr should compile on wasm32");
+
+    // 3. Reject `in <REG>` on plain `fn(...)` pointers.
+    let err_reg = crate::compile_str(
+        0,
+        r#"
+            type Bad = fn(x: u8 in A) -> u8;
+            pub fn main() {}
+        "#,
+    )
+    .expect_err("register binding on plain fn(...) must be rejected");
+    assert!(err_reg.iter().any(|e| e.message.contains("extern \"asm\"")));
+
+    // 4. Reject >2 parameters on Z80 plain `fn(...)`.
+    let err_z80_3 = crate::compile_str(
+        0,
+        r#"
+            type Bad3 = fn(u8, u8, u8) -> u8;
+            pub fn main() {}
+        "#,
+    )
+    .expect_err("3-arg fn(...) on z80 must be rejected");
+    assert!(
+        err_z80_3
+            .iter()
+            .any(|e| e.message.contains("at most 2 register parameters"))
+    );
+
+    // 5. Reject coercing `requires di` fn to `fn()` without `requires di`.
+    let err_di = crate::compile_str(
+        0,
+        r#"
+            type Plain = fn();
+            #[requires(di)]
+            fn needs_di() {}
+            pub fn bad() -> Plain { needs_di }
+        "#,
+    )
+    .expect_err("requires di mismatch must be rejected");
+    assert!(err_di.iter().any(|e| e.message.contains("requires di")));
+
+    // 6. SPSC regression with plain `fn()`: indirect ISR push + main push must fail.
+    let err_spsc = crate::compile_str(
+        0,
+        r#"
+            target pc88 : z80 {
+                space MainRam @ 0x0100..0xBFFF;
+                stack MainStack @ 0xBE00..0xBFFF;
+                interrupt_controller Pic {
+                    disable => asm!("di");
+                    enable => asm!("ei");
+                    source Vrtc @ im2(0xF302) { rearm => {} }
+                }
+            }
+            type F = fn();
+            static mut Q: Queue<u8, 4>;
+            fn send() { let _ = Q.push(1u8); }
+            #[interrupt(Vrtc)]
+            fn isr() { let cb: F = send; cb(); }
+            pub fn main() { let _ = Q.push(2u8); }
+        "#,
+    )
+    .expect_err("SPSC dual-producer via plain fn() in ISR must be rejected");
+    assert!(
+        err_spsc
+            .iter()
+            .any(|e| e.message.contains("SPSC") || e.message.contains("Queue"))
+    );
+
+    // 7. Positive SPSC control: single producer via plain `fn()` in ISR + main consumer.
+    let ok_spsc = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+            interrupt_controller Pic {
+                disable => asm!("di");
+                enable => asm!("ei");
+                source Vrtc @ im2(0xF302) { rearm => {} }
+            }
+        }
+        type F = fn();
+        static mut Q: Queue<u8, 4>;
+        fn send() { let _ = Q.push(1u8); }
+        #[interrupt(Vrtc)]
+        fn isr() { let cb: F = send; cb(); }
+        pub fn main() -> u8 {
+            let mut v: u8 = 0u8;
+            let _ = Q.pop(&mut v);
+            v
+        }
+    "#;
+    crate::compile_str(0, ok_spsc).expect("single-producer SPSC via plain fn() should compile");
+}

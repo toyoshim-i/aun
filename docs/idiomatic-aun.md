@@ -195,8 +195,9 @@ You do not need to rewrite an entire retro project in Aun at once:
    - On CLI: `aun build --asm App::InGame=asm/ingame.s ...`
    - Configure `.s` `.include` search roots (`asm_include_dirs` / `-I <dir>`) and optional `startup_asm` / `crt0` startup files in `aun.toml` or on the CLI.
    - **Call same-overlay Aun handlers directly from `[overlay_asm]`** rather than routing through a resident relay and machine dispatch that lands back in the same overlay. If the handler only needs an index the assembly already holds (e.g. an entity index), pass the index directly instead of passing a pointer and converting it back.
-4. **Pass typed API tables between separately linked images**:
-   - When a resident image hands services to a separately linked scene, define a typed struct using `extern "asm" fn(...) -> ... clobbers(...)` function pointers and `&volatile T` references (e.g. `struct Api { wait_vsync: extern "asm" fn(prev: u8 in A) -> u16 in DE clobbers(..), vrtc_ticks: &volatile u16, .. }`) instead of raw `u16` addresses with `unsafe { call_u16(..) }` and ASM call shims.
+4. **Pass typed callbacks and API tables cleanly**:
+   - For pure Aun callbacks and portable dispatch tables, prefer target-independent **`fn(T, ...) -> R`** function pointers (e.g. `type ByteSink = fn(u8);`) so callers do not hardcode target register bindings.
+   - When a resident image hands assembly services to a separately linked scene, define a typed struct using `extern "asm" fn(...) -> ... clobbers(...)` function pointers and `&volatile T` references (e.g. `struct Api { wait_vsync: extern "asm" fn(prev: u8 in A) -> u16 in DE clobbers(..), vrtc_ticks: &volatile u16, .. }`) instead of raw `u16` addresses with `unsafe { call_u16(..) }` and ASM call shims.
 5. **Export Aun modules to an existing C linker (`--format sdasz80`)**: mark C-facing entry points as `pub fn` (keep Aun-only cross-module helpers `pub(crate)`), and annotate any C-called interrupt routine `#[isr_entry]` so *Uchiguri* isolates its RAM completely from main-thread frames.
 
 ### Suggested Development Loop
