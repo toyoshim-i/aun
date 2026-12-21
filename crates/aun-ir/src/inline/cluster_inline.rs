@@ -308,6 +308,7 @@ pub(super) fn run_cluster_local_inlining(
                 .collect();
             let mut dirty_flags = vec![false; local_n];
             let mut dirty_list: Vec<usize> = Vec::new();
+            let mut local_call_sites = program.call_site_ids.clone();
 
             loop {
                 let mut best: Option<InlineCandidate> = None;
@@ -336,12 +337,21 @@ pub(super) fn run_cluster_local_inlining(
                     local_inlined_dup_insts[callee_li] += callee_cost;
                 }
                 local_inlined_callees.insert(callee.id);
+                let track_caller_site = if program.track_caller_fns.contains(&callee.id) {
+                    let cid = local_fns[caller_li].id;
+                    let cbb = local_fns[caller_li].blocks[bi].id;
+                    local_call_sites.remove(&(cid, cbb, ii))
+                } else {
+                    None
+                };
                 let added_bbs = inline_one_call_site(
                     &mut local_fns[caller_li],
                     callee,
                     bi,
                     ii,
                     &mut local_ranges,
+                    Some(&mut local_call_sites),
+                    track_caller_site,
                 );
                 for bb in &callee.blocks {
                     for inst in &bb.insts {

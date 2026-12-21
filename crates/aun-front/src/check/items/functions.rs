@@ -1074,6 +1074,9 @@ impl Checker {
                         }
                     }
                 }
+                "track_caller" => {
+                    self.program.track_caller_fns.insert(id);
+                }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
                 | "overlay" | "overlay_clone" | "mock" | "budget" | "requires" | "export_name"
                 | "fixed_rounding" | "cfg" => {}

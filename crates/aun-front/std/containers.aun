@@ -66,12 +66,14 @@ impl<T, const N: u8> Vec<T, N> {
     }
 
     #[inline(always)]
+    #[track_caller]
     pub fn get(&self, i: u8) -> &T {
         assert!(i < self.len);
         &self.buf[i]
     }
 
     #[inline(always)]
+    #[track_caller]
     pub fn get_mut(&mut self, i: u8) -> &mut T {
         assert!(i < self.len);
         &mut self.buf[i]
@@ -185,6 +187,7 @@ impl<const N: u8> BitSet<N> {
         Self { .. }
     }
 
+    #[track_caller]
     pub fn set(&mut self, i: u8) {
         assert!(i < N);
         let byte: u8 = i >> 3u8;
@@ -192,6 +195,7 @@ impl<const N: u8> BitSet<N> {
         self.words[byte] = self.words[byte] | (1u8 << bit);
     }
 
+    #[track_caller]
     pub fn clear_bit(&mut self, i: u8) {
         assert!(i < N);
         let byte: u8 = i >> 3u8;
@@ -199,6 +203,7 @@ impl<const N: u8> BitSet<N> {
         self.words[byte] = self.words[byte] & !(1u8 << bit);
     }
 
+    #[track_caller]
     pub fn contains(&self, i: u8) -> bool {
         assert!(i < N);
         let byte: u8 = i >> 3u8;
@@ -905,6 +910,7 @@ impl<E, V> EnumMap<E, V> {
         enum_count::<E>() as u8
     }
 
+    #[track_caller]
     pub fn get(&self, k: E) -> &V {
         const_assert!(
             enum_is_dense_zero::<E>(),
@@ -915,6 +921,7 @@ impl<E, V> EnumMap<E, V> {
         &self.vals[idx]
     }
 
+    #[track_caller]
     pub fn get_mut(&mut self, k: E) -> &mut V {
         const_assert!(
             enum_is_dense_zero::<E>(),
@@ -925,6 +932,7 @@ impl<E, V> EnumMap<E, V> {
         &mut self.vals[idx]
     }
 
+    #[track_caller]
     pub fn set(&mut self, k: E, v: V) {
         const_assert!(
             enum_is_dense_zero::<E>(),
@@ -972,6 +980,7 @@ impl<E> EnumSet<E> {
         Self { .. }
     }
 
+    #[track_caller]
     pub fn insert(&mut self, k: E) {
         const_assert!(
             enum_is_dense_zero::<E>(),
@@ -980,6 +989,7 @@ impl<E> EnumSet<E> {
         self.bits.set(k as u8);
     }
 
+    #[track_caller]
     pub fn remove(&mut self, k: E) {
         const_assert!(
             enum_is_dense_zero::<E>(),
@@ -988,6 +998,7 @@ impl<E> EnumSet<E> {
         self.bits.clear_bit(k as u8);
     }
 
+    #[track_caller]
     pub fn contains(&self, k: E) -> bool {
         const_assert!(
             enum_is_dense_zero::<E>(),

@@ -1137,11 +1137,15 @@ impl<'a> FnLowerer<'a> {
                 slot: ret_slot,
             });
             arg_vals.push(ret_addr);
-            self.emit(IrInst::Call {
-                dst: None,
-                func: sig.id,
-                args: arg_vals,
-            });
+            self.emit_call(
+                IrInst::Call {
+                    dst: None,
+                    func: sig.id,
+                    args: arg_vals,
+                },
+                sig.id,
+                span,
+            );
             return Some((ret_addr, sig.ret_ty));
         }
         let dst = if sig.ret_ty == IrType::Unit {
@@ -1149,11 +1153,15 @@ impl<'a> FnLowerer<'a> {
         } else {
             Some(self.fresh_val())
         };
-        self.emit(IrInst::Call {
-            dst,
-            func: sig.id,
-            args: arg_vals,
-        });
+        self.emit_call(
+            IrInst::Call {
+                dst,
+                func: sig.id,
+                args: arg_vals,
+            },
+            sig.id,
+            span,
+        );
         if let (Some(d), Some(rr)) = (dst, sig.ret_range) {
             self.val_ranges.insert(d, rr);
         }

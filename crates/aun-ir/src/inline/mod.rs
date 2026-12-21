@@ -1121,6 +1121,8 @@ fn inline_one_call_site(
     bb_idx: usize,
     call_idx: usize,
     local_ranges: &mut HashMap<(u32, SlotId), (i64, i64)>,
+    call_site_ids: Option<&mut HashMap<(u32, BlockId, usize), u16>>,
+    track_caller_site: Option<u16>,
 ) -> Vec<BlockId> {
     let (dst_opt, args) = match &caller.blocks[bb_idx].insts[call_idx] {
         IrInst::Call { dst, args, .. } => (*dst, args.clone()),
@@ -1242,14 +1244,23 @@ fn inline_one_call_site(
         let new_id = bb_map[&cb.id];
         let mut new_insts = Vec::with_capacity(cb.insts.len() + 1);
         for inst in &cb.insts {
-            new_insts.push(remap_inst(
+            let mut mapped = remap_inst(
                 inst,
                 &val_map,
                 &slot_map,
                 &bb_map,
                 &mut alloc_val,
                 &mut val_map_mut,
-            ));
+            );
+            if let Some(cs) = track_caller_site {
+                match &mut mapped {
+                    IrInst::Assert { site_id, .. } | IrInst::Panic { site_id, .. } => {
+                        *site_id = cs;
+                    }
+                    _ => {}
+                }
+            }
+            new_insts.push(mapped);
         }
         let new_term = match &cb.term {
             Terminator::Unreachable => Terminator::Unreachable,
@@ -1292,6 +1303,21 @@ fn inline_one_call_site(
             slot: rs,
             ty: callee.ret_ty.clone(),
         });
+    }
+    let cont_prefix = cont_insts.len();
+    if let Some(cs_map) = call_site_ids {
+        let mut shifted = Vec::new();
+        cs_map.retain(|&(fid, bid, idx), &mut sid| {
+            if fid == caller.id && bid == pre_bb_id && idx > call_idx {
+                shifted.push(((fid, cont_bb_id, cont_prefix + (idx - (call_idx + 1))), sid));
+                false
+            } else {
+                true
+            }
+        });
+        for (k, v) in shifted {
+            cs_map.insert(k, v);
+        }
     }
     cont_insts.append(&mut tail_insts);
     new_blocks.push(crate::BasicBlock {
@@ -1607,12 +1633,21 @@ pub fn inline_functions_with_cost_model(
                 inlined_dup_insts[callee_idx] += callee_cost;
             }
             inlined_callees.insert(callee.id);
+            let caller_id = program.functions[caller_idx].id;
+            let caller_bb_id = program.functions[caller_idx].blocks[bi].id;
+            let track_caller_site = if program.track_caller_fns.contains(&callee.id) {
+                program.call_site_ids.remove(&(caller_id, caller_bb_id, ii))
+            } else {
+                None
+            };
             let added_bbs = inline_one_call_site(
                 &mut program.functions[caller_idx],
                 callee,
                 bi,
                 ii,
                 &mut program.local_ranges,
+                Some(&mut program.call_site_ids),
+                track_caller_site,
             );
             // Any calls copied from `callee` into `caller_idx` now have `caller_idx` as a caller.
             for bb in &callee.blocks {

@@ -1113,6 +1113,12 @@ pub struct IrProgram {
     /// Functions that contain a `match` over an `IrType::Enum` scrutinee (including wildcard arms),
     /// preserved across enum type erasure so `finite::fold_proven_branches` can prune dead arms (#754).
     pub enum_match_fns: std::collections::HashSet<u32>,
+    /// Functions annotated with `#[track_caller]` whose assertion/panic traps report
+    /// the caller's source location rather than the callee's internal span.
+    pub track_caller_fns: std::collections::HashSet<u32>,
+    /// Call-site `site_id` recorded for direct calls to `#[track_caller]` functions:
+    /// `(caller_fn_id, bb_id, inst_idx) -> call_site_id`.
+    pub call_site_ids: HashMap<(u32, BlockId, usize), u16>,
 }
 
 impl IrProgram {

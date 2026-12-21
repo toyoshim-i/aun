@@ -763,4 +763,76 @@ mod bcd_fast_boundary_tests {
             "4 active frames + 1 rejected entry frame must be profiled"
         );
     }
+
+    #[test]
+    fn track_caller_reports_call_site_in_interp_and_inline() {
+        let src = r#"
+            pub fn bad_access() -> u8 {
+                let mut v: Vec<u8, 4> = Vec::<u8, 4>::new();
+                let _ = v.push(42u8);
+                *v.get(3u8)
+            }
+        "#;
+        let call_offset = src.find("v.get(3u8)").unwrap() as u32;
+        let mut prog = aun_front::compile_str(0, src).expect("front compile");
+        let main_id = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "bad_access")
+            .unwrap()
+            .id;
+
+        // 1. Direct interpreter execution reports the caller's span (file_id == 0),
+        //    not the internal assert! inside std/containers.aun (file_id == u16::MAX).
+        let mut interp = Interpreter::new();
+        let trap = interp
+            .exec_function(&prog, main_id, &[])
+            .expect_err("out-of-bounds Vec::get must trap");
+        assert_eq!(trap.code, PanicCode::AssertionFailed);
+        let site_span = prog.sites[trap.site_id as usize];
+        assert_eq!(
+            site_span.file_id, 0,
+            "#[track_caller] must report user file_id=0, got {site_span:?}"
+        );
+        assert!(
+            site_span.start <= call_offset && call_offset < site_span.end,
+            "#[track_caller] span {site_span:?} must cover v.get(3u8) at {call_offset}"
+        );
+
+        // 2. Inlining a #[track_caller] callee rewrites its Assert site_id to the call site.
+        aun_ir::inline::inline_functions(&mut prog, &aun_ir::opt::OptConfig::default());
+        let bad_fn = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "bad_access")
+            .unwrap();
+        let assert_sites: Vec<u16> = bad_fn
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i {
+                IrInst::Assert {
+                    site_id,
+                    kind: aun_ir::AssertKind::User,
+                    ..
+                } => Some(*site_id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !assert_sites.is_empty(),
+            "inlined bad_access should contain the inlined Assert"
+        );
+        assert!(
+            assert_sites
+                .iter()
+                .all(|&sid| prog.sites[sid as usize].file_id == 0),
+            "all inlined #[track_caller] Asserts must point to user call site (file_id=0), got: {:?}, remaining call_site_ids: {:?}",
+            assert_sites
+                .iter()
+                .map(|&sid| (sid, prog.sites[sid as usize]))
+                .collect::<Vec<_>>(),
+            prog.call_site_ids
+        );
+    }
 }

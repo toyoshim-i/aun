@@ -51,6 +51,7 @@ pub struct Interpreter {
     /// (diagnostic profile only, not a static proof) (#130).
     pub observed_max_recursion_depth: std::collections::BTreeMap<String, usize>,
     active_call_depth: HashMap<u32, usize>,
+    caller_site_stack: Vec<Option<u16>>,
     frame_cursor: usize,
     fixed_ranges: Vec<(usize, usize)>,
 }
@@ -67,6 +68,7 @@ impl Interpreter {
             strict_externs: false,
             observed_max_recursion_depth: std::collections::BTreeMap::new(),
             active_call_depth: HashMap::new(),
+            caller_site_stack: Vec::new(),
             frame_cursor: 0,
             fixed_ranges: Vec::new(),
         }
@@ -373,7 +375,8 @@ impl Interpreter {
                 vals[dst as usize] = val;
             }
 
-            for inst in &bb.insts[inst_start..] {
+            for (inst_off, inst) in bb.insts[inst_start..].iter().enumerate() {
+                let inst_idx = inst_start + inst_off;
                 match inst {
                     IrInst::BcdCompare {
                         dst,
@@ -1055,14 +1058,31 @@ impl Interpreter {
                         args,
                     } => {
                         let arg_vals: Vec<i64> = args.iter().map(|v| vals[*v as usize]).collect();
-                        let ret = self.exec_frame(
+                        let override_site = if program.track_caller_fns.contains(callee) {
+                            self.caller_site_stack
+                                .last()
+                                .copied()
+                                .flatten()
+                                .or_else(|| {
+                                    program
+                                        .call_site_ids
+                                        .get(&(func.id, cur_bb, inst_idx))
+                                        .copied()
+                                })
+                        } else {
+                            None
+                        };
+                        self.caller_site_stack.push(override_site);
+                        let res = self.exec_frame(
                             program,
                             mem,
                             global_addrs,
                             extern_targets,
                             *callee,
                             &arg_vals,
-                        )?;
+                        );
+                        self.caller_site_stack.pop();
+                        let ret = res?;
                         if let (Some(d), Some(rv)) = (dst, ret) {
                             vals[*d as usize] = rv;
                         }
@@ -1168,9 +1188,15 @@ impl Interpreter {
                     }
                     IrInst::Assert { cond, site_id, .. } => {
                         if vals[*cond as usize] == 0 {
+                            let effective = self
+                                .caller_site_stack
+                                .last()
+                                .copied()
+                                .flatten()
+                                .unwrap_or(*site_id);
                             return Err(Trap {
                                 code: PanicCode::AssertionFailed,
-                                site_id: *site_id,
+                                site_id: effective,
                                 message: "assertion failed".into(),
                             });
                         }
@@ -1268,9 +1294,15 @@ impl Interpreter {
                         vals[*dst as usize] = (tail.wrapping_sub(head) & ((cap - 1) as u8)) as i64;
                     }
                     IrInst::Panic { code, site_id } => {
+                        let effective = self
+                            .caller_site_stack
+                            .last()
+                            .copied()
+                            .flatten()
+                            .unwrap_or(*site_id);
                         return Err(Trap {
                             code: *code,
-                            site_id: *site_id,
+                            site_id: effective,
                             message: format!("explicit panic `{code:?}`"),
                         });
                     }

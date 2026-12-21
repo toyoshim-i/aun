@@ -237,11 +237,15 @@ impl<'a> FnLowerer<'a> {
                                         slot: ret_slot,
                                     });
                                     call_args.push(ret_addr);
-                                    self.emit(IrInst::Call {
-                                        dst: None,
-                                        func: sig.id,
-                                        args: call_args,
-                                    });
+                                    self.emit_call(
+                                        IrInst::Call {
+                                            dst: None,
+                                            func: sig.id,
+                                            args: call_args,
+                                        },
+                                        sig.id,
+                                        expr.span,
+                                    );
                                     return Some((ret_addr, sig.ret_ty));
                                 }
                                 let dst = if sig.ret_ty == IrType::Unit {
@@ -249,11 +253,15 @@ impl<'a> FnLowerer<'a> {
                                 } else {
                                     Some(self.fresh_val())
                                 };
-                                self.emit(IrInst::Call {
-                                    dst,
-                                    func: sig.id,
-                                    args: call_args,
-                                });
+                                self.emit_call(
+                                    IrInst::Call {
+                                        dst,
+                                        func: sig.id,
+                                        args: call_args,
+                                    },
+                                    sig.id,
+                                    expr.span,
+                                );
                                 return Some((dst.unwrap_or(0), sig.ret_ty));
                             }
                             // #820: If `receiver` is a narrowed `match` view (e.g. `match G { B(s) => s.only_b() }`)
@@ -347,11 +355,15 @@ impl<'a> FnLowerer<'a> {
                                         slot: ret_slot,
                                     });
                                     call_args.push(ret_addr);
-                                    self.emit(IrInst::Call {
-                                        dst: None,
-                                        func: fid,
-                                        args: call_args,
-                                    });
+                                    self.emit_call(
+                                        IrInst::Call {
+                                            dst: None,
+                                            func: fid,
+                                            args: call_args,
+                                        },
+                                        fid,
+                                        expr.span,
+                                    );
                                     return Some((ret_addr, ret_ty));
                                 }
                                 let dst = if ret_ty == IrType::Unit {
@@ -359,11 +371,15 @@ impl<'a> FnLowerer<'a> {
                                 } else {
                                     Some(self.fresh_val())
                                 };
-                                self.emit(IrInst::Call {
-                                    dst,
-                                    func: fid,
-                                    args: call_args,
-                                });
+                                self.emit_call(
+                                    IrInst::Call {
+                                        dst,
+                                        func: fid,
+                                        args: call_args,
+                                    },
+                                    fid,
+                                    expr.span,
+                                );
                                 return Some((dst.unwrap_or(0), ret_ty));
                             }
                             // Dispatched state method

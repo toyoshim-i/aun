@@ -1247,6 +1247,8 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
         2,
         0,
         &mut direct_prog.local_ranges,
+        None,
+        None,
     );
     verify::verify_program(&direct_prog).expect(
         "MIR with both caller and callee Phis must verify immediately after inline_one_call_site",
