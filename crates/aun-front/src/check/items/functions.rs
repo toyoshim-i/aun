@@ -554,11 +554,71 @@ impl Checker {
             param_ranges.push(prange);
             param_elem_ranges.push(pelem);
         }
+        let ret_is_ref_or_slice = matches!(
+            f.ret_ty,
+            Some(TypeExpr::Ref { .. } | TypeExpr::Slice { .. })
+        );
         let (ret_ty, ret_range) = match &f.ret_ty {
-            Some(t) => self.resolve_type_with_range(t, f.span, false),
+            Some(t) => self.resolve_type_with_range(t, f.span, ret_is_ref_or_slice),
             None => (IrType::Unit, None),
         };
         let id = self.program.functions.len() as u32;
+        if let IrType::Ref {
+            mutable: ret_mut, ..
+        }
+        | IrType::Slice {
+            mutable: ret_mut, ..
+        } = &ret_ty
+        {
+            let is_c_export =
+                f.is_pub && self.current_self_type.is_none() && self.current_self_machine.is_none();
+            let has_disallowed_attr = f.attrs.iter().any(|a| {
+                matches!(
+                    a.name.as_str(),
+                    "export_name" | "interrupt" | "isr_entry" | "entry" | "naked"
+                )
+            });
+            if is_c_export || has_disallowed_attr {
+                self.error(
+                    format!(
+                        "function `{sig_name}` cannot return a second-class reference/slice across a public/hardware ABI boundary (AD-3)"
+                    ),
+                    f.span,
+                );
+            }
+            let ref_params: Vec<(usize, bool)> = sig_params
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, pty)| match pty {
+                    IrType::Ref { mutable, .. } | IrType::Slice { mutable, .. } => {
+                        Some((idx, *mutable))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if ref_params.len() != 1 {
+                self.error(
+                    format!(
+                        "second-class reference/slice return on `{sig_name}` requires exactly one reference parameter (Level-1 AD-3), found {}",
+                        ref_params.len()
+                    ),
+                    f.span,
+                );
+            } else {
+                let (param_idx, param_mut) = ref_params[0];
+                if *ret_mut && !param_mut {
+                    self.error(
+                        format!(
+                            "function `{sig_name}` cannot return a mutable reference/slice from an immutable input reference (AD-3)"
+                        ),
+                        f.span,
+                    );
+                } else {
+                    self.fn_ref_return_param
+                        .insert(id, (param_idx, f.params[param_idx].name.clone(), *ret_mut));
+                }
+            }
+        }
         if has_reg_abi {
             self.validate_non_naked_reg_abi(sig_name, f, &sig_params, &ret_ty, id);
         }

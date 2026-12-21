@@ -6,6 +6,7 @@ use aun_ir::*;
 use std::collections::HashMap;
 
 mod bcd;
+mod borrow;
 mod div64;
 mod erase;
 mod exit_hooks;
@@ -117,6 +118,9 @@ pub struct Checker {
     /// For functions lowered with a hidden trailing `&mut T` sret out-parameter:
     /// maps `IrFunction.id -> (sret_slot, original_aggregate_ret_ty)`.
     pub(super) fn_sret: HashMap<u32, (SlotId, IrType)>,
+    /// For Level-1 reference-returning functions (`&self -> &R`, `&mut T -> &mut [R]`, etc.):
+    /// maps `IrFunction.id -> (input_ref_param_index, input_ref_param_name, ret_is_mutable)`.
+    pub(super) fn_ref_return_param: HashMap<u32, (usize, String, bool)>,
     pub(super) top_fn_ids: Vec<u32>,
     pub(super) current_self_machine: Option<u32>,
     pub(super) current_self_type: Option<(String, IrType)>,
@@ -421,6 +425,7 @@ impl Checker {
             bcd_lit_globals: HashMap::new(),
             fn_sigs: HashMap::new(),
             fn_sret: HashMap::new(),
+            fn_ref_return_param: HashMap::new(),
             top_fn_ids: Vec::new(),
             current_self_machine: None,
             current_self_type: None,
@@ -576,6 +581,12 @@ struct FnLowerer<'a> {
     /// Borrow-place provenance for local reference bindings (`let r = &mut a;`) used to
     /// enforce AD-3 exclusivity across aliases in call arguments.
     pub(super) ref_aliases: HashMap<SlotId, Vec<BorrowPlace>>,
+    /// Currently live local reference borrows `(var_name, slot, borrowed_places)` used to
+    /// reject conflicting mutations or reborrows while a local reference is still in use (AD-3).
+    pub(super) active_ref_borrows: Vec<(String, SlotId, Vec<BorrowPlace>)>,
+    /// Stack of enclosing loop bodies so active borrows referenced across loop back-edges stay
+    /// live for the entire loop body.
+    pub(super) loop_body_stack: Vec<Vec<Stmt>>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -695,6 +706,8 @@ impl<'a> FnLowerer<'a> {
             rdepth_active: None,
             cursor_locals: HashMap::new(),
             ref_aliases: HashMap::new(),
+            active_ref_borrows: Vec::new(),
+            loop_body_stack: Vec::new(),
         }
     }
 

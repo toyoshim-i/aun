@@ -1,67 +1,6 @@
 use super::super::*;
 
 impl<'a> FnLowerer<'a> {
-    pub(in crate::check) fn extract_borrow_places(&self, expr: &Expr) -> Vec<BorrowPlace> {
-        match &expr.kind {
-            ExprKind::Ref { mutable, expr } => {
-                let mut places = self.extract_place_paths(expr);
-                for p in &mut places {
-                    p.mutable = *mutable;
-                }
-                places
-            }
-            ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name) {
-                    if let Some(aliases) = self.ref_aliases.get(&v.slot) {
-                        return aliases.clone();
-                    }
-                    match v.ty {
-                        IrType::Ref { mutable, .. }
-                        | IrType::Slice { mutable, .. }
-                        | IrType::VolatileRef { mutable, .. } => {
-                            return vec![BorrowPlace {
-                                root: name.clone(),
-                                fields: Vec::new(),
-                                mutable,
-                            }];
-                        }
-                        _ => {}
-                    }
-                }
-                Vec::new()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn extract_place_paths(&self, expr: &Expr) -> Vec<BorrowPlace> {
-        match &expr.kind {
-            ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name)
-                    && let Some(aliases) = self.ref_aliases.get(&v.slot)
-                {
-                    return aliases.clone();
-                }
-                vec![BorrowPlace {
-                    root: name.clone(),
-                    fields: Vec::new(),
-                    mutable: false,
-                }]
-            }
-            ExprKind::Field { base, field } => {
-                let mut ps = self.extract_place_paths(base);
-                for p in &mut ps {
-                    p.fields.push(field.clone());
-                }
-                ps
-            }
-            ExprKind::Deref(inner) | ExprKind::SliceIndex { base: inner, .. } => {
-                self.extract_place_paths(inner)
-            }
-            _ => Vec::new(),
-        }
-    }
-
     pub(super) fn lower_call_expr(
         &mut self,
         expr: &Expr,

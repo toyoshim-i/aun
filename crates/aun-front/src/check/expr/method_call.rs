@@ -805,8 +805,52 @@ impl<'a> FnLowerer<'a> {
                         }
                         IrType::Struct(sid) => {
                             let sdef = self.checker.program.structs[sid as usize].clone();
-                            let mangled = format!("{}::{method}", sdef.name);
+                            let mangled = format!("{name}::{method}", name = sdef.name);
                             if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                                if let Some(IrType::Ref {
+                                    mutable: self_mut, ..
+                                }) = sig.params.first()
+                                {
+                                    let exclude_slot = self.direct_ref_var_slot(receiver);
+                                    let mut recv_places = self.extract_place_paths(receiver);
+                                    for p in &mut recv_places {
+                                        p.mutable = *self_mut;
+                                        self.check_active_borrow_conflict(
+                                            p,
+                                            expr.span,
+                                            exclude_slot,
+                                        );
+                                    }
+                                    // Check pairwise AD-3 aliasing between receiver and call args.
+                                    let mut all_borrows: Vec<(Vec<BorrowPlace>, Span)> = Vec::new();
+                                    if !recv_places.is_empty() {
+                                        all_borrows.push((recv_places, receiver.span));
+                                    }
+                                    for a in args {
+                                        let ps = self.extract_borrow_places(a);
+                                        if !ps.is_empty() {
+                                            all_borrows.push((ps, a.span));
+                                        }
+                                    }
+                                    for i in 0..all_borrows.len() {
+                                        for j in (i + 1)..all_borrows.len() {
+                                            if all_borrows[i].0.iter().any(|pi| {
+                                                all_borrows[j]
+                                                    .0
+                                                    .iter()
+                                                    .any(|pj| pi.conflicts_with(pj))
+                                            }) {
+                                                let root = &all_borrows[i].0[0].root;
+                                                self.checker.error(
+                                                    format!(
+                                                        "aliasing violation: conflicting borrow of `{root}` in method call (AD-3)"
+                                                    ),
+                                                    all_borrows[j].1,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 return self.lower_impl_method_call(
                                     &sdef.name,
                                     method,

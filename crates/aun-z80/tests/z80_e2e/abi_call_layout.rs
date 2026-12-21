@@ -2382,3 +2382,73 @@ fn target_independent_fn_ptr_executes_on_z80_vm() {
     }
     assert_eq!(cpu.hl(), (16u16 << 8) | 14u16);
 }
+
+#[test]
+fn level1_ref_return_executes_on_z80_vm() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+        }
+
+        struct ByteVec4 {
+            buf: [u8; 4],
+            len: u8,
+        }
+
+        impl ByteVec4 {
+            fn push(&mut self, v: u8) {
+                if self.len < 4u8 {
+                    self.buf[self.len] = v;
+                    self.len = self.len +% 1u8;
+                }
+            }
+            fn get_mut(&mut self, i: u8) -> &mut u8 {
+                &mut self.buf[i]
+            }
+            fn as_mut_slice(&mut self) -> &mut [u8] {
+                &mut self.buf[0..self.len]
+            }
+        }
+
+        pub fn main() -> u8 {
+            let mut v = ByteVec4 { .. };
+            v.push(10u8);
+            v.push(20u8);
+            v.push(30u8);
+            let p = v.get_mut(1u8);
+            *p = *p +% 5u8;
+            let sl = v.as_mut_slice();
+            let mut sum: u8 = 0u8;
+            for i in 0u8..3u8 {
+                sum = sum +% sl[i];
+            }
+            sum
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front level1 z80");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 level1");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 65u8);
+}

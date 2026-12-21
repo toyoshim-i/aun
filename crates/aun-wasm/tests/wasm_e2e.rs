@@ -853,3 +853,45 @@ fn target_independent_fn_ptr_executes_on_wasm_vm() {
     assert_eq!(vm.call_export("run", &[0, 10, 20, 30]).unwrap(), Some(60));
     assert_eq!(vm.call_export("run", &[1, 6, 7, 5]).unwrap(), Some(47));
 }
+
+#[test]
+fn level1_ref_return_executes_on_wasm_vm() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        struct ByteVec4 {
+            buf: [u8; 4],
+            len: u8,
+        }
+
+        impl ByteVec4 {
+            fn push(&mut self, v: u8) {
+                if self.len < 4u8 {
+                    self.buf[self.len] = v;
+                    self.len = self.len +% 1u8;
+                }
+            }
+            fn get_mut(&mut self, i: u8) -> &mut u8 {
+                &mut self.buf[i]
+            }
+            fn as_mut_slice(&mut self) -> &mut [u8] {
+                &mut self.buf[0..self.len]
+            }
+        }
+
+        pub fn run(delta: u8) -> u32 {
+            let mut v = ByteVec4 { .. };
+            v.push(10u8);
+            v.push(20u8);
+            v.push(30u8);
+            let p = v.get_mut(1u8);
+            *p = *p +% delta;
+            let sl = v.as_mut_slice();
+            (sl[0] as u32) +% (sl[1] as u32) +% (sl[2] as u32)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm level1");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm level1");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[7]).unwrap(), Some(67));
+}

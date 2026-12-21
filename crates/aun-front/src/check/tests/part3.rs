@@ -730,3 +730,198 @@ fn target_independent_fn_ptr_typecheck_and_spsc_regression() {
     "#;
     crate::compile_str(0, ok_spsc).expect("single-producer SPSC via plain fn() should compile");
 }
+
+#[test]
+fn level1_reference_returns_and_active_borrow_tracking() {
+    // 1. Positive cases: get / get_mut / as_slice / as_mut_slice, chained returns,
+    //    &mut -> & narrowing, shared immutable borrows, and reuse after last use.
+    let ok_src = r#"
+        struct ByteVec8 {
+            buf: [u8; 8],
+            len: u8,
+        }
+
+        impl ByteVec8 {
+            pub fn push(&mut self, v: u8) {
+                if self.len < 8u8 {
+                    self.buf[self.len] = v;
+                    self.len = self.len +% 1u8;
+                }
+            }
+            pub fn get(&self, i: u8) -> &u8 {
+                assert!(i < self.len);
+                &self.buf[i]
+            }
+            pub fn get_mut(&mut self, i: u8) -> &mut u8 {
+                assert!(i < self.len);
+                &mut self.buf[i]
+            }
+            pub fn as_slice(&self) -> &[u8] {
+                &self.buf[0..self.len]
+            }
+            pub fn as_mut_slice(&mut self) -> &mut [u8] {
+                &mut self.buf[0..self.len]
+            }
+            pub fn first_const(&mut self) -> &u8 {
+                &mut self.buf[0]
+            }
+        }
+
+        fn first_mut(v: &mut ByteVec8) -> &mut u8 {
+            v.get_mut(0u8)
+        }
+
+        pub fn run() -> u8 {
+            let mut v = ByteVec8 { .. };
+            v.push(10u8);
+            v.push(20u8);
+            let r = first_mut(&mut v);
+            *r = 30u8;
+            // `r` is no longer used below, so mutating `v` is allowed again.
+            v.push(5u8);
+            let a = v.get(0u8);
+            let b = v.get(1u8);
+            let sum = *a +% *b;
+            let sl = v.as_mut_slice();
+            sl[0] = sl[0] +% 1u8;
+            let csl = v.as_slice();
+            let c0 = csl[0];
+            let f = v.first_const();
+            sum +% c0 +% *f
+        }
+    "#;
+    crate::compile_str(0, ok_src).expect("valid Level-1 reference returns should compile");
+
+    // 2. Negative cases: signature, provenance, and active-borrow violations.
+    for (label, bad_src, expected_substr) in [
+        (
+            "0 ref params",
+            r#"
+                static mut G: u8 = 0u8;
+                fn bad() -> &u8 { &G }
+                pub fn main() {}
+            "#,
+            "requires exactly one reference parameter",
+        ),
+        (
+            "2 ref params",
+            r#"
+                fn bad(a: &u8, _b: &u8) -> &u8 { a }
+                pub fn main() {}
+            "#,
+            "requires exactly one reference parameter",
+        ),
+        (
+            "immutable input returning mutable ref",
+            r#"
+                struct Box1 { v: u8 }
+                impl Box1 {
+                    fn bad(&self) -> &mut u8 { &mut self.v }
+                }
+                pub fn main() {}
+            "#,
+            "cannot return a mutable reference/slice from an immutable input reference",
+        ),
+        (
+            "public C ABI export returning ref",
+            r#"
+                pub fn bad(x: &u8) -> &u8 { x }
+            "#,
+            "public/hardware ABI boundary",
+        ),
+        (
+            "dangling local return",
+            r#"
+                fn bad(_x: &u8) -> &u8 {
+                    let y: u8 = 1u8;
+                    &y
+                }
+                pub fn main() {}
+            "#,
+            "dangling reference",
+        ),
+        (
+            "aliasing two Level-1 mutable returns in one call",
+            r#"
+                struct ByteVec8 { buf: [u8; 8], len: u8 }
+                impl ByteVec8 {
+                    fn get_mut(&mut self, i: u8) -> &mut u8 { &mut self.buf[i] }
+                }
+                fn swap(a: &mut u8, b: &mut u8) { let t = *a; *a = *b; *b = t; }
+                pub fn main() {
+                    let mut v = ByteVec8 { .. };
+                    swap(v.get_mut(0u8), v.get_mut(1u8));
+                }
+            "#,
+            "aliasing violation",
+        ),
+        (
+            "aliasing local Level-1 ref with another Level-1 call",
+            r#"
+                struct ByteVec8 { buf: [u8; 8], len: u8 }
+                impl ByteVec8 {
+                    fn get_mut(&mut self, i: u8) -> &mut u8 { &mut self.buf[i] }
+                }
+                fn swap(a: &mut u8, b: &mut u8) { let t = *a; *a = *b; *b = t; }
+                pub fn main() {
+                    let mut v = ByteVec8 { .. };
+                    let r = v.get_mut(0u8);
+                    swap(r, v.get_mut(1u8));
+                }
+            "#,
+            "aliasing violation",
+        ),
+        (
+            "mutating container via method while active Level-1 ref is live",
+            r#"
+                struct ByteVec8 { buf: [u8; 8], len: u8 }
+                impl ByteVec8 {
+                    fn push(&mut self, x: u8) { self.buf[0] = x; }
+                    fn get_mut(&mut self, i: u8) -> &mut u8 { &mut self.buf[i] }
+                }
+                pub fn main() {
+                    let mut v = ByteVec8 { .. };
+                    let r = v.get_mut(0u8);
+                    v.push(10u8);
+                    *r = 20u8;
+                }
+            "#,
+            "aliasing violation",
+        ),
+        (
+            "assigning variable while active mutable ref is live",
+            r#"
+                pub fn main() {
+                    let mut a: u8 = 1u8;
+                    let r = &mut a;
+                    a = 2u8;
+                    *r = 3u8;
+                }
+            "#,
+            "aliasing violation",
+        ),
+        (
+            "mutating across loop back-edge while active ref is used in loop",
+            r#"
+                pub fn main() {
+                    let mut a: u8 = 1u8;
+                    let r = &mut a;
+                    let mut i: u8 = 0u8;
+                    while i < 3u8 {
+                        a = 2u8;
+                        let _ = *r;
+                        i = i +% 1u8;
+                    }
+                }
+            "#,
+            "aliasing violation",
+        ),
+    ] {
+        let errs =
+            crate::compile_str(0, bad_src).expect_err(&format!("case `{label}` must be rejected"));
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected_substr)),
+            "case `{label}` expected `{expected_substr}`, got: {errs:?}"
+        );
+    }
+}

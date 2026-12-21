@@ -639,6 +639,11 @@ impl<'a> FnLowerer<'a> {
                 mutable,
                 expr: inner,
             } => {
+                let exclude_slot = self.direct_ref_var_slot(inner);
+                for mut p in self.extract_place_paths(inner) {
+                    p.mutable = *mutable;
+                    self.check_active_borrow_conflict(&p, expr.span, exclude_slot);
+                }
                 if let ExprKind::SliceIndex {
                     base,
                     start,

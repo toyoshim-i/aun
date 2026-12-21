@@ -207,11 +207,11 @@ pub fn update_vram(addr: u16, cb: u16) -> u8 {
 
 Aun achieves static memory safety with **zero lifetime annotations** by restricting `&T` and `&mut T` to second-class values:
 
-1. **Scope restriction**: `&T` and `&mut T` may appear only as function parameters, local `let` bindings, or temporary expressions.
+1. **Scope restriction**: `&T` and `&mut T` may appear as function parameters, local `let` bindings, temporary expressions, or **Level-1 reference returns**.
    - Storing `&T` or `&mut T` inside a `struct`, `state`, `machine`, `Pool`, array, or `static` is a **compile-time error**.
-   - Returning `&T` or `&mut T` from a function is a **compile-time error**.
+   - **Level-1 reference returns**: An internal function or `impl` method taking `&self` / `&mut self`, or taking **exactly one** reference parameter (`&T`, `&mut T`, `&[T]`, `&mut [T]`), may return `&R`, `&mut R`, `&[R]`, or `&mut [R]` derived from that sole input reference (with zero lifetime annotations). Returning `&mut` from an immutable input, returning a reference to a local or `static mut`, returning a reference from a function with 0 or 2+ reference parameters, or returning a reference across a public C ABI / hardware ABI boundary (`pub fn`, `extern "asm"`, `#[naked]`, `#[interrupt]`) is a **compile-time error**.
 2. **Exclusivity (Aliasing XOR Mutability)**:
-   - While a `&mut T` borrow of place `p` is live, no other `&T` or `&mut T` borrow of `p` (or any overlapping sub-place) may exist in the same scope or be passed to the same function call.
+   - While a `&mut T` borrow of place `p` is live (including local reference bindings returned by Level-1 accessors until their last reachable use, across loop back-edges), no other `&T` or `&mut T` borrow or mutation of `p` (or any overlapping sub-place) may occur in the same scope or be passed to the same function/method call.
    - Disjoint struct fields (`&mut s.a` and `&mut s.b`) may be borrowed simultaneously.
 3. **No dangling references**:
    - Because references cannot escape their lexical scope and all storage is statically allocated (or scoped to a `state` whose handler holds `&mut self`), a reference can never outlive its referent.
