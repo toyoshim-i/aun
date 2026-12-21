@@ -1015,3 +1015,97 @@ pub fn main() -> u8 { 0u8 }
         "issue #849: self receiver in impl Machine::State must be rejected"
     );
 }
+
+#[test]
+fn issue850_bypass_single_jp_thunks_preserves_cross_blob_smc_state_methods() {
+    // Reproduces #850: inside `Game::Play`, an unrelated single-`jp` thunk (`play_wrap -> play_core`)
+    // triggers `bypass_single_jp_thunks` (`rewrote = true`). The same blob also defines the 1-line
+    // SMC state method `Game__Play__app_run: jp Game__Play__play_run`, which is referenced ONLY by
+    // child `#[swap_boundary]` SMC tables (`Play::System`, `Play::Stage1`).
+    // `bypass_single_jp_thunks` must NOT delete `Game__Play__app_run`.
+    let src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::System -> Play::Stage1;
+    }
+
+    on Boot {
+        fn app_run(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        fn app_run(&mut self) -> u8 { play_run() }
+    }
+    on Play::System {
+        fn sys_step(&mut self) -> u8 { 11u8 }
+    }
+    on Play::Stage1 {
+        fn stage_step(&mut self) -> u8 { 22u8 }
+    }
+}
+
+static mut G_GAME: Game;
+
+impl Game::Play {
+    #[inline(never)]
+    fn play_core(x: u8) -> u8 {
+        x +% 3u8
+    }
+
+    // Unrelated single-`jp` thunk in `Game::Play` that forces `bypass_single_jp_thunks`
+    // to set `rewrote = true` and enter its dead-thunk pruning pass.
+    #[inline(never)]
+    fn play_wrap(x: u8) -> u8 {
+        play_core(x)
+    }
+
+    #[inline(never)]
+    fn play_run() -> u8 {
+        let base: u8 = play_wrap(5u8);
+        let sub: u8 = match G_GAME {
+            Play::System(s) => s.sys_step(),
+            Play::Stage1(s) => s.stage_step(),
+            _ => 0u8,
+        };
+        base +% sub
+    }
+}
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    let a: u8 = G_GAME.app_run();
+    G_GAME.goto(Play::Stage1);
+    let b: u8 = G_GAME.app_run();
+    a +% b
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #850");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+        .expect("issue #850: bypass_single_jp_thunks must not delete cross-blob SMC state methods");
+    let play_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name == "Play")
+        .expect("Play overlay");
+    assert!(
+        play_blob.asm_listing.contains("Game__Play__app_run:"),
+        "issue #850: Game__Play__app_run must survive bypass_single_jp_thunks:\n{}",
+        play_blob.asm_listing
+    );
+}

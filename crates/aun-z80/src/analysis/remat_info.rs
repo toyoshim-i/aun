@@ -368,6 +368,29 @@ impl ProgramAnalysis {
         let mut direct_writes: Vec<FnWriteSummary> = Vec::with_capacity(n);
         let mut direct_calls: Vec<Vec<(usize, Vec<Option<RematPtrBase>>)>> = vec![Vec::new(); n];
 
+        // #850: Protect SMC state methods and `on_exit` hooks on machines with `#[swap_boundary]`
+        // overlays from being deleted by `bypass_single_jp_thunks` (which runs before
+        // `collapse_smc_forwarding_stubs` and cannot see `.dw` SMC tables in child or co-resident
+        // multi-space blobs). `collapse_smc_forwarding_stubs` immediately afterward safely
+        // collapses any genuinely local forwarding stubs using `external_smc_table_syms`.
+        for mdef in &program.machines {
+            if !mdef.smc
+                || !mdef
+                    .states
+                    .iter()
+                    .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+            {
+                continue;
+            }
+            for st in &mdef.states {
+                for &fid in st.methods.values().chain(st.on_exit.iter()) {
+                    if let Some(f) = program.functions.get(fid as usize) {
+                        info.cross_blob_fn_syms.insert(z80_sym(&f.name));
+                    }
+                }
+            }
+        }
+
         for (i, f) in program.functions.iter().enumerate() {
             let f_sym = z80_sym(&f.name);
             if f.is_pub || f.export_name.is_some() {
