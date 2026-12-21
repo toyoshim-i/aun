@@ -610,6 +610,63 @@ pub(crate) struct CompiledOverlayBlob {
     pub assembled: asm::AsmOutput,
 }
 
+/// #840: Adds descendant boundary blobs' state methods (`owner_state.is_some()`) into an
+/// ancestor `#[swap_boundary]` blob's `visible_syms` so narrowed `match` dispatch resolves
+/// across the 2-pass fixpoint loop (0xBEEF placeholder on iter 0, concrete on iter >= 1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_descendant_narrowed_state_syms(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
+    bi: usize,
+    local_syms: &HashMap<usize, HashMap<String, u16>>,
+    wave_blob_syms: &[HashMap<String, u16>],
+    wave_prev_syms: &[HashMap<String, u16>],
+    has_ix_entry_label: impl Fn(usize) -> bool,
+    effective_fn_alias: &(dyn Fn(&IrFunction) -> Option<String> + Sync),
+    visible_syms: &mut HashMap<String, u16>,
+    inherited_names: &mut HashSet<String>,
+) {
+    let blob = &plan.blobs[bi];
+    let mdef = &program.machines[blob.machine_id as usize];
+    for (dbi, dblob) in plan.blobs.iter().enumerate() {
+        if dbi == bi
+            || dblob.machine_id != blob.machine_id
+            || dblob.state_id == blob.state_id
+            || !mdef.ancestors(dblob.state_id).contains(&blob.state_id)
+        {
+            continue;
+        }
+        let src_map = if let Some(m) = local_syms.get(&dbi) {
+            m
+        } else if !wave_blob_syms[dbi].is_empty() {
+            &wave_blob_syms[dbi]
+        } else {
+            &wave_prev_syms[dbi]
+        };
+        for &fid in &dblob.fn_ids {
+            let f = &program.functions[fid];
+            if f.owner_state.is_none() {
+                continue;
+            }
+            let sym = analysis::z80_sym(&f.name);
+            let addr = src_map.get(&sym).copied().unwrap_or(0xBEEF);
+            visible_syms.entry(sym.clone()).or_insert(addr);
+            inherited_names.insert(sym.clone());
+            if has_ix_entry_label(fid) {
+                let ix_sym = format!("{sym}__ix");
+                let ix_addr = src_map.get(&ix_sym).copied().unwrap_or(0xBEEF);
+                visible_syms.entry(ix_sym.clone()).or_insert(ix_addr);
+                inherited_names.insert(ix_sym);
+            }
+            if let Some(alias) = effective_fn_alias(f) {
+                let a_addr = src_map.get(&alias).copied().unwrap_or(0xBEEF);
+                visible_syms.entry(alias.clone()).or_insert(a_addr);
+                inherited_names.insert(alias);
+            }
+        }
+    }
+}
+
 pub(crate) fn overlay_protected_smc_syms(
     program: &IrProgram,
     machine_id: u32,

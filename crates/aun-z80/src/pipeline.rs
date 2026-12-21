@@ -1904,6 +1904,18 @@ fn link_overlays(
                                 }
                             }
                         }
+                        pipeline_overlay::inject_descendant_narrowed_state_syms(
+                            program,
+                            wave_plan_ref,
+                            bi,
+                            &local_syms,
+                            wave_blob_syms_ref,
+                            wave_prev_syms_ref,
+                            has_ix_entry_label,
+                            &effective_fn_alias,
+                            &mut visible_syms,
+                            &mut inherited_names,
+                        );
 
                         let compiled = pipeline_overlay::compile_overlay_blob(
                             &ovl_compile_env,

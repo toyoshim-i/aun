@@ -1,0 +1,123 @@
+use super::*;
+
+#[test]
+fn issue840_narrowed_match_dispatch_from_ancestor_swap_boundary_to_descendant_state() {
+    let src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Front {
+        #[swap_boundary]
+        state Oped;
+        initial Oped;
+    }
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Front;
+        Boot -> Play;
+        Play::System -> Play::Stage1;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Play {
+        fn tick(&mut self) -> u8 { play_run() }
+    }
+    on Play::System {
+        fn sys_boot_init(&mut self, mode: u8) -> u8 { mode +% 1u8 }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[overlay(Game::Play)]
+fn play_run() -> u8 {
+    match G_GAME {
+        Play::System(s) => s.sys_boot_init(41u8),
+        _ => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    G_GAME.goto(Play);
+    G_GAME.tick()
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #840");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    aun_z80::compile_z80_with_options(&prog, &[], opts.clone()).expect(
+        "issue #840: ancestor #[swap_boundary] narrowed match into descendant state must compile",
+    );
+
+    // Negative check: sibling #[swap_boundary] (Game::Front) calling into Game::Play::System
+    // must still be rejected as an illegal cross-overlay call.
+    let bad_src = r#"
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Front {
+        #[swap_boundary]
+        state Oped;
+        initial Oped;
+    }
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Front;
+        Boot -> Play;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 { 0u8 }
+    }
+    on Front {
+        fn tick(&mut self) -> u8 { front_bad() }
+    }
+    on Play::System {
+        fn sys_boot_init(&mut self, mode: u8) -> u8 { mode +% 1u8 }
+    }
+}
+
+static mut G_GAME: Game;
+
+#[overlay(Game::Front)]
+fn front_bad() -> u8 {
+    match G_GAME {
+        Play::System(s) => s.sys_boot_init(1u8),
+        _ => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    G_GAME.goto(Front);
+    G_GAME.tick()
+}
+"#;
+    let bad_prog = aun_front::compile_str(0, bad_src).expect("front #840 bad");
+    let err = aun_z80::compile_z80_with_options(&bad_prog, &[], opts)
+        .expect_err("issue #840: sibling #[swap_boundary] cross-overlay call must still fail");
+    assert!(
+        err.contains("illegal cross-overlay call"),
+        "expected illegal cross-overlay call, got: {err}"
+    );
+}
