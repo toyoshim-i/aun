@@ -1293,3 +1293,31 @@ fn wasm_e2e_generic_vec_matches_concrete_size() {
     let mut vm = WasmVm::instantiate(&g_out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(30));
 }
+
+#[test]
+fn wasm_e2e_hash_set() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        pub fn run() -> u32 {
+            let mut s: HashSet<u16, 8> = HashSet::<u16, 8>::new();
+            let _ = s.insert(10u16);
+            let _ = s.insert(20u16);
+            let _ = s.insert(30u16);
+            let _ = s.insert(20u16); // duplicate
+            let _ = s.remove(20u16);
+            let mut sum: u32 = 0u32;
+            for k in s {
+                sum = sum +% (*k as u32);
+            }
+            // {10, 30} -> sum=40, len=2, contains(30)=1, !contains(20)=1 -> 44
+            let c1: u32 = if s.contains(30u16) { 1u32 } else { 0u32 };
+            let c2: u32 = if !s.contains(20u16) { 1u32 } else { 0u32 };
+            sum +% (s.len() as u32) +% c1 +% c2
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm hash_set");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm hash_set");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(44));
+}

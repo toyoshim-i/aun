@@ -1,16 +1,16 @@
 ---
 id: proposal-containers-and-generics
-title: "[Proposal / Not Implemented] Static Containers, Generics, and Abstraction Primitives"
-summary: "UNIMPLEMENTED DESIGN PROPOSAL & IMPLEMENTATION PLAN: Proposed static containers, target-independent fn pointers, Level-1 reference returns, traitless AST generics, and compiler primitives."
+title: "[Design Spec / Implemented v0.9.9] Static Containers, Generics, and Abstraction Primitives"
+summary: "Implemented design specification & phased plan for static containers, target-independent fn pointers, Level-1 reference returns, traitless AST generics, and compiler primitives."
 category: guide
 ---
 # Static Containers, Generics, and Abstraction Primitives (Design Proposal)
 
 > [!NOTE]
 > **Status: Steps 1–5 Complete as of v0.9.9.**
-> Target-independent `fn(...) -> ...` pointers, Level-1 reference returns & active borrow tracking, core primitives (`const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`, `enum_count` including type-level const expressions, `enum_is_dense_zero`, `default`, `reset_value`, `unsafe exit_value`, struct `fn on_exit`, `ctz`/`clz`/`popcnt`), `#[track_caller]`, field-level `#[align(N)]` with global alignment propagation, traitless AST generics (`<T, const N: Int>`), scalar-state `#[iterable]`, LSP generic formatting, and 12 bundled on-demand static containers (`Vec`, `Ring`, `BitSet`, `EnumMap`, `EnumSet`, `LinearMap`, `SortedMap`, `BinaryHeap`, `IndexedHeap`, `HashMap`, `FenwickTree`, `DisjointSet`) are implemented and verified.
+> Target-independent `fn(...) -> ...` pointers, Level-1 reference returns & active borrow tracking, core primitives (`const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`, `enum_count` including type-level const expressions, `enum_is_dense_zero`, `default`, `reset_value`, `unsafe exit_value`, struct `fn on_exit`, `ctz`/`clz`/`popcnt`), `#[track_caller]`, field-level `#[align(N)]` with global alignment propagation, traitless AST generics (`<T, const N: Int>`), scalar-state `#[iterable]`, LSP generic formatting, and 13 bundled on-demand static containers (`Vec`, `Ring`, `BitSet`, `EnumMap`, `EnumSet`, `LinearMap`, `SortedMap`, `BinaryHeap`, `IndexedHeap`, `HashMap`, `HashSet`, `FenwickTree`, `DisjointSet`) are implemented and verified.
 >
-> **Future Extensions (Deferred Beyond Steps 1–5)**: `BTreeMap<K, V, N>`, `HierarchicalBitSet<N>`, `u16`-indexed large-capacity (`N > 255`) container variants, and `bounds_assert!`. See [Language Reference](../language-reference.md) for current normative syntax.
+> **Future Extensions (Deferred Beyond Steps 1–5)**: `BTreeMap<K, V, N>`, `HierarchicalBitSet<N>`, `HashMap`/`HashSet` `[u8; M]` array keys, `u16`-indexed large-capacity (`N > 255`) container variants, and `bounds_assert!`. See [Language Reference](../language-reference.md) for current normative syntax.
 
 ---
 
@@ -120,9 +120,9 @@ Use existing MIR passes (VRP, OSR, GVN, LICM, inlining) as the baseline for code
 
 ### 4.1 Target-Independent Function Pointers (`fn(...) -> ...`) — Implemented (Step 1)
 
-Currently, function pointers require explicit register bindings via `extern "asm" fn(...)` (e.g., `extern "asm" fn(id: u8 in A) clobbers(...)`), which ties pure Aun callbacks to a single ISA.
+Previously, function pointers required explicit register bindings via `extern "asm" fn(...)` (e.g., `extern "asm" fn(id: u8 in A) clobbers(...)`), which tied pure Aun callbacks to a single ISA.
 
-- **Proposed syntax (not yet implemented)**:
+- **Syntax**:
   ```aun
   type ByteSink = fn(u8);
   type Comparator = fn(u8, u8) -> bool;
@@ -151,7 +151,7 @@ Extending references is divided into three clear levels; this proposal intention
 ### 4.3 Traitless Generics via AST Monomorphization — Implemented (Step 3b)
 
 - **Supported items**: `struct`, `impl`, `fn`, and `type` aliases with type parameters `T` and constant parameters `const N: IntType` (`u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `bool`).
-- **Syntax (proposed, not yet implemented)**:
+- **Syntax**:
   ```aun
   struct Vec<T, const N: u8> {
       buf: [T; N],

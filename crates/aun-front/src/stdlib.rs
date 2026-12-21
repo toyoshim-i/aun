@@ -22,6 +22,7 @@ const BUNDLED_NAMES: &[&str] = &[
     "BinaryHeap",
     "IndexedHeap",
     "HashMap",
+    "HashSet",
     "FenwickTree",
     "DisjointSet",
 ];
