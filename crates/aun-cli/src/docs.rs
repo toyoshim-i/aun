@@ -198,13 +198,14 @@ mod tests {
         assert!(broken.is_empty(), "broken doc links: {broken:?}");
 
         let guides = engine.list_topics(Some("guide"));
-        assert_eq!(guides.len(), 20, "expected 20 guide pages: {guides:?}");
+        assert_eq!(guides.len(), 21, "expected 21 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
         assert_eq!(rules.len(), 11, "expected 11 rule pages: {rules:?}");
 
         let overview = engine
             .guide(None, RenderMode::Agent)
             .expect("guide index should render");
+        assert!(overview.contains("containers-and-generics"));
         assert!(overview.contains("language-reference"));
         assert!(overview.contains("idiomatic-aun"));
         assert!(overview.contains("linker-and-elf"));

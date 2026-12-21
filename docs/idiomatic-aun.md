@@ -170,6 +170,8 @@ Aun combines compiler built-ins with on-demand bundled `.aun` containers (all he
 - **Priority queues & algorithmic structures**: `BinaryHeap<K, V, N>`, `IndexedHeap<K, N>` ($O(\log N)$ `decrease_key` & removal), `FenwickTree<T, N>` ($O(\log N)$ prefix sums), and `DisjointSet<N>` (Union-Find).
 - **Page-aligned 8-bit buffers & SoA arrays**: Annotate hot byte-array fields inside custom structs/containers with `#[align(256)]`, or annotate `static mut ARR: [Struct; N]` with `#[layout(soa, align(256))]`, to enable zero-add page-aligned indexing on Z80.
 
+For the full container catalog, `on_exit` rules, generics, and OOP abstraction patterns (composition, `fn(...)` callbacks, static duck typing), see [Static Containers, Generics, and Abstraction Guide](containers-and-generics.md).
+
 ### Explicit Widths, Overflow Semantics, and Fixed Point
 
 - **Always state integer widths explicitly** (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`); widen deliberately with `as` rather than relying on hidden C promotion rules (see [E001](rules/E001.md)).
