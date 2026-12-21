@@ -6,12 +6,11 @@ category: guide
 ---
 # Static Containers, Generics, and Abstraction Primitives (Design Proposal)
 
-> [!WARNING]
-> **Status: Draft Design Proposal — Not Yet Implemented.**
-> None of the new syntax, attributes, intrinsics, or container types proposed in this document exist in the current `aun` compiler.
+> [!NOTE]
+> **Status: Core Plan Implemented (Steps 1–5 Complete as of v0.9.9).**
+> Target-independent `fn(...) -> ...` pointers, Level-1 reference returns & active borrow tracking, core primitives (`const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`, `enum_count`, `default`, `reset_value`, `unsafe exit_value`, struct `fn on_exit`, `ctz`/`clz`/`popcnt`), traitless AST generics (`<T, const N: Int>`), scalar-state `#[iterable]`, LSP generic formatting, and 10 bundled on-demand static containers (`Vec`, `Ring`, `BitSet`, `LinearMap`, `SortedMap`, `BinaryHeap`, `IndexedHeap`, `HashMap`, `FenwickTree`, `DisjointSet`) are implemented.
 >
-> **Available today**: fixed arrays `[T; N]`, `Pool<T, N>` + `Handle<T>`, SPSC `Queue<T, N>`, `Cursor` / `CursorMut`, `#[bits]`, `bcd<N>`, `machine` / `state`, target-independent `fn(...) -> ...` pointers (Step 1), Level-1 reference returns & active borrow tracking (Step 2), core primitives (Step 3a), traitless AST generics (Step 3b), scalar-state `#[iterable]` & bundled static containers (`Vec`, `Ring`, `BitSet`, `LinearMap`, `BinaryHeap`, `HashMap`, `DisjointSet` — Step 4), and `extern "asm" fn(...)` pointers (see [Language Reference](../language-reference.md)).
-> Everything else below is a **proposed specification and phased implementation plan** subject to change.
+> **Remaining Future Work**: `EnumMap<E, V>` / `EnumSet<E>`, `BTreeMap<K, V, N>`, `HierarchicalBitSet<N>`, `u16`-indexed large-capacity container variants, `#[track_caller]`, and generalized field-level `#[align(256)]` / SoA array layout on 8-bit targets. See [Language Reference](../language-reference.md) for current normative syntax.
 
 ---
 
@@ -201,7 +200,7 @@ All core language work stays inside `crates/aun-front` (and `crates/aun-lsp` for
 | **Step 3a: Core Primitives (Implemented)** | Implement `const_assert!`, `if const`, `TARGET_PTR_BITS`/`TARGET_PTR_BYTES`, `sizeof`/`enum_count`/`default`, `reset_value`/`unsafe exit_value`, custom struct `fn on_exit`, and bit intrinsics (`ctz`/`clz`/`popcnt`). | `aun-front/{ast,parser,resolve,check}` | Frontend type/rejection tests + Wasm VM runtime verification of bit intrinsics, `if const` dead-branch skipping, and custom struct `on_exit` hook counts |
 | **Step 3b: Traitless AST Generics (Implemented)** | Add `<T, const N: Int>` to `struct`/`impl`/`fn`/`type`; implement deterministic AST monomorphizer (`monomorph.rs`), argument type inference, turbofish, and instantiation-trace diagnostics. | `aun-front/{ast,parser,resolve,monomorph,check}` | Frontend positive/negative tests (ranged type args, const-expr array lengths, static duck typing, recursion/ABI rejections) + Wasm VM runtime verification of generic `Vec<T, N>`, `BitSet<N>`, and `clamp<T>` |
 | **Step 4: `#[iterable]` & Bundled Containers (Implemented)** | Implement scalar-state `#[iterable]` lowering (`check/stmt/iterable.rs`); embed on-demand stdlib `.aun` modules via `include_str!` (`stdlib.rs`, `std/containers.aun`); implement `Vec`, `Ring`, `BitSet`, `LinearMap`, `BinaryHeap`, `HashMap`, and `DisjointSet`. | `aun-front/{stdlib,check/stmt/iterable}`, `aun-front/std/containers.aun` | Frontend rejection tests (non-power-of-two `HashMap`, non-`#[iterable]` `for`) + Wasm VM end-to-end runtime verification of all 7 bundled containers and `#[iterable]` loops |
-| **Step 5: LSP & 8-bit Layout Polish** | Teach `aun-lsp` about generic parameters and hide synthesized monomorphized items from outline/completion; generalize field-level `#[align(256)]` / SoA array layout where beneficial on 8-bit targets. | `aun-lsp`, `aun-front`, `aun-ir` | LSP integration tests + Z80 256B-aligned container codegen checks |
+| **Step 5: LSP & Container Suite Completion (Implemented)** | Format generic parameters in `aun-lsp` signatures (`symbols.rs`) while keeping synthesized monomorphized items hidden from user AST outlines; add `IndexedHeap`, `SortedMap`, and `FenwickTree` to bundled `std/containers.aun`. | `aun-lsp`, `aun-front/std/containers.aun`, `docs/` | `aun-lsp` tests + Wasm VM end-to-end tests for all 10 bundled containers + `aun-cli docs` link verification |
 
 ### 5.1 Existing checker gaps and regression tests
 

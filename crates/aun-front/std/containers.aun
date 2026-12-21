@@ -588,3 +588,295 @@ impl<const N: u8> DisjointSet<N> {
         true
     }
 }
+
+// ---------------------------------------------------------------------------
+// IndexedHeap<K, const N: u8> — min-heap with O(log N) priority update & removal
+// ---------------------------------------------------------------------------
+struct IndexedHeap<K, const N: u8> {
+    heap_id: [u8; N],
+    keys: [K; N],
+    pos: [u8; N],
+    len: u8 in 0..=N,
+}
+
+impl<K, const N: u8> IndexedHeap<K, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0 && N <= 255, "IndexedHeap capacity must be in 1..=255");
+        let mut h = Self { .. };
+        for i in 0u8..N {
+            h.pos[i] = 255u8;
+        }
+        h
+    }
+
+    pub fn len(&self) -> u8 { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0u8 }
+
+    pub fn contains(&self, id: u8) -> bool {
+        assert!(id < N);
+        self.pos[id] != 255u8
+    }
+
+    pub fn swap_nodes(&mut self, a: u8, b: u8) {
+        let id_a: u8 = self.heap_id[a];
+        let id_b: u8 = self.heap_id[b];
+        self.heap_id[a] = id_b;
+        self.heap_id[b] = id_a;
+        self.pos[id_b] = a;
+        self.pos[id_a] = b;
+    }
+
+    pub fn sift_up(&mut self, start: u8) {
+        let mut i: u8 = start;
+        while i > 0u8 {
+            let p: u8 = (i -% 1u8) >> 1u8;
+            let id_i: u8 = self.heap_id[i];
+            let id_p: u8 = self.heap_id[p];
+            if self.keys[id_i] < self.keys[id_p] {
+                self.swap_nodes(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn sift_down(&mut self, start: u8) {
+        let n: u8 = self.len;
+        let mut i: u8 = start;
+        loop {
+            let left: u8 = (i << 1u8) +% 1u8;
+            if left >= n {
+                break;
+            }
+            let right: u8 = left +% 1u8;
+            let mut smallest: u8 = left;
+            if right < n && self.keys[self.heap_id[right]] < self.keys[self.heap_id[left]] {
+                smallest = right;
+            }
+            if self.keys[self.heap_id[smallest]] < self.keys[self.heap_id[i]] {
+                self.swap_nodes(i, smallest);
+                i = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn push_or_update(&mut self, id: u8, key: K) {
+        assert!(id < N);
+        let cur_pos: u8 = self.pos[id];
+        if cur_pos == 255u8 {
+            let idx: u8 = self.len;
+            self.heap_id[idx] = id;
+            self.keys[id] = key;
+            self.pos[id] = idx;
+            self.len = (idx +% 1u8) as! u8 in 0..=N;
+            self.sift_up(idx);
+        } else {
+            let old: K = self.keys[id];
+            self.keys[id] = key;
+            if key < old {
+                self.sift_up(cur_pos);
+            } else {
+                self.sift_down(cur_pos);
+            }
+        }
+    }
+
+    pub fn pop_min_id(&mut self, out_id: &mut u8, out_key: &mut K) -> bool {
+        if self.len == 0u8 {
+            return false;
+        }
+        let min_id: u8 = self.heap_id[0];
+        *out_id = min_id;
+        *out_key = self.keys[min_id];
+        let last: u8 = self.len -% 1u8;
+        self.len = last as! u8 in 0..=N;
+        self.pos[min_id] = 255u8;
+        if last > 0u8 {
+            let moved: u8 = self.heap_id[last];
+            self.heap_id[0] = moved;
+            self.pos[moved] = 0u8;
+            self.sift_down(0u8);
+        }
+        true
+    }
+
+    pub fn remove(&mut self, id: u8) -> bool {
+        assert!(id < N);
+        let idx: u8 = self.pos[id];
+        if idx == 255u8 {
+            return false;
+        }
+        let last: u8 = self.len -% 1u8;
+        self.len = last as! u8 in 0..=N;
+        self.pos[id] = 255u8;
+        if idx != last {
+            let moved: u8 = self.heap_id[last];
+            self.heap_id[idx] = moved;
+            self.pos[moved] = idx;
+            self.sift_up(idx);
+            self.sift_down(self.pos[moved]);
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            let id: u8 = self.heap_id[i];
+            self.pos[id] = 255u8;
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SortedMap<K, V, const N: u8> — sorted array with O(log N) binary search
+// ---------------------------------------------------------------------------
+struct SortedMap<K, V, const N: u8> {
+    keys: [K; N],
+    vals: [V; N],
+    len: u8 in 0..=N,
+}
+
+impl<K, V, const N: u8> SortedMap<K, V, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "SortedMap capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0u8 }
+
+    pub fn lower_bound(&self, key: K) -> u8 {
+        let mut lo: u8 = 0u8;
+        let mut hi: u8 = self.len;
+        while lo < hi {
+            let mid: u8 = lo +% ((hi -% lo) >> 1u8);
+            if self.keys[mid] < key {
+                lo = mid +% 1u8;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn find_index(&self, key: K) -> u8 {
+        let idx: u8 = self.lower_bound(key);
+        if idx < self.len && self.keys[idx] == key {
+            idx
+        } else {
+            N
+        }
+    }
+
+    pub fn insert(&mut self, key: K, val: V) -> bool {
+        let idx: u8 = self.lower_bound(key);
+        if idx < self.len && self.keys[idx] == key {
+            unsafe { exit_value(&mut self.vals[idx]); }
+            self.vals[idx] = val;
+            return true;
+        }
+        if self.len >= N {
+            return false;
+        }
+        let mut j: u8 = self.len;
+        while j > idx {
+            let prev: u8 = j -% 1u8;
+            self.keys[j] = self.keys[prev];
+            self.vals[j] = self.vals[prev];
+            j = prev;
+        }
+        self.keys[idx] = key;
+        self.vals[idx] = val;
+        self.len = (self.len +% 1u8) as! u8 in 0..=N;
+        true
+    }
+
+    pub fn get_at(&self, idx: u8) -> &V {
+        assert!(idx < self.len);
+        &self.vals[idx]
+    }
+
+    pub fn get_mut_at(&mut self, idx: u8) -> &mut V {
+        assert!(idx < self.len);
+        &mut self.vals[idx]
+    }
+
+    pub fn remove(&mut self, key: K) -> bool {
+        let idx: u8 = self.find_index(key);
+        if idx >= self.len {
+            return false;
+        }
+        unsafe { exit_value(&mut self.vals[idx]); }
+        let last: u8 = self.len -% 1u8;
+        let mut j: u8 = idx;
+        while j < last {
+            let next: u8 = j +% 1u8;
+            self.keys[j] = self.keys[next];
+            self.vals[j] = self.vals[next];
+            j = next;
+        }
+        self.len = last as! u8 in 0..=N;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            unsafe { exit_value(&mut self.vals[i]); }
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) { self.clear(); }
+}
+
+// ---------------------------------------------------------------------------
+// FenwickTree<T, const N: u8> — Binary Indexed Tree (O(log N) prefix sums)
+// ---------------------------------------------------------------------------
+struct FenwickTree<T, const N: u8> {
+    tree: [T; N],
+}
+
+impl<T, const N: u8> FenwickTree<T, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "FenwickTree capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn add(&mut self, idx: u8, delta: T) {
+        assert!(idx < N);
+        let mut i: u8 = idx +% 1u8;
+        while i <= N {
+            self.tree[i -% 1u8] = self.tree[i -% 1u8] +% delta;
+            let lsb: u8 = i & (0u8 -% i);
+            if i > (N -% lsb) {
+                break;
+            }
+            i = i +% lsb;
+        }
+    }
+
+    pub fn prefix_sum(&self, idx: u8) -> T {
+        assert!(idx < N);
+        let mut acc: T = default::<T>();
+        let mut i: u8 = idx +% 1u8;
+        while i > 0u8 {
+            acc = acc +% self.tree[i -% 1u8];
+            let lsb: u8 = i & (0u8 -% i);
+            i = i -% lsb;
+        }
+        acc
+    }
+
+    pub fn clear(&mut self) {
+        let z: T = default::<T>();
+        for i in 0u8..N {
+            self.tree[i] = z;
+        }
+    }
+}

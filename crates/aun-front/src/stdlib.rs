@@ -16,8 +16,11 @@ const BUNDLED_NAMES: &[&str] = &[
     "Ring",
     "BitSet",
     "LinearMap",
+    "SortedMap",
     "BinaryHeap",
+    "IndexedHeap",
     "HashMap",
+    "FenwickTree",
     "DisjointSet",
 ];
 

@@ -75,10 +75,11 @@ impl SymbolIndex {
                         .map(|(n, ty, _, _)| format!("    {n}: {},", format_type(ty)))
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let g = format_generics(&s.generics);
                     let sig = if fields_md.is_empty() {
-                        format!("struct {} {{}}", s.name)
+                        format!("struct {}{g} {{}}", s.name)
                     } else {
-                        format!("struct {} {{\n{}\n}}", s.name, fields_md)
+                        format!("struct {}{g} {{\n{}\n}}", s.name, fields_md)
                     };
                     self.push(SymbolEntry {
                         name: s.name.clone(),
@@ -136,11 +137,12 @@ impl SymbolIndex {
                 }
                 ast::Item::TypeAlias(t) => {
                     let q = qualify(prefix, &t.name);
+                    let g = format_generics(&t.generics);
                     self.push(SymbolEntry {
                         name: t.name.clone(),
                         qualified_name: q,
                         kind: SymbolKind::TYPE_PARAMETER,
-                        signature: format!("type {} = {};", t.name, format_type(&t.ty)),
+                        signature: format!("type {}{g} = {};", t.name, format_type(&t.ty)),
                         detail: format_attrs(&t.attrs),
                         span: t.span,
                     });
@@ -743,9 +745,25 @@ fn format_attrs(attrs: &[ast::Attr]) -> Option<String> {
     Some(format!("Attributes: {rendered}"))
 }
 
+pub fn format_generics(generics: &[ast::GenericParam]) -> String {
+    if generics.is_empty() {
+        return String::new();
+    }
+    let inner = generics
+        .iter()
+        .map(|g| match g {
+            ast::GenericParam::Type { name, .. } => name.clone(),
+            ast::GenericParam::Const { name, ty, .. } => format!("const {name}: {ty}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("<{inner}>")
+}
+
 pub fn format_fn_sig(f: &ast::FnDecl) -> String {
     let pub_kw = if f.is_pub { "pub " } else { "" };
     let unsafe_kw = if f.is_unsafe { "unsafe " } else { "" };
+    let g = format_generics(&f.generics);
     let params = f
         .params
         .iter()
@@ -760,7 +778,7 @@ pub fn format_fn_sig(f: &ast::FnDecl) -> String {
         (Some(ty), None) => format!(" -> {}", format_type(ty)),
         _ => String::new(),
     };
-    format!("{pub_kw}{unsafe_kw}fn {}({params}){ret}", f.name)
+    format!("{pub_kw}{unsafe_kw}fn {}{g}({params}){ret}", f.name)
 }
 
 pub fn format_type(ty: &ast::TypeExpr) -> String {

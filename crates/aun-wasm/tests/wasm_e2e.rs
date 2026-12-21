@@ -1163,3 +1163,50 @@ fn step4_bundled_containers_and_iterable_execute_on_wasm_vm() {
         Some(536)
     );
 }
+
+#[test]
+fn step5_indexed_heap_sorted_map_and_fenwick_execute_on_wasm_vm() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        pub fn run() -> u32 {
+            // IndexedHeap: push, decrease_key, remove, pop_min_id
+            let mut ih: IndexedHeap<u16, 8> = IndexedHeap::<u16, 8>::new();
+            ih.push_or_update(0u8, 50u16);
+            ih.push_or_update(1u8, 30u16);
+            ih.push_or_update(2u8, 40u16);
+            ih.push_or_update(0u8, 10u16); // decrease_key: id 0 becomes min
+            let _ = ih.remove(1u8);        // remove id 1
+            let mut id0: u8 = 0u8;
+            let mut k0: u16 = 0u16;
+            let mut id1: u8 = 0u8;
+            let mut k1: u16 = 0u16;
+            let _ = ih.pop_min_id(&mut id0, &mut k0); // (0, 10)
+            let _ = ih.pop_min_id(&mut id1, &mut k1); // (2, 40)
+
+            // SortedMap: out-of-order insert, O(log N) lookup, remove
+            let mut sm: SortedMap<u8, u32, 8> = SortedMap::<u8, u32, 8>::new();
+            let _ = sm.insert(20u8, 200u32);
+            let _ = sm.insert(5u8, 50u32);
+            let _ = sm.insert(15u8, 150u32);
+            let _ = sm.remove(5u8);
+            let sm_idx: u8 = sm.find_index(15u8);
+            let sm_val: u32 = *sm.get_at(sm_idx); // 150
+
+            // FenwickTree: point updates + O(log N) prefix sums
+            let mut ft: FenwickTree<u32, 8> = FenwickTree::<u32, 8>::new();
+            ft.add(0u8, 3u32);
+            ft.add(2u8, 5u32);
+            ft.add(5u8, 7u32);
+            let p2: u32 = ft.prefix_sum(2u8); // 3 + 5 = 8
+            let p7: u32 = ft.prefix_sum(7u8); // 3 + 5 + 7 = 15
+
+            (k0 as u32) +% (k1 as u32) +% (id1 as u32) +% sm_val +% p2 +% p7
+            // 10 + 40 + 2 + 150 + 8 + 15 = 225
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm step5");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm step5");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(225));
+}

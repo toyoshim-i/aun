@@ -158,6 +158,17 @@ fn tick_actor(h: Handle<Actor>, world_tick: u8) {
 
 Using `Handle<T>` inside entities and state payloads keeps lifetimes explicit, prevents dangling pointers (generational/liveness checks in Debug builds), and eliminates dynamic allocation.
 
+### Choosing Static Containers
+
+Aun combines compiler built-ins with on-demand bundled `.aun` containers (all heap-free and compatible with state-scoped *Uchiguri* overlays):
+
+- **Dynamic spawn/free entities**: `Pool<T, N>` + 1-byte `Handle<T>` (built-in; supports Debug UAF checks and SoA).
+- **ISR ↔ main communication**: `Queue<T, N>` (built-in; compile-time SPSC safety).
+- **Sequential lists / stacks / overwriting history**: `Vec<T, N>` (`#[iterable]`, Level-1 `get_mut`/`as_mut_slice`) and `Ring<T, N>` (`push_overwrite`, `get_ago`).
+- **Flag sets & bitmasks**: `BitSet<N>` (`#[iterable]` fast `ctz` traversal).
+- **Key-value lookups**: `LinearMap<K, V, N>` (small `N <= 16`), `SortedMap<K, V, N>` ($O(\log N)$ binary search), or `HashMap<K, V, N>` (power-of-two open addressing with backward-shift deletion).
+- **Priority queues & algorithmic structures**: `BinaryHeap<K, V, N>`, `IndexedHeap<K, N>` ($O(\log N)$ `decrease_key` & removal), `FenwickTree<T, N>` ($O(\log N)$ prefix sums), and `DisjointSet<N>` (Union-Find).
+
 ### Explicit Widths, Overflow Semantics, and Fixed Point
 
 - **Always state integer widths explicitly** (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`); widen deliberately with `as` rather than relying on hidden C promotion rules (see [E001](rules/E001.md)).
