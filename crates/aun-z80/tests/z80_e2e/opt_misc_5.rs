@@ -2360,3 +2360,127 @@ pub fn main() -> u16 {
     assert_eq!(cpu.ram[0xC000 + 160], 0xA2 ^ 0xF0);
     assert_eq!(cpu.ram[0xC000 + 560], 0xA7 ^ 0x55);
 }
+
+#[test]
+fn issue838_bresenham_xmajor_solid_sub_jr_nc_djnz_hl_cursor_and_no_mask_spill() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+
+#[inline(never)]
+#[requires(di)]
+fn xl_xmajor_solid(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dx >> 1u8;
+    let mut rem: u8 = dx;
+    loop {
+        GVRAM_ALU[off] = mask;
+        mask = (mask >> 1u8) | (mask << 7u8);
+        if (mask & 0x80u8) != 0u8 {
+            off = off +% 1u16;
+        }
+        if err < dy {
+            err = (err -% dy) +% dx;
+            off = off +% sy;
+        } else {
+            err = err -% dy;
+        }
+        if rem == 0u8 {
+            break;
+        }
+        rem = rem -% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    critical {
+        // Test 1: dx=0 (1 pixel) at off=10, mask=0x80
+        xl_xmajor_solid(10u16, 0x80u8, 0u8, 0u8, 80u16);
+        // Test 2: x-major slope dx=9, dy=3, sy=80 starting at off=100, mask=0x80
+        xl_xmajor_solid(100u16, 0x80u8, 9u8, 3u8, 80u16);
+        // Test 3: dx=255 (256 pixels = 32 bytes!) starting at off=500, mask=0x80
+        xl_xmajor_solid(500u16, 0x80u8, 255u8, 0u8, 80u16);
+    }
+    GVRAM_ALU[10u16]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #838");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #838");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nxl_xmajor_solid:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+
+    // Check all 4 opportunities:
+    // (1) off kept in HL across the loop (`ld (hl), a` without reloading `off` from RAM)
+    // (2) mask kept in E across `rrca` (`rrca\n    ld e, a` instead of post-rrca spill)
+    // (3) single `sub d` + `jr nc` (no `cp d` followed by recomputed `sub d`)
+    // (4) `djnz` loop tail instead of `ld a, b; or a; ret z; ... dec b; jr`
+    assert!(
+        fn_asm.contains("djnz xl_xmajor_solid_")
+            && fn_asm.contains("sub d\n    ld c, a\n    jr nc,")
+            && !fn_asm.contains("cp d")
+            && fn_asm.contains("rrca\n    ld e, a")
+            && !fn_asm.contains("ld hl, (__aun_ram + 895)"),
+        "issue #838: xl_xmajor_solid must use djnz, single sub d + jr nc, HL cursor, and no post-rrca mask spill:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    // Test 1: 1 pixel written at 0xC000 + 10
+    assert_eq!(cpu.ram[0xC000 + 10], 0x80);
+    // Test 2: simulate Bresenham (off=100, mask=0x80, dx=9, dy=3, sy=80)
+    let mut off: usize = 100;
+    let mut mask: u8 = 0x80;
+    let mut err: u8 = 9 >> 1;
+    let mut expected_last = [0u8; 400];
+    for _ in 0..=9 {
+        expected_last[off] = mask;
+        mask = mask.rotate_right(1);
+        if (mask & 0x80) != 0 {
+            off += 1;
+        }
+        if err < 3 {
+            err = err.wrapping_sub(3).wrapping_add(9);
+            off += 80;
+        } else {
+            err = err.wrapping_sub(3);
+        }
+    }
+    for (i, &exp) in expected_last.iter().enumerate() {
+        if exp != 0 {
+            assert_eq!(cpu.ram[0xC000 + i], exp, "mismatch at offset {i}");
+        }
+    }
+    // Test 3: dx=255 wrote 256 pixels = 32 bytes (500..532), each ending with mask 0x01, and did NOT touch byte 532!
+    for i in 500..532 {
+        assert_eq!(
+            cpu.ram[0xC000 + i],
+            0x01,
+            "dx=255 (256 iters) must write byte {i}"
+        );
+    }
+    assert_eq!(
+        cpu.ram[0xC000 + 532],
+        0x00,
+        "dx=255 must not overrun byte 532"
+    );
+}

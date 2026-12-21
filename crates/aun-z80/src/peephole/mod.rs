@@ -28,6 +28,7 @@ mod exx_shadow;
 pub(crate) use exx_shadow::{build_di_leaf_fns, promote_di_leaf_spills_to_exx};
 mod index_copy;
 mod local;
+mod loop_bresenham;
 mod loop_cursor_cold;
 mod loop_djnz;
 mod loop_hl;
@@ -858,6 +859,10 @@ fn optimize_chunk_inter(
     lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
+    lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
+    lines = loop_bresenham::lower_u8_countdown_break_to_djnz(&lines);
+    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges);
+    lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
     lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
