@@ -255,6 +255,28 @@ impl Parser {
                         });
                         continue;
                     }
+                    if self.check(&TokenKind::LBrace) {
+                        let iterable = match &start_expr.kind {
+                            ExprKind::MethodCall {
+                                receiver,
+                                method,
+                                args,
+                            } if args.is_empty() && method == "iter" => (**receiver).clone(),
+                            _ => start_expr,
+                        };
+                        let body = self.parse_block()?;
+                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                        stmts.push(Stmt::ForIterable {
+                            var,
+                            iterable,
+                            by_ref_mut: false,
+                            body,
+                            max_iters,
+                            unroll_pct,
+                            span,
+                        });
+                        continue;
+                    }
                     let inclusive = if self.eat(&TokenKind::DotDotEq) {
                         true
                     } else {

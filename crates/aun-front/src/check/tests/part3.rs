@@ -1121,3 +1121,32 @@ fn step3b_traitless_ast_generics_monomorphization_and_rejections() {
             .any(|e| e.message.contains("instantiation depth limit"))
     );
 }
+
+#[test]
+fn step4_bundled_containers_and_iterable_rejections() {
+    // 1. Non-power-of-two HashMap capacity triggers const_assert! at instantiation.
+    let err_hm = crate::compile_str(
+        0,
+        r#"
+            pub fn main() {
+                let _m: HashMap<u8, u8, 6> = HashMap::<u8, u8, 6>::new();
+            }
+        "#,
+    )
+    .expect_err("non-power-of-two HashMap must fail const_assert!");
+    assert!(err_hm.iter().any(|e| e.message.contains("power of two")));
+
+    // 2. Iterating over a struct without #[iterable] is rejected.
+    let err_iter = crate::compile_str(
+        0,
+        r#"
+            struct NotIter { x: u8 }
+            pub fn main() {
+                let s = NotIter { x: 1u8 };
+                for _v in s {}
+            }
+        "#,
+    )
+    .expect_err("for loop over non-#[iterable] struct must fail");
+    assert!(err_iter.iter().any(|e| e.message.contains("#[iterable]")));
+}

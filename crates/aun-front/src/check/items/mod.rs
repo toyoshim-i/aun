@@ -2077,6 +2077,9 @@ impl Checker {
                             );
                         }
                         self.current_self_type = Some((tname.clone(), tty));
+                        if imp.attrs.iter().any(|a| a.name == "iterable") {
+                            self.iterable_structs.insert(tname.clone());
+                        }
                         for method in &imp.methods {
                             let mangled = format!("{tname}::{}", method.name);
                             if self.fn_sigs.contains_key(&mangled) {

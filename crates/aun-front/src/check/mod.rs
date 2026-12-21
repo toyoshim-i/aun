@@ -121,6 +121,8 @@ pub struct Checker {
     /// For Level-1 reference-returning functions (`&self -> &R`, `&mut T -> &mut [R]`, etc.):
     /// maps `IrFunction.id -> (input_ref_param_index, input_ref_param_name, ret_is_mutable)`.
     pub(super) fn_ref_return_param: HashMap<u32, (usize, String, bool)>,
+    /// Struct names with an `#[iterable]` impl block supporting scalar-state `for` loops.
+    pub(super) iterable_structs: std::collections::HashSet<String>,
     pub(super) top_fn_ids: Vec<u32>,
     pub(super) current_self_machine: Option<u32>,
     pub(super) current_self_type: Option<(String, IrType)>,
@@ -426,6 +428,7 @@ impl Checker {
             fn_sigs: HashMap::new(),
             fn_sret: HashMap::new(),
             fn_ref_return_param: HashMap::new(),
+            iterable_structs: std::collections::HashSet::new(),
             top_fn_ids: Vec::new(),
             current_self_machine: None,
             current_self_type: None,

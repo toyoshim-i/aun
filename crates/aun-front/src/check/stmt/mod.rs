@@ -1,6 +1,7 @@
 mod bitfield;
 mod for_bank;
 mod helpers;
+mod iterable;
 
 use super::*;
 use helpers::{
@@ -1632,6 +1633,23 @@ impl<'a> FnLowerer<'a> {
                 unroll_pct,
                 span,
             } => self.lower_for_pool(var, pool, *by_ref, body, *max_iters, *unroll_pct, *span),
+            Stmt::ForIterable {
+                var,
+                iterable,
+                by_ref_mut,
+                body,
+                max_iters,
+                unroll_pct,
+                span,
+            } => self.lower_for_iterable(
+                var,
+                iterable,
+                *by_ref_mut,
+                body,
+                *max_iters,
+                *unroll_pct,
+                *span,
+            ),
             Stmt::ForBank {
                 var,
                 banks,
@@ -1655,6 +1673,20 @@ impl<'a> FnLowerer<'a> {
         unroll_pct: Option<u8>,
         span: Span,
     ) {
+        if by_ref && let Some(mut rty) = self.peek_expr_ty(pool) {
+            while let IrType::Ref { inner, .. } = rty {
+                rty = *inner;
+            }
+            if let IrType::Struct(sid) = rty
+                && self
+                    .checker
+                    .iterable_structs
+                    .contains(&self.checker.program.structs[sid as usize].name)
+            {
+                self.lower_for_iterable(var, pool, true, body, max_iters, unroll_pct, span);
+                return;
+            }
+        }
         let method = if by_ref { "iter_mut" } else { "iter_handles" };
         let is_place = matches!(
             pool.kind,

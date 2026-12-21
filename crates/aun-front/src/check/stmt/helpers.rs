@@ -109,6 +109,7 @@ pub(super) fn block_has_fn_call(block: &Block) -> bool {
         Stmt::For { body, .. }
         | Stmt::ForBcd { body, .. }
         | Stmt::ForPool { body, .. }
+        | Stmt::ForIterable { body, .. }
         | Stmt::ForBank { body, .. } => block_has_fn_call(body),
         Stmt::Break(_) | Stmt::Continue(_) => false,
     }) || block.tail.as_deref().is_some_and(expr_has_fn_call)

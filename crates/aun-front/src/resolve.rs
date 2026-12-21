@@ -1068,6 +1068,12 @@ impl Resolver {
                 }
                 | Stmt::ForPool {
                     var, pool, body, ..
+                }
+                | Stmt::ForIterable {
+                    var,
+                    iterable: pool,
+                    body,
+                    ..
                 } => {
                     self.rewrite_expr(mod_id, pool, locals);
                     locals.push(HashSet::from([var.clone()]));

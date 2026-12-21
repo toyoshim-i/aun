@@ -474,6 +474,16 @@ pub enum Stmt {
         unroll_pct: Option<u8>,
         span: Span,
     },
+    /// Scalar-state `#[iterable]` traversal (`for x in container` / `for x in container.iter()`).
+    ForIterable {
+        var: String,
+        iterable: Expr,
+        by_ref_mut: bool,
+        body: Block,
+        max_iters: Option<u32>,
+        unroll_pct: Option<u8>,
+        span: Span,
+    },
     /// `for plane in [VramB, VramR, VramG] { with bank(plane) { ... } }` (#826).
     ForBank {
         var: String,

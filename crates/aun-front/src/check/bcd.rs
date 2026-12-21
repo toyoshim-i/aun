@@ -1344,6 +1344,7 @@ fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
             | Stmt::For { .. }
             | Stmt::ForBcd { .. }
             | Stmt::ForPool { .. }
+            | Stmt::ForIterable { .. }
             | Stmt::ForBank { .. } => return false,
         }
     }
@@ -1453,6 +1454,7 @@ fn block_may_mutate_bcd(block: &Block, target_name: Option<&str>) -> bool {
             Stmt::Loop { body, .. }
             | Stmt::For { body, .. }
             | Stmt::ForPool { body, .. }
+            | Stmt::ForIterable { body, .. }
             | Stmt::ForBank { body, .. } => {
                 if block_may_mutate_bcd(body, target_name) {
                     return true;

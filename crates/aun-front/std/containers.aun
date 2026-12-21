@@ -1,0 +1,590 @@
+// Aun bundled static containers (loaded on demand when referenced).
+
+// ---------------------------------------------------------------------------
+// Vec<T, const N: u8> — fixed-capacity dynamic array / stack
+// ---------------------------------------------------------------------------
+struct Vec<T, const N: u8> {
+    buf: [T; N],
+    len: u8 in 0..=N,
+}
+
+#[iterable]
+impl<T, const N: u8> Vec<T, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "Vec capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0u8
+    }
+
+    pub fn push(&mut self, val: T) -> bool {
+        if self.len < N {
+            self.buf[self.len] = val;
+            self.len = (self.len +% 1u8) as! u8 in 0..=N;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_into(&mut self, out: &mut T) -> bool {
+        if self.len == 0u8 {
+            return false;
+        }
+        let idx: u8 = self.len -% 1u8;
+        *out = self.buf[idx];
+        self.len = idx as! u8 in 0..=N;
+        true
+    }
+
+    pub fn pop_discard(&mut self) -> bool {
+        if self.len == 0u8 {
+            return false;
+        }
+        let idx: u8 = self.len -% 1u8;
+        unsafe { exit_value(&mut self.buf[idx]); }
+        self.len = idx as! u8 in 0..=N;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            unsafe { exit_value(&mut self.buf[i]); }
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) {
+        self.clear();
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: u8) -> &T {
+        assert!(i < self.len);
+        &self.buf[i]
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, i: u8) -> &mut T {
+        assert!(i < self.len);
+        &mut self.buf[i]
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[T] {
+        &self.buf[0..self.len]
+    }
+
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.buf[0..self.len]
+    }
+
+    pub fn __iter_init(&self) -> u8 { 0u8 }
+    pub fn __iter_has(&self, i: u8) -> bool { i < self.len }
+    pub fn __iter_next(&self, i: u8) -> u8 { i +% 1u8 }
+    pub fn __iter_get(&self, i: u8) -> &T { &self.buf[i] }
+    pub fn __iter_get_mut(&mut self, i: u8) -> &mut T { &mut self.buf[i] }
+}
+
+// ---------------------------------------------------------------------------
+// Ring<T, const N: u8> — single-context overwriting ring buffer / delay line
+// ---------------------------------------------------------------------------
+struct Ring<T, const N: u8> {
+    buf: [T; N],
+    head: u8,
+    len: u8 in 0..=N,
+}
+
+impl<T, const N: u8> Ring<T, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "Ring capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0u8
+    }
+
+    pub fn push_overwrite(&mut self, val: T) {
+        if self.len == N {
+            unsafe { exit_value(&mut self.buf[self.head]); }
+        } else {
+            self.len = (self.len +% 1u8) as! u8 in 0..=N;
+        }
+        self.buf[self.head] = val;
+        if const (N & (N - 1)) == 0 {
+            self.head = (self.head +% 1u8) & ((N - 1) as u8);
+        } else {
+            let next: u8 = self.head +% 1u8;
+            self.head = if next == N { 0u8 } else { next };
+        }
+    }
+
+    pub fn get_ago(&self, ago: u8) -> &T {
+        assert!(ago < self.len);
+        let off: u8 = ago +% 1u8;
+        let idx: u8 = if const (N & (N - 1)) == 0 {
+            (self.head -% off) & ((N - 1) as u8)
+        } else {
+            if self.head >= off {
+                self.head -% off
+            } else {
+                (self.head +% N) -% off
+            }
+        };
+        &self.buf[idx]
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            let off: u8 = i +% 1u8;
+            let idx: u8 = if const (N & (N - 1)) == 0 {
+                (self.head -% off) & ((N - 1) as u8)
+            } else {
+                if self.head >= off {
+                    self.head -% off
+                } else {
+                    (self.head +% N) -% off
+                }
+            };
+            unsafe { exit_value(&mut self.buf[idx]); }
+        }
+        self.head = 0u8;
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) {
+        self.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BitSet<const N: u8> — fixed-width bitset with fast `for bit in bs` iteration
+// ---------------------------------------------------------------------------
+struct BitSet<const N: u8> {
+    words: [u8; (N + 7) / 8],
+}
+
+#[iterable]
+impl<const N: u8> BitSet<N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "BitSet capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn set(&mut self, i: u8) {
+        assert!(i < N);
+        let byte: u8 = i >> 3u8;
+        let bit: u8 = i & 7u8;
+        self.words[byte] = self.words[byte] | (1u8 << bit);
+    }
+
+    pub fn clear_bit(&mut self, i: u8) {
+        assert!(i < N);
+        let byte: u8 = i >> 3u8;
+        let bit: u8 = i & 7u8;
+        self.words[byte] = self.words[byte] & !(1u8 << bit);
+    }
+
+    pub fn contains(&self, i: u8) -> bool {
+        assert!(i < N);
+        let byte: u8 = i >> 3u8;
+        let bit: u8 = i & 7u8;
+        (self.words[byte] & (1u8 << bit)) != 0u8
+    }
+
+    pub fn count_ones(&self) -> u8 {
+        let mut total: u8 = 0u8;
+        let nbytes: u8 = sizeof::<BitSet<N>>() as u8;
+        for i in 0u8..nbytes {
+            total = total +% popcnt(self.words[i]);
+        }
+        total
+    }
+
+    pub fn clear_all(&mut self) {
+        let nbytes: u8 = sizeof::<BitSet<N>>() as u8;
+        for i in 0u8..nbytes {
+            self.words[i] = 0u8;
+        }
+    }
+
+    pub fn next_one(&self, from: u8) -> u8 {
+        if from >= N {
+            return N;
+        }
+        let nbytes: u8 = sizeof::<BitSet<N>>() as u8;
+        let mut b: u8 = from >> 3u8;
+        let shift: u8 = from & 7u8;
+        let first_w: u8 = self.words[b] >> shift;
+        if first_w != 0u8 {
+            let idx: u8 = from +% ctz(first_w);
+            return if idx < N { idx } else { N };
+        }
+        b = b +% 1u8;
+        while b < nbytes {
+            let w: u8 = self.words[b];
+            if w != 0u8 {
+                let idx: u8 = (b << 3u8) +% ctz(w);
+                return if idx < N { idx } else { N };
+            }
+            b = b +% 1u8;
+        }
+        N
+    }
+
+    pub fn __iter_init(&self) -> u8 { self.next_one(0u8) }
+    pub fn __iter_has(&self, i: u8) -> bool { i < N }
+    pub fn __iter_next(&self, i: u8) -> u8 { self.next_one(i +% 1u8) }
+    pub fn __iter_get(&self, i: u8) -> u8 { i }
+}
+
+// ---------------------------------------------------------------------------
+// LinearMap<K, V, const N: u8> — small sparse SoA key-value map
+// ---------------------------------------------------------------------------
+struct LinearMap<K, V, const N: u8> {
+    keys: [K; N],
+    vals: [V; N],
+    len: u8 in 0..=N,
+}
+
+impl<K, V, const N: u8> LinearMap<K, V, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "LinearMap capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0u8 }
+
+    pub fn find_index(&self, key: K) -> u8 {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            if self.keys[i] == key {
+                return i;
+            }
+        }
+        N
+    }
+
+    pub fn insert(&mut self, key: K, val: V) -> bool {
+        let idx: u8 = self.find_index(key);
+        if idx < self.len {
+            unsafe { exit_value(&mut self.vals[idx]); }
+            self.vals[idx] = val;
+            return true;
+        }
+        if self.len < N {
+            let pos: u8 = self.len;
+            self.keys[pos] = key;
+            self.vals[pos] = val;
+            self.len = (pos +% 1u8) as! u8 in 0..=N;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_at(&self, idx: u8) -> &V {
+        assert!(idx < self.len);
+        &self.vals[idx]
+    }
+
+    pub fn get_mut_at(&mut self, idx: u8) -> &mut V {
+        assert!(idx < self.len);
+        &mut self.vals[idx]
+    }
+
+    pub fn remove(&mut self, key: K) -> bool {
+        let idx: u8 = self.find_index(key);
+        if idx >= self.len {
+            return false;
+        }
+        unsafe { exit_value(&mut self.vals[idx]); }
+        let last: u8 = self.len -% 1u8;
+        if idx != last {
+            self.keys[idx] = self.keys[last];
+            self.vals[idx] = self.vals[last];
+        }
+        self.len = last as! u8 in 0..=N;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            unsafe { exit_value(&mut self.vals[i]); }
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) { self.clear(); }
+}
+
+// ---------------------------------------------------------------------------
+// BinaryHeap<K, V, const N: u8> — array-backed min-heap
+// ---------------------------------------------------------------------------
+struct BinaryHeap<K, V, const N: u8> {
+    keys: [K; N],
+    vals: [V; N],
+    len: u8 in 0..=N,
+}
+
+impl<K, V, const N: u8> BinaryHeap<K, V, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "BinaryHeap capacity must be > 0");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0u8 }
+
+    pub fn push(&mut self, key: K, val: V) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        let mut i: u8 = self.len;
+        self.keys[i] = key;
+        self.vals[i] = val;
+        self.len = (i +% 1u8) as! u8 in 0..=N;
+        while i > 0u8 {
+            let p: u8 = (i -% 1u8) >> 1u8;
+            if self.keys[i] < self.keys[p] {
+                let tk: K = self.keys[p];
+                let tv: V = self.vals[p];
+                self.keys[p] = self.keys[i];
+                self.vals[p] = self.vals[i];
+                self.keys[i] = tk;
+                self.vals[i] = tv;
+                i = p;
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn pop_into(&mut self, out_key: &mut K, out_val: &mut V) -> bool {
+        if self.len == 0u8 {
+            return false;
+        }
+        *out_key = self.keys[0];
+        *out_val = self.vals[0];
+        let last: u8 = self.len -% 1u8;
+        self.len = last as! u8 in 0..=N;
+        if last == 0u8 {
+            return true;
+        }
+        self.keys[0] = self.keys[last];
+        self.vals[0] = self.vals[last];
+        let mut i: u8 = 0u8;
+        loop {
+            let left: u8 = (i << 1u8) +% 1u8;
+            if left >= last {
+                break;
+            }
+            let right: u8 = left +% 1u8;
+            let mut smallest: u8 = left;
+            if right < last && self.keys[right] < self.keys[left] {
+                smallest = right;
+            }
+            if self.keys[smallest] < self.keys[i] {
+                let tk: K = self.keys[i];
+                let tv: V = self.vals[i];
+                self.keys[i] = self.keys[smallest];
+                self.vals[i] = self.vals[smallest];
+                self.keys[smallest] = tk;
+                self.vals[smallest] = tv;
+                i = smallest;
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        let n: u8 = self.len;
+        for i in 0u8..n {
+            unsafe { exit_value(&mut self.vals[i]); }
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) { self.clear(); }
+}
+
+// ---------------------------------------------------------------------------
+// HashMap<K, V, const N: u8> — power-of-two open addressing with backward-shift deletion
+// ---------------------------------------------------------------------------
+struct HashMap<K, V, const N: u8> {
+    keys: [K; N],
+    vals: [V; N],
+    used: [bool; N],
+    len: u8 in 0..=N,
+}
+
+impl<K, V, const N: u8> HashMap<K, V, N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0 && (N & (N - 1)) == 0, "HashMap capacity must be a power of two");
+        Self { .. }
+    }
+
+    pub fn len(&self) -> u8 { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0u8 }
+
+    pub fn slot_for(&self, key: K) -> u8 {
+        let mask: u8 = (N - 1) as u8;
+        let h: u8 = ((key as u32) *% 2654435761u32 >> 24u32) as u8;
+        h & mask
+    }
+
+    pub fn find_slot(&self, key: K) -> u8 {
+        let mask: u8 = (N - 1) as u8;
+        let mut idx: u8 = self.slot_for(key);
+        for _step in 0u8..N {
+            if !self.used[idx] {
+                return N;
+            }
+            if self.keys[idx] == key {
+                return idx;
+            }
+            idx = (idx +% 1u8) & mask;
+        }
+        N
+    }
+
+    pub fn insert(&mut self, key: K, val: V) -> bool {
+        let mask: u8 = (N - 1) as u8;
+        let mut idx: u8 = self.slot_for(key);
+        for _step in 0u8..N {
+            if !self.used[idx] {
+                self.used[idx] = true;
+                self.keys[idx] = key;
+                self.vals[idx] = val;
+                self.len = (self.len +% 1u8) as! u8 in 0..=N;
+                return true;
+            }
+            if self.keys[idx] == key {
+                unsafe { exit_value(&mut self.vals[idx]); }
+                self.vals[idx] = val;
+                return true;
+            }
+            idx = (idx +% 1u8) & mask;
+        }
+        false
+    }
+
+    pub fn get_slot(&self, idx: u8) -> &V {
+        assert!(idx < N && self.used[idx]);
+        &self.vals[idx]
+    }
+
+    pub fn get_slot_mut(&mut self, idx: u8) -> &mut V {
+        assert!(idx < N && self.used[idx]);
+        &mut self.vals[idx]
+    }
+
+    pub fn remove(&mut self, key: K) -> bool {
+        let mask: u8 = (N - 1) as u8;
+        let mut hole: u8 = self.find_slot(key);
+        if hole >= N {
+            return false;
+        }
+        unsafe { exit_value(&mut self.vals[hole]); }
+        self.used[hole] = false;
+        self.len = (self.len -% 1u8) as! u8 in 0..=N;
+
+        // Backward-shift deletion (no tombstones).
+        let mut cur: u8 = (hole +% 1u8) & mask;
+        for _step in 0u8..N {
+            if !self.used[cur] {
+                break;
+            }
+            let home: u8 = self.slot_for(self.keys[cur]);
+            let dist_cur: u8 = (cur -% home) & mask;
+            let dist_hole: u8 = (hole -% home) & mask;
+            if dist_hole < dist_cur {
+                self.used[hole] = true;
+                self.keys[hole] = self.keys[cur];
+                self.vals[hole] = self.vals[cur];
+                self.used[cur] = false;
+                hole = cur;
+            }
+            cur = (cur +% 1u8) & mask;
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        for i in 0u8..N {
+            if self.used[i] {
+                unsafe { exit_value(&mut self.vals[i]); }
+                self.used[i] = false;
+            }
+        }
+        self.len = 0u8 as! u8 in 0..=N;
+    }
+
+    pub fn on_exit(&mut self) { self.clear(); }
+}
+
+// ---------------------------------------------------------------------------
+// DisjointSet<const N: u8> — Union-Find with path halving and union by rank
+// ---------------------------------------------------------------------------
+struct DisjointSet<const N: u8> {
+    parent: [u8; N],
+    rank: [u8; N],
+}
+
+impl<const N: u8> DisjointSet<N> {
+    pub fn new() -> Self {
+        const_assert!(N > 0, "DisjointSet capacity must be > 0");
+        let mut ds = Self { .. };
+        for i in 0u8..N {
+            ds.parent[i] = i;
+        }
+        ds
+    }
+
+    pub fn find(&mut self, x: u8) -> u8 {
+        assert!(x < N);
+        let mut cur: u8 = x;
+        while self.parent[cur] != cur {
+            let p: u8 = self.parent[cur];
+            self.parent[cur] = self.parent[p];
+            cur = self.parent[cur];
+        }
+        cur
+    }
+
+    pub fn union(&mut self, a: u8, b: u8) -> bool {
+        let ra: u8 = self.find(a);
+        let rb: u8 = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] = self.rank[ra] +% 1u8;
+        }
+        true
+    }
+}

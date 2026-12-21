@@ -5,7 +5,7 @@ use super::*;
 impl<'a> FnLowerer<'a> {
     /// Infers the concrete `IrType` of a place/receiver expression without emitting IR,
     /// used to resolve Level-1 reference-returning method calls during borrow provenance analysis.
-    fn peek_expr_ty(&self, expr: &Expr) -> Option<IrType> {
+    pub(in crate::check) fn peek_expr_ty(&self, expr: &Expr) -> Option<IrType> {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if let Some(v) = self.lookup_var(name) {
@@ -412,6 +412,9 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         }
         Stmt::ForPool { pool, body, .. } => {
             expr_mentions_ident(pool, name) || block_mentions_ident(body, name)
+        }
+        Stmt::ForIterable { iterable, body, .. } => {
+            expr_mentions_ident(iterable, name) || block_mentions_ident(body, name)
         }
         Stmt::ForBcd { value, body, .. } => {
             expr_mentions_ident(value, name) || block_mentions_ident(body, name)

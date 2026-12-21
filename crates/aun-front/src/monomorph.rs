@@ -40,7 +40,8 @@ struct Monomorphizer {
 }
 
 /// Monomorphizes all generic `struct`, `impl`, `fn`, and `type` items in a resolved `File`.
-pub fn monomorphize_file(file: File) -> Result<File, Vec<Diagnostic>> {
+pub fn monomorphize_file(mut file: File) -> Result<File, Vec<Diagnostic>> {
+    crate::stdlib::inject_needed_stdlib(&mut file);
     let has_generics = file.items.iter().any(|item| match item {
         Item::Struct(s) => !s.generics.is_empty(),
         Item::Impl(imp) => !imp.generics.is_empty(),
@@ -768,6 +769,10 @@ impl Monomorphizer {
             }
             Stmt::ForPool { pool, body, .. } => {
                 self.rewrite_expr(pool, type_subst, const_subst, local_tys);
+                self.rewrite_block(body, type_subst, const_subst, local_tys);
+            }
+            Stmt::ForIterable { iterable, body, .. } => {
+                self.rewrite_expr(iterable, type_subst, const_subst, local_tys);
                 self.rewrite_block(body, type_subst, const_subst, local_tys);
             }
         }

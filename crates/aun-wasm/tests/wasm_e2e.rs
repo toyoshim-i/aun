@@ -1052,3 +1052,114 @@ fn step3b_generic_vec_bitset_and_duck_typing_execute_on_wasm_vm() {
     // x = 99 -> clamped to 50, +5 = 55, +100 = 155, +3 bits = 158
     assert_eq!(vm.call_export("run", &[99]).unwrap(), Some(158));
 }
+
+#[test]
+fn step4_bundled_containers_and_iterable_execute_on_wasm_vm() {
+    // Uses bundled Vec, Ring, BitSet, LinearMap, BinaryHeap, HashMap, and DisjointSet
+    // with zero user-side container definitions (on-demand stdlib injection).
+    let src = r#"
+        target dsp : wasm32 {}
+
+        pub fn test_vec_and_iterable() -> u32 {
+            let mut v: Vec<u32, 8> = Vec::<u32, 8>::new();
+            let _ = v.push(10u32);
+            let _ = v.push(20u32);
+            let _ = v.push(30u32);
+            // Mutable #[iterable] loop
+            for item in v.iter_mut() {
+                *item = *item +% 1u32;
+            }
+            // Immutable #[iterable] loop with continue
+            let mut sum: u32 = 0u32;
+            for item in v {
+                if *item == 21u32 {
+                    continue;
+                }
+                sum = sum +% *item;
+            }
+            let mut popped: u32 = 0u32;
+            let _ = v.pop_into(&mut popped);
+            sum +% popped // (11 + 31) + 31 = 73
+        }
+
+        pub fn test_ring_and_bitset() -> u32 {
+            // Power-of-two Ring<u32, 4>
+            let mut r: Ring<u32, 4> = Ring::<u32, 4>::new();
+            r.push_overwrite(1u32);
+            r.push_overwrite(2u32);
+            r.push_overwrite(3u32);
+            r.push_overwrite(4u32);
+            r.push_overwrite(5u32); // overwrites 1
+            let latest: u32 = *r.get_ago(0u8); // 5
+            let oldest: u32 = *r.get_ago(3u8); // 2
+
+            // BitSet<16> with #[iterable] fast ctz traversal
+            let mut bs: BitSet<16> = BitSet::<16>::new();
+            bs.set(2u8);
+            bs.set(7u8);
+            bs.set(13u8);
+            bs.clear_bit(7u8);
+            let mut bit_sum: u32 = 0u32;
+            for b in bs {
+                bit_sum = bit_sum +% (b as u32);
+            }
+            latest +% oldest +% bit_sum // 5 + 2 + (2 + 13) = 22
+        }
+
+        pub fn test_maps_heap_and_dsu() -> u32 {
+            // LinearMap
+            let mut lm: LinearMap<u8, u32, 4> = LinearMap::<u8, u32, 4>::new();
+            let _ = lm.insert(3u8, 30u32);
+            let _ = lm.insert(9u8, 90u32);
+            let _ = lm.remove(3u8);
+            let lm_idx: u8 = lm.find_index(9u8);
+            let lm_val: u32 = *lm.get_at(lm_idx); // 90
+
+            // HashMap (power-of-two 8) with backward-shift deletion
+            let mut hm: HashMap<u16, u32, 8> = HashMap::<u16, u32, 8>::new();
+            let _ = hm.insert(100u16, 11u32);
+            let _ = hm.insert(200u16, 22u32);
+            let _ = hm.insert(300u16, 33u32);
+            let _ = hm.remove(200u16);
+            let s1: u8 = hm.find_slot(100u16);
+            let s3: u8 = hm.find_slot(300u16);
+            let hm_sum: u32 = *hm.get_slot(s1) +% *hm.get_slot(s3); // 44
+
+            // BinaryHeap (min-heap)
+            let mut hp: BinaryHeap<u8, u32, 8> = BinaryHeap::<u8, u32, 8>::new();
+            let _ = hp.push(50u8, 500u32);
+            let _ = hp.push(10u8, 100u32);
+            let _ = hp.push(30u8, 300u32);
+            let mut k1: u8 = 0u8;
+            let mut v1: u32 = 0u32;
+            let mut k2: u8 = 0u8;
+            let mut v2: u32 = 0u32;
+            let _ = hp.pop_into(&mut k1, &mut v1); // (10, 100)
+            let _ = hp.pop_into(&mut k2, &mut v2); // (30, 300)
+
+            // DisjointSet (Union-Find)
+            let mut ds: DisjointSet<8> = DisjointSet::<8>::new();
+            let _ = ds.union(0u8, 1u8);
+            let _ = ds.union(1u8, 2u8);
+            let same: u32 = if ds.find(0u8) == ds.find(2u8) { 1u32 } else { 0u32 };
+            let diff: u32 = if ds.find(0u8) != ds.find(5u8) { 1u32 } else { 0u32 };
+
+            lm_val +% hm_sum +% v1 +% v2 +% same +% diff // 90 + 44 + 100 + 300 + 1 + 1 = 536
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm step4");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm step4");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    assert_eq!(
+        vm.call_export("test_vec_and_iterable", &[]).unwrap(),
+        Some(73)
+    );
+    assert_eq!(
+        vm.call_export("test_ring_and_bitset", &[]).unwrap(),
+        Some(22)
+    );
+    assert_eq!(
+        vm.call_export("test_maps_heap_and_dsu", &[]).unwrap(),
+        Some(536)
+    );
+}

@@ -7,6 +7,7 @@ pub mod lexer;
 pub mod monomorph;
 pub mod parser;
 pub mod resolve;
+mod stdlib;
 
 pub use check::Checker;
 pub use diag::{CompileError, Diagnostic, Severity, SourceFile, SourceLocation, SourceMap};
