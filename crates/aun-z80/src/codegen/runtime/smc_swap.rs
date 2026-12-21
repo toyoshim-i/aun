@@ -472,8 +472,28 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
         .and_then(|t| t.on_swap_fn.as_ref())
         .map(|n| z80_sym(n));
 
-    // 1. Emit per-(machine, target_leaf) ROM LoadOp tables
+    // 1. Emit per-(machine, target_leaf) ROM LoadOp tables, trimming unreachable ancestor prefixes (#852).
+    let mut table_lens: HashMap<(u32, u8), usize> = HashMap::new();
     if swap_fn_sym.is_some() {
+        for key in trampolines {
+            let mdef = &program.machines[key.machine_id as usize];
+            let needed = match key.from_state {
+                None => plan
+                    .blobs_for_enter_chain(program, key.machine_id, None, key.to_state)
+                    .len(),
+                Some(from) => {
+                    let lca = mdef.lca(from, key.to_state);
+                    plan.blobs_for_enter_chain(program, key.machine_id, lca, key.to_state)
+                        .len()
+                }
+            };
+            let entry = table_lens
+                .entry((key.machine_id, key.to_state))
+                .or_insert(0);
+            if needed > *entry {
+                *entry = needed;
+            }
+        }
         let mut emitted_tables: std::collections::BTreeSet<(u32, u8)> =
             std::collections::BTreeSet::new();
         for key in trampolines {
@@ -481,16 +501,22 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
                 continue;
             }
             let all_blobs = plan.blobs_for_enter_chain(program, key.machine_id, None, key.to_state);
-            if all_blobs.is_empty() {
+            let max_needed = table_lens
+                .get(&(key.machine_id, key.to_state))
+                .copied()
+                .unwrap_or(all_blobs.len())
+                .min(all_blobs.len());
+            if max_needed == 0 {
                 continue;
             }
+            let start_idx = all_blobs.len() - max_needed;
             asm.emit_item(crate::lir::LirItem::Blank).unwrap();
             asm.emit_item(crate::lir::LirItem::Label(format!(
                 "__aun_swap_m{}_t{}",
                 key.machine_id, key.to_state
             )))
             .unwrap();
-            for &bi in &all_blobs {
+            for &bi in &all_blobs[start_idx..] {
                 let spec = &plan.blobs[bi];
                 let (dst, size) = resolved_blob_spans.get(bi).copied().unwrap_or((0, 0));
                 asm.emit_item(crate::lir::LirItem::DataBytes(vec![
@@ -513,8 +539,11 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
             return;
         }
         if let Some(ref ssym) = swap_fn_sym {
-            let all_blobs = plan.blobs_for_enter_chain(program, mid, None, to_state);
-            let skip = all_blobs.len().saturating_sub(enter_blobs.len());
+            let emitted_len = table_lens
+                .get(&(mid, to_state))
+                .copied()
+                .unwrap_or(enter_blobs.len());
+            let skip = emitted_len.saturating_sub(enter_blobs.len());
             let count = enter_blobs.len();
             let tbl_lbl = format!("__aun_swap_m{mid}_t{to_state}");
             if skip == 0 {
@@ -663,58 +692,222 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
         }
     };
 
-    // 2. Emit each deduplicated Resident transition trampoline
+    // 2. Deduplicate static trampolines by effective transition work `(machine_id, lca, to_state,
+    // exit_fns, copy_start, copy_end)` and emit a table-driven helper under `OptGoal::Size` (#852).
+    type StaticSig = (u32, Option<u8>, u8, Vec<u32>, u16, u16);
+    let mut static_groups: std::collections::BTreeMap<
+        StaticSig,
+        Vec<crate::codegen::TrampolineKey>,
+    > = std::collections::BTreeMap::new();
+    let mut dynamic_tramps: Vec<crate::codegen::TrampolineKey> = Vec::new();
     for &key in trampolines {
+        if let Some(from) = key.from_state {
+            let mdef = &program.machines[key.machine_id as usize];
+            let lca = mdef.lca(from, key.to_state);
+            let exit_fns: Vec<u32> = mdef
+                .ancestors(from)
+                .into_iter()
+                .rev()
+                .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
+                .filter_map(|a| mdef.states[a as usize].on_exit)
+                .collect();
+            static_groups
+                .entry((
+                    key.machine_id,
+                    lca,
+                    key.to_state,
+                    exit_fns,
+                    key.copy_start,
+                    key.copy_end,
+                ))
+                .or_default()
+                .push(key);
+        } else {
+            dynamic_tramps.push(key);
+        }
+    }
+
+    let is_compact_eligible = |sig: &StaticSig| -> bool {
+        if program.opt_goal != aun_ir::OptGoal::Size || swap_fn_sym.is_none() {
+            return false;
+        }
+        let (mid, lca, to_state, exit_fns, copy_start, copy_end) = sig;
+        if !exit_fns.is_empty() || copy_end > copy_start {
+            return false;
+        }
+        let mdef = &program.machines[*mid as usize];
+        if mdef.tag_offset != 0 || !mdef.smc {
+            return false;
+        }
+        let methods = smc_methods(program, mdef);
+        let has_boundaries = plan.machine_has_boundaries[*mid as usize];
+        if !smc_uses_table_binder(mdef, methods.len(), has_boundaries) {
+            return false;
+        }
+        let enter_blobs = plan.blobs_for_enter_chain(program, *mid, *lca, *to_state);
+        !enter_blobs.is_empty() && enter_blobs.len() <= u8::MAX as usize
+    };
+
+    let mut compact_counts: HashMap<u32, usize> = HashMap::new();
+    for sig in static_groups.keys() {
+        if is_compact_eligible(sig) {
+            *compact_counts.entry(sig.0).or_default() += 1;
+        }
+    }
+    let use_compact_helper = |mid: u32| compact_counts.get(&mid).copied().unwrap_or(0) >= 3;
+
+    // Emit shared table-driven transition executor per qualifying machine (`__aun_tr_exec_m{mid}`).
+    if let Some(ref ssym) = swap_fn_sym {
+        let mut mids: Vec<u32> = compact_counts
+            .iter()
+            .filter_map(|(&m, &cnt)| (cnt >= 3).then_some(m))
+            .collect();
+        mids.sort_unstable();
+        for mid in mids {
+            let mdef = &program.machines[mid as usize];
+            asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(format!("__aun_tr_exec_m{mid}")))
+                .unwrap();
+            // In: HL = maddr, DE = &desc { swap_ptr: u16, count: u8, to_state: u8, smc_tbl: u16 }
+            // Out: HL = maddr
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::E), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::D), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::C), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+            emit_inst!(asm, Call, b::arg(&ssym)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::DE))).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::imm(0)).unwrap();
+            emit_inst!(asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Call, b::arg(&smc_bind_label(mdef))).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ret).unwrap();
+        }
+    }
+
+    let mut desc_idx = 0usize;
+    for (sig, keys) in &static_groups {
+        let (mid, lca, to_state, exit_fns, _, _) = sig;
+        let rep = keys[0];
+        let mdef = &program.machines[*mid as usize];
+        let enter_states: Vec<u8> = mdef
+            .ancestors(*to_state)
+            .into_iter()
+            .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
+            .collect();
+        let enter_fns: Vec<u32> = enter_states
+            .iter()
+            .filter_map(|&a| mdef.states[a as usize].on_enter)
+            .collect();
+        let has_zero = enter_states
+            .iter()
+            .any(|&a| has_zero_state_buffers(program, *mid, a));
+
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        for key in keys {
+            asm.emit_item(crate::lir::LirItem::Label(key.label()))
+                .unwrap();
+        }
+
+        if is_compact_eligible(sig) && use_compact_helper(*mid) {
+            let desc_lbl = format!("__aun_tr_desc_m{mid}_{desc_idx}");
+            desc_idx += 1;
+            let exec_lbl = format!("__aun_tr_exec_m{mid}");
+            emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&desc_lbl)).unwrap();
+            if !has_zero && enter_fns.is_empty() {
+                emit_inst!(asm, Jp, b::arg(&exec_lbl)).unwrap();
+            } else {
+                emit_inst!(asm, Call, b::arg(&exec_lbl)).unwrap();
+                if has_zero {
+                    emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+                    emit_zero_state_buffers(asm, program, layout, *mid, &enter_states, false, None);
+                    emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+                }
+                emit_enter_chain(asm, &enter_fns);
+            }
+            // Emit 6-byte transition descriptor right after the stub.
+            let enter_blobs = plan.blobs_for_enter_chain(program, *mid, *lca, *to_state);
+            let emitted_len = table_lens
+                .get(&(*mid, *to_state))
+                .copied()
+                .unwrap_or(enter_blobs.len());
+            let skip = emitted_len.saturating_sub(enter_blobs.len());
+            let swap_lbl = format!("__aun_swap_m{mid}_t{to_state}");
+            let swap_expr = if skip == 0 {
+                b::expr(b::arg(&swap_lbl))
+            } else {
+                b::expr(b::offset_arg(b::arg(&swap_lbl), b::arg(&(skip * 6)), false))
+            };
+            let tbl_sym = smc_table_label(mdef, *to_state);
+            let tbl_ref = if smc_table_owner_blob(program, plan, *mid, *to_state).is_some() {
+                if pass1_placeholders {
+                    format!("0x{:04X}", 0xE001u16.wrapping_add(*to_state as u16))
+                } else if let Some(&addr) = resolved_overlay_syms.get(&tbl_sym) {
+                    format!("0x{addr:04X}")
+                } else {
+                    tbl_sym
+                }
+            } else {
+                tbl_sym
+            };
+            asm.emit_item(crate::lir::LirItem::Label(desc_lbl)).unwrap();
+            asm.emit_item(crate::lir::LirItem::DataWords(vec![swap_expr]))
+                .unwrap();
+            asm.emit_item(crate::lir::LirItem::DataBytes(vec![
+                enter_blobs.len() as u8,
+                *to_state,
+            ]))
+            .unwrap();
+            asm.emit_item(crate::lir::LirItem::DataWords(vec![b::expr(b::arg(
+                &tbl_ref,
+            ))]))
+            .unwrap();
+            continue;
+        }
+
+        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+        for &exit_fn in exit_fns {
+            let tgt = crate::codegen::resolve_fn_target(
+                program,
+                plan,
+                resolved_overlay_syms,
+                pass1_placeholders,
+                exit_fn,
+            );
+            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Call, b::arg(&tgt)).unwrap();
+        }
+        emit_swap_slice(asm, *mid, *to_state, *lca);
+        emit_copy_tag_smc(asm, mdef, rep);
+        emit_zero_state_buffers(asm, program, layout, *mid, &enter_states, false, None);
+        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+        emit_enter_chain(asm, &enter_fns);
+    }
+
+    // 3. Emit dynamic (`from_state == None`) Resident transition trampolines
+    for key in dynamic_tramps {
         let lbl = key.label();
         let mdef = &program.machines[key.machine_id as usize];
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label(lbl.to_string()))
             .unwrap();
-
-        if let Some(from) = key.from_state {
-            emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
-            let lca = mdef.lca(from, key.to_state);
-            for anc in mdef.ancestors(from).into_iter().rev() {
-                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                if below_lca && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
-                    let tgt = crate::codegen::resolve_fn_target(
-                        program,
-                        plan,
-                        resolved_overlay_syms,
-                        pass1_placeholders,
-                        exit_fn,
-                    );
-                    emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
-                    emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
-                    emit_inst!(asm, Call, b::arg(&tgt)).unwrap();
-                }
-            }
-
-            emit_swap_slice(asm, key.machine_id, key.to_state, lca);
-            emit_copy_tag_smc(asm, mdef, key);
-            let enter_states: Vec<u8> = mdef
-                .ancestors(key.to_state)
-                .into_iter()
-                .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
-                .collect();
-            emit_zero_state_buffers(
-                asm,
-                program,
-                layout,
-                key.machine_id,
-                &enter_states,
-                false,
-                None,
-            );
-            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
-
-            let enter_fns: Vec<u32> = enter_states
-                .iter()
-                .filter_map(|&a| mdef.states[a as usize].on_enter)
-                .collect();
-            emit_enter_chain(asm, &enter_fns);
-            continue;
-        }
 
         // Dynamic `from_state == None`: HL = maddr, DE = site_id (if check_transitions)
         let has_hierarchy = mdef.states.iter().any(|s| s.parent.is_some());

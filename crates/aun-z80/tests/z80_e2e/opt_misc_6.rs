@@ -1251,3 +1251,118 @@ pub fn main() -> u8 {
         }
     }
 }
+
+#[test]
+fn issue852_deduplicate_loadop_prefixes_and_compact_hsm_trampolines() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}
+
+static mut SWAP_CNT: u8 = 0u8;
+fn app_swap(ops: &const [LoadOp]) {
+    SWAP_CNT = SWAP_CNT +% (ops.len() as u8);
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[swap_boundary]
+        state System;
+        #[swap_boundary]
+        state Stage1;
+        #[swap_boundary]
+        state Stage2;
+        #[swap_boundary]
+        state Stage3;
+        #[swap_boundary]
+        state Stage4;
+        initial System;
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+        Play::System -> Play::Stage1 | Play::Stage2 | Play::Stage3 | Play::Stage4;
+        Play::Stage1 -> Play::System;
+        Play::Stage2 -> Play::System;
+        Play::Stage3 -> Play::System;
+        Play::Stage4 -> Play::System;
+    }
+
+    on Boot {
+        fn tick(&mut self, sel: u8) -> u8 {
+            if sel == 0u8 { goto Play; }
+            0u8
+        }
+    }
+    on Play::System {
+        fn tick(&mut self, sel: u8) -> u8 {
+            if sel == 1u8 { goto Play::Stage1; }
+            if sel == 2u8 { goto Play::Stage2; }
+            if sel == 3u8 { goto Play::Stage3; }
+            if sel == 4u8 { goto Play::Stage4; }
+            10u8
+        }
+    }
+    on Play::Stage1 {
+        fn tick(&mut self, _sel: u8) -> u8 { goto Play::System; }
+    }
+    on Play::Stage2 {
+        fn tick(&mut self, _sel: u8) -> u8 { goto Play::System; }
+    }
+    on Play::Stage3 {
+        fn tick(&mut self, _sel: u8) -> u8 { goto Play::System; }
+    }
+    on Play::Stage4 {
+        fn tick(&mut self, _sel: u8) -> u8 { goto Play::System; }
+    }
+}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u8 {
+    let a: u8 = G_GAME.tick(0u8);
+    let b: u8 = G_GAME.tick(1u8);
+    let c: u8 = G_GAME.tick(0u8);
+    a +% b +% c +% SWAP_CNT
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #852");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #852");
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "issue #852: compact table-driven HSM trampoline must resolve static stack cleanly"
+    );
+    assert!(
+        out.asm_listing.contains("__aun_tr_exec_m0:"),
+        "issue #852: OptGoal::Size must emit shared __aun_tr_exec_m0 helper:\n{}",
+        out.asm_listing
+    );
+    // Stage1..Stage4 are only entered from Play::System (lca == Play), so their LoadOp tables
+    // must each contain only 1 LoadOp (6 bytes = 1 .db line + 1 .dw line), NOT 2!
+    for sid in 3..=6 {
+        let lbl = format!("__aun_swap_m0_t{sid}:");
+        let pos = out
+            .asm_listing
+            .find(&lbl)
+            .unwrap_or_else(|| panic!("missing {lbl}"));
+        let slice = &out.asm_listing[pos + lbl.len()..];
+        let next_lbl = slice.find("\n__aun_").unwrap_or(slice.len());
+        let tbl_body = &slice[..next_lbl];
+        let db_count = tbl_body.matches(".db ").count();
+        assert_eq!(
+            db_count, 1,
+            "issue #852: unreachable Play LoadOp prefix must be trimmed for {lbl}:\n{tbl_body}"
+        );
+    }
+}
