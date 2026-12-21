@@ -6,13 +6,13 @@ category: guide
 ---
 # Aun Z80 Backend and Built-in Assembler/Linker (`aun-z80`)
 
-This document specifies how `aun-z80` lowers `aun-ir` to Z80 machine code, implements Aun's [WPO-ABI](design-spec.md#34-whole-program-optimizing-abi-wpo-abi) on the Z80 register set, assembles both Aun-generated code and existing SDASZ80 (`.s`) files, and links resident and overlay binaries in one pass.
+This document specifies how `aun-z80` lowers `aun-ir` to Z80 machine code, implements Aun's [WPO-ABI](design-spec.md#3-4-whole-program-optimizing-abi-wpo-abi) on the Z80 register set, assembles both Aun-generated code and existing SDASZ80 (`.s`) files, and links resident and overlay binaries in one pass.
 
 ---
 
 ## 1. Z80 WPO-ABI & Calling Conventions
 
-Aun's [WPO-ABI](design-spec.md#34-whole-program-optimizing-abi-wpo-abi) is a compiler-wide principle shared across backends; on Z80, where GP registers are scarce and `(ix + d)` stack frames are expensive, `aun-z80` applies it aggressively across internal functions while bridging `pub fn` exports to standard C ABIs (such as SDCC `--sdcccall(1)`).
+Aun's [WPO-ABI](design-spec.md#3-4-whole-program-optimizing-abi-wpo-abi) is a compiler-wide principle shared across backends; on Z80, where GP registers are scarce and `(ix + d)` stack frames are expensive, `aun-z80` applies it aggressively across internal functions while bridging `pub fn` exports to standard C ABIs (such as SDCC `--sdcccall(1)`).
 
 ### 1.1 Internal Calling Convention
 - **Register-first parameter passing**:

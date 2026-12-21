@@ -160,7 +160,7 @@ Because Aun compiles all `.aun` modules of a program together (AD-5), **internal
 
 * **Per-function internal conventions**: Internal functions pass hot arguments in target registers and place overflow arguments in the callee's *Uchiguri* static parameter slots (never pushing to the hardware stack unless `#[reentrant]`). Backends with scarce registers (most aggressively `aun-z80`, and also `aun-6502`, `aun-mcs51`, `aun-65816`, `aun-spc700`, `aun-i8086`, `aun-m68k`, `aun-arm`) combine this with pointer-register sharing (e.g., keeping a struct pointer live in `IX` across helper calls on Z80) and **bottom-up interprocedural register clobber propagation (IPRA)** so callers only save registers that are both live and actually clobbered by the callee.
 * **Standard ABI boundaries**: Public exports (`pub fn`, `#[export_name]`), `extern` FFI routines, and linkable library targets (`--format sdasz80`, `darwin-s`/`elf-s`, `pi32v2`, `wasm32`) automatically bridge to the platform's standard C / host ABI (such as SDCC `--sdcccall(1)` on Z80, AAPCS on ARM/AArch64, or WebAssembly module exports).
-* See each backend specification (for example [Z80](z80-backend.md#1-z80-wpo-abi--calling-conventions), [MOS 6502](mos6502-backend.md#31-registers--internal-wpo-abi), [MCS-51](mcs51-backend.md), [ARM Cortex-M33](arm-backend.md)) for exact per-ISA register assignments.
+* See each backend specification (for example [Z80](z80-backend.md#1-z80-wpo-abi-calling-conventions), [MOS 6502](mos6502-backend.md#3-1-registers-internal-wpo-abi), [MCS-51](mcs51-backend.md), [ARM Cortex-M33](arm-backend.md)) for exact per-ISA register assignments.
 
 ---
 
