@@ -325,6 +325,11 @@ impl Monomorphizer {
                 self.rewrite_expr(init, type_subst, const_subst, &HashMap::new());
             }
         }
+        for c in &mut st.consts {
+            let sp = c.span;
+            self.rewrite_type(&mut c.ty, type_subst, const_subst, sp);
+            self.rewrite_expr(&mut c.value, type_subst, const_subst, &HashMap::new());
+        }
         for f in &mut st.fns {
             self.rewrite_fn(f, type_subst, const_subst);
         }
@@ -504,6 +509,8 @@ impl Monomorphizer {
                     target_args: Vec::new(),
                     methods: imp.methods,
                     on_blocks: imp.on_blocks,
+                    consts: imp.consts,
+                    extern_asms: imp.extern_asms,
                     span: imp.span,
                 };
                 for m in &mut concrete_impl.methods {

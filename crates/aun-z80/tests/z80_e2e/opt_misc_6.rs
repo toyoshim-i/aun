@@ -873,17 +873,25 @@ machine Game {
         fn tick(&mut self) -> u8 { 0u8 }
     }
     on Play::Stage1 {
-        fn tick(&mut self) -> u8 { stage1_helper(10u8) }
+        fn tick(&mut self) -> u8 { stage1_helper(10u8) +% ext_stage1_add(2u8) }
     }
     on Play::Stage2 {
-        fn tick(&mut self) -> u8 { play_rng() +% 1u8 }
+        fn tick(&mut self) -> u8 { play_rng() +% PLAY_LUT[1u8] }
     }
 }
 
+impl Game::Play {
+    const PLAY_LUT: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+}
+
 impl Game::Play::Stage1 {
+    extern "asm" {
+        fn ext_stage1_add(x: u8 in A) -> u8 in A clobbers(A, F);
+    }
+
     #[inline(never)]
     fn stage1_helper(x: u8) -> u8 {
-        x +% play_rng()
+        x +% play_rng() +% PLAY_LUT[0u8]
     }
 }
 
@@ -912,7 +920,14 @@ pub fn main() -> u8 {
         ram_base: 0x8000,
         ..CompileOptions::release()
     };
-    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #849");
+    let ext_asm = aun_z80::ExternalAsm {
+        name: "stage1.s".into(),
+        source: ".area _CODE\n.globl ext_stage1_add\next_stage1_add::\n add a, #5\n ret\n".into(),
+        owner_state: Some("Game::Play::Stage1".into()),
+        is_startup: false,
+    };
+    let out =
+        aun_z80::compile_z80_with_external_asms(&prog, &[ext_asm], opts).expect("compile #849");
     assert!(
         !out.asm_listing.contains("play_rng") && !out.asm_listing.contains("stage1_helper"),
         "issue #849: state-private helpers must not be placed in Resident:\n{}",

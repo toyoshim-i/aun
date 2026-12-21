@@ -92,6 +92,8 @@ pub struct ImplDecl {
     pub target_args: Vec<GenericArg>,
     pub methods: Vec<FnDecl>,
     pub on_blocks: Vec<OnStateBlock>,
+    pub consts: Vec<ConstDecl>,
+    pub extern_asms: Vec<ExternAsmBlock>,
     pub span: Span,
 }
 
@@ -211,7 +213,9 @@ pub struct StateDecl {
     pub children: Vec<StateDecl>,
     pub initial_child: Option<String>,
     pub statics: Vec<StaticDecl>,
+    pub consts: Vec<ConstDecl>,
     pub fns: Vec<FnDecl>,
+    pub extern_asms: Vec<ExternAsmBlock>,
     pub span: Span,
 }
 

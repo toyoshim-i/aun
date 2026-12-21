@@ -154,6 +154,10 @@ fn collect_state_refs(st: &StateDecl, out: &mut HashSet<String>) {
             collect_expr_refs(e, out);
         }
     }
+    for c in &st.consts {
+        collect_type_refs(&c.ty, out);
+        collect_expr_refs(&c.value, out);
+    }
     for f in &st.fns {
         collect_fn_refs(f, out);
     }

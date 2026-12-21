@@ -448,6 +448,8 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "expected `{` after `impl` target type")?;
         let mut methods = Vec::new();
         let mut on_blocks = Vec::new();
+        let mut consts = Vec::new();
+        let mut extern_asms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let m_attrs = self.parse_attrs();
             if self.check(&TokenKind::On) {
@@ -458,6 +460,18 @@ impl Parser {
                     ));
                 }
                 self.parse_on_block_into(&mut on_blocks);
+                continue;
+            }
+            if self.check(&TokenKind::Const) {
+                if let Some(c) = self.parse_const(m_attrs, false, false) {
+                    consts.push(c);
+                }
+                continue;
+            }
+            if self.check(&TokenKind::Extern) {
+                if let Some(blk) = self.parse_extern_asm(m_attrs) {
+                    extern_asms.push(blk);
+                }
                 continue;
             }
             let (m_pub, m_exp) = self.eat_visibility();
@@ -472,7 +486,7 @@ impl Parser {
                 let span = self.peek().span;
                 self.diagnostics.push(Diagnostic::error(
                     format!(
-                        "expected `fn` or `on` inside `impl` block, found `{:?}`",
+                        "expected `fn`, `on`, `const`, or `extern` inside `impl` block, found `{:?}`",
                         self.peek_kind()
                     ),
                     span,
@@ -490,6 +504,8 @@ impl Parser {
             target_args,
             methods,
             on_blocks,
+            consts,
+            extern_asms,
             span: Span::new(start.file_id, start.start, end.end),
         })
     }
@@ -1080,7 +1096,9 @@ impl Parser {
         let mut children = Vec::new();
         let mut initial_child = None;
         let mut statics = Vec::new();
+        let mut consts = Vec::new();
         let mut fns = Vec::new();
+        let mut extern_asms = Vec::new();
         if self.eat(&TokenKind::LBrace) {
             while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
                 let child_attrs = self.parse_attrs();
@@ -1092,6 +1110,18 @@ impl Parser {
                 if self.check(&TokenKind::Static) {
                     if let Some(st) = self.parse_static(child_attrs, false, false, pre_volatile) {
                         statics.push(st);
+                    }
+                    continue;
+                }
+                if self.check(&TokenKind::Const) {
+                    if let Some(c) = self.parse_const(child_attrs, false, false) {
+                        consts.push(c);
+                    }
+                    continue;
+                }
+                if self.check(&TokenKind::Extern) {
+                    if let Some(blk) = self.parse_extern_asm(child_attrs) {
+                        extern_asms.push(blk);
                     }
                     continue;
                 }
@@ -1149,7 +1179,9 @@ impl Parser {
             children,
             initial_child,
             statics,
+            consts,
             fns,
+            extern_asms,
             span: Span::new(sstart.file_id, sstart.start, end),
         })
     }

@@ -1163,6 +1163,26 @@ impl Resolver {
                             self.rewrite_fn_body_only(mod_id, method, true);
                         }
                     }
+                    for c in &mut imp.consts {
+                        self.rewrite_type(mod_id, &mut c.ty, c.span);
+                        self.rewrite_expr(mod_id, &mut c.value, &[]);
+                    }
+                    for blk in &mut imp.extern_asms {
+                        for es in &mut blk.statics {
+                            self.rewrite_type(mod_id, &mut es.ty, es.span);
+                        }
+                        for ef in &mut blk.fns {
+                            if let Some(fa) = &mut ef.fixed_addr {
+                                self.rewrite_expr(mod_id, fa, &[]);
+                            }
+                            for p in &mut ef.params {
+                                self.rewrite_type(mod_id, &mut p.ty, p.span);
+                            }
+                            if let Some((rty, _)) = &mut ef.ret {
+                                self.rewrite_type(mod_id, rty, ef.span);
+                            }
+                        }
+                    }
                     self.pop_generics();
                 }
                 Item::Machine(m) => {
@@ -1184,8 +1204,28 @@ impl Resolver {
                                 resolver.rewrite_expr(mod_id, init, &[]);
                             }
                         }
+                        for c in &mut st.consts {
+                            resolver.rewrite_type(mod_id, &mut c.ty, c.span);
+                            resolver.rewrite_expr(mod_id, &mut c.value, &[]);
+                        }
                         for f in &mut st.fns {
                             resolver.rewrite_fn_body_only(mod_id, f, false);
+                        }
+                        for blk in &mut st.extern_asms {
+                            for es in &mut blk.statics {
+                                resolver.rewrite_type(mod_id, &mut es.ty, es.span);
+                            }
+                            for ef in &mut blk.fns {
+                                if let Some(fa) = &mut ef.fixed_addr {
+                                    resolver.rewrite_expr(mod_id, fa, &[]);
+                                }
+                                for p in &mut ef.params {
+                                    resolver.rewrite_type(mod_id, &mut p.ty, p.span);
+                                }
+                                if let Some((rty, _)) = &mut ef.ret {
+                                    resolver.rewrite_type(mod_id, rty, ef.span);
+                                }
+                            }
                         }
                         for ch in &mut st.children {
                             rewrite_state_tree(resolver, mod_id, ch);
