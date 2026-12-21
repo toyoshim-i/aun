@@ -1013,3 +1013,111 @@ fn step3a_core_primitives_typecheck_and_rejections() {
             .any(|e| e.message.contains("unsigned integer"))
     );
 }
+
+#[test]
+fn step3b_traitless_ast_generics_monomorphization_and_rejections() {
+    let ok_src = r#"
+        struct Vec<T, const N: u8> {
+            buf: [T; N],
+            len: u8 in 0..=N,
+        }
+
+        impl<T, const N: u8> Vec<T, N> {
+            pub fn new() -> Self {
+                Self { .. }
+            }
+            pub fn push(&mut self, val: T) -> bool {
+                if self.len < N {
+                    self.buf[self.len] = val;
+                    self.len = (self.len +% 1u8) as! u8 in 0..=N;
+                    true
+                } else {
+                    false
+                }
+            }
+            pub fn get_mut(&mut self, i: u8) -> &mut T {
+                assert!(i < self.len);
+                &mut self.buf[i]
+            }
+            pub fn as_mut_slice(&mut self) -> &mut [T] {
+                &mut self.buf[0..self.len]
+            }
+        }
+
+        struct BitSet<const N: u8> {
+            words: [u8; (N + 7) / 8],
+        }
+
+        type SmallVec<T> = Vec<T, 4>;
+
+        fn clamp<T>(x: T, lo: T, hi: T) -> T {
+            if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            }
+        }
+
+        fn push_two<W>(w: &mut W, a: u8, b: u8) {
+            let _ = w.push(a);
+            let _ = w.push(b);
+        }
+
+        pub fn run(x: u8, q: q8_8) -> u8 {
+            let mut v: SmallVec<u8> = Vec::<u8, 4>::new();
+            push_two(&mut v, 10u8, 20u8);
+            let p = v.get_mut(0u8);
+            *p = clamp(x, 1u8, 50u8);
+            let _q2: q8_8 = clamp(q, 0.0q8_8, 10.0q8_8);
+            let mut rv: Vec<u8 in 0..=15, 4> = Vec::<u8 in 0..=15, 4>::new();
+            let _ = rv.push(7u8);
+            let bs: BitSet<12> = default::<BitSet<12>>();
+            const_assert!(sizeof::<BitSet<12>>() == 2);
+            let sl = v.as_mut_slice();
+            sl[0] +% sl[1] +% bs.words[0]
+        }
+    "#;
+    crate::compile_str(0, ok_src).expect("Step 3b generics should compile");
+
+    let err_pub = crate::compile_str(
+        0,
+        r#"
+            pub fn id<T>(x: T) -> T { x }
+        "#,
+    )
+    .expect_err("generic pub fn must be rejected");
+    assert!(err_pub.iter().any(|e| e.message.contains("C-ABI export")));
+
+    let err_layout = crate::compile_str(
+        0,
+        r#"
+            #[export_asm_layout]
+            struct Box<T> { v: T }
+            pub fn main() {}
+        "#,
+    )
+    .expect_err("export_asm_layout on generic struct must be rejected");
+    assert!(
+        err_layout
+            .iter()
+            .any(|e| e.message.contains("export_asm_layout"))
+    );
+
+    let err_inf = crate::compile_str(
+        0,
+        r#"
+            struct Inf<T> { x: Inf<Inf<T>> }
+            pub fn main() {
+                let _a: Inf<u8> = default::<Inf<u8>>();
+            }
+        "#,
+    )
+    .expect_err("infinite generic recursion must be rejected");
+    assert!(
+        err_inf
+            .iter()
+            .any(|e| e.message.contains("instantiation depth limit"))
+    );
+}

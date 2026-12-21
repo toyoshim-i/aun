@@ -40,11 +40,45 @@ pub enum Item {
     Use(UseDecl),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericParam {
+    Type {
+        name: String,
+        span: Span,
+    },
+    Const {
+        name: String,
+        ty: String,
+        span: Span,
+    },
+}
+
+/// Lightweight constant expression AST used inside `TypeExpr` (array lengths, const generic args)
+/// so `TypeExpr` retains `PartialEq` / `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstAstExpr {
+    Int(i64),
+    Name(String),
+    Neg(Box<ConstAstExpr>),
+    BinOp {
+        op: BinOp,
+        lhs: Box<ConstAstExpr>,
+        rhs: Box<ConstAstExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericArg {
+    Type(TypeExpr),
+    Const(ConstAstExpr),
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeAliasDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub ty: TypeExpr,
     pub span: Span,
 }
@@ -52,7 +86,9 @@ pub struct TypeAliasDecl {
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
     pub attrs: Vec<Attr>,
+    pub generics: Vec<GenericParam>,
     pub target: String,
+    pub target_args: Vec<GenericArg>,
     pub methods: Vec<FnDecl>,
     pub on_blocks: Vec<OnStateBlock>,
     pub span: Span,
@@ -191,6 +227,7 @@ pub struct FnDecl {
     pub is_exported: bool,
     pub is_unsafe: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
     /// Optional return register (`-> T in REG`) for `#[naked]` asm-bodied functions (#177).
@@ -215,6 +252,7 @@ pub struct StructDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub fields: Vec<(String, TypeExpr, Option<Expr>, Span)>,
     pub span: Span,
 }
@@ -338,6 +376,14 @@ pub enum TypeExpr {
     Array {
         elem: Box<TypeExpr>,
         len: u32,
+    },
+    ArrayConst {
+        elem: Box<TypeExpr>,
+        len: ConstAstExpr,
+    },
+    Generic {
+        name: String,
+        args: Vec<GenericArg>,
     },
     Pool {
         elem: Box<TypeExpr>,
@@ -578,6 +624,11 @@ pub enum ExprKind {
     TypeIntrinsic {
         name: String,
         ty: TypeExpr,
+    },
+    GenericPath {
+        base: Vec<String>,
+        args: Vec<GenericArg>,
+        tail: Vec<String>,
     },
     Block(Block),
     WithBank {

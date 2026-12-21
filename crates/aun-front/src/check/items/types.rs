@@ -603,6 +603,20 @@ impl Checker {
                     len: *len,
                 }
             }
+            TypeExpr::ArrayConst { .. } => {
+                self.error(
+                    "unresolved const-expression array length reached type checker",
+                    span,
+                );
+                IrType::Unit
+            }
+            TypeExpr::Generic { name, .. } => {
+                self.error(
+                    format!("unresolved generic type `{name}<...>` reached type checker"),
+                    span,
+                );
+                IrType::Unit
+            }
             TypeExpr::Pool { elem, capacity } => {
                 // 2-byte handles for `N >= 256` are not implemented (see the language reference).
                 if *capacity == 0 || *capacity > 255 {

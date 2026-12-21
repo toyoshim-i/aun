@@ -100,8 +100,32 @@ Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift am
 - **Sub-slice syntax**: `&X[a..b]`, `&X[a..=b]`, `&X[a..]`, `&X[..b]`, `&X[..=b]`, and `&X[..]` (and `&mut X[...]` for mutable arrays/slices) produce a slice (`&const [T]`, `&[T]`, or `&mut [T]`) with pointer `addr + a * size_of(T)` and length `b - a`. Constant bounds on fixed-size arrays are bounds-checked at compile time and fold to a constant fat pointer `(base + offset, const_len)`. Runtime bounds are checked via `assert` (`a <= b <= len`).
 - **Byte-stream cursors (`Cursor` / `CursorMut`)**: Second-class local sequential byte-stream cursors created via `Cursor::new(buf)` (from `&[u8]`, `&const [u8]`, or `&[u8; N]`) and `CursorMut::new(buf)` (from `&mut [u8]` or `&mut [u8; N]`). Like slices, they cannot be stored in structs, statics, or returned (AD-3). Methods: `.peek_u8() -> u8`, `.next_u8() -> u8`, `.write_u8(v: u8)` (`CursorMut` only), `.skip(n: u8 | u16)`, `.remaining() -> u16`, and `.is_empty() -> bool`. Bounds checks run in debug / `--checks=bounds`; in `--release`, cursor advancement lowers directly to sequential pointer increments (`inc hl` on Z80, direct `PtrSpace` stepping on MCS-51) and unused remaining-length tracking is eliminated by DCE.
 
-### 2.5 Inherent `impl` Blocks and Receiver Methods
-Structs, enums, and state machines (`machine`) may define inherent methods and associated functions in one or more `impl` blocks (including in other modules within the same compilation unit):
+### 2.5 Inherent `impl` Blocks, Receiver Methods, and Traitless Generics
+Structs, enums, and state machines (`machine`) may define inherent methods and associated functions in one or more `impl` blocks (including in other modules within the same compilation unit). `struct`, `impl`, `fn`, and `type` aliases also support **traitless generics** (`<T, const N: Int>`) lowered via deterministic AST monomorphization:
+
+```aun
+struct Vec<T, const N: u8> {
+    buf: [T; N],
+    len: u8 in 0..=N,
+}
+
+impl<T, const N: u8> Vec<T, N> {
+    pub fn new() -> Self { Self { .. } }
+    pub fn get_mut(&mut self, i: u8) -> &mut T {
+        assert!(i < self.len);
+        &mut self.buf[i]
+    }
+}
+
+fn clamp<T>(x: T, lo: T, hi: T) -> T {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+```
+
+- **Parameters & Arguments**: Type parameters (`T`) and integer const parameters (`const N: u8` / `u16` / `u32` / `i8` / `i16` / `i32` / `bool`) are substituted at the AST level before type checking, preserving range annotations (`u8 in 0..=N`), const-expression array lengths (`[u8; (N + 7) / 8]`), `#[bits]`, `if const`, `const_assert!`, and `machine` `on_exit` hooks with zero downstream IR or backend overhead.
+- **Inference & Turbofish**: Generic function calls infer type and const arguments from call arguments (`clamp(x, 0u8, 10u8)`); explicit turbofish (`Vec::<u8, 16>::new()`, `clamp::<u8>(...)`) is supported when needed.
+- **Static Duck Typing**: No trait bounds are required; methods and operators are verified on each concrete instantiation, with instantiation traces attached to diagnostics.
+- **Restrictions**: Generic functions cannot be public C-ABI exports (`pub fn` at module root) or carry `#[export_name]`, `#[naked]`, `#[interrupt]`, `#[isr_entry]`, or `#[entry]`. Generic structs cannot carry `#[export_asm_layout]`. Recursive instantiation depth is capped at 32.
 
 ```rust
 impl MdxntCh {

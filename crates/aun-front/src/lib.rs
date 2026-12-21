@@ -4,6 +4,7 @@ pub mod ast;
 pub mod check;
 pub mod diag;
 pub mod lexer;
+pub mod monomorph;
 pub mod parser;
 pub mod resolve;
 
@@ -146,7 +147,7 @@ pub fn analyze_files_with_overrides(
     } else {
         resolve::resolve_units(units)
     };
-    let resolved = match resolved {
+    let resolved = match resolved.and_then(monomorph::monomorphize_file) {
         Ok(r) => r,
         Err(diags) => {
             diagnostics.extend(diags);
@@ -205,6 +206,7 @@ fn compile_str_with_options(
     cfg.update_from_items(&file.items);
     file.items = filter_cfg(file.items, &cfg)?;
     let resolved = resolve::resolve_file(file)?;
+    let resolved = monomorph::monomorphize_file(resolved)?;
     Checker::check_and_lower(&resolved)
 }
 
@@ -264,10 +266,12 @@ fn compile_file_with_options_map(
         diagnostics,
         source_map: source_map.clone(),
     })?;
-    let resolved = resolve::resolve_file(file).map_err(|diagnostics| CompileError {
-        diagnostics,
-        source_map: source_map.clone(),
-    })?;
+    let resolved = resolve::resolve_file(file)
+        .and_then(monomorph::monomorphize_file)
+        .map_err(|diagnostics| CompileError {
+            diagnostics,
+            source_map: source_map.clone(),
+        })?;
     let mut program = Checker::check_and_lower(&resolved).map_err(|diagnostics| CompileError {
         diagnostics,
         source_map: source_map.clone(),
@@ -397,10 +401,12 @@ fn compile_files_with_options_map(
             .to_string();
         units.push((stem, file));
     }
-    let resolved = resolve::resolve_units(units).map_err(|diagnostics| CompileError {
-        diagnostics,
-        source_map: source_map.clone(),
-    })?;
+    let resolved = resolve::resolve_units(units)
+        .and_then(monomorph::monomorphize_file)
+        .map_err(|diagnostics| CompileError {
+            diagnostics,
+            source_map: source_map.clone(),
+        })?;
     let mut program = Checker::check_and_lower(&resolved).map_err(|diagnostics| CompileError {
         diagnostics,
         source_map: source_map.clone(),

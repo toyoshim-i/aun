@@ -1,6 +1,7 @@
 //! Recursive-descent + Pratt parser for Aun.
 
 use crate::ast::*;
+mod generics;
 mod stmt_expr;
 #[cfg(test)]
 mod tests;
@@ -324,6 +325,7 @@ impl Parser {
     ) -> Option<FnDecl> {
         let start = self.bump().span; // fn
         let (name, _) = self.expect_ident("expected function name")?;
+        let generics = self.parse_optional_generic_params()?;
         self.expect(&TokenKind::LParen, "expected `(`")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -418,6 +420,7 @@ impl Parser {
             is_exported,
             is_unsafe,
             name,
+            generics,
             params,
             ret_ty,
             ret_reg,
@@ -429,6 +432,7 @@ impl Parser {
 
     fn parse_impl(&mut self, attrs: Vec<Attr>) -> Option<ImplDecl> {
         let start = self.bump().span; // impl
+        let generics = self.parse_optional_generic_params()?;
         let (first, _) = self.expect_path_seg("expected type name after `impl`")?;
         let mut segs = vec![first];
         while self.eat(&TokenKind::ColonColon) {
@@ -436,6 +440,11 @@ impl Parser {
             segs.push(seg);
         }
         let target = segs.join("::");
+        let target_args = if self.eat(&TokenKind::Lt) {
+            self.parse_generic_args_after_lt()?
+        } else {
+            Vec::new()
+        };
         self.expect(&TokenKind::LBrace, "expected `{` after `impl` target type")?;
         let mut methods = Vec::new();
         let mut on_blocks = Vec::new();
@@ -476,7 +485,9 @@ impl Parser {
             .span;
         Some(ImplDecl {
             attrs,
+            generics,
             target,
+            target_args,
             methods,
             on_blocks,
             span: Span::new(start.file_id, start.start, end.end),
@@ -486,6 +497,7 @@ impl Parser {
     fn parse_struct(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<StructDecl> {
         let start = self.bump().span; // struct
         let (name, _) = self.expect_ident("expected struct name")?;
+        let generics = self.parse_optional_generic_params()?;
         self.expect(&TokenKind::LBrace, "expected `{`")?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -507,6 +519,7 @@ impl Parser {
             attrs,
             is_pub,
             name,
+            generics,
             fields,
             span: Span::new(start.file_id, start.start, end.end),
         })
@@ -1696,6 +1709,7 @@ impl Parser {
     fn parse_type_alias(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<TypeAliasDecl> {
         let start = self.expect(&TokenKind::Type, "expected `type`")?.span;
         let (name, _) = self.expect_ident("expected type alias name")?;
+        let generics = self.parse_optional_generic_params()?;
         self.expect(&TokenKind::Eq, "expected `=` after type alias name")?;
         let ty = self.parse_type()?;
         let semi = self.expect(&TokenKind::Semi, "expected `;` after type alias")?;
@@ -1703,6 +1717,7 @@ impl Parser {
             attrs,
             is_pub,
             name,
+            generics,
             ty,
             span: Span::new(start.file_id, start.start, semi.span.end),
         })
@@ -2026,12 +2041,18 @@ impl Parser {
                 self.bump();
                 let elem = self.parse_type()?;
                 self.expect(&TokenKind::Semi, "expected `;` in array type")?;
-                let len = self.parse_array_len()?;
+                let len_expr = self.parse_const_ast_expr(0)?;
                 self.expect(&TokenKind::RBracket, "expected `]`")?;
-                Some(TypeExpr::Array {
-                    elem: Box::new(elem),
-                    len,
-                })
+                match len_expr {
+                    ConstAstExpr::Int(n) if n >= 0 => Some(TypeExpr::Array {
+                        elem: Box::new(elem),
+                        len: n as u32,
+                    }),
+                    other => Some(TypeExpr::ArrayConst {
+                        elem: Box::new(elem),
+                        len: other,
+                    }),
+                }
             }
             TokenKind::Ident(name) => {
                 self.bump();
@@ -2139,7 +2160,16 @@ impl Parser {
                         let (seg, _) = self.expect_path_seg("expected type path segment")?;
                         segs.push(seg);
                     }
-                    Some(TypeExpr::Named(segs.join("::")))
+                    let full = segs.join("::");
+                    if self.eat(&TokenKind::Lt) {
+                        let args = self.parse_generic_args_after_lt()?;
+                        Some(TypeExpr::Generic { name: full, args })
+                    } else {
+                        Some(TypeExpr::Named(full))
+                    }
+                } else if self.eat(&TokenKind::Lt) {
+                    let args = self.parse_generic_args_after_lt()?;
+                    Some(TypeExpr::Generic { name, args })
                 } else {
                     Some(TypeExpr::Named(name))
                 }

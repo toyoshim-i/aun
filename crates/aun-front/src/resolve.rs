@@ -73,6 +73,7 @@ struct Resolver {
     nodes: Vec<ModuleNode>,
     has_virtual_root: bool,
     diagnostics: Vec<Diagnostic>,
+    generic_scope: Vec<HashSet<String>>,
 }
 
 impl Resolver {
@@ -81,6 +82,54 @@ impl Resolver {
             nodes: Vec::new(),
             has_virtual_root,
             diagnostics: Vec::new(),
+            generic_scope: Vec::new(),
+        }
+    }
+
+    fn is_generic_param(&self, name: &str) -> bool {
+        self.generic_scope.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn push_generics(&mut self, generics: &[GenericParam]) {
+        let mut set = HashSet::new();
+        for g in generics {
+            match g {
+                GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                    set.insert(name.clone());
+                }
+            }
+        }
+        self.generic_scope.push(set);
+    }
+
+    fn pop_generics(&mut self) {
+        self.generic_scope.pop();
+    }
+
+    fn rewrite_const_ast_expr(&mut self, mod_id: usize, expr: &mut ConstAstExpr) {
+        match expr {
+            ConstAstExpr::Int(_) => {}
+            ConstAstExpr::Name(name) => {
+                if !self.is_generic_param(name)
+                    && let Some(entry) = self.lookup_single_def(mod_id, name)
+                {
+                    *name = entry.mangled;
+                }
+            }
+            ConstAstExpr::Neg(inner) => self.rewrite_const_ast_expr(mod_id, inner),
+            ConstAstExpr::BinOp { lhs, rhs, .. } => {
+                self.rewrite_const_ast_expr(mod_id, lhs);
+                self.rewrite_const_ast_expr(mod_id, rhs);
+            }
+        }
+    }
+
+    fn rewrite_generic_args(&mut self, mod_id: usize, args: &mut [GenericArg], span: Span) {
+        for arg in args {
+            match arg {
+                GenericArg::Type(t) => self.rewrite_type(mod_id, t, span),
+                GenericArg::Const(c) => self.rewrite_const_ast_expr(mod_id, c),
+            }
         }
     }
 
@@ -524,19 +573,21 @@ impl Resolver {
         match ty {
             TypeExpr::Unit | TypeExpr::Never | TypeExpr::Bcd { .. } => {}
             TypeExpr::Named(name) => {
-                if matches!(
-                    name.as_str(),
-                    "bool"
-                        | "u8"
-                        | "i8"
-                        | "u16"
-                        | "i16"
-                        | "u32"
-                        | "i32"
-                        | "q8_8"
-                        | "q10_6"
-                        | "Self"
-                ) {
+                if self.is_generic_param(name)
+                    || matches!(
+                        name.as_str(),
+                        "bool"
+                            | "u8"
+                            | "i8"
+                            | "u16"
+                            | "i16"
+                            | "u32"
+                            | "i32"
+                            | "q8_8"
+                            | "q10_6"
+                            | "Self"
+                    )
+                {
                     return;
                 }
                 if name.contains("::") {
@@ -559,6 +610,7 @@ impl Resolver {
                 self.rewrite_type(mod_id, base, span);
                 for bound in [min, max] {
                     if let RangeBound::Const { name, .. } = bound
+                        && !self.is_generic_param(name)
                         && let Some(entry) = self.lookup_single_def(mod_id, name)
                     {
                         *name = entry.mangled;
@@ -584,6 +636,18 @@ impl Resolver {
             | TypeExpr::Queue { elem, .. } => {
                 self.rewrite_type(mod_id, elem, span);
             }
+            TypeExpr::ArrayConst { elem, len } => {
+                self.rewrite_type(mod_id, elem, span);
+                self.rewrite_const_ast_expr(mod_id, len);
+            }
+            TypeExpr::Generic { name, args } => {
+                let mut head = TypeExpr::Named(name.clone());
+                self.rewrite_type(mod_id, &mut head, span);
+                if let TypeExpr::Named(resolved) = head {
+                    *name = resolved;
+                }
+                self.rewrite_generic_args(mod_id, args, span);
+            }
         }
     }
 
@@ -597,10 +661,31 @@ impl Resolver {
             | ExprKind::StrLit(_)
             | ExprKind::ByteStrLit(_) => {}
             ExprKind::Ident(name) => {
-                let shadowed = locals.iter().rev().any(|s| s.contains(name));
+                let shadowed =
+                    self.is_generic_param(name) || locals.iter().rev().any(|s| s.contains(name));
                 if !shadowed && let Some(entry) = self.lookup_single_def(mod_id, name) {
                     *name = entry.mangled;
                 }
+            }
+            ExprKind::GenericPath { base, args, .. } => {
+                if base.len() == 1 {
+                    if !self.is_generic_param(&base[0])
+                        && let Some(entry) = self.lookup_single_def(mod_id, &base[0])
+                    {
+                        base[0] = entry.mangled;
+                    }
+                } else if base.len() >= 2 {
+                    match self.resolve_path(mod_id, base) {
+                        PathLookup::Found(Resolved::Def(entry)) => {
+                            *base = vec![entry.mangled];
+                        }
+                        PathLookup::PrivacyError(msg) => {
+                            self.diagnostics.push(Diagnostic::error(msg, span));
+                        }
+                        _ => {}
+                    }
+                }
+                self.rewrite_generic_args(mod_id, args, span);
             }
             ExprKind::Path(segs) => {
                 if segs.first().is_some_and(|s| s == "Self") {
@@ -1001,7 +1086,9 @@ impl Resolver {
         f.name = self.mangle(mod_id, &f.name, false, f.is_pub);
         f.is_pub = keep_pub && f.is_pub;
         f.is_exported = keep_pub && f.is_exported;
+        self.push_generics(&f.generics);
         self.rewrite_fn_body_only(mod_id, f, include_self);
+        self.pop_generics();
     }
 
     fn flatten_node(
@@ -1032,12 +1119,14 @@ impl Resolver {
                 }
                 Item::Struct(s) => {
                     s.name = self.mangle(mod_id, &s.name, false, false);
+                    self.push_generics(&s.generics);
                     for (_, fty, default, fspan) in &mut s.fields {
                         self.rewrite_type(mod_id, fty, *fspan);
                         if let Some(dexpr) = default {
                             self.rewrite_expr(mod_id, dexpr, &[]);
                         }
                     }
+                    self.pop_generics();
                 }
                 Item::Enum(e) => {
                     e.name = self.mangle(mod_id, &e.name, false, false);
@@ -1045,22 +1134,29 @@ impl Resolver {
                 Item::TypeAlias(t) => {
                     t.name = self.mangle(mod_id, &t.name, false, false);
                     let tspan = t.span;
+                    self.push_generics(&t.generics);
                     self.rewrite_type(mod_id, &mut t.ty, tspan);
+                    self.pop_generics();
                 }
                 Item::Impl(imp) => {
+                    self.push_generics(&imp.generics);
                     let mut target_ty = TypeExpr::Named(imp.target.clone());
                     self.rewrite_type(mod_id, &mut target_ty, imp.span);
                     if let TypeExpr::Named(resolved) = target_ty {
                         imp.target = resolved;
                     }
+                    self.rewrite_generic_args(mod_id, &mut imp.target_args, imp.span);
                     for method in &mut imp.methods {
+                        self.push_generics(&method.generics);
                         self.rewrite_fn_body_only(mod_id, method, true);
+                        self.pop_generics();
                     }
                     for ob in &mut imp.on_blocks {
                         for method in &mut ob.methods {
                             self.rewrite_fn_body_only(mod_id, method, true);
                         }
                     }
+                    self.pop_generics();
                 }
                 Item::Machine(m) => {
                     m.name = self.mangle(mod_id, &m.name, false, false);

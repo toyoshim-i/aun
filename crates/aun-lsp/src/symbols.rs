@@ -832,6 +832,18 @@ pub fn format_type(ty: &ast::TypeExpr) -> String {
             inner,
         } => format!("&[{}]", format_type(inner)),
         ast::TypeExpr::Array { elem, len } => format!("[{}; {len}]", format_type(elem)),
+        ast::TypeExpr::ArrayConst { elem, .. } => format!("[{}; _]", format_type(elem)),
+        ast::TypeExpr::Generic { name, args } => {
+            let formatted = args
+                .iter()
+                .map(|a| match a {
+                    ast::GenericArg::Type(t) => format_type(t),
+                    ast::GenericArg::Const(c) => format!("{c:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}<{formatted}>")
+        }
         ast::TypeExpr::Pool { elem, capacity } => {
             format!("Pool<{}, {capacity}>", format_type(elem))
         }

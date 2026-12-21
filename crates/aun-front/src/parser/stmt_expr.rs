@@ -946,14 +946,38 @@ impl Parser {
                         span: Span::new(tok.span.file_id, tok.span.start, end.end),
                     });
                 }
-                // Path: [mod::]Foo::Bar or qualified struct literal mod::Point { ... }
+                // Path: [mod::]Foo::Bar, turbofish [mod::]Foo::<T, N>[::Bar], or qualified struct literal
                 if self.check(&TokenKind::ColonColon) {
                     let mut segs = vec![name];
                     let mut end = tok.span.end;
-                    while self.eat(&TokenKind::ColonColon) {
+                    while self.check(&TokenKind::ColonColon)
+                        && !matches!(self.peek_at(1), TokenKind::Lt)
+                    {
+                        self.bump(); // ::
                         let (seg, sspan) = self.expect_path_seg("expected path segment")?;
                         end = sspan.end;
                         segs.push(seg);
+                    }
+                    if self.check(&TokenKind::ColonColon)
+                        && matches!(self.peek_at(1), TokenKind::Lt)
+                    {
+                        self.bump(); // ::
+                        self.bump(); // <
+                        let args = self.parse_generic_args_after_lt()?;
+                        let mut tail = Vec::new();
+                        while self.eat(&TokenKind::ColonColon) {
+                            let (seg, sspan) = self.expect_path_seg("expected path segment")?;
+                            end = sspan.end;
+                            tail.push(seg);
+                        }
+                        return Some(Expr {
+                            kind: ExprKind::GenericPath {
+                                base: segs,
+                                args,
+                                tail,
+                            },
+                            span: Span::new(tok.span.file_id, tok.span.start, end),
+                        });
                     }
                     if self.can_start_struct_lit(allow_struct_lit) {
                         return self.parse_struct_lit(segs.join("::"), tok.span);

@@ -1014,6 +1014,16 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Call { .. } => self.lower_call_expr(expr, expected),
             ExprKind::MethodCall { .. } => self.lower_method_call_expr(expr),
+            ExprKind::GenericPath { base, .. } => {
+                self.checker.error(
+                    format!(
+                        "unresolved generic path `{}::<...>` reached type checker",
+                        base.join("::")
+                    ),
+                    expr.span,
+                );
+                None
+            }
             ExprKind::StructLit { .. }
             | ExprKind::ArrayLit(_)
             | ExprKind::ArrayRepeat { .. }

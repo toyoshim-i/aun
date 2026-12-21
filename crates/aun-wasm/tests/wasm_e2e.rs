@@ -970,3 +970,85 @@ fn step3a_primitives_and_struct_on_exit_execute_on_wasm_vm() {
     // Custom struct on_exit exits only buf[0] (note=10), skipping buf[1] (note=99).
     assert_eq!(vm.call_export("test_exits", &[]).unwrap(), Some(10));
 }
+
+#[test]
+fn step3b_generic_vec_bitset_and_duck_typing_execute_on_wasm_vm() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        struct Vec<T, const N: u8> {
+            buf: [T; N],
+            len: u8 in 0..=N,
+        }
+
+        impl<T, const N: u8> Vec<T, N> {
+            pub fn new() -> Self { Self { .. } }
+            pub fn push(&mut self, v: T) -> bool {
+                if self.len < N {
+                    self.buf[self.len] = v;
+                    self.len = (self.len +% 1u8) as! u8 in 0..=N;
+                    true
+                } else {
+                    false
+                }
+            }
+            pub fn get_mut(&mut self, i: u8) -> &mut T {
+                assert!(i < self.len);
+                &mut self.buf[i]
+            }
+            pub fn as_mut_slice(&mut self) -> &mut [T] {
+                &mut self.buf[0..self.len]
+            }
+        }
+
+        struct BitSet<const N: u8> {
+            words: [u8; (N + 7) / 8],
+        }
+
+        impl<const N: u8> BitSet<N> {
+            pub fn set(&mut self, i: u8) {
+                let byte = i >> 3u8;
+                let bit = i & 7u8;
+                self.words[byte] = self.words[byte] | (1u8 << bit);
+            }
+            pub fn count_ones(&self) -> u8 {
+                let mut total: u8 = 0u8;
+                let nbytes: u8 = sizeof::<BitSet<N>>() as u8;
+                for i in 0u8..nbytes {
+                    total = total +% popcnt(self.words[i]);
+                }
+                total
+            }
+        }
+
+        fn clamp<T>(x: T, lo: T, hi: T) -> T {
+            if x < lo { lo } else if x > hi { hi } else { x }
+        }
+
+        fn push_pair<W>(w: &mut W, a: u32, b: u32) {
+            let _ = w.push(a);
+            let _ = w.push(b);
+        }
+
+        pub fn run(x: u32) -> u32 {
+            let mut v: Vec<u32, 4> = Vec::<u32, 4>::new();
+            push_pair(&mut v, clamp(x, 10u32, 50u32), 100u32);
+            let p = v.get_mut(0u8);
+            *p = *p +% 5u32;
+            let sl = v.as_mut_slice();
+
+            let mut bs: BitSet<16> = default::<BitSet<16>>();
+            bs.set(1u8);
+            bs.set(9u8);
+            bs.set(15u8);
+            sl[0] +% sl[1] +% (bs.count_ones() as u32)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front wasm step3b");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm step3b");
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    // x = 5 -> clamped to 10, +5 = 15, +100 = 115, +3 bits = 118
+    assert_eq!(vm.call_export("run", &[5]).unwrap(), Some(118));
+    // x = 99 -> clamped to 50, +5 = 55, +100 = 155, +3 bits = 158
+    assert_eq!(vm.call_export("run", &[99]).unwrap(), Some(158));
+}
