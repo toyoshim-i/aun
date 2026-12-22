@@ -70,9 +70,16 @@ fn alloc_or_reuse_slot(
     ty: &IrType,
     fallback_name: String,
 ) -> u32 {
-    if let Some(pos) =
-        (func.param_count..func.locals.len()).find(|&s| !used_slots[s] && func.locals[s].ty == *ty)
-    {
+    // Only reuse previously synthesized SSA/Phi slots, never user-declared local slots:
+    // `IrProgram::local_ranges` / `local_spaces` are keyed by `(func_id, slot_id)`, so
+    // recycling a promoted user local's slot ID for an unrelated SSA value would leak its
+    // declared/inferred range onto the new temporary (#856).
+    if let Some(pos) = (func.param_count..func.locals.len()).find(|&s| {
+        !used_slots[s]
+            && func.locals[s].ty == *ty
+            && (func.locals[s].name.starts_with("__phi_")
+                || func.locals[s].name.starts_with("__ssa_tmp_"))
+    }) {
         used_slots[pos] = true;
         pos as u32
     } else {

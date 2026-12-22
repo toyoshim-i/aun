@@ -1760,3 +1760,96 @@ pub fn main() -> u8 {
         fa.locals_base, a_end, fb.locals_base, b_end
     );
 }
+
+#[test]
+fn issue856_post_loop_bitand_branch_diamonds_not_folded_to_constant() {
+    let src = r#"
+const S0: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+const S1: [u8; 4] = [5u8, 6u8, 7u8, 8u8];
+
+struct Pin { cnt: u8, sx: u8, sy: u8 }
+struct St {
+    anim_tick: u8,
+    pin: [Pin; 2],
+    cosmic_mode: u8,
+    navel_mode: u8,
+}
+static mut ST: St = St {
+    anim_tick: 0u8,
+    pin: [Pin { cnt: 0u8, sx: 0u8, sy: 0u8 }; 2],
+    cosmic_mode: 0u8,
+    navel_mode: 0u8,
+};
+static mut OUT8: u8 = 0u8;
+static mut OUT16: u16 = 0u16;
+
+#[inline(never)]
+fn draw_halo(x: u8, y: u8, c: u8) { OUT8 = x +% y +% c; }
+
+#[inline(never)]
+fn draw_spr(x: u8, y: u8, m: u16, c: u8) { OUT16 = m; OUT8 = x +% y +% c; }
+
+#[inline(never)]
+pub fn render_vfx() {
+    let tick: u8 = ST.anim_tick;
+    let pin_clr: u8 = if (tick & 1u8) == 0u8 { 5u8 } else { 7u8 };
+    for s in 0u8..2u8 {
+        let pn: &Pin = &ST.pin[s];
+        if pn.cnt != 0u8 {
+            draw_halo(pn.sx, pn.sy, pin_clr);
+        }
+    }
+    if ST.cosmic_mode >= 3u8 {
+        let smask: u16 = if (tick & 1u8) == 0u8 {
+            addr_of(S0)
+        } else {
+            addr_of(S1)
+        };
+        draw_spr(1u8, 2u8, smask, 2u8);
+    }
+    let nm: u8 = ST.navel_mode;
+    if nm == 1u8 {
+        let nclr: u8 = if (tick & 1u8) == 0u8 { 4u8 } else { 2u8 };
+        draw_halo(1u8, 2u8, nclr);
+    } else if nm >= 2u8 && nm < 4u8 {
+        let hclr: u8 = if (tick & 1u8) != 0u8 { 2u8 } else { 5u8 };
+        draw_halo(1u8, 2u8, hclr);
+    }
+}
+
+pub fn main() -> u8 {
+    ST.cosmic_mode = 3u8;
+    ST.navel_mode = 2u8;
+    ST.anim_tick = 0u8;
+    render_vfx();
+    let even_out8: u8 = OUT8;
+    let even_out16: u16 = OUT16;
+    ST.anim_tick = 1u8;
+    render_vfx();
+    let odd_out8: u8 = OUT8;
+    let odd_out16: u16 = OUT16;
+    let mut ok: u8 = 0u8;
+    if even_out8 == 8u8 { ok = ok | 1u8; }
+    if odd_out8 == 5u8 { ok = ok | 2u8; }
+    if even_out16 != odd_out16 { ok = ok | 4u8; }
+    ok
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #856");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #856");
+    assert!(
+        out.asm_listing.contains("S0") && out.asm_listing.contains("S1"),
+        "issue #856: both S0 and S1 must be referenced:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(
+        cpu.a, 7,
+        "issue #856: even/odd tick branches must both work"
+    );
+}
