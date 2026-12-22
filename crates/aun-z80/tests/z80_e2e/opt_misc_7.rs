@@ -834,3 +834,81 @@ fn issue879_hot_overrides_size_goal_locally() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #879: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue874_hoists_hl_stride_and_folds_shift_mask_shift() {
+    let src = r#"
+        static mut GRID: [u8; 40];
+        static mut MASK_ROW: [u8; 8];
+
+        #[inline(never)]
+        fn or_strided_hl(n: u8) -> u8 {
+            let mut acc: u8 = 0u8;
+            let mut p: u16 = &GRID[0] as u16;
+            for i in 0u8..n {
+                acc = acc | MASK_ROW[i as u16] | unsafe { mem_read_u8(p) };
+                p = p +% 5u16;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn bit3_to_bit4(x: u8) -> u8 {
+            ((x >> 3u8) & 1u8) << 4u8
+        }
+
+        pub fn main() -> u8 {
+            GRID[0] = 0x01u8;
+            GRID[5] = 0x02u8;
+            GRID[10] = 0x04u8;
+            MASK_ROW[0] = 0x10u8;
+            MASK_ROW[1] = 0x20u8;
+            MASK_ROW[2] = 0x00u8;
+            let s: u8 = or_strided_hl(3u8);
+            let b0: u8 = bit3_to_bit4(0x00u8);
+            let b1: u8 = bit3_to_bit4(0x08u8);
+            let b2: u8 = bit3_to_bit4(0xF7u8);
+            if s == 0x37u8 && b0 == 0x00u8 && b1 == 0x10u8 && b2 == 0x00u8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #874");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #874");
+    let or_asm = out
+        .asm_listing
+        .split("\nor_strided_hl:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let sh_asm = out
+        .asm_listing
+        .split("\nbit3_to_bit4:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let loop_part = or_asm.split("add hl, de").next().unwrap_or("");
+    let last_lbl = loop_part.rfind(":\n").unwrap_or(0);
+    let inside = &loop_part[last_lbl..];
+    assert!(
+        !inside.contains("ld de, 0x0005"),
+        "issue #874: or_strided_hl must hoist ld de, 0x0005 out of add hl, de loop:\n{or_asm}"
+    );
+    assert!(
+        !sh_asm.contains("rrca") && sh_asm.contains("add a, a") && sh_asm.contains("and 0x10"),
+        "issue #874: bit3_to_bit4 must simplify (((x >> 3) & 1) << 4) to `add a, a; and 0x10`:\n{sh_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #874: Z80 VM execution must return 1");
+}

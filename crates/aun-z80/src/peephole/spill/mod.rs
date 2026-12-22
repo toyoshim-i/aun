@@ -2225,7 +2225,8 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
                                         if nm == "add"
                                             && nops.len() == 2
                                             && (nops[0].trim().eq_ignore_ascii_case("ix")
-                                                || nops[0].trim().eq_ignore_ascii_case("iy"))
+                                                || nops[0].trim().eq_ignore_ascii_case("iy")
+                                                || nops[0].trim().eq_ignore_ascii_case("hl"))
                                             && nops[1].trim().eq_ignore_ascii_case("de")
                                 );
                             if !next_is_idx_add || stride_val.is_some_and(|prev_k| prev_k != *k) {

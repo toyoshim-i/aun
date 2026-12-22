@@ -879,6 +879,7 @@ fn optimize_chunk_inter(
     lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
     lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
+    let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let lines = late_peep::run_late_peep_folds(&lines);
     lines.into_vec()
 }

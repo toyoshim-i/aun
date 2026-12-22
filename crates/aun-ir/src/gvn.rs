@@ -380,12 +380,160 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
     changed
 }
 
+/// #874: Simplifies unsigned shift-mask-shift `((x >> r) & mask) << l` into a single shift
+/// (or none when `l == r`) followed by a mask:
+/// - `l == r`: `x & eff_mask`
+/// - `l > r`:  `(x << (l - r)) & eff_mask`
+/// - `l < r`:  `(x >> (r - l)) & eff_mask`
+///
+/// where `eff_mask = ((mask & ((1 << (W - r)) - 1)) << l) & ((1 << W) - 1)`.
+fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
+    let mut const_ints: HashMap<ValueId, (IntType, u64)> = HashMap::new();
+    let mut binops: HashMap<ValueId, (IrBinOp, IntType, ValueId, ValueId)> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(it),
+                    val,
+                } if !it.is_signed() => {
+                    let bits = u32::from(it.byte_size()) * 8;
+                    let width_mask = if bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    const_ints.insert(*dst, (*it, (*val as u64) & width_mask));
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    ..
+                } if !it.is_signed()
+                    && matches!(op, IrBinOp::Shr | IrBinOp::BitAnd | IrBinOp::Shl) =>
+                {
+                    binops.insert(*dst, (*op, *it, *lhs, *rhs));
+                }
+                _ => {}
+            }
+        }
+    }
+    if binops.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    let mut next_val = func.next_val;
+    for bb in &mut func.blocks {
+        let mut new_insts = Vec::with_capacity(bb.insts.len());
+        for inst in bb.insts.drain(..) {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Shl,
+                mode,
+                ty: IrType::Int(it),
+                lhs: shl_lhs,
+                rhs: shl_rhs,
+                site_id,
+            } = &inst
+                && !it.is_signed()
+                && let Some(&(_, l_u64)) = const_ints.get(shl_rhs)
+                && let bits = u32::from(it.byte_size()) * 8
+                && l_u64 > 0
+                && l_u64 < u64::from(bits)
+                && let Some(&(IrBinOp::BitAnd, and_it, a_lhs, a_rhs)) = binops.get(shl_lhs)
+                && and_it == *it
+            {
+                let shr_and_mask = if let Some(&(_, m)) = const_ints.get(&a_rhs) {
+                    Some((a_lhs, m))
+                } else {
+                    const_ints.get(&a_lhs).map(|&(_, m)| (a_rhs, m))
+                };
+                if let Some((shr_val, mask)) = shr_and_mask
+                    && let Some(&(IrBinOp::Shr, shr_it, x, shr_rhs)) = binops.get(&shr_val)
+                    && shr_it == *it
+                    && let Some(&(_, r_u64)) = const_ints.get(&shr_rhs)
+                    && r_u64 > 0
+                    && r_u64 < u64::from(bits)
+                {
+                    let l = l_u64 as u32;
+                    let r = r_u64 as u32;
+                    let width_mask = (1u64 << bits) - 1;
+                    let shr_valid = (1u64 << (bits - r)) - 1;
+                    let eff_mask = ((mask & shr_valid) << l) & width_mask;
+                    let ir_ty = IrType::Int(*it);
+                    let mask_v = next_val;
+                    next_val += 1;
+                    new_insts.push(IrInst::ConstInt {
+                        dst: mask_v,
+                        ty: ir_ty.clone(),
+                        val: eff_mask as i64,
+                    });
+                    if l == r {
+                        new_insts.push(IrInst::BinOp {
+                            dst: *dst,
+                            op: IrBinOp::BitAnd,
+                            mode: *mode,
+                            ty: ir_ty,
+                            lhs: x,
+                            rhs: mask_v,
+                            site_id: *site_id,
+                        });
+                    } else {
+                        let (shift_op, shift_amt) = if l > r {
+                            (IrBinOp::Shl, l - r)
+                        } else {
+                            (IrBinOp::Shr, r - l)
+                        };
+                        let amt_v = next_val;
+                        let shifted_v = next_val + 1;
+                        next_val += 2;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: amt_v,
+                            ty: ir_ty.clone(),
+                            val: i64::from(shift_amt),
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: shifted_v,
+                            op: shift_op,
+                            mode: ArithMode::Wrapping,
+                            ty: ir_ty.clone(),
+                            lhs: x,
+                            rhs: amt_v,
+                            site_id: *site_id,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: *dst,
+                            op: IrBinOp::BitAnd,
+                            mode: *mode,
+                            ty: ir_ty,
+                            lhs: shifted_v,
+                            rhs: mask_v,
+                            site_id: *site_id,
+                        });
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            new_insts.push(inst);
+        }
+        bb.insts = new_insts;
+    }
+    func.next_val = next_val;
+    changed
+}
+
 /// Runs scoped dominator-tree Global Value Numbering / CSE on `func`.
 pub fn gvn(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
-    let reassociated = fold_chained_const_adds(func);
+    let reassociated = fold_chained_const_adds(func) | fold_shift_mask_shift(func);
 
     let cfg = Cfg::build(func);
     let Some(entry_id) = cfg.entry_block() else {
