@@ -264,10 +264,57 @@ pub(super) enum PostLdirSink {
     Bc,
 }
 
-pub(super) type SharedPostLdirMatch = (usize, Vec<(bool, PostLdirSink)>, bool);
+pub(super) type SharedPostLdirMatch = (usize, Vec<(bool, PostLdirSink)>, bool, bool);
 
-/// #862: Matches `DE = zext(m_w)` followed by 1-2 `ld hl, (m_src|m_dst); add hl, de; <sink>`
-/// updates after a 1D `ldir`, where `<sink>` is `ld (m_out), hl` or `ld b, h; ld c, l`.
+/// #869: Finds a `push hl; ex de, hl` pre-`ldir` destination save in the same basic block
+/// with no intervening `SP` or `DE` modifications before `ldir_pos`.
+pub(super) fn find_pushed_dst_before_ldir(
+    kinds: &[RuleKind],
+    start: usize,
+    ldir_pos: usize,
+) -> Option<usize> {
+    let de_mask = RegSet::r16(Reg16::DE);
+    let mut i = ldir_pos;
+    while i > start {
+        i -= 1;
+        match &kinds[i] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) | RuleKind::Directive => return None,
+            RuleKind::Inst { inst, .. } => {
+                let eff = inst.effects();
+                if eff.flow != ControlFlow::Next || eff.unknown {
+                    return None;
+                }
+                if matches!(inst, LirInst::ExDeHl) {
+                    let mut p = i;
+                    while p > start {
+                        p -= 1;
+                        match &kinds[p] {
+                            RuleKind::EmptyOrComment => continue,
+                            RuleKind::Inst {
+                                inst: LirInst::Push(Reg16::HL),
+                                ..
+                            } => return Some(p),
+                            _ => return None,
+                        }
+                    }
+                    return None;
+                }
+                if matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
+                    || eff.writes.intersects(de_mask)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// #862/#869: Matches `DE = zext(m_w)` followed by 1-2 `ld hl, (m_src|m_dst) | pop hl;
+/// add hl, de; <sink>` updates after a 1D `ldir`, where `<sink>` is `ld (m_out), hl` or
+/// `ld b, h; ld c, l`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn match_shared_post_ldir_sinks(
     kinds: &[RuleKind],
     end: usize,
@@ -275,6 +322,7 @@ pub(super) fn match_shared_post_ldir_sinks(
     m_w: &SymExpr,
     src_mem: Option<&SymExpr>,
     dst_mem: Option<&SymExpr>,
+    has_dst_push: bool,
     a_holds_cnt: bool,
 ) -> Option<SharedPostLdirMatch> {
     let next_code = |mut q: usize| -> Option<usize> {
@@ -379,25 +427,34 @@ pub(super) fn match_shared_post_ldir_sinks(
     };
 
     let mut sinks: Vec<(bool, PostLdirSink)> = Vec::new();
+    let mut used_dst_push = false;
     for _ in 0..2 {
         let Some(ld_i) = next_code(pos) else { break };
-        let RuleKind::Inst {
-            inst:
-                LirInst::Ld16Mem {
-                    dst: Reg16::HL,
-                    addr,
-                },
-            ..
-        } = &kinds[ld_i]
-        else {
-            break;
-        };
-        let is_src = if src_mem == Some(addr) && !sinks.iter().any(|(s, _)| *s) {
-            true
-        } else if dst_mem == Some(addr) && !sinks.iter().any(|(s, _)| !*s) {
-            false
-        } else {
-            break;
+        let is_src = match &kinds[ld_i] {
+            RuleKind::Inst {
+                inst:
+                    LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    },
+                ..
+            } => {
+                if src_mem == Some(addr) && !sinks.iter().any(|(s, _)| *s) {
+                    true
+                } else if dst_mem == Some(addr) && !sinks.iter().any(|(s, _)| !*s) {
+                    false
+                } else {
+                    break;
+                }
+            }
+            RuleKind::Inst {
+                inst: LirInst::Pop(Reg16::HL),
+                ..
+            } if has_dst_push && !sinks.iter().any(|(s, _)| !*s) => {
+                used_dst_push = true;
+                false
+            }
+            _ => break,
         };
         let Some(add_i) = next_code(ld_i + 1) else {
             break;
@@ -461,7 +518,7 @@ pub(super) fn match_shared_post_ldir_sinks(
     if sinks.is_empty() {
         None
     } else {
-        Some((pos, sinks, touches_a))
+        Some((pos, sinks, touches_a, used_dst_push))
     }
 }
 
@@ -874,4 +931,52 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lir::{LirLine, format_zilog_lir};
+    use crate::peephole::loop_ldir::reuse_post_ldir_ptrs;
+
+    #[test]
+    fn issue869_reuse_post_ldir_ptrs_with_stack_pushed_dst() {
+        let asm = "\
+gfx_blit_mask_alu:
+gfx_blit_mask_alu_bb22:
+    ld hl, (__aun_ram + 43)
+    add hl, de
+    push hl
+    ex de, hl
+    ld a, (__aun_ram + 45)
+    ld c, a
+    ld b, 0x00
+    ld hl, (__aun_ram + 46)
+; @aun:asm_begin
+    ldir
+; @aun:asm_end
+    ld a, (__aun_ram + 45)
+    ld l, a
+    ld h, 0x00
+    ex de, hl
+    pop hl
+    add hl, de
+    ld (__aun_ram + 43), hl
+    ld hl, (__aun_ram + 46)
+    add hl, de
+    ld b, h
+    ld c, l
+    ret ; @live=b,c
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = reuse_post_ldir_ptrs(&lines);
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            !got.contains("push hl") && !got.contains("pop hl"),
+            "issue #869: push hl / pop hl around ldir must be eliminated:\n{got}"
+        );
+        assert!(
+            got.contains("ld (__aun_ram + 43), de") && got.contains("ld b, h\n    ld c, l"),
+            "issue #869: must reuse post-ldir DE and HL directly:\n{got}"
+        );
+    }
 }

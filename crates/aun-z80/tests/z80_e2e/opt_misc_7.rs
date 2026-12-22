@@ -435,3 +435,79 @@ fn issue868_sldi_hoists_ld_bc_and_reloads_ld_c() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #868: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue869_post_ldir_reuses_hl_de_with_stack_pushed_dst() {
+    let src = r#"
+        static mut SRC_BUF: [u8; 32];
+        static mut DST_BUF: [u8; 32];
+        const RUNS: [u8; 4] = [1u8, 3u8, 2u8, 2u8]; // (skip, len) pairs
+
+        #[inline(never)]
+        fn blit_runs(src0: u16, dst0: u16, count: u8) -> u16 {
+            let mut src: u16 = src0;
+            let mut dst: u16 = dst0;
+            let mut k: u8 = 0u8;
+            while k < count {
+                let skip: u8 = RUNS[(k << 1u8) as u16];
+                let len: u8 = RUNS[((k << 1u8) +% 1u8) as u16];
+                if len != 0u8 {
+                    let cur_dst: u16 = dst +% (skip as u16);
+                    for i in 0u8..len {
+                        unsafe {
+                            mem_write_u8(cur_dst +% (i as u16), mem_read_u8(src +% (i as u16)));
+                        }
+                    }
+                    dst = cur_dst +% (len as u16);
+                    src = src +% (len as u16);
+                }
+                k = k +% 1u8;
+            }
+            dst
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..8u8 {
+                SRC_BUF[i as u16] = i +% 0x20u8;
+            }
+            let _end: u16 = blit_runs(&SRC_BUF[0] as u16, &DST_BUF[0] as u16, 2u8);
+            if DST_BUF[0] == 0u8
+                && DST_BUF[1] == 0x20u8
+                && DST_BUF[3] == 0x22u8
+                && DST_BUF[4] == 0u8
+                && DST_BUF[6] == 0x23u8
+                && DST_BUF[7] == 0x24u8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #869");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #869");
+    let blit_asm = out
+        .asm_listing
+        .split("\nblit_runs:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        blit_asm.contains("\n    ldir\n"),
+        "issue #869: blit_runs must lower to ldir:\n{blit_asm}"
+    );
+    let after_ldir = blit_asm.split("\n    ldir\n").nth(1).unwrap_or("");
+    assert!(
+        !after_ldir.contains("add hl, de") && !after_ldir.contains("pop hl"),
+        "issue #869: post-ldir must reuse HL/DE without pop hl / add hl, de:\n{blit_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #869: Z80 VM execution must return 1");
+}

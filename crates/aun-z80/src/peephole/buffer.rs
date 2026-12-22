@@ -8,6 +8,9 @@ impl LineBuffer {
     pub fn push(&mut self, line: LirLine) {
         self.0.push(line);
     }
+    pub fn remove(&mut self, index: usize) -> LirLine {
+        self.0.remove(index)
+    }
     pub fn extend<I: IntoIterator<Item = LirLine>>(&mut self, lines: I) {
         self.0.extend(lines);
     }

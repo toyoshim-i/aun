@@ -6,7 +6,7 @@
 use super::buffer::LineBuffer;
 use super::hal_cleanups_ext::{emit_ldir_hoisted_const_adj_preheader, is_ldir_stride_slot_eq_u8_w};
 use super::index_copy::{collect_fn_spans, is_dead_at};
-use super::loop_djnz::{PostLdirSink, match_shared_post_ldir_sinks};
+use super::loop_djnz::{PostLdirSink, find_pushed_dst_before_ldir, match_shared_post_ldir_sinks};
 use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
@@ -1239,8 +1239,16 @@ fn analyze_ldir_setup(
                     break;
                 }
                 match inst {
-                    LirInst::Push(Reg16::BC) => {
+                    LirInst::Push(Reg16::BC) if !dst_via_ex_hl => {
                         setup_first = Some(i);
+                        break;
+                    }
+                    LirInst::Push(Reg16::BC) => {}
+                    LirInst::St16Mem {
+                        addr,
+                        src: Reg16::HL,
+                    } if dst_via_ex_hl => {
+                        dst_mem = Some(addr.clone());
                         break;
                     }
                     LirInst::Ld16Mem {
@@ -1574,7 +1582,10 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
 
             let (src_mem, dst_mem, len_spec, a_holds_cnt, _) =
                 analyze_ldir_setup(lines, &kinds, start, i);
-            if (src_mem.is_none() && dst_mem.is_none()) || len_spec.is_none() {
+            let dst_push_hl = find_pushed_dst_before_ldir(&kinds, start, i);
+            if (src_mem.is_none() && dst_mem.is_none() && dst_push_hl.is_none())
+                || len_spec.is_none()
+            {
                 out.push(lines[i].clone());
                 i += 1;
                 continue;
@@ -1588,6 +1599,7 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
             // Copy `ldir`, trailing `AsmEnd`/comments, and optional `pop bc` (which preserves HL/DE).
             let mut after = i + 1;
             let mut de_intact = true;
+            let mut popped_after_ldir = false;
             while after < end && matches!(&kinds[after], RuleKind::EmptyOrComment) {
                 after += 1;
             }
@@ -1600,6 +1612,7 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                     }
                 )
             {
+                popped_after_ldir = true;
                 after += 1;
             } else if after < end
                 && matches!(
@@ -1611,6 +1624,7 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                 )
             {
                 de_intact = false;
+                popped_after_ldir = true;
                 after += 1;
             }
 
@@ -1644,17 +1658,29 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                 cur = next_pos;
             }
 
-            if matched.is_empty() {
+            if matched.len() < 2 {
+                let can_use_dst_push = de_intact && !popped_after_ldir && dst_push_hl.is_some();
                 if let Some(LdirLenSpec::U8Mem(m_w)) = &len_spec
-                    && let Some((end_pos, sinks, touches_a)) = match_shared_post_ldir_sinks(
-                        &kinds,
-                        end,
-                        after,
-                        m_w,
-                        src_mem.as_ref(),
-                        if de_intact { dst_mem.as_ref() } else { None },
-                        a_holds_cnt,
-                    )
+                    && let Some((end_pos, sinks, touches_a, used_dst_push)) =
+                        match_shared_post_ldir_sinks(
+                            &kinds,
+                            end,
+                            after,
+                            m_w,
+                            src_mem.as_ref(),
+                            if de_intact { dst_mem.as_ref() } else { None },
+                            can_use_dst_push,
+                            a_holds_cnt,
+                        )
+                    && sinks.len() > matched.len()
+                    && (!used_dst_push
+                        || dst_push_hl.is_some_and(|p| {
+                            out.len() >= i - p
+                                && matches!(
+                                    out[out.len() - (i - p)].item,
+                                    LirItem::Inst(LirInst::Push(Reg16::HL))
+                                )
+                        }))
                     && is_dead_at(
                         lines,
                         &kinds,
@@ -1676,6 +1702,10 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                             FlagSet::NONE,
                         ))
                 {
+                    if used_dst_push && let Some(p) = dst_push_hl {
+                        let push_out_idx = out.len() - (i - p);
+                        out.remove(push_out_idx);
+                    }
                     let hl_live = !is_dead_at(
                         lines,
                         &kinds,
@@ -1744,9 +1774,11 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                     i = end_pos;
                     continue;
                 }
-                out.push(lines[i].clone());
-                i += 1;
-                continue;
+                if matched.is_empty() {
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
             }
 
             // Verify flags and DE (and A if modified without already holding cnt) are dead after `cur`.
