@@ -218,8 +218,49 @@ impl<'a> EmitCtx<'a> {
 
             if let Some(&bcl) = bcl_by_hdr.get(&bb.id) {
                 if bcl.sentinel.is_none() {
-                    // Sentinel-free contiguous byte copy: single 2-byte `ldir` (#412)!
-                    emit_inst!(self.asm, Ldir).unwrap();
+                    let bcl_fast = func.is_hot
+                        || func.unroll_hints.get(&bcl.hdr_bb).is_some_and(|&p| p > 0)
+                        || func.unroll_hints.get(&bcl.step_bb).is_some_and(|&p| p > 0)
+                        || !func.unroll_hints.is_empty()
+                            && func.unroll_hints.values().any(|&p| p > 0)
+                            && !self.cur_bb_in_loop;
+                    if bcl_fast {
+                        // #873: Computed-entry 8x `ldi` + `jp pe` Duff's device slide (17.25 T/B).
+                        let lbl = self.fresh_label("bcl_ldi8");
+                        self.asm
+                            .emit_region(crate::lir::LirRegion::AsmBegin)
+                            .unwrap();
+                        for raw in [
+                            "push de", "ld a, c", "neg", "and 7", "add a, a", "ld e, a", "ld d, 0",
+                        ] {
+                            self.asm
+                                .emit_instruction(crate::lir::LirInst::Raw(raw.into()))
+                                .unwrap();
+                        }
+                        self.asm
+                            .emit_instruction(crate::lir::LirInst::Raw(format!("ld iy, {lbl}")))
+                            .unwrap();
+                        for raw in ["add iy, de", "pop de", "jp (iy)"] {
+                            self.asm
+                                .emit_instruction(crate::lir::LirInst::Raw(raw.into()))
+                                .unwrap();
+                        }
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(lbl.clone()))
+                            .unwrap();
+                        for _ in 0..8 {
+                            self.asm
+                                .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
+                                .unwrap();
+                        }
+                        self.asm
+                            .emit_instruction(crate::lir::LirInst::Raw(format!("jp pe, {lbl}")))
+                            .unwrap();
+                        self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
+                    } else {
+                        // Sentinel-free contiguous byte copy: single 2-byte `ldir` (#412)!
+                        emit_inst!(self.asm, Ldir).unwrap();
+                    }
                 } else {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
                     if let Some((sval, exit_on_eq)) = bcl.sentinel {

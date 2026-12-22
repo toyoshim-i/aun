@@ -1387,22 +1387,7 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_de_from(*dst_addr);
                 }
-                let fn_speed =
-                    self.func.is_hot || self.program.fn_opt_goal(self.func.id) == OptGoal::Speed;
-                if fn_speed && *len <= 16 {
-                    self.asm
-                        .emit_region(crate::lir::LirRegion::AsmBegin)
-                        .unwrap();
-                    for _ in 0..*len {
-                        self.asm
-                            .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
-                            .unwrap();
-                    }
-                    self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
-                } else {
-                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
-                    emit_inst!(self.asm, Ldir).unwrap();
-                }
+                self.emit_memcopy_body(*len);
                 self.val_in_reg
                     .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
             }

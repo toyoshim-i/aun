@@ -999,6 +999,47 @@ pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: 
             continue;
         }
 
+        // Skip simple single-block byte-copy loops (`dst[i] = src[i]`) so backend
+        // `LDI`/`LDIR` lowering (8x LDI slide, 2D `jp (iy)` LDI run) can recognize them
+        // and honor `#[unroll(P%)]` directly (#873).
+        if body_ids.len() == 1 {
+            let b_idx = id_to_idx[&body_ids[0]];
+            let mut u8_loads = 0usize;
+            let mut u8_stores = 0usize;
+            let mut other_mem = false;
+            let mut loaded_val = None;
+            let mut stored_loaded = false;
+            for inst in &func.blocks[b_idx].insts {
+                match inst {
+                    IrInst::LoadPtr { dst, ty, .. } => {
+                        if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
+                            u8_loads += 1;
+                            loaded_val = Some(*dst);
+                        } else {
+                            other_mem = true;
+                        }
+                    }
+                    IrInst::StorePtr { val, ty, .. } => {
+                        if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
+                            u8_stores += 1;
+                            if loaded_val == Some(*val) {
+                                stored_loaded = true;
+                            }
+                        } else {
+                            other_mem = true;
+                        }
+                    }
+                    IrInst::MemCopy { .. } | IrInst::MemFill { .. } => {
+                        other_mem = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !other_mem && u8_loads == 1 && u8_stores == 1 && stored_loaded {
+                continue;
+            }
+        }
+
         // Verify compact call-free body with `iv_back = iv_phi + 1` and no escaping body defs.
         let mut total_body_insts = 0usize;
         let mut body_defs: HashSet<ValueId> = HashSet::new();

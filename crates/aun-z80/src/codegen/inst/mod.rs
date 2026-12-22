@@ -721,3 +721,46 @@ fn can_defer_aligned256(
     }
     false
 }
+
+impl<'a> EmitCtx<'a> {
+    pub(super) fn emit_memcopy_body(&mut self, len: u16) {
+        let fn_speed = self.func.is_hot || self.program.fn_opt_goal(self.func.id) == OptGoal::Speed;
+        if fn_speed && len <= 16 {
+            self.asm
+                .emit_region(crate::lir::LirRegion::AsmBegin)
+                .unwrap();
+            for _ in 0..len {
+                self.asm
+                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
+                    .unwrap();
+            }
+            self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
+        } else if fn_speed && len > 16 {
+            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
+            let lp = self.fresh_label("ldi8");
+            self.asm
+                .emit_region(crate::lir::LirRegion::AsmBegin)
+                .unwrap();
+            for _ in 0..(len % 8) {
+                self.asm
+                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
+                    .unwrap();
+            }
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(lp.clone()))
+                .unwrap();
+            for _ in 0..8 {
+                self.asm
+                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
+                    .unwrap();
+            }
+            self.asm
+                .emit_instruction(crate::lir::LirInst::Raw(format!("jp pe, {lp}")))
+                .unwrap();
+            self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
+        } else {
+            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
+            emit_inst!(self.asm, Ldir).unwrap();
+        }
+    }
+}

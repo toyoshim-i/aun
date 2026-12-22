@@ -912,3 +912,118 @@ fn issue874_hoists_hl_stride_and_folds_shift_mask_shift() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #874: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue873_unroll_ldi8_slide_and_2d_ldir_8bit_stride() {
+    let src = r#"
+        static mut SRC: [u8; 256] = [0u8; 256];
+        static mut DST: [u8; 256] = [0u8; 256];
+        static mut SCR: [u8; 320] = [0u8; 320];
+
+        #[inline(never)]
+        #[hot]
+        fn copy_256() {
+            for i in 0u16..256u16 {
+                DST[i] = SRC[i];
+            }
+        }
+
+        #[inline(never)]
+        fn copy_bytes_unroll(n: u8) {
+            #[unroll(100%)]
+            for i in 0u8..n {
+                DST[i as u16] = SRC[i as u16];
+            }
+        }
+
+        #[inline(never)]
+        fn copy_rect_bounded(d_in: u16, s_in: u16, w: u8, h: u8) {
+            if w == 0u8 || w > 80u8 || h == 0u8 {
+                return;
+            }
+            let mut d = d_in;
+            let mut s = s_in;
+            let ss: u16 = w as u16;
+            unsafe {
+                for _y in 0u8..h {
+                    for x in 0u8..w {
+                        mem_write_u8(d +% (x as u16), mem_read_u8(s +% (x as u16)));
+                    }
+                    d = d +% 80u16;
+                    s = s +% ss;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u16..256u16 {
+                SRC[i] = (i as u8) ^ 0x5Au8;
+                DST[i] = 0u8;
+            }
+            copy_256();
+            if DST[0] != 0x5Au8 || DST[255] != (255u8 ^ 0x5Au8) {
+                return 0u8;
+            }
+            for i in 0u16..256u16 {
+                DST[i] = 0u8;
+            }
+            copy_bytes_unroll(19u8);
+            if DST[0] != 0x5Au8 || DST[18] != (18u8 ^ 0x5Au8) || DST[19] != 0u8 {
+                return 0u8;
+            }
+            copy_rect_bounded(addr_of(SCR), addr_of(SRC), 5u8, 3u8);
+            if SCR[0] != 0x5Au8 || SCR[80] != (5u8 ^ 0x5Au8) || SCR[164] != (14u8 ^ 0x5Au8) {
+                return 0u8;
+            }
+            1u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #873");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #873");
+    let c256_asm = out
+        .asm_listing
+        .split("\ncopy_256:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let cbytes_asm = out
+        .asm_listing
+        .split("\ncopy_bytes_unroll:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let crect_asm = out
+        .asm_listing
+        .split("\ncopy_rect_bounded:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        c256_asm.contains("jp pe,") && !c256_asm.contains("ldir"),
+        "issue #873: copy_256 under #[hot] must emit 8x ldi + jp pe loop:\n{c256_asm}"
+    );
+    assert!(
+        cbytes_asm.contains("jp (iy)")
+            && cbytes_asm.contains("jp pe,")
+            && !cbytes_asm.contains("ldir"),
+        "issue #873: copy_bytes_unroll with #[unroll(100%)] must emit jp (iy) 8x ldi slide:\n{cbytes_asm}"
+    );
+    assert!(
+        crect_asm.contains("ld c, a") && crect_asm.contains("add hl, bc"),
+        "issue #873: copy_rect_bounded with w <= 80 must keep 80-w in A (`ld c, a; add hl, bc`):\n{crect_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
+    assert_eq!(cpu.a, 1, "issue #873: Z80 VM execution must return 1");
+}

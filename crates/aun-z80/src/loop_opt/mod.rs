@@ -275,9 +275,15 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 }
                 found
             };
+            let fn_speed = is_speed || f.is_hot;
+            let has_unroll_hint = f.unroll_hints.get(&copy.body).is_some_and(|&p| p > 0)
+                || f.unroll_hints.get(&copy.guard).is_some_and(|&p| p > 0);
+            let want_fast_copy = fn_speed || has_unroll_hint;
             if !copy.is_volatile
                 && copy.const_count.is_none()
                 && !in_outer_loop
+                && !has_unroll_hint
+                && !f.is_hot
                 && bcl_bodies[fi].contains(&copy.body)
             {
                 continue;
@@ -308,10 +314,10 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 }
                 inputs.push((reg.to_string(), dst, word.clone()));
             }
-            let fn_speed = is_speed || f.is_hot;
             let use_unrolled_ldi = copy
                 .const_count
-                .is_some_and(|k| (fn_speed && k <= 16) || (!fn_speed && k <= 2));
+                .is_some_and(|k| (want_fast_copy && k <= 16) || (!want_fast_copy && k <= 2));
+            let mut clobbers_iy = false;
             let template: String = if let Some(k) = copy.const_count {
                 if use_unrolled_ldi {
                     ldi_run_template(k)
@@ -324,7 +330,19 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                         val: i64::from(k),
                     });
                     inputs.push(("bc".to_string(), dst, word.clone()));
-                    "ldir".into()
+                    if want_fast_copy && k > 16 {
+                        let lbl = format!("__aun_ldi8_{}_{}", f.id, copy.body);
+                        let rem = k % 8;
+                        let mut tmpl = String::new();
+                        if rem > 0 {
+                            tmpl.push_str(&ldi_run_template(rem));
+                            tmpl.push('\n');
+                        }
+                        tmpl.push_str(&format!("{lbl}:\n{}\njp pe, {lbl}", ldi_run_template(8)));
+                        tmpl
+                    } else {
+                        "ldir".into()
+                    }
                 }
             } else {
                 let count_ty = f.locals[copy.count as usize].ty.clone();
@@ -346,6 +364,17 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     });
                     inputs.push(("c".to_string(), c_val, u8_ty.clone()));
                     inputs.push(("b".to_string(), z_val, u8_ty.clone()));
+                    if want_fast_copy && !in_outer_loop {
+                        // #873: Computed-entry 8x `ldi` Duff's device for runtime `u8` 1D copies.
+                        clobbers_iy = true;
+                        let lbl = format!("__aun_ldi8_{}_{}", f.id, copy.body);
+                        format!(
+                            "push de\nld a, c\nneg\nand 7\nadd a, a\nld e, a\nld d, 0\nld iy, {lbl}\nadd iy, de\npop de\njp (iy)\n{lbl}:\n{}\njp pe, {lbl}",
+                            ldi_run_template(8)
+                        )
+                    } else {
+                        "ldir".into()
+                    }
                 } else {
                     let mut dst = f.next_val;
                     f.next_val += 1;
@@ -366,15 +395,19 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                         });
                     }
                     inputs.push(("bc".to_string(), dst, word.clone()));
+                    "ldir".into()
                 }
-                "ldir".into()
             };
+            let mut clobbers: Vec<String> = ["af", "bc", "de", "hl"].map(String::from).into();
+            if clobbers_iy {
+                clobbers.push("iy".into());
+            }
             body_insts.push(IrInst::InlineAsm {
                 template,
                 inputs,
                 outputs: vec![],
                 dst: None,
-                clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
+                clobbers: Some(clobbers),
             });
             let bb = f.blocks.iter_mut().find(|b| b.id == copy.body).unwrap();
             bb.insts = body_insts;

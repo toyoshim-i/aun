@@ -2018,6 +2018,9 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
         if let Some(bound) = func.loop_bounds.remove(&header) {
             func.loop_bounds.insert(hdr_id, bound);
         }
+        if let Some(hint) = func.unroll_hints.remove(&header) {
+            func.unroll_hints.insert(hdr_id, hint);
+        }
         func.next_val = next_val;
         any_changed = true;
     }

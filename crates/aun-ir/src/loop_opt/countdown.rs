@@ -338,6 +338,9 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
                 if let Some(bound) = func.loop_bounds.remove(&header) {
                     func.loop_bounds.entry(then_bb).or_insert(bound);
                 }
+                if let Some(hint) = func.unroll_hints.remove(&header) {
+                    func.unroll_hints.entry(then_bb).or_insert(hint);
+                }
             } else {
                 // `header` is now a single-entry guard block from `preheader`: drop its Phis
                 // and substitute each Phi `old_d` -> `pre_v` in `header`'s remaining insts/term.
@@ -356,6 +359,9 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
                 }
                 if let Some(&bound) = func.loop_bounds.get(&header) {
                     func.loop_bounds.entry(then_bb).or_insert(bound);
+                }
+                if let Some(&hint) = func.unroll_hints.get(&header) {
+                    func.unroll_hints.entry(then_bb).or_insert(hint);
                 }
             }
 
@@ -536,8 +542,16 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
             if let Some(bound) = func.loop_bounds.remove(&header) {
                 func.loop_bounds.entry(then_bb).or_insert(bound);
             }
-        } else if let Some(&bound) = func.loop_bounds.get(&header) {
-            func.loop_bounds.entry(then_bb).or_insert(bound);
+            if let Some(hint) = func.unroll_hints.remove(&header) {
+                func.unroll_hints.entry(then_bb).or_insert(hint);
+            }
+        } else {
+            if let Some(&bound) = func.loop_bounds.get(&header) {
+                func.loop_bounds.entry(then_bb).or_insert(bound);
+            }
+            if let Some(&hint) = func.unroll_hints.get(&header) {
+                func.unroll_hints.entry(then_bb).or_insert(hint);
+            }
         }
 
         func.next_val = next_val;

@@ -715,7 +715,10 @@ pub(super) fn optimize_nested_ldir_row_loop(
     let pb_d = alloc();
     let pb_base = alloc();
     let pb_dp = alloc();
-    let fn_speed = is_speed || f.is_hot;
+    let has_unroll_hint = f.unroll_hints.get(&copy.body).is_some_and(|&p| p > 0)
+        || f.unroll_hints.get(&copy.guard).is_some_and(|&p| p > 0)
+        || f.unroll_hints.get(&outer_hdr).is_some_and(|&p| p > 0);
+    let fn_speed = is_speed || f.is_hot || has_unroll_hint;
     let use_const_ldi = copy
         .const_count
         .is_some_and(|k| (fn_speed && k <= 16) || (!fn_speed && k <= 2));

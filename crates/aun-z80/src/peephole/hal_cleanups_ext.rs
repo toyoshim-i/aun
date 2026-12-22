@@ -1976,3 +1976,193 @@ pub(super) fn emit_ldir_hoisted_const_adj_preheader(
         addr: m_dst.clone(),
     }));
 }
+
+/// #873: Returns `true` when `k - (m_w)` is guaranteed to fit in unsigned `0..=255`
+/// (so `B = 0` after `ldir` and `ld c, a; add hl, bc` is exact without a 16-bit RAM load).
+pub(super) fn u8_adj_fits_in_byte(pre_lines: &[LirLine], m_w: &SymExpr, k: u16) -> bool {
+    if k == 255 || k == 256 {
+        return true;
+    }
+    if k == 0 || k > 256 {
+        return false;
+    }
+    let is_nc_exit = |item: &LirItem| {
+        matches!(
+            item,
+            LirItem::Inst(
+                LirInst::Ret(Some(Cond::NC))
+                    | LirInst::Jp {
+                        cond: Some(Cond::NC),
+                        ..
+                    }
+                    | LirInst::Jr {
+                        cond: Some(Cond::NC),
+                        ..
+                    },
+            )
+        )
+    };
+    let has_cp_nc_within = |start: usize| -> bool {
+        // Allow up to 3 non-clobbering instructions (e.g. `or a; ret z`) before `cp <lim>; ret/jp/jr nc`.
+        let lim_idx = (start + 4).min(pre_lines.len());
+        for j in start..lim_idx {
+            if j + 1 < pre_lines.len()
+                && let LirItem::Inst(LirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    src: Op8::Imm(lim),
+                }) = pre_lines[j].item
+                && u16::from(lim) <= k + 1
+                && is_nc_exit(&pre_lines[j + 1].item)
+            {
+                return true;
+            }
+            if !matches!(
+                pre_lines[j].item,
+                LirItem::Inst(
+                    LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A),
+                    } | LirInst::Ret(_)
+                        | LirInst::Jp { .. }
+                        | LirInst::Jr { .. }
+                        | LirInst::StMem8 { .. }
+                ) | LirItem::Label(_)
+            ) {
+                break;
+            }
+        }
+        false
+    };
+    // Scan straight-line guards/masks on `m_w` in `pre_lines` and ensure `m_w` is not
+    // overwritten afterwards. Also track a register `bounded_reg` proven `<= k` before
+    // being stored to `m_w`.
+    let mut proved = false;
+    let mut bounded_regs: u8 = 0; // bitmask of Reg8 proven <= k
+    let reg_bit = |r: Reg8| -> u8 {
+        match r {
+            Reg8::A => 1 << 0,
+            Reg8::B => 1 << 1,
+            Reg8::C => 1 << 2,
+            Reg8::D => 1 << 3,
+            Reg8::E => 1 << 4,
+            Reg8::H => 1 << 5,
+            Reg8::L => 1 << 6,
+        }
+    };
+    for (i, line) in pre_lines.iter().enumerate() {
+        match &line.item {
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(src_r),
+            }) => {
+                if has_cp_nc_within(i + 1) {
+                    bounded_regs |= reg_bit(*src_r) | reg_bit(Reg8::A);
+                } else if (bounded_regs & reg_bit(*src_r)) != 0 {
+                    bounded_regs |= reg_bit(Reg8::A);
+                } else {
+                    bounded_regs &= !reg_bit(Reg8::A);
+                }
+            }
+            LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(mask),
+            }) => {
+                if u16::from(*mask) <= k {
+                    bounded_regs |= reg_bit(Reg8::A);
+                } else {
+                    bounded_regs &= !reg_bit(Reg8::A);
+                }
+            }
+            LirItem::Inst(LirInst::StMem8 { addr, .. }) if addr == m_w => {
+                proved = (bounded_regs & reg_bit(Reg8::A)) != 0 || has_cp_nc_within(i + 1);
+            }
+            LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) if addr == m_w => {
+                if has_cp_nc_within(i + 1) {
+                    proved = true;
+                    bounded_regs |= reg_bit(Reg8::A);
+                } else if proved {
+                    bounded_regs |= reg_bit(Reg8::A);
+                } else {
+                    bounded_regs &= !reg_bit(Reg8::A);
+                }
+            }
+            _ => {}
+        }
+    }
+    proved
+}
+
+/// #873: Preheader setup when `k - (m_w)` fits in `u8` and `C` already holds `(m_w)`:
+/// computes `A = (k & 0xFF) - C`, then loads `HL = (m_src)` and `DE = (m_dst)`.
+pub(super) fn emit_ldir_hoisted_u8_adj_preheader(
+    pre: &mut Vec<LirLine>,
+    k: u16,
+    m_src: &SymExpr,
+    m_dst: &SymExpr,
+) {
+    pre.push(LirLine::from(LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Imm((k & 0xFF) as u8),
+    }));
+    pre.push(LirLine::from(LirInst::Alu8 {
+        op: AluOp8::Sub,
+        src: Op8::Reg(Reg8::C),
+    }));
+    pre.push(LirLine::from(LirInst::Ld16Mem {
+        dst: Reg16::HL,
+        addr: m_src.clone(),
+    }));
+    pre.push(LirLine::from(LirInst::Ld16Mem {
+        dst: Reg16::DE,
+        addr: m_dst.clone(),
+    }));
+}
+
+/// Inline fallback for adding `k - (m_w)` to `HL` when no hoisted slot or `A` reg is used.
+pub(super) fn emit_ldir_const_adj_inline(buf: &mut Vec<LirLine>, k: u16, m_w: &SymExpr) {
+    let k_lo = (k & 0xFF) as u8;
+    let k_hi = (k >> 8) as u8;
+    buf.push(LirLine::from(LirInst::LdMem8 {
+        dst: Reg8::A,
+        addr: m_w.clone(),
+    }));
+    buf.push(LirLine::from(LirInst::Ld8 {
+        dst: Reg8::C,
+        src: Op8::Reg(Reg8::A),
+    }));
+    buf.push(LirLine::from(LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Imm(k_lo),
+    }));
+    buf.push(LirLine::from(LirInst::Alu8 {
+        op: AluOp8::Sub,
+        src: Op8::Reg(Reg8::C),
+    }));
+    buf.push(LirLine::from(LirInst::Ld8 {
+        dst: Reg8::C,
+        src: Op8::Reg(Reg8::A),
+    }));
+    if k_hi == 0 {
+        buf.push(LirLine::from(LirInst::Alu8 {
+            op: AluOp8::Sbc,
+            src: Op8::Reg(Reg8::A),
+        }));
+    } else {
+        buf.push(LirLine::from(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Imm(k_hi),
+        }));
+        buf.push(LirLine::from(LirInst::Alu8 {
+            op: AluOp8::Sbc,
+            src: Op8::Imm(0),
+        }));
+    }
+    buf.push(LirLine::from(LirInst::Ld8 {
+        dst: Reg8::B,
+        src: Op8::Reg(Reg8::A),
+    }));
+    buf.push(LirLine::from(LirInst::Add16 {
+        dst: Reg16::HL,
+        src: Reg16::BC,
+    }));
+}

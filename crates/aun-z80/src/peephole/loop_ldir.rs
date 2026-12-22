@@ -4,7 +4,10 @@
 //! loads into `C` (preserved by `push bc / pop bc`) (#689).
 
 use super::buffer::LineBuffer;
-use super::hal_cleanups_ext::{emit_ldir_hoisted_const_adj_preheader, is_ldir_stride_slot_eq_u8_w};
+use super::hal_cleanups_ext::{
+    emit_ldir_const_adj_inline, emit_ldir_hoisted_const_adj_preheader,
+    emit_ldir_hoisted_u8_adj_preheader, is_ldir_stride_slot_eq_u8_w, u8_adj_fits_in_byte,
+};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_djnz::{
     PostLdirSink, find_pushed_dst_before_ldir, is_de_and_flags_dead_after_ldir,
@@ -2306,7 +2309,18 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                     None
                 };
 
-            if let Some((k, ref adj_slot, save_m_src)) = hoisted_const_adj_slot
+            let u8_adj_in_a: Option<u16> = if hoist_c_u8
+                && let Some(ref m_w) = u8_w_mem
+                && let Some((k, _, _)) = hoisted_const_adj_slot
+                && u8_adj_fits_in_byte(&fn_lines[..(hdr_abs - start)], m_w, k)
+            {
+                Some(k)
+            } else {
+                None
+            };
+            if let Some(k) = u8_adj_in_a {
+                emit_ldir_hoisted_u8_adj_preheader(&mut pre, k, &m_src, &m_dst);
+            } else if let Some((k, ref adj_slot, save_m_src)) = hoisted_const_adj_slot
                 && let Some(ref m_w) = u8_w_mem
             {
                 emit_ldir_hoisted_const_adj_preheader(
@@ -2351,6 +2365,17 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                         }
                     }
                     (Stride2D::Const(k), LdirLenSpec::U8Mem(m_w)) => {
+                        if u8_adj_in_a == Some(*k) {
+                            buf.push(LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::C,
+                                src: Op8::Reg(Reg8::A),
+                            }));
+                            buf.push(LirLine::from(LirInst::Add16 {
+                                dst: Reg16::HL,
+                                src: Reg16::BC,
+                            }));
+                            return;
+                        }
                         if let Some((hk, ref adj_slot, _)) = hoisted_const_adj_slot
                             && hk == *k
                         {
@@ -2364,51 +2389,7 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                             }));
                             return;
                         }
-                        let k_lo = (*k & 0xFF) as u8;
-                        let k_hi = (*k >> 8) as u8;
-                        buf.push(LirLine::from(LirInst::LdMem8 {
-                            dst: Reg8::A,
-                            addr: m_w.clone(),
-                        }));
-                        buf.push(LirLine::from(LirInst::Ld8 {
-                            dst: Reg8::C,
-                            src: Op8::Reg(Reg8::A),
-                        }));
-                        buf.push(LirLine::from(LirInst::Ld8 {
-                            dst: Reg8::A,
-                            src: Op8::Imm(k_lo),
-                        }));
-                        buf.push(LirLine::from(LirInst::Alu8 {
-                            op: AluOp8::Sub,
-                            src: Op8::Reg(Reg8::C),
-                        }));
-                        buf.push(LirLine::from(LirInst::Ld8 {
-                            dst: Reg8::C,
-                            src: Op8::Reg(Reg8::A),
-                        }));
-                        if k_hi == 0 {
-                            buf.push(LirLine::from(LirInst::Alu8 {
-                                op: AluOp8::Sbc,
-                                src: Op8::Reg(Reg8::A),
-                            }));
-                        } else {
-                            buf.push(LirLine::from(LirInst::Ld8 {
-                                dst: Reg8::A,
-                                src: Op8::Imm(k_hi),
-                            }));
-                            buf.push(LirLine::from(LirInst::Alu8 {
-                                op: AluOp8::Sbc,
-                                src: Op8::Imm(0),
-                            }));
-                        }
-                        buf.push(LirLine::from(LirInst::Ld8 {
-                            dst: Reg8::B,
-                            src: Op8::Reg(Reg8::A),
-                        }));
-                        buf.push(LirLine::from(LirInst::Add16 {
-                            dst: Reg16::HL,
-                            src: Reg16::BC,
-                        }));
+                        emit_ldir_const_adj_inline(buf, *k, m_w);
                     }
                     _ => unreachable!(),
                 };
