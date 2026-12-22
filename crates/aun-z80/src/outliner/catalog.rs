@@ -86,9 +86,10 @@ pub(super) fn deduplicate_sldi_loops(
     if let Some(a) = annots.as_deref_mut() {
         a.resize(items.len(), crate::superopt::Annot::default());
     }
-    // Find all `AsmBegin; Label(__aun_sldi_*); <body...>; dec a; jr nz, <lbl>; AsmEnd` spans.
-    let mut groups: HashMap<Vec<LirInst>, Vec<(usize, usize)>> = HashMap::new();
-    let mut order: Vec<Vec<LirInst>> = Vec::new();
+    // Find all `AsmBegin; [ld bc, imm]; Label(__aun_sldi_*); <body...>; dec a; jr nz, <lbl>; AsmEnd` spans.
+    type SldiKey = (Option<LirInst>, Vec<LirInst>);
+    let mut groups: HashMap<SldiKey, Vec<(usize, usize)>> = HashMap::new();
+    let mut order: Vec<SldiKey> = Vec::new();
     let mut i = 0usize;
     while i < items.len() {
         if items[i] != LirItem::Region(LirRegion::AsmBegin) {
@@ -99,6 +100,20 @@ pub(super) fn deduplicate_sldi_loops(
         let mut j = i + 1;
         while j < items.len() && matches!(items[j], LirItem::Blank | LirItem::Comment(_)) {
             j += 1;
+        }
+        let mut pre_inst: Option<LirInst> = None;
+        if let Some(LirItem::Inst(
+            inst @ LirInst::Ld16Imm {
+                dst: crate::lir::Reg16::BC,
+                ..
+            },
+        )) = items.get(j)
+        {
+            pre_inst = Some(inst.clone());
+            j += 1;
+            while j < items.len() && matches!(items[j], LirItem::Blank | LirItem::Comment(_)) {
+                j += 1;
+            }
         }
         let Some(LirItem::Label(lbl)) = items.get(j) else {
             i += 1;
@@ -144,10 +159,11 @@ pub(super) fn deduplicate_sldi_loops(
         if let Some(end_idx) = matched_end
             && body.len() >= 2
         {
-            if !groups.contains_key(&body) {
-                order.push(body.clone());
+            let key = (pre_inst, body);
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
             }
-            groups.entry(body).or_default().push((begin_idx, end_idx));
+            groups.entry(key).or_default().push((begin_idx, end_idx));
             i = end_idx + 1;
         } else {
             i += 1;
@@ -158,13 +174,15 @@ pub(super) fn deduplicate_sldi_loops(
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut helpers: Vec<LirItem> = Vec::new();
     let mut sldi_id = 0usize;
-    for body in order {
-        let sites = &groups[&body];
+    for key in order {
+        let sites = &groups[&key];
         let count = sites.len();
         if count < 2 {
             continue;
         }
-        let loop_bytes: usize = body.iter().map(LirInst::byte_len).sum::<usize>() + 2; // +2 for `jr nz`
+        let (pre_inst, body) = key;
+        let pre_bytes = pre_inst.as_ref().map_or(0, LirInst::byte_len);
+        let loop_bytes: usize = pre_bytes + body.iter().map(LirInst::byte_len).sum::<usize>() + 2; // +2 for `jr nz`
         let saved = (count * loop_bytes) as isize - (count * 3 + loop_bytes + 1) as isize;
         if saved <= 0 {
             continue;
@@ -176,12 +194,20 @@ pub(super) fn deduplicate_sldi_loops(
         }
         helpers.push(LirItem::Blank);
         helpers.push(LirItem::Label(helper_name.clone()));
+        let loop_target = if let Some(pre) = pre_inst {
+            let lp_lbl = format!("{helper_name}_lp");
+            helpers.push(LirItem::Inst(pre));
+            helpers.push(LirItem::Label(lp_lbl.clone()));
+            lp_lbl
+        } else {
+            helper_name
+        };
         for inst in body {
             helpers.push(LirItem::Inst(inst));
         }
         helpers.push(LirItem::Inst(LirInst::Jr {
             cond: Some(Cond::NZ),
-            target: helper_name,
+            target: loop_target,
         }));
         helpers.push(LirItem::Inst(LirInst::Ret(None)));
     }

@@ -743,8 +743,47 @@ pub(super) fn lower_strided_ldi_loops(
             }
             inputs.push(("a".to_string(), cnt_val, u8_ty.clone()));
             let lbl = format!("__aun_sldi_{}_{}", f.id, m.body);
-            asm_lines.push(format!("{lbl}:"));
-            push_row_step(&mut asm_lines, m.width, m.src_stride, m.dst_stride, false);
+            // #868: When `0 < width < stride <= 255` and a single stride is used, `width`
+            // consecutive `ldi`s only decrement `C` without borrowing from `B`, so hoist
+            // `ld bc, 0x00XX` before the loop and reload only `ld c, 0xXX` inside (-3 T/row).
+            let s_rem = m.src_stride.wrapping_sub(m.width);
+            let d_rem = m.dst_stride.wrapping_sub(m.width);
+            let hoisted_stride: Option<u8> = match (s_rem != 0, d_rem != 0) {
+                (true, false) if m.width > 0 && m.src_stride > m.width && m.src_stride <= 255 => {
+                    Some(m.src_stride as u8)
+                }
+                (false, true) if m.width > 0 && m.dst_stride > m.width && m.dst_stride <= 255 => {
+                    Some(m.dst_stride as u8)
+                }
+                (true, true)
+                    if s_rem == d_rem
+                        && m.width > 0
+                        && m.src_stride > m.width
+                        && m.src_stride <= 255 =>
+                {
+                    Some(m.src_stride as u8)
+                }
+                _ => None,
+            };
+            if let Some(stride_u8) = hoisted_stride {
+                asm_lines.push(format!("ld bc, 0x{:04X}", u16::from(stride_u8)));
+                asm_lines.push(format!("{lbl}:"));
+                for _ in 0..m.width {
+                    asm_lines.push("ldi".to_string());
+                }
+                if s_rem != 0 {
+                    asm_lines.push("add hl, bc".to_string());
+                }
+                if d_rem != 0 {
+                    asm_lines.push("ex de, hl".to_string());
+                    asm_lines.push("add hl, bc".to_string());
+                    asm_lines.push("ex de, hl".to_string());
+                }
+                asm_lines.push(format!("ld c, 0x{stride_u8:02X}"));
+            } else {
+                asm_lines.push(format!("{lbl}:"));
+                push_row_step(&mut asm_lines, m.width, m.src_stride, m.dst_stride, false);
+            }
             asm_lines.push("dec a".to_string());
             asm_lines.push(format!("jr nz, {lbl}"));
         }

@@ -377,3 +377,61 @@ fn issue867_post_inc_pointer_read_no_de_detour() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #867: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue868_sldi_hoists_ld_bc_and_reloads_ld_c() {
+    let src = r#"
+        volatile static mut VRAM: [u8; 512] @ 0xD000;
+        const TILE: [u8; 10] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8];
+
+        #[inline(never)]
+        fn blit_2x_rows(src0: u16, dst0: u16, rows: u8) {
+            let mut src: u16 = src0;
+            let mut dst: u16 = dst0;
+            for _r in 0u8..rows {
+                unsafe {
+                    mem_write_u8(dst, mem_read_u8(src));
+                    mem_write_u8(dst +% 1u16, mem_read_u8(src +% 1u16));
+                }
+                src = src +% 2u16;
+                dst = dst +% 80u16;
+            }
+        }
+
+        pub fn main() -> u8 {
+            blit_2x_rows(&TILE[0] as u16, 0xD000u16, 4u8);
+            if VRAM[0] == 1u8
+                && VRAM[1] == 2u8
+                && VRAM[80] == 3u8
+                && VRAM[81] == 4u8
+                && VRAM[240] == 7u8
+                && VRAM[241] == 8u8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #868");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #868");
+    let blit_asm = out
+        .asm_listing
+        .split("\nblit_2x_rows:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        blit_asm.contains("ld bc, 0x0050\n__aun_sldi_") && blit_asm.contains("\n    ld c, 0x50\n"),
+        "issue #868: __aun_sldi_* must hoist ld bc, 0x0050 before loop and reload ld c, 0x50 inside:\n{blit_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #868: Z80 VM execution must return 1");
+}
