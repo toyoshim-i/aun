@@ -1631,10 +1631,25 @@ s5a_pairs:
             &HashSet::new(),
         );
         let out = crate::lir::format_zilog_lir(&items);
-        assert_eq!(
-            helpers, 0,
-            "issue #648: 6-byte non-call fragments must not outline (size_mode={size_mode}):\n{out}"
-        );
+        if size_mode {
+            // #865: `sat_dec_hl` (`ld a, (hl); sub 0x01; adc a, 0x00; ld (hl), a`) is an
+            // explicitly allowed size-mode idiom (1 helper), while generic 6-byte non-call
+            // fragments (`s5a_pairs`) must still remain inline (#648).
+            assert_eq!(
+                helpers, 1,
+                "issue #648/#865: only sat_dec_hl idiom should outline under size_mode=true:\n{out}"
+            );
+            let pairs = out.split("s5a_pairs:").nth(1).unwrap_or("");
+            assert!(
+                !pairs.contains("__aun_out_"),
+                "issue #648: generic 6-byte non-call fragments in s5a_pairs must not outline:\n{out}"
+            );
+        } else {
+            assert_eq!(
+                helpers, 0,
+                "issue #648: 6-byte non-call fragments must not outline (size_mode=false):\n{out}"
+            );
+        }
     }
 
     // Short (< 10 B) non-call fragments in a loop-called (`loop_hot`) callee stay inline under
