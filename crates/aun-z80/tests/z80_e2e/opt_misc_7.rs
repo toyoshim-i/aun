@@ -1027,3 +1027,64 @@ fn issue873_unroll_ldi8_slide_and_2d_ldir_8bit_stride() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
     assert_eq!(cpu.a, 1, "issue #873: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue875_caps_overlap_rect_keeps_scan_ptr_in_hl() {
+    let src = r#"
+        static mut CAP_VIS: [u8; 6] = [0u8; 6];
+        static mut CAP_COL_Y: [u8; 12] = [0u8; 12];
+
+        #[inline(never)]
+        fn caps_overlap_rect(col: u8, y: u8, w: u8, h: u8) -> bool {
+            let col_end: u8 = col +% w;
+            let y_end: u8 = y +% h;
+            for i in 0u8..6u8 {
+                if CAP_VIS[i] == 0u8 {
+                    continue;
+                }
+                let cc: u8 = CAP_COL_Y[i << 1u8];
+                let cy: u8 = CAP_COL_Y[(i << 1u8) +% 1u8];
+                if cc < col_end && col < cc +% 3u8 && cy < y_end && y < cy +% 9u8 {
+                    return true;
+                }
+            }
+            false
+        }
+
+        pub fn main() -> u8 {
+            CAP_VIS[2] = 1u8;
+            CAP_COL_Y[4] = 10u8;
+            CAP_COL_Y[5] = 20u8;
+            let hit = caps_overlap_rect(11u8, 22u8, 4u8, 4u8);
+            let miss = caps_overlap_rect(30u8, 22u8, 4u8, 4u8);
+            if hit && !miss { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #875");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #875");
+    let fn_asm = out
+        .asm_listing
+        .split("\ncaps_overlap_rect:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let loop_hdr = fn_asm.split("caps_overlap_rect_bb").nth(1).unwrap_or("");
+    assert!(
+        loop_hdr.starts_with("2:\n    ld a, (hl)")
+            || loop_hdr.contains(":\n    ld a, (hl)\n    or a\n    jr z,"),
+        "issue #875: caps_overlap_rect must keep CAP_VIS scan pointer in HL on fast path:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("inc hl\n    djnz "),
+        "issue #875: caps_overlap_rect latch must be `inc hl; djnz` with zero RAM reload/store:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #875: Z80 VM execution must return 1");
+}

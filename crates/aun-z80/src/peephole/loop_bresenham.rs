@@ -991,17 +991,46 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
         let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
 
         for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            let RuleKind::Inst {
-                inst: LirInst::Djnz(target),
-                ..
-            } = kind
-            else {
+            let (target, body_end) = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => (target.as_str(), be),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(crate::lir::Cond::NZ),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(crate::lir::Cond::NZ),
+                            target,
+                        },
+                    ..
+                } => {
+                    let prev = (start..be)
+                        .rev()
+                        .find(|&k| !matches!(&kinds[k], RuleKind::EmptyOrComment));
+                    if prev.is_some_and(|k| {
+                        matches!(
+                            &kinds[k],
+                            RuleKind::Inst {
+                                inst: LirInst::Dec8(Op8::Reg(Reg8::B)),
+                                ..
+                            }
+                        )
+                    }) {
+                        (target.as_str(), prev.unwrap())
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let Some(&hdr) = label_pos.get(target) else {
                 continue;
             };
-            let Some(&hdr) = label_pos.get(target.as_str()) else {
-                continue;
-            };
-            if hdr >= be {
+            if hdr >= body_end {
                 continue;
             }
             // Reject external jumps into `hdr..=be`.
@@ -1035,9 +1064,10 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
             let mut m_sym: Option<SymExpr> = None;
             let mut load_idxs: Vec<usize> = Vec::new();
             let mut store_idxs: Vec<usize> = Vec::new();
+            let mut early_exit_targets: Vec<usize> = Vec::new();
             let mut body_ok = true;
 
-            for idx in (hdr + 1)..be {
+            for idx in (hdr + 1)..body_end {
                 if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
@@ -1061,11 +1091,16 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
                             LirInst::Jr { target: t, .. }
                             | LirInst::Jp { target: t, .. }
                             | LirInst::Djnz(t) => {
-                                // Internal branch must stay within `(hdr..=be)`.
-                                if !label_pos
-                                    .get(t.as_str())
-                                    .is_some_and(|&tp| tp >= hdr && tp <= be)
-                                {
+                                // Internal branch stays within `(hdr..=be)`, or forward early exit
+                                // out of the loop (#875, validated below).
+                                if let Some(&tp) = label_pos.get(t.as_str()) {
+                                    if tp > be {
+                                        early_exit_targets.push(tp);
+                                    } else if tp < hdr {
+                                        body_ok = false;
+                                        break;
+                                    }
+                                } else {
                                     body_ok = false;
                                     break;
                                 }
@@ -1115,7 +1150,8 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
                             LirInst::Inc16(Reg16::HL)
                             | LirInst::Dec16(Reg16::HL)
                             | LirInst::Add16 { dst: Reg16::HL, .. } => {
-                                let Some(next_i) = next_code_in_block(&kinds, idx + 1, be - 1)
+                                let Some(next_i) =
+                                    next_code_in_block(&kinds, idx + 1, body_end - 1)
                                 else {
                                     body_ok = false;
                                     break;
@@ -1175,10 +1211,15 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
             if addr_taken {
                 continue;
             }
-            if !is_regpair_dead_from(lines, &kinds, &label_pos, end, &[be + 1], Reg16::HL) {
+            let mut all_exits = vec![be + 1];
+            all_exits.extend_from_slice(&early_exit_targets);
+            if !is_regpair_dead_from(lines, &kinds, &label_pos, end, &all_exits, Reg16::HL) {
                 continue;
             }
             let m_read_after = ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_sym));
+            if m_read_after && !early_exit_targets.is_empty() {
+                continue;
+            }
 
             for i in load_idxs {
                 delete_indices.insert(i);
@@ -1263,17 +1304,46 @@ pub(super) fn avoid_post_rot_mask_spill_via_push_de(
         let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
 
         for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            let RuleKind::Inst {
-                inst: LirInst::Djnz(target),
-                ..
-            } = kind
-            else {
+            let (target, body_end) = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => (target.as_str(), be),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(crate::lir::Cond::NZ),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(crate::lir::Cond::NZ),
+                            target,
+                        },
+                    ..
+                } => {
+                    let prev = (start..be)
+                        .rev()
+                        .find(|&k| !matches!(&kinds[k], RuleKind::EmptyOrComment));
+                    if prev.is_some_and(|k| {
+                        matches!(
+                            &kinds[k],
+                            RuleKind::Inst {
+                                inst: LirInst::Dec8(Op8::Reg(Reg8::B)),
+                                ..
+                            }
+                        )
+                    }) {
+                        (target.as_str(), prev.unwrap())
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let Some(&hdr) = label_pos.get(target) else {
                 continue;
             };
-            let Some(&hdr) = label_pos.get(target.as_str()) else {
-                continue;
-            };
-            if hdr >= be {
+            if hdr >= body_end {
                 continue;
             }
             // Reject external jumps into `hdr..=be`.

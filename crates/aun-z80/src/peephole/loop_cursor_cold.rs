@@ -758,3 +758,457 @@ pub(super) fn promote_djnz_cursor_with_cold_flush(
     }
     out
 }
+
+/// #875: Keep a private 16-bit scan pointer `m_ptr` in `HL` across a `djnz` loop whose fast path
+/// tests `(hl)` and jumps to the `latch:` (`inc/dec hl; djnz`) while a cold arm clobbers `HL`.
+///
+/// Transforms:
+/// ```asm
+/// hdr:
+///     ld hl, (m_ptr)
+///     <fast_test reading (hl), not writing HL>
+///     jr/jp cc, latch
+///     <cold arm (never touches m_ptr; may clobber HL or jump to latch or early-return)>
+/// latch:
+///     ld hl, (m_ptr)
+///     inc/dec hl (1..=2)
+///     ld (m_ptr), hl
+///     djnz hdr
+/// ```
+/// into:
+/// ```asm
+///     [ld hl, (m_ptr)]   ; elided when preheader already stored `ld (m_ptr), hl` & `m_ptr` is dead
+/// hdr:
+///     <fast_test reading (hl)>
+///     jr/jp cc, latch
+///     push hl
+///     <cold arm with jumps to `latch` retargeted to `slow_pop`, and `inc sp; inc sp` before early exits>
+/// slow_pop:
+///     pop hl
+/// latch:
+///     inc/dec hl (1..=2)
+///     djnz hdr
+///     [ld (m_ptr), hl]   ; only if `m_ptr` is live after `djnz`
+/// ```
+pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    if fn_private_ranges.is_empty() {
+        return lines.to_vec().into();
+    }
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 32);
+
+    for (start, end) in fn_spans {
+        let fn_name = match &kinds[start] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => {
+                out.extend_from_slice(&lines[start..end]);
+                continue;
+            }
+        };
+        let Some(priv_ranges) = fn_private_ranges.get(fn_name).map(Vec::as_slice) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if priv_ranges.is_empty() {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        let is_private_sym = |sym: &SymExpr| -> bool {
+            sym_to_abs(sym, uchiguri_base)
+                .is_some_and(|abs| priv_ranges.iter().any(|&(lo, hi)| abs >= lo && abs < hi))
+        };
+        let touches_word = |line: &LirLine, sym: &SymExpr| -> bool {
+            let Some(a) = sym_to_abs(sym, uchiguri_base) else {
+                return false;
+            };
+            let Some(ref_sym) = (match &line.item {
+                LirItem::Inst(
+                    LirInst::Ld16Mem { addr, .. }
+                    | LirInst::St16Mem { addr, .. }
+                    | LirInst::LdMem8 { addr, .. }
+                    | LirInst::StMem8 { addr, .. },
+                ) => Some(addr),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let Some(b) = sym_to_abs(ref_sym, uchiguri_base) else {
+                return true;
+            };
+            let is_16 = matches!(
+                line.item,
+                LirItem::Inst(LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. })
+            );
+            if is_16 {
+                a < b.saturating_add(2) && b < a.saturating_add(2)
+            } else {
+                b == a || b == a.saturating_add(1)
+            }
+        };
+
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut cursor = 0usize;
+        let mut uid = 0usize;
+        while cursor < fn_lines.len() {
+            let (hdr_lbl, body_end) = match &fn_lines[cursor].item {
+                LirItem::Inst(LirInst::Djnz(t)) => (t.clone(), cursor),
+                LirItem::Inst(
+                    LirInst::Jr {
+                        cond: Some(crate::lir::Cond::NZ),
+                        target: t,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(crate::lir::Cond::NZ),
+                        target: t,
+                    },
+                ) => {
+                    let prev = (0..cursor).rev().find(|&k| {
+                        !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_))
+                    });
+                    if prev.is_some_and(|k| {
+                        fn_lines[k].item == LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B)))
+                    }) {
+                        (t.clone(), prev.unwrap())
+                    } else {
+                        cursor += 1;
+                        continue;
+                    }
+                }
+                _ => {
+                    cursor += 1;
+                    continue;
+                }
+            };
+            let Some(hdr) = fn_lines[..body_end]
+                .iter()
+                .rposition(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == &hdr_lbl))
+            else {
+                cursor += 1;
+                continue;
+            };
+
+            // Reject external jumps into `hdr..=cursor`.
+            let loop_labels: HashSet<&str> = fn_lines[hdr..=cursor]
+                .iter()
+                .filter_map(|l| match &l.item {
+                    LirItem::Label(lbl) => Some(lbl.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let has_ext_entry = fn_lines.iter().enumerate().any(|(k, l)| {
+                if k >= hdr && k <= cursor {
+                    return false;
+                }
+                match &l.item {
+                    LirItem::Inst(
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. },
+                    ) => loop_labels.contains(t.as_str()),
+                    _ => false,
+                }
+            });
+            if has_ext_entry {
+                cursor += 1;
+                continue;
+            }
+
+            let next_nt = |from: usize, limit: usize| -> Option<usize> {
+                (from..limit)
+                    .find(|&k| !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_)))
+            };
+            let prev_nt = |before: usize, floor: usize| -> Option<usize> {
+                (floor..before)
+                    .rev()
+                    .find(|&k| !matches!(fn_lines[k].item, LirItem::Blank | LirItem::Comment(_)))
+            };
+
+            // 1. Match `hdr:` -> `ld hl, (m_ptr)` -> 1..=4 fast test insts -> `jr/jp cc, latch_lbl`.
+            let Some(hdr_load) = next_nt(hdr + 1, cursor) else {
+                cursor += 1;
+                continue;
+            };
+            let LirItem::Inst(LirInst::Ld16Mem {
+                dst: Reg16::HL,
+                addr: m_ptr,
+            }) = &fn_lines[hdr_load].item
+            else {
+                cursor += 1;
+                continue;
+            };
+            if !is_private_sym(m_ptr) {
+                cursor += 1;
+                continue;
+            }
+            let m_ptr = m_ptr.clone();
+
+            // Scan up to 4 fast-test instructions that do not clobber HL or branch,
+            // ending in `jr/jp cc, latch_lbl`.
+            let mut fast_branch: Option<(usize, String)> = None;
+            let mut scan = hdr_load + 1;
+            for _ in 0..5 {
+                let Some(idx) = next_nt(scan, cursor) else {
+                    break;
+                };
+                match &fn_lines[idx].item {
+                    LirItem::Inst(
+                        LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        },
+                    ) => {
+                        fast_branch = Some((idx, target.clone()));
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        if fn_lines[idx].inline_asm || touches_word(&fn_lines[idx], &m_ptr) {
+                            break;
+                        }
+                        let defs = inst.effects().writes;
+                        if defs.intersects(RegSet::r16(Reg16::HL))
+                            || matches!(
+                                inst,
+                                LirInst::Call { .. }
+                                    | LirInst::Ret(_)
+                                    | LirInst::Reti
+                                    | LirInst::Retn
+                                    | LirInst::Jp { .. }
+                                    | LirInst::Jr { .. }
+                                    | LirInst::Djnz(_)
+                                    | LirInst::JpInd(_)
+                                    | LirInst::Push(_)
+                                    | LirInst::Pop(_)
+                            )
+                        {
+                            break;
+                        }
+                        scan = idx + 1;
+                    }
+                    _ => break,
+                }
+            }
+            let Some((fast_br_idx, latch_lbl)) = fast_branch else {
+                cursor += 1;
+                continue;
+            };
+
+            // 2. Match `latch_lbl:` -> `ld hl, (m_ptr)` -> 1..=2 `inc/dec hl` -> `ld (m_ptr), hl` -> `djnz hdr`.
+            let Some(latch_st) = prev_nt(body_end, fast_br_idx + 1) else {
+                cursor += 1;
+                continue;
+            };
+            if !matches!(
+                &fn_lines[latch_st].item,
+                LirItem::Inst(LirInst::St16Mem {
+                    addr,
+                    src: Reg16::HL
+                }) if addr == &m_ptr
+            ) {
+                cursor += 1;
+                continue;
+            }
+            let mut step_idxs: Vec<usize> = Vec::new();
+            let mut step_cur = latch_st;
+            while step_idxs.len() < 2 {
+                let Some(prev) = prev_nt(step_cur, fast_br_idx + 1) else {
+                    break;
+                };
+                if matches!(
+                    fn_lines[prev].item,
+                    LirItem::Inst(LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL))
+                ) {
+                    step_idxs.push(prev);
+                    step_cur = prev;
+                } else {
+                    break;
+                }
+            }
+            if step_idxs.is_empty() {
+                cursor += 1;
+                continue;
+            }
+            let Some(latch_ld) = prev_nt(step_cur, fast_br_idx + 1) else {
+                cursor += 1;
+                continue;
+            };
+            if !matches!(
+                &fn_lines[latch_ld].item,
+                LirItem::Inst(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr
+                }) if addr == &m_ptr
+            ) {
+                cursor += 1;
+                continue;
+            }
+            let Some(latch_idx) = prev_nt(latch_ld, fast_br_idx + 1) else {
+                cursor += 1;
+                continue;
+            };
+            if !matches!(&fn_lines[latch_idx].item, LirItem::Label(lbl) if lbl == &latch_lbl) {
+                cursor += 1;
+                continue;
+            }
+
+            // 3. Validate cold arm `(fast_br_idx + 1)..latch_idx`.
+            let cold_labels: HashSet<&str> = fn_lines[(fast_br_idx + 1)..latch_idx]
+                .iter()
+                .filter_map(|l| match &l.item {
+                    LirItem::Label(lbl) => Some(lbl.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut cold_ok = true;
+            let mut early_exits: Vec<usize> = Vec::new();
+            for (k, line) in fn_lines
+                .iter()
+                .enumerate()
+                .take(latch_idx)
+                .skip(fast_br_idx + 1)
+            {
+                if line.inline_asm || touches_word(line, &m_ptr) {
+                    cold_ok = false;
+                    break;
+                }
+                match &line.item {
+                    LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_) => {}
+                    LirItem::Inst(inst) => match inst {
+                        LirInst::Reti | LirInst::Retn | LirInst::JpInd(_) => {
+                            cold_ok = false;
+                            break;
+                        }
+                        LirInst::Ret(None) => early_exits.push(k),
+                        LirInst::Ret(Some(_)) => {
+                            cold_ok = false;
+                            break;
+                        }
+                        LirInst::Djnz(t) => {
+                            if !cold_labels.contains(t.as_str()) {
+                                cold_ok = false;
+                                break;
+                            }
+                        }
+                        LirInst::Jr { cond, target } | LirInst::Jp { cond, target } => {
+                            if target == &latch_lbl || cold_labels.contains(target.as_str()) {
+                                // OK: internal to cold arm or jumps to latch (retargeted to slow_pop).
+                            } else if target == &hdr_lbl {
+                                cold_ok = false;
+                                break;
+                            } else if cond.is_none() {
+                                // Unconditional jump outside the loop: pop saved HL first.
+                                early_exits.push(k);
+                            } else {
+                                cold_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {
+                        cold_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !cold_ok {
+                cursor += 1;
+                continue;
+            }
+
+            // 4. Check if `m_ptr` is referenced outside `hdr..=cursor` (after loop or via early exit).
+            let m_ptr_live_outside = fn_lines[(cursor + 1)..]
+                .iter()
+                .any(|l| touches_word(l, &m_ptr));
+
+            // Check if preheader immediately before `hdr` stored `ld (m_ptr), hl` with only
+            // `ld b, ...` (not touching HL or branching) between it and `hdr`.
+            let mut pre_store_to_elide: Option<usize> = None;
+            let mut pre_scan = hdr;
+            for _ in 0..3 {
+                let Some(pk) = prev_nt(pre_scan, 0) else {
+                    break;
+                };
+                match &fn_lines[pk].item {
+                    LirItem::Inst(LirInst::St16Mem {
+                        addr,
+                        src: Reg16::HL,
+                    }) if addr == &m_ptr => {
+                        pre_store_to_elide = Some(pk);
+                        break;
+                    }
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(_) | Op8::Reg(_),
+                    }) => {
+                        pre_scan = pk;
+                    }
+                    _ => break,
+                }
+            }
+
+            // 5. Rewrite!
+            let slow_pop_lbl = format!("{latch_lbl}_pop{uid}");
+            uid += 1;
+
+            let mut new_fn: Vec<LirLine> = Vec::with_capacity(fn_lines.len() + 8);
+            for (k, line) in fn_lines.iter().enumerate() {
+                if pre_store_to_elide == Some(k) && !m_ptr_live_outside {
+                    continue;
+                }
+                if k == hdr && pre_store_to_elide.is_none() {
+                    new_fn.push(LirLine::from(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr: m_ptr.clone(),
+                    }));
+                }
+                if k == hdr_load || k == latch_ld || k == latch_st {
+                    continue;
+                }
+                if k == latch_idx {
+                    new_fn.push(line.insert_label(slow_pop_lbl.clone()));
+                    new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+                }
+                if early_exits.contains(&k) {
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                }
+                let mut cloned = line.clone();
+                if k > fast_br_idx && k < latch_idx {
+                    match &mut cloned.item {
+                        LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Jp { target, .. })
+                            if target == &latch_lbl =>
+                        {
+                            *target = slow_pop_lbl.clone();
+                        }
+                        _ => {}
+                    }
+                }
+                new_fn.push(cloned);
+                if k == fast_br_idx {
+                    new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
+                }
+                if k == cursor && m_ptr_live_outside {
+                    new_fn.push(LirLine::from(LirInst::St16Mem {
+                        addr: m_ptr.clone(),
+                        src: Reg16::HL,
+                    }));
+                }
+            }
+            let delta = new_fn.len() as isize - fn_lines.len() as isize;
+            fn_lines = new_fn;
+            cursor = (cursor as isize + delta + 1).max(0) as usize;
+        }
+
+        out.extend(fn_lines);
+    }
+    out
+}
