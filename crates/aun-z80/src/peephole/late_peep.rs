@@ -24,6 +24,82 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
     use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
     use crate::lir::{FlagSet, RegSet, SymExpr};
 
+    // #867: Post-increment/decrement pointer read/write detour:
+    //   `inc hl; ld d, h; ld e, l; dec hl; ld r, (hl); ex de, hl` (7 B, 31 T)
+    // -> `ld r, (hl); inc hl` (2 B, 13 T; -5 B, -24 T) when `DE` is dead after `ex de, hl`.
+    if !in_asm
+        && let Some(step_inc) = match inst_of(&lines[i]) {
+            Some(LirInst::Inc16(Reg16::HL)) => Some(true),
+            Some(LirInst::Dec16(Reg16::HL)) => Some(false),
+            _ => None,
+        }
+        && let Some(m1_i) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..m1_i).any(|k| is_barrier_comment(&lines[k]))
+        && let Some(m2_i) = next_inst_idx(lines, kinds, m1_i + 1, fn_e)
+        && !((m1_i + 1)..m2_i).any(|k| is_barrier_comment(&lines[k]))
+        && ((matches!(
+            inst_of(&lines[m1_i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Reg(Reg8::H),
+            })
+        ) && matches!(
+            inst_of(&lines[m2_i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::L),
+            })
+        )) || (matches!(
+            inst_of(&lines[m1_i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(Reg8::L),
+            })
+        ) && matches!(
+            inst_of(&lines[m2_i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Reg(Reg8::H),
+            })
+        )))
+        && let Some(undo_i) = next_inst_idx(lines, kinds, m2_i + 1, fn_e)
+        && !((m2_i + 1)..undo_i).any(|k| is_barrier_comment(&lines[k]))
+        && (matches!(
+            inst_of(&lines[undo_i]),
+            Some(LirInst::Dec16(Reg16::HL)) if step_inc
+        ) || matches!(
+            inst_of(&lines[undo_i]),
+            Some(LirInst::Inc16(Reg16::HL)) if !step_inc
+        ))
+        && let Some(acc_i) = next_inst_idx(lines, kinds, undo_i + 1, fn_e)
+        && !((undo_i + 1)..acc_i).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[acc_i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A | Reg8::B | Reg8::C,
+                src: Op8::HlInd,
+            }) | Some(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A | Reg8::B | Reg8::C) | Op8::Imm(_),
+            })
+        )
+        && let Some(ex_i) = next_inst_idx(lines, kinds, acc_i + 1, fn_e)
+        && !((acc_i + 1)..ex_i).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(inst_of(&lines[ex_i]), Some(LirInst::ExDeHl))
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            ex_i + 1,
+            RegSet::r16(Reg16::DE),
+            FlagSet::NONE,
+        )
+    {
+        out.push(lines[acc_i].clone());
+        out.push(lines[i].clone());
+        return Some(ex_i + 1);
+    }
+
     // #871: `ld r, (ix/iy + k); ld a, (addr1); ld d, a; ld a, r; cp d` (9 B, 44 T)
     // -> `ld hl, addr1; ld a, (ix/iy + k); cp (hl)` (7 B, 36 T) when `HL` is dead, or
     // -> `ld a, (addr1); ld d, a; ld a, (ix/iy + k); cp d` (7 B, 40 T) when `HL` is live.
