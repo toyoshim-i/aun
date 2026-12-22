@@ -849,7 +849,25 @@ pub(in crate::codegen) fn emit_mulfix16_trunc_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Ret).unwrap();
 }
 
-pub(in crate::codegen) fn emit_mulfix16_helper(asm: &mut LirEmission) {
+pub(in crate::codegen) fn emit_mulfix16_helpers(
+    asm: &mut LirEmission,
+    needs: &crate::codegen::RuntimeNeeds,
+    already_defined: impl Fn(&str) -> bool,
+) {
+    if needs.mulfix16 && !already_defined("__aun_mulfix_s16") {
+        emit_mulfix16_s16_helper(asm);
+    }
+    if (needs.mulfix16_u16 || needs.mulfix16 || needs.mulfix16_trunc)
+        && !already_defined("__aun_mulfix_u16")
+    {
+        emit_mulfix16_u16_helper(asm);
+    }
+    if needs.mulfix16_trunc && !already_defined("__aun_mulfix_s16_trunc") {
+        emit_mulfix16_trunc_helper(asm);
+    }
+}
+
+fn emit_mulfix16_s16_helper(asm: &mut LirEmission) {
     {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_mulfix_s16".to_string()))
@@ -912,6 +930,12 @@ pub(in crate::codegen) fn emit_mulfix16_helper(asm: &mut LirEmission) {
         emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
         emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         emit_inst!(asm, Ret).unwrap();
+    }
+}
+
+fn emit_mulfix16_u16_helper(asm: &mut LirEmission) {
+    {
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_mulfix_u16".to_string()))
             .unwrap();
         emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();

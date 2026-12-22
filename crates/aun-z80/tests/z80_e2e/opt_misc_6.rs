@@ -2168,3 +2168,48 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
     assert_eq!(cpu.a, 7, "issue #859: Z80 VM execution must return 7");
 }
+
+#[test]
+fn issue866_omit_dead_mulfix_s16_when_only_trunc_used() {
+    let src = r#"
+        #[fixed_rounding(trunc)]
+        #[inline(never)]
+        fn qmul(a: q8_8, b: q8_8) -> q8_8 {
+            a * b
+        }
+
+        static mut G_A: q8_8;
+        static mut G_B: q8_8;
+
+        pub fn main() -> u8 {
+            G_A = q8_8::from_raw(-384i16); // -1.5
+            G_B = q8_8::from_raw(512i16);  //  2.0
+            let r: q8_8 = qmul(G_A, G_B);  // -3.0 = -768
+            if r.raw() == -768i16 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #866");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #866");
+    assert!(
+        out.asm_listing.contains("__aun_mulfix_s16_trunc:"),
+        "issue #866: expected __aun_mulfix_s16_trunc helper:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("__aun_mulfix_u16:"),
+        "issue #866: expected __aun_mulfix_u16 core helper:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__aun_mulfix_s16:"),
+        "issue #866: dead __aun_mulfix_s16 must not be emitted when only trunc is called:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #866: Z80 VM execution must return 1");
+}

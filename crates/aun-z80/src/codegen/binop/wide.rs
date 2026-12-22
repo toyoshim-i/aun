@@ -521,7 +521,6 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(lhs);
                         self.emit_load_de_from(rhs);
                     }
-                    self.runtime_needs.mulfix16 = true;
                     if op == IrBinOp::MulFixedTrunc && signed && frac_bits == 8 {
                         self.runtime_needs.mulfix16_trunc = true;
                         emit_inst!(
@@ -531,6 +530,11 @@ impl<'a> EmitCtx<'a> {
                         )
                         .unwrap();
                     } else {
+                        if signed {
+                            self.runtime_needs.mulfix16 = true;
+                        } else {
+                            self.runtime_needs.mulfix16_u16 = true;
+                        }
                         let suffix = if signed { "s16" } else { "u16" };
                         emit_inst!(
                             self.asm,

@@ -186,6 +186,7 @@ pub(super) struct RuntimeNeeds {
     pub mul32: bool,
     pub mulu16_32: bool,
     pub muls16_32: bool,
+    pub mulfix16_u16: bool,
     pub mulfix16: bool,
     pub mulfix16_trunc: bool,
     pub umulsat: bool,
@@ -1428,12 +1429,7 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.muls16_32 {
         runtime::emit_muls16_32_helper(&mut asm);
     }
-    if runtime_needs.mulfix16 {
-        runtime::emit_mulfix16_helper(&mut asm);
-    }
-    if runtime_needs.mulfix16_trunc {
-        runtime::emit_mulfix16_trunc_helper(&mut asm);
-    }
+    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |_| false);
     bcd::emit_bcd_from_int_helpers(
         &mut asm,
         &runtime_needs.bcd_from_int,
@@ -1931,13 +1927,9 @@ pub fn emit_overlay_blob_body_z80_lir(
     if runtime_needs.muls16_32 && !available_runtime_helpers.contains("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
     }
-    if runtime_needs.mulfix16 && !available_runtime_helpers.contains("__aun_mulfix_s16") {
-        runtime::emit_mulfix16_helper(&mut asm);
-    }
-    if runtime_needs.mulfix16_trunc && !available_runtime_helpers.contains("__aun_mulfix_s16_trunc")
-    {
-        runtime::emit_mulfix16_trunc_helper(&mut asm);
-    }
+    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |n| {
+        available_runtime_helpers.contains(n)
+    });
     bcd::emit_bcd_from_int_helpers(
         &mut asm,
         &runtime_needs.bcd_from_int,
@@ -2175,12 +2167,9 @@ pub fn emit_overlay_z80_lir(
     if runtime_needs.muls16_32 && !resident_symbols.contains_key("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
     }
-    if runtime_needs.mulfix16 && !resident_symbols.contains_key("__aun_mulfix_s16") {
-        runtime::emit_mulfix16_helper(&mut asm);
-    }
-    if runtime_needs.mulfix16_trunc && !resident_symbols.contains_key("__aun_mulfix_s16_trunc") {
-        runtime::emit_mulfix16_trunc_helper(&mut asm);
-    }
+    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |n| {
+        resident_symbols.contains_key(n)
+    });
     bcd::emit_bcd_from_int_helpers(
         &mut asm,
         &runtime_needs.bcd_from_int,

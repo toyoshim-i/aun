@@ -18,6 +18,7 @@ impl RuntimeNeeds {
         self.mul32 |= other.mul32;
         self.mulu16_32 |= other.mulu16_32;
         self.muls16_32 |= other.muls16_32;
+        self.mulfix16_u16 |= other.mulfix16_u16;
         self.mulfix16 |= other.mulfix16;
         self.mulfix16_trunc |= other.mulfix16_trunc;
         self.umulsat |= other.umulsat;
