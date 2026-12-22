@@ -1,8 +1,79 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::lir::{Cond, ControlFlow, LirInst, LirItem, LirRegion, Op8, Reg8, StackEffect};
+use crate::lir::{AluOp8, Cond, ControlFlow, LirInst, LirItem, LirRegion, Op8, Reg8, StackEffect};
 
 use super::is_outlinable;
+
+/// #865: Recognizes recurring 5-6 B Z80 arithmetic idioms (`neg_hl`, `sat_dec_hl`, `sat_inc_hl`)
+/// that are profitable to outline under `--opt size` even when shorter than the generic 7 B cutoff.
+pub(super) fn is_size_outlined_idiom(seq: &[LirInst]) -> bool {
+    matches!(
+        seq,
+        // 16-bit HL negate (6 B): xor a; sub l; ld l, a; sbc a, a; sub h; ld h, a
+        [
+            LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Sub,
+                src: Op8::Reg(Reg8::L),
+            },
+            LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Sbc,
+                src: Op8::Reg(Reg8::A),
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Sub,
+                src: Op8::Reg(Reg8::H),
+            },
+            LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::A),
+            },
+        ] |
+        // Saturating byte decrement via (hl) (5 B): ld a, (hl); sub 1; adc a, 0; ld (hl), a
+        [
+            LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Sub,
+                src: Op8::Imm(1),
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Adc,
+                src: Op8::Imm(0),
+            },
+            LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            },
+        ] |
+        // Saturating byte increment via (hl) (5 B): ld a, (hl); add a, 1; sbc a, 0; ld (hl), a
+        [
+            LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Imm(1),
+            },
+            LirInst::Alu8 {
+                op: AluOp8::Sbc,
+                src: Op8::Imm(0),
+            },
+            LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            },
+        ]
+    )
+}
 
 /// #859: Deduplicates identical compiler-synthesized `__aun_sldi_*` strided-LDI loops within a
 /// single Resident or Overlay blob under `OptGoal::Size`, extracting one shared

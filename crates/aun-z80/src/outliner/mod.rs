@@ -1211,7 +1211,7 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             let min_seq_bytes = if size_mode {
                 if !any_loop_hot {
                     4
-                } else if ends_with_call {
+                } else if ends_with_call || catalog::is_size_outlined_idiom(&ext.seq) {
                     5
                 } else {
                     10
@@ -1420,9 +1420,12 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             let any_loop_hot = positions
                 .iter()
                 .any(|&p| hot.item_fn[p].is_some_and(|fid| hot.loop_hot[fid]));
+            let is_size_idiom = size_mode && catalog::is_size_outlined_idiom(&slice);
             let min_seq_bytes = if size_mode && is_u8_table_idx_4b && !any_loop_hot {
                 4
-            } else if size_mode && (ends_with_call || (is_u8_table_idx_5b && !any_loop_hot)) {
+            } else if size_mode
+                && (ends_with_call || is_size_idiom || (is_u8_table_idx_5b && !any_loop_hot))
+            {
                 5
             } else if !ends_with_call && any_loop_hot {
                 10
@@ -1439,7 +1442,9 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             };
             let count = positions.len();
             let savings = (count * seq_bytes) as isize - (count * 3 + helper_bytes) as isize;
-            let min_savings = if !ends_with_call && any_loop_hot {
+            let min_savings = if is_size_idiom {
+                4
+            } else if !ends_with_call && any_loop_hot {
                 9
             } else if size_mode && is_u8_table_idx_5b {
                 2

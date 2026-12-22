@@ -1898,6 +1898,182 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         }
     }
 
+    // #865: Direct memory inc/dec: `ld a, (nn); inc/dec a; ld (nn), a` (7 B, 30 T) ->
+    // `ld hl, nn; inc/dec (hl)` (4 B, 21 T) when `HL` and `A` are dead after the store.
+    if !in_asm
+        && !in_volatile
+        && let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[i])
+        && let Some(op_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..op_idx).any(|k| is_barrier_comment(&lines[k]))
+        && let Some(is_inc) = match inst_of(&lines[op_idx]) {
+            Some(LirInst::Inc8(Op8::Reg(Reg8::A))) => Some(true),
+            Some(LirInst::Dec8(Op8::Reg(Reg8::A))) => Some(false),
+            _ => None,
+        }
+        && let Some(st_idx) = next_inst_idx(lines, kinds, op_idx + 1, fn_e)
+        && !((op_idx + 1)..st_idx).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[st_idx]),
+            Some(LirInst::StMem8 {
+                addr: addr2,
+                src: Reg8::A,
+            }) if addr2 == addr
+        )
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            st_idx + 1,
+            RegSet::r16(Reg16::HL) | RegSet::r8(Reg8::A),
+            FlagSet::NONE,
+        )
+    {
+        out.push(LirLine::from(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: addr.clone(),
+        }));
+        out.push(LirLine::from(if is_inc {
+            LirInst::Inc8(Op8::HlInd)
+        } else {
+            LirInst::Dec8(Op8::HlInd)
+        }));
+        return Some(st_idx + 1);
+    }
+
+    // #865: Hoist `push bc` before paired `(hl)` -> RAM spill -> `push bc; ld hl, m1; ld c, (hl);
+    // inc hl; ld b, (hl)` so the two bytes load directly into `C`/`B` with zero RAM spill (-14 B).
+    if !in_asm
+        && !in_volatile
+        && matches!(
+            inst_of(&lines[i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && let Some(st1_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && let Some(LirInst::StMem8 {
+            addr: m1 @ SymExpr::SymOffset(s1, off1),
+            src: Reg8::A,
+        }) = inst_of(&lines[st1_idx])
+        && s1 == "__aun_ram"
+        && let Some(inc_idx) = next_inst_idx(lines, kinds, st1_idx + 1, fn_e)
+        && matches!(inst_of(&lines[inc_idx]), Some(LirInst::Inc16(Reg16::HL)))
+        && let Some(ld2_idx) = next_inst_idx(lines, kinds, inc_idx + 1, fn_e)
+        && matches!(
+            inst_of(&lines[ld2_idx]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && let Some(st2_idx) = next_inst_idx(lines, kinds, ld2_idx + 1, fn_e)
+        && let Some(LirInst::StMem8 {
+            addr: m2 @ SymExpr::SymOffset(s2, off2),
+            src: Reg8::A,
+        }) = inst_of(&lines[st2_idx])
+        && s2 == "__aun_ram"
+        && *off2 == off1.wrapping_add(1)
+        && !((i + 1)..st2_idx).any(|k| is_barrier_comment(&lines[k]))
+    {
+        // Scan up to 8 straight-line instructions after `st2_idx` that don't touch `BC`, `SP`,
+        // or `m1`/`m2`, looking for `push bc; ld hl, m1; ld c, (hl); inc hl; ld b, (hl)`.
+        let m1_s = m1.format_zilog();
+        let m2_s = m2.format_zilog();
+        let mut cur = st2_idx + 1;
+        let mut mid_ok = true;
+        let mut push_bc_idx: Option<usize> = None;
+        let mut steps = 0usize;
+        while cur < fn_e && steps < 8 {
+            if is_barrier_comment(&lines[cur]) {
+                mid_ok = false;
+                break;
+            }
+            match &kinds[cur] {
+                RuleKind::EmptyOrComment => {
+                    cur += 1;
+                    continue;
+                }
+                RuleKind::Label(_) | RuleKind::Directive => {
+                    mid_ok = false;
+                    break;
+                }
+                RuleKind::Inst { inst, .. } => {
+                    if matches!(inst, LirInst::Push(Reg16::BC)) {
+                        push_bc_idx = Some(cur);
+                        break;
+                    }
+                    let eff = inst.effects();
+                    if eff.unknown
+                        || eff.flow != crate::lir::ControlFlow::Next
+                        || eff.stack != crate::lir::StackEffect::Adjust(0)
+                        || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::BC))
+                        || lines[cur].contains(&m1_s)
+                        || lines[cur].contains(&m2_s)
+                    {
+                        mid_ok = false;
+                        break;
+                    }
+                    steps += 1;
+                    cur += 1;
+                }
+            }
+        }
+        if mid_ok
+            && let Some(pbc) = push_bc_idx
+            && let Some(ldhl_idx) = next_inst_idx(lines, kinds, pbc + 1, fn_e)
+            && matches!(
+                inst_of(&lines[ldhl_idx]),
+                Some(LirInst::Ld16Imm { dst: Reg16::HL, val }) if val == m1
+            )
+            && let Some(ldc_idx) = next_inst_idx(lines, kinds, ldhl_idx + 1, fn_e)
+            && matches!(
+                inst_of(&lines[ldc_idx]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::HlInd,
+                })
+            )
+            && let Some(inc2_idx) = next_inst_idx(lines, kinds, ldc_idx + 1, fn_e)
+            && matches!(inst_of(&lines[inc2_idx]), Some(LirInst::Inc16(Reg16::HL)))
+            && let Some(ldb_idx) = next_inst_idx(lines, kinds, inc2_idx + 1, fn_e)
+            && matches!(
+                inst_of(&lines[ldb_idx]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::HlInd,
+                })
+            )
+            && !((pbc + 1)..ldb_idx).any(|k| is_barrier_comment(&lines[k]))
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                ldb_idx + 1,
+                RegSet::r16(Reg16::HL) | RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+            )
+            && !((ldb_idx + 1)..fn_e).any(|k| lines[k].contains(&m1_s) || lines[k].contains(&m2_s))
+        {
+            out.push(LirLine::from(LirInst::Push(Reg16::BC)));
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::C,
+                src: Op8::HlInd,
+            }));
+            out.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::HlInd,
+            }));
+            for line in &lines[(st2_idx + 1)..pbc] {
+                out.push(line.clone());
+            }
+            return Some(ldb_idx + 1);
+        }
+    }
+
     None
 }
 

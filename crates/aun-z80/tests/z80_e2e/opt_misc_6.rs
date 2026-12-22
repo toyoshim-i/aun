@@ -2343,3 +2343,82 @@ fn issue861_folds_dyn_bank_store_and_shares_exit_ei_body() {
         "issue #861: f1 must not emit __aun_dyn_bank store at call site:\n{f1_asm}"
     );
 }
+
+#[test]
+fn issue865_outlines_neg_hl_sat_dec_hl_and_folds_mem_dec() {
+    let src = r#"
+        static mut G_V: [i16; 4];
+        static mut G_T: [u8; 5];
+        static mut G_CNT: u8;
+
+        #[inline(never)]
+        fn neg_all() {
+            G_V[0u16] = 0i16 -% G_V[0u16];
+            G_V[1u16] = 0i16 -% G_V[1u16];
+            G_V[2u16] = 0i16 -% G_V[2u16];
+            G_V[3u16] = 0i16 -% G_V[3u16];
+        }
+
+        #[inline(never)]
+        fn dec_timers() {
+            G_T[0u16] = G_T[0u16] -| 1u8;
+            G_T[1u16] = G_T[1u16] -| 1u8;
+            G_T[2u16] = G_T[2u16] -| 1u8;
+            G_T[3u16] = G_T[3u16] -| 1u8;
+            G_T[4u16] = G_T[4u16] -| 1u8;
+        }
+
+        #[inline(never)]
+        fn tick_cnt() -> u8 {
+            G_CNT = G_CNT -% 1u8;
+            if G_CNT == 0u8 { 1u8 } else { 0u8 }
+        }
+
+        pub fn main() -> u8 {
+            G_V[0u16] = 10i16;
+            G_V[1u16] = -20i16;
+            G_V[2u16] = 30i16;
+            G_V[3u16] = -40i16;
+            neg_all();
+            G_T[0u16] = 0u8;
+            G_T[1u16] = 2u8;
+            G_T[2u16] = 1u8;
+            G_T[3u16] = 3u8;
+            G_T[4u16] = 0u8;
+            dec_timers();
+            G_CNT = 1u8;
+            let z: u8 = tick_cnt();
+            if G_V[0u16] == -10i16 && G_V[1u16] == 20i16 && G_T[0u16] == 0u8 && G_T[1u16] == 1u8 && z == 1u8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #865");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #865");
+    let asm = &out.asm_listing;
+    assert!(
+        asm.contains("__aun_out_"),
+        "issue #865: expected outlined neg_hl / sat_dec_hl helper under OptGoal::Size:\n{asm}"
+    );
+    let tick_asm = asm
+        .split("\ntick_cnt:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        tick_asm.contains("dec (hl)"),
+        "issue #865: tick_cnt should use `ld hl, nn; dec (hl)` instead of `ld a, (nn); dec a; ld (nn), a`:\n{tick_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #865: Z80 VM execution must return 1");
+}
