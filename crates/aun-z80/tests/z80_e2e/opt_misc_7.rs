@@ -1167,3 +1167,76 @@ fn issue878_unrolled_sp_xor8_uses_ld_a_bc_and_bit_k_r() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #878: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue872_two_strided_xor_loops_in_one_fn_both_promote() {
+    let src = r#"
+        static mut VRAM: [u8; 640] = [0u8; 640];
+        static mut PAT: [u8; 16] = [
+            0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xF1u8, 0x0Fu8,
+        ];
+
+        #[inline(never)]
+        fn sp_xor8_dual(g_in: u16, p_in: u16, fm_in: u8) -> u16 {
+            let mut g: u16 = g_in;
+            let mut p: u16 = p_in;
+            unsafe {
+                if fm_in == 0xFFu8 {
+                    for _k in 0u8..8u8 {
+                        mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                        p = p +% 1u16;
+                        g = g +% 80u16;
+                    }
+                } else {
+                    let mut fm: u8 = fm_in;
+                    for _k in 0u8..8u8 {
+                        if (fm & 0x80u8) != 0u8 {
+                            mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                            p = p +% 1u16;
+                        }
+                        fm = fm << 1u8;
+                        g = g +% 80u16;
+                    }
+                }
+            }
+            p
+        }
+
+        pub fn main() -> u8 {
+            VRAM[0] = 0xFFu8;
+            VRAM[560u16] = 0xF0u8;
+            let p1 = sp_xor8_dual(addr_of(VRAM), addr_of(PAT), 0xFFu8);
+            let ok1 = p1 == (addr_of(PAT) +% 8u16)
+                && VRAM[0] == (0xFFu8 ^ 0x11u8)
+                && VRAM[560u16] == (0xF0u8 ^ 0x88u8);
+            let p2 = sp_xor8_dual(addr_of(VRAM), p1, 0x81u8);
+            let ok2 = p2 == (addr_of(PAT) +% 10u16)
+                && VRAM[0] == (0xFFu8 ^ 0x11u8 ^ 0x99u8)
+                && VRAM[560u16] == (0xF0u8 ^ 0x88u8 ^ 0xAAu8);
+            if ok1 && ok2 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #872 dual");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #872 dual");
+    let fn_asm = out
+        .asm_listing
+        .split("\nsp_xor8_dual:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let add_hl_de_cnt = fn_asm.matches("add hl, de").count();
+    assert!(
+        add_hl_de_cnt >= 2 && !fn_asm.contains("add ix, de"),
+        "issue #872: both loops in sp_xor8_dual must promote to HL+DE stride with zero `add ix, de` (add hl, de count={add_hl_de_cnt}):\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #872 dual: Z80 VM execution must return 1");
+}

@@ -369,9 +369,22 @@ pub(super) fn fuse_msb_lsb_test_and_shift(lines: &[LirLine]) -> LineBuffer {
 /// ld (M_p), hl`) so the strided pointer stays in `HL`, the constant stride `K` is hoisted
 /// into `DE`, and the secondary pointer stays in `IX` with zero RAM spills (#837).
 pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> LineBuffer {
+    let mut cur = LineBuffer::from(lines.to_vec());
+    for _ in 0..8 {
+        let (next, changed) = promote_ix_strided_rmw_and_spill_ptr_loop_once(&cur);
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+fn promote_ix_strided_rmw_and_spill_ptr_loop_once(lines: &[LirLine]) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
+    let mut any_applied = false;
 
     let is_private_aun_ram = |sym: &SymExpr| matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram");
     let sym_overlaps_word = |line: &LirLine, sym: &SymExpr| -> bool {
@@ -885,8 +898,10 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
 
             let mut pre_push_hl_pop_ix: Option<(usize, usize)> = None;
             let mut pre_st_de_mp: Option<usize> = None;
+            let mut pre_st_hl_mp: Option<(usize, usize, SymExpr)> = None;
             let mut q = hdr_abs;
             let mut hl_clob = false;
+            let mut hl_read = false;
             let mut de_clob = false;
             let mut ix_clob = false;
             while q > start {
@@ -920,6 +935,7 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                         }
                         if !de_clob
                             && pre_st_de_mp.is_none()
+                            && pre_st_hl_mp.is_none()
                             && matches!(
                                 inst,
                                 LirInst::St16Mem {
@@ -931,9 +947,46 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                             pre_st_de_mp = Some(q);
                             continue;
                         }
+                        // #872: Also recognize `ld hl, (m_src); ld (m_p), hl` in the preheader
+                        // when `HL` is not read between `ld (m_p), hl` and `hdr_abs`.
+                        if !hl_clob
+                            && !hl_read
+                            && pre_st_de_mp.is_none()
+                            && pre_st_hl_mp.is_none()
+                            && matches!(
+                                inst,
+                                LirInst::St16Mem {
+                                    addr,
+                                    src: Reg16::HL,
+                                } if addr == m_p
+                            )
+                        {
+                            let mut r = q;
+                            while r > start && matches!(kinds[r - 1], RuleKind::EmptyOrComment) {
+                                r -= 1;
+                            }
+                            if r > start
+                                && let RuleKind::Inst {
+                                    inst:
+                                        LirInst::Ld16Mem {
+                                            dst: Reg16::HL,
+                                            addr: m_src,
+                                        },
+                                    ..
+                                } = &kinds[r - 1]
+                                && m_src != m_p
+                            {
+                                pre_st_hl_mp = Some((r - 1, q, m_src.clone()));
+                                q = r - 1;
+                                continue;
+                            }
+                        }
                         let eff = inst.effects();
                         if eff.unknown || eff.flow != ControlFlow::Next {
                             break;
+                        }
+                        if eff.reads.intersects(RegSet::r16(Reg16::HL)) {
+                            hl_read = true;
                         }
                         if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
                             hl_clob = true;
@@ -968,7 +1021,10 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                 if k >= hdr_abs && k <= be_abs {
                     return false;
                 }
-                if Some(k) == pre_st_de_mp || Some(k) == post_ld_hl_mp {
+                if Some(k) == pre_st_de_mp
+                    || pre_st_hl_mp.as_ref().is_some_and(|&(_, st_k, _)| k == st_k)
+                    || Some(k) == post_ld_hl_mp
+                {
                     return false;
                 }
                 sym_overlaps_word(&lines[k], m_p)
@@ -976,8 +1032,14 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
             let mp_read_after = ((be_abs + 1)..end)
                 .any(|k| Some(k) != post_ld_hl_mp && sym_overlaps_word(&lines[k], m_p));
 
+            let fold_mp_hl_entry = pre_st_hl_mp.is_some() && !mp_other_refs;
+            // If `pre_st_hl_mp` was found between `pre_push_hl_pop_ix` and `hdr_abs` but cannot
+            // be folded, `ld hl, (m_src)` still clobbers `HL`, so we cannot elide `push hl; pop ix`.
+            let can_elide_push_hl_pop_ix =
+                pre_push_hl_pop_ix.is_some() && (pre_st_hl_mp.is_none() || fold_mp_hl_entry);
+
             let mut del_abs: HashSet<usize> = HashSet::new();
-            if let Some((ph, pi)) = pre_push_hl_pop_ix {
+            if can_elide_push_hl_pop_ix && let Some((ph, pi)) = pre_push_hl_pop_ix {
                 del_abs.insert(ph);
                 del_abs.insert(pi);
             }
@@ -985,15 +1047,24 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
             if fold_mp_entry {
                 del_abs.insert(pre_st_de_mp.unwrap());
             }
+            if fold_mp_hl_entry && let Some((ld_k, st_k, _)) = &pre_st_hl_mp {
+                del_abs.insert(*ld_k);
+                del_abs.insert(*st_k);
+            }
 
             let mut pre_insert: Vec<LirLine> = Vec::new();
-            if pre_push_hl_pop_ix.is_none() {
+            if !can_elide_push_hl_pop_ix {
                 pre_insert.push(LirLine::from(LirInst::Push(Reg16::IX)));
                 pre_insert.push(LirLine::from(LirInst::Pop(Reg16::HL)));
             }
             if fold_mp_entry {
                 pre_insert.push(LirLine::from(LirInst::Push(Reg16::DE)));
                 pre_insert.push(LirLine::from(LirInst::Pop(Reg16::IX)));
+            } else if fold_mp_hl_entry && let Some((_, _, m_src)) = &pre_st_hl_mp {
+                pre_insert.push(LirLine::from(LirInst::Ld16Mem {
+                    dst: Reg16::IX,
+                    addr: m_src.clone(),
+                }));
             } else {
                 pre_insert.push(LirLine::from(LirInst::Ld16Mem {
                     dst: Reg16::IX,
@@ -1096,6 +1167,7 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
             }
             fn_lines = new_fn;
             applied = true;
+            any_applied = true;
         }
 
         for line in fn_lines {
@@ -1103,5 +1175,5 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
         }
     }
 
-    out
+    (out, any_applied)
 }
