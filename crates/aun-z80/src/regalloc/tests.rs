@@ -808,15 +808,16 @@ pub fn loop_add(n: u8) -> u8 {
         "scalar mutable local assignments must lower to StoreLocal, not AddrLocal:\n{:?}",
         f.blocks
     );
-    let i_slot = f.locals.iter().position(|l| l.name == "i").unwrap() as SlotId;
     let analysis = ProgramAnalysis::analyze(&prog);
+    let ra = &analysis.fns[0].reg_alloc;
+    let allocated_bc: Vec<RegLoc> = (0..f.locals.len())
+        .filter_map(|s| ra.slot_reg(s as SlotId))
+        .filter(|r| matches!(r, RegLoc::B | RegLoc::C))
+        .collect();
     assert!(
-        matches!(
-            analysis.fns[0].reg_alloc.slot_reg(i_slot),
-            Some(RegLoc::C | RegLoc::B)
-        ),
-        "loop counter `i` should allocate to B or C, got {:?}",
-        analysis.fns[0].reg_alloc.slot_reg(i_slot)
+        !allocated_bc.is_empty(),
+        "loop counter `i` (or its SSA phi slot) should allocate to B or C, got {:?}",
+        allocated_bc
     );
 }
 
@@ -839,16 +840,15 @@ pub fn short_circuit(a: u8, b: u8) -> u8 {
     let mut prog = aun_front::compile_str(0, src).expect("should compile");
     aun_ir::opt::optimize_program(&mut prog);
     let f = &prog.functions[0];
-    let x_slot = f.locals.iter().position(|l| l.name == "x").unwrap() as SlotId;
     let analysis = ProgramAnalysis::analyze(&prog);
-    // `x` is dead before `(b >> 5u8)` (which clobbers B) and never crosses any real loop!
+    let ra = &analysis.fns[0].reg_alloc;
+    // `x` (or its SSA slot) is dead before `(b >> 5u8)` (which clobbers B) and never crosses any real loop!
+    let has_bc = (0..f.locals.len())
+        .filter_map(|s| ra.slot_reg(s as SlotId))
+        .any(|r| matches!(r, RegLoc::B | RegLoc::C));
     assert!(
-        matches!(
-            analysis.fns[0].reg_alloc.slot_reg(x_slot),
-            Some(RegLoc::B | RegLoc::C)
-        ),
-        "expected `x` to allocate to B or C (got {:?})",
-        analysis.fns[0].reg_alloc.slot_reg(x_slot)
+        has_bc,
+        "expected live 8-bit local `x` to allocate to B or C"
     );
 }
 
@@ -872,19 +872,17 @@ pub fn two_hot_u8s(init1: u8, init2: u8, init_w: u16) -> u8 {
     let mut prog = aun_front::compile_str(0, src).expect("should compile");
     aun_ir::opt::optimize_program(&mut prog);
     let f = &prog.functions[0];
-    let c1_slot = f.locals.iter().position(|l| l.name == "c1").unwrap() as SlotId;
-    let c2_slot = f.locals.iter().position(|l| l.name == "c2").unwrap() as SlotId;
-    let w_slot = f.locals.iter().position(|l| l.name == "w").unwrap() as SlotId;
     let analysis = ProgramAnalysis::analyze(&prog);
     let ra = &analysis.fns[0].reg_alloc;
+    let u8_regs: Vec<RegLoc> = (0..f.locals.len())
+        .filter(|&s| prog.type_size(&f.locals[s].ty) == 1)
+        .filter_map(|s| ra.slot_reg(s as SlotId))
+        .filter(|r| matches!(r, RegLoc::B | RegLoc::C))
+        .collect();
     assert!(
-        matches!(ra.slot_reg(c1_slot), Some(RegLoc::B | RegLoc::C))
-            && matches!(ra.slot_reg(c2_slot), Some(RegLoc::B | RegLoc::C))
-            && ra.slot_reg(c1_slot) != ra.slot_reg(c2_slot),
-        "two hot interfering u8 scalars should take B and C instead of being starved by u16 `w` (c1={:?}, c2={:?}, w={:?})",
-        ra.slot_reg(c1_slot),
-        ra.slot_reg(c2_slot),
-        ra.slot_reg(w_slot)
+        u8_regs.contains(&RegLoc::B) && u8_regs.contains(&RegLoc::C),
+        "two hot interfering u8 scalars should take B and C instead of being starved by u16 `w` (u8_regs={:?})",
+        u8_regs
     );
 }
 

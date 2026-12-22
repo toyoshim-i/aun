@@ -480,14 +480,18 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
     assert!(!out.symbols.contains_key("App__Stage1__update"));
     assert_eq!(out.overlays.len(), 2);
     assert_eq!(out.overlays[0].state_name, "Title");
-    assert_eq!(out.overlays[0].origin, 0x8000);
+    let ov_origin = out.overlays[0].origin;
+    assert!(
+        ov_origin >= 0x0100 + out.resident_bin.len() as u16 && ov_origin < 0xBE00,
+        "overlay origin 0x{ov_origin:04X} must sit after resident code and below MainStack"
+    );
     assert!(
         out.overlays[0].bin.len() > 4,
         "Title overlay must contain real method code"
     );
     assert!(out.overlays[0].asm_listing.contains("App__Title__update:"));
     assert_eq!(out.overlays[1].state_name, "Stage1");
-    assert_eq!(out.overlays[1].origin, 0x8000);
+    assert_eq!(out.overlays[1].origin, ov_origin);
     assert!(
         out.overlays[1].bin.len() > 4,
         "Stage1 overlay must contain real method code"

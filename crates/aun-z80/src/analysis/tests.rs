@@ -363,24 +363,26 @@ fn issues401_402_404_405_ir_and_z80_fixes() {
     );
 
     let ov_src = r#"
+        #[dispatch(patchable)]
         machine Game {
-            state Boot {}
-            #[overlay(OvSlot)]
-            state Stage {}
-        }
-
-        #[overlay(Game::Stage)]
-        const S5_DATA: [u8; 4] = [1, 2, 3, 4];
-
-        #[overlay(Game::Stage)]
-        #[naked]
-        fn draw_naked() clobbers(D, E) {
-            unsafe {
-                asm!(
-                    "ld de, {S5_DATA}",
-                    "ret",
-                );
+            state Boot;
+            #[swap_boundary]
+            state Stage {
+                const S5_DATA: [u8; 4] = [1, 2, 3, 4];
             }
+            transitions { Boot -> Stage; }
+            on Stage {
+                #[naked]
+                fn draw_naked() clobbers(D, E) {
+                    unsafe {
+                        asm!(
+                            "ld de, {S5_DATA}",
+                            "ret",
+                        );
+                    }
+                }
+            }
+            initial Boot;
         }
 
         pub fn main() {}
@@ -389,17 +391,17 @@ fn issues401_402_404_405_ir_and_z80_fixes() {
     let g = ov_prog
         .globals
         .iter()
-        .find(|g| g.name == "S5_DATA")
+        .find(|g| g.name.ends_with("S5_DATA"))
         .expect("S5_DATA");
     assert!(
         g.owner_state.is_some(),
-        "issue #405: #[overlay(Game::Stage)] const must record owner_state"
+        "issue #405: state-scoped const in swap_boundary state must record owner_state"
     );
     let part = aun_ir::overlay::partition_program(&ov_prog, &[]).expect("partition_program");
     let gid = ov_prog
         .globals
         .iter()
-        .position(|g| g.name == "S5_DATA")
+        .position(|g| g.name.ends_with("S5_DATA"))
         .unwrap();
     assert_ne!(
         part.rom_global_owner[gid],
