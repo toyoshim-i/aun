@@ -380,13 +380,18 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
     changed
 }
 
-/// #874: Simplifies unsigned shift-mask-shift `((x >> r) & mask) << l` into a single shift
-/// (or none when `l == r`) followed by a mask:
-/// - `l == r`: `x & eff_mask`
-/// - `l > r`:  `(x << (l - r)) & eff_mask`
-/// - `l < r`:  `(x >> (r - l)) & eff_mask`
+/// #874 / #878: Simplifies unsigned shift/mask idioms:
+/// 1. Chained constant shifts: `(x << k1) << k2` -> `x << (k1 + k2)` (or `0` if `>= W`),
+///    and `(x >> k1) >> k2` -> `x >> (k1 + k2)` (or `0` if `>= W`).
+/// 2. Shift-mask-shift `((x >> r) & mask) << l` into a single shift (or none when `l == r`)
+///    followed by a mask:
+///    - `l == r`: `x & eff_mask`
+///    - `l > r`:  `(x << (l - r)) & eff_mask`
+///    - `l < r`:  `(x >> (r - l)) & eff_mask`
 ///
-/// where `eff_mask = ((mask & ((1 << (W - r)) - 1)) << l) & ((1 << W) - 1)`.
+///    where `eff_mask = ((mask & ((1 << (W - r)) - 1)) << l) & ((1 << W) - 1)`.
+/// 3. Zero-test of shifted mask: `((x << k) & mask) == 0` / `!= 0` -> `(x & (mask >> k)) == 0` / `!= 0`
+///    so unrolled `fm = fm << 1; if (fm & 0x80) != 0` folds to `(fm_in & (0x80 >> k)) != 0` -> `bit (7-k), r`.
 fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
     let mut const_ints: HashMap<ValueId, (IntType, u64)> = HashMap::new();
     let mut binops: HashMap<ValueId, (IrBinOp, IntType, ValueId, ValueId)> = HashMap::new();
@@ -426,11 +431,97 @@ fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
         return false;
     }
 
+    // Helper: trace chained unsigned constant shifts of the same direction (`Shl` or `Shr`)
+    // back to `(root_x, total_shift)`.
+    let trace_const_shift = |mut v: ValueId, dir: IrBinOp, it: IntType| -> Option<(ValueId, u32)> {
+        let mut total: u32 = 0;
+        let mut steps = 0usize;
+        while steps < 64
+            && let Some(&(op, b_it, lhs, rhs)) = binops.get(&v)
+            && op == dir
+            && b_it == it
+            && let Some(&(_, k)) = const_ints.get(&rhs)
+        {
+            total = total.saturating_add(k.min(64) as u32);
+            v = lhs;
+            steps += 1;
+        }
+        (steps > 0).then_some((v, total))
+    };
+
     let mut changed = false;
     let mut next_val = func.next_val;
     for bb in &mut func.blocks {
         let mut new_insts = Vec::with_capacity(bb.insts.len());
         for inst in bb.insts.drain(..) {
+            // #878: `((x << k) & mask) == 0` / `!= 0` -> `(x & (mask >> k)) == 0` / `!= 0`.
+            if let IrInst::BinOp {
+                dst,
+                op: cmp_op @ (IrBinOp::Eq | IrBinOp::Ne),
+                mode,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                site_id,
+            } = &inst
+                && !it.is_signed()
+            {
+                let (and_v, zero_v) = if const_ints.get(rhs).is_some_and(|&(_, z)| z == 0) {
+                    (Some(*lhs), *rhs)
+                } else if const_ints.get(lhs).is_some_and(|&(_, z)| z == 0) {
+                    (Some(*rhs), *lhs)
+                } else {
+                    (None, 0)
+                };
+                if let Some(and_v) = and_v
+                    && let Some(&(IrBinOp::BitAnd, and_it, a_lhs, a_rhs)) = binops.get(&and_v)
+                    && and_it == *it
+                {
+                    let shl_and_mask = if let Some(&(_, m)) = const_ints.get(&a_rhs) {
+                        Some((a_lhs, m))
+                    } else {
+                        const_ints.get(&a_lhs).map(|&(_, m)| (a_rhs, m))
+                    };
+                    let bits = u32::from(it.byte_size()) * 8;
+                    if let Some((shl_val, mask)) = shl_and_mask
+                        && let Some((root_x, total_k)) =
+                            trace_const_shift(shl_val, IrBinOp::Shl, *it)
+                        && total_k > 0
+                        && total_k < bits
+                    {
+                        let eff_mask = mask >> total_k;
+                        let ir_ty = IrType::Int(*it);
+                        let mask_v = next_val;
+                        let masked_v = next_val + 1;
+                        next_val += 2;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: mask_v,
+                            ty: ir_ty.clone(),
+                            val: eff_mask as i64,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: masked_v,
+                            op: IrBinOp::BitAnd,
+                            mode: *mode,
+                            ty: ir_ty.clone(),
+                            lhs: root_x,
+                            rhs: mask_v,
+                            site_id: *site_id,
+                        });
+                        new_insts.push(IrInst::BinOp {
+                            dst: *dst,
+                            op: *cmp_op,
+                            mode: *mode,
+                            ty: ir_ty,
+                            lhs: masked_v,
+                            rhs: zero_v,
+                            site_id: *site_id,
+                        });
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             if let IrInst::BinOp {
                 dst,
                 op: IrBinOp::Shl,

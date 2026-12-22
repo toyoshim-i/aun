@@ -1088,3 +1088,82 @@ fn issue875_caps_overlap_rect_keeps_scan_ptr_in_hl() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #875: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue878_unrolled_sp_xor8_uses_ld_a_bc_and_bit_k_r() {
+    let src = r#"
+        static mut VRAM: [u8; 640] = [0u8; 640];
+        static mut PAT: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8];
+
+        #[inline(never)]
+        #[hot]
+        fn sp_xor8_fast(g_in: u16, p_in: u16, fm_in: u8) -> u16 {
+            let mut g: u16 = g_in;
+            let mut p: u16 = p_in;
+            let mut fm: u8 = fm_in;
+            unsafe {
+                #[unroll(100%)]
+                for _k in 0u8..8u8 {
+                    if (fm & 0x80u8) != 0u8 {
+                        mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                        p = p +% 1u16;
+                    }
+                    fm = fm << 1u8;
+                    g = g +% 80u16;
+                }
+            }
+            p
+        }
+
+        pub fn main() -> u8 {
+            VRAM[0] = 0xFFu8;
+            VRAM[160] = 0xF0u8;
+            VRAM[560u16] = 0x0Fu8;
+            // bits 7, 5, 0 set -> rows 0, 2, 7 (3 bytes consumed from PAT)
+            let p_end = sp_xor8_fast(addr_of(VRAM), addr_of(PAT), 0xA1u8);
+            let ok_p = p_end == (addr_of(PAT) +% 3u16);
+            let ok_v = VRAM[0] == (0xFFu8 ^ 0x11u8)
+                && VRAM[80] == 0u8
+                && VRAM[160] == (0xF0u8 ^ 0x22u8)
+                && VRAM[560u16] == (0x0Fu8 ^ 0x33u8);
+            if ok_p && ok_v { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #878");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #878");
+    let fn_asm = out
+        .asm_listing
+        .split("\nsp_xor8_fast:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        (fn_asm.contains("ld a, (bc)\n    xor (hl)\n    ld (hl), a")
+            || fn_asm.contains("ld a, (de)\n    xor (hl)\n    ld (hl), a")),
+        "issue #878: sp_xor8_fast must fold (hl) ^ (bc)/(de) into `ld a, (bc)/(de); xor (hl); ld (hl), a`:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("push hl\n    ld a, (hl)\n    ld h, b"),
+        "issue #878: sp_xor8_fast must not emit push/pop hl around (bc) read:\n{fn_asm}"
+    );
+    let bit_cnt = fn_asm.matches("    bit ").count();
+    let static_masks = [
+        "and 0x40", "and 0x20", "and 0x10", "and 0x08", "and 0x04", "and 0x02", "and 0x01",
+    ]
+    .iter()
+    .filter(|&&m| fn_asm.contains(m))
+    .count();
+    assert!(
+        !fn_asm.contains("add a, a") && (bit_cnt >= 6 || static_masks >= 6),
+        "issue #878: unrolled sp_xor8_fast must fold shifted fm tests to static masks / `bit k, r` with zero `add a, a` shifts:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #878: Z80 VM execution must return 1");
+}

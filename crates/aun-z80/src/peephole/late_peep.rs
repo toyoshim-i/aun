@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::RuleKind;
 use super::buffer::LineBuffer;
-use crate::lir::{AluOp8, ControlFlow, LirInst, LirLine, Op8, Reg8, Reg16};
+use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16};
 
 /// #858 / #860: Late peephole for redundant `ld a, (m1); ld d, a; ld a, src2; cp d` operand swaps
 /// and page-aligned `ld de, (K << 8); add hl, de` high-byte lowering.
@@ -771,6 +771,111 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
                 out.push(line.clone());
             }
             return Some(ldb_idx + 1);
+        }
+    }
+
+    // #878: Fold commutative `(hl) <op> (bc)/(de)` RMW through `push hl; ...; pop hl` into
+    // `ld a, (bc)/(de); <op> (hl); ld (hl), a` (54 T, 10 B -> 21 T, 3 B, -33 T, -7 B):
+    //   push hl
+    //   ld a, (hl)
+    //   ld h, b/d ; ld l, c/e   (either order)
+    //   ld <r>, (hl)
+    //   <xor|or|and|add> <r>
+    //   pop hl
+    //   ld (hl), a
+    if !in_asm
+        && !in_volatile
+        && i + 7 < fn_e
+        && matches!(lines[i].item, LirItem::Inst(LirInst::Push(Reg16::HL)))
+        && matches!(
+            lines[i + 1].item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && matches!(lines[i + 6].item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
+        && matches!(
+            lines[i + 7].item,
+            LirItem::Inst(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+    {
+        let ptr_pair = match (&lines[i + 2].item, &lines[i + 3].item) {
+            (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }),
+            )
+            | (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }),
+            ) => Some(Reg16::BC),
+            (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::D),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::E),
+                }),
+            )
+            | (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::E),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::D),
+                }),
+            ) => Some(Reg16::DE),
+            _ => None,
+        };
+        if let Some(pair) = ptr_pair
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: tmp_r,
+                src: Op8::HlInd,
+            }) = lines[i + 4].item
+            && tmp_r != Reg8::A
+            && let LirItem::Inst(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(alu_r),
+            }) = lines[i + 5].item
+            && alu_r == tmp_r
+            && matches!(op, AluOp8::Xor | AluOp8::Or | AluOp8::And | AluOp8::Add)
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                i + 8,
+                RegSet::r8(tmp_r),
+                FlagSet::NONE,
+            )
+        {
+            out.push(LirLine::from(LirInst::LdAInd16(pair)));
+            out.push(LirLine::from(LirInst::Alu8 {
+                op,
+                src: Op8::HlInd,
+            }));
+            out.push(LirLine::from(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            }));
+            return Some(i + 8);
         }
     }
 
