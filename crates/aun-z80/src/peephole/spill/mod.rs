@@ -2259,6 +2259,19 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
             if !loop_ok || stride_loads.is_empty() {
                 continue;
             }
+            // Skip outer loops containing an inner `djnz` so `continue_hl_across_djnz_loops`
+            // can still see `ld de, <stride>; add hl, de` directly after the inner loop (#690).
+            if ((hdr + 1)..be).any(|idx| {
+                matches!(
+                    &kinds[idx],
+                    RuleKind::Inst {
+                        inst: LirInst::Djnz(_),
+                        ..
+                    }
+                )
+            }) {
+                continue;
+            }
 
             // #870: If `stride_loads[0]` executes unconditionally on every iteration before any
             // loop exit (no branch/jump/ret between `hdr` and `stride_loads[0]`), then every path

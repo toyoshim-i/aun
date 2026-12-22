@@ -724,8 +724,8 @@ fn can_defer_aligned256(
 
 impl<'a> EmitCtx<'a> {
     pub(super) fn emit_memcopy_body(&mut self, len: u16) {
-        let fn_speed = self.func.is_hot || self.program.fn_opt_goal(self.func.id) == OptGoal::Speed;
-        if fn_speed && len <= 16 {
+        let fn_hot = self.func.is_hot;
+        if fn_hot && len <= 16 {
             self.asm
                 .emit_region(crate::lir::LirRegion::AsmBegin)
                 .unwrap();
@@ -735,7 +735,7 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
             }
             self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
-        } else if fn_speed && len > 16 {
+        } else if fn_hot && len > 16 {
             emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
             let lp = self.fresh_label("ldi8");
             self.asm

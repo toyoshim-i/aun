@@ -863,7 +863,7 @@ fn optimize_chunk_inter(
     lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
     lines = loop_bresenham::lower_u8_countdown_break_to_djnz(&lines);
-    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges);
+    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
     lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines);
     lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
@@ -878,7 +878,7 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
     lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
-    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges);
+    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
     lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);

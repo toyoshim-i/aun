@@ -955,6 +955,7 @@ pub(super) fn lower_u8_countdown_break_to_djnz(lines: &[LirLine]) -> LineBuffer 
 pub(super) fn keep_multiblock_djnz_cursor_in_hl(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    match_dec_b_nz: bool,
 ) -> LineBuffer {
     if fn_private_ranges.is_empty() {
         return lines.to_vec().into();
@@ -1007,7 +1008,7 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
                             target,
                         },
                     ..
-                } => {
+                } if match_dec_b_nz => {
                     let prev = (start..be)
                         .rev()
                         .find(|&k| !matches!(&kinds[k], RuleKind::EmptyOrComment));

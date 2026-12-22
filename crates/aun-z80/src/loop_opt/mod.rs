@@ -279,6 +279,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             let has_unroll_hint = f.unroll_hints.get(&copy.body).is_some_and(|&p| p > 0)
                 || f.unroll_hints.get(&copy.guard).is_some_and(|&p| p > 0);
             let want_fast_copy = fn_speed || has_unroll_hint;
+            let want_ldi8 = f.is_hot || has_unroll_hint;
             if !copy.is_volatile
                 && copy.const_count.is_none()
                 && !in_outer_loop
@@ -330,7 +331,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                         val: i64::from(k),
                     });
                     inputs.push(("bc".to_string(), dst, word.clone()));
-                    if want_fast_copy && k > 16 {
+                    if want_ldi8 && k > 16 {
                         let lbl = format!("__aun_ldi8_{}_{}", f.id, copy.body);
                         let rem = k % 8;
                         let mut tmpl = String::new();
@@ -364,7 +365,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     });
                     inputs.push(("c".to_string(), c_val, u8_ty.clone()));
                     inputs.push(("b".to_string(), z_val, u8_ty.clone()));
-                    if want_fast_copy && !in_outer_loop {
+                    if want_ldi8 && !in_outer_loop {
                         // #873: Computed-entry 8x `ldi` Duff's device for runtime `u8` 1D copies.
                         clobbers_iy = true;
                         let lbl = format!("__aun_ldi8_{}_{}", f.id, copy.body);
