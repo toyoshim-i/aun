@@ -343,6 +343,7 @@ impl<'a> EmitCtx<'a> {
                     } else if !self.cur_bb_in_loop
                         && self.entry_a_val != Some(b_val)
                         && !self.val_in_reg.contains_key(&a_val)
+                        && self.lookup_const_addr_load(b_val).is_some()
                         && let b::Arg::Mem(b_imm) = self.fmt_val_mem(b_val)
                     {
                         self.clear_hl_tracking();
@@ -378,6 +379,7 @@ impl<'a> EmitCtx<'a> {
                     } else if !self.cur_bb_in_loop
                         && self.entry_a_val != Some(b_val)
                         && !self.val_in_reg.contains_key(&a_val)
+                        && self.lookup_const_addr_load(b_val).is_some()
                         && let b::Arg::Mem(b_imm) = self.fmt_val_mem(b_val)
                     {
                         self.clear_hl_tracking();

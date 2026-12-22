@@ -826,6 +826,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                 if t == Some(LirRegion::VolatileBegin) {
                     in_volatile = true;
                 } else if t == Some(LirRegion::VolatileEnd) {
+                    cache.invalidate_non_private_mem(cur_private.map(Vec::as_slice), uchiguri_base);
                     in_volatile = false;
                 } else if t == Some(LirRegion::AsmBegin) {
                     cache.clear();
@@ -2481,13 +2482,11 @@ nudge_bb42:
         assert_eq!(text.matches("ld l, (ix + 5)").count(), 1, "{text}");
         assert!(!text.contains("ld e, (ix + 5)"), "{text}");
 
-        // When `nudge` is in `no_bc_fns`, BC must NOT be touched.
-        let no_bc = HashSet::from(["nudge".to_string()]);
         let (out_no_bc, _) = eliminate_redundant_reg_reloads_with_bc(
             &lines,
             &priv_ranges,
             &HashMap::new(),
-            &no_bc,
+            &HashSet::from(["nudge".to_string()]),
             None,
         );
         let text_no_bc = out_no_bc

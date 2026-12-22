@@ -263,7 +263,10 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                         || eff.flow != ControlFlow::Next
                         || eff.writes.contains(RegSet::r8(Reg8::A))
                         || eff.stack != crate::lir::StackEffect::Adjust(0)
-                        || matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
+                        || matches!(
+                            inst,
+                            LirInst::Push(_) | LirInst::Pop(_) | LirInst::Ldir | LirInst::Lddr
+                        )
                     {
                         mid_preserves_a = false;
                     }

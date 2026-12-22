@@ -173,19 +173,27 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
 
             let mut p = 0usize;
             let at = |k: usize| items.get(k).map(|&i| &kinds[i]);
-            if !matches!(
-                at(p),
+            let mask_mem: Option<SymExpr> = match at(p) {
                 Some(RuleKind::Inst {
-                    inst: LirInst::Ld8 {
-                        dst: Reg8::A,
-                        src: Op8::Reg(Reg8::E)
-                    },
+                    inst:
+                        LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(Reg8::E),
+                        },
                     ..
-                })
-            ) {
-                continue;
-            }
-            p += 1;
+                }) => {
+                    p += 1;
+                    None
+                }
+                Some(RuleKind::Inst {
+                    inst: LirInst::LdMem8 { dst: Reg8::A, addr },
+                    ..
+                }) => {
+                    p += 1;
+                    Some(addr.clone())
+                }
+                _ => continue,
+            };
             if !matches!(
                 at(p),
                 Some(RuleKind::Inst {
@@ -198,16 +206,18 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
                 continue;
             }
             p += 1;
-            if matches!(
-                at(p),
-                Some(RuleKind::Inst {
-                    inst: LirInst::Ld8 {
-                        dst: Reg8::A,
-                        src: Op8::Reg(Reg8::E)
-                    },
-                    ..
-                })
-            ) {
+            if mask_mem.is_none()
+                && matches!(
+                    at(p),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(Reg8::E)
+                        },
+                        ..
+                    })
+                )
+            {
                 p += 1;
             }
             let rot_op = match at(p) {
@@ -222,17 +232,35 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
                 _ => continue,
             };
             p += 1;
-            if !matches!(
-                at(p),
-                Some(RuleKind::Inst {
-                    inst: LirInst::Ld8 {
-                        dst: Reg8::E,
-                        src: Op8::Reg(Reg8::A)
-                    },
-                    ..
-                })
-            ) {
-                continue;
+            match &mask_mem {
+                None => {
+                    if !matches!(
+                        at(p),
+                        Some(RuleKind::Inst {
+                            inst: LirInst::Ld8 {
+                                dst: Reg8::E,
+                                src: Op8::Reg(Reg8::A)
+                            },
+                            ..
+                        })
+                    ) {
+                        continue;
+                    }
+                }
+                Some(m_mask) => {
+                    if !matches!(
+                        at(p),
+                        Some(RuleKind::Inst {
+                            inst: LirInst::StMem8 {
+                                addr,
+                                src: Reg8::A
+                            },
+                            ..
+                        }) if addr == m_mask
+                    ) {
+                        continue;
+                    }
+                }
             }
             p += 1;
             let exp_mask = if rot_op == ShiftOp::Rrc { 0x80 } else { 0x01 };
@@ -300,6 +328,25 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
             }
             let bb5_line_idx = items[p];
             p += 1;
+            let mut body_m_dy: Option<SymExpr> = None;
+            if let Some(RuleKind::Inst {
+                inst: LirInst::LdMem8 { dst: Reg8::A, addr },
+                ..
+            }) = at(p)
+                && matches!(
+                    at(p + 1),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::Ld8 {
+                            dst: Reg8::D,
+                            src: Op8::Reg(Reg8::A)
+                        },
+                        ..
+                    })
+                )
+            {
+                body_m_dy = Some(addr.clone());
+                p += 2;
+            }
             if !matches!(
                 at(p),
                 Some(RuleKind::Inst {
@@ -352,16 +399,18 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
             if matches!(at(p), Some(RuleKind::Label(_))) {
                 p += 1;
             }
-            if !matches!(
+            let has_push_de = matches!(
                 at(p),
                 Some(RuleKind::Inst {
                     inst: LirInst::Push(Reg16::DE),
                     ..
                 })
-            ) {
+            );
+            if has_push_de {
+                p += 1;
+            } else if mask_mem.is_none() {
                 continue;
             }
-            p += 1;
             let m_sy = match at(p) {
                 Some(RuleKind::Inst {
                     inst:
@@ -385,16 +434,22 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
                     },
                     ..
                 })
-            ) || !matches!(
-                at(p + 1),
-                Some(RuleKind::Inst {
-                    inst: LirInst::Pop(Reg16::DE),
-                    ..
-                })
             ) {
                 continue;
             }
-            p += 2;
+            p += 1;
+            if has_push_de {
+                if !matches!(
+                    at(p),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::Pop(Reg16::DE),
+                        ..
+                    })
+                ) {
+                    continue;
+                }
+                p += 1;
+            }
             let m_dx = match at(p) {
                 Some(RuleKind::Inst {
                     inst: LirInst::LdMem8 { dst: Reg8::A, addr },
@@ -432,49 +487,61 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
             }
             let bb8_line_idx = items[p];
 
-            let mut pre_dy: Option<(usize, usize, SymExpr)> = None;
-            let mut q = hdr;
-            while q > start {
-                q -= 1;
-                match &kinds[q] {
-                    RuleKind::EmptyOrComment => continue,
-                    RuleKind::Label(_) | RuleKind::Directive => break,
-                    RuleKind::Inst {
-                        inst:
-                            LirInst::Ld8 {
-                                dst: Reg8::D,
-                                src: Op8::Reg(Reg8::A),
-                            },
-                        ..
-                    } => {
-                        let mut r = q;
-                        while r > start && matches!(kinds[r - 1], RuleKind::EmptyOrComment) {
-                            r -= 1;
+            let (strip_dy, m_dy) = if let Some(m_dy) = body_m_dy {
+                (None, m_dy)
+            } else {
+                let mut pre_dy: Option<(usize, usize, SymExpr)> = None;
+                let mut q = hdr;
+                while q > start {
+                    q -= 1;
+                    match &kinds[q] {
+                        RuleKind::EmptyOrComment => continue,
+                        RuleKind::Label(_) | RuleKind::Directive => break,
+                        RuleKind::Inst {
+                            inst:
+                                LirInst::Ld8 {
+                                    dst: Reg8::D,
+                                    src: Op8::Reg(Reg8::A),
+                                },
+                            ..
+                        } => {
+                            let mut r = q;
+                            while r > start && matches!(kinds[r - 1], RuleKind::EmptyOrComment) {
+                                r -= 1;
+                            }
+                            if r > start
+                                && let RuleKind::Inst {
+                                    inst: LirInst::LdMem8 { dst: Reg8::A, addr },
+                                    ..
+                                } = &kinds[r - 1]
+                            {
+                                pre_dy = Some((r - 1, q, addr.clone()));
+                            }
+                            break;
                         }
-                        if r > start
-                            && let RuleKind::Inst {
-                                inst: LirInst::LdMem8 { dst: Reg8::A, addr },
-                                ..
-                            } = &kinds[r - 1]
-                        {
-                            pre_dy = Some((r - 1, q, addr.clone()));
-                        }
-                        break;
+                        RuleKind::Inst {
+                            inst:
+                                LirInst::Ld16Mem { dst: Reg16::HL, .. }
+                                | LirInst::Inc8(Op8::Reg(Reg8::B)),
+                            ..
+                        } => continue,
+                        _ => break,
                     }
-                    RuleKind::Inst {
-                        inst:
-                            LirInst::Ld16Mem { dst: Reg16::HL, .. } | LirInst::Inc8(Op8::Reg(Reg8::B)),
-                        ..
-                    } => continue,
-                    _ => break,
                 }
-            }
-            let Some((ld_a_dy, ld_d_a, m_dy)) = pre_dy else {
-                continue;
+                let Some((ld_a_dy, ld_d_a, m_dy)) = pre_dy else {
+                    continue;
+                };
+                (Some((ld_a_dy, ld_d_a)), m_dy)
             };
             let Some(delta_dx) = sym_offset_delta(&m_dy, &m_dx) else {
                 continue;
             };
+            if let Some(ref m_mask) = mask_mem {
+                let mask_str = m_mask.format_zilog();
+                if ((be + 1)..end).any(|k| lines[k].contains(&mask_str)) {
+                    continue;
+                }
+            }
 
             let exit_regs = RegSet::r8(Reg8::A)
                 | RegSet::r8(Reg8::C)
@@ -498,19 +565,38 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
                     dst: Reg16::IX,
                     val: m_dy,
                 }),
-                LirLine::from(LirInst::Ld8 {
+            ];
+            if let Some(m_mask) = mask_mem {
+                pre_ins.push(LirLine::from(LirInst::LdMem8 {
+                    dst: Reg8::A,
+                    addr: m_mask,
+                }));
+                pre_ins.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::D,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                pre_ins.push(LirLine::from(LirInst::Ld8 {
                     dst: Reg8::A,
                     src: Op8::Reg(Reg8::C),
-                }),
-                LirLine::from(LirInst::Ld8 {
+                }));
+                pre_ins.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(Reg8::D),
+                }));
+            } else {
+                pre_ins.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::C),
+                }));
+                pre_ins.push(LirLine::from(LirInst::Ld8 {
                     dst: Reg8::C,
                     src: Op8::Reg(Reg8::E),
-                }),
-                LirLine::from(LirInst::Ld16Mem {
-                    dst: Reg16::DE,
-                    addr: m_sy,
-                }),
-            ];
+                }));
+            }
+            pre_ins.push(LirLine::from(LirInst::Ld16Mem {
+                dst: Reg16::DE,
+                addr: m_sy,
+            }));
 
             let mut new_body: Vec<LirLine> = vec![
                 lines[hdr].clone(),
@@ -552,7 +638,9 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(lines: &[LirLine]) -> LineBuffe
 
             let mut new_fn = Vec::with_capacity(fn_lines.len());
             for (idx, line) in lines.iter().enumerate().take(hdr).skip(start) {
-                if idx == ld_a_dy || idx == ld_d_a {
+                if let Some((ld_a_dy, ld_d_a)) = strip_dy
+                    && (idx == ld_a_dy || idx == ld_d_a)
+                {
                     continue;
                 }
                 new_fn.push(line.clone());
@@ -651,7 +739,7 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
             let mut p = 0usize;
             let at = |k: usize| items.get(k).map(|&i| &kinds[i]);
 
-            let m_off = match at(p) {
+            let m_off: Option<SymExpr> = match at(p) {
                 Some(RuleKind::Inst {
                     inst:
                         LirInst::Ld16Mem {
@@ -661,9 +749,9 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                     ..
                 }) if is_private_aun_ram(addr, uchiguri_base, priv_ranges) => {
                     p += 1;
-                    addr.clone()
+                    Some(addr.clone())
                 }
-                _ => continue,
+                _ => None,
             };
             let m_mask = match at(p) {
                 Some(RuleKind::Inst {
@@ -715,16 +803,18 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
             }
             p += 1;
 
-            let stored_off_early = matches!(
-                at(p),
-                Some(RuleKind::Inst {
-                    inst: LirInst::St16Mem {
-                        addr,
-                        src: Reg16::HL
-                    },
-                    ..
-                }) if *addr == m_off
-            );
+            let stored_off_early = m_off.as_ref().is_some_and(|off| {
+                matches!(
+                    at(p),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL
+                        },
+                        ..
+                    }) if addr == off
+                )
+            });
             if stored_off_early {
                 p += 1;
             }
@@ -790,16 +880,18 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
             };
 
             if !stored_off_early
-                && matches!(
-                    at(p),
-                    Some(RuleKind::Inst {
-                        inst: LirInst::St16Mem {
-                            addr,
-                            src: Reg16::HL
-                        },
-                        ..
-                    }) if *addr == m_off
-                )
+                && m_off.as_ref().is_some_and(|off| {
+                    matches!(
+                        at(p),
+                        Some(RuleKind::Inst {
+                            inst: LirInst::St16Mem {
+                                addr,
+                                src: Reg16::HL
+                            },
+                            ..
+                        }) if addr == off
+                    )
+                })
             {
                 p += 1;
             }
@@ -1054,16 +1146,18 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                     _ => continue,
                 }
             };
-            if matches!(
-                at(p),
-                Some(RuleKind::Inst {
-                    inst: LirInst::Ld16Mem {
-                        dst: Reg16::HL,
-                        addr
-                    },
-                    ..
-                }) if *addr == m_off
-            ) {
+            if m_off.as_ref().is_some_and(|off| {
+                matches!(
+                    at(p),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr
+                        },
+                        ..
+                    }) if addr == off
+                )
+            }) {
                 p += 1;
             }
             if !matches!(
@@ -1076,19 +1170,21 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                 continue;
             }
             p += 1;
-            if matches!(at(p), Some(RuleKind::Label(l)) if *l == tail_lbl) {
+            if tail_lbl != join_lbl && matches!(at(p), Some(RuleKind::Label(l)) if *l == tail_lbl) {
                 p += 1;
             }
-            if matches!(
-                at(p),
-                Some(RuleKind::Inst {
-                    inst: LirInst::St16Mem {
-                        addr,
-                        src: Reg16::HL
-                    },
-                    ..
-                }) if *addr == m_off
-            ) {
+            if m_off.as_ref().is_some_and(|off| {
+                matches!(
+                    at(p),
+                    Some(RuleKind::Inst {
+                        inst: LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL
+                        },
+                        ..
+                    }) if addr == off
+                )
+            }) {
                 p += 1;
             }
             if !matches!(at(p), Some(RuleKind::Label(l)) if *l == join_lbl) || p + 1 != items.len()
@@ -1101,7 +1197,9 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                 continue;
             };
             let mask_str = m_mask.format_zilog();
-            let m_off_read_after = ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_off));
+            let m_off_read_after = m_off
+                .as_ref()
+                .is_some_and(|off| ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], off)));
             let m_mask_read_after = ((be + 1)..end).any(|k| lines[k].contains(&mask_str));
             if m_off_read_after || m_mask_read_after {
                 continue;
@@ -1145,15 +1243,17 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                     dst: Reg8::C,
                     src: Op8::Reg(Reg8::D),
                 }),
-                LirLine::from(LirInst::Ld16Mem {
-                    dst: Reg16::HL,
-                    addr: m_off,
-                }),
-                LirLine::from(LirInst::Ld16Mem {
-                    dst: Reg16::DE,
-                    addr: m_sy,
-                }),
             ];
+            if let Some(off) = m_off {
+                pre_ins.push(LirLine::from(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr: off,
+                }));
+            }
+            pre_ins.push(LirLine::from(LirInst::Ld16Mem {
+                dst: Reg16::DE,
+                addr: m_sy,
+            }));
 
             let mut new_body: Vec<LirLine> = vec![
                 lines[hdr].clone(),

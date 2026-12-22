@@ -993,6 +993,17 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
                             }
                             continue;
                         }
+                        // Address-of `__aun_ram` (`ld rr, __aun_ram + off`) may be dereferenced
+                        // via `(hl)`/`(de)`/`(bc)` (e.g. `cp (hl)`), so treat scratch bytes as live.
+                        if matches!(
+                            ops[0].to_ascii_lowercase().as_str(),
+                            "hl" | "de" | "bc" | "ix" | "iy"
+                        ) && !ops[1].starts_with('(')
+                            && ops[1].contains("__aun_ram")
+                        {
+                            all_sb_live = true;
+                            continue;
+                        }
                         // Load `ld reg, (addr)`
                         if let Some(addr) = memory_address(&ops[1]) {
                             let is_16 = matches!(

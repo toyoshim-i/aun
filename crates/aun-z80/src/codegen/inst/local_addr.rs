@@ -1777,13 +1777,31 @@ impl<'a> EmitCtx<'a> {
                         let pb = self.possible_bits(eff_index);
                         h_possible_mask &= (pb >> 8) as u8;
                     }
-                    // #858: Page-aligned fixed base (e.g. GVRAM @ 0xC000 with off < 0x4000)
-                    // lowers to `set b, h` (preserving A, DE, BC, F and saving 5+ T-states).
+                    // #858: Page-aligned fixed base lowers to `set b, h` when H's possible 1-bits
+                    // are disjoint from `hi` (preserving A, DE, BC, F and saving 5+ T-states).
+                    // For 2-bit bases (like 0xC000), keep `ld de, imm; add hl, de` when the same
+                    // index is reused across multiple `IndexAddr`s so reg_cache CSEs `base + idx` (#682).
+                    let idx_reused_in_index_addr = hi.count_ones() > 1
+                        && self
+                            .func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .filter(|inst| {
+                                matches!(
+                                    inst,
+                                    aun_ir::IrInst::IndexAddr { index: ix, .. }
+                                        if *ix == eff_index || *ix == *index
+                                )
+                            })
+                            .count()
+                            > 1;
                     if !is_u
                         && (baddr & 0x00FF) == 0
                         && hi != 0
                         && (h_possible_mask & hi) == 0
-                        && hi.count_ones() <= 2
+                        && (hi.count_ones() == 1
+                            || (hi.count_ones() == 2 && !idx_reused_in_index_addr))
                     {
                         for bit in (0u8..8u8).rev() {
                             if (hi & (1u8 << bit)) != 0 {
