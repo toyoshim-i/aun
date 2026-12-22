@@ -69,3 +69,160 @@ fn issue862_1d_ldir_reuses_post_hl_de_and_drops_redundant_zero_guard() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #862: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue863_volatile_loop_prefers_hl_hoists_ix_stride_and_drops_zero_guard() {
+    let src = r#"
+        volatile static mut ALU_CTRL: u8 @ 0xCFFF;
+        volatile static mut GVRAM_ALU: [u8; 4096] @ 0xD000;
+
+        #[inline(never)]
+        fn draw_gauge_bar(base: u16, h: u8, max_w: u8, raw_fill: u8, raw_trail: u8, color: u8) {
+            let mut fill_w: u8 = raw_fill;
+            if fill_w > max_w {
+                fill_w = max_w;
+            }
+            let mut trail_w: u8 = raw_trail;
+            if trail_w > max_w {
+                trail_w = max_w;
+            }
+            if fill_w != 0u8 {
+                let mut row_off: u16 = base;
+                for _y in 0u8..h {
+                    ALU_CTRL = color;
+                    let mut off: u16 = row_off;
+                    for _i in 0u8..fill_w {
+                        GVRAM_ALU[off] = 0xFFu8;
+                        off = off +% 1u16;
+                    }
+                    row_off = row_off +% 80u16;
+                }
+            }
+            if trail_w != 0u8 {
+                let mut row_off2: u16 = base +% (fill_w as u16);
+                for _y2 in 0u8..h {
+                    let mut off2: u16 = row_off2;
+                    for _j in 0u8..trail_w {
+                        GVRAM_ALU[off2] = 0xAAu8;
+                        off2 = off2 +% 1u16;
+                    }
+                    row_off2 = row_off2 +% 80u16;
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn draw_kanji_rows(base: u16, rows: u8) {
+            let mut off: u16 = base;
+            for _r in 0u8..rows {
+                GVRAM_ALU[off] = 0xFFu8;
+                GVRAM_ALU[off +% 1u16] = 0xFFu8;
+                off = off +% 80u16;
+            }
+        }
+
+        #[inline(never)]
+        fn draw_gauge_shared_off(base: u16, fill_w: u8, trail_w: u8) {
+            let mut off: u16 = base;
+            if fill_w != 0u8 {
+                for _i in 0u8..fill_w {
+                    GVRAM_ALU[off] = 0xFFu8;
+                    off = off +% 1u16;
+                }
+            }
+            if trail_w != 0u8 {
+                for _j in 0u8..trail_w {
+                    GVRAM_ALU[off] = 0xAAu8;
+                    off = off +% 1u16;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            draw_gauge_bar(0u16, 2u8, 8u8, 4u8, 2u8, 7u8);
+            draw_kanji_rows(160u16, 3u8);
+            draw_gauge_shared_off(400u16, 3u8, 2u8);
+            let mut ok: u8 = 1u8;
+            if GVRAM_ALU[0] != 0xFFu8 || GVRAM_ALU[3] != 0xFFu8 || GVRAM_ALU[80] != 0xFFu8 {
+                ok = 0u8;
+            }
+            if GVRAM_ALU[4] != 0xAAu8 || GVRAM_ALU[5] != 0xAAu8 || GVRAM_ALU[84] != 0xAAu8 {
+                ok = 0u8;
+            }
+            if GVRAM_ALU[160] != 0xFFu8 || GVRAM_ALU[161] != 0xFFu8 {
+                ok = 0u8;
+            }
+            if GVRAM_ALU[320u16] != 0xFFu8 || GVRAM_ALU[321u16] != 0xFFu8 {
+                ok = 0u8;
+            }
+            if GVRAM_ALU[400u16] != 0xFFu8
+                || GVRAM_ALU[402u16] != 0xFFu8
+                || GVRAM_ALU[403u16] != 0xAAu8
+                || GVRAM_ALU[404u16] != 0xAAu8
+            {
+                ok = 0u8;
+            }
+            ok
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #863");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #863");
+    let gauge_asm = out
+        .asm_listing
+        .split("\ndraw_gauge_bar:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let kanji_asm = out
+        .asm_listing
+        .split("\ndraw_kanji_rows:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let shared_asm = out
+        .asm_listing
+        .split("\ndraw_gauge_shared_off:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !gauge_asm.contains("ld (ix + 0)"),
+        "issue #863: draw_gauge_bar must prefer HL over IX:\n{gauge_asm}"
+    );
+    let after_ctrl = gauge_asm
+        .split("0xCFFF")
+        .nth(1)
+        .unwrap_or("")
+        .split("djnz")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !after_ctrl.contains("or a\n    jr z,"),
+        "issue #863: draw_gauge_bar must drop redundant inner zero-guard:\n{gauge_asm}"
+    );
+    assert!(
+        !shared_asm.contains("ld (ix + 0)"),
+        "issue #863: draw_gauge_shared_off must prefer HL over IX:\n{shared_asm}"
+    );
+    // Check kanji_asm has `ld de, 0x0050` hoisted before the loop label (not inside the loop).
+    let kanji_loop_part = kanji_asm.split("add ix, de").next().unwrap_or("");
+    let last_label_pos = kanji_loop_part.rfind(":\n").unwrap_or(0);
+    let inside_loop = &kanji_loop_part[last_label_pos..];
+    assert!(
+        !inside_loop.contains("ld de, 0x0050") && !inside_loop.contains("ld de, 80"),
+        "issue #863: draw_kanji_rows must hoist constant IX stride out of loop:\n{kanji_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #863: Z80 VM execution must return 1");
+}

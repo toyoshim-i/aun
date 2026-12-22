@@ -12,7 +12,7 @@ use crate::lir::{
     RegSet, SymExpr,
 };
 
-fn is_non_volatile_barrier(line: &LirLine) -> bool {
+pub(super) fn is_non_volatile_barrier(line: &LirLine) -> bool {
     line.is_barrier()
         && !matches!(
             line.annotations.region,
@@ -833,7 +833,7 @@ fn bias_sym_expr(expr: &SymExpr, disp: i8) -> Option<SymExpr> {
 /// - an `IX` pointer step (`add ix, bc|de|sp|ix`, `inc ix`, `dec ix`) rewritten to `HL` (`None`).
 ///
 /// Returns `None` if `inst` touches `IX` in any other unsupported way.
-fn rewrite_ix_loop_inst(inst: &LirInst) -> Option<(LirInst, Option<i8>)> {
+pub(super) fn rewrite_ix_loop_inst(inst: &LirInst) -> Option<(LirInst, Option<i8>)> {
     match inst {
         LirInst::Ld8 {
             dst,
@@ -1304,6 +1304,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             // with no intervening `IX` or `HL` touch.
             enum PreInit {
                 Imm(usize, SymExpr),
+                Mem(usize, SymExpr),
                 PushHlPopIx(usize, usize),
                 PushDePopIx(usize, usize),
                 DualHlDeToIxIy {
@@ -1343,7 +1344,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
             let mut p = hdr;
             while p > start {
                 p -= 1;
-                if lines[p].is_barrier()
+                if is_non_volatile_barrier(&lines[p])
                     || lines[p].inline_asm
                     || claimed_ranges.iter().any(|&(a, b)| p >= a && p <= b)
                 {
@@ -1525,6 +1526,16 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             }
                             break;
                         }
+                        if let LirInst::Ld16Mem {
+                            dst: Reg16::IX,
+                            addr,
+                        } = inst
+                        {
+                            if disp == 0 && !replace_line.contains_key(&p) {
+                                pre_init = Some(PreInit::Mem(p, addr.clone()));
+                            }
+                            break;
+                        }
                         if eff.reads.intersects(ix_mask) || eff.writes.intersects(ix_mask) {
                             break;
                         }
@@ -1542,6 +1553,15 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                         Some(LirLine::from(LirInst::Ld16Imm {
                             dst: Reg16::HL,
                             val: biased_expr,
+                        })),
+                    );
+                }
+                Some(PreInit::Mem(init_idx, addr)) => {
+                    replace_line.insert(
+                        init_idx,
+                        Some(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr,
                         })),
                     );
                 }
@@ -1765,7 +1785,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
         }
     }
 
-    out
+    super::loop_djnz::demote_whole_fn_disp0_ix_to_hl(&out)
 }
 
 /// Removes a balanced `push ix`/`pop ix` or `push iy`/`pop iy` (at function entry / before
@@ -1969,7 +1989,7 @@ fn drop_noop_entry_de_spill(fn_lines: &mut Vec<LirLine>) {
     }
 }
 
-fn strip_unused_index_save_restore(
+pub(super) fn strip_unused_index_save_restore(
     fn_lines: &mut Vec<LirLine>,
     reg: Reg16,
     callee_preserves_reg: &impl Fn(&str, Reg16) -> bool,

@@ -2181,7 +2181,13 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
             let mut add_idx_sites: HashSet<usize> = HashSet::new();
             let mut loop_ok = true;
             for i in (hdr + 1)..=be {
-                if lines[i].is_barrier() {
+                let is_vol_region = matches!(
+                    lines[i].item,
+                    LirItem::Region(
+                        crate::lir::LirRegion::VolatileBegin | crate::lir::LirRegion::VolatileEnd
+                    )
+                );
+                if lines[i].is_barrier() && !is_vol_region {
                     loop_ok = false;
                     break;
                 }
@@ -2303,7 +2309,14 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
                     if !visited.insert(cur) {
                         break;
                     }
-                    if visited.len() > 256 || lines[cur].is_barrier() {
+                    let is_vol_region = matches!(
+                        lines[cur].item,
+                        LirItem::Region(
+                            crate::lir::LirRegion::VolatileBegin
+                                | crate::lir::LirRegion::VolatileEnd
+                        )
+                    );
+                    if visited.len() > 256 || (lines[cur].is_barrier() && !is_vol_region) {
                         exit_ok = false;
                         break;
                     }

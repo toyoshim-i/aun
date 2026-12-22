@@ -407,15 +407,16 @@ pub fn is_slot_proven_nonzero_at(
     target_bb: BlockId,
     slot: SlotId,
 ) -> bool {
+    let escaped = func.escaped_locals();
+    let slot_escaped = escaped.get(slot as usize).copied().unwrap_or(true);
     let equiv_slots = collect_nonzero_equivalent_slots(func, slot);
-    if equiv_slots.is_empty() {
+    if equiv_slots.is_empty() && slot_escaped {
         return false;
     }
     let equiv_set: HashSet<SlotId> = equiv_slots.into_iter().collect();
     // #817: Also collect SSA values stored into single-store non-escaped slots in `equiv_set`
     // (e.g. `v_w = LoadPtr(&op.w); StoreLocal(w, v_w); if v_w == 0 { return; }`), so a
     // dominating check on `v_w` proves `LoadLocal(w)` non-zero downstream.
-    let escaped = func.escaped_locals();
     let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
     let mut single_store_val: HashMap<SlotId, ValueId> = HashMap::new();
     for bb in &func.blocks {
@@ -473,6 +474,38 @@ pub fn is_slot_proven_nonzero_at(
                         && cfg.preds(nonzero_edge) == [dom]
                     {
                         return true;
+                    }
+                } else if !slot_escaped
+                    && let Some((tested_slot, true_means_nonzero)) =
+                        match_zero_cmp_in_bb(func, dom_bb, cond)
+                    && tested_slot == slot
+                {
+                    // #863: Multi-write non-escaped local (e.g. clamped `fill_w`) checked `!= 0`
+                    // at `dom_bb`: valid whenever `slot` is never written after the compare in
+                    // `dom_bb` or anywhere in the region dominated by `nonzero_edge`.
+                    let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
+                    let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
+                    if nonzero_edge != zero_edge
+                        && cfg.dominates(nonzero_edge, target_bb)
+                        && cfg.preds(nonzero_edge) == [dom]
+                    {
+                        let cmp_pos = dom_bb
+                            .insts
+                            .iter()
+                            .rposition(|i| i.dst() == Some(cond))
+                            .unwrap_or(0);
+                        let written_after_cmp = dom_bb.insts[cmp_pos + 1..]
+                            .iter()
+                            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot));
+                        let written_in_dom_region = func.blocks.iter().any(|b| {
+                            cfg.dominates(nonzero_edge, b.id)
+                                && b.insts.iter().any(|i| {
+                                    matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot)
+                                })
+                        });
+                        if !written_after_cmp && !written_in_dom_region {
+                            return true;
+                        }
                     }
                 }
             }

@@ -833,8 +833,8 @@ fn optimize_chunk_intra(
     }
     if !fn_private_ranges.is_empty() {
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
-        lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
+    lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::coalesce_indexed_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
@@ -1010,33 +1010,15 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
             return true;
         }
     }
+    const INTRA_SUBSTRS: &[&str] = &[
+        "_bb", "_tail", "_sat_", "_cmp_", "_cmp32_", "_mul8_", "_mul16_", "_m16x8_", "_memset_",
+        "_div_", "_udiv_", "_sdiv_", "_lp_", "_sk_", "_dn_", "_sh_", "_sh16_", "_sh32_", "_shl_",
+        "_shr_", "_palloc_", "_pfree_", "_pget_", "_tr_", "_idx_", "_assert_", "_cast_", "_fxint_",
+    ];
     lbl.starts_with("__scan_cold_save_")
         || lbl.starts_with("__scan_reenter_")
         || lbl.starts_with("__aun_asm_")
-        || lbl.contains("_bb")
-        || lbl.contains("_tail")
-        || lbl.contains("_sat_")
-        || lbl.contains("_cmp_")
-        || lbl.contains("_cmp32_")
-        || lbl.contains("_mul8_")
-        || lbl.contains("_mul16_")
-        || lbl.contains("_m16x8_")
-        || lbl.contains("_memset_")
-        || lbl.contains("_div_")
-        || lbl.contains("_udiv_")
-        || lbl.contains("_sdiv_")
-        || lbl.contains("_lp_")
-        || lbl.contains("_sk_")
-        || lbl.contains("_dn_")
-        || lbl.contains("_sh")
-        || lbl.contains("_palloc_")
-        || lbl.contains("_pfree_")
-        || lbl.contains("_pget_")
-        || lbl.contains("_tr_")
-        || lbl.contains("_idx_")
-        || lbl.contains("_assert_")
-        || lbl.contains("_cast_")
-        || lbl.contains("_fxint_")
+        || INTRA_SUBSTRS.iter().any(|p| lbl.contains(p))
 }
 
 pub(super) type FnSpan<'a> = (usize, usize, Option<&'a [(u16, u16)]>);
