@@ -299,13 +299,15 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
     ) {
         return false;
     }
-    let de_mask = RegSet::r16(Reg16::DE);
     let hl_mask = RegSet::r16(Reg16::HL);
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut work: Vec<usize> = vec![from_idx];
-    while let Some(mut cur) = work.pop() {
+    let mut visited: HashSet<(usize, u16)> = HashSet::new();
+    let mut work: Vec<(usize, RegSet)> = vec![(from_idx, RegSet::r16(Reg16::DE))];
+    while let Some((mut cur, mut rem)) = work.pop() {
         while cur < end {
-            if !visited.insert(cur) {
+            if rem == RegSet::NONE {
+                break;
+            }
+            if !visited.insert((cur, rem.bits())) {
                 break;
             }
             if visited.len() > 256 {
@@ -335,31 +337,39 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
                             eff.flow,
                             ControlFlow::Unknown | ControlFlow::Indirect { .. }
                         )
-                        || eff.reads.intersects(de_mask)
+                        || eff.reads.intersects(rem)
                     {
                         return false;
                     }
-                    if eff.writes.contains(de_mask) {
+                    rem = rem.without(eff.writes);
+                    if rem == RegSet::NONE {
                         break;
                     }
                     match inst {
                         LirInst::Ret(None) => {
-                            if lines[cur]
-                                .annotations
-                                .live
-                                .as_ref()
-                                .is_none_or(|l| l.iter().any(|r| matches!(r, Reg8::D | Reg8::E)))
-                            {
+                            let live_set = lines[cur].annotations.live.as_ref().map(|l| {
+                                l.iter().fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
+                            });
+                            if live_set.is_none_or(|ls| ls.intersects(rem)) {
                                 return false;
                             }
                             break;
                         }
                         LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
-                            let Some(&tp) = label_pos.get(target.as_str()) else {
-                                return false;
-                            };
-                            work.push(tp);
-                            break;
+                            if let Some(&tp) = label_pos.get(target.as_str()) {
+                                work.push((tp, rem));
+                                break;
+                            }
+                            if target.starts_with("__aun_bank_exit_")
+                                && lines[cur].annotations.uses.as_ref().is_some_and(|u| {
+                                    let us =
+                                        u.iter().fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                    !us.intersects(rem)
+                                })
+                            {
+                                break;
+                            }
+                            return false;
                         }
                         LirInst::Jp {
                             cond: Some(_),
@@ -373,7 +383,7 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
                             let Some(&tp) = label_pos.get(target.as_str()) else {
                                 return false;
                             };
-                            work.push(tp);
+                            work.push((tp, rem));
                             cur += 1;
                         }
                         LirInst::Call { .. } => return false,
@@ -1099,9 +1109,26 @@ gfx_blit_mask_alu_bb22:
     add hl, de
     ld b, h
     ld c, l
-    ret ; @live=b,c
+    jr gfx_blit_mask_alu_bb22
+gfx_blit_mask_alu_bb7:
+    jp __aun_bank_exit_HighWindow_ei_d0 ; @uses=b @live=b
 ";
-        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let mut lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        // Insert the real bb22 loop header that branches to bb7 (leaving D live into bb7).
+        let hdr_lines: Vec<LirLine> = "\
+    ld h, b
+    ld l, c
+    ld e, (hl)
+    ld a, e
+    and 0x0F
+    ld (__aun_ram + 45), a
+    jp z, gfx_blit_mask_alu_bb7
+    ld d, 0x00
+"
+        .lines()
+        .map(LirLine::from)
+        .collect();
+        lines.splice(2..2, hdr_lines);
         let out = reuse_post_ldir_ptrs(&lines);
         let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
         assert!(

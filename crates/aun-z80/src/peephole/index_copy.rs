@@ -618,7 +618,8 @@ fn is_dead_at_impl(
                                 work.push((tp, rem_regs, rem_flags));
                                 break;
                             }
-                            if rem_flags == FlagSet::NONE
+                            if (rem_flags == FlagSet::NONE
+                                || ops[0].starts_with("__aun_bank_exit_"))
                                 && let Some(uses) = &lines[cur].annotations.uses
                             {
                                 let use_set = uses

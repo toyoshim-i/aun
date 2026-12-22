@@ -1576,6 +1576,9 @@ pub(super) fn annot_regs(line: &LirLine, key: &str) -> Option<String> {
 pub(super) fn tail_jump(target: &Operand, call: &LirLine, ret: &LirLine) -> LirLine {
     let (uses, live) = match (&call.annotations.uses, &ret.annotations.live) {
         (Some(u), Some(l)) => (Some(u.clone()), Some(l.clone())),
+        (None, Some(l)) if target.as_str().starts_with("__aun_bank_exit_") => {
+            (Some(l.clone()), Some(l.clone()))
+        }
         _ => (None, None),
     };
     LirLine::annotated_instruction(
