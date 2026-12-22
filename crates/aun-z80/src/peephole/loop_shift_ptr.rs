@@ -519,184 +519,365 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
-                            || eff.flow != ControlFlow::Next
-                            || eff.reads.intersects(hl_de_ix)
-                            || eff.writes.intersects(hl_de_ix)
-                        {
+                        if eff.unknown || eff.flow != ControlFlow::Next {
                             scan_ok = false;
+                            break;
+                        }
+                        if eff.reads.intersects(hl_de_ix) || eff.writes.intersects(hl_de_ix) {
+                            // May be an unconditional single-block RMW loop (#872) starting at `idx`.
                             break;
                         }
                     }
                 }
             }
-            let (Some(br_idx), Some(merge_lbl)) = (br_idx, merge_target) else {
-                continue;
-            };
             if !scan_ok {
                 continue;
             }
-            let Some(&merge_idx) = label_pos.get(merge_lbl.as_str()) else {
-                continue;
-            };
-            if merge_idx <= br_idx || merge_idx >= latch_start_abs {
-                continue;
-            }
 
-            let body_insts: Vec<usize> = ((br_idx + 1)..merge_idx)
-                .filter(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
-                .collect();
-            if body_insts.len() != 7
-                || ((br_idx + 1)..merge_idx).any(|k| {
-                    matches!(kinds[k], RuleKind::Label(_) | RuleKind::Directive)
-                        || is_non_volatile_barrier(&lines[k])
-                })
-            {
-                continue;
-            }
-            let RuleKind::Inst {
-                inst:
-                    LirInst::Ld16Mem {
-                        dst: Reg16::HL,
-                        addr: m_p,
-                    },
-                ..
-            } = &kinds[body_insts[0]]
-            else {
-                continue;
-            };
-            if !is_private_aun_ram(m_p) {
-                continue;
-            }
-            let RuleKind::Inst {
-                inst:
-                    LirInst::Ld8 {
-                        dst: tmp_r,
-                        src: Op8::HlInd,
-                    },
-                ..
-            } = &kinds[body_insts[1]]
-            else {
-                continue;
-            };
-            if !matches!(tmp_r, Reg8::D | Reg8::E) {
-                continue;
-            }
-            if !matches!(
-                &kinds[body_insts[2]],
-                RuleKind::Inst {
-                    inst: LirInst::Ld8 {
-                        dst: Reg8::A,
-                        src: Op8::Indexed(IndexReg::IX, 0),
-                    },
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let RuleKind::Inst {
-                inst:
-                    LirInst::Alu8 {
-                        op: alu_op,
-                        src: Op8::Reg(op_r),
-                    },
-                ..
-            } = &kinds[body_insts[3]]
-            else {
-                continue;
-            };
-            if op_r != tmp_r
-                || !matches!(
-                    alu_op,
-                    AluOp8::Xor | AluOp8::Or | AluOp8::And | AluOp8::Add | AluOp8::Sub
-                )
-            {
-                continue;
-            }
-            if !matches!(
-                &kinds[body_insts[4]],
-                RuleKind::Inst {
-                    inst: LirInst::LdInd8 {
-                        reg: IndexReg::IX,
-                        disp: 0,
-                        src: Op8::Reg(Reg8::A),
-                    },
-                    ..
-                }
-            ) || !matches!(
-                &kinds[body_insts[5]],
-                RuleKind::Inst {
-                    inst: LirInst::Inc16(Reg16::HL),
-                    ..
-                }
-            ) || !matches!(
-                &kinds[body_insts[6]],
-                RuleKind::Inst {
-                    inst: LirInst::St16Mem {
-                        addr,
-                        src: Reg16::HL,
-                    },
-                    ..
-                } if addr == m_p
-            ) {
-                continue;
-            }
+            let (rmw_span, merge_span, m_p, alu_op, stride_k) =
+                if let (Some(br_idx), Some(merge_lbl)) = (br_idx, merge_target) {
+                    let Some(&merge_idx) = label_pos.get(merge_lbl.as_str()) else {
+                        continue;
+                    };
+                    if merge_idx <= br_idx || merge_idx >= latch_start_abs {
+                        continue;
+                    }
+                    let body_insts: Vec<usize> = ((br_idx + 1)..merge_idx)
+                        .filter(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
+                        .collect();
+                    if body_insts.len() != 7
+                        || ((br_idx + 1)..merge_idx).any(|k| {
+                            matches!(kinds[k], RuleKind::Label(_) | RuleKind::Directive)
+                                || is_non_volatile_barrier(&lines[k])
+                        })
+                    {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld16Mem {
+                                dst: Reg16::HL,
+                                addr: m_p,
+                            },
+                        ..
+                    } = &kinds[body_insts[0]]
+                    else {
+                        continue;
+                    };
+                    if !is_private_aun_ram(m_p) {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld8 {
+                                dst: tmp_r,
+                                src: Op8::HlInd,
+                            },
+                        ..
+                    } = &kinds[body_insts[1]]
+                    else {
+                        continue;
+                    };
+                    if !matches!(tmp_r, Reg8::D | Reg8::E) {
+                        continue;
+                    }
+                    if !matches!(
+                        &kinds[body_insts[2]],
+                        RuleKind::Inst {
+                            inst: LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Indexed(IndexReg::IX, 0),
+                            },
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Alu8 {
+                                op: alu_op,
+                                src: Op8::Reg(op_r),
+                            },
+                        ..
+                    } = &kinds[body_insts[3]]
+                    else {
+                        continue;
+                    };
+                    if op_r != tmp_r
+                        || !matches!(
+                            alu_op,
+                            AluOp8::Xor | AluOp8::Or | AluOp8::And | AluOp8::Add | AluOp8::Sub
+                        )
+                    {
+                        continue;
+                    }
+                    if !matches!(
+                        &kinds[body_insts[4]],
+                        RuleKind::Inst {
+                            inst: LirInst::LdInd8 {
+                                reg: IndexReg::IX,
+                                disp: 0,
+                                src: Op8::Reg(Reg8::A),
+                            },
+                            ..
+                        }
+                    ) || !matches!(
+                        &kinds[body_insts[5]],
+                        RuleKind::Inst {
+                            inst: LirInst::Inc16(Reg16::HL),
+                            ..
+                        }
+                    ) || !matches!(
+                        &kinds[body_insts[6]],
+                        RuleKind::Inst {
+                            inst: LirInst::St16Mem {
+                                addr,
+                                src: Reg16::HL,
+                            },
+                            ..
+                        } if addr == m_p
+                    ) {
+                        continue;
+                    }
 
-            let merge_insts: Vec<usize> = ((merge_idx + 1)..latch_start_abs)
-                .filter(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
-                .collect();
-            if merge_insts.len() < 2
-                || ((merge_idx + 1)..latch_start_abs).any(|k| {
-                    matches!(kinds[k], RuleKind::Label(_) | RuleKind::Directive)
-                        || is_non_volatile_barrier(&lines[k])
-                })
-            {
-                continue;
-            }
-            let RuleKind::Inst {
-                inst:
-                    LirInst::Ld16Imm {
-                        dst: Reg16::DE,
-                        val: SymExpr::Addr(stride_k),
-                    },
-                ..
-            } = &kinds[merge_insts[0]]
-            else {
-                continue;
-            };
-            if !matches!(
-                &kinds[merge_insts[1]],
-                RuleKind::Inst {
-                    inst: LirInst::Add16 {
-                        dst: Reg16::IX,
-                        src: Reg16::DE,
-                    },
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let tail_ok = merge_insts[2..].iter().all(|&k| {
-                let RuleKind::Inst { inst, .. } = &kinds[k] else {
-                    return false;
+                    let merge_insts: Vec<usize> = ((merge_idx + 1)..latch_start_abs)
+                        .filter(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
+                        .collect();
+                    if merge_insts.len() < 2
+                        || ((merge_idx + 1)..latch_start_abs).any(|k| {
+                            matches!(kinds[k], RuleKind::Label(_) | RuleKind::Directive)
+                                || is_non_volatile_barrier(&lines[k])
+                        })
+                    {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld16Imm {
+                                dst: Reg16::DE,
+                                val: SymExpr::Addr(stride_k),
+                            },
+                        ..
+                    } = &kinds[merge_insts[0]]
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        &kinds[merge_insts[1]],
+                        RuleKind::Inst {
+                            inst: LirInst::Add16 {
+                                dst: Reg16::IX,
+                                src: Reg16::DE,
+                            },
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    let tail_ok = merge_insts[2..].iter().all(|&k| {
+                        let RuleKind::Inst { inst, .. } = &kinds[k] else {
+                            return false;
+                        };
+                        let eff = inst.effects();
+                        !eff.unknown
+                            && eff.flow == ControlFlow::Next
+                            && !eff.reads.intersects(hl_de_ix)
+                            && !eff.writes.intersects(hl_de_ix)
+                    });
+                    if !tail_ok {
+                        continue;
+                    }
+                    (
+                        (body_insts[0], *body_insts.last().unwrap()),
+                        Some((merge_insts[0], merge_insts[1])),
+                        m_p,
+                        *alu_op,
+                        *stride_k,
+                    )
+                } else {
+                    // #872: Unconditional single-block 2-pointer strided RMW loop:
+                    //   ld hl, (m_p); ld d/e, (hl); ld a, (ix+0); <op> d/e; ld (ix+0), a;
+                    //   (ld de, K; add ix, de; inc hl; ld (m_p), hl)
+                    //   OR (inc hl; ld (m_p), hl; ld de, K; add ix, de)
+                    if ((hdr_abs + 1)..latch_start_abs).any(|k| {
+                        matches!(kinds[k], RuleKind::Label(_) | RuleKind::Directive)
+                            || is_non_volatile_barrier(&lines[k])
+                    }) {
+                        continue;
+                    }
+                    let all_insts: Vec<usize> = ((hdr_abs + 1)..latch_start_abs)
+                        .filter(|&k| matches!(kinds[k], RuleKind::Inst { .. }))
+                        .collect();
+                    if all_insts.len() < 9 {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld16Mem {
+                                dst: Reg16::HL,
+                                addr: m_p,
+                            },
+                        ..
+                    } = &kinds[all_insts[0]]
+                    else {
+                        continue;
+                    };
+                    if !is_private_aun_ram(m_p) {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld8 {
+                                dst: tmp_r,
+                                src: Op8::HlInd,
+                            },
+                        ..
+                    } = &kinds[all_insts[1]]
+                    else {
+                        continue;
+                    };
+                    if !matches!(tmp_r, Reg8::D | Reg8::E) {
+                        continue;
+                    }
+                    if !matches!(
+                        &kinds[all_insts[2]],
+                        RuleKind::Inst {
+                            inst: LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Indexed(IndexReg::IX, 0),
+                            },
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    let RuleKind::Inst {
+                        inst:
+                            LirInst::Alu8 {
+                                op: alu_op,
+                                src: Op8::Reg(op_r),
+                            },
+                        ..
+                    } = &kinds[all_insts[3]]
+                    else {
+                        continue;
+                    };
+                    if op_r != tmp_r
+                        || !matches!(
+                            alu_op,
+                            AluOp8::Xor | AluOp8::Or | AluOp8::And | AluOp8::Add | AluOp8::Sub
+                        )
+                    {
+                        continue;
+                    }
+                    if !matches!(
+                        &kinds[all_insts[4]],
+                        RuleKind::Inst {
+                            inst: LirInst::LdInd8 {
+                                reg: IndexReg::IX,
+                                disp: 0,
+                                src: Op8::Reg(Reg8::A),
+                            },
+                            ..
+                        }
+                    ) {
+                        continue;
+                    }
+                    let is_stride = |k0: usize, k1: usize| -> Option<u16> {
+                        if let RuleKind::Inst {
+                            inst:
+                                LirInst::Ld16Imm {
+                                    dst: Reg16::DE,
+                                    val: SymExpr::Addr(k),
+                                },
+                            ..
+                        } = &kinds[k0]
+                            && matches!(
+                                &kinds[k1],
+                                RuleKind::Inst {
+                                    inst: LirInst::Add16 {
+                                        dst: Reg16::IX,
+                                        src: Reg16::DE,
+                                    },
+                                    ..
+                                }
+                            )
+                        {
+                            Some(*k)
+                        } else {
+                            None
+                        }
+                    };
+                    let is_inc_store = |k0: usize, k1: usize| -> bool {
+                        matches!(
+                            &kinds[k0],
+                            RuleKind::Inst {
+                                inst: LirInst::Inc16(Reg16::HL),
+                                ..
+                            }
+                        ) && matches!(
+                            &kinds[k1],
+                            RuleKind::Inst {
+                                inst: LirInst::St16Mem {
+                                    addr,
+                                    src: Reg16::HL,
+                                },
+                                ..
+                            } if addr == m_p
+                        )
+                    };
+                    let stride_k = if let Some(k) = is_stride(all_insts[5], all_insts[6])
+                        && is_inc_store(all_insts[7], all_insts[8])
+                    {
+                        k
+                    } else if is_inc_store(all_insts[5], all_insts[6])
+                        && let Some(k) = is_stride(all_insts[7], all_insts[8])
+                    {
+                        k
+                    } else {
+                        continue;
+                    };
+                    let tail_ok = all_insts[9..].iter().all(|&k| {
+                        let RuleKind::Inst { inst, .. } = &kinds[k] else {
+                            return false;
+                        };
+                        let eff = inst.effects();
+                        !eff.unknown
+                            && eff.flow == ControlFlow::Next
+                            && !eff.reads.intersects(hl_de_ix)
+                            && !eff.writes.intersects(hl_de_ix)
+                    });
+                    if !tail_ok {
+                        continue;
+                    }
+                    ((all_insts[0], all_insts[8]), None, m_p, *alu_op, stride_k)
                 };
-                let eff = inst.effects();
-                !eff.unknown
-                    && eff.flow == ControlFlow::Next
-                    && !eff.reads.intersects(hl_de_ix)
-                    && !eff.writes.intersects(hl_de_ix)
-            });
-            if !tail_ok {
-                continue;
-            }
 
+            let post_hl_live = !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be_abs + 1,
+                RegSet::r16(Reg16::HL),
+                FlagSet::NONE,
+            );
+            // For conditional RMW loops, `HL` must be dead at loop exit; for unconditional
+            // single-block loops (#872), `HL` always held the final `p` value on exit, so if
+            // `HL` is live on exit we restore it from `IX` via `push ix; pop hl`.
+            let exit_dead_mask = if merge_span.is_some() {
+                hl_de_ix | RegSet::r8(Reg8::A)
+            } else {
+                RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::IX) | RegSet::r8(Reg8::A)
+            };
             if !is_dead_at(
                 lines,
                 &kinds,
                 end,
                 &label_pos,
                 be_abs + 1,
-                hl_de_ix | RegSet::r8(Reg8::A),
+                exit_dead_mask,
                 FlagSet::ALL,
             ) {
                 continue;
@@ -821,10 +1002,10 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
             }
             pre_insert.push(LirLine::from(LirInst::Ld16Imm {
                 dst: Reg16::DE,
-                val: SymExpr::Addr(*stride_k),
+                val: SymExpr::Addr(stride_k),
             }));
 
-            let new_rmw: Vec<LirLine> = if *alu_op == AluOp8::Sub {
+            let new_rmw: Vec<LirLine> = if alu_op == AluOp8::Sub {
                 vec![
                     LirLine::from(LirInst::Ld8 {
                         dst: Reg8::A,
@@ -847,7 +1028,7 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                     }),
                     LirLine::from(LirInst::Inc16(Reg16::IX)),
                     LirLine::from(LirInst::Alu8 {
-                        op: *alu_op,
+                        op: alu_op,
                         src: Op8::HlInd,
                     }),
                     LirLine::from(LirInst::StHlInd8 {
@@ -867,6 +1048,9 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                 del_abs.insert(pl);
                 post_insert.push(LirLine::from(LirInst::Push(Reg16::IX)));
                 post_insert.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+            } else if post_hl_live && merge_span.is_none() {
+                post_insert.push(LirLine::from(LirInst::Push(Reg16::IX)));
+                post_insert.push(LirLine::from(LirInst::Pop(Reg16::HL)));
             }
 
             let mut new_fn = Vec::with_capacity(fn_lines.len());
@@ -878,17 +1062,25 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
                     idx += 1;
                     continue;
                 }
-                if idx == body_insts[0] {
+                if idx == rmw_span.0 {
                     new_fn.extend(new_rmw.iter().cloned());
-                    idx = *body_insts.last().unwrap() + 1;
+                    if merge_span.is_none() {
+                        new_fn.push(LirLine::from(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE,
+                        }));
+                    }
+                    idx = rmw_span.1 + 1;
                     continue;
                 }
-                if idx == merge_insts[0] {
+                if let Some((ms0, ms1)) = merge_span
+                    && idx == ms0
+                {
                     new_fn.push(LirLine::from(LirInst::Add16 {
                         dst: Reg16::HL,
                         src: Reg16::DE,
                     }));
-                    idx = merge_insts[1] + 1;
+                    idx = ms1 + 1;
                     continue;
                 }
                 if idx == be_abs {

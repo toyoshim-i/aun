@@ -619,3 +619,66 @@ fn issue870_gauge_bar_disjoint_hl_ix_and_kanji_stride_djnz() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #870: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue872_strided_xor8_loop_promotes_hl_ix_and_hoists_stride() {
+    let src = r#"
+        static mut VRAM_BUF: [u8; 640];
+        const MASK: [u8; 8] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8];
+
+        #[inline(never)]
+        fn xor8_all(g_in: u16, p_in: u16) -> u16 {
+            let mut g: u16 = g_in;
+            let mut p: u16 = p_in;
+            unsafe {
+                for _k in 0u8..8u8 {
+                    mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                    p = p +% 1u16;
+                    g = g +% 80u16;
+                }
+            }
+            p
+        }
+
+        pub fn main() -> u8 {
+            VRAM_BUF[0] = 0xF0u8;
+            VRAM_BUF[80] = 0xF0u8;
+            VRAM_BUF[560u16] = 0x0Fu8;
+            let end_p: u16 = xor8_all(&VRAM_BUF[0] as u16, &MASK[0] as u16);
+            if end_p == (&MASK[0] as u16) +% 8u16
+                && VRAM_BUF[0] == 0xF1u8
+                && VRAM_BUF[80] == 0xF2u8
+                && VRAM_BUF[560u16] == 0x8Fu8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #872");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #872");
+    let xor_asm = out
+        .asm_listing
+        .split("\nxor8_all:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        xor_asm.contains("xor (hl)\n    ld (hl), a\n    add hl, de"),
+        "issue #872: xor8_all must promote RMW g to HL, hoist DE=80, and keep p in IX:\n{xor_asm}"
+    );
+    assert!(
+        !xor_asm.contains("ld (__aun_ram"),
+        "issue #872: xor8_all must have zero RAM spills in the loop:\n{xor_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #872: Z80 VM execution must return 1");
+}
