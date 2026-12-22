@@ -4,6 +4,7 @@
 //! loads into `C` (preserved by `push bc / pop bc`) (#689).
 
 use super::buffer::LineBuffer;
+use super::hal_cleanups_ext::{emit_ldir_hoisted_const_adj_preheader, is_ldir_stride_slot_eq_u8_w};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
@@ -1938,7 +1939,7 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                 continue;
             }
 
-            let (src_stride, dst_stride) = if sym1 == m_src && sym2 == m_dst {
+            let (mut src_stride, mut dst_stride) = if sym1 == m_src && sym2 == m_dst {
                 (st1, st2)
             } else if sym1 == m_dst && sym2 == m_src {
                 (st2, st1)
@@ -1957,6 +1958,36 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
             };
             if u8_w_mem.is_none() && const_w.is_none() {
                 continue;
+            }
+
+            // #859: Detect `Stride2D::Slot(m_s)` initialized in the prologue/preheader to
+            // zero-extended `u8` width `m_w` (e.g. `let ss: u16 = w as u16;` after
+            // `#[specialize(is_restore)]`), upgrading it to `Stride2D::EqualsWidth` so the
+            // zero post-LDIR delta (`w - w == 0`) is eliminated completely.
+            let mut freed_eq_w_slot: Option<SymExpr> = None;
+            if let Some(ref m_w) = u8_w_mem {
+                if let Stride2D::Slot(ref m_s) = src_stride
+                    && is_ldir_stride_slot_eq_u8_w(
+                        &kinds, start, end, hdr_abs, be_abs, m_s, m_w, &m_src, &m_dst,
+                    )
+                {
+                    if !((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_s)) {
+                        freed_eq_w_slot = Some(m_s.clone());
+                    }
+                    src_stride = Stride2D::EqualsWidth;
+                }
+                if let Stride2D::Slot(ref m_s) = dst_stride
+                    && is_ldir_stride_slot_eq_u8_w(
+                        &kinds, start, end, hdr_abs, be_abs, m_s, m_w, &m_src, &m_dst,
+                    )
+                {
+                    if freed_eq_w_slot.is_none()
+                        && !((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_s))
+                    {
+                        freed_eq_w_slot = Some(m_s.clone());
+                    }
+                    dst_stride = Stride2D::EqualsWidth;
+                }
             }
 
             // Any `Stride2D::Slot(m_s)` must be a private `__aun_ram` word slot distinct from
@@ -2105,14 +2136,53 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                 }
             }
 
-            pre.push(LirLine::from(LirInst::Ld16Mem {
-                dst: Reg16::HL,
-                addr: m_src.clone(),
-            }));
-            pre.push(LirLine::from(LirInst::Ld16Mem {
-                dst: Reg16::DE,
-                addr: m_dst.clone(),
-            }));
+            // #859: When one stride is `Stride2D::Const(k)` and width is `U8Mem(m_w)`, hoist
+            // `k - (m_w)` out of the inner loop into a free private word slot (`freed_eq_w_slot`,
+            // or `m_src` if non-overlapping with `m_w`), replacing 10 inner-loop instructions
+            // with `ld bc, (adj_slot); add hl, bc`.
+            let hoisted_const_adj_slot: Option<(u16, SymExpr, bool)> =
+                if let Some(ref m_w) = u8_w_mem {
+                    let const_k = match (&src_stride, &dst_stride) {
+                        (Stride2D::Const(k), Stride2D::EqualsWidth)
+                        | (Stride2D::EqualsWidth, Stride2D::Const(k)) => Some(*k),
+                        (Stride2D::Const(k1), Stride2D::Const(k2)) if k1 == k2 => Some(*k1),
+                        _ => None,
+                    };
+                    const_k.and_then(|k| {
+                        if let Some(ref free_s) = freed_eq_w_slot {
+                            Some((k, free_s.clone(), false))
+                        } else if !sym_overlaps_word(
+                            &LirLine::from(LirInst::LdMem8 {
+                                dst: Reg8::A,
+                                addr: m_w.clone(),
+                            }),
+                            &m_src,
+                        ) {
+                            Some((k, m_src.clone(), true))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+
+            if let Some((k, ref adj_slot, save_m_src)) = hoisted_const_adj_slot
+                && let Some(ref m_w) = u8_w_mem
+            {
+                emit_ldir_hoisted_const_adj_preheader(
+                    &mut pre, k, adj_slot, m_w, &m_src, &m_dst, save_m_src,
+                );
+            } else {
+                pre.push(LirLine::from(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr: m_src.clone(),
+                }));
+                pre.push(LirLine::from(LirInst::Ld16Mem {
+                    dst: Reg16::DE,
+                    addr: m_dst.clone(),
+                }));
+            }
 
             // Build new tight loop body!
             let emit_add_adj =
@@ -2142,6 +2212,19 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                         }
                     }
                     (Stride2D::Const(k), LdirLenSpec::U8Mem(m_w)) => {
+                        if let Some((hk, ref adj_slot, _)) = hoisted_const_adj_slot
+                            && hk == *k
+                        {
+                            buf.push(LirLine::from(LirInst::Ld16Mem {
+                                dst: Reg16::BC,
+                                addr: adj_slot.clone(),
+                            }));
+                            buf.push(LirLine::from(LirInst::Add16 {
+                                dst: Reg16::HL,
+                                src: Reg16::BC,
+                            }));
+                            return;
+                        }
                         let k_lo = (*k & 0xFF) as u8;
                         let k_hi = (*k >> 8) as u8;
                         buf.push(LirLine::from(LirInst::LdMem8 {

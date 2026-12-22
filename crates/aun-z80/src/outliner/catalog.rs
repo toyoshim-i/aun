@@ -1,8 +1,156 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect};
+use crate::lir::{Cond, ControlFlow, LirInst, LirItem, LirRegion, Op8, Reg8, StackEffect};
 
 use super::is_outlinable;
+
+/// #859: Deduplicates identical compiler-synthesized `__aun_sldi_*` strided-LDI loops within a
+/// single Resident or Overlay blob under `OptGoal::Size`, extracting one shared
+/// `{helper_prefix}sldi_{id}` subroutine and replacing each site with `call`.
+pub(super) fn deduplicate_sldi_loops(
+    items: &mut Vec<LirItem>,
+    helper_prefix: &str,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    if let Some(a) = annots.as_deref_mut() {
+        a.resize(items.len(), crate::superopt::Annot::default());
+    }
+    // Find all `AsmBegin; Label(__aun_sldi_*); <body...>; dec a; jr nz, <lbl>; AsmEnd` spans.
+    let mut groups: HashMap<Vec<LirInst>, Vec<(usize, usize)>> = HashMap::new();
+    let mut order: Vec<Vec<LirInst>> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if items[i] != LirItem::Region(LirRegion::AsmBegin) {
+            i += 1;
+            continue;
+        }
+        let begin_idx = i;
+        let mut j = i + 1;
+        while j < items.len() && matches!(items[j], LirItem::Blank | LirItem::Comment(_)) {
+            j += 1;
+        }
+        let Some(LirItem::Label(lbl)) = items.get(j) else {
+            i += 1;
+            continue;
+        };
+        if !lbl.starts_with("__aun_sldi_") {
+            i += 1;
+            continue;
+        }
+        let lbl = lbl.clone();
+        j += 1;
+        let mut body: Vec<LirInst> = Vec::new();
+        let mut matched_end: Option<usize> = None;
+        while j < items.len() {
+            match &items[j] {
+                LirItem::Blank | LirItem::Comment(_) => {
+                    j += 1;
+                }
+                LirItem::Inst(LirInst::Jr {
+                    cond: Some(Cond::NZ),
+                    target,
+                }) if *target == lbl => {
+                    if matches!(body.last(), Some(LirInst::Dec8(Op8::Reg(Reg8::A)))) {
+                        let mut k = j + 1;
+                        while k < items.len()
+                            && matches!(items[k], LirItem::Blank | LirItem::Comment(_))
+                        {
+                            k += 1;
+                        }
+                        if items.get(k) == Some(&LirItem::Region(LirRegion::AsmEnd)) {
+                            matched_end = Some(k);
+                        }
+                    }
+                    break;
+                }
+                LirItem::Inst(inst) => {
+                    body.push(inst.clone());
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+        if let Some(end_idx) = matched_end
+            && body.len() >= 2
+        {
+            if !groups.contains_key(&body) {
+                order.push(body.clone());
+            }
+            groups.entry(body).or_default().push((begin_idx, end_idx));
+            i = end_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Select profitable groups (net bytes saved > 0).
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut helpers: Vec<LirItem> = Vec::new();
+    let mut sldi_id = 0usize;
+    for body in order {
+        let sites = &groups[&body];
+        let count = sites.len();
+        if count < 2 {
+            continue;
+        }
+        let loop_bytes: usize = body.iter().map(LirInst::byte_len).sum::<usize>() + 2; // +2 for `jr nz`
+        let saved = (count * loop_bytes) as isize - (count * 3 + loop_bytes + 1) as isize;
+        if saved <= 0 {
+            continue;
+        }
+        let helper_name = format!("{helper_prefix}sldi_{sldi_id}");
+        sldi_id += 1;
+        for &(s, e) in sites {
+            replacements.push((s, e, helper_name.clone()));
+        }
+        helpers.push(LirItem::Blank);
+        helpers.push(LirItem::Label(helper_name.clone()));
+        for inst in body {
+            helpers.push(LirItem::Inst(inst));
+        }
+        helpers.push(LirItem::Inst(LirInst::Jr {
+            cond: Some(Cond::NZ),
+            target: helper_name,
+        }));
+        helpers.push(LirItem::Inst(LirInst::Ret(None)));
+    }
+    if replacements.is_empty() {
+        return 0;
+    }
+    replacements.sort_by_key(|&(s, _, _)| s);
+    let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len() + helpers.len());
+    let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
+        .as_deref()
+        .map(|_| Vec::with_capacity(items.len() + helpers.len()));
+    let mut cur = 0usize;
+    for (s, e, helper_name) in replacements {
+        next_items.extend_from_slice(&items[cur..s]);
+        if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+            na.extend_from_slice(&a[cur..s]);
+        }
+        next_items.push(LirItem::Inst(LirInst::Call {
+            cond: None,
+            target: helper_name,
+        }));
+        if let Some(na) = next_annots.as_mut() {
+            na.push(crate::superopt::Annot::default());
+        }
+        cur = e + 1;
+    }
+    next_items.extend_from_slice(&items[cur..]);
+    if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+        na.extend_from_slice(&a[cur..]);
+    }
+    next_items.extend(helpers);
+    if let Some(na) = next_annots.as_mut() {
+        na.resize(next_items.len(), crate::superopt::Annot::default());
+    }
+    *items = next_items;
+    if let (Some(na), Some(a)) = (next_annots, annots) {
+        *a = na;
+    }
+    sldi_id
+}
 
 /// An already-emitted outliner helper from Resident, an ancestor overlay, or a co-resident
 /// primary overlay blob that descendant/secondary blobs can call at 0 B helper cost (#853).

@@ -2045,3 +2045,126 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 3, "issue #857: Z80 VM execution must return 3");
 }
+
+#[test]
+fn issue859_2d_ldir_elides_zero_stride_hoists_const_sub_and_dedups_sldi() {
+    let src = r#"
+volatile static mut GVRAM: [u8; 4096] @ 0xC000;
+static mut BUF1: [u8; 64] = [0u8; 64];
+static mut BUF2: [u8; 64] = [0u8; 64];
+
+#[inline(never)]
+#[specialize(is_restore)]
+fn copy_rect_2d_ldir(gv_in: u16, buf_in: u16, w: u8, h: u8, is_restore: bool) -> u16 {
+    let mut src: u16 = if is_restore { buf_in } else { gv_in };
+    let mut dst: u16 = if is_restore { gv_in } else { buf_in };
+    let ss: u16 = if is_restore { w as u16 } else { 80u16 };
+    let ds: u16 = if is_restore { 80u16 } else { w as u16 };
+    if w != 0u8 {
+        unsafe {
+            for _r in 0u8..h {
+                for x in 0u8..w {
+                    mem_write_u8(dst +% (x as u16), mem_read_u8(src +% (x as u16)));
+                }
+                src = src +% ss;
+                dst = dst +% ds;
+            }
+        }
+    }
+    if is_restore { src } else { dst }
+}
+
+#[inline(never)]
+fn blit_2x_a(dst_off: u16, rows: u8) {
+    let mut s: u16 = addr_of(BUF1);
+    let mut d: u16 = 0xC000u16 +% dst_off;
+    unsafe {
+        for _r in 0u8..rows {
+            mem_write_u8(d, mem_read_u8(s));
+            mem_write_u8(d +% 1u16, mem_read_u8(s +% 1u16));
+            s = s +% 2u16;
+            d = d +% 80u16;
+        }
+    }
+}
+
+#[inline(never)]
+fn blit_2x_b(dst_off: u16, rows: u8) {
+    let mut s: u16 = addr_of(BUF2);
+    let mut d: u16 = 0xC000u16 +% dst_off;
+    unsafe {
+        for _r in 0u8..rows {
+            mem_write_u8(d, mem_read_u8(s));
+            mem_write_u8(d +% 1u16, mem_read_u8(s +% 1u16));
+            s = s +% 2u16;
+            d = d +% 80u16;
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    GVRAM[0u16] = 0x11u8;
+    GVRAM[1u16] = 0x22u8;
+    GVRAM[80u16] = 0x33u8;
+    GVRAM[81u16] = 0x44u8;
+    let _ = copy_rect_2d_ldir(0xC000u16, addr_of(BUF1), 2u8, 2u8, false);
+    let _ = copy_rect_2d_ldir(0xC100u16, addr_of(BUF1), 2u8, 2u8, true);
+    BUF2[0] = 0x55u8;
+    BUF2[1] = 0x66u8;
+    BUF2[2] = 0x77u8;
+    BUF2[3] = 0x88u8;
+    blit_2x_a(0x0200u16, 2u8);
+    blit_2x_b(0x0300u16, 2u8);
+    let mut ok: u8 = 0u8;
+    if GVRAM[0x0100u16] == 0x11u8 && GVRAM[0x0151u16] == 0x44u8 { ok = ok | 1u8; }
+    if GVRAM[0x0200u16] == 0x11u8 && GVRAM[0x0251u16] == 0x44u8 { ok = ok | 2u8; }
+    if GVRAM[0x0300u16] == 0x55u8 && GVRAM[0x0351u16] == 0x88u8 { ok = ok | 4u8; }
+    ok
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #859");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #859");
+    // Part 2: `blit_2x_a` and `blit_2x_b` share the exact same `w=2, d_stride=80` strided-LDI
+    // loop, so `--opt size` must deduplicate them into one `__aun_out_sldi_0` helper.
+    assert!(
+        out.asm_listing.contains("__aun_out_sldi_0:"),
+        "issue #859: identical __aun_sldi_* loops must be deduplicated under OptGoal::Size:\n{}",
+        out.asm_listing
+    );
+    // Part 1: specialized `copy_rect_2d_ldir` (save, `is_restore=false`) has `ds == w`, so its
+    // inner `ldir` loop must NOT contain `ex de, hl` or per-row `sbc a, a`.
+    let spec_save = out
+        .asm_listing
+        .split("copy_rect_2d_ldir__spec_0:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let spec_save_loop = spec_save
+        .split("\n    ldir\n")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n    djnz ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !spec_save_loop.is_empty()
+            && !spec_save_loop.contains("ex de, hl")
+            && !spec_save_loop.contains("sub ")
+            && !spec_save_loop.contains("sbc "),
+        "issue #859: specialized save copy_rect_2d_ldir inner loop must elide zero dst stride and hoist const sub:\n{spec_save}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
+    assert_eq!(cpu.a, 7, "issue #859: Z80 VM execution must return 7");
+}

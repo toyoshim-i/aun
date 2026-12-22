@@ -933,6 +933,7 @@ pub fn outline_lir_for_program_with_catalog(
     }
     let mut created = 0usize;
     if size_mode {
+        created += catalog::deduplicate_sldi_loops(items, helper_prefix, annots.as_deref_mut());
         created += inline_args::outline_inline_arg_calls(
             items,
             forbidden_calls,
