@@ -340,7 +340,8 @@ impl<'a> EmitCtx<'a> {
                             b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
                         )
                         .unwrap();
-                    } else if self.entry_a_val != Some(b_val)
+                    } else if !self.cur_bb_in_loop
+                        && self.entry_a_val != Some(b_val)
                         && self.lookup_const_addr_load(b_val).is_some()
                         && let b::Arg::Mem(b_imm) = self.fmt_val_mem(b_val)
                     {
@@ -374,7 +375,8 @@ impl<'a> EmitCtx<'a> {
                             b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
                         )
                         .unwrap();
-                    } else if self.entry_a_val != Some(b_val)
+                    } else if !self.cur_bb_in_loop
+                        && self.entry_a_val != Some(b_val)
                         && self.lookup_const_addr_load(b_val).is_some()
                         && let b::Arg::Mem(b_imm) = self.fmt_val_mem(b_val)
                     {

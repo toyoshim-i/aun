@@ -226,3 +226,93 @@ fn issue863_volatile_loop_prefers_hl_hoists_ix_stride_and_drops_zero_guard() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #863: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue871_rz_balls_no_hl_clobber_and_page_add_lowering() {
+    let src = r#"
+        struct Rnd {
+            num_saves: u8,
+            save_col: [u8; 4],
+            save_y: [u8; 4],
+        }
+        static mut G_RND: Rnd;
+
+        #[inline(never)]
+        fn rz_balls_overlap_rect(col: u8, y: u8, w: u8, h: u8) -> bool {
+            let n: u8 = G_RND.num_saves;
+            if n == 0u8 {
+                return false;
+            }
+            let col_end: u8 = col +% w;
+            let y_end: u8 = y +% h;
+            for i in 0u8..n {
+                let sc: u8 = G_RND.save_col[i as u16];
+                if sc < col_end && col < sc +% 2u8 {
+                    let sy: u8 = G_RND.save_y[i as u16];
+                    if sy < y_end && y < sy +% 5u8 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        #[inline(never)]
+        fn add_vram_base(off: u16) -> u16 {
+            0xC000u16 +% off
+        }
+
+        pub fn main() -> u8 {
+            G_RND.num_saves = 2u8;
+            G_RND.save_col[0] = 10u8;
+            G_RND.save_y[0] = 20u8;
+            G_RND.save_col[1] = 30u8;
+            G_RND.save_y[1] = 40u8;
+            let hit: bool = rz_balls_overlap_rect(29u8, 38u8, 4u8, 4u8);
+            let miss: bool = rz_balls_overlap_rect(50u8, 50u8, 4u8, 4u8);
+            let addr: u16 = add_vram_base(0x0123u16);
+            if hit && !miss && addr == 0xC123u16 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #871");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #871");
+    let rz_asm = out
+        .asm_listing
+        .split("\nrz_balls_overlap_rect:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let add_asm = out
+        .asm_listing
+        .split("\nadd_vram_base:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !rz_asm.contains("ld a, b\n    cp d"),
+        "issue #871: rz_balls_overlap_rect must fold ld b, (ix+k); ld a, (m); ld d, a; ld a, b; cp d:\n{rz_asm}"
+    );
+    assert!(
+        rz_asm.contains("\n    cp h\n"),
+        "issue #871: rz_balls_overlap_rect must keep col_end in H without HL clobber:\n{rz_asm}"
+    );
+    assert!(
+        !add_asm.contains("ld de, 0xC000") && !add_asm.contains("ld hl, 0xC000"),
+        "issue #871: add_vram_base must lower +0xC000 to high-byte add:\n{add_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #871: Z80 VM execution must return 1");
+}

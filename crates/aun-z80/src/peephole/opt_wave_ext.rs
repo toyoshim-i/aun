@@ -468,7 +468,7 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                 }
             }
 
-            if let Some(next_i) = super::hal_cleanups_ext::try_fold_cmp_swap_or_page_add(
+            if let Some(next_i) = super::late_peep::try_fold_cmp_swap_or_page_add(
                 lines,
                 &kinds,
                 i,
