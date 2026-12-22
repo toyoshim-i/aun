@@ -2259,133 +2259,153 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
                 continue;
             }
 
-            // Collect all exit points from `hdr..=be` and verify `DE` is dead on every exit path.
+            // #870: If `stride_loads[0]` executes unconditionally on every iteration before any
+            // loop exit (no branch/jump/ret between `hdr` and `stride_loads[0]`), then every path
+            // entering `hdr` already sets `DE = k` before exiting the loop. Hoisting `ld de, k`
+            // right before `hdr` leaves `DE` identical on every exit path, even when a `call` or
+            // `ex de, hl` follows the loop.
+            let first_load = stride_loads[0];
+            let load_dominates_exits = !((hdr + 1)..first_load).any(|idx| {
+                matches!(
+                    &kinds[idx],
+                    RuleKind::Inst { mnemonic, .. }
+                        if matches!(
+                            mnemonic.as_str(),
+                            "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
+                        )
+                )
+            });
+
+            // Collect all exit points from `hdr..=be` and verify `DE` is dead on every exit path
+            // (only needed when an early exit before `first_load` could bypass `ld de, k`).
             let mut exit_starts: Vec<usize> = Vec::new();
             let mut exit_ok = true;
-            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[be] {
-                let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
-                if !is_uncond && be + 1 < end {
-                    exit_starts.push(be + 1);
+            if !load_dominates_exits {
+                if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[be] {
+                    let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
+                    if !is_uncond && be + 1 < end {
+                        exit_starts.push(be + 1);
+                    }
                 }
-            }
-            for &(src, tgt) in &edges {
-                if src >= hdr && src <= be {
-                    match tgt {
-                        Some(t) if t < hdr || t > be => exit_starts.push(t),
-                        Some(_) => {}
-                        None => {
-                            exit_ok = false;
-                            break;
+                for &(src, tgt) in &edges {
+                    if src >= hdr && src <= be {
+                        match tgt {
+                            Some(t) if t < hdr || t > be => exit_starts.push(t),
+                            Some(_) => {}
+                            None => {
+                                exit_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if !exit_ok {
-                continue;
-            }
-            // Also check any `ret` inside `hdr..=be` has `DE` dead.
-            for i in (hdr + 1)..=be {
-                if let RuleKind::Inst { mnemonic, .. } = &kinds[i]
-                    && mnemonic == "ret"
-                    && lines[i]
-                        .annotations
-                        .live
-                        .as_ref()
-                        .is_none_or(|regs| regs.iter().any(|r| matches!(r, Reg8::D | Reg8::E)))
-                {
-                    exit_ok = false;
-                    break;
+                if !exit_ok {
+                    continue;
                 }
-            }
-            if !exit_ok {
-                continue;
-            }
-
-            // Forward worklist verifying `DE` is dead (overwritten or reaches `ret`) from `exit_starts`.
-            let mut visited: HashSet<usize> = HashSet::new();
-            let mut work = exit_starts;
-            while let Some(mut cur) = work.pop() {
-                while cur < end {
-                    if !visited.insert(cur) {
-                        break;
-                    }
-                    let is_vol_region = matches!(
-                        lines[cur].item,
-                        LirItem::Region(
-                            crate::lir::LirRegion::VolatileBegin
-                                | crate::lir::LirRegion::VolatileEnd
-                        )
-                    );
-                    if visited.len() > 256 || (lines[cur].is_barrier() && !is_vol_region) {
+                // Also check any `ret` inside `hdr..=be` has `DE` dead.
+                for i in (hdr + 1)..=be {
+                    if let RuleKind::Inst { mnemonic, .. } = &kinds[i]
+                        && mnemonic == "ret"
+                        && lines[i]
+                            .annotations
+                            .live
+                            .as_ref()
+                            .is_none_or(|regs| regs.iter().any(|r| matches!(r, Reg8::D | Reg8::E)))
+                    {
                         exit_ok = false;
                         break;
                     }
-                    match &kinds[cur] {
-                        RuleKind::EmptyOrComment | RuleKind::Label(_) => {
-                            cur += 1;
+                }
+                if !exit_ok {
+                    continue;
+                }
+
+                // Forward worklist verifying `DE` is dead (overwritten or reaches `ret`) from `exit_starts`.
+                let mut visited: HashSet<usize> = HashSet::new();
+                let mut work = exit_starts;
+                while let Some(mut cur) = work.pop() {
+                    while cur < end {
+                        if !visited.insert(cur) {
+                            break;
                         }
-                        RuleKind::Directive => {
+                        let is_vol_region = matches!(
+                            lines[cur].item,
+                            LirItem::Region(
+                                crate::lir::LirRegion::VolatileBegin
+                                    | crate::lir::LirRegion::VolatileEnd
+                            )
+                        );
+                        if visited.len() > 256 || (lines[cur].is_barrier() && !is_vol_region) {
                             exit_ok = false;
                             break;
                         }
-                        RuleKind::Inst {
-                            mnemonic,
-                            ops,
-                            inst,
-                        } => {
-                            if matches!(inst, LirInst::Raw(_))
-                                || matches!(
-                                    mnemonic.as_str(),
-                                    "call" | "rst" | "reti" | "retn" | "exx"
-                                )
-                            {
+                        match &kinds[cur] {
+                            RuleKind::EmptyOrComment | RuleKind::Label(_) => {
+                                cur += 1;
+                            }
+                            RuleKind::Directive => {
                                 exit_ok = false;
                                 break;
                             }
-                            if mnemonic == "ret" {
-                                if lines[cur].annotations.live.as_ref().is_none_or(|regs| {
-                                    regs.iter().any(|r| matches!(r, Reg8::D | Reg8::E))
-                                }) {
+                            RuleKind::Inst {
+                                mnemonic,
+                                ops,
+                                inst,
+                            } => {
+                                if matches!(inst, LirInst::Raw(_))
+                                    || matches!(
+                                        mnemonic.as_str(),
+                                        "call" | "rst" | "reti" | "retn" | "exx"
+                                    )
+                                {
                                     exit_ok = false;
                                     break;
                                 }
-                                if ops.is_empty() {
-                                    break;
-                                }
-                                cur += 1;
-                                continue;
-                            }
-                            let eff = inst.effects();
-                            if eff.reads.intersects(de_mask) {
-                                exit_ok = false;
-                                break;
-                            }
-                            if eff.writes.contains(de_mask) {
-                                // Both D and E overwritten before read -> dead on this path.
-                                break;
-                            }
-                            if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
-                                if let Some(tgt) = ops.last()
-                                    && let Some(&tp) = label_pos.get(tgt.trim())
-                                {
-                                    work.push(tp);
-                                    let is_uncond =
-                                        matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
-                                    if is_uncond {
+                                if mnemonic == "ret" {
+                                    if lines[cur].annotations.live.as_ref().is_none_or(|regs| {
+                                        regs.iter().any(|r| matches!(r, Reg8::D | Reg8::E))
+                                    }) {
+                                        exit_ok = false;
+                                        break;
+                                    }
+                                    if ops.is_empty() {
                                         break;
                                     }
                                     cur += 1;
                                     continue;
                                 }
-                                exit_ok = false;
-                                break;
+                                let eff = inst.effects();
+                                if eff.reads.intersects(de_mask) {
+                                    exit_ok = false;
+                                    break;
+                                }
+                                if eff.writes.contains(de_mask) {
+                                    // Both D and E overwritten before read -> dead on this path.
+                                    break;
+                                }
+                                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
+                                    if let Some(tgt) = ops.last()
+                                        && let Some(&tp) = label_pos.get(tgt.trim())
+                                    {
+                                        work.push(tp);
+                                        let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr")
+                                            && ops.len() == 1;
+                                        if is_uncond {
+                                            break;
+                                        }
+                                        cur += 1;
+                                        continue;
+                                    }
+                                    exit_ok = false;
+                                    break;
+                                }
+                                cur += 1;
                             }
-                            cur += 1;
                         }
                     }
-                }
-                if !exit_ok {
-                    break;
+                    if !exit_ok {
+                        break;
+                    }
                 }
             }
             if !exit_ok {

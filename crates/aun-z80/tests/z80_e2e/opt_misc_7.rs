@@ -511,3 +511,111 @@ fn issue869_post_ldir_reuses_hl_de_with_stack_pushed_dst() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #869: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue870_gauge_bar_disjoint_hl_ix_and_kanji_stride_djnz() {
+    let src = r#"
+        volatile static mut GVRAM_ALU: [u8; 4096] @ 0xD000;
+        static mut SIDE_COUNT: u8;
+
+        #[inline(never)]
+        fn bump_side() {
+            SIDE_COUNT = SIDE_COUNT +% 1u8;
+        }
+
+        // Case 1: 2D gauge bar where fill + trail share an IX cursor per row, and HL is
+        // reloaded after IX dies at the end of each row (`row_off += 80`).
+        #[inline(never)]
+        fn draw_gauge_2d(base: u16, h: u8, fill_w: u8, trail_w: u8) {
+            let mut row_off: u16 = base;
+            for _y in 0u8..h {
+                let mut p: u16 = row_off;
+                if fill_w != 0u8 {
+                    for _i in 0u8..fill_w {
+                        GVRAM_ALU[p] = 0xFFu8;
+                        p = p +% 1u16;
+                    }
+                }
+                if trail_w != 0u8 {
+                    for _j in 0u8..trail_w {
+                        GVRAM_ALU[p] = 0xAAu8;
+                        p = p +% 1u16;
+                    }
+                }
+                row_off = row_off +% 80u16;
+            }
+        }
+
+        // Case 2: kanji 2-byte strided volatile loop followed by a call (must still hoist
+        // `ld de, 0x0050` out of the loop and use `djnz` instead of `dec b; jr nz`).
+        #[inline(never)]
+        fn draw_kanji_and_call(base: u16, rows: u8) {
+            let mut off: u16 = base;
+            for _r in 0u8..rows {
+                GVRAM_ALU[off] = 0xFFu8;
+                GVRAM_ALU[off +% 1u16] = 0xFFu8;
+                off = off +% 80u16;
+            }
+            bump_side();
+        }
+
+        pub fn main() -> u8 {
+            SIDE_COUNT = 0u8;
+            draw_gauge_2d(0u16, 2u8, 3u8, 2u8);
+            draw_kanji_and_call(240u16, 3u8);
+            if GVRAM_ALU[0] == 0xFFu8
+                && GVRAM_ALU[2] == 0xFFu8
+                && GVRAM_ALU[3] == 0xAAu8
+                && GVRAM_ALU[80] == 0xFFu8
+                && GVRAM_ALU[84] == 0xAAu8
+                && GVRAM_ALU[240] == 0xFFu8
+                && GVRAM_ALU[401u16] == 0xFFu8
+                && SIDE_COUNT == 1u8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #870");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #870");
+    let gauge_asm = out
+        .asm_listing
+        .split("\ndraw_gauge_2d:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let kanji_asm = out
+        .asm_listing
+        .split("\ndraw_kanji_and_call:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !gauge_asm.contains("ld (ix + 0)"),
+        "issue #870: draw_gauge_2d must demote volatile IX loops to HL:\n{gauge_asm}"
+    );
+    let kanji_loop_part = kanji_asm.split("add ix, de").next().unwrap_or("");
+    let last_label_pos = kanji_loop_part.rfind(":\n").unwrap_or(0);
+    let inside_loop = &kanji_loop_part[last_label_pos..];
+    assert!(
+        !inside_loop.contains("ld de, 0x0050"),
+        "issue #870: draw_kanji_and_call must hoist ld de, 0x0050 even when followed by a call:\n{kanji_asm}"
+    );
+    assert!(
+        kanji_asm.contains("\n    djnz "),
+        "issue #870: draw_kanji_and_call must use djnz instead of dec b; jr nz:\n{kanji_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #870: Z80 VM execution must return 1");
+}

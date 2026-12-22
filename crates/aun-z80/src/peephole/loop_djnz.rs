@@ -656,7 +656,8 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
                             saw_init = true;
                             continue;
                         }
-                        // Case 2: epilogue `pop ix; [pop iy]; ret`.
+                        // Case 2: epilogue `pop ix; [pop iy]; [ei]; ret` or
+                        // `pop ix; [pop iy]; jp <tail>` (e.g. `jp __aun_bank_exit_*`, #870).
                         let mut nxt = next_code(rel);
                         if let Some(nr) = nxt
                             && matches!(
@@ -673,7 +674,18 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
                             && matches!(
                                 kinds[start + nr],
                                 RuleKind::Inst {
-                                    inst: LirInst::Ret(None),
+                                    inst: LirInst::Ei,
+                                    ..
+                                }
+                            )
+                        {
+                            nxt = next_code(nr);
+                        }
+                        if let Some(nr) = nxt
+                            && matches!(
+                                kinds[start + nr],
+                                RuleKind::Inst {
+                                    inst: LirInst::Ret(None) | LirInst::Jp { cond: None, .. },
                                     ..
                                 }
                             )
@@ -924,7 +936,9 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
                 _ => fn_lines.push(lines[start + rel].clone()),
             }
         }
-        strip_unused_index_save_restore(&mut fn_lines, Reg16::IX, &|_, _| false);
+        strip_unused_index_save_restore(&mut fn_lines, Reg16::IX, &|t, _| {
+            t.starts_with("__aun_bank_")
+        });
         for line in fn_lines {
             out.push(line);
         }

@@ -2069,7 +2069,20 @@ pub(super) fn strip_unused_index_save_restore(
                     j += 1;
                 }
             }
-            if j < fn_lines.len() && matches!(fn_lines[j].item, LirItem::Inst(LirInst::Ret(None))) {
+            if j < fn_lines.len() && matches!(fn_lines[j].item, LirItem::Inst(LirInst::Ei)) {
+                j += 1;
+                while j < fn_lines.len()
+                    && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
+                {
+                    j += 1;
+                }
+            }
+            if j < fn_lines.len()
+                && matches!(
+                    fn_lines[j].item,
+                    LirItem::Inst(LirInst::Ret(None) | LirInst::Jp { cond: None, .. })
+                )
+            {
                 pop_indices.push(i);
                 i = j + 1;
                 continue;

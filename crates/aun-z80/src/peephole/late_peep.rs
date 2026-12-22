@@ -24,6 +24,59 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
     use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
     use crate::lir::{FlagSet, RegSet, SymExpr};
 
+    // #870: `dec b; jr/jp nz, target` (3-4 B, 14-16 T) -> `djnz target` (2 B, 13 T)
+    // when flags written by `dec b` (`S|Z|H|PV|N`) are dead on both fallthrough and target.
+    if !in_asm
+        && matches!(inst_of(&lines[i]), Some(LirInst::Dec8(Op8::Reg(Reg8::B))))
+        && let Some(br_i) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..br_i).any(|k| is_barrier_comment(&lines[k]))
+        && let Some((target, is_jp)) = match inst_of(&lines[br_i]) {
+            Some(LirInst::Jr {
+                cond: Some(crate::lir::Cond::NZ),
+                target,
+            }) => Some((target, false)),
+            Some(LirInst::Jp {
+                cond: Some(crate::lir::Cond::NZ),
+                target,
+            }) => Some((target, true)),
+            _ => None,
+        }
+        && let Some(&tp) = label_pos.get(target.as_str())
+        && (!is_jp || {
+            let (lo, hi) = if tp < br_i { (tp, br_i) } else { (br_i, tp) };
+            let span_bytes: usize = lines[lo..=hi]
+                .iter()
+                .map(|l| match &l.item {
+                    crate::lir::LirItem::Inst(inst) => inst.byte_len(),
+                    _ => 0,
+                })
+                .sum();
+            span_bytes <= 100
+        })
+    {
+        let dec_flags = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
+        if is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            br_i + 1,
+            RegSet::NONE,
+            dec_flags,
+        ) && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            tp + 1,
+            RegSet::NONE,
+            dec_flags,
+        ) {
+            out.push(LirLine::from(LirInst::Djnz(target.clone())));
+            return Some(br_i + 1);
+        }
+    }
+
     // #867: Post-increment/decrement pointer read/write detour:
     //   `inc hl; ld d, h; ld e, l; dec hl; ld r, (hl); ex de, hl` (7 B, 31 T)
     // -> `ld r, (hl); inc hl` (2 B, 13 T; -5 B, -24 T) when `DE` is dead after `ex de, hl`.
