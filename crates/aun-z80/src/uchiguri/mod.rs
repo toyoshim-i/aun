@@ -799,7 +799,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
         !f.is_test
             && !program.is_isr_root(f)
             && f.name != "main"
-            && (f.is_pub || f.export_name.is_some() || f.owner_state.is_some())
+            && (f.is_pub || f.export_name.is_some())
     };
     let pub_callbacks: Vec<usize> = (0..n)
         .filter(|&v| is_ext_callback_root(&program.functions[v]))

@@ -180,6 +180,19 @@ fn scan_template_worklist(
                     visited_naked: &mut HashSet<u32>,
                     has_indirect: &mut bool,
                     has_unknown: &mut bool| {
+        // Compiler-synthesized computed-entry `ldi` run (`jp (iy)` into internal `__aun_ldi_run_*`
+        // followed purely by `ldi` instructions) is non-escaping and makes no calls (#743, #855).
+        if template.contains("__aun_ldi_run_")
+            && template.lines().all(|l| {
+                let s = l.trim();
+                s.is_empty()
+                    || s == "jp (iy)"
+                    || s == "ldi"
+                    || (s.starts_with("__aun_ldi_run_") && s.ends_with(':'))
+            })
+        {
+            return;
+        }
         let mut local_labels: HashSet<&str> = HashSet::new();
         for raw in template.lines() {
             let code = raw

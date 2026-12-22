@@ -1646,3 +1646,117 @@ pub fn main() -> u8 {{
         out_2lvl.ram_base
     );
 }
+
+#[test]
+fn issue855_ldi_run_and_private_state_helpers_do_not_trigger_callback_stacking() {
+    // 1) `scan_asm_call_targets` must exempt compiler-synthesized `__aun_ldi_run_*` `jp (iy)`.
+    let prog_dummy = aun_front::compile_str(0, "pub fn main() {}").expect("front dummy");
+    let scan = aun_ir::call_graph::scan_asm_call_targets(
+        &prog_dummy,
+        "jp (iy)\n__aun_ldi_run_12_3:\n    ldi\n    ldi\n    ldi\n    ldi",
+    );
+    assert!(
+        !scan.has_indirect && !scan.has_unknown && scan.callees.is_empty(),
+        "issue #855: __aun_ldi_run_* template must not set has_indirect/has_unknown: {scan:?}"
+    );
+
+    // 2) Private `impl Machine::State` helpers must NOT be treated as external callback roots
+    //    in Uchiguri, so two non-concurrent private helpers in the same `#[swap_boundary]`
+    //    (even when one invokes a BC-clobbering extern) must still share RAM!
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}
+
+extern "asm" {
+    fn ext_side(v: u8 in A) clobbers(AF, BC, DE, HL);
+}
+
+fn app_swap(ops: &const [LoadOp]) {
+    let _ = ops.len();
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Play {
+        #[inline(never)]
+        fn helper_a(seed: u8) -> u8 {
+            let mut buf_a: [u8; 40] = [0u8; 40];
+            let mut i: u8 = 0u8;
+            while i < 40u8 {
+                buf_a[i as u16] = seed +% i;
+                i = i +% 1u8;
+            }
+            ext_side(buf_a[0]);
+            buf_a[39]
+        }
+        #[inline(never)]
+        fn helper_b(seed: u8) -> u8 {
+            let mut buf_b: [u8; 40] = [0u8; 40];
+            let mut i: u8 = 0u8;
+            while i < 40u8 {
+                buf_b[i as u16] = seed ^ i;
+                i = i +% 1u8;
+            }
+            buf_b[39]
+        }
+    }
+    initial Boot;
+    transitions {
+        Boot -> Play;
+    }
+    on Boot {
+        fn tick(&mut self, seed: u8) -> u8 {
+            let _ = seed;
+            goto Play;
+        }
+    }
+    on Play {
+        fn tick(&mut self, seed: u8) -> u8 {
+            let a: u8 = helper_a(seed);
+            let b: u8 = helper_b(seed);
+            a +% b
+        }
+    }
+}
+
+static mut G_GAME: Game;
+
+pub fn main() -> u8 {
+    let _ = G_GAME.tick(1u8);
+    G_GAME.tick(5u8)
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #855");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        auto_ram_base: true,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &["ext_side:\n    ret\n"], opts)
+        .expect("compile #855");
+    let fa = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name.contains("helper_a"))
+        .expect("helper_a frame");
+    let fb = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name.contains("helper_b"))
+        .expect("helper_b frame");
+    // Non-concurrent private state helpers `helper_a` (calling extern) and `helper_b` must
+    // overlap their 40-byte frames instead of stacking to 80+ bytes!
+    let a_end = fa.locals_base + fa.locals_size + fa.scratch_size;
+    let b_end = fb.locals_base + fb.locals_size + fb.scratch_size;
+    let overlaps = fa.locals_base < b_end && fb.locals_base < a_end;
+    assert!(
+        overlaps,
+        "issue #855: non-concurrent private state helpers must overlap frames: helper_a=0x{:04X}..0x{:04X}, helper_b=0x{:04X}..0x{:04X}",
+        fa.locals_base, a_end, fb.locals_base, b_end
+    );
+}
