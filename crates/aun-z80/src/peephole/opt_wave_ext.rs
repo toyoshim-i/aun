@@ -416,6 +416,121 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                 }
             }
 
+            // #860: Eliminate redundant `ld a, <m1>; ld d, a; ld a, <src2>; cp d` operand swaps:
+            // 1) If `<src2>` is a GPR8/imm/indexed and only Z flag is needed (next inst is `z`/`nz`
+            //    branch/ret) with `A` & `D` dead after `cp d`, fold to `ld a, <m1>; cp <src2>`
+            //    (-2 B, -8 T, preserves D).
+            // 2) If `<m1>` is `(addr1)` and `<src2>` is `(addr2)` (both memory loads) and `HL` & `D`
+            //    are dead after `cp d`, fold to `ld hl, addr1; ld a, (addr2); cp (hl)`
+            //    (-1 B, -4 T, preserves D and ALL flags identically!).
+            if !in_asm
+                && !in_volatile
+                && let Some(LirInst::LdMem8 {
+                    dst: Reg8::A,
+                    addr: addr1,
+                }) = inst_of(&lines[i])
+                && let Some(ld_d_idx) = next_inst_idx(lines, &kinds, i + 1, fn_e)
+                && !((i + 1)..ld_d_idx).any(|k| is_barrier_comment(&lines[k]))
+                && matches!(
+                    inst_of(&lines[ld_d_idx]),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                )
+                && let Some(ld_a2_idx) = next_inst_idx(lines, &kinds, ld_d_idx + 1, fn_e)
+                && !((ld_d_idx + 1)..ld_a2_idx).any(|k| is_barrier_comment(&lines[k]))
+                && let Some(cp_idx) = next_inst_idx(lines, &kinds, ld_a2_idx + 1, fn_e)
+                && !((ld_a2_idx + 1)..cp_idx).any(|k| is_barrier_comment(&lines[k]))
+                && matches!(
+                    inst_of(&lines[cp_idx]),
+                    Some(LirInst::Alu8 {
+                        op: AluOp8::Cp,
+                        src: Op8::Reg(Reg8::D),
+                    })
+                )
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    cp_idx + 1,
+                    RegSet::r8(Reg8::D),
+                    FlagSet::NONE,
+                )
+            {
+                let mut rewrote_cmp = false;
+                if let Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: src2,
+                }) = inst_of(&lines[ld_a2_idx])
+                    && !matches!(src2, Op8::Reg(Reg8::A | Reg8::D))
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        cp_idx + 1,
+                        RegSet::r8(Reg8::A),
+                        FlagSet::NONE,
+                    )
+                    && let Some(br_idx) = next_inst_idx(lines, &kinds, cp_idx + 1, fn_e)
+                    && matches!(
+                        inst_of(&lines[br_idx]),
+                        Some(
+                            LirInst::Jr {
+                                cond: Some(crate::lir::Cond::Z | crate::lir::Cond::NZ),
+                                ..
+                            } | LirInst::Jp {
+                                cond: Some(crate::lir::Cond::Z | crate::lir::Cond::NZ),
+                                ..
+                            } | LirInst::Ret(Some(crate::lir::Cond::Z | crate::lir::Cond::NZ))
+                        )
+                    )
+                {
+                    out.push(lines[i].clone());
+                    out.push(LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Cp,
+                        src: *src2,
+                    }));
+                    changed = true;
+                    i = cp_idx + 1;
+                    rewrote_cmp = true;
+                } else if let Some(LirInst::LdMem8 {
+                    dst: Reg8::A,
+                    addr: addr2,
+                }) = inst_of(&lines[ld_a2_idx])
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        cp_idx + 1,
+                        RegSet::r16(Reg16::HL),
+                        FlagSet::NONE,
+                    )
+                {
+                    out.push(LirLine::from(LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val: addr1.clone(),
+                    }));
+                    out.push(LirLine::from(LirInst::LdMem8 {
+                        dst: Reg8::A,
+                        addr: addr2.clone(),
+                    }));
+                    out.push(LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Cp,
+                        src: Op8::HlInd,
+                    }));
+                    changed = true;
+                    i = cp_idx + 1;
+                    rewrote_cmp = true;
+                }
+                if rewrote_cmp {
+                    continue;
+                }
+            }
+
             // #858: Lower page-aligned `ld de, (K << 8); add hl, de` (4 B, 21 T, clobbers DE)
             // into `inc h`/`dec h` (K in ±1, ±2) or `ld a, h; add a, K; ld h, a` (4 B, 15 T,
             // preserves DE) when `DE` and `F` (and `A` for the general case) are dead afterwards.

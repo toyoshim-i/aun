@@ -2016,6 +2016,19 @@ impl<'a> EmitCtx<'a> {
             _ => unreachable!(),
         };
         let ordered = !matches!(op, IrBinOp::Eq | IrBinOp::Ne);
+        // #860: For commutative 8-bit `==`/`!=`, swap operands when `a_val` is cheap
+        // (const/reg8/IX) and `b_val` is in memory, avoiding `ld d, a; ld a, r; cp d`.
+        let is_cheap_u8_rhs = |v: ValueId| -> bool {
+            self.const_vals.contains_key(&v)
+                || self.val_in_reg.get(&v).is_some_and(|r| r.byte_size() == 1)
+                || self.ix_val_loads.contains_key(&v)
+        };
+        let (a_val, b_val) =
+            if sz == 1 && !ordered && !is_cheap_u8_rhs(b_val) && is_cheap_u8_rhs(a_val) {
+                (b_val, a_val)
+            } else {
+                (a_val, b_val)
+            };
 
         match sz {
             1 => {
@@ -2036,6 +2049,15 @@ impl<'a> EmitCtx<'a> {
                             b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
                         )
                         .unwrap();
+                    } else if !self.cur_bb_in_loop
+                        && self.entry_a_val != Some(b_val)
+                        && !self.val_in_reg.contains_key(&a_val)
+                        && let b::Arg::Mem(b_imm) = self.fmt_val_mem(b_val)
+                    {
+                        self.clear_hl_tracking();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::Arg::Imm(b_imm)).unwrap();
+                        self.emit_load_a_from(a_val);
+                        emit_inst!(self.asm, Cp, b::mem(b::r16(Reg16::HL))).unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();

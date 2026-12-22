@@ -1909,3 +1909,70 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 7, "issue #858: Z80 VM execution must return 7");
 }
+
+#[test]
+fn issue860_eliminates_redundant_ld_d_a_cp_d_swaps() {
+    let src = r#"
+static mut G_X: u8 = 0u8;
+static mut G_PAD: [u8; 32] = [0u8; 32];
+static mut G_Y: u8 = 0u8;
+static mut G_OUT: u8 = 0u8;
+
+#[inline(never)]
+pub fn cmp_reg_vs_mem(c: u8) -> u8 {
+    if c == G_X {
+        11u8
+    } else {
+        22u8
+    }
+}
+
+#[inline(never)]
+pub fn cmp_mem_vs_mem() -> u8 {
+    if G_X < G_Y {
+        G_OUT = 1u8;
+        1u8
+    } else {
+        G_OUT = 2u8;
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    G_X = 7u8;
+    G_Y = 10u8;
+    let a: u8 = cmp_reg_vs_mem(7u8);
+    let b: u8 = cmp_reg_vs_mem(3u8);
+    let c: u8 = cmp_mem_vs_mem();
+    G_X = 12u8;
+    let d: u8 = cmp_mem_vs_mem();
+    let mut ok: u8 = 0u8;
+    if a == 11u8 && b == 22u8 { ok = ok | 1u8; }
+    if c == 1u8 && d == 2u8 { ok = ok | 2u8; }
+    ok
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #860");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #860");
+    assert!(
+        !out.asm_listing.contains("cp d"),
+        "issue #860: neither reg-vs-mem nor mem-vs-mem comparison should emit `ld d, a; ...; cp d`:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("cp (hl)"),
+        "issue #860: mem-vs-mem comparison should use `ld hl, ...; ld a, (...); cp (hl)`:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 3, "issue #860: Z80 VM execution must return 3");
+}
