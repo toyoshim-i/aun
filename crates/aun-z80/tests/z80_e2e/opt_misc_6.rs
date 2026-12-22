@@ -1853,3 +1853,59 @@ pub fn main() -> u8 {
         "issue #856: even/odd tick branches must both work"
     );
 }
+
+#[test]
+fn issue858_page_aligned_hl_add_uses_set_h_and_high_byte_add() {
+    let src = r#"
+volatile static mut GVRAM: [u8; 16384] @ 0xC000;
+static mut G_OUT16: u16 = 0u16;
+
+#[inline(never)]
+pub fn write_gvram_pair(off: u16, m: u8) {
+    GVRAM[off] = m;
+    GVRAM[off +% 80u16] = m;
+}
+
+#[inline(never)]
+pub fn add_page_general(x: u16) -> u8 {
+    G_OUT16 = x +% 0xC000u16;
+    1u8
+}
+
+pub fn main() -> u8 {
+    write_gvram_pair(0x0123u16, 0x5Au8);
+    let a: u8 = GVRAM[0x0123u16];
+    let b: u8 = GVRAM[0x0173u16];
+    let _ = add_page_general(0x1234u16);
+    let c: u16 = G_OUT16;
+    let mut ok: u8 = 0u8;
+    if a == 0x5Au8 { ok = ok | 1u8; }
+    if b == 0x5Au8 { ok = ok | 2u8; }
+    if c == 0xD234u16 { ok = ok | 4u8; }
+    ok
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #858");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #858");
+    assert!(
+        out.asm_listing.contains("set 7, h") && out.asm_listing.contains("set 6, h"),
+        "issue #858: GVRAM[off] must lower +0xC000 to `set 7, h; set 6, h`:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("ld de, 0xC000"),
+        "issue #858: neither GVRAM[off] nor add_page_general should emit `ld de, 0xC000`:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 7, "issue #858: Z80 VM execution must return 7");
+}

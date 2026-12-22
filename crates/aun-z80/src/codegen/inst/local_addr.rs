@@ -1757,9 +1757,45 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     }
                 } else if let Some(&(baddr, is_u)) = self.const_addrs.get(base) {
-                    let b_imm = self.fmt_addr_imm(baddr, is_u);
-                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&b_imm)).unwrap();
-                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    let hi = (baddr >> 8) as u8;
+                    let mut h_possible_mask = 0xFFu8;
+                    if *len > 0 {
+                        let max_off = (*len - 1).saturating_mul(u32::from(*elem_size));
+                        if max_off <= 0xFFFF {
+                            h_possible_mask &=
+                                aun_ir::known_bits::mask_up_to((max_off >> 8) as u16) as u8;
+                        }
+                    }
+                    if idx_size == 1 {
+                        let max_off = 255u32.saturating_mul(u32::from(*elem_size));
+                        if max_off <= 0xFFFF {
+                            h_possible_mask &=
+                                aun_ir::known_bits::mask_up_to((max_off >> 8) as u16) as u8;
+                        }
+                    }
+                    if *elem_size == 1 {
+                        let pb = self.possible_bits(eff_index);
+                        h_possible_mask &= (pb >> 8) as u8;
+                    }
+                    // #858: Page-aligned fixed base (e.g. GVRAM @ 0xC000 with off < 0x4000)
+                    // lowers to `set b, h` (preserving A, DE, BC, F and saving 5+ T-states).
+                    if !is_u
+                        && (baddr & 0x00FF) == 0
+                        && hi != 0
+                        && (h_possible_mask & hi) == 0
+                        && hi.count_ones() <= 2
+                    {
+                        for bit in (0u8..8u8).rev() {
+                            if (hi & (1u8 << bit)) != 0 {
+                                emit_inst!(self.asm, Set, b::imm(u16::from(bit)), b::r8(Reg8::H))
+                                    .unwrap();
+                            }
+                        }
+                    } else {
+                        let b_imm = self.fmt_addr_imm(baddr, is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&b_imm)).unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    }
                 } else if let Some((sym, off)) = self.rom_addrs.get(base) {
                     if *off == 0 {
                         emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&sym)).unwrap();

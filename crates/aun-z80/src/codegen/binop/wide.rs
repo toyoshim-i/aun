@@ -1131,6 +1131,55 @@ impl<'a> EmitCtx<'a> {
             self.emit_store_dst_hl(dst);
             return;
         }
+        // #858: Page-aligned 16-bit add (`x +% (hi << 8)`):
+        // - When `x`'s high byte has no overlapping 1-bits with `hi` and `hi.count_ones() <= 2`,
+        //   emit `set b, h` (preserves A, DE, BC, F; 2..4 B, 8..16 T).
+        // - For `hi` in ±1, ±2, emit `inc h` / `dec h` (1..2 B, 4..8 T; preserves A, DE, BC).
+        // - Otherwise emit `ld a, h; add a, hi; ld h, a` (4 B, 15 T vs `ld de, imm; add hl, de`
+        //   4 B, 21 T, and preserves DE).
+        if op == IrBinOp::Add
+            && mode != ArithMode::Saturating
+            && let Some((var_v, c_raw)) = self
+                .const_vals
+                .get(&rhs)
+                .map(|&c| (lhs, c))
+                .or_else(|| self.const_vals.get(&lhs).map(|&c| (rhs, c)))
+        {
+            let w = c_raw as u16;
+            let hi = (w >> 8) as u8;
+            if (w & 0x00FF) == 0 && hi != 0 {
+                self.emit_load_hl_from(var_v);
+                if hi.count_ones() <= 2 && (((self.possible_bits(var_v) >> 8) as u8) & hi) == 0 {
+                    for bit in (0u8..8u8).rev() {
+                        if (hi & (1u8 << bit)) != 0 {
+                            emit_inst!(self.asm, Set, b::imm(u16::from(bit)), b::r8(Reg8::H))
+                                .unwrap();
+                        }
+                    }
+                } else if matches!(hi, 1 | 2 | 0xFE | 0xFF) {
+                    let (is_inc, reps) = match hi {
+                        1 => (true, 1),
+                        2 => (true, 2),
+                        0xFF => (false, 1),
+                        _ => (false, 2),
+                    };
+                    for _ in 0..reps {
+                        if is_inc {
+                            emit_inst!(self.asm, Inc, b::r8(Reg8::H)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Dec, b::r8(Reg8::H)).unwrap();
+                        }
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(u16::from(hi))).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                    self.last_a_val = None;
+                }
+                self.emit_store_dst_hl(dst);
+                return;
+            }
+        }
         // Compact 16-bit bitwise ops with constant mask (avoids `ld de, imm` + redundant high/low byte ops)
         if matches!(op, IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor)
             && let Some((var_v, c_raw)) = self

@@ -416,6 +416,89 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                 }
             }
 
+            // #858: Lower page-aligned `ld de, (K << 8); add hl, de` (4 B, 21 T, clobbers DE)
+            // into `inc h`/`dec h` (K in ±1, ±2) or `ld a, h; add a, K; ld h, a` (4 B, 15 T,
+            // preserves DE) when `DE` and `F` (and `A` for the general case) are dead afterwards.
+            if !in_asm
+                && let Some(LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val: SymExpr::Addr(imm),
+                }) = inst_of(&lines[i])
+                && (*imm & 0x00FF) == 0
+                && *imm != 0
+                && let Some(add_idx) = next_inst_idx(lines, &kinds, i + 1, fn_e)
+                && !((i + 1)..add_idx).any(|k| is_barrier_comment(&lines[k]))
+                && matches!(
+                    inst_of(&lines[add_idx]),
+                    Some(LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    })
+                )
+            {
+                let hi = (*imm >> 8) as u8;
+                let de_f_dead = is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    add_idx + 1,
+                    RegSet::r16(Reg16::DE),
+                    FlagSet::ALL,
+                );
+                if de_f_dead {
+                    if matches!(hi, 1 | 2 | 0xFE | 0xFF) {
+                        let (is_inc, reps) = match hi {
+                            1 => (true, 1),
+                            2 => (true, 2),
+                            0xFF => (false, 1),
+                            _ => (false, 2),
+                        };
+                        for line in &lines[(i + 1)..add_idx] {
+                            out.push(line.clone());
+                        }
+                        for _ in 0..reps {
+                            out.push(LirLine::from(if is_inc {
+                                LirInst::Inc8(Op8::Reg(Reg8::H))
+                            } else {
+                                LirInst::Dec8(Op8::Reg(Reg8::H))
+                            }));
+                        }
+                        changed = true;
+                        i = add_idx + 1;
+                        continue;
+                    }
+                    if is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        add_idx + 1,
+                        RegSet::r8(Reg8::A),
+                        FlagSet::NONE,
+                    ) {
+                        for line in &lines[(i + 1)..add_idx] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(Reg8::H),
+                        }));
+                        out.push(LirLine::from(LirInst::Alu8 {
+                            op: AluOp8::Add,
+                            src: Op8::Imm(hi),
+                        }));
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                        changed = true;
+                        i = add_idx + 1;
+                        continue;
+                    }
+                }
+            }
+
             out.push(lines[i].clone());
             i += 1;
         }
