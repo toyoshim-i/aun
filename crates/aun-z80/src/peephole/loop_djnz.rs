@@ -331,6 +331,17 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
                         }
                         return false;
                     }
+                    if matches!(
+                        inst,
+                        LirInst::Call {
+                            cond: None,
+                            target,
+                        } if target.starts_with("__aun_bank_exit_")
+                    ) {
+                        // `__aun_bank_exit_*` only touches AF/IO/EI, never reads DE or flags.
+                        cur += 1;
+                        continue;
+                    }
                     let eff = inst.effects();
                     if eff.unknown
                         || matches!(
@@ -361,11 +372,17 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
                                 break;
                             }
                             if target.starts_with("__aun_bank_exit_")
-                                && lines[cur].annotations.uses.as_ref().is_some_and(|u| {
-                                    let us =
-                                        u.iter().fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                                    !us.intersects(rem)
-                                })
+                                && lines[cur]
+                                    .annotations
+                                    .uses
+                                    .as_ref()
+                                    .or(lines[cur].annotations.live.as_ref())
+                                    .is_some_and(|u| {
+                                        let us = u
+                                            .iter()
+                                            .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                        !us.intersects(rem)
+                                    })
                             {
                                 break;
                             }
@@ -1138,6 +1155,55 @@ gfx_blit_mask_alu_bb7:
         assert!(
             got.contains("ld (__aun_ram + 43), de") && got.contains("ld b, h\n    ld c, l"),
             "issue #869: must reuse post-ldir DE and HL directly:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue869_reuse_post_ldir_ptrs_through_unfused_bank_exit_call() {
+        let asm = "\
+gfx_blit_mask_alu:
+gfx_blit_mask_alu_bb22:
+    ld h, b
+    ld l, c
+    ld e, (hl)
+    ld a, e
+    and 0x0F
+    ld (__aun_ram + 45), a
+    jp z, gfx_blit_mask_alu_bb7
+    ld d, 0x00
+    ld hl, (__aun_ram + 43)
+    add hl, de
+    push hl
+    ex de, hl
+    ld a, (__aun_ram + 45)
+    ld c, a
+    ld b, 0x00
+    ld hl, (__aun_ram + 46)
+; @aun:asm_begin
+    ldir
+; @aun:asm_end
+    ld a, (__aun_ram + 45)
+    ld l, a
+    ld h, 0x00
+    ex de, hl
+    pop hl
+    add hl, de
+    ld (__aun_ram + 43), hl
+    ld hl, (__aun_ram + 46)
+    add hl, de
+    ld b, h
+    ld c, l
+    jr gfx_blit_mask_alu_bb22
+gfx_blit_mask_alu_bb7:
+    call __aun_bank_exit_HighWindow_ei_d0
+    ret ; @live=b
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = reuse_post_ldir_ptrs(&lines);
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            !got.contains("push hl") && !got.contains("pop hl"),
+            "issue #869: unfused `call __aun_bank_exit_*; ret` must allow post-LDIR DE/HL reuse:\n{got}"
         );
     }
 }

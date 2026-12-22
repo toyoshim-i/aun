@@ -618,9 +618,17 @@ fn is_dead_at_impl(
                                 work.push((tp, rem_regs, rem_flags));
                                 break;
                             }
+                            if ops[0].starts_with("__aun_bank_exit_") && rem_regs == RegSet::NONE {
+                                // `__aun_bank_exit_*` never reads flags.
+                                break;
+                            }
                             if (rem_flags == FlagSet::NONE
                                 || ops[0].starts_with("__aun_bank_exit_"))
-                                && let Some(uses) = &lines[cur].annotations.uses
+                                && let Some(uses) = lines[cur].annotations.uses.as_ref().or(lines
+                                    [cur]
+                                    .annotations
+                                    .live
+                                    .as_ref())
                             {
                                 let use_set = uses
                                     .iter()
@@ -642,6 +650,13 @@ fn is_dead_at_impl(
                             return false;
                         }
                         "call" if ops.len() == 1 => {
+                            if ops[0].starts_with("__aun_bank_exit_") {
+                                // `__aun_bank_exit_*` only clobbers A/flags and never reads regs/flags.
+                                rem_regs = rem_regs.without(RegSet::r8(Reg8::A));
+                                rem_flags = FlagSet::NONE;
+                                cur += 1;
+                                continue;
+                            }
                             if let Some((reads, clobbers)) = known_runtime_call_abi(ops[0].as_str())
                             {
                                 if rem_flags != FlagSet::NONE {
