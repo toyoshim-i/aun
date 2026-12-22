@@ -682,3 +682,75 @@ fn issue872_strided_xor8_loop_promotes_hl_ix_and_hoists_stride() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #872: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue876_hot_caller_avoids_bank_exit_ei_call_sharing() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramAlu @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0x35, 0x00); io_out(0x5F, 0x00); io_out(0x5E, 0x00); }
+                    VramAlu     => { io_out(0x35, 0x80); io_out(0x34, 0xFF); }
+                }
+            }
+        }
+
+        #[space(VramAlu)]
+        static mut GVRAM: [u8; 64] @ 0xC000;
+
+        #[hot]
+        #[inline(never)]
+        fn hot_touch1(i: u8) {
+            with bank(VramAlu) { GVRAM[i as u16] = 0x11u8; }
+        }
+
+        #[hot]
+        #[inline(never)]
+        fn hot_touch2(i: u8) {
+            with bank(VramAlu) { GVRAM[i as u16] = 0x22u8; }
+        }
+
+        #[inline(never)]
+        fn di_touch1(i: u8) {
+            critical { with bank(VramAlu) { GVRAM[i as u16] = 0x33u8; } }
+        }
+
+        #[inline(never)]
+        fn di_touch2(i: u8) {
+            critical { with bank(VramAlu) { GVRAM[i as u16] = 0x44u8; } }
+        }
+
+        pub fn main() -> u8 {
+            hot_touch1(0u8);
+            hot_touch2(1u8);
+            di_touch1(2u8);
+            di_touch2(3u8);
+            1u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #876");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #876");
+    let ei_helper = out
+        .asm_listing
+        .split("\n__aun_bank_exit_HighWindow_HighMainRam_ei")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !ei_helper.is_empty() && !ei_helper.contains("call __aun_bank_exit_"),
+        "issue #876: bank_exit_ei helper called from #[hot] must not pay +27 T call sharing:\n{ei_helper}"
+    );
+}

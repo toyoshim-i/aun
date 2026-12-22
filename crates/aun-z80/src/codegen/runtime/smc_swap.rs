@@ -1286,13 +1286,15 @@ fn bank_helper_body_bytes(program: &IrProgram, key: &BankHelperKey) -> Option<us
     Some(bytes)
 }
 
-/// Outlined `__aun_bank_{enter,exit}_*` helper metadata (#815, #861).
+/// Outlined `__aun_bank_{enter,exit}_*` helper metadata (#815, #861, #876).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SharedBankHelper {
     pub sym: String,
     /// When every call site immediately updates `__aun_dyn_bank_<group>` to the same constant
     /// bank ID, fold `ld a, id; ld (dyn_bank), a` directly into the helper (#861).
     pub dyn_bank_store: Option<(u32, u8)>,
+    /// True when at least one `#[hot]` function calls this helper (#876, #879).
+    pub has_hot_caller: bool,
 }
 
 /// #815 / #861: Collects `BankEnter`/`BankExit` sequences that appear >= 2 times under
@@ -1322,6 +1324,7 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
 
     let mut counts: std::collections::BTreeMap<BankHelperKey, usize> =
         std::collections::BTreeMap::new();
+    let mut hot_keys: std::collections::HashSet<BankHelperKey> = std::collections::HashSet::new();
     for func in &program.functions {
         if func.is_test
             || func.blocks.is_empty()
@@ -1389,6 +1392,9 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
                             }
                         });
                         let k = BankHelperKey::new(is_enter, group, banks, di_or_ei, site_dyn);
+                        if func.is_hot {
+                            hot_keys.insert(k.clone());
+                        }
                         *counts.entry(k).or_insert(0) += 1;
                     }
                 }
@@ -1407,11 +1413,13 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
             && (cnt - 1) * (body_bytes + dyn_bytes) > 3 * cnt + 1
         {
             let sym = key.symbol_name();
+            let has_hot_caller = hot_keys.contains(&key);
             out.insert(
                 key,
                 SharedBankHelper {
                     sym,
                     dyn_bank_store,
+                    has_hot_caller,
                 },
             );
         }
@@ -1435,9 +1443,15 @@ pub(in crate::codegen) fn emit_shared_bank_helpers(
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label(helper.sym.clone()))
             .unwrap();
-        // #861: When both `exit` and `exit_ei` are emitted with the same bank switch and
-        // `dyn_bank_store`, share the non-`ei` body via `call __aun_bank_exit_...; ei; ret`.
-        if !key.is_enter && key.di_or_ei {
+        // #861 / #876 / #879: When both `exit` and `exit_ei` are emitted with the same bank switch
+        // and `dyn_bank_store`, share the non-`ei` body via `call __aun_bank_exit_...; ei; ret`
+        // only under global `OptGoal::Size` when no `#[hot]` function calls `exit_ei` (avoiding
+        // +27 T call/ret overhead on hot bank exits).
+        if !key.is_enter
+            && key.di_or_ei
+            && !helper.has_hot_caller
+            && program.opt_goal == aun_ir::OptGoal::Size
+        {
             let non_ei_key = BankHelperKey {
                 di_or_ei: false,
                 ..key.clone()
