@@ -1001,60 +1001,90 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                 continue;
             };
 
-            // 2. Match `latch_lbl:` -> `ld hl, (m_ptr)` -> 1..=2 `inc/dec hl` -> `ld (m_ptr), hl` -> `djnz hdr`.
-            let Some(latch_st) = prev_nt(body_end, fast_br_idx + 1) else {
+            // 2. Find `latch_lbl:` in `(fast_br_idx + 1)..body_end`, and inside `(latch_idx + 1)..body_end`
+            // find `ld hl, (m_ptr)` -> 1..=2 `inc/dec hl` -> `ld (m_ptr), hl` with no other HL or
+            // `m_ptr` uses or control flow in the latch block.
+            let Some(latch_idx) = ((fast_br_idx + 1)..body_end)
+                .find(|&k| matches!(&fn_lines[k].item, LirItem::Label(lbl) if lbl == &latch_lbl))
+            else {
                 cursor += 1;
                 continue;
             };
-            if !matches!(
-                &fn_lines[latch_st].item,
-                LirItem::Inst(LirInst::St16Mem {
-                    addr,
-                    src: Reg16::HL
-                }) if addr == &m_ptr
-            ) {
-                cursor += 1;
-                continue;
-            }
-            let mut step_idxs: Vec<usize> = Vec::new();
-            let mut step_cur = latch_st;
-            while step_idxs.len() < 2 {
-                let Some(prev) = prev_nt(step_cur, fast_br_idx + 1) else {
-                    break;
-                };
-                if matches!(
-                    fn_lines[prev].item,
-                    LirItem::Inst(LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL))
-                ) {
-                    step_idxs.push(prev);
-                    step_cur = prev;
-                } else {
-                    break;
+            let mut latch_ld_opt: Option<usize> = None;
+            let mut latch_st_opt: Option<usize> = None;
+            let mut latch_ok = true;
+            let mut k = latch_idx + 1;
+            while k < body_end {
+                match &fn_lines[k].item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        k += 1;
+                    }
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    }) if addr == &m_ptr && latch_ld_opt.is_none() => {
+                        let ld_k = k;
+                        let mut step_cnt = 0usize;
+                        let mut scan_k = ld_k + 1;
+                        while step_cnt < 2 {
+                            let Some(nk) = next_nt(scan_k, body_end) else {
+                                break;
+                            };
+                            if matches!(
+                                fn_lines[nk].item,
+                                LirItem::Inst(
+                                    LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL)
+                                )
+                            ) {
+                                step_cnt += 1;
+                                scan_k = nk + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if step_cnt > 0
+                            && let Some(st_k) = next_nt(scan_k, body_end)
+                            && matches!(
+                                &fn_lines[st_k].item,
+                                LirItem::Inst(LirInst::St16Mem {
+                                    addr: st_addr,
+                                    src: Reg16::HL,
+                                }) if st_addr == &m_ptr
+                            )
+                        {
+                            latch_ld_opt = Some(ld_k);
+                            latch_st_opt = Some(st_k);
+                            k = st_k + 1;
+                        } else {
+                            latch_ok = false;
+                            break;
+                        }
+                    }
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if fn_lines[k].inline_asm
+                            || touches_word(&fn_lines[k], &m_ptr)
+                            || eff.unknown
+                            || eff.flow != crate::lir::ControlFlow::Next
+                            || eff.reads.intersects(RegSet::r16(Reg16::HL))
+                            || eff.writes.intersects(RegSet::r16(Reg16::HL))
+                        {
+                            latch_ok = false;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    _ => {
+                        latch_ok = false;
+                        break;
+                    }
                 }
             }
-            if step_idxs.is_empty() {
-                cursor += 1;
-                continue;
-            }
-            let Some(latch_ld) = prev_nt(step_cur, fast_br_idx + 1) else {
+            let (Some(latch_ld), Some(latch_st)) = (latch_ld_opt, latch_st_opt) else {
                 cursor += 1;
                 continue;
             };
-            if !matches!(
-                &fn_lines[latch_ld].item,
-                LirItem::Inst(LirInst::Ld16Mem {
-                    dst: Reg16::HL,
-                    addr
-                }) if addr == &m_ptr
-            ) {
-                cursor += 1;
-                continue;
-            }
-            let Some(latch_idx) = prev_nt(latch_ld, fast_br_idx + 1) else {
-                cursor += 1;
-                continue;
-            };
-            if !matches!(&fn_lines[latch_idx].item, LirItem::Label(lbl) if lbl == &latch_lbl) {
+            if !latch_ok {
                 cursor += 1;
                 continue;
             }
@@ -1069,6 +1099,7 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                 .collect();
             let mut cold_ok = true;
             let mut early_exits: Vec<usize> = Vec::new();
+            let mut cond_early_exits: Vec<(usize, crate::lir::Cond, String)> = Vec::new();
             for (k, line) in fn_lines
                 .iter()
                 .enumerate()
@@ -1103,17 +1134,83 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                             } else if target == &hdr_lbl {
                                 cold_ok = false;
                                 break;
-                            } else if cond.is_none() {
+                            } else if let Some(c) = cond {
+                                // #875: Conditional jump outside the loop (e.g. `jr c, bb_ret`).
+                                cond_early_exits.push((k, *c, target.clone()));
+                            } else {
                                 // Unconditional jump outside the loop: pop saved HL first.
                                 early_exits.push(k);
-                            } else {
-                                cold_ok = false;
-                                break;
                             }
                         }
                         _ => {}
                     },
                     _ => {
+                        cold_ok = false;
+                        break;
+                    }
+                }
+            }
+            let mut dedicated_exit_labels: HashSet<usize> = HashSet::new();
+            let mut invert_last_branch: Option<(usize, crate::lir::Cond, String)> = None;
+            if cold_ok && !cond_early_exits.is_empty() {
+                let last_cold_inst = prev_nt(latch_idx, fast_br_idx + 1);
+                let mut seen_targets: HashSet<String> = HashSet::new();
+                for &(br_k, cond, ref tgt) in &cond_early_exits {
+                    if !seen_targets.insert(tgt.clone()) {
+                        continue;
+                    }
+                    let Some(t_idx) = fn_lines
+                        .iter()
+                        .position(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == tgt))
+                    else {
+                        cold_ok = false;
+                        break;
+                    };
+                    // Check whether `t_idx` is exclusively entered by cold-arm branches (no
+                    // fallthrough from the preceding instruction and no external jumps to `tgt`).
+                    let no_fallthrough = prev_nt(t_idx, 0).is_some_and(|pk| {
+                        matches!(
+                            fn_lines[pk].item,
+                            LirItem::Inst(
+                                LirInst::Ret(None)
+                                    | LirInst::Reti
+                                    | LirInst::Retn
+                                    | LirInst::Jp { cond: None, .. }
+                                    | LirInst::Jr { cond: None, .. }
+                            )
+                        )
+                    });
+                    let has_outside_ref = fn_lines.iter().enumerate().any(|(j, l)| {
+                        if j > fast_br_idx && j < latch_idx {
+                            return false;
+                        }
+                        matches!(
+                            &l.item,
+                            LirItem::Inst(
+                                LirInst::Djnz(t)
+                                    | LirInst::Jr { target: t, .. }
+                                    | LirInst::Jp { target: t, .. }
+                            ) if t == tgt
+                        )
+                    });
+                    if no_fallthrough && !has_outside_ref {
+                        dedicated_exit_labels.insert(t_idx);
+                    } else if last_cold_inst == Some(br_k)
+                        && cond_early_exits.iter().filter(|e| e.2 == *tgt).count() == 1
+                        && invert_last_branch.is_none()
+                    {
+                        let inv = match cond {
+                            crate::lir::Cond::Z => crate::lir::Cond::NZ,
+                            crate::lir::Cond::NZ => crate::lir::Cond::Z,
+                            crate::lir::Cond::C => crate::lir::Cond::NC,
+                            crate::lir::Cond::NC => crate::lir::Cond::C,
+                            crate::lir::Cond::PE => crate::lir::Cond::PO,
+                            crate::lir::Cond::PO => crate::lir::Cond::PE,
+                            crate::lir::Cond::P => crate::lir::Cond::M,
+                            crate::lir::Cond::M => crate::lir::Cond::P,
+                        };
+                        invert_last_branch = Some((br_k, inv, tgt.clone()));
+                    } else {
                         cold_ok = false;
                         break;
                     }
@@ -1177,6 +1274,35 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                     new_fn.push(line.insert_label(slow_pop_lbl.clone()));
                     new_fn.push(LirLine::from(LirInst::Pop(Reg16::HL)));
                 }
+                if let Some((inv_k, inv_cond, ref orig_tgt)) = invert_last_branch
+                    && k == inv_k
+                {
+                    let br_skip = if matches!(
+                        inv_cond,
+                        crate::lir::Cond::Z
+                            | crate::lir::Cond::NZ
+                            | crate::lir::Cond::C
+                            | crate::lir::Cond::NC
+                    ) {
+                        LirInst::Jr {
+                            cond: Some(inv_cond),
+                            target: slow_pop_lbl.clone(),
+                        }
+                    } else {
+                        LirInst::Jp {
+                            cond: Some(inv_cond),
+                            target: slow_pop_lbl.clone(),
+                        }
+                    };
+                    new_fn.push(LirLine::from(br_skip));
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                    new_fn.push(LirLine::from(LirInst::Jp {
+                        cond: None,
+                        target: orig_tgt.clone(),
+                    }));
+                    continue;
+                }
                 if early_exits.contains(&k) {
                     new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
                     new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
@@ -1193,6 +1319,10 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                     }
                 }
                 new_fn.push(cloned);
+                if dedicated_exit_labels.contains(&k) {
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                    new_fn.push(LirLine::from(LirInst::Inc16(Reg16::SP)));
+                }
                 if k == fast_br_idx {
                     new_fn.push(LirLine::from(LirInst::Push(Reg16::HL)));
                 }

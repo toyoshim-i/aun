@@ -1240,3 +1240,75 @@ fn issue872_two_strided_xor_loops_in_one_fn_both_promote() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #872 dual: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue875_cold_arm_clobbers_hl_and_conditional_early_exit() {
+    // Reproduces the `caps_overlap_rect` shape where the cold arm clobbers `HL`
+    // (computing `RZ_CAP_COL_Y + 2*(6-b)`) AND exits via a conditional `jr c, bb_ret`.
+    let src = r#"
+        static mut CAP_VIS: [u8; 6] = [0u8; 6];
+        static mut CAP_COL_Y: [u8; 12] = [0u8; 12];
+        static mut AUX: [u8; 6] = [0u8; 6];
+
+        #[inline(never)]
+        fn caps_overlap_clobber_hl(col: u8, y: u8, w: u8, h: u8) -> bool {
+            let col_end: u8 = col +% w;
+            let y_end: u8 = y +% h;
+            for i in 0u8..6u8 {
+                if CAP_VIS[i] == 0u8 {
+                    continue;
+                }
+                let idx: u8 = (i << 1u8) +% AUX[i];
+                let cc: u8 = CAP_COL_Y[idx];
+                let cy: u8 = CAP_COL_Y[idx +% 1u8];
+                if cc < col_end && col < cc +% 3u8 && cy < y_end && y < cy +% 9u8 {
+                    return true;
+                }
+            }
+            false
+        }
+
+        pub fn main() -> u8 {
+            CAP_VIS[3] = 1u8;
+            CAP_COL_Y[6] = 10u8;
+            CAP_COL_Y[7] = 20u8;
+            let hit = caps_overlap_clobber_hl(11u8, 22u8, 4u8, 4u8);
+            let miss = caps_overlap_clobber_hl(30u8, 22u8, 4u8, 4u8);
+            if hit && !miss { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #875 cold");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #875 cold");
+    let fn_asm = out
+        .asm_listing
+        .split("\ncaps_overlap_clobber_hl:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        fn_asm.contains(":\n    ld a, (hl)\n    or a\n    jr z,"),
+        "issue #875: fast path must test `ld a, (hl); or a; jr z` with zero RAM reload:\n{fn_asm}"
+    );
+    let in_loop = fn_asm
+        .split("caps_overlap_clobber_hl_bb2:")
+        .nth(1)
+        .unwrap_or("")
+        .split("djnz ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        in_loop.contains("inc hl")
+            && !in_loop.contains("ld hl, (__aun_ram")
+            && !in_loop.contains("), hl"),
+        "issue #875: loop must keep scan pointer in HL with zero RAM reload/store:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #875 cold: Z80 VM execution must return 1");
+}
