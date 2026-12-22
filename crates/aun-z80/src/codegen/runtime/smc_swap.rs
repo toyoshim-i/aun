@@ -1220,13 +1220,15 @@ fn issue659_masked_bank_writes_use_immediates() {
     }
 }
 
-/// Canonical key for a compiler-synthesized `BankEnter` or `BankExit` sequence (#815).
+/// Canonical key for a compiler-synthesized `BankEnter` or `BankExit` sequence (#815, #861).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BankHelperKey {
     pub is_enter: bool,
     pub group: String,
     pub banks: Vec<String>,
     pub di_or_ei: bool,
+    /// Optional immediately-following `__aun_dyn_bank_<group> = id` store folded into the helper.
+    pub dyn_bank_store: Option<(u32, u8)>,
 }
 
 impl BankHelperKey {
@@ -1235,6 +1237,7 @@ impl BankHelperKey {
         group: &str,
         banks: &[String],
         di_or_ei: bool,
+        dyn_bank_store: Option<(u32, u8)>,
     ) -> Self {
         let mut sorted = banks.to_vec();
         sorted.sort();
@@ -1243,6 +1246,7 @@ impl BankHelperKey {
             group: group.to_string(),
             banks: sorted,
             di_or_ei,
+            dyn_bank_store,
         }
     }
 
@@ -1262,6 +1266,9 @@ impl BankHelperKey {
         if self.di_or_ei {
             sym.push_str(if self.is_enter { "_di" } else { "_ei" });
         }
+        if let Some((_, id)) = self.dyn_bank_store {
+            sym.push_str(&format!("_d{id}"));
+        }
         sym
     }
 }
@@ -1279,12 +1286,22 @@ fn bank_helper_body_bytes(program: &IrProgram, key: &BankHelperKey) -> Option<us
     Some(bytes)
 }
 
-/// #815: Collects `BankEnter`/`BankExit` sequences that appear >= 2 times under `goal = "size"`
-/// in functions outside the switched `bank_group` window and where outlining saves bytes.
+/// Outlined `__aun_bank_{enter,exit}_*` helper metadata (#815, #861).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedBankHelper {
+    pub sym: String,
+    /// When every call site immediately updates `__aun_dyn_bank_<group>` to the same constant
+    /// bank ID, fold `ld a, id; ld (dyn_bank), a` directly into the helper (#861).
+    pub dyn_bank_store: Option<(u32, u8)>,
+}
+
+/// #815 / #861: Collects `BankEnter`/`BankExit` sequences that appear >= 2 times under
+/// `goal = "size"` in functions outside the switched `bank_group` window and where outlining
+/// saves bytes, folding uniform `__aun_dyn_bank_<group>` stores into the helper.
 pub(in crate::codegen) fn collect_shared_bank_helpers(
     program: &IrProgram,
     code_origin: u16,
-) -> std::collections::HashMap<BankHelperKey, String> {
+) -> std::collections::HashMap<BankHelperKey, SharedBankHelper> {
     let mut out = std::collections::HashMap::new();
     let Some(target) = &program.target else {
         return out;
@@ -1292,6 +1309,17 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
     if target.bank_groups.is_empty() {
         return out;
     }
+    let dyn_bank_gids: std::collections::HashMap<&str, u32> = program
+        .globals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            g.name
+                .strip_prefix("__aun_dyn_bank_")
+                .map(|grp| (grp, i as u32))
+        })
+        .collect();
+
     let mut counts: std::collections::BTreeMap<BankHelperKey, usize> =
         std::collections::BTreeMap::new();
     for func in &program.functions {
@@ -1301,29 +1329,66 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
         {
             continue;
         }
+        let mut addr_globals: std::collections::HashMap<aun_ir::ValueId, u32> =
+            std::collections::HashMap::new();
+        let mut const_ints: std::collections::HashMap<aun_ir::ValueId, i64> =
+            std::collections::HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
-                let key = match inst {
+                match inst {
+                    IrInst::AddrGlobal { dst, global } => {
+                        addr_globals.insert(*dst, *global);
+                    }
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_ints.insert(*dst, *val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                let raw = match inst {
                     IrInst::BankEnter {
                         group,
                         banks,
                         needs_di,
-                    } => Some(BankHelperKey::new(true, group, banks, *needs_di)),
+                    } => Some((true, group.as_str(), banks.as_slice(), *needs_di)),
                     IrInst::BankExit {
                         group,
                         restore_banks,
                         restore_ei,
-                    } => Some(BankHelperKey::new(false, group, restore_banks, *restore_ei)),
+                    } => Some((false, group.as_str(), restore_banks.as_slice(), *restore_ei)),
                     _ => None,
                 };
-                if let Some(k) = key {
+                if let Some((is_enter, group, banks, di_or_ei)) = raw {
                     // Never place a helper inside the switched bank_group window.
                     let resident_in_window = target
                         .bank_groups
                         .iter()
-                        .find(|g| g.name == k.group)
+                        .find(|g| g.name == group)
                         .is_none_or(|g| code_origin >= g.start && code_origin <= g.end);
                     if !resident_in_window {
+                        let site_dyn = dyn_bank_gids.get(group).and_then(|&dgid| {
+                            let next = bb.insts[(idx + 1)..].iter().find(|ni| {
+                                !matches!(ni, IrInst::AddrGlobal { .. } | IrInst::ConstInt { .. })
+                            })?;
+                            if let IrInst::StorePtr {
+                                addr,
+                                val,
+                                ty: aun_ir::IrType::Int(aun_ir::IntType::U8),
+                                volatile: false,
+                            } = next
+                                && addr_globals.get(addr) == Some(&dgid)
+                                && let Some(&v) = const_ints.get(val)
+                                && (0..=255).contains(&v)
+                            {
+                                Some((dgid, v as u8))
+                            } else {
+                                None
+                            }
+                        });
+                        let k = BankHelperKey::new(is_enter, group, banks, di_or_ei, site_dyn);
                         *counts.entry(k).or_insert(0) += 1;
                     }
                 }
@@ -1331,36 +1396,76 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
         }
     }
     for (key, cnt) in counts {
+        let dyn_bank_store = key.dyn_bank_store;
+        let dyn_bytes = match dyn_bank_store {
+            Some((_, 0)) => 4,
+            Some(_) => 5,
+            None => 0,
+        };
         if cnt >= 2
             && let Some(body_bytes) = bank_helper_body_bytes(program, &key)
-            && (cnt - 1) * body_bytes > 3 * cnt + 1
+            && (cnt - 1) * (body_bytes + dyn_bytes) > 3 * cnt + 1
         {
             let sym = key.symbol_name();
-            out.insert(key, sym);
+            out.insert(
+                key,
+                SharedBankHelper {
+                    sym,
+                    dyn_bank_store,
+                },
+            );
         }
     }
     out
 }
 
-/// Emits shared `__aun_bank_{enter,exit}_*` Resident helpers (#815).
+/// Emits shared `__aun_bank_{enter,exit}_*` Resident helpers (#815, #861).
 pub(in crate::codegen) fn emit_shared_bank_helpers(
     program: &IrProgram,
-    helpers: &std::collections::HashMap<BankHelperKey, String>,
+    layout: &crate::codegen::RamLayout,
+    helpers: &std::collections::HashMap<BankHelperKey, SharedBankHelper>,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
     if helpers.is_empty() {
         return Ok(());
     }
-    let mut sorted: Vec<(&BankHelperKey, &String)> = helpers.iter().collect();
-    sorted.sort_by(|a, b| a.1.cmp(b.1));
-    for (key, sym) in sorted {
+    let mut sorted: Vec<(&BankHelperKey, &SharedBankHelper)> = helpers.iter().collect();
+    sorted.sort_by(|a, b| a.1.sym.cmp(&b.1.sym));
+    for (key, helper) in sorted {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(sym.clone()))
+        asm.emit_item(crate::lir::LirItem::Label(helper.sym.clone()))
             .unwrap();
+        // #861: When both `exit` and `exit_ei` are emitted with the same bank switch and
+        // `dyn_bank_store`, share the non-`ei` body via `call __aun_bank_exit_...; ei; ret`.
+        if !key.is_enter && key.di_or_ei {
+            let non_ei_key = BankHelperKey {
+                di_or_ei: false,
+                ..key.clone()
+            };
+            if let Some(non_ei) = helpers.get(&non_ei_key)
+                && non_ei.dyn_bank_store == helper.dyn_bank_store
+            {
+                emit_inst!(asm, Call, b::symbol(non_ei.sym.clone())).unwrap();
+                emit_inst!(asm, Ei).unwrap();
+                emit_inst!(asm, Ret).unwrap();
+                continue;
+            }
+        }
         if key.is_enter && key.di_or_ei {
             emit_inst!(asm, Di).unwrap();
         }
         emit_bank_switch(program, &key.group, &key.banks, asm)?;
+        if let Some((gid, id)) = helper.dyn_bank_store
+            && let Some(&ga) = layout.global_addrs.get(&gid)
+        {
+            if id == 0 {
+                emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+            } else {
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(u16::from(id))).unwrap();
+            }
+            let mem = crate::codegen::fmt_uchiguri_mem(layout.ram_base, ga);
+            emit_inst!(asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
+        }
         if !key.is_enter && key.di_or_ei {
             emit_inst!(asm, Ei).unwrap();
         }

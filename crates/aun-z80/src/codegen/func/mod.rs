@@ -2142,6 +2142,7 @@ pub(super) fn emit_function(
         opts: env.opts.clone(),
         shared_muls: env.shared_muls,
         shared_bank_helpers: env.shared_bank_helpers,
+        last_folded_dyn_bank: None,
         fused_skip_insts: &fused_skip_insts,
         fused_ix_step: &fused_ix_step,
         fused_reg_step: &fused_reg_step,

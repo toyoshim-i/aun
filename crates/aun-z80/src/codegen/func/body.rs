@@ -451,6 +451,7 @@ impl<'a> EmitCtx<'a> {
             let scan_skip_ii = scan_by_preheader
                 .get(&bb_idx)
                 .and_then(|&si| scan_loops[si].preheader_ix_init.map(|(ii, _)| ii));
+            self.last_folded_dyn_bank = None;
             for (inst_idx, inst) in bb.insts[..inst_count].iter().enumerate() {
                 if self.fused_skip_insts.contains(&(bb_idx, inst_idx))
                     || scan_skip_ii == Some(inst_idx)
@@ -458,6 +459,16 @@ impl<'a> EmitCtx<'a> {
                     || abs_diff_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
                 {
                     continue;
+                }
+                if !matches!(
+                    inst,
+                    IrInst::BankEnter { .. }
+                        | IrInst::BankExit { .. }
+                        | IrInst::AddrGlobal { .. }
+                        | IrInst::ConstInt { .. }
+                        | IrInst::StorePtr { .. }
+                ) {
+                    self.last_folded_dyn_bank = None;
                 }
                 self.emit_inst(bb_idx, inst_idx, inst)?;
             }

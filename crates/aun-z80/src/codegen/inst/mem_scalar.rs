@@ -755,6 +755,18 @@ impl<'a> EmitCtx<'a> {
                 ty,
                 volatile,
             } => {
+                // #861: Skip redundant `__aun_dyn_bank_<group>` store already folded into the
+                // immediately preceding outlined `__aun_bank_{enter,exit}_*` helper call.
+                if !*volatile
+                    && let Some((gid, id)) = self.last_folded_dyn_bank.take()
+                    && matches!(
+                        self.const_addr_srcs.get(addr),
+                        Some(&crate::codegen::ConstAddrSrc::Global(g)) if g == gid
+                    )
+                    && self.const_vals.get(val) == Some(&(id as i64))
+                {
+                    return Ok(());
+                }
                 let sz = self.program.type_size(ty);
                 let narrow_volatile_hl_store = *volatile
                     && sz == 1

@@ -2213,3 +2213,133 @@ fn issue866_omit_dead_mulfix_s16_when_only_trunc_used() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #866: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue861_folds_dyn_bank_store_and_shares_exit_ei_body() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBE00..0xBFFF;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank HighMainRam @ 0xC000..0xFFFF;
+                bank VramAlu @ 0xC000..0xFFFF requires di;
+                default HighMainRam;
+                switch(to) {
+                    HighMainRam => { io_out(0x35, 0x00); io_out(0x5F, 0x00); }
+                    VramAlu     => { io_out(0x35, 0x80); io_out(0x34, 0xFF); }
+                }
+            }
+        }
+
+        #[space(VramAlu)]
+        static mut GVRAM: [u8; 64] @ 0xC000;
+
+        #[inline(never)]
+        #[requires(bank(HighMainRam | VramAlu))]
+        fn poly_touch(i: u8) -> u8 {
+            with bank(VramAlu) {
+                GVRAM[i as u16] = i;
+            }
+            i
+        }
+
+        #[inline(never)]
+        fn f1(i: u8) {
+            with bank(VramAlu) {
+                GVRAM[i as u16] = 0x11u8;
+            }
+        }
+
+        #[inline(never)]
+        fn f2(i: u8) {
+            with bank(VramAlu) {
+                GVRAM[i as u16] = 0x22u8;
+            }
+        }
+
+        #[inline(never)]
+        fn f3_di(i: u8) {
+            critical {
+                with bank(VramAlu) {
+                    GVRAM[i as u16] = 0x33u8;
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn f4_di(i: u8) {
+            critical {
+                with bank(VramAlu) {
+                    GVRAM[i as u16] = 0x44u8;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            f1(0u8);
+            f2(1u8);
+            f3_di(2u8);
+            f4_di(3u8);
+            poly_touch(4u8)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #861");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile #861");
+    let asm = &out.asm_listing;
+    // 1. Both exit and exit_ei helpers are emitted (with folded dyn_bank store `_d0`), and
+    //    exit_ei shares exit's body via `call`.
+    let exit_ei = asm
+        .split("__aun_bank_exit_HighWindow_HighMainRam_ei_d0:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        exit_ei.contains("call __aun_bank_exit_HighWindow_HighMainRam_d0")
+            && exit_ei.contains("\n    ei\n"),
+        "issue #861: exit_ei helper must share non-ei exit body via call + ei + ret:\n{asm}"
+    );
+    // 2. The `__aun_dyn_bank_HighWindow` store is folded inside both enter and exit helpers,
+    //    NOT repeated at every `f1`/`f2`/`f3_di`/`f4_di` call site.
+    let enter_d1 = asm
+        .split("__aun_bank_enter_HighWindow_VramAlu_d1:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let exit_plain = asm
+        .split("__aun_bank_exit_HighWindow_HighMainRam_d0:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        asm.contains("__aun_bank_enter_HighWindow_VramAlu_di_d1:")
+            && enter_d1.contains("ld (__aun_ram")
+            && exit_plain.contains("ld (__aun_ram"),
+        "issue #861: bank enter/exit helpers must fold __aun_dyn_bank store inside the helpers:\n{asm}"
+    );
+    let f1_asm = asm
+        .split("\nf1:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !f1_asm.is_empty() && !f1_asm.contains("__aun_ram"),
+        "issue #861: f1 must not emit __aun_dyn_bank store at call site:\n{f1_asm}"
+    );
+}

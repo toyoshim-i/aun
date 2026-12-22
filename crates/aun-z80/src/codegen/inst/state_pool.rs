@@ -1430,13 +1430,14 @@ impl<'a> EmitCtx<'a> {
                 banks,
                 needs_di,
             } => {
-                let key =
-                    crate::codegen::runtime::BankHelperKey::new(true, group, banks, *needs_di);
-                if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
-                    && let Some(sym) = self.shared_bank_helpers.get(&key)
+                if let Some((sym, dyn_bank_store)) = self
+                    .lookup_shared_bank_helper(bb_idx, inst_idx, true, group, banks, *needs_di)
+                    .map(|h| (h.sym.clone(), h.dyn_bank_store))
                 {
-                    emit_inst!(self.asm, Call, b::symbol(sym.clone())).unwrap();
+                    emit_inst!(self.asm, Call, b::symbol(sym)).unwrap();
+                    self.last_folded_dyn_bank = dyn_bank_store;
                 } else {
+                    self.last_folded_dyn_bank = None;
                     if *needs_di {
                         emit_inst!(self.asm, Di).unwrap();
                     }
@@ -1448,17 +1449,21 @@ impl<'a> EmitCtx<'a> {
                 restore_banks,
                 restore_ei,
             } => {
-                let key = crate::codegen::runtime::BankHelperKey::new(
-                    false,
-                    group,
-                    restore_banks,
-                    *restore_ei,
-                );
-                if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
-                    && let Some(sym) = self.shared_bank_helpers.get(&key)
+                if let Some((sym, dyn_bank_store)) = self
+                    .lookup_shared_bank_helper(
+                        bb_idx,
+                        inst_idx,
+                        false,
+                        group,
+                        restore_banks,
+                        *restore_ei,
+                    )
+                    .map(|h| (h.sym.clone(), h.dyn_bank_store))
                 {
-                    emit_inst!(self.asm, Call, b::symbol(sym.clone())).unwrap();
+                    emit_inst!(self.asm, Call, b::symbol(sym)).unwrap();
+                    self.last_folded_dyn_bank = dyn_bank_store;
                 } else {
+                    self.last_folded_dyn_bank = None;
                     emit_bank_switch(self.program, group, restore_banks, self.asm)?;
                     if *restore_ei {
                         emit_inst!(self.asm, Ei).unwrap();

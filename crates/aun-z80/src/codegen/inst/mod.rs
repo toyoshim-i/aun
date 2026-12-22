@@ -22,6 +22,96 @@ impl<'a> EmitCtx<'a> {
         self.hl_val = None;
     }
 
+    /// Looks up a matching outlined `__aun_bank_{enter,exit}_*` helper for `Size` functions,
+    /// preferring the variant that folds an immediately-following `__aun_dyn_bank_<group>` store (#861).
+    pub(super) fn lookup_shared_bank_helper(
+        &self,
+        bb_idx: usize,
+        inst_idx: usize,
+        is_enter: bool,
+        group: &str,
+        banks: &[String],
+        di_or_ei: bool,
+    ) -> Option<&crate::codegen::runtime::SharedBankHelper> {
+        if self.program.fn_opt_goal(self.func.id) != aun_ir::OptGoal::Size {
+            return None;
+        }
+        let next_dyn = self.next_dyn_bank_store(bb_idx, inst_idx, group);
+        next_dyn
+            .and_then(|d| {
+                self.shared_bank_helpers
+                    .get(&crate::codegen::runtime::BankHelperKey::new(
+                        is_enter,
+                        group,
+                        banks,
+                        di_or_ei,
+                        Some(d),
+                    ))
+            })
+            .or_else(|| {
+                self.shared_bank_helpers
+                    .get(&crate::codegen::runtime::BankHelperKey::new(
+                        is_enter, group, banks, di_or_ei, None,
+                    ))
+            })
+    }
+
+    /// Detects an immediately-following `StorePtr(__aun_dyn_bank_<group>, const_id)` after
+    /// `BankEnter`/`BankExit` at `(bb_idx, inst_idx)` so codegen can call the folded helper (#861).
+    pub(super) fn next_dyn_bank_store(
+        &self,
+        bb_idx: usize,
+        inst_idx: usize,
+        group: &str,
+    ) -> Option<(u32, u8)> {
+        let dyn_name = format!("__aun_dyn_bank_{group}");
+        let dgid = self
+            .program
+            .globals
+            .iter()
+            .position(|g| g.name == dyn_name)? as u32;
+        let bb = &self.func.blocks[bb_idx];
+        let mut local_addr_gid: Option<(ValueId, u32)> = None;
+        let mut local_const_int: Option<(ValueId, i64)> = None;
+        for ni in &bb.insts[(inst_idx + 1)..] {
+            match ni {
+                IrInst::AddrGlobal { dst, global } => {
+                    if *global == dgid {
+                        local_addr_gid = Some((*dst, *global));
+                    }
+                }
+                IrInst::ConstInt { dst, val, .. } => {
+                    local_const_int = Some((*dst, *val));
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty: aun_ir::IrType::Int(aun_ir::IntType::U8),
+                    volatile: false,
+                } => {
+                    let addr_ok = local_addr_gid.is_some_and(|(d, g)| d == *addr && g == dgid)
+                        || matches!(
+                            self.const_addr_srcs.get(addr),
+                            Some(&crate::codegen::ConstAddrSrc::Global(g)) if g == dgid
+                        );
+                    let val_c = local_const_int
+                        .filter(|&(d, _)| d == *val)
+                        .map(|(_, v)| v)
+                        .or_else(|| self.const_vals.get(val).copied());
+                    if addr_ok
+                        && let Some(v) = val_c
+                        && (0..=255).contains(&v)
+                    {
+                        return Some((dgid, v as u8));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(super) fn invalidate_hl_on_store_ptr(&mut self, addr: ValueId, sz: u16) {
         if let Some((HlBase::RamPtr(ptr_addr), _)) = self.hl_ptr {
             if let Some(&(fixed_addr, true)) = self.const_addrs.get(&addr) {
