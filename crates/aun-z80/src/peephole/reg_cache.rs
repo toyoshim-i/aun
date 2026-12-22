@@ -1398,20 +1398,15 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         // Cross-register copy from already-cached 16-bit pair (2B/8T vs 3B/16T)
                         if dst_l == "hl" && cache.de_addrs.contains(&addr) {
-                            out.push(LirLine::from(b::build(
-                                b::Opcode::Ld,
-                                vec![
-                                    b::Arg::R8(crate::lir::Reg8::H),
-                                    b::Arg::R8(crate::lir::Reg8::D),
-                                ],
-                            )));
-                            out.push(LirLine::from(b::build(
-                                b::Opcode::Ld,
-                                vec![
-                                    b::Arg::R8(crate::lir::Reg8::L),
-                                    b::Arg::R8(crate::lir::Reg8::E),
-                                ],
-                            )));
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: crate::lir::Reg8::H,
+                                src: crate::lir::Op8::Reg(crate::lir::Reg8::D),
+                            }));
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: crate::lir::Reg8::L,
+                                src: crate::lir::Op8::Reg(crate::lir::Reg8::E),
+                            }));
+                            cache.invalidate_r8("hl");
                             cache.hl_addrs = cache.de_addrs.clone();
                             cache.hl_ix_disp = cache.de_ix_disp;
                             cache.hl_base_off = None;
@@ -1420,20 +1415,15 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             continue;
                         }
                         if dst_l == "de" && cache.hl_addrs.contains(&addr) {
-                            out.push(LirLine::from(b::build(
-                                b::Opcode::Ld,
-                                vec![
-                                    b::Arg::R8(crate::lir::Reg8::D),
-                                    b::Arg::R8(crate::lir::Reg8::H),
-                                ],
-                            )));
-                            out.push(LirLine::from(b::build(
-                                b::Opcode::Ld,
-                                vec![
-                                    b::Arg::R8(crate::lir::Reg8::E),
-                                    b::Arg::R8(crate::lir::Reg8::L),
-                                ],
-                            )));
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: crate::lir::Reg8::D,
+                                src: crate::lir::Op8::Reg(crate::lir::Reg8::H),
+                            }));
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: crate::lir::Reg8::E,
+                                src: crate::lir::Op8::Reg(crate::lir::Reg8::L),
+                            }));
+                            cache.invalidate_r8("de");
                             cache.de_addrs = cache.hl_addrs.clone();
                             cache.de_ix_disp = cache.hl_ix_disp;
                             cache.de_imm = None;

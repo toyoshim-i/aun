@@ -124,60 +124,11 @@ pub(crate) fn ldi_run_template(count: u16) -> String {
     s
 }
 
-/// Returns `true` if a dominating `if slot == 0 { return/exit }` branch proves `slot != 0`
-/// on entry to `target_bb` without any intervening store to `slot` (#832).
+/// Returns `true` if a dominating branch proves `slot != 0` on entry to `target_bb`
+/// without any intervening store to `slot` (#832, #862).
 fn is_slot_proven_nonzero_by_dom(f: &IrFunction, target_bb: BlockId, slot: SlotId) -> bool {
     let cfg = aun_ir::cfg::Cfg::build(f);
-    let mut_in_fn = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot));
-    if mut_in_fn {
-        return false;
-    }
-    for dom_bb in &f.blocks {
-        if dom_bb.id == target_bb || !cfg.dominates(dom_bb.id, target_bb) {
-            continue;
-        }
-        let Terminator::Branch {
-            cond,
-            then_bb,
-            else_bb,
-        } = dom_bb.term
-        else {
-            continue;
-        };
-        let Some(IrInst::BinOp { op, lhs, rhs, .. }) =
-            dom_bb.insts.iter().rev().find(|i| i.dst() == Some(cond))
-        else {
-            continue;
-        };
-        let is_slot = |v: ValueId| {
-            dom_bb.insts.iter().any(
-                |i| matches!(i, IrInst::LoadLocal { dst, slot: s, .. } if *dst == v && *s == slot),
-            )
-        };
-        let is_zero = |v: ValueId| {
-            dom_bb
-                .insts
-                .iter()
-                .any(|i| matches!(i, IrInst::ConstInt { dst, val: 0, .. } if *dst == v))
-        };
-        let nz_arm = match op {
-            IrBinOp::Eq if (is_slot(*lhs) && is_zero(*rhs)) || (is_slot(*rhs) && is_zero(*lhs)) => {
-                else_bb
-            }
-            IrBinOp::Ne if (is_slot(*lhs) && is_zero(*rhs)) || (is_slot(*rhs) && is_zero(*lhs)) => {
-                then_bb
-            }
-            _ => continue,
-        };
-        if cfg.dominates(nz_arm, target_bb) {
-            return true;
-        }
-    }
-    false
+    aun_ir::loop_opt::is_slot_proven_nonzero_at(f, &cfg, target_bb, slot)
 }
 
 /// Drops pure instructions in `block_id` whose `dst` value is never used anywhere in `f` (#836).

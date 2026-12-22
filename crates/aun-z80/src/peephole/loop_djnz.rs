@@ -7,7 +7,7 @@ use super::buffer::LineBuffer;
 use super::index_copy::collect_fn_spans;
 use super::loop_hl::is_regpair_dead_from;
 use super::{RuleKind, rule_view};
-use crate::lir::{LirInst, LirLine, Reg16, RegSet, SymExpr};
+use crate::lir::{LirInst, LirLine, Op8, Reg8, Reg16, RegSet, SymExpr};
 
 pub(super) fn keep_djnz_cursor_in_hl(
     lines: &[LirLine],
@@ -257,4 +257,210 @@ pub(super) fn keep_djnz_cursor_in_hl(
     }
 
     out
+}
+
+pub(super) enum PostLdirSink {
+    Mem(SymExpr),
+    Bc,
+}
+
+pub(super) type SharedPostLdirMatch = (usize, Vec<(bool, PostLdirSink)>, bool);
+
+/// #862: Matches `DE = zext(m_w)` followed by 1-2 `ld hl, (m_src|m_dst); add hl, de; <sink>`
+/// updates after a 1D `ldir`, where `<sink>` is `ld (m_out), hl` or `ld b, h; ld c, l`.
+pub(super) fn match_shared_post_ldir_sinks(
+    kinds: &[RuleKind],
+    end: usize,
+    start_pos: usize,
+    m_w: &SymExpr,
+    src_mem: Option<&SymExpr>,
+    dst_mem: Option<&SymExpr>,
+    a_holds_cnt: bool,
+) -> Option<SharedPostLdirMatch> {
+    let next_code = |mut q: usize| -> Option<usize> {
+        while q < end {
+            match &kinds[q] {
+                RuleKind::EmptyOrComment => q += 1,
+                RuleKind::Inst { .. } => return Some(q),
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut pos = next_code(start_pos)?;
+    let mut touches_a = false;
+    let mut has_a_w = a_holds_cnt;
+    if let RuleKind::Inst {
+        inst: LirInst::LdMem8 { dst: Reg8::A, addr },
+        ..
+    } = &kinds[pos]
+        && addr == m_w
+    {
+        touches_a = true;
+        has_a_w = true;
+        pos = next_code(pos + 1)?;
+    }
+    if !has_a_w {
+        return None;
+    }
+    let i0 = match &kinds[pos] {
+        RuleKind::Inst { inst, .. } => inst,
+        _ => return None,
+    };
+    let p1 = next_code(pos + 1)?;
+    let i1 = match &kinds[p1] {
+        RuleKind::Inst { inst, .. } => inst,
+        _ => return None,
+    };
+    pos = if (matches!(
+        i0,
+        LirInst::Ld8 {
+            dst: Reg8::L,
+            src: Op8::Reg(Reg8::A)
+        }
+    ) && matches!(
+        i1,
+        LirInst::Ld8 {
+            dst: Reg8::H,
+            src: Op8::Imm(0)
+        }
+    )) || (matches!(
+        i0,
+        LirInst::Ld8 {
+            dst: Reg8::H,
+            src: Op8::Imm(0)
+        }
+    ) && matches!(
+        i1,
+        LirInst::Ld8 {
+            dst: Reg8::L,
+            src: Op8::Reg(Reg8::A)
+        }
+    )) {
+        let p2 = next_code(p1 + 1)?;
+        if !matches!(
+            kinds[p2],
+            RuleKind::Inst {
+                inst: LirInst::ExDeHl,
+                ..
+            }
+        ) {
+            return None;
+        }
+        p2 + 1
+    } else if (matches!(
+        i0,
+        LirInst::Ld8 {
+            dst: Reg8::E,
+            src: Op8::Reg(Reg8::A)
+        }
+    ) && matches!(
+        i1,
+        LirInst::Ld8 {
+            dst: Reg8::D,
+            src: Op8::Imm(0)
+        }
+    )) || (matches!(
+        i0,
+        LirInst::Ld8 {
+            dst: Reg8::D,
+            src: Op8::Imm(0)
+        }
+    ) && matches!(
+        i1,
+        LirInst::Ld8 {
+            dst: Reg8::E,
+            src: Op8::Reg(Reg8::A)
+        }
+    )) {
+        p1 + 1
+    } else {
+        return None;
+    };
+
+    let mut sinks: Vec<(bool, PostLdirSink)> = Vec::new();
+    for _ in 0..2 {
+        let Some(ld_i) = next_code(pos) else { break };
+        let RuleKind::Inst {
+            inst:
+                LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr,
+                },
+            ..
+        } = &kinds[ld_i]
+        else {
+            break;
+        };
+        let is_src = if src_mem == Some(addr) && !sinks.iter().any(|(s, _)| *s) {
+            true
+        } else if dst_mem == Some(addr) && !sinks.iter().any(|(s, _)| !*s) {
+            false
+        } else {
+            break;
+        };
+        let Some(add_i) = next_code(ld_i + 1) else {
+            break;
+        };
+        if !matches!(
+            kinds[add_i],
+            RuleKind::Inst {
+                inst: LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::DE,
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+        let Some(st_i) = next_code(add_i + 1) else {
+            break;
+        };
+        match &kinds[st_i] {
+            RuleKind::Inst {
+                inst:
+                    LirInst::St16Mem {
+                        addr: out_addr,
+                        src: Reg16::HL,
+                    },
+                ..
+            } => {
+                sinks.push((is_src, PostLdirSink::Mem(out_addr.clone())));
+                pos = st_i + 1;
+            }
+            RuleKind::Inst {
+                inst:
+                    LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Reg(Reg8::H),
+                    },
+                ..
+            } => {
+                let Some(st2_i) = next_code(st_i + 1) else {
+                    break;
+                };
+                if !matches!(
+                    kinds[st2_i],
+                    RuleKind::Inst {
+                        inst: LirInst::Ld8 {
+                            dst: Reg8::C,
+                            src: Op8::Reg(Reg8::L),
+                        },
+                        ..
+                    }
+                ) {
+                    break;
+                }
+                sinks.push((is_src, PostLdirSink::Bc));
+                pos = st2_i + 1;
+            }
+            _ => break,
+        }
+    }
+    if sinks.is_empty() {
+        None
+    } else {
+        Some((pos, sinks, touches_a))
+    }
 }

@@ -6,6 +6,7 @@
 use super::buffer::LineBuffer;
 use super::hal_cleanups_ext::{emit_ldir_hoisted_const_adj_preheader, is_ldir_stride_slot_eq_u8_w};
 use super::index_copy::{collect_fn_spans, is_dead_at};
+use super::loop_djnz::{PostLdirSink, match_shared_post_ldir_sinks};
 use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
@@ -1215,6 +1216,7 @@ fn analyze_ldir_setup(
     let mut dst_mem: Option<SymExpr> = None;
     let mut hl_done = false;
     let mut de_done = false;
+    let mut dst_via_ex_hl = false;
     let mut b_val: Option<u8> = None;
     let mut c_from_a = false;
     let mut c_const: Option<u8> = None;
@@ -1244,9 +1246,19 @@ fn analyze_ldir_setup(
                     LirInst::Ld16Mem {
                         dst: Reg16::HL,
                         addr,
-                    } if !hl_done => {
-                        src_mem = Some(addr.clone());
-                        hl_done = true;
+                    } if !hl_done || dst_via_ex_hl => {
+                        if !hl_done {
+                            src_mem = Some(addr.clone());
+                            hl_done = true;
+                        } else {
+                            dst_mem = Some(addr.clone());
+                            dst_via_ex_hl = false;
+                        }
+                        setup_first = Some(i);
+                    }
+                    LirInst::ExDeHl if !de_done => {
+                        de_done = true;
+                        dst_via_ex_hl = true;
                         setup_first = Some(i);
                     }
                     LirInst::Ld16Mem {
@@ -1329,6 +1341,7 @@ fn analyze_ldir_setup(
                     _ => {
                         if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
                             hl_done = true;
+                            dst_via_ex_hl = false;
                         }
                         if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
                             de_done = true;
@@ -1632,6 +1645,105 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
             }
 
             if matched.is_empty() {
+                if let Some(LdirLenSpec::U8Mem(m_w)) = &len_spec
+                    && let Some((end_pos, sinks, touches_a)) = match_shared_post_ldir_sinks(
+                        &kinds,
+                        end,
+                        after,
+                        m_w,
+                        src_mem.as_ref(),
+                        if de_intact { dst_mem.as_ref() } else { None },
+                        a_holds_cnt,
+                    )
+                    && is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        end_pos,
+                        RegSet::r16(Reg16::DE),
+                        FlagSet::ALL,
+                    )
+                    && (!touches_a
+                        || a_holds_cnt
+                        || is_dead_at(
+                            lines,
+                            &kinds,
+                            end,
+                            &label_pos,
+                            end_pos,
+                            RegSet::r8(Reg8::A),
+                            FlagSet::NONE,
+                        ))
+                {
+                    let hl_live = !is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        end_pos,
+                        RegSet::r16(Reg16::HL),
+                        FlagSet::NONE,
+                    );
+                    for line in lines.iter().take(after).skip(i) {
+                        out.push(line.clone());
+                    }
+                    for &(is_src, ref sink) in &sinks {
+                        if is_src {
+                            match sink {
+                                PostLdirSink::Mem(sym) => {
+                                    out.push(LirLine::from(LirInst::St16Mem {
+                                        addr: sym.clone(),
+                                        src: Reg16::HL,
+                                    }))
+                                }
+                                PostLdirSink::Bc => {
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::B,
+                                        src: Op8::Reg(Reg8::H),
+                                    }));
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::C,
+                                        src: Op8::Reg(Reg8::L),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    let last_is_dst = !sinks.last().unwrap().0;
+                    for &(is_src, ref sink) in &sinks {
+                        if !is_src {
+                            match sink {
+                                PostLdirSink::Mem(sym) => {
+                                    if last_is_dst && hl_live {
+                                        out.push(LirLine::from(LirInst::ExDeHl));
+                                        out.push(LirLine::from(LirInst::St16Mem {
+                                            addr: sym.clone(),
+                                            src: Reg16::HL,
+                                        }));
+                                    } else {
+                                        out.push(LirLine::from(LirInst::St16Mem {
+                                            addr: sym.clone(),
+                                            src: Reg16::DE,
+                                        }));
+                                    }
+                                }
+                                PostLdirSink::Bc => {
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::B,
+                                        src: Op8::Reg(Reg8::D),
+                                    }));
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::C,
+                                        src: Op8::Reg(Reg8::E),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    i = end_pos;
+                    continue;
+                }
                 out.push(lines[i].clone());
                 i += 1;
                 continue;
