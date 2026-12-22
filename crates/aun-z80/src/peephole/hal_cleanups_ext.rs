@@ -1792,6 +1792,36 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
             }));
             return Some(cp_idx + 1);
         }
+        // #864: Non-equality (and equality) `ld a, (addr1); ld d, a; ld a, r; cp d` (6 B, 25 T)
+        // -> `ld hl, addr1; ld a, r; cp (hl)` (5 B, 21 T, preserves D, identical flags & A).
+        if let Some(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: src2 @ Op8::Reg(Reg8::B | Reg8::C | Reg8::E),
+        }) = inst_of(&lines[ld_a2_idx])
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                cp_idx + 1,
+                RegSet::r16(Reg16::HL),
+                FlagSet::NONE,
+            )
+        {
+            out.push(LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: addr1.clone(),
+            }));
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: *src2,
+            }));
+            out.push(LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: Op8::HlInd,
+            }));
+            return Some(cp_idx + 1);
+        }
         if let Some(LirInst::LdMem8 {
             dst: Reg8::A,
             addr: addr2,
@@ -1840,7 +1870,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         )
     {
         let hi = (*imm >> 8) as u8;
-        let de_f_dead = is_dead_at(
+        let de_dead = is_dead_at(
             lines,
             kinds,
             fn_e,
@@ -1848,8 +1878,40 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
             add_idx + 1,
             RegSet::r16(Reg16::DE),
             FlagSet::ALL,
-        );
-        if de_f_dead {
+        ) || (is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            add_idx + 1,
+            RegSet::NONE,
+            FlagSet::ALL,
+        ) && {
+            // #864: `ex de, hl` immediately after `add hl, de` (optionally after `ld a, r`)
+            // only moves `DE` into `HL`; if `HL` is dead after `ex de, hl`, `DE` was dead.
+            let n1 = next_inst_idx(lines, kinds, add_idx + 1, fn_e);
+            let ex_idx = n1.and_then(|k1| match inst_of(&lines[k1]) {
+                Some(LirInst::ExDeHl) => Some(k1),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r),
+                }) if !matches!(r, Reg8::D | Reg8::E) => next_inst_idx(lines, kinds, k1 + 1, fn_e)
+                    .filter(|&k2| matches!(inst_of(&lines[k2]), Some(LirInst::ExDeHl))),
+                _ => None,
+            });
+            ex_idx.is_some_and(|ex_i| {
+                is_dead_at(
+                    lines,
+                    kinds,
+                    fn_e,
+                    label_pos,
+                    ex_i + 1,
+                    RegSet::r16(Reg16::HL),
+                    FlagSet::NONE,
+                )
+            })
+        });
+        if de_dead {
             if matches!(hi, 1 | 2 | 0xFE | 0xFF) {
                 let (is_inc, reps) = match hi {
                     1 => (true, 1),

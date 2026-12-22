@@ -2422,3 +2422,76 @@ fn issue865_outlines_neg_hl_sat_dec_hl_and_folds_mem_dec() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #865: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue864_non_eq_cmp_mem_rhs_and_page_aligned_index_addr() {
+    let src = r#"
+        static mut G_LIM: u8;
+        static mut G_SUM: u8;
+        static mut GVRAM: [u8; 16384] @ 0xC000;
+
+        #[inline(never)]
+        fn count_below(n: u8) -> u8 {
+            let mut i: u8 = 0u8;
+            let mut acc: u8 = 0u8;
+            while i < G_LIM {
+                acc = acc +% n;
+                i = i +% 1u8;
+            }
+            G_SUM = acc;
+            acc
+        }
+
+        #[inline(never)]
+        fn write_gvram_any(off: u16, v: u8) {
+            GVRAM[off] = v;
+        }
+
+        pub fn main() -> u8 {
+            G_LIM = 4u8;
+            let s: u8 = count_below(3u8);
+            write_gvram_any(0x0042u16, 0xA5u8);
+            let rd: u8 = GVRAM[0x0042u16];
+            if s == 12u8 && rd == 0xA5u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #864");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile #864");
+    let asm = &out.asm_listing;
+    let cnt_asm = asm
+        .split("\ncount_below:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        cnt_asm.contains("cp (hl)") && !cnt_asm.contains("ld d, a"),
+        "issue #864: `<` compare with memory RHS must use `ld hl, mem; ld a, r; cp (hl)` instead of `ld d, a; cp d`:\n{cnt_asm}"
+    );
+    let wr_asm = asm
+        .split("\nwrite_gvram_any:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !wr_asm.contains("ld de, 0xC000"),
+        "issue #864: GVRAM[off] must lower +0xC000 without `ld de, 0xC000; add hl, de`:\n{wr_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #864: Z80 VM execution must return 1");
+}

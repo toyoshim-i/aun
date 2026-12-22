@@ -1809,6 +1809,34 @@ impl<'a> EmitCtx<'a> {
                                     .unwrap();
                             }
                         }
+                    } else if !is_u
+                        && (baddr & 0x00FF) == 0
+                        && !idx_reused_in_index_addr
+                        && matches!(hi, 1 | 2 | 0xFE | 0xFF)
+                    {
+                        let (is_inc, reps) = match hi {
+                            1 => (true, 1),
+                            2 => (true, 2),
+                            0xFF => (false, 1),
+                            _ => (false, 2),
+                        };
+                        for _ in 0..reps {
+                            if is_inc {
+                                emit_inst!(self.asm, Inc, b::r8(Reg8::H)).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Dec, b::r8(Reg8::H)).unwrap();
+                            }
+                        }
+                    } else if !is_u
+                        && (baddr & 0x00FF) == 0
+                        && hi != 0
+                        && !idx_reused_in_index_addr
+                        && self.entry_a_val.is_none()
+                    {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(u16::from(hi))).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                        self.last_a_val = None;
                     } else {
                         let b_imm = self.fmt_addr_imm(baddr, is_u);
                         emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&b_imm)).unwrap();
