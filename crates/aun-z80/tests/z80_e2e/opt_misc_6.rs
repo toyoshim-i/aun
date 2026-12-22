@@ -1976,3 +1976,72 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 3, "issue #860: Z80 VM execution must return 3");
 }
+
+#[test]
+fn issue857_no_a_spill_or_push_af_across_volatile_store_and_hl_stride() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16384] @ 0xC000;
+
+struct Particle {
+    off: u16,
+    mask: u8,
+}
+
+static mut PARTS: [Particle; 4] = [
+    Particle { off: 0x0010u16, mask: 0xAAu8 },
+    Particle { off: 0x0020u16, mask: 0x55u8 },
+    Particle { off: 0x0030u16, mask: 0x33u8 },
+    Particle { off: 0x0040u16, mask: 0xCCu8 },
+];
+
+#[inline(never)]
+pub fn erase_particles() {
+    for i in 0u8..4u8 {
+        let p: &Particle = &PARTS[i];
+        let off: u16 = p.off;
+        let m: u8 = p.mask;
+        GVRAM_ALU[off] = m;
+        GVRAM_ALU[off +% 80u16] = m;
+    }
+}
+
+pub fn main() -> u8 {
+    erase_particles();
+    let a: u8 = GVRAM_ALU[0x0010u16];
+    let b: u8 = GVRAM_ALU[0x0060u16];
+    let c: u8 = GVRAM_ALU[0x0040u16];
+    let d: u8 = GVRAM_ALU[0x0090u16];
+    let mut ok: u8 = 0u8;
+    if a == 0xAAu8 && b == 0xAAu8 { ok = ok | 1u8; }
+    if c == 0xCCu8 && d == 0xCCu8 { ok = ok | 2u8; }
+    ok
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #857");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #857");
+    let fn_asm = out
+        .asm_listing
+        .split("\nerase_particles:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !fn_asm.contains("push af")
+            && !fn_asm.contains("ld (__aun_ram")
+            && !fn_asm.contains("ld a, (__aun_ram"),
+        "issue #857: erase_particles must not spill/push A across ld (hl), a + add hl, de:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 3, "issue #857: Z80 VM execution must return 3");
+}

@@ -1898,6 +1898,15 @@ pub fn allocate_fn_regs_full(
             // 2-byte locals require `u > lc`.
             let sz = program.type_size(&func.locals[s].ty);
             if sz == 1 { u >= lc } else { u > lc }
+        } else if max_use_bw[s] > 2
+            && program.type_size(&func.locals[s].ty) == 1
+            && countdown_slots.contains(&(s as SlotId))
+            && u >= lc
+            && w_uses[s] > wlc
+        {
+            // #857: Keep 8-bit loop countdown counters in registers even under OptGoal::Size
+            // when their weighted loop uses strictly exceed weighted clobbers.
+            true
         } else if speed_goal && u >= 2 {
             let wu = w_uses[s];
             if countdown_slots.contains(&(s as SlotId)) {

@@ -824,10 +824,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
             RuleKind::EmptyOrComment => {
                 let t = lines[i].annotations.region;
                 if t == Some(LirRegion::VolatileBegin) {
-                    cache.clear();
                     in_volatile = true;
                 } else if t == Some(LirRegion::VolatileEnd) {
-                    cache.clear();
                     in_volatile = false;
                 } else if t == Some(LirRegion::AsmBegin) {
                     cache.clear();
@@ -893,7 +891,25 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
             }
             RuleKind::Inst { mnemonic, ops, .. } => {
                 if in_volatile || in_asm || lines[i].inline_asm {
-                    cache.clear();
+                    let keep_priv = in_volatile
+                        && !in_asm
+                        && !lines[i].inline_asm
+                        && matches!(
+                            lines[i].item,
+                            LirItem::Inst(
+                                LirInst::StHlInd8 { .. }
+                                    | LirInst::StMem8 { .. }
+                                    | LirInst::St16Mem { .. }
+                            )
+                        );
+                    if keep_priv {
+                        cache.invalidate_non_private_mem(
+                            cur_private.map(Vec::as_slice),
+                            uchiguri_base,
+                        );
+                    } else {
+                        cache.clear();
+                    }
                     out.push(lines[i].clone());
                     i += 1;
                     continue;
@@ -2446,8 +2462,7 @@ nudge_bb42:
     ret";
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("nudge".to_string(), vec![(0xC000u16, 0xC020u16)]);
+        let priv_ranges = HashMap::from([("nudge".to_string(), vec![(0xC000u16, 0xC020u16)])]);
         let (out, changed) = eliminate_redundant_reg_reloads_with_bc(
             &lines,
             &priv_ranges,
@@ -2461,21 +2476,13 @@ nudge_bb42:
             text.contains("ld b, h\n    ld c, l")
                 && text.contains("ld h, b\n    ld l, c")
                 && text.contains("ld d, b\n    ld e, c"),
-            "expected BC store-to-load forwarding for both reloads:\n{text}"
+            "expected BC store-to-load forwarding:\n{text}"
         );
-        assert_eq!(
-            text.matches("ld l, (ix + 5)").count(),
-            1,
-            "second (ix + 5) reload should be forwarded from BC:\n{text}"
-        );
-        assert!(
-            !text.contains("ld e, (ix + 5)"),
-            "bb42 (ix + 5) reload should be forwarded from BC:\n{text}"
-        );
+        assert_eq!(text.matches("ld l, (ix + 5)").count(), 1, "{text}");
+        assert!(!text.contains("ld e, (ix + 5)"), "{text}");
 
         // When `nudge` is in `no_bc_fns`, BC must NOT be touched.
-        let mut no_bc = HashSet::new();
-        no_bc.insert("nudge".to_string());
+        let no_bc = HashSet::from(["nudge".to_string()]);
         let (out_no_bc, _) = eliminate_redundant_reg_reloads_with_bc(
             &lines,
             &priv_ranges,
@@ -2488,9 +2495,6 @@ nudge_bb42:
             .map(|l| &**l)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            !text_no_bc.contains("ld b, h"),
-            "no_bc_fns function must not use BC for forwarding:\n{text_no_bc}"
-        );
+        assert!(!text_no_bc.contains("ld b, h"), "{text_no_bc}");
     }
 }

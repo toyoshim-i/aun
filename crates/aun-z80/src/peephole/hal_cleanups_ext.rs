@@ -1703,3 +1703,200 @@ pub(super) fn sink_sat16_store_above_zero_join(lines: &[LirLine]) -> (LineBuffer
 
     (LineBuffer::from(out_lines), changed)
 }
+
+/// #858 / #860: Late peephole for redundant `ld a, (m1); ld d, a; ld a, src2; cp d` operand swaps
+/// and page-aligned `ld de, (K << 8); add hl, de` high-byte lowering.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fold_cmp_swap_or_page_add(
+    lines: &[LirLine],
+    kinds: &[super::RuleKind],
+    i: usize,
+    fn_e: usize,
+    label_pos: &HashMap<&str, usize>,
+    in_asm: bool,
+    in_volatile: bool,
+    out: &mut LineBuffer,
+) -> Option<usize> {
+    use super::index_copy::is_dead_at;
+    use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
+    use crate::lir::{FlagSet, RegSet, SymExpr};
+
+    if !in_asm
+        && !in_volatile
+        && let Some(LirInst::LdMem8 {
+            dst: Reg8::A,
+            addr: addr1,
+        }) = inst_of(&lines[i])
+        && let Some(ld_d_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..ld_d_idx).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[ld_d_idx]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && let Some(ld_a2_idx) = next_inst_idx(lines, kinds, ld_d_idx + 1, fn_e)
+        && !((ld_d_idx + 1)..ld_a2_idx).any(|k| is_barrier_comment(&lines[k]))
+        && let Some(cp_idx) = next_inst_idx(lines, kinds, ld_a2_idx + 1, fn_e)
+        && !((ld_a2_idx + 1)..cp_idx).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[cp_idx]),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: Op8::Reg(Reg8::D),
+            })
+        )
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            cp_idx + 1,
+            RegSet::r8(Reg8::D),
+            FlagSet::NONE,
+        )
+    {
+        if let Some(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: src2,
+        }) = inst_of(&lines[ld_a2_idx])
+            && !matches!(src2, Op8::Reg(Reg8::A | Reg8::D))
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                cp_idx + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+            )
+            && let Some(br_idx) = next_inst_idx(lines, kinds, cp_idx + 1, fn_e)
+            && matches!(
+                inst_of(&lines[br_idx]),
+                Some(
+                    LirInst::Jr {
+                        cond: Some(crate::lir::Cond::Z | crate::lir::Cond::NZ),
+                        ..
+                    } | LirInst::Jp {
+                        cond: Some(crate::lir::Cond::Z | crate::lir::Cond::NZ),
+                        ..
+                    } | LirInst::Ret(Some(crate::lir::Cond::Z | crate::lir::Cond::NZ))
+                )
+            )
+        {
+            out.push(lines[i].clone());
+            out.push(LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: *src2,
+            }));
+            return Some(cp_idx + 1);
+        }
+        if let Some(LirInst::LdMem8 {
+            dst: Reg8::A,
+            addr: addr2,
+        }) = inst_of(&lines[ld_a2_idx])
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                cp_idx + 1,
+                RegSet::r16(Reg16::HL),
+                FlagSet::NONE,
+            )
+        {
+            out.push(LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: addr1.clone(),
+            }));
+            out.push(LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: addr2.clone(),
+            }));
+            out.push(LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: Op8::HlInd,
+            }));
+            return Some(cp_idx + 1);
+        }
+    }
+
+    if !in_asm
+        && let Some(LirInst::Ld16Imm {
+            dst: Reg16::DE,
+            val: SymExpr::Addr(imm),
+        }) = inst_of(&lines[i])
+        && (*imm & 0x00FF) == 0
+        && *imm != 0
+        && let Some(add_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..add_idx).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[add_idx]),
+            Some(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::DE,
+            })
+        )
+    {
+        let hi = (*imm >> 8) as u8;
+        let de_f_dead = is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            add_idx + 1,
+            RegSet::r16(Reg16::DE),
+            FlagSet::ALL,
+        );
+        if de_f_dead {
+            if matches!(hi, 1 | 2 | 0xFE | 0xFF) {
+                let (is_inc, reps) = match hi {
+                    1 => (true, 1),
+                    2 => (true, 2),
+                    0xFF => (false, 1),
+                    _ => (false, 2),
+                };
+                for line in &lines[(i + 1)..add_idx] {
+                    out.push(line.clone());
+                }
+                for _ in 0..reps {
+                    out.push(LirLine::from(if is_inc {
+                        LirInst::Inc8(Op8::Reg(Reg8::H))
+                    } else {
+                        LirInst::Dec8(Op8::Reg(Reg8::H))
+                    }));
+                }
+                return Some(add_idx + 1);
+            }
+            if is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                add_idx + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::NONE,
+            ) {
+                for line in &lines[(i + 1)..add_idx] {
+                    out.push(line.clone());
+                }
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::H),
+                }));
+                out.push(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Add,
+                    src: Op8::Imm(hi),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                return Some(add_idx + 1);
+            }
+        }
+    }
+
+    None
+}
