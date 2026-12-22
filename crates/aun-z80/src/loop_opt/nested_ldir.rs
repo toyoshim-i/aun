@@ -715,11 +715,12 @@ pub(super) fn optimize_nested_ldir_row_loop(
     let pb_d = alloc();
     let pb_base = alloc();
     let pb_dp = alloc();
+    let fn_speed = is_speed || f.is_hot;
     let use_const_ldi = copy
         .const_count
-        .is_some_and(|k| (is_speed && k <= 16) || (!is_speed && k <= 2));
+        .is_some_and(|k| (fn_speed && k <= 16) || (!fn_speed && k <= 2));
     let bounded_ldi_max: Option<u16> = if copy.const_count.is_none()
-        && is_speed
+        && fn_speed
         && let Some((lo, hi)) = count_range
         && lo >= 1
         && (1..=16).contains(&hi)

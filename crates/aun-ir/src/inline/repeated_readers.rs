@@ -42,7 +42,7 @@ pub(super) fn find(program: &IrProgram, policy: &InlinePolicy) -> HashSet<(usize
         return out;
     }
     for (ci, caller) in program.functions.iter().enumerate() {
-        if program.fn_opt_goal(caller.id) != OptGoal::Speed {
+        if !caller.is_hot && program.fn_opt_goal(caller.id) != OptGoal::Speed {
             continue;
         }
         for bb in &caller.blocks {

@@ -308,9 +308,10 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 }
                 inputs.push((reg.to_string(), dst, word.clone()));
             }
+            let fn_speed = is_speed || f.is_hot;
             let use_unrolled_ldi = copy
                 .const_count
-                .is_some_and(|k| (is_speed && k <= 16) || (!is_speed && k <= 2));
+                .is_some_and(|k| (fn_speed && k <= 16) || (!fn_speed && k <= 2));
             let template: String = if let Some(k) = copy.const_count {
                 if use_unrolled_ldi {
                     ldi_run_template(k)

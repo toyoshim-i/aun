@@ -754,3 +754,83 @@ fn issue876_hot_caller_avoids_bank_exit_ei_call_sharing() {
         "issue #876: bank_exit_ei helper called from #[hot] must not pay +27 T call sharing:\n{ei_helper}"
     );
 }
+
+#[test]
+fn issue879_hot_overrides_size_goal_locally() {
+    let src = r#"
+        static mut SRC: [u8; 16];
+        static mut DST_HOT: [u8; 16];
+        static mut DST_COLD: [u8; 16];
+
+        #[hot]
+        #[inline(never)]
+        fn copy8_hot(src: u16, dst: u16) {
+            unsafe {
+                for i in 0u8..12u8 {
+                    mem_write_u8(dst +% (i as u16), mem_read_u8(src +% (i as u16)));
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn copy8_size(src: u16, dst: u16) {
+            unsafe {
+                for i in 0u8..12u8 {
+                    mem_write_u8(dst +% (i as u16), mem_read_u8(src +% (i as u16)));
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..12u8 {
+                SRC[i as u16] = i +% 0x40u8;
+            }
+            copy8_hot(&SRC[0] as u16, &DST_HOT[0] as u16);
+            copy8_size(&SRC[0] as u16, &DST_COLD[0] as u16);
+            if DST_HOT[0] == 0x40u8
+                && DST_HOT[11] == 0x4Bu8
+                && DST_COLD[0] == 0x40u8
+                && DST_COLD[11] == 0x4Bu8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #879");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #879");
+    let hot_asm = out
+        .asm_listing
+        .split("\ncopy8_hot:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let size_asm = out
+        .asm_listing
+        .split("\ncopy8_size:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        hot_asm.lines().filter(|l| l.trim() == "ldi").count() >= 12
+            && !hot_asm.contains("\n    ldir\n"),
+        "issue #879: #[hot] copy8_hot must unroll to 12x ldi even under OptGoal::Size:\n{hot_asm}"
+    );
+    assert!(
+        size_asm.contains("\n    ldir\n"),
+        "issue #879: non-hot copy8_size must remain compact ldir under OptGoal::Size:\n{size_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #879: Z80 VM execution must return 1");
+}

@@ -791,9 +791,10 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
 }
 
 pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
-    if !((allow_auto && func.is_hot) || func.unroll_hints.values().any(|&p| p > 0)) {
+    if !(func.is_hot || func.unroll_hints.values().any(|&p| p > 0)) {
         return false;
     }
+    let _ = allow_auto;
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
@@ -823,7 +824,7 @@ pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: 
         if explicit_hint == Some(0) {
             continue;
         }
-        if !((allow_auto && func.is_hot) || explicit_hint.is_some_and(|p| p > 0)) {
+        if !(func.is_hot || explicit_hint.is_some_and(|p| p > 0)) {
             continue;
         }
         if header_id == latch_id

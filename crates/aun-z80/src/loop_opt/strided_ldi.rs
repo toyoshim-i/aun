@@ -709,9 +709,10 @@ pub(super) fn lower_strided_ldi_loops(
             inputs.push((reg.to_string(), ptr, word.clone()));
         }
 
+        let fn_speed = is_speed || f.is_hot;
         let unroll = m
             .const_rows
-            .is_some_and(|rows| rows == 1 || (is_speed && u16::from(rows) * m.width <= 16));
+            .is_some_and(|rows| rows == 1 || (fn_speed && u16::from(rows) * m.width <= 16));
 
         let mut asm_lines = Vec::new();
         if unroll {

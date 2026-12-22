@@ -340,7 +340,7 @@ fn compute_loop_hot_info(program: &IrProgram) -> LoopHotInfo {
         if f.blocks.is_empty() {
             continue;
         }
-        if f.is_hot && program.fn_opt_goal(fi as u32) == OptGoal::Speed {
+        if f.is_hot {
             loop_hot_fns[fi] = true;
         }
         let cfg = Cfg::build(f);
@@ -920,7 +920,11 @@ fn should_inline_site(
         return false;
     }
 
-    let caller_goal = program.fn_opt_goal(caller.id);
+    let caller_goal = if caller.is_hot {
+        OptGoal::Speed
+    } else {
+        program.fn_opt_goal(caller.id)
+    };
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
     // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
     // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
