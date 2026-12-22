@@ -547,7 +547,7 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
         !body.contains("__aun_out_"),
         "issue #682: put3 must not call an outlined address-recompute helper:\n{body}"
     );
-    let add_hl_count = body.matches("add hl, de").count();
+    let add_hl_count = body.matches("add hl, de").count() + body.matches("add a, 0xC0").count();
     assert_eq!(
         add_hl_count, 1,
         "issue #682: put3 must compute base+g exactly once (got {add_hl_count}):\n{body}"

@@ -6,7 +6,10 @@
 use super::buffer::LineBuffer;
 use super::hal_cleanups_ext::{emit_ldir_hoisted_const_adj_preheader, is_ldir_stride_slot_eq_u8_w};
 use super::index_copy::{collect_fn_spans, is_dead_at};
-use super::loop_djnz::{PostLdirSink, find_pushed_dst_before_ldir, match_shared_post_ldir_sinks};
+use super::loop_djnz::{
+    PostLdirSink, find_pushed_dst_before_ldir, is_de_and_flags_dead_after_ldir,
+    match_shared_post_ldir_sinks,
+};
 use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
@@ -1681,15 +1684,7 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
                                     LirItem::Inst(LirInst::Push(Reg16::HL))
                                 )
                         }))
-                    && is_dead_at(
-                        lines,
-                        &kinds,
-                        end,
-                        &label_pos,
-                        end_pos,
-                        RegSet::r16(Reg16::DE),
-                        FlagSet::ALL,
-                    )
+                    && is_de_and_flags_dead_after_ldir(lines, &kinds, end, &label_pos, end_pos)
                     && (!touches_a
                         || a_holds_cnt
                         || is_dead_at(

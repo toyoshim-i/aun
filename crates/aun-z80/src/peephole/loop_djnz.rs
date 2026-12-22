@@ -266,6 +266,126 @@ pub(super) enum PostLdirSink {
 
 pub(super) type SharedPostLdirMatch = (usize, Vec<(bool, PostLdirSink)>, bool, bool);
 
+/// #869: Checks whether `DE` and all flags are dead from `from_idx` onward, treating
+/// `ex de, hl` immediately followed by a full `HL` overwrite (e.g. `ld hl, (m)`) as killing `DE`.
+pub(super) fn is_de_and_flags_dead_after_ldir(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+) -> bool {
+    use super::index_copy::is_dead_at;
+    use crate::lir::FlagSet;
+    if is_dead_at(
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        RegSet::r16(Reg16::DE),
+        FlagSet::ALL,
+    ) {
+        return true;
+    }
+    if !is_dead_at(
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        RegSet::NONE,
+        FlagSet::ALL,
+    ) {
+        return false;
+    }
+    let de_mask = RegSet::r16(Reg16::DE);
+    let hl_mask = RegSet::r16(Reg16::HL);
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = vec![from_idx];
+    while let Some(mut cur) = work.pop() {
+        while cur < end {
+            if !visited.insert(cur) {
+                break;
+            }
+            if visited.len() > 256 {
+                return false;
+            }
+            match &kinds[cur] {
+                RuleKind::EmptyOrComment | RuleKind::Label(_) => cur += 1,
+                RuleKind::Directive => return false,
+                RuleKind::Inst { inst, .. } => {
+                    if matches!(inst, LirInst::ExDeHl) {
+                        let mut nxt = cur + 1;
+                        while nxt < end && matches!(kinds[nxt], RuleKind::EmptyOrComment) {
+                            nxt += 1;
+                        }
+                        if nxt < end
+                            && let RuleKind::Inst { inst: ninst, .. } = &kinds[nxt]
+                            && !ninst.effects().reads.intersects(hl_mask)
+                            && ninst.effects().writes.contains(hl_mask)
+                        {
+                            break;
+                        }
+                        return false;
+                    }
+                    let eff = inst.effects();
+                    if eff.unknown
+                        || matches!(
+                            eff.flow,
+                            ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                        )
+                        || eff.reads.intersects(de_mask)
+                    {
+                        return false;
+                    }
+                    if eff.writes.contains(de_mask) {
+                        break;
+                    }
+                    match inst {
+                        LirInst::Ret(None) => {
+                            if lines[cur]
+                                .annotations
+                                .live
+                                .as_ref()
+                                .is_none_or(|l| l.iter().any(|r| matches!(r, Reg8::D | Reg8::E)))
+                            {
+                                return false;
+                            }
+                            break;
+                        }
+                        LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                return false;
+                            };
+                            work.push(tp);
+                            break;
+                        }
+                        LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Djnz(target) => {
+                            let Some(&tp) = label_pos.get(target.as_str()) else {
+                                return false;
+                            };
+                            work.push(tp);
+                            cur += 1;
+                        }
+                        LirInst::Call { .. } => return false,
+                        _ => cur += 1,
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// #869: Finds a `push hl; ex de, hl` pre-`ldir` destination save in the same basic block
 /// with no intervening `SP` or `DE` modifications before `ldir_pos`.
 pub(super) fn find_pushed_dst_before_ldir(
