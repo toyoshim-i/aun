@@ -2443,16 +2443,16 @@ fn issue864_non_eq_cmp_mem_rhs_and_page_aligned_index_addr() {
         }
 
         #[inline(never)]
-        fn write_gvram_any(off: u16, v: u8) {
-            GVRAM[off] = v;
-        }
-
+        fn cmp_below_lim(x: u8) -> u8 { if x < G_LIM { 1u8 } else { 0u8 } }
+        #[inline(never)]
+        fn write_gvram_any(off: u16, v: u8) { GVRAM[off] = v; }
         pub fn main() -> u8 {
             G_LIM = 4u8;
             let s: u8 = count_below(3u8);
+            let lt: u8 = cmp_below_lim(2u8);
             write_gvram_any(0x0042u16, 0xA5u8);
             let rd: u8 = GVRAM[0x0042u16];
-            if s == 12u8 && rd == 0xA5u8 { 1u8 } else { 0u8 }
+            if s == 12u8 && lt == 1u8 && rd == 0xA5u8 { 1u8 } else { 0u8 }
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front #864");
@@ -2465,29 +2465,29 @@ fn issue864_non_eq_cmp_mem_rhs_and_page_aligned_index_addr() {
         },
     )
     .expect("compile #864");
-    let asm = &out.asm_listing;
-    let cnt_asm = asm
-        .split("\ncount_below:")
-        .nth(1)
-        .unwrap_or("")
-        .split("\n\n")
-        .next()
-        .unwrap_or("");
-    assert!(
-        cnt_asm.contains("cp (hl)") && !cnt_asm.contains("ld d, a"),
-        "issue #864: `<` compare with memory RHS must use `ld hl, mem; ld a, r; cp (hl)` instead of `ld d, a; cp d`:\n{cnt_asm}"
+    let fn_asm = |lbl: &str| {
+        out.asm_listing
+            .split(lbl)
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n")
+            .next()
+            .unwrap_or("")
+    };
+    let (cnt_asm, cmp_asm, wr_asm) = (
+        fn_asm("\ncount_below:"),
+        fn_asm("\ncmp_below_lim:"),
+        fn_asm("\nwrite_gvram_any:"),
     );
-    let wr_asm = asm
-        .split("\nwrite_gvram_any:")
-        .nth(1)
-        .unwrap_or("")
-        .split("\n\n")
-        .next()
-        .unwrap_or("");
     assert!(
-        !wr_asm.contains("ld de, 0xC000"),
-        "issue #864: GVRAM[off] must lower +0xC000 without `ld de, 0xC000; add hl, de`:\n{wr_asm}"
+        cnt_asm.contains("djnz ") && !cnt_asm.contains("ld d, a"),
+        "issue #864:\n{cnt_asm}"
     );
+    assert!(
+        cmp_asm.contains("cp (hl)") && !cmp_asm.contains("ld d, a"),
+        "issue #864:\n{cmp_asm}"
+    );
+    assert!(!wr_asm.contains("ld de, 0xC000"), "issue #864:\n{wr_asm}");
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]

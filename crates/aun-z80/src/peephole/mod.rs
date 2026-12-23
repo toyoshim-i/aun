@@ -876,7 +876,7 @@ fn optimize_chunk_inter(
     lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
-    let lines = late_peep::run_late_peep_folds(&lines, no_bc_fns);
+    let lines = late_peep::run_late_peep_folds(&lines);
     lines.into_vec()
 }
 

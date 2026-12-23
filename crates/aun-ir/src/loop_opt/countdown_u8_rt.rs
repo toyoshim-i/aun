@@ -96,14 +96,37 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         }
         let escaped = func.escaped_locals();
         let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        let mut global_ptr: HashMap<ValueId, (u32, u16)> = HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
-                if let IrInst::ConstInt { dst, val, .. } = inst {
-                    consts.insert(*dst, *val);
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        consts.insert(*dst, *val);
+                    }
+                    IrInst::AddrGlobal { dst, global } => {
+                        global_ptr.insert(*dst, (*global, 0));
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        if let Some(&(g, off)) = global_ptr.get(base)
+                            && let Some(noff) = off.checked_add(*byte_offset)
+                        {
+                            global_ptr.insert(*dst, (g, noff));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        // Match `iv = iv +% 1; iv < bound_slot` in `latch`.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BoundSource {
+            Local(SlotId),
+            GlobalByte(u32, u16),
+        }
+        // Match `iv = iv +% 1; iv < bound` in `latch`.
         let l_insts = &func.blocks[latch_idx].insts;
         let Some(l_cmp_i) = l_insts.iter().rposition(|i| i.dst() == Some(l_cond)) else {
             continue;
@@ -118,21 +141,29 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         else {
             continue;
         };
-        let Some(IrInst::LoadLocal {
-            slot: bound_slot,
-            ty: IrType::Int(IntType::U8),
-            ..
-        }) = l_insts[..l_cmp_i]
+        let Some(bound_src) = l_insts[..l_cmp_i]
             .iter()
             .rev()
             .find(|i| i.dst() == Some(l_rhs))
+            .and_then(|inst| match inst {
+                IrInst::LoadLocal {
+                    slot,
+                    ty: IrType::Int(IntType::U8),
+                    ..
+                } if !escaped[*slot as usize] => Some(BoundSource::Local(*slot)),
+                IrInst::LoadPtr {
+                    addr,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                    ..
+                } => global_ptr
+                    .get(addr)
+                    .map(|&(g, off)| BoundSource::GlobalByte(g, off)),
+                _ => None,
+            })
         else {
             continue;
         };
-        let bound_slot = *bound_slot;
-        if escaped[bound_slot as usize] {
-            continue;
-        }
         // Locate `StoreLocal(iv_slot, next)` and `next = LoadLocal(iv_slot) +% 1`.
         let iv_info = l_insts[..l_cmp_i]
             .iter()
@@ -147,7 +178,7 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
                 else {
                     return None;
                 };
-                if iv_slot == bound_slot || escaped[iv_slot as usize] {
+                if bound_src == BoundSource::Local(iv_slot) || escaped[iv_slot as usize] {
                     return None;
                 }
                 let lhs_ok = l_lhs == next
@@ -187,7 +218,7 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
         let Some((iv_slot, latch_store_i, cur_v, next_v)) = iv_info else {
             continue;
         };
-        // Ensure `bound_slot` is loop-invariant and `iv_slot` is dead everywhere except latch step/cmp.
+        // Ensure `bound_src` is loop-invariant and `iv_slot` is dead everywhere except latch step/cmp.
         let mut ok = !slot_live_out_at_any_exit(func, &cfg, &body, iv_slot);
         let mut iv_loads_in_latch = 0usize;
         for &bid in &body {
@@ -197,7 +228,29 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             };
             for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
                 match inst {
-                    IrInst::StoreLocal { slot, .. } if *slot == bound_slot => ok = false,
+                    IrInst::StoreLocal { slot, .. } if bound_src == BoundSource::Local(*slot) => {
+                        ok = false;
+                    }
+                    IrInst::StorePtr { .. }
+                    | IrInst::MemSet { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemFill { .. }
+                    | IrInst::Call { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::PoolAlloc { .. }
+                    | IrInst::PoolFree { .. }
+                    | IrInst::QueuePush { .. }
+                    | IrInst::QueuePop { .. }
+                    | IrInst::BankEnter { .. }
+                    | IrInst::BankExit { .. }
+                        if matches!(bound_src, BoundSource::GlobalByte(..)) =>
+                    {
+                        ok = false;
+                    }
                     IrInst::StoreLocal { slot, .. }
                         if *slot == iv_slot && (bid != latch || ii != latch_store_i) =>
                     {
@@ -237,7 +290,19 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             .iter()
             .rev()
             .find(|i| i.dst() == Some(g_rhs))
-            .is_some_and(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == bound_slot));
+            .is_some_and(|i| match (bound_src, i) {
+                (BoundSource::Local(bs), IrInst::LoadLocal { slot, .. }) => *slot == bs,
+                (
+                    BoundSource::GlobalByte(bg, boff),
+                    IrInst::LoadPtr {
+                        addr,
+                        ty: IrType::Int(IntType::U8),
+                        volatile: false,
+                        ..
+                    },
+                ) => global_ptr.get(addr) == Some(&(bg, boff)),
+                _ => false,
+            });
         let g_lhs_load = g_insts[..g_cmp_i].iter().rposition(|i| {
             matches!(i, IrInst::LoadLocal { dst, slot, .. } if *dst == g_lhs && *slot == iv_slot)
         });
@@ -356,11 +421,36 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
             }
             new_g.push(inst);
         }
-        new_g.push(IrInst::LoadLocal {
-            dst: g_b,
-            slot: bound_slot,
-            ty: u8_ty.clone(),
-        });
+        match bound_src {
+            BoundSource::Local(bound_slot) => {
+                new_g.push(IrInst::LoadLocal {
+                    dst: g_b,
+                    slot: bound_slot,
+                    ty: u8_ty.clone(),
+                });
+            }
+            BoundSource::GlobalByte(g, off) => {
+                let ga = alloc();
+                new_g.push(IrInst::AddrGlobal { dst: ga, global: g });
+                let ptr_v = if off == 0 {
+                    ga
+                } else {
+                    let fa = alloc();
+                    new_g.push(IrInst::FieldAddr {
+                        dst: fa,
+                        base: ga,
+                        byte_offset: off,
+                    });
+                    fa
+                };
+                new_g.push(IrInst::LoadPtr {
+                    dst: g_b,
+                    addr: ptr_v,
+                    ty: u8_ty.clone(),
+                    volatile: false,
+                });
+            }
+        }
         let g_cond_new = if init_val == 0 {
             let g_z = alloc();
             let g_nz = alloc();

@@ -100,12 +100,28 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         if non_phi_hdr.len() > 6 {
             continue;
         }
+        let mut hdr_global_addrs: HashSet<ValueId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrGlobal { dst, .. } => {
+                        hdr_global_addrs.insert(*dst);
+                    }
+                    IrInst::FieldAddr { dst, base, .. } if hdr_global_addrs.contains(base) => {
+                        hdr_global_addrs.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let hdr_all_pure = non_phi_hdr.iter().all(|inst| {
             matches!(
                 inst,
                 IrInst::ConstInt { .. }
                     | IrInst::ConstBool { .. }
                     | IrInst::LoadLocal { .. }
+                    | IrInst::AddrGlobal { .. }
+                    | IrInst::FieldAddr { .. }
                     | IrInst::Cast { .. }
                     | IrInst::BinOp {
                         op: IrBinOp::Eq
@@ -116,6 +132,13 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
                             | IrBinOp::Ge,
                         ..
                     }
+            ) || matches!(
+                inst,
+                IrInst::LoadPtr {
+                    addr,
+                    volatile: false,
+                    ..
+                } if hdr_global_addrs.contains(addr)
             )
         });
         if !hdr_all_pure {
@@ -468,50 +491,58 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         // `u8` bound ONLY when the induction variable is dead in the loop body (only loaded
         // once in `latch` for `iv +% 1`) so `countdown_u8_rt` can lower it to `dec r; jr nz`
         // (#684) without perturbing multi-BB loops whose IV is live in the body (#63, #64).
-        let is_dead_runtime_u8_lt_cmp = match hdr_insts.as_slice() {
-            [
+        let is_dead_runtime_u8_lt_cmp = if let Some(IrInst::BinOp {
+            op: IrBinOp::Lt,
+            ty: IrType::Int(IntType::U8),
+            lhs,
+            rhs,
+            ..
+        }) = hdr_insts.last()
+            && let Some(iv_slot) = hdr_insts.iter().find_map(|i| match i {
                 IrInst::LoadLocal {
-                    dst: lhs_v,
-                    slot: iv_slot,
+                    dst,
+                    slot,
                     ty: IrType::Int(IntType::U8),
-                },
+                } if dst == lhs => Some(*slot),
+                _ => None,
+            })
+            && hdr_insts.iter().any(|i| match i {
                 IrInst::LoadLocal {
-                    dst: rhs_v,
+                    dst,
                     ty: IrType::Int(IntType::U8),
                     ..
-                },
-                IrInst::BinOp {
-                    op: IrBinOp::Lt,
+                } if dst == rhs => true,
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
                     ty: IrType::Int(IntType::U8),
-                    lhs,
-                    rhs,
-                    ..
-                },
-            ] if lhs == lhs_v && rhs == rhs_v => {
-                let mut body_iv_loads = 0usize;
-                let mut only_in_latch = true;
-                for bb in &func.blocks {
-                    if bb.id == header || !body.contains(&bb.id) {
-                        continue;
-                    }
-                    for inst in &bb.insts {
-                        if matches!(inst, IrInst::LoadLocal { slot, .. } if *slot == *iv_slot) {
-                            body_iv_loads += 1;
-                            if bb.id != latch {
-                                only_in_latch = false;
-                            }
+                    volatile: false,
+                } if dst == rhs && hdr_global_addrs.contains(addr) => true,
+                _ => false,
+            }) {
+            let mut body_iv_loads = 0usize;
+            let mut only_in_latch = true;
+            for bb in &func.blocks {
+                if bb.id == header || !body.contains(&bb.id) {
+                    continue;
+                }
+                for inst in &bb.insts {
+                    if matches!(inst, IrInst::LoadLocal { slot, .. } if *slot == iv_slot) {
+                        body_iv_loads += 1;
+                        if bb.id != latch {
+                            only_in_latch = false;
                         }
                     }
                 }
-                only_in_latch && body_iv_loads == 1
             }
-            _ => false,
+            only_in_latch && body_iv_loads == 1
+        } else {
+            false
         };
         let should_rotate = !hdr_nonconst_used_outside
             && ((!hdr_any_used_outside && entry_ok)
-                || (hdr_insts.len() <= 3
-                    && ((body.len() <= 3 && (!size_mode || !is_wide_cmp))
-                        || (is_dead_runtime_u8_lt_cmp && body.len() <= 8))));
+                || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp))
+                || (is_dead_runtime_u8_lt_cmp && body.len() <= 8));
         if !should_rotate {
             continue;
         }
