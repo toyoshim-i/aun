@@ -1553,3 +1553,77 @@ fn issue886_sla_hl_and_inc_hl_for_adjacent_ram_shift_dec() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #886: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue883_rz_balls_overlap_rect_lowers_to_djnz_and_drops_dead_ld_b_ix() {
+    let src = r#"
+        struct RndState {
+            save_col: [u8; 3],
+            save_y: [u8; 3],
+            pad: [u8; 2],
+            num_saves: u8,
+        }
+        static mut G_RND: RndState = RndState {
+            save_col: [0u8; 3],
+            save_y: [0u8; 3],
+            pad: [0u8; 2],
+            num_saves: 0u8,
+        };
+
+        #[inline(never)]
+        fn rz_balls_overlap_rect(col: u8, y: u8, w: u8, h: u8) -> bool {
+            let n: u8 = G_RND.num_saves;
+            if n == 0u8 {
+                return false;
+            }
+            let col_end: u8 = col +% w;
+            let y_end: u8 = y +% h;
+            for i in 0u8..n {
+                let sc: u8 = G_RND.save_col[i];
+                if sc < col_end && col < sc +% 2u8 {
+                    let sy: u8 = G_RND.save_y[i];
+                    if sy < y_end && y < sy +% 5u8 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        pub fn main() -> u8 {
+            G_RND.num_saves = 2u8;
+            G_RND.save_col[0] = 4u8;
+            G_RND.save_y[0] = 10u8;
+            G_RND.save_col[1] = 20u8;
+            G_RND.save_y[1] = 30u8;
+            let hit = rz_balls_overlap_rect(20u8, 32u8, 3u8, 4u8);
+            let miss = rz_balls_overlap_rect(50u8, 32u8, 3u8, 4u8);
+            if hit && !miss { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #883");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #883");
+    let fn_asm = out
+        .asm_listing
+        .split("\nrz_balls_overlap_rect:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        fn_asm.contains("djnz "),
+        "issue #883: rz_balls_overlap_rect must lower non-zero-guarded 0..n loop to djnz:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("ld b, (ix + 0)\n    ld a, b"),
+        "issue #883: dead `ld b, (ix + 0); ld a, b` must fold to `ld a, (ix + 0)`:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #883: Z80 VM execution must return 1");
+}
