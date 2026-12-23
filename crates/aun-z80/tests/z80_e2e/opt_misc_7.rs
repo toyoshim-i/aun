@@ -1657,6 +1657,27 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
 
         #[hot]
         #[inline(never)]
+        pub fn copy_rect_2d_unroll(d_in: u16, s_in: u16, w: u8, h: u8, stride: u16) {
+            if w == 0u8 || h == 0u8 {
+                return;
+            }
+            let mut d = d_in;
+            let mut s = s_in;
+            let ss: u16 = w as u16;
+            unsafe {
+                #[unroll(100%)]
+                for _row in 0u8..h {
+                    for x in 0u8..w {
+                        mem_write_u8(d +% (x as u16), mem_read_u8(s +% (x as u16)));
+                    }
+                    d = d +% stride;
+                    s = s +% ss;
+                }
+            }
+        }
+
+        #[hot]
+        #[inline(never)]
         pub fn blit_runs(dst_in: &mut [u8; 64], src_in: &[u8; 64], cmds: &[u8; 4], n: u8) {
             let mut d_off: u8 = 0u8;
             let mut s_off: u8 = 0u8;
@@ -1692,6 +1713,18 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
             for i in 0u8..32u8 {
                 DST_BUF[i] = 0u8;
             }
+            copy_rect_2d_unroll(addr_of(DST_BUF), addr_of(SRC_BUF), 5u8, 3u8, 8u16);
+            let ok1b = DST_BUF[0] == 1u8
+                && DST_BUF[4] == 5u8
+                && DST_BUF[5] == 0u8
+                && DST_BUF[8] == 6u8
+                && DST_BUF[12] == 10u8
+                && DST_BUF[16] == 11u8
+                && DST_BUF[20] == 15u8;
+
+            for i in 0u8..32u8 {
+                DST_BUF[i] = 0u8;
+            }
             CMDS[0] = 0x13u8; // cnt = 3
             CMDS[1] = 0x20u8; // cnt = 0 (skip)
             CMDS[2] = 0x3Au8; // cnt = 10
@@ -1702,7 +1735,7 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
                 && DST_BUF[12] == 13u8
                 && DST_BUF[13] == 0u8;
 
-            if ok1 && ok2 { 1u8 } else { 0u8 }
+            if ok1 && ok1b && ok2 { 1u8 } else { 0u8 }
         }
     "#;
     let mut prog = aun_front::compile_str(0, src).expect("front #885");
@@ -1723,11 +1756,22 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
         .next()
         .unwrap_or("");
     assert!(
-        rect_asm.contains("__aun_ldi8_2d_")
-            && rect_asm.contains("jp (iy)")
-            && !rect_asm.contains("\tldir")
-            && !rect_asm.contains("    ldir"),
-        "issue #885: #[hot] copy_rect_2d must hoist IY and lower inner ldir to 8x ldi slide:\n{rect_asm}"
+        rect_asm.contains("    ldir") && !rect_asm.contains("__aun_ldi8_"),
+        "issue #885: plain #[hot] dynamic-width copy_rect_2d without #[unroll] must keep compact ldir:\n{rect_asm}"
+    );
+    let rect_unroll_asm = out
+        .asm_listing
+        .split("\ncopy_rect_2d_unroll:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        rect_unroll_asm.contains("__aun_ldi8_2d_")
+            && rect_unroll_asm.contains("jp (iy)")
+            && !rect_unroll_asm.contains("    ldir"),
+        "issue #885: #[unroll] 2D copy_rect_2d_unroll must hoist IY and lower inner ldir to 8x ldi slide:\n{rect_unroll_asm}"
     );
     let blit_asm = out
         .asm_listing
@@ -1738,10 +1782,8 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
         .next()
         .unwrap_or("");
     assert!(
-        blit_asm.contains("__aun_ldi8_")
-            && blit_asm.contains("jp (iy)")
-            && !blit_asm.contains("    ldir"),
-        "issue #885: #[hot] blit_runs outer-loop ldir must lower to 8x ldi slide:\n{blit_asm}"
+        blit_asm.contains("    ldir") && !blit_asm.contains("__aun_ldi8_"),
+        "issue #885: outer-loop 1..=15 blit_runs must keep ldir instead of 131T Duff's device:\n{blit_asm}"
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();

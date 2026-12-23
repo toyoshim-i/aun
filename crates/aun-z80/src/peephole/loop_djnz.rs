@@ -1094,17 +1094,17 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
     out
 }
 
-/// #885: Lowers `ldir` inside `#[hot]` functions into `#873`'s computed-entry 8x `ldi` + `jp pe`
-/// Duff's device slide (16 T/byte instead of 21 T/byte), running *after* `keep_2d_ldir_ptrs_in_hl_de`
-/// and `reuse_post_ldir_ptrs` so `#859` 2D pointer promotion and `#869` post-LDIR `HL`/`DE` reuse
-/// remain intact:
+/// #885: Lowers 2D `djnz` `LDIR` loops (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`)
+/// into `#873`'s hoisted computed-entry 8x `ldi` + `jp pe` Duff's device slide (16 T/byte instead
+/// of 21 T/byte), running *after* `keep_2d_ldir_ptrs_in_hl_de` (#859) and `reuse_post_ldir_ptrs`
+/// (#869) so both pointer-reuse passes remain intact.
 ///
-/// 1. 2D `djnz` `LDIR` loops (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`):
-///    hoists `IY = __aun_ldi8_2d_<uid> + 2 * ((-C) & 7)` ONCE into the preheader before `hdr:`,
-///    replacing the inner `ldir` with `jp (iy); __aun_ldi8_2d_<uid>:; ldi x8; jp pe, ...`.
-/// 2. Standalone or outer-loop `ldir` (e.g. `gfx_blit_mask_alu_bb22` bounded `1..=15` runs):
-///    replaces `ldir` in-place with the computed-entry `jp (iy)` 8x `ldi` + `jp pe` slide when
-///    `IY`, `A`, and flags are dead after `ldir`.
+/// Break-even gating (#885 reopen):
+/// - Non-hoisted / outer-loop `ldir` (e.g. `gfx_blit_mask_alu_bb22`'s `1..=15` runs) is NOT
+///   lowered to the 131 T `IY` Duff's device (break-even requires `n >= 28` bytes).
+/// - Dynamic-width `u8` 2D `djnz` `LDIR` (e.g. `copy_rect_2d_ldir` on narrow `w = 2..4` rects)
+///   is only lowered when an explicit `#[unroll]` hint is present on a loop in the function,
+///   avoiding narrow-rect regressions (`w < 5`) and code-size bloat on plain `#[hot]` functions.
 ///
 /// Respects `target.reserved_regs` (`IY`) and preserves `IY` with `push iy / pop iy` whenever any
 /// transitive caller in `program` uses `IY` and the function itself does not already save `IY`.
@@ -1125,7 +1125,7 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
 
     let mut hot_fn_ids: HashMap<String, usize> = HashMap::new();
     for (idx, f) in program.functions.iter().enumerate() {
-        if f.is_hot {
+        if f.unroll_hints.values().any(|&p| p > 0) {
             hot_fn_ids.insert(crate::analysis::z80_sym(&f.name), idx);
         }
     }
@@ -1329,9 +1329,7 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
             }
         }
 
-        let mut covered_ldirs: HashSet<usize> = HashSet::new();
-
-        // Pattern 1: 2D `djnz` `LDIR` loop (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`).
+        // 2D `djnz` `LDIR` loop (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`).
         for be in start..end {
             let RuleKind::Inst {
                 inst: LirInst::Djnz(ref hdr_lbl),
@@ -1527,45 +1525,6 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
                 all_edits.push((be + 1, be + 1, post_em.into_lines()));
             }
 
-            covered_ldirs.insert(ldir_idx);
-            any_changed = true;
-        }
-
-        // Pattern 2: Standalone / outer-loop `ldir` in `#[hot]` functions (e.g. `gfx_blit_mask_alu`).
-        for idx in start..end {
-            if covered_ldirs.contains(&idx) || !is_ldir_line(&lines[idx]) {
-                continue;
-            }
-            let (ls, le) = ldir_replace_span(idx, start, end);
-            let check_regs = if fn_uses_iy_in_lir {
-                iy_mask | RegSet::r8(Reg8::A)
-            } else {
-                RegSet::r8(Reg8::A)
-            };
-            if !super::index_copy::is_dead_at(
-                &lines,
-                &kinds,
-                end,
-                &label_pos,
-                le,
-                check_regs,
-                FlagSet::ALL,
-            ) {
-                continue;
-            }
-            let lbl = format!("__aun_ldi8_hot_{fn_idx}_{uid}");
-            uid += 1;
-
-            let mut em = LirEmission::new();
-            if save_iy {
-                em.emit_instruction(LirInst::Push(Reg16::IY)).unwrap();
-            }
-            emit_iy_setup(&mut em, &lbl, false);
-            emit_ldi8_body(&mut em, &lbl);
-            if save_iy {
-                em.emit_instruction(LirInst::Pop(Reg16::IY)).unwrap();
-            }
-            all_edits.push((ls, le, em.into_lines()));
             any_changed = true;
         }
     }
