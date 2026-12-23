@@ -1429,3 +1429,69 @@ fn issue881_hot_and_unroll_preserve_ldi8_and_djnz_loops() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
     assert_eq!(cpu.a, 1, "issue #881: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue884_unrolled_strided_ldi_ld_c_and_c000_fold() {
+    let src = r#"
+        static mut BUF: [u8; 16] = [0u8; 16];
+        volatile static mut GVRAM: [u8; 512] @ 0xC000;
+
+        #[inline(never)]
+        #[hot]
+        fn restore_2x5(gv_off: u16) {
+            let mut s: u16 = addr_of(BUF);
+            let mut d: u16 = 0xC000u16 +% gv_off;
+            unsafe {
+                for _r in 0u8..5u8 {
+                    mem_write_u8(d, mem_read_u8(s));
+                    mem_write_u8(d +% 1u16, mem_read_u8(s +% 1u16));
+                    s = s +% 2u16;
+                    d = d +% 80u16;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..10u8 {
+                BUF[i as u16] = i +% 0x10u8;
+            }
+            restore_2x5(4u16);
+            if GVRAM[4] == 0x10u8 && GVRAM[5] == 0x11u8 && GVRAM[324u16] == 0x18u8 && GVRAM[325u16] == 0x19u8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #884");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #884");
+    let fn_asm = out
+        .asm_listing
+        .split("\nrestore_2x5:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert_eq!(
+        fn_asm.matches("ld bc, 0x0050").count(),
+        1,
+        "issue #884: unrolled 5-row strided ldi must emit `ld bc, 0x0050` once and `ld c, 0x50` on subsequent rows:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.matches("ld c, 0x50").count() >= 3,
+        "issue #884: subsequent rows must reload only `ld c, 0x50`:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("ld de, 0xC000") && fn_asm.contains("add a, 0xC0"),
+        "issue #884: +0xC000 before strided ldi must fold to `ld a, h; add a, 0xC0; ld h, a`:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #884: Z80 VM execution must return 1");
+}

@@ -589,6 +589,7 @@ fn push_row_step(
     src_stride: u16,
     dst_stride: u16,
     is_last_unrolled: bool,
+    b_is_zero: &mut bool,
 ) {
     if is_last_unrolled {
         for _ in 0..width {
@@ -598,21 +599,32 @@ fn push_row_step(
     }
     let s_rem = src_stride.wrapping_sub(width);
     let d_rem = dst_stride.wrapping_sub(width);
+    let load_stride = |lines: &mut Vec<String>, stride: u16, b_zero: &mut bool| {
+        if *b_zero && stride <= 255 {
+            lines.push(format!("ld c, 0x{:02X}", stride as u8));
+        } else {
+            lines.push(format!("ld bc, 0x{stride:04X}"));
+        }
+        // `width` consecutive `ldi`s only decrement `C` without borrowing from `B`
+        // when `0 < width < stride <= 255` (#884).
+        *b_zero = width > 0 && stride > width && stride <= 255;
+    };
     match (s_rem != 0, d_rem != 0) {
         (false, false) => {
             for _ in 0..width {
                 lines.push("ldi".to_string());
             }
+            *b_is_zero = false;
         }
         (true, false) => {
-            lines.push(format!("ld bc, 0x{src_stride:04X}"));
+            load_stride(lines, src_stride, b_is_zero);
             for _ in 0..width {
                 lines.push("ldi".to_string());
             }
             lines.push("add hl, bc".to_string());
         }
         (false, true) => {
-            lines.push(format!("ld bc, 0x{dst_stride:04X}"));
+            load_stride(lines, dst_stride, b_is_zero);
             for _ in 0..width {
                 lines.push("ldi".to_string());
             }
@@ -621,7 +633,7 @@ fn push_row_step(
             lines.push("ex de, hl".to_string());
         }
         (true, true) if s_rem == d_rem => {
-            lines.push(format!("ld bc, 0x{src_stride:04X}"));
+            load_stride(lines, src_stride, b_is_zero);
             for _ in 0..width {
                 lines.push("ldi".to_string());
             }
@@ -631,12 +643,17 @@ fn push_row_step(
             lines.push("ex de, hl".to_string());
         }
         (true, true) => {
-            lines.push(format!("ld bc, 0x{src_stride:04X}"));
+            load_stride(lines, src_stride, b_is_zero);
             for _ in 0..width {
                 lines.push("ldi".to_string());
             }
             lines.push("add hl, bc".to_string());
-            lines.push(format!("ld bc, 0x{d_rem:04X}"));
+            if *b_is_zero && d_rem <= 255 {
+                lines.push(format!("ld c, 0x{:02X}", d_rem as u8));
+            } else {
+                lines.push(format!("ld bc, 0x{d_rem:04X}"));
+                *b_is_zero = d_rem <= 255;
+            }
             lines.push("ex de, hl".to_string());
             lines.push("add hl, bc".to_string());
             lines.push("ex de, hl".to_string());
@@ -717,6 +734,7 @@ pub(super) fn lower_strided_ldi_loops(
         let mut asm_lines = Vec::new();
         if unroll {
             let rows = m.const_rows.unwrap();
+            let mut b_is_zero = false;
             for r in 0..rows {
                 push_row_step(
                     &mut asm_lines,
@@ -724,6 +742,7 @@ pub(super) fn lower_strided_ldi_loops(
                     m.src_stride,
                     m.dst_stride,
                     r + 1 == rows,
+                    &mut b_is_zero,
                 );
             }
         } else {
@@ -783,7 +802,15 @@ pub(super) fn lower_strided_ldi_loops(
                 asm_lines.push(format!("ld c, 0x{stride_u8:02X}"));
             } else {
                 asm_lines.push(format!("{lbl}:"));
-                push_row_step(&mut asm_lines, m.width, m.src_stride, m.dst_stride, false);
+                let mut b_is_zero = false;
+                push_row_step(
+                    &mut asm_lines,
+                    m.width,
+                    m.src_stride,
+                    m.dst_stride,
+                    false,
+                    &mut b_is_zero,
+                );
             }
             asm_lines.push("dec a".to_string());
             asm_lines.push(format!("jr nz, {lbl}"));

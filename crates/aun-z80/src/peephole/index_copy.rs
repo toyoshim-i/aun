@@ -480,11 +480,11 @@ fn is_dead_at_impl(
                     // deletion/reordering; register and flag reads/writes inside the region are
                     // still modeled accurately by `LirInst::effects()`.
                     if let Some(LirRegion::AsmBegin) = lines[cur].annotations.region {
-                        // #623: Allow liveness to see through an annotated `AsmBegin` when
-                        // only GPR8/HL/DE/BC/A regs (no IX/IY, no flags) are tracked.
-                        if rem_flags != FlagSet::NONE
-                            || rem_regs.intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY))
-                        {
+                        // #623 / #884: Allow liveness to see through an annotated `AsmBegin` when
+                        // only GPR8/HL/DE/BC/A regs (no IX/IY) are tracked. When flags are also
+                        // tracked, require `A` (i.e. `af`) in clobbers and verify no instruction
+                        // inside the asm body reads flags before the first flag-writing op.
+                        if rem_regs.intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY)) {
                             return false;
                         }
                         let Some(uses) = &lines[cur].annotations.uses else {
@@ -496,12 +496,50 @@ fn is_dead_at_impl(
                         if use_set.intersects(rem_regs) {
                             return false;
                         }
+                        if rem_flags != FlagSet::NONE {
+                            let clobbers_af = lines[cur]
+                                .annotations
+                                .clobbers
+                                .as_ref()
+                                .is_some_and(|c| c.contains(&Reg8::A));
+                            if !clobbers_af {
+                                return false;
+                            }
+                            let mut scan_f = cur + 1;
+                            let mut flags_safe = false;
+                            while scan_f < end {
+                                if lines[scan_f].annotations.region == Some(LirRegion::AsmEnd) {
+                                    flags_safe = true;
+                                    break;
+                                }
+                                if let LirItem::Inst(ref inst) = lines[scan_f].item {
+                                    let eff = inst.effects();
+                                    if !matches!(eff.flow, ControlFlow::Next)
+                                        || eff.flags_read.intersects(rem_flags)
+                                    {
+                                        break;
+                                    }
+                                    rem_flags = rem_flags.without(eff.flags_written);
+                                    if rem_flags == FlagSet::NONE {
+                                        flags_safe = true;
+                                        break;
+                                    }
+                                } else if !matches!(kinds[scan_f], RuleKind::EmptyOrComment) {
+                                    break;
+                                }
+                                scan_f += 1;
+                            }
+                            if !flags_safe {
+                                return false;
+                            }
+                            rem_flags = FlagSet::NONE;
+                        }
                         if let Some(clobs) = &lines[cur].annotations.clobbers {
                             let clob_set = clobs
                                 .iter()
                                 .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
                             rem_regs = rem_regs.without(clob_set);
-                            if rem_regs == RegSet::NONE {
+                            if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
                                 break;
                             }
                         }
