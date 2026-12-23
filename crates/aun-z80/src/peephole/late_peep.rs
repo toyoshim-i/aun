@@ -24,6 +24,119 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
     use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
     use crate::lir::{FlagSet, RegSet, SymExpr};
 
+    // #886: Fold `ld a, (hl); add a, a; ld (hl), a` (18 T, 3 B) -> `sla (hl)` (15 T, 2 B)
+    // when `A`, `H`, and `P/V` are dead after (`S`, `Z`, `N`, `C` match identically).
+    // If preceded by `ld hl, sym+k` and followed by `ld hl, sym+(k±1)`, also fold the second
+    // load into `inc hl` / `dec hl` (-4 T, -2 B; combined -7 T, -3 B).
+    if !in_asm
+        && !in_volatile
+        && i + 3 < fn_e
+        && let Some(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: sym1,
+        }) = inst_of(&lines[i])
+        && matches!(
+            inst_of(&lines[i + 1]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && matches!(
+            inst_of(&lines[i + 2]),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && matches!(
+            inst_of(&lines[i + 3]),
+            Some(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            i + 4,
+            RegSet::r8(Reg8::A),
+            FlagSet::H | FlagSet::PV,
+        )
+    {
+        out.push(lines[i].clone());
+        out.push(LirLine::from(LirInst::Shift8 {
+            op: crate::lir::ShiftOp::Sla,
+            target: Op8::HlInd,
+        }));
+        if i + 4 < fn_e
+            && let Some(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: sym2,
+            }) = inst_of(&lines[i + 4])
+        {
+            let delta: Option<i64> = match (sym1, sym2) {
+                (SymExpr::Addr(a1), SymExpr::Addr(a2)) => Some(i64::from(*a2) - i64::from(*a1)),
+                (SymExpr::Sym(s1), SymExpr::SymOffset(s2, o2)) if s1 == s2 => Some(i64::from(*o2)),
+                (SymExpr::SymOffset(s1, o1), SymExpr::Sym(s2)) if s1 == s2 => Some(-i64::from(*o1)),
+                (SymExpr::SymOffset(s1, o1), SymExpr::SymOffset(s2, o2)) if s1 == s2 => {
+                    Some(i64::from(*o2) - i64::from(*o1))
+                }
+                _ => None,
+            };
+            if delta == Some(1) {
+                out.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+                return Some(i + 5);
+            }
+            if delta == Some(-1) {
+                out.push(LirLine::from(LirInst::Dec16(Reg16::HL)));
+                return Some(i + 5);
+            }
+        }
+        return Some(i + 4);
+    }
+
+    if !in_asm
+        && !in_volatile
+        && i + 2 < fn_e
+        && matches!(
+            inst_of(&lines[i]),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && matches!(
+            inst_of(&lines[i + 1]),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && matches!(
+            inst_of(&lines[i + 2]),
+            Some(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            i + 3,
+            RegSet::r8(Reg8::A),
+            FlagSet::H | FlagSet::PV,
+        )
+    {
+        out.push(LirLine::from(LirInst::Shift8 {
+            op: crate::lir::ShiftOp::Sla,
+            target: Op8::HlInd,
+        }));
+        return Some(i + 3);
+    }
+
     // #870: `dec b; jr/jp nz, target` (3-4 B, 14-16 T) -> `djnz target` (2 B, 13 T)
     // when flags written by `dec b` (`S|Z|H|PV|N`) are dead on both fallthrough and target.
     if !in_asm

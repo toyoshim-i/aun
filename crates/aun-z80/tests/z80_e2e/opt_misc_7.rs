@@ -1495,3 +1495,61 @@ fn issue884_unrolled_strided_ldi_ld_c_and_c000_fold() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #884: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue886_sla_hl_and_inc_hl_for_adjacent_ram_shift_dec() {
+    let src = r#"
+        static mut OUT: [u8; 8] = [0u8; 8];
+        static mut M: u8 = 0u8;
+        static mut CNT: u8 = 0u8;
+
+        #[inline(never)]
+        fn helper(idx: u8, val: u8) {
+            OUT[idx as u16] = val;
+        }
+
+        #[inline(never)]
+        fn shift_and_count(mask_in: u8) {
+            M = mask_in;
+            CNT = 8u8;
+            while CNT != 0u8 {
+                if (M & 0x80u8) != 0u8 {
+                    helper(8u8 -% CNT, CNT);
+                }
+                M = M << 1u8;
+                CNT = CNT -% 1u8;
+            }
+        }
+
+        pub fn main() -> u8 {
+            shift_and_count(0xA1u8);
+            if OUT[0] == 8u8 && OUT[1] == 0u8 && OUT[2] == 6u8 && OUT[7] == 1u8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #886");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #886");
+    let fn_asm = out
+        .asm_listing
+        .split("\nshift_and_count:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        fn_asm.contains("sla (hl)\n    inc hl\n    dec (hl)")
+            || fn_asm.contains("sla (hl)\n    dec hl\n    dec (hl)"),
+        "issue #886: shift_and_count must fold adjacent RAM shift+dec to `sla (hl); inc/dec hl; dec (hl)`:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #886: Z80 VM execution must return 1");
+}
