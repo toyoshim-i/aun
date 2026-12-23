@@ -760,7 +760,20 @@ fn promote_invariant_u8_ram_slot(
             let free_reg = [Reg8::E, Reg8::D]
                 .into_iter()
                 .find(|&r| !used_regs.intersects(RegSet::r8(r)));
-            if let Some(reg) = free_reg {
+            // Soundness: if the function takes the address of any `__aun_ram` slot via
+            // `ld r16, __aun_ram + k` (e.g. from `share_hl_static_base` walking `(hl)` with
+            // `inc hl` / `dec hl`), indirect `(hl)` reads/writes can alias `addr` without
+            // mentioning `addr` directly in `overlaps_sym`.
+            let takes_ram_addr = lines[start..end].iter().any(|l| {
+                matches!(
+                    &l.item,
+                    LirItem::Inst(LirInst::Ld16Imm {
+                        val: SymExpr::Sym(s) | SymExpr::SymOffset(s, _),
+                        ..
+                    }) if s == "__aun_ram"
+                )
+            });
+            if !takes_ram_addr && let Some(reg) = free_reg {
                 // Find a private Uchiguri byte slot stored once in the entry block via `ld (M), a`
                 // and only read via `ld a, (M)` strictly after the store.
                 let mut candidate: Option<(usize, SymExpr, Vec<usize>)> = None;

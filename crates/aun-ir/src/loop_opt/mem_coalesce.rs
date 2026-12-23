@@ -1649,12 +1649,22 @@ pub fn coalesce_field_copies(
             }
         }
         let mut slot_canon: HashMap<u32, ValueId> = HashMap::new();
+        let mut global_canon: HashMap<u32, ValueId> = HashMap::new();
+        let mut local_addr_canon: HashMap<u32, ValueId> = HashMap::new();
         let mut val_canon: HashMap<ValueId, ValueId> = HashMap::new();
         let mut field_base_off: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
         for inst in &bb.insts {
             match inst {
                 IrInst::LoadLocal { dst, slot, .. } if !written_or_addr_slots.contains(slot) => {
                     let canon = *slot_canon.entry(*slot).or_insert(*dst);
+                    val_canon.insert(*dst, canon);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    let canon = *global_canon.entry(*global).or_insert(*dst);
+                    val_canon.insert(*dst, canon);
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    let canon = *local_addr_canon.entry(*slot).or_insert(*dst);
                     val_canon.insert(*dst, canon);
                 }
                 IrInst::FieldAddr {
@@ -1865,6 +1875,35 @@ pub fn coalesce_field_copies(
                         );
                         pending_loads.clear();
                     }
+                }
+                IrInst::MemCopy {
+                    dst_addr,
+                    src_addr,
+                    len,
+                } if *len > 0 => {
+                    let (src_base, src_off) = resolve_ptr(*src_addr);
+                    let (dst_base, dst_off) = resolve_ptr(*dst_addr);
+                    if !run.is_empty()
+                        && (run[0].src_base != src_base || run[0].dst_base != dst_base)
+                    {
+                        flush_run(
+                            &mut run,
+                            &mut to_delete,
+                            &mut insertions,
+                            &mut next_val,
+                            &mut any_changed,
+                        );
+                    }
+                    run.push(CopyItem {
+                        load_idx: idx,
+                        store_idx: idx,
+                        src_base,
+                        src_off,
+                        dst_base,
+                        dst_off,
+                        size: *len,
+                    });
+                    pending_loads.clear();
                 }
                 // Pure address / constant / unmodified-local ops may sit between loads and stores.
                 IrInst::FieldAddr { .. }

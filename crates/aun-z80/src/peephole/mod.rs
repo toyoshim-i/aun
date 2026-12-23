@@ -298,7 +298,6 @@ fn optimize_lines(
             fn_sb_ranges,
             no_bc_fns,
             remat_info,
-            size_mode,
             None,
         );
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
@@ -395,7 +394,6 @@ fn optimize_lines(
                 fn_sb_ranges,
                 no_bc_fns,
                 remat_info,
-                size_mode,
                 Some(&multi_fn_ram_syms),
             )
         });
@@ -672,7 +670,6 @@ fn optimize_chunk_intra(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
-    size_mode: bool,
     multi_fn_ram_syms: Option<&HashSet<String>>,
 ) -> Vec<LirLine> {
     let mut converged = false;
@@ -835,7 +832,6 @@ fn optimize_chunk_intra(
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
     }
     lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
-    let (lines, _) = opt_wave_ext::coalesce_static_field_copies(&lines, no_bc_fns, size_mode);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
