@@ -1545,10 +1545,378 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
     LirEmission::from_lines(new_lines)
 }
 
+/// #889 Part 2: When a function defines an invariant private byte `m2 = m1 + 1` via
+/// `ld a, (m1); inc a; ld (m2), a` (with neither `m1` nor `m2` modified afterward and no
+/// intervening calls), fold reloads of `m2` into `C` while `C` already holds `(m1)`
+/// (`ld a, (m2); ld c, a` or `inc hl` x k; `ld a, (hl); ld c, a`) into `inc c`.
+pub(super) fn fold_port_plus_one_reload_to_inc_c(lines: &[LirLine]) -> LineBuffer {
+    use super::index_copy::is_dead_at;
+    use crate::lir::{FlagSet, LirItem};
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let inc_flags = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
+
+    let aun_ram_off = |sym: &SymExpr| -> Option<i32> {
+        match sym {
+            SymExpr::Sym(s) if s == "__aun_ram" => Some(0),
+            SymExpr::SymOffset(s, off) if s == "__aun_ram" => Some(i32::from(*off)),
+            _ => None,
+        }
+    };
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut cand: Option<(usize, i32, i32)> = None;
+        for idx in fn_s..fn_e.saturating_sub(2) {
+            if lines[idx].inline_asm || lines[idx + 1].inline_asm || lines[idx + 2].inline_asm {
+                continue;
+            }
+            if let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: m1,
+            }) = &lines[idx].item
+                && let Some(off1) = aun_ram_off(m1)
+                && matches!(
+                    &lines[idx + 1].item,
+                    LirItem::Inst(LirInst::Inc8(Op8::Reg(Reg8::A)))
+                )
+                && let LirItem::Inst(LirInst::StMem8 {
+                    addr: m2,
+                    src: Reg8::A,
+                }) = &lines[idx + 2].item
+                && let Some(off2) = aun_ram_off(m2)
+                && off1 != off2
+            {
+                cand = Some((idx + 2, off1, off2));
+                break;
+            }
+        }
+
+        let Some((def_idx, off1, off2)) = cand else {
+            out.extend_from_slice(&lines[fn_s..fn_e]);
+            continue;
+        };
+
+        let mut valid = true;
+        let mut hl_is_ram = false;
+        for (k, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
+            match &line.item {
+                LirItem::Label(_) => hl_is_ram = false,
+                LirItem::Inst(inst) => {
+                    if let LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val,
+                    } = inst
+                    {
+                        hl_is_ram = aun_ram_off(val).is_some();
+                    } else if inst.effects().writes.intersects(RegSet::r16(Reg16::HL))
+                        && !matches!(inst, LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL))
+                    {
+                        hl_is_ram = false;
+                    }
+                    if k > def_idx && matches!(inst, LirInst::Call { .. }) {
+                        valid = false;
+                        break;
+                    }
+                    if k > def_idx && hl_is_ram && matches!(inst, LirInst::StHlInd8 { .. }) {
+                        valid = false;
+                        break;
+                    }
+                    match inst {
+                        LirInst::StMem8 { addr, .. } => {
+                            if let Some(o) = aun_ram_off(addr)
+                                && ((o == off2 && k != def_idx) || (o == off1 && k > def_idx))
+                            {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        LirInst::St16Mem { addr, .. } => {
+                            if let Some(o) = aun_ram_off(addr)
+                                && (o == off2
+                                    || o + 1 == off2
+                                    || (k > def_idx && (o == off1 || o + 1 == off1)))
+                            {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !valid {
+            out.extend_from_slice(&lines[fn_s..fn_e]);
+            continue;
+        }
+
+        let mut i = fn_s;
+        let mut hl_off: Option<i32> = None;
+        let mut c_holds_m1 = false;
+        while i < fn_e {
+            if i <= def_idx {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            if lines[i].inline_asm || lines[i].is_barrier() {
+                hl_off = None;
+                c_holds_m1 = false;
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            match &lines[i].item {
+                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+                LirItem::Label(_) => {
+                    hl_off = None;
+                    c_holds_m1 = false;
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+                LirItem::Inst(_) => {}
+                _ => {
+                    hl_off = None;
+                    c_holds_m1 = false;
+                    out.push(lines[i].clone());
+                    i += 1;
+                    continue;
+                }
+            }
+
+            if c_holds_m1
+                && i + 1 < fn_e
+                && !lines[i + 1].inline_asm
+                && !lines[i + 1].is_barrier()
+                && let LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) = &lines[i].item
+                && aun_ram_off(addr) == Some(off2)
+                && matches!(
+                    &lines[i + 1].item,
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::Reg(Reg8::A)
+                    })
+                )
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    i + 2,
+                    RegSet::r8(Reg8::A),
+                    inc_flags,
+                )
+            {
+                out.push(LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::C))));
+                c_holds_m1 = false;
+                i += 2;
+                continue;
+            }
+
+            if c_holds_m1 && let Some(base_off) = hl_off {
+                let mut scan = i;
+                let mut inc_cnt = 0i32;
+                while scan < fn_e
+                    && !lines[scan].inline_asm
+                    && !lines[scan].is_barrier()
+                    && matches!(&lines[scan].item, LirItem::Inst(LirInst::Inc16(Reg16::HL)))
+                {
+                    inc_cnt += 1;
+                    scan += 1;
+                }
+                if base_off + inc_cnt == off2
+                    && scan + 1 < fn_e
+                    && !lines[scan].inline_asm
+                    && !lines[scan].is_barrier()
+                    && !lines[scan + 1].inline_asm
+                    && !lines[scan + 1].is_barrier()
+                    && matches!(
+                        &lines[scan].item,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::HlInd
+                        })
+                    )
+                    && matches!(
+                        &lines[scan + 1].item,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::C,
+                            src: Op8::Reg(Reg8::A)
+                        })
+                    )
+                {
+                    let dead_regs = if inc_cnt > 0 {
+                        RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL)
+                    } else {
+                        RegSet::r8(Reg8::A)
+                    };
+                    if is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        scan + 2,
+                        dead_regs,
+                        inc_flags,
+                    ) {
+                        out.push(LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::C))));
+                        c_holds_m1 = false;
+                        i = scan + 2;
+                        continue;
+                    }
+                }
+            }
+
+            if let LirItem::Inst(inst) = &lines[i].item {
+                let eff = inst.effects();
+                match inst {
+                    LirInst::Ld16Imm {
+                        dst: Reg16::HL,
+                        val,
+                    } => {
+                        hl_off = aun_ram_off(val);
+                    }
+                    LirInst::Inc16(Reg16::HL) => {
+                        hl_off = hl_off.map(|o| o + 1);
+                    }
+                    LirInst::Dec16(Reg16::HL) => {
+                        hl_off = hl_off.map(|o| o - 1);
+                    }
+                    _ if eff.writes.intersects(RegSet::r16(Reg16::HL)) => {
+                        hl_off = None;
+                    }
+                    _ => {}
+                }
+                match inst {
+                    LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: Op8::HlInd,
+                    } if hl_off == Some(off1) => {
+                        c_holds_m1 = true;
+                    }
+                    _ if eff.writes.intersects(RegSet::r8(Reg8::C)) => {
+                        c_holds_m1 = false;
+                    }
+                    _ => {}
+                }
+                if !matches!(eff.flow, ControlFlow::Next) {
+                    hl_off = None;
+                    c_holds_m1 = false;
+                }
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fold_port_plus_one_reload_to_inc_c;
     use crate::lir::{LirLine, format_zilog_lir};
     use crate::peephole::loop_ldir::reuse_post_ldir_ptrs;
+
+    #[test]
+    fn issue889_fold_port_plus_one_reload_to_inc_c_and_2byte_ix_to_hl() {
+        let asm_port = "\
+kanji_draw:
+    ld a, (__aun_ram + 1121)
+    inc a
+    ld (__aun_ram + 1123), a
+kanji_draw_bb37:
+    ld hl, __aun_ram + 1121
+    ld c, (hl)
+    inc hl
+    ld a, (hl)
+    out (c), a
+    in a, (c)
+    ld b, a
+    ld a, (__aun_ram + 1123)
+    ld c, a
+    in a, (c)
+    ld e, a
+kanji_draw_bb40:
+    ld a, c
+    ld hl, __aun_ram + 1121
+    ld c, (hl)
+    out (c), a
+    in a, (c)
+    ld d, a
+    or b
+    ld b, a
+    inc hl
+    inc hl
+    ld a, (hl)
+    ld c, a
+    in a, (c)
+    ret ; @live=a
+";
+        let lines: Vec<LirLine> = asm_port.lines().map(LirLine::from).collect();
+        let out = fold_port_plus_one_reload_to_inc_c(&lines);
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            got.matches("inc c").count(),
+            2,
+            "issue #889: both bb37 and bb40 port+1 reloads must fold to `inc c`:\n{got}"
+        );
+        assert!(
+            !got.contains("ld a, (__aun_ram + 1123)"),
+            "issue #889: bb37 RAM reload of port_hi must be eliminated:\n{got}"
+        );
+
+        let asm_ix = "\
+kanji_clear:
+    ld hl, (__aun_ram + 1119)
+    ld a, h
+    add a, 0xC0
+    ld h, a
+    push hl
+    pop ix
+    ld a, (__aun_ram + 1110)
+    ld b, a
+    or a
+    jr z, kanji_clear_bb35
+    ld de, 0x0050
+kanji_clear_bb33:
+; @aun:volatile_begin
+    ld (ix + 0), 0xFF
+; @aun:volatile_end
+; @aun:volatile_begin
+    ld (ix + 1), 0xFF
+; @aun:volatile_end
+    add ix, de
+    djnz kanji_clear_bb33
+kanji_clear_bb35:
+    ret ; @live=
+";
+        let lines2: Vec<LirLine> = asm_ix.lines().map(LirLine::from).collect();
+        let out2 = super::super::loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines2);
+        let got2 = format_zilog_lir(&out2.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            got2.contains("ld de, 0x004F")
+                && got2.contains("ld (hl), 0xFF\n    inc hl")
+                && got2.contains("add hl, de")
+                && !got2.contains("push hl")
+                && !got2.contains("add ix, de"),
+            "issue #889: 2-byte strided volatile IX clear must demote to HL with stride 0x004F:\n{got2}"
+        );
+    }
 
     #[test]
     fn issue869_reuse_post_ldir_ptrs_with_stack_pushed_dst() {

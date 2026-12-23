@@ -1381,6 +1381,7 @@ pub(super) fn run_late_peep_folds(
             i += 1;
         }
     }
+    let out = super::loop_djnz::fold_port_plus_one_reload_to_inc_c(&out);
     let out = fold_unrolled_strided_hl_chain(&out);
     lower_nonzero_guarded_u8_loop_to_djnz(&out, no_bc_fns)
 }

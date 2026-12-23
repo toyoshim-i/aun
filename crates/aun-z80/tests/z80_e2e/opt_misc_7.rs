@@ -2077,3 +2077,62 @@ fn issue890_opn_write_keeps_args_in_regs_across_delay_cycles() {
         "issue #890: opn_write must keep reg/val in D/E across delay_cycles(17) with zero RAM spills:\n{fn_asm}"
     );
 }
+
+#[test]
+fn issue889_2byte_strided_volatile_ix_demotes_to_hl() {
+    let src = r#"
+        static mut GVRAM: [u8; 1024] = [0u8; 1024];
+
+        #[inline(never)]
+        pub fn clear_2x_rows(off: u16, rows: u8) {
+            if rows == 0u8 {
+                return;
+            }
+            let mut p = addr_of(GVRAM) +% off;
+            unsafe {
+                for _r in 0u8..rows {
+                    mem_write_u8_volatile(p, 0xFFu8);
+                    mem_write_u8_volatile(p +% 1u16, 0xFFu8);
+                    p = p +% 80u16;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            clear_2x_rows(10u16, 3u8);
+            let ok = GVRAM[10] == 0xFFu8
+                && GVRAM[11] == 0xFFu8
+                && GVRAM[12] == 0u8
+                && GVRAM[90] == 0xFFu8
+                && GVRAM[91] == 0xFFu8
+                && GVRAM[170] == 0xFFu8
+                && GVRAM[171] == 0xFFu8
+                && GVRAM[172] == 0u8;
+            if ok { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #889");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #889");
+    let fn_asm = out
+        .asm_listing
+        .split("\nclear_2x_rows:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        fn_asm.contains("ld (hl), 0xFF")
+            && fn_asm.contains("add hl, de")
+            && !fn_asm.contains("add ix, de"),
+        "issue #889: 2-byte strided volatile IX clear loop must demote to HL with stride-1:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #889: Z80 VM execution must return 1");
+}

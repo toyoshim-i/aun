@@ -1115,6 +1115,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
         }
 
         let mut replace_line: HashMap<usize, Option<LirLine>> = HashMap::new();
+        let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
         let mut claimed_ranges: Vec<(usize, usize)> = Vec::new();
 
         for (hdr, be) in backedges {
@@ -1271,6 +1272,74 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                     (ix_ops[2].0, LirLine::from(ix_ops[1].1.clone())),
                     (ix_ops[3].0, LirLine::from(LirInst::Inc16(Reg16::HL))),
                 ];
+            }
+            // #889: 2-store strided `(ix + 0) = v0; (ix + 1) = v1; add ix, de` ->
+            // `ld (hl), v0; inc hl; ld (hl), v1; add hl, de` with preheader `ld de, stride - 1`.
+            let mut strided_2store: Option<(usize, u16, usize)> = None;
+            if body_ok
+                && single_disp.is_none()
+                && ix_ops.len() == 3
+                && ix_ops[0].2 == Some(0)
+                && ix_ops[1].2 == Some(1)
+                && ix_ops[2].2.is_none()
+                && matches!(ix_ops[0].1, LirInst::StHlInd8 { .. })
+                && matches!(ix_ops[1].1, LirInst::StHlInd8 { .. })
+                && matches!(
+                    ix_ops[2].1,
+                    LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE
+                    }
+                )
+                && ((ix_ops[0].0 + 1)..ix_ops[2].0)
+                    .all(|k| k == ix_ops[1].0 || matches!(kinds[k], RuleKind::EmptyOrComment))
+                && ((hdr + 1)..=be).all(|k| {
+                    k == ix_ops[2].0
+                        || !matches!(&kinds[k], RuleKind::Inst { inst, .. } if {
+                            let e = inst.effects();
+                            e.reads.intersects(de_mask) || e.writes.intersects(de_mask)
+                        })
+                })
+            {
+                let mut q = hdr;
+                while q > start {
+                    q -= 1;
+                    if matches!(kinds[q], RuleKind::EmptyOrComment) {
+                        continue;
+                    }
+                    if let RuleKind::Inst {
+                        inst:
+                            LirInst::Ld16Imm {
+                                dst: Reg16::DE,
+                                val: SymExpr::Addr(stride),
+                            },
+                        ..
+                    } = &kinds[q]
+                        && *stride >= 1
+                        && !replace_line.contains_key(&q)
+                    {
+                        strided_2store = Some((q, *stride - 1, ix_ops[0].0));
+                    }
+                    break;
+                }
+                if strided_2store.is_some()
+                    && exit_starts
+                        .iter()
+                        .copied()
+                        .chain((be + 1 < end).then_some(be + 1))
+                        .all(|es| {
+                            is_dead_at(lines, &kinds, end, &label_pos, es, de_mask, FlagSet::NONE)
+                        })
+                {
+                    single_disp = Some(0);
+                    saw_step = true;
+                    loop_rewrites = ix_ops
+                        .iter()
+                        .map(|(i, inst, _)| (*i, LirLine::from(inst.clone())))
+                        .collect();
+                } else {
+                    strided_2store = None;
+                }
             }
             let Some(disp) = single_disp else {
                 continue;
@@ -1755,6 +1824,17 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                 }
                 None => continue,
             }
+            if let Some((ld_de_idx, new_stride, inc_after_idx)) = strided_2store {
+                let ld_de = LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val: SymExpr::Addr(new_stride),
+                };
+                replace_line.insert(ld_de_idx, Some(LirLine::from(ld_de)));
+                insert_after
+                    .entry(inc_after_idx)
+                    .or_default()
+                    .push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+            }
             for (idx, rep) in loop_rewrites {
                 replace_line.insert(idx, Some(rep));
             }
@@ -1766,12 +1846,17 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
 
         // Build rewritten span lines, then strip unused `push iy`/`pop iy` and `push ix`/`pop ix`
         // if this pass eliminated every other reference to them in the function.
-        let mut fn_lines: Vec<LirLine> = (start..end)
-            .filter_map(|i| match replace_line.remove(&i) {
-                Some(opt) => opt,
-                None => Some(lines[i].clone()),
-            })
-            .collect();
+        let mut fn_lines: Vec<LirLine> = Vec::with_capacity(end - start + insert_after.len());
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            match replace_line.remove(&i) {
+                Some(Some(rep)) => fn_lines.push(rep),
+                Some(None) => {}
+                None => fn_lines.push(line.clone()),
+            }
+            if let Some(extra) = insert_after.remove(&i) {
+                fn_lines.extend(extra);
+            }
+        }
 
         if !claimed_ranges.is_empty() {
             fold_ex_de_hl_ld_a_hl_pair(&mut fn_lines);
