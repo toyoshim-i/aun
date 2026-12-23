@@ -28,6 +28,7 @@ mod aligned256_lut;
 mod exx_shadow;
 pub(crate) use exx_shadow::{build_di_leaf_fns, promote_di_leaf_spills_to_exx};
 mod index_copy;
+mod liveness;
 mod local;
 mod loop_bresenham;
 mod loop_bresenham_ix;
@@ -1179,75 +1180,16 @@ pub(super) fn flags_dead_after_cfg(
     label_pos: &HashMap<String, usize>,
     start: usize,
 ) -> bool {
-    let mut visited = HashSet::new();
-    let mut budget = 64usize;
-    let mut k = start;
-    while k < kinds.len() {
-        if budget == 0 {
-            return false;
-        }
-        budget -= 1;
-        if !visited.insert(k) {
-            return true;
-        }
-        if matches!(
-            lines[k].annotations.region,
-            Some(LirRegion::VolatileBegin | LirRegion::AsmBegin)
-        ) {
-            return false;
-        }
-        match &kinds[k] {
-            RuleKind::EmptyOrComment => k += 1,
-            RuleKind::Label(lbl) => {
-                if is_bb_label(lbl) {
-                    k += 1;
-                } else {
-                    return false;
-                }
-            }
-            RuleKind::Directive => return false,
-            kind @ RuleKind::Inst { mnemonic, ops, .. } => {
-                if reads_flags(kind) {
-                    return false;
-                }
-                if clobbers_all_flags(kind) {
-                    return true;
-                }
-                if mnemonic == "ret" && ops.is_empty() {
-                    return true;
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr")
-                    && ops.len() == 1
-                    && !ops[0].trim().starts_with('(')
-                {
-                    if is_bb_label(ops[0].trim())
-                        && let Some(&tp) = label_pos.get(ops[0].trim())
-                    {
-                        k = tp + 1;
-                        continue;
-                    }
-                    return false;
-                }
-                let is_inc_dec_16 = matches!(mnemonic.as_str(), "inc" | "dec")
-                    && ops.len() == 1
-                    && matches!(
-                        ops[0].to_ascii_lowercase().as_str(),
-                        "bc" | "de" | "hl" | "ix" | "iy" | "sp"
-                    );
-                if is_inc_dec_16
-                    || matches!(
-                        mnemonic.as_str(),
-                        "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei" | "set" | "res"
-                    )
-                {
-                    k += 1;
-                    continue;
-                }
-                return false;
-            }
-        }
-    }
-    false
+    let lp: HashMap<&str, usize> = label_pos.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    liveness::is_dead_at(
+        lines,
+        kinds,
+        lines.len(),
+        &lp,
+        start,
+        crate::lir::RegSet::NONE,
+        crate::lir::FlagSet::ALL,
+    )
 }
 
 pub(super) fn next_non_comment(kinds: &[RuleKind], start: usize) -> Option<usize> {
@@ -1564,18 +1506,6 @@ fn reg_hl_dead_dfs(
     h_dead && l_dead
 }
 
-/// Parses a codegen register annotation (`@uses=a,l` / `@live=h,l,b,c` / `@uses=-`) from the
-/// comment part of `line`. Returns `None` when the annotation is absent (callers must then
-/// treat the instruction conservatively).
-pub(super) fn annot_regs(line: &LirLine, key: &str) -> Option<String> {
-    let regs = match key {
-        "@uses=" => line.annotations.uses.as_ref(),
-        "@live=" => line.annotations.live.as_ref(),
-        _ => None,
-    }?;
-    Some(regs.iter().map(|r| r.as_str()).collect())
-}
-
 /// Keep both call inputs and return outputs when fusing a tail jump.
 pub(super) fn tail_jump(target: &Operand, call: &LirLine, ret: &LirLine) -> LirLine {
     let (uses, live) = match (&call.annotations.uses, &ret.annotations.live) {
@@ -1618,56 +1548,6 @@ pub(super) fn rule_opcode(kind: &RuleKind) -> b::Opcode {
     }
 }
 
-/// Control-flow effect of an annotated `call` / `ret` / tail `jp` on an 8-bit register, used by
-/// the liveness DFS helpers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AnnotEffect {
-    /// Execution continues at the next line; `reads` tells whether the callee consumes `reg`.
-    /// The callee may or may not preserve `reg`, so it is never treated as a kill.
-    Continue { reads: bool },
-    /// The path leaves the function; `reads` tells whether `reg` is live-out.
-    Exit { reads: bool },
-    /// Conditional return: leaves with `reads` live-out, or falls through to the next line.
-    CondExit { reads: bool },
-}
-
-pub(super) fn annotated_effect(
-    line: &LirLine,
-    mnemonic: &str,
-    ops: &[Operand],
-    label_pos: &HashMap<&str, usize>,
-    reg: char,
-) -> Option<AnnotEffect> {
-    match mnemonic {
-        "call" => {
-            let uses = annot_regs(line, "@uses=")?;
-            Some(AnnotEffect::Continue {
-                reads: uses.contains(reg),
-            })
-        }
-        "ret" => {
-            let live = annot_regs(line, "@live=")?;
-            let reads = live.contains(reg);
-            if ops.is_empty() {
-                Some(AnnotEffect::Exit { reads })
-            } else {
-                Some(AnnotEffect::CondExit { reads })
-            }
-        }
-        "jp" if ops.len() == 1
-            && !ops[0].trim().starts_with('(')
-            && !label_pos.contains_key(ops[0].as_str()) =>
-        {
-            let uses = annot_regs(line, "@uses=")?;
-            let live = annot_regs(line, "@live=")?;
-            Some(AnnotEffect::Exit {
-                reads: uses.contains(reg) || live.contains(reg),
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Shared instruction effects, with the same conservative interprocedural
 /// barriers and value-sensitive zeroing rule used by this pass before migration.
 pub(super) fn inst_reads_writes_reg8(kind: &RuleKind, reg: char) -> (bool, bool) {
@@ -1700,8 +1580,22 @@ pub(super) fn inst_reads_writes_reg8(kind: &RuleKind, reg: char) -> (bool, bool)
     }
 }
 
+fn char_to_reg8(c: char) -> Option<crate::lir::Reg8> {
+    use crate::lir::Reg8;
+    match c.to_ascii_lowercase() {
+        'a' => Some(Reg8::A),
+        'b' => Some(Reg8::B),
+        'c' => Some(Reg8::C),
+        'd' => Some(Reg8::D),
+        'e' => Some(Reg8::E),
+        'h' => Some(Reg8::H),
+        'l' => Some(Reg8::L),
+        _ => None,
+    }
+}
+
 /// Returns `true` if `reg` is provably overwritten before being read on all reachable
-/// intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
+/// intra-function paths starting at `start_idx` within `fn_start..fn_end`.
 pub(super) fn reg8_dead_after(
     lines: &[LirLine],
     fn_start: usize,
@@ -1709,165 +1603,28 @@ pub(super) fn reg8_dead_after(
     start_idx: usize,
     reg: char,
 ) -> bool {
-    let reg = reg.to_ascii_lowercase();
+    let Some(r8) = char_to_reg8(reg) else {
+        return false;
+    };
     if start_idx < fn_start || start_idx >= fn_end || fn_end > lines.len() {
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
     let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
-    let mut label_pos: HashMap<&str, usize> = HashMap::new();
-    for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let RuleKind::Label(lbl) = kind {
-            label_pos.insert(lbl.as_str(), idx);
-        }
-    }
-    let mut visited = HashSet::new();
-    let mut budget = 256usize;
-    reg8_dead_dfs(
+    let label_pos = liveness::build_label_pos(&fn_kinds, 0, fn_kinds.len());
+    liveness::is_dead_at_tracking_ex_de_hl(
         fn_lines,
         &fn_kinds,
+        fn_kinds.len(),
         &label_pos,
         start_idx - fn_start,
-        reg,
-        &mut visited,
-        &mut budget,
+        crate::lir::RegSet::r8(r8),
+        crate::lir::FlagSet::NONE,
     )
 }
 
-fn reg8_dead_dfs(
-    fn_lines: &[LirLine],
-    fn_kinds: &[RuleKind],
-    label_pos: &HashMap<&str, usize>,
-    mut k: usize,
-    reg: char,
-    visited: &mut HashSet<usize>,
-    budget: &mut usize,
-) -> bool {
-    while k < fn_kinds.len() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        if !visited.insert(k) {
-            return true;
-        }
-        let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
-            return false;
-        }
-        match &fn_kinds[k] {
-            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
-            RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if let Some(eff) = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, reg) {
-                    match eff {
-                        AnnotEffect::Continue { reads } | AnnotEffect::CondExit { reads } => {
-                            if reads {
-                                return false;
-                            }
-                            k += 1;
-                            continue;
-                        }
-                        AnnotEffect::Exit { reads } => return !reads,
-                    }
-                }
-                // `ex de, hl` moves the tracked value into the swap partner register.
-                if mnemonic == "ex"
-                    && ops.len() == 2
-                    && ops[0].eq_ignore_ascii_case("de")
-                    && ops[1].eq_ignore_ascii_case("hl")
-                    && matches!(reg, 'd' | 'e' | 'h' | 'l')
-                {
-                    let swapped = match reg {
-                        'd' => 'h',
-                        'e' => 'l',
-                        'h' => 'd',
-                        _ => 'e',
-                    };
-                    return reg8_dead_dfs(
-                        fn_lines,
-                        fn_kinds,
-                        label_pos,
-                        k + 1,
-                        swapped,
-                        &mut HashSet::new(),
-                        budget,
-                    );
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr") {
-                    if ops.len() == 1 && !ops[0].trim().starts_with('(') {
-                        if let Some(&tp) = label_pos.get(ops[0].as_str()) {
-                            k = tp + 1;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if ops.len() == 2
-                        && let Some(&tp) = label_pos.get(ops[1].as_str())
-                    {
-                        return reg8_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            reg,
-                            visited,
-                            budget,
-                        ) && reg8_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            reg,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                if mnemonic == "djnz" {
-                    if reg == 'b' {
-                        return false;
-                    }
-                    if ops.len() == 1
-                        && let Some(&tp) = label_pos.get(ops[0].as_str())
-                    {
-                        return reg8_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            reg,
-                            visited,
-                            budget,
-                        ) && reg8_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            reg,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                let (reads, writes) = inst_reads_writes_reg8(&fn_kinds[k], reg);
-                if reads {
-                    return false;
-                }
-                if writes {
-                    return true;
-                }
-                k += 1;
-            }
-        }
-    }
-    false
-}
-
 /// Returns `true` if both `hi` and `lo` 8-bit registers are provably overwritten before being read
-/// on all reachable intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
+/// on all reachable intra-function paths starting at `start_idx` within `fn_start..fn_end`.
 pub(super) fn reg_pair_dead_after(
     lines: &[LirLine],
     fn_start: usize,
@@ -1876,182 +1633,28 @@ pub(super) fn reg_pair_dead_after(
     hi: char,
     lo: char,
 ) -> bool {
-    let hi = hi.to_ascii_lowercase();
-    let lo = lo.to_ascii_lowercase();
+    let (Some(r_hi), Some(r_lo)) = (char_to_reg8(hi), char_to_reg8(lo)) else {
+        return false;
+    };
     if start_idx < fn_start || start_idx >= fn_end || fn_end > lines.len() {
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
     let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
-    let mut label_pos: HashMap<&str, usize> = HashMap::new();
-    for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let RuleKind::Label(lbl) = kind {
-            label_pos.insert(lbl.as_str(), idx);
-        }
-    }
-    let mut visited = HashSet::new();
-    let mut budget = 256usize;
-    reg_pair_dead_dfs(
+    let label_pos = liveness::build_label_pos(&fn_kinds, 0, fn_kinds.len());
+    liveness::is_dead_at(
         fn_lines,
         &fn_kinds,
+        fn_kinds.len(),
         &label_pos,
         start_idx - fn_start,
-        hi,
-        lo,
-        false,
-        false,
-        &mut visited,
-        &mut budget,
+        crate::lir::RegSet::r8(r_hi) | crate::lir::RegSet::r8(r_lo),
+        crate::lir::FlagSet::NONE,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reg_pair_dead_dfs(
-    fn_lines: &[LirLine],
-    fn_kinds: &[RuleKind],
-    label_pos: &HashMap<&str, usize>,
-    mut k: usize,
-    hi: char,
-    lo: char,
-    mut hi_dead: bool,
-    mut lo_dead: bool,
-    visited: &mut HashSet<(usize, u8)>,
-    budget: &mut usize,
-) -> bool {
-    while k < fn_kinds.len() {
-        if hi_dead && lo_dead {
-            return true;
-        }
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        let state = u8::from(hi_dead) | (u8::from(lo_dead) << 1);
-        if !visited.insert((k, state)) {
-            return true;
-        }
-        let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
-            return false;
-        }
-        match &fn_kinds[k] {
-            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
-            RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                let eff_hi = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, hi);
-                let eff_lo = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, lo);
-                if let (Some(eh), Some(el)) = (eff_hi, eff_lo) {
-                    let reads_hi = matches!(
-                        eh,
-                        AnnotEffect::Continue { reads: true }
-                            | AnnotEffect::Exit { reads: true }
-                            | AnnotEffect::CondExit { reads: true }
-                    );
-                    let reads_lo = matches!(
-                        el,
-                        AnnotEffect::Continue { reads: true }
-                            | AnnotEffect::Exit { reads: true }
-                            | AnnotEffect::CondExit { reads: true }
-                    );
-                    if (reads_hi && !hi_dead) || (reads_lo && !lo_dead) {
-                        return false;
-                    }
-                    if matches!(eh, AnnotEffect::Exit { .. }) {
-                        return true;
-                    }
-                    k += 1;
-                    continue;
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr") {
-                    if ops.len() == 1 && !ops[0].trim().starts_with('(') {
-                        if let Some(&tp) = label_pos.get(ops[0].as_str()) {
-                            k = tp + 1;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if ops.len() == 2
-                        && let Some(&tp) = label_pos.get(ops[1].as_str())
-                    {
-                        return reg_pair_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            hi,
-                            lo,
-                            hi_dead,
-                            lo_dead,
-                            visited,
-                            budget,
-                        ) && reg_pair_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            hi,
-                            lo,
-                            hi_dead,
-                            lo_dead,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                if mnemonic == "djnz" {
-                    if (hi == 'b' && !hi_dead) || (lo == 'b' && !lo_dead) {
-                        return false;
-                    }
-                    if ops.len() == 1
-                        && let Some(&tp) = label_pos.get(ops[0].as_str())
-                    {
-                        return reg_pair_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            hi,
-                            lo,
-                            hi_dead,
-                            lo_dead,
-                            visited,
-                            budget,
-                        ) && reg_pair_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            hi,
-                            lo,
-                            hi_dead,
-                            lo_dead,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                let (r_hi, w_hi) = inst_reads_writes_reg8(&fn_kinds[k], hi);
-                let (r_lo, w_lo) = inst_reads_writes_reg8(&fn_kinds[k], lo);
-                if (r_hi && !hi_dead) || (r_lo && !lo_dead) {
-                    return false;
-                }
-                if w_hi {
-                    hi_dead = true;
-                }
-                if w_lo {
-                    lo_dead = true;
-                }
-                k += 1;
-            }
-        }
-    }
-    hi_dead && lo_dead
-}
-
 /// Returns `true` if the carry flag (`C`) is provably overwritten before being read on all
-/// reachable intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
+/// reachable intra-function paths starting at `start_idx` within `fn_start..fn_end`.
 pub(super) fn flags_carry_dead_after(
     lines: &[LirLine],
     fn_start: usize,
@@ -2063,149 +1666,19 @@ pub(super) fn flags_carry_dead_after(
     }
     let fn_lines = &lines[fn_start..fn_end];
     let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
-    let is_aun_helper =
-        matches!(fn_kinds.first(), Some(RuleKind::Label(l)) if l.starts_with("__aun_"));
-    let mut label_pos: HashMap<&str, usize> = HashMap::new();
-    for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let RuleKind::Label(lbl) = kind {
-            label_pos.insert(lbl.as_str(), idx);
-        }
+    if matches!(fn_kinds.first(), Some(RuleKind::Label(l)) if l.starts_with("__aun_")) {
+        return false;
     }
-    let mut visited = HashSet::new();
-    let mut budget = 256usize;
-    flags_carry_dead_dfs(
+    let label_pos = liveness::build_label_pos(&fn_kinds, 0, fn_kinds.len());
+    liveness::is_dead_at(
         fn_lines,
         &fn_kinds,
+        fn_kinds.len(),
         &label_pos,
         start_idx - fn_start,
-        is_aun_helper,
-        &mut visited,
-        &mut budget,
+        crate::lir::RegSet::NONE,
+        crate::lir::FlagSet::C,
     )
-}
-
-fn flags_carry_dead_dfs(
-    fn_lines: &[LirLine],
-    fn_kinds: &[RuleKind],
-    label_pos: &HashMap<&str, usize>,
-    mut k: usize,
-    is_aun_helper: bool,
-    visited: &mut HashSet<usize>,
-    budget: &mut usize,
-) -> bool {
-    while k < fn_kinds.len() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        if !visited.insert(k) {
-            return true;
-        }
-        let t = fn_lines[k].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
-            return false;
-        }
-        match &fn_kinds[k] {
-            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
-            RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, .. } => match mnemonic.as_str() {
-                "adc" | "sbc" | "rla" | "rra" | "rl" | "rr" | "scf" | "ccf" | "daa" => {
-                    return false;
-                }
-                "push" if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")) => {
-                    return false;
-                }
-                "pop" if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")) => {
-                    return false;
-                }
-                "ex" if ops
-                    .iter()
-                    .any(|o| o.trim().to_ascii_lowercase().starts_with("af")) =>
-                {
-                    return false;
-                }
-                "ret" => {
-                    if ops.is_empty() {
-                        return !is_aun_helper;
-                    }
-                    if ops.len() == 1
-                        && !ops[0].eq_ignore_ascii_case("c")
-                        && !ops[0].eq_ignore_ascii_case("nc")
-                        && !is_aun_helper
-                    {
-                        k += 1;
-                        continue;
-                    }
-                    return false;
-                }
-                "reti" => return !is_aun_helper,
-                "jp" | "jr" => {
-                    if ops.len() == 1 && !ops[0].trim().starts_with('(') {
-                        if let Some(&tp) = label_pos.get(ops[0].as_str()) {
-                            k = tp + 1;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if ops.len() == 2
-                        && !ops[0].eq_ignore_ascii_case("c")
-                        && !ops[0].eq_ignore_ascii_case("nc")
-                        && let Some(&tp) = label_pos.get(ops[1].as_str())
-                    {
-                        return flags_carry_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            is_aun_helper,
-                            visited,
-                            budget,
-                        ) && flags_carry_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            is_aun_helper,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                "djnz" => {
-                    if ops.len() == 1
-                        && let Some(&tp) = label_pos.get(ops[0].as_str())
-                    {
-                        return flags_carry_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            k + 1,
-                            is_aun_helper,
-                            visited,
-                            budget,
-                        ) && flags_carry_dead_dfs(
-                            fn_lines,
-                            fn_kinds,
-                            label_pos,
-                            tp + 1,
-                            is_aun_helper,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                "or" | "and" | "xor" | "cp" | "sub" | "add" | "sla" | "sra" | "srl" | "rlca"
-                | "rrca" | "rlc" | "rrc" | "neg" => return true,
-                "ld" | "inc" | "dec" | "bit" | "set" | "res" | "cpl" | "push" | "pop" | "ex"
-                | "nop" | "di" | "ei" | "in" | "out" | "ldi" | "ldd" | "ldir" | "lddr" | "cpi"
-                | "cpd" | "cpir" | "cpdr" | "rld" | "rrd" => k += 1,
-                _ => return false,
-            },
-        }
-    }
-    false
 }
 
 /// Collapses 3-byte forwarding stubs on `#[dispatch(patchable)]` state methods whose final lowered body is

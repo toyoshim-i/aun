@@ -683,118 +683,22 @@ pub(super) fn is_dead_714(
     flag_mask: FlagSet,
     deleting_write: bool,
 ) -> bool {
-    let a_mask = RegSet::r8(Reg8::A);
-    let abi_ret_mask = a_mask | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL);
-    let bc_mask = RegSet::r16(Reg16::BC);
-    let mut visited: HashSet<(usize, u16, u8)> = HashSet::new();
-    let mut work: Vec<(usize, RegSet, FlagSet)> = vec![(from_idx, reg_mask, flag_mask)];
-    while let Some((mut cur, mut rem_regs, mut rem_flags)) = work.pop() {
-        while cur < end {
-            if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
-                break;
-            }
-            if !visited.insert((cur, rem_regs.bits(), rem_flags.bits())) {
-                break;
-            }
-            if visited.len() > 256 {
-                return false;
-            }
-            if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
-                return false;
-            }
-            match &lines[cur].item {
-                LirItem::Blank
-                | LirItem::Comment(_)
-                | LirItem::Label(_)
-                | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => {
-                    cur += 1;
-                }
-                LirItem::Inst(inst) => match inst {
-                    LirInst::Call {
-                        cond: None, target, ..
-                    } => {
-                        if rem_regs == a_mask && fn_kills_a.contains(target.as_str()) {
-                            rem_regs = RegSet::NONE;
-                        }
-                        if rem_regs != RegSet::NONE {
-                            return false;
-                        }
-                        break;
-                    }
-                    LirInst::Ret(None) => {
-                        let mut live = lines[cur]
-                            .annotations
-                            .live
-                            .as_ref()
-                            .map_or(abi_ret_mask, |r| {
-                                r.iter().fold(RegSet::NONE, |acc, &x| acc | RegSet::r8(x))
-                            });
-                        if deleting_write {
-                            // `B`/`C` are never Z80 ABI return registers (only IPRA-preserved);
-                            // deleting a write to `B`/`C` cannot violate IPRA preservation.
-                            live = live.without(bc_mask);
-                        }
-                        if live.intersects(rem_regs) {
-                            return false;
-                        }
-                        break;
-                    }
-                    LirInst::Djnz(target) => {
-                        if rem_regs.intersects(RegSet::r8(Reg8::B)) {
-                            return false;
-                        }
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs, rem_flags));
-                        cur += 1;
-                    }
-                    LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => {
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs, rem_flags));
-                        break;
-                    }
-                    LirInst::Jr {
-                        cond: Some(_),
-                        target,
-                    }
-                    | LirInst::Jp {
-                        cond: Some(_),
-                        target,
-                    } => {
-                        let eff = inst.effects();
-                        if eff.flags_read.intersects(rem_flags) {
-                            return false;
-                        }
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs, rem_flags));
-                        cur += 1;
-                    }
-                    LirInst::Call { cond: Some(_), .. }
-                    | LirInst::Ret(Some(_))
-                    | LirInst::Reti
-                    | LirInst::Retn
-                    | LirInst::JpInd(_)
-                    | LirInst::Halt => return false,
-                    _ => {
-                        let eff = inst.effects();
-                        if eff.reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
-                            return false;
-                        }
-                        rem_regs = rem_regs.without(eff.writes);
-                        rem_flags = rem_flags.without(eff.flags_written);
-                        cur += 1;
-                    }
-                },
-                _ => return false,
-            }
-        }
-    }
-    true
+    let kinds: Vec<RuleKind> = lines[..end].iter().map(rule_view).collect();
+    super::liveness::is_dead_at_with_summary(
+        lines,
+        &kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        flag_mask,
+        deleting_write,
+        super::liveness::CalleeLiveness {
+            fn_clobbers: None,
+            fn_kills_a: Some(fn_kills_a),
+            fn_no_hl_input: None,
+        },
+    )
 }
 
 pub(super) fn cleanup_hal_714_patterns(

@@ -17,8 +17,8 @@ use super::hal_cleanups_ext::{all_gpr_mask, is_dead_714};
 use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, MemoryAddress,
-    MemoryKind, Op8, Reg8, Reg16, RegSet, SymExpr,
+    ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, MemoryAddress, MemoryKind, Op8,
+    Reg8, Reg16, RegSet, SymExpr,
 };
 
 /// CFG deadness check aware of `fn_kills_a`, `fn_no_hl_input`, and `fn_clobbers` across calls
@@ -34,121 +34,22 @@ fn is_dead_742(
     from_idx: usize,
     reg_mask: RegSet,
 ) -> bool {
-    let a_mask = RegSet::r8(Reg8::A);
-    let hl_mask = RegSet::r16(Reg16::HL);
-    let abi_ret_mask = a_mask | RegSet::r16(Reg16::DE) | hl_mask;
-    let mut visited: HashSet<(usize, u16)> = HashSet::new();
-    let mut work: Vec<(usize, RegSet)> = vec![(from_idx, reg_mask)];
-    while let Some((mut cur, mut rem_regs)) = work.pop() {
-        while cur < end {
-            if rem_regs == RegSet::NONE {
-                break;
-            }
-            if !visited.insert((cur, rem_regs.bits())) {
-                break;
-            }
-            if visited.len() > 256 {
-                return false;
-            }
-            if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
-                return false;
-            }
-            match &lines[cur].item {
-                LirItem::Blank
-                | LirItem::Comment(_)
-                | LirItem::Label(_)
-                | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => {
-                    cur += 1;
-                }
-                LirItem::Inst(inst) => match inst {
-                    LirInst::Call {
-                        cond: None, target, ..
-                    } => {
-                        if rem_regs.intersects(a_mask) && fn_kills_a.contains(target.as_str()) {
-                            rem_regs = rem_regs.without(a_mask);
-                        }
-                        if rem_regs.intersects(hl_mask) && fn_no_hl_input.contains(target.as_str())
-                        {
-                            let clob = known_runtime_call_abi(target)
-                                .map(|(_, cl)| cl)
-                                .or_else(|| fn_clobbers.get(target.as_str()).copied())
-                                .unwrap_or(all_gpr_mask());
-                            if clob.contains(hl_mask) {
-                                rem_regs = rem_regs.without(hl_mask);
-                            } else if !clob.intersects(hl_mask) {
-                                // Call neither reads nor writes HL; keep tracking `rem_regs` past call.
-                                if rem_regs.without(hl_mask) == RegSet::NONE {
-                                    cur += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        if rem_regs != RegSet::NONE {
-                            return false;
-                        }
-                        break;
-                    }
-                    LirInst::Ret(None) => {
-                        let live = lines[cur]
-                            .annotations
-                            .live
-                            .as_ref()
-                            .map_or(abi_ret_mask, |r| {
-                                r.iter().fold(RegSet::NONE, |acc, &x| acc | RegSet::r8(x))
-                            });
-                        if live.intersects(rem_regs) {
-                            return false;
-                        }
-                        break;
-                    }
-                    LirInst::Djnz(target) => {
-                        if rem_regs.intersects(RegSet::r8(Reg8::B)) {
-                            return false;
-                        }
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs));
-                        cur += 1;
-                    }
-                    LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => {
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs));
-                        break;
-                    }
-                    LirInst::Jr {
-                        cond: Some(_),
-                        target,
-                    }
-                    | LirInst::Jp {
-                        cond: Some(_),
-                        target,
-                    } => {
-                        let Some(&tp) = label_pos.get(target.as_str()) else {
-                            return false;
-                        };
-                        work.push((tp, rem_regs));
-                        cur += 1;
-                    }
-                    LirInst::JpInd(_) | LirInst::Ret(_) | LirInst::Reti | LirInst::Retn => {
-                        return false;
-                    }
-                    _ => {
-                        let eff = inst.effects();
-                        if eff.unknown || eff.reads.intersects(rem_regs) {
-                            return false;
-                        }
-                        rem_regs = rem_regs.without(eff.writes);
-                        cur += 1;
-                    }
-                },
-                _ => return false,
-            }
-        }
-    }
-    true
+    let kinds: Vec<RuleKind> = lines[..end].iter().map(rule_view).collect();
+    super::liveness::is_dead_at_with_summary(
+        lines,
+        &kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        FlagSet::NONE,
+        false,
+        super::liveness::CalleeLiveness {
+            fn_clobbers: Some(fn_clobbers),
+            fn_kills_a: Some(fn_kills_a),
+            fn_no_hl_input: Some(fn_no_hl_input),
+        },
+    )
 }
 
 /// #742 C1 & C3: Demote a straight-line sequential `IX` field-read prefix

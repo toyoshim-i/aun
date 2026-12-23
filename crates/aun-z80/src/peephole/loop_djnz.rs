@@ -266,8 +266,8 @@ pub(super) enum PostLdirSink {
 
 pub(super) type SharedPostLdirMatch = (usize, Vec<(bool, PostLdirSink)>, bool, bool);
 
-/// #869: Checks whether `DE` and all flags are dead from `from_idx` onward, treating
-/// `ex de, hl` immediately followed by a full `HL` overwrite (e.g. `ld hl, (m)`) as killing `DE`.
+/// #869: Checks whether `DE` and all flags are dead from `from_idx` onward, modeling
+/// `ex de, hl` as a `DE <-> HL` permutation via [`super::liveness::is_dead_at_tracking_ex_de_hl`].
 pub(super) fn is_de_and_flags_dead_after_ldir(
     lines: &[LirLine],
     kinds: &[RuleKind],
@@ -275,142 +275,15 @@ pub(super) fn is_de_and_flags_dead_after_ldir(
     label_pos: &HashMap<&str, usize>,
     from_idx: usize,
 ) -> bool {
-    use super::index_copy::is_dead_at;
-    use crate::lir::FlagSet;
-    if is_dead_at(
+    super::liveness::is_dead_at_tracking_ex_de_hl(
         lines,
         kinds,
         end,
         label_pos,
         from_idx,
         RegSet::r16(Reg16::DE),
-        FlagSet::ALL,
-    ) {
-        return true;
-    }
-    if !is_dead_at(
-        lines,
-        kinds,
-        end,
-        label_pos,
-        from_idx,
-        RegSet::NONE,
-        FlagSet::ALL,
-    ) {
-        return false;
-    }
-    let hl_mask = RegSet::r16(Reg16::HL);
-    let mut visited: HashSet<(usize, u16)> = HashSet::new();
-    let mut work: Vec<(usize, RegSet)> = vec![(from_idx, RegSet::r16(Reg16::DE))];
-    while let Some((mut cur, mut rem)) = work.pop() {
-        while cur < end {
-            if rem == RegSet::NONE {
-                break;
-            }
-            if !visited.insert((cur, rem.bits())) {
-                break;
-            }
-            if visited.len() > 256 {
-                return false;
-            }
-            match &kinds[cur] {
-                RuleKind::EmptyOrComment | RuleKind::Label(_) => cur += 1,
-                RuleKind::Directive => return false,
-                RuleKind::Inst { inst, .. } => {
-                    if matches!(inst, LirInst::ExDeHl) {
-                        let mut nxt = cur + 1;
-                        while nxt < end && matches!(kinds[nxt], RuleKind::EmptyOrComment) {
-                            nxt += 1;
-                        }
-                        if nxt < end
-                            && let RuleKind::Inst { inst: ninst, .. } = &kinds[nxt]
-                            && !ninst.effects().reads.intersects(hl_mask)
-                            && ninst.effects().writes.contains(hl_mask)
-                        {
-                            break;
-                        }
-                        return false;
-                    }
-                    if matches!(
-                        inst,
-                        LirInst::Call {
-                            cond: None,
-                            target,
-                        } if target.starts_with("__aun_bank_exit_")
-                    ) {
-                        // `__aun_bank_exit_*` only touches AF/IO/EI, never reads DE or flags.
-                        cur += 1;
-                        continue;
-                    }
-                    let eff = inst.effects();
-                    if eff.unknown
-                        || matches!(
-                            eff.flow,
-                            ControlFlow::Unknown | ControlFlow::Indirect { .. }
-                        )
-                        || eff.reads.intersects(rem)
-                    {
-                        return false;
-                    }
-                    rem = rem.without(eff.writes);
-                    if rem == RegSet::NONE {
-                        break;
-                    }
-                    match inst {
-                        LirInst::Ret(None) => {
-                            let live_set = lines[cur].annotations.live.as_ref().map(|l| {
-                                l.iter().fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
-                            });
-                            if live_set.is_none_or(|ls| ls.intersects(rem)) {
-                                return false;
-                            }
-                            break;
-                        }
-                        LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
-                            if let Some(&tp) = label_pos.get(target.as_str()) {
-                                work.push((tp, rem));
-                                break;
-                            }
-                            if target.starts_with("__aun_bank_exit_")
-                                && lines[cur]
-                                    .annotations
-                                    .uses
-                                    .as_ref()
-                                    .or(lines[cur].annotations.live.as_ref())
-                                    .is_some_and(|u| {
-                                        let us = u
-                                            .iter()
-                                            .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
-                                        !us.intersects(rem)
-                                    })
-                            {
-                                break;
-                            }
-                            return false;
-                        }
-                        LirInst::Jp {
-                            cond: Some(_),
-                            target,
-                        }
-                        | LirInst::Jr {
-                            cond: Some(_),
-                            target,
-                        }
-                        | LirInst::Djnz(target) => {
-                            let Some(&tp) = label_pos.get(target.as_str()) else {
-                                return false;
-                            };
-                            work.push((tp, rem));
-                            cur += 1;
-                        }
-                        LirInst::Call { .. } => return false,
-                        _ => cur += 1,
-                    }
-                }
-            }
-        }
-    }
-    true
+        crate::lir::FlagSet::ALL,
+    )
 }
 
 /// #869: Finds a `push hl; ex de, hl` pre-`ldir` destination save in the same basic block

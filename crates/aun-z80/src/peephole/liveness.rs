@@ -1,0 +1,552 @@
+//! Canonical typed-LIR liveness and function-span analysis shared across Z80 peephole passes.
+
+use std::collections::{HashMap, HashSet};
+
+use super::{RuleKind, is_intra_fn_label};
+use crate::lir::{ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Reg8, Reg16, RegSet};
+
+/// Optional interprocedural callee summaries supplied by passes that scan whole-module
+/// call targets (`hal_cleanups_ext`, `hal_cleanups_742`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct CalleeLiveness<'a> {
+    pub fn_clobbers: Option<&'a HashMap<&'a str, RegSet>>,
+    pub fn_kills_a: Option<&'a HashSet<&'a str>>,
+    pub fn_no_hl_input: Option<&'a HashSet<&'a str>>,
+}
+
+/// Returns `(reads, clobbers)` for Aun compiler-emitted arithmetic runtime helpers whose exact
+/// register contracts are fixed in `codegen/runtime/{mul,div}.rs` (#567).
+pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
+    let a = RegSet::r8(Reg8::A);
+    let b = RegSet::r8(Reg8::B);
+    let d = RegSet::r8(Reg8::D);
+    let e = RegSet::r8(Reg8::E);
+    let bc = RegSet::r16(Reg16::BC);
+    let de = RegSet::r16(Reg16::DE);
+    let hl = RegSet::r16(Reg16::HL);
+    match target {
+        "__aun_mul16" => Some((de | hl, a | bc | hl)),
+        "__aun_udiv16" | "__aun_urem16" | "__aun_sdiv16" | "__aun_srem16" => {
+            Some((de | hl, a | bc | de | hl))
+        }
+        "__aun_sdiv8" | "__aun_srem8" => Some((a | e, a | bc | de)),
+        "__aun_udiv8" | "__aun_urem8" | "__aun_mul8" => Some((a | e, a | b | d | e)),
+        _ => None,
+    }
+}
+
+/// Returns `true` when every register in `reg_mask` and every flag in `flag_mask` is guaranteed
+/// dead (overwritten before read, or reaches a `ret` / external exit not reading it) along all
+/// paths starting at `from_idx` inside `..end`.
+pub(super) fn is_dead_at(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+) -> bool {
+    is_dead_at_impl(
+        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, false, false, None,
+    )
+}
+
+/// Like [`is_dead_at`], additionally tracking `ex de, hl` as a pure `DE <-> HL` register
+/// permutation rather than a conservative read of both pairs.
+pub(super) fn is_dead_at_tracking_ex_de_hl(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+) -> bool {
+    is_dead_at_impl(
+        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, false, true, None,
+    )
+}
+
+/// Like [`is_dead_at`], but treats compiler-annotated `ret` instructions as not reading `BC`.
+/// Safe when *removing* `BC` writes (e.g. `coalesce_cfg_join_bc_to_hl`), because Aun's Z80 ABI
+/// never returns a value in `BC` (`@live=b` only protects callers from newly introduced clobbers).
+pub(super) fn is_dead_at_for_bc_removal(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+) -> bool {
+    is_dead_at_impl(
+        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, true, false, None,
+    )
+}
+
+/// Like [`is_dead_at`], additionally consulting optional interprocedural callee summaries
+/// (`fn_clobbers`, `fn_kills_a`, `fn_no_hl_input`) at direct `call` sites.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_dead_at_with_summary(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+    ignore_ret_bc: bool,
+    summary: CalleeLiveness<'_>,
+) -> bool {
+    is_dead_at_impl(
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        flag_mask,
+        ignore_ret_bc,
+        false,
+        Some(summary),
+    )
+}
+
+/// Convenience wrapper verifying that `pair` is dead at every index in `starts`.
+pub(super) fn is_regpair_dead_from(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    end: usize,
+    starts: &[usize],
+    pair: Reg16,
+) -> bool {
+    let mask = RegSet::r16(pair);
+    starts
+        .iter()
+        .all(|&s| is_dead_at(lines, kinds, end, label_pos, s, mask, FlagSet::NONE))
+}
+
+fn swap_de_hl_bits(regs: RegSet) -> RegSet {
+    let mut out = regs.without(RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL));
+    if regs.intersects(RegSet::r8(Reg8::D)) {
+        out |= RegSet::r8(Reg8::H);
+    }
+    if regs.intersects(RegSet::r8(Reg8::E)) {
+        out |= RegSet::r8(Reg8::L);
+    }
+    if regs.intersects(RegSet::r8(Reg8::H)) {
+        out |= RegSet::r8(Reg8::D);
+    }
+    if regs.intersects(RegSet::r8(Reg8::L)) {
+        out |= RegSet::r8(Reg8::E);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_dead_at_impl(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+    flag_mask: FlagSet,
+    ignore_ret_bc: bool,
+    track_ex_de_hl: bool,
+    summary: Option<CalleeLiveness<'_>>,
+) -> bool {
+    let all_gpr = RegSet::r8(Reg8::A)
+        | RegSet::r16(Reg16::BC)
+        | RegSet::r16(Reg16::DE)
+        | RegSet::r16(Reg16::HL);
+    let mut visited: HashSet<(usize, u16, u8)> = HashSet::new();
+    let mut work: Vec<(usize, RegSet, FlagSet)> = vec![(from_idx, reg_mask, flag_mask)];
+    while let Some((mut cur, mut rem_regs, mut rem_flags)) = work.pop() {
+        while cur < end {
+            if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                break;
+            }
+            if !visited.insert((cur, rem_regs.bits(), rem_flags.bits())) {
+                break;
+            }
+            if visited.len() > 512 {
+                return false;
+            }
+            match &kinds[cur] {
+                RuleKind::EmptyOrComment => {
+                    // #811: `VolatileBegin`/`VolatileEnd` only guard volatile memory ops from
+                    // deletion/reordering; register and flag reads/writes inside the region are
+                    // still modeled accurately by `LirInst::effects()`.
+                    if let Some(LirRegion::AsmBegin) = lines[cur].annotations.region {
+                        // #623 / #884: Allow liveness to see through an annotated `AsmBegin` when
+                        // only GPR8/HL/DE/BC/A regs (no IX/IY) are tracked. When flags are also
+                        // tracked, require `A` (i.e. `af`) in clobbers and verify no instruction
+                        // inside the asm body reads flags before the first flag-writing op.
+                        if rem_regs.intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY)) {
+                            return false;
+                        }
+                        let Some(uses) = &lines[cur].annotations.uses else {
+                            return false;
+                        };
+                        let use_set = uses
+                            .iter()
+                            .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                        if use_set.intersects(rem_regs) {
+                            return false;
+                        }
+                        if rem_flags != FlagSet::NONE {
+                            let clobbers_af = lines[cur]
+                                .annotations
+                                .clobbers
+                                .as_ref()
+                                .is_some_and(|c| c.contains(&Reg8::A));
+                            if !clobbers_af {
+                                return false;
+                            }
+                            let mut scan_f = cur + 1;
+                            let mut flags_safe = false;
+                            while scan_f < end {
+                                if lines[scan_f].annotations.region == Some(LirRegion::AsmEnd) {
+                                    flags_safe = true;
+                                    break;
+                                }
+                                if let LirItem::Inst(ref inst) = lines[scan_f].item {
+                                    let eff = inst.effects();
+                                    if !matches!(eff.flow, ControlFlow::Next)
+                                        || eff.flags_read.intersects(rem_flags)
+                                    {
+                                        break;
+                                    }
+                                    rem_flags = rem_flags.without(eff.flags_written);
+                                    if rem_flags == FlagSet::NONE {
+                                        flags_safe = true;
+                                        break;
+                                    }
+                                } else if !matches!(kinds[scan_f], RuleKind::EmptyOrComment) {
+                                    break;
+                                }
+                                scan_f += 1;
+                            }
+                            if !flags_safe {
+                                return false;
+                            }
+                            rem_flags = FlagSet::NONE;
+                        }
+                        if let Some(clobs) = &lines[cur].annotations.clobbers {
+                            let clob_set = clobs
+                                .iter()
+                                .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                            rem_regs = rem_regs.without(clob_set);
+                            if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                                break;
+                            }
+                        }
+                        // For any remaining tracked regs not explicitly clobbered, skip to
+                        // matching `AsmEnd` only if the asm body has no non-call branches/rets.
+                        let mut scan = cur + 1;
+                        let mut asm_end = None;
+                        while scan < end {
+                            if lines[scan].annotations.region == Some(LirRegion::AsmEnd) {
+                                asm_end = Some(scan);
+                                break;
+                            }
+                            match &kinds[scan] {
+                                RuleKind::EmptyOrComment => {}
+                                RuleKind::Label(_) | RuleKind::Directive => {
+                                    asm_end = None;
+                                    break;
+                                }
+                                RuleKind::Inst { .. } => {
+                                    let ok = if let LirItem::Inst(ref inst) = lines[scan].item {
+                                        matches!(
+                                            inst.effects().flow,
+                                            ControlFlow::Next | ControlFlow::Call { .. }
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !ok {
+                                        asm_end = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            scan += 1;
+                        }
+                        let Some(ae) = asm_end else {
+                            return false;
+                        };
+                        cur = ae + 1;
+                        continue;
+                    }
+                    cur += 1;
+                    continue;
+                }
+                RuleKind::Label(_) => {
+                    cur += 1;
+                    continue;
+                }
+                RuleKind::Directive => return false,
+                RuleKind::Inst { mnemonic, ops, .. } => {
+                    if let LirItem::Inst(ref inst) = lines[cur].item {
+                        // When enabled, `ex de, hl` is modeled as a pure register permutation
+                        // swapping tracked DE/HL bits instead of treating both pairs as read.
+                        if track_ex_de_hl && matches!(inst, LirInst::ExDeHl) {
+                            rem_regs = swap_de_hl_bits(rem_regs);
+                            cur += 1;
+                            continue;
+                        }
+                        let eff = inst.effects();
+                        if matches!(
+                            eff.flow,
+                            ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                        ) {
+                            return false;
+                        }
+                        // `xor a` / `sub a` unconditionally zero `A` without depending on its input value.
+                        let eff_reads = if matches!(mnemonic.as_str(), "xor" | "sub")
+                            && ops.len() == 1
+                            && ops[0].eq_ignore_ascii_case("a")
+                        {
+                            eff.reads.without(RegSet::r8(Reg8::A))
+                        } else {
+                            eff.reads
+                        };
+                        if eff_reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
+                            return false;
+                        }
+                        rem_regs = rem_regs.without(eff.writes);
+                        rem_flags = rem_flags.without(eff.flags_written);
+                        if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                            break;
+                        }
+                    } else {
+                        return false;
+                    }
+                    match mnemonic.as_str() {
+                        "ret" => {
+                            // Flags are never returned by Aun Z80 ABI; respect `live` annotations on `ret`.
+                            let live_set = lines[cur].annotations.live.as_ref().map(|regs| {
+                                regs.iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
+                            });
+                            let reg_live = match live_set {
+                                Some(ls) => {
+                                    let eff_ls = if ignore_ret_bc {
+                                        ls.without(RegSet::r16(Reg16::BC))
+                                    } else {
+                                        ls
+                                    };
+                                    eff_ls.intersects(rem_regs)
+                                }
+                                None => {
+                                    if summary.is_some() {
+                                        // Unannotated `ret` in ABI summary mode may return A/DE/HL.
+                                        let abi_ret = RegSet::r8(Reg8::A)
+                                            | RegSet::r16(Reg16::DE)
+                                            | RegSet::r16(Reg16::HL);
+                                        abi_ret.intersects(rem_regs)
+                                    } else {
+                                        rem_regs != RegSet::NONE
+                                    }
+                                }
+                            };
+                            if reg_live {
+                                return false;
+                            }
+                            if ops.is_empty() {
+                                break;
+                            }
+                            cur += 1;
+                            continue;
+                        }
+                        "reti" | "retn" | "halt" => {
+                            if rem_regs != RegSet::NONE {
+                                return false;
+                            }
+                            break;
+                        }
+                        "jp" | "jr" if ops.len() == 1 => {
+                            if let Some(&tp) = label_pos.get(ops[0].as_str()) {
+                                work.push((tp, rem_regs, rem_flags));
+                                break;
+                            }
+                            if ops[0].starts_with("__aun_bank_exit_") && rem_regs == RegSet::NONE {
+                                // `__aun_bank_exit_*` never reads flags.
+                                break;
+                            }
+                            if (rem_flags == FlagSet::NONE
+                                || ops[0].starts_with("__aun_bank_exit_"))
+                                && (lines[cur].annotations.uses.is_some()
+                                    || lines[cur].annotations.live.is_some())
+                            {
+                                let mut use_set = RegSet::NONE;
+                                if let Some(uses) = &lines[cur].annotations.uses {
+                                    for &r in uses {
+                                        use_set |= RegSet::r8(r);
+                                    }
+                                }
+                                if let Some(live) = &lines[cur].annotations.live {
+                                    for &r in live {
+                                        use_set |= RegSet::r8(r);
+                                    }
+                                }
+                                if !use_set.intersects(rem_regs) {
+                                    break;
+                                }
+                            }
+                            return false;
+                        }
+                        "jp" | "jr" | "djnz" => {
+                            if let Some(t) = ops.last()
+                                && let Some(&tp) = label_pos.get(t.as_str())
+                            {
+                                work.push((tp, rem_regs, rem_flags));
+                                cur += 1;
+                                continue;
+                            }
+                            return false;
+                        }
+                        "call" if ops.len() == 1 => {
+                            let target = ops[0].as_str();
+                            if target.starts_with("__aun_bank_exit_") {
+                                // `__aun_bank_exit_*` only clobbers A/flags and never reads regs/flags.
+                                rem_regs = rem_regs.without(RegSet::r8(Reg8::A));
+                                rem_flags = FlagSet::NONE;
+                                cur += 1;
+                                continue;
+                            }
+                            if let Some((reads, clobbers)) = known_runtime_call_abi(target) {
+                                rem_flags = FlagSet::NONE;
+                                if reads.intersects(rem_regs) {
+                                    return false;
+                                }
+                                rem_regs = rem_regs.without(clobbers);
+                                if rem_regs == RegSet::NONE {
+                                    break;
+                                }
+                                cur += 1;
+                                continue;
+                            }
+                            if let Some(sum) = summary {
+                                let a_mask = RegSet::r8(Reg8::A);
+                                let hl_mask = RegSet::r16(Reg16::HL);
+                                if rem_regs.intersects(a_mask)
+                                    && sum.fn_kills_a.is_some_and(|s| s.contains(target))
+                                {
+                                    rem_regs = rem_regs.without(a_mask);
+                                    rem_flags = FlagSet::NONE;
+                                }
+                                if rem_regs.intersects(hl_mask)
+                                    && sum.fn_no_hl_input.is_some_and(|s| s.contains(target))
+                                {
+                                    let clob = sum
+                                        .fn_clobbers
+                                        .and_then(|m| m.get(target).copied())
+                                        .unwrap_or(all_gpr);
+                                    if clob.contains(hl_mask) {
+                                        rem_regs = rem_regs.without(hl_mask);
+                                    } else if !clob.intersects(hl_mask)
+                                        && rem_regs.without(hl_mask) == RegSet::NONE
+                                        && rem_flags == FlagSet::NONE
+                                    {
+                                        cur += 1;
+                                        continue;
+                                    }
+                                }
+                                if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                                    break;
+                                }
+                            }
+                            // Aun ABI calls (annotated with `@uses=...`) never take CPU flags as
+                            // inputs and may clobber flags, so flags are dead at the call site.
+                            if let Some(ref uses) = lines[cur].annotations.uses {
+                                rem_flags = FlagSet::NONE;
+                                let uses_set = uses
+                                    .iter()
+                                    .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                                if !uses_set.intersects(rem_regs) {
+                                    if rem_regs == RegSet::NONE {
+                                        break;
+                                    }
+                                    cur += 1;
+                                    continue;
+                                }
+                            }
+                            return false;
+                        }
+                        "call" | "rst" => return false,
+                        _ => {
+                            cur += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if cur >= end && (rem_regs != RegSet::NONE || rem_flags != FlagSet::NONE) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Partitions `lines` into per-function `(start, end)` spans, ignoring labels inside
+/// `AsmBegin..AsmEnd` blocks and splitting at function labels and assembler directives.
+pub(super) fn collect_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
+    let mut fn_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start = 0usize;
+    let mut cur_fn: Option<&str> = None;
+    let mut in_asm = false;
+    for (idx, kind) in kinds.iter().enumerate() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::AsmBegin) {
+            in_asm = true;
+            continue;
+        }
+        if region == Some(LirRegion::AsmEnd) {
+            in_asm = false;
+            continue;
+        }
+        if in_asm {
+            continue;
+        }
+        let is_new = match kind {
+            RuleKind::Label(lbl) => cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn),
+            RuleKind::Directive => true,
+            _ => false,
+        };
+        if is_new {
+            if idx > cur_start {
+                fn_spans.push((cur_start, idx));
+            }
+            cur_start = idx;
+            cur_fn = match kind {
+                RuleKind::Label(lbl) => Some(lbl.as_str()),
+                _ => None,
+            };
+        }
+    }
+    if cur_start < lines.len() {
+        fn_spans.push((cur_start, lines.len()));
+    }
+    fn_spans
+}
+
+/// Builds a `label -> line_index` map for `kinds[start..end]`.
+pub(super) fn build_label_pos(
+    kinds: &[RuleKind],
+    start: usize,
+    end: usize,
+) -> HashMap<&str, usize> {
+    let mut label_pos = HashMap::new();
+    for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+        if let RuleKind::Label(lbl) = kind {
+            label_pos.insert(lbl.as_str(), idx);
+        }
+    }
+    label_pos
+}

@@ -10,65 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::buffer::LineBuffer;
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
-use crate::lir::{
-    Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
-    SymExpr,
-};
-
-/// Returns true if all CPU flags are guaranteed dead at `from_idx` along straight-line code
-/// (seeing through `VolatileBegin`..`VolatileEnd` regions whose instructions don't read flags).
-fn all_flags_dead_at(
-    lines: &[LirLine],
-    kinds: &[RuleKind],
-    end: usize,
-    label_pos: &HashMap<&str, usize>,
-    from_idx: usize,
-) -> bool {
-    if is_dead_at(
-        lines,
-        kinds,
-        end,
-        label_pos,
-        from_idx,
-        RegSet::NONE,
-        FlagSet::ALL,
-    ) {
-        return true;
-    }
-    let mut rem_flags = FlagSet::ALL;
-    let mut cur = from_idx;
-    let mut steps = 0usize;
-    while cur < end && steps < 64 {
-        steps += 1;
-        match &kinds[cur] {
-            RuleKind::EmptyOrComment => {
-                if lines[cur].annotations.region == Some(LirRegion::AsmBegin) {
-                    return false;
-                }
-                cur += 1;
-            }
-            RuleKind::Label(_) => {
-                cur += 1;
-            }
-            RuleKind::Directive => return false,
-            RuleKind::Inst { inst, .. } => {
-                let eff = inst.effects();
-                if eff.unknown || eff.flags_read.intersects(rem_flags) {
-                    return false;
-                }
-                rem_flags = rem_flags.without(eff.flags_written);
-                if rem_flags == FlagSet::NONE {
-                    return true;
-                }
-                match eff.flow {
-                    ControlFlow::Next => cur += 1,
-                    _ => return false,
-                }
-            }
-        }
-    }
-    false
-}
+use crate::lir::{Cond, FlagSet, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet, SymExpr};
 
 pub(super) fn sym_to_abs(addr: &SymExpr, uchiguri_base: u16) -> Option<u16> {
     match addr {
@@ -410,45 +352,53 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                         }
                         _ => false,
                     }));
-            let const_djnz_n: Option<u8> =
-                if is_b_countdown && all_flags_dead_at(lines, &kinds, end, &label_pos, be + 1) {
-                    let mut found = None;
-                    let mut p = hdr;
-                    while p > start {
-                        p -= 1;
-                        match &kinds[p] {
-                            RuleKind::EmptyOrComment => continue,
-                            RuleKind::Label(_) | RuleKind::Directive => break,
-                            RuleKind::Inst { inst: pi, .. } => {
-                                if let LirInst::Ld8 {
-                                    dst: Reg8::B,
-                                    src: Op8::Imm(n),
-                                } = pi
-                                {
-                                    if *n >= 1 {
-                                        found = Some(*n);
-                                    }
-                                    break;
+            let const_djnz_n: Option<u8> = if is_b_countdown
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be + 1,
+                    RegSet::NONE,
+                    FlagSet::ALL,
+                ) {
+                let mut found = None;
+                let mut p = hdr;
+                while p > start {
+                    p -= 1;
+                    match &kinds[p] {
+                        RuleKind::EmptyOrComment => continue,
+                        RuleKind::Label(_) | RuleKind::Directive => break,
+                        RuleKind::Inst { inst: pi, .. } => {
+                            if let LirInst::Ld8 {
+                                dst: Reg8::B,
+                                src: Op8::Imm(n),
+                            } = pi
+                            {
+                                if *n >= 1 {
+                                    found = Some(*n);
                                 }
-                                if matches!(
-                                    pi,
-                                    LirInst::Call { .. }
-                                        | LirInst::Jp { .. }
-                                        | LirInst::Jr { .. }
-                                        | LirInst::Djnz(_)
-                                        | LirInst::JpInd(_)
-                                        | LirInst::Ret(_)
-                                ) || pi.effects().writes.intersects(RegSet::r8(Reg8::B))
-                                {
-                                    break;
-                                }
+                                break;
+                            }
+                            if matches!(
+                                pi,
+                                LirInst::Call { .. }
+                                    | LirInst::Jp { .. }
+                                    | LirInst::Jr { .. }
+                                    | LirInst::Djnz(_)
+                                    | LirInst::JpInd(_)
+                                    | LirInst::Ret(_)
+                            ) || pi.effects().writes.intersects(RegSet::r8(Reg8::B))
+                            {
+                                break;
                             }
                         }
                     }
-                    found
-                } else {
-                    None
-                };
+                }
+                found
+            } else {
+                None
+            };
 
             // Identify inc-only private slots eligible for post-loop `add a, N` hoisting.
             let mut hoisted_inc_addrs: HashMap<u16, u8> = HashMap::new();

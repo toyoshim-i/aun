@@ -2,7 +2,7 @@
 
 use super::buffer::LineBuffer;
 use super::index_copy::is_dead_at;
-use super::{RuleKind, is_intra_fn_label, rule_view};
+use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion,
     MemoryAddress, MemoryKind, Op8, Reg8, Reg16, RegSet, StackEffect, SymExpr,
@@ -47,45 +47,7 @@ pub(super) fn next_inst_idx(
 }
 
 pub(super) fn partition_fn_spans(lines: &[LirLine], kinds: &[RuleKind]) -> Vec<(usize, usize)> {
-    let mut fn_spans: Vec<(usize, usize)> = Vec::new();
-    let mut cur_start = 0usize;
-    let mut cur_fn: Option<&str> = None;
-    let mut in_asm = false;
-    for (idx, kind) in kinds.iter().enumerate() {
-        match lines[idx].annotations.region {
-            Some(LirRegion::AsmBegin) => {
-                in_asm = true;
-                continue;
-            }
-            Some(LirRegion::AsmEnd) => {
-                in_asm = false;
-                continue;
-            }
-            _ => {}
-        }
-        if in_asm {
-            continue;
-        }
-        let is_new = match kind {
-            RuleKind::Label(lbl) => cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn),
-            RuleKind::Directive => true,
-            _ => false,
-        };
-        if is_new {
-            if idx > cur_start {
-                fn_spans.push((cur_start, idx));
-            }
-            cur_start = idx;
-            cur_fn = match kind {
-                RuleKind::Label(lbl) => Some(lbl.as_str()),
-                _ => None,
-            };
-        }
-    }
-    if cur_start < lines.len() {
-        fn_spans.push((cur_start, lines.len()));
-    }
-    fn_spans
+    super::liveness::collect_fn_spans(lines, kinds)
 }
 
 pub(super) fn inst_of(line: &LirLine) -> Option<&LirInst> {
