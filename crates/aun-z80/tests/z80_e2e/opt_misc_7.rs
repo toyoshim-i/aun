@@ -1974,3 +1974,65 @@ fn issue894_hot_fn_skips_all_size_mode_outlining() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #894: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue891_indexed_alu_fold_unblocks_stride_hoisting() {
+    let src = r#"
+        struct Orb {
+            active: u8,
+            x: u8,
+            y: u8,
+        }
+
+        static mut ORBS: [Orb; 4] = [
+            Orb { active: 1u8, x: 10u8, y: 20u8 },
+            Orb { active: 1u8, x: 50u8, y: 60u8 },
+            Orb { active: 1u8, x: 100u8, y: 120u8 },
+            Orb { active: 1u8, x: 150u8, y: 180u8 },
+        ];
+        static mut BX: u8 = 52u8;
+        static mut BY: u8 = 61u8;
+
+        #[inline(never)]
+        pub fn check_orbs() -> u8 {
+            let mut hit: u8 = 0u8;
+            for i in 0u8..4u8 {
+                let dx = BX -% ORBS[i].x +% 6u8;
+                if dx < 13u8 {
+                    let dy = BY -% ORBS[i].y +% 5u8;
+                    if dy < 11u8 {
+                        hit = hit +% 1u8;
+                    }
+                }
+            }
+            hit
+        }
+
+        pub fn main() -> u8 {
+            if check_orbs() == 1u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #891");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #891");
+    let fn_asm = out
+        .asm_listing
+        .split("\ncheck_orbs:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        (fn_asm.contains("sub (ix + 1)") || fn_asm.contains("sub (iy + 1)"))
+            && !fn_asm.contains("sub d\n"),
+        "issue #891: check_orbs must fold `ld d,(ix/iy+1); ld a,(BX); sub d` to `sub (ix/iy+1)`:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #891: Z80 VM execution must return 1");
+}

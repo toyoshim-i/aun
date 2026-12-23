@@ -1281,6 +1281,53 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         }
     }
 
+    // #891: Fold `ld r, (ix/iy + d); ld a, X; <alu> r` into `ld a, X; <alu> (ix/iy + d)`
+    // whenever `r` is dead after `<alu> r` and `ld a, X` neither reads `r` nor modifies `ix`/`iy`.
+    // Saves 4 T and 1 B per site and frees `D`/`E` so `#874` can hoist `ld de, stride` out of
+    // `ix`/`iy` `djnz` loops (e.g. `s4_step_ambient_bb22`).
+    if !in_asm
+        && !in_volatile
+        && i + 2 < fn_e
+        && !lines[i].inline_asm
+        && !lines[i].is_barrier()
+        && !lines[i + 1].inline_asm
+        && !lines[i + 1].is_barrier()
+        && !lines[i + 2].inline_asm
+        && !lines[i + 2].is_barrier()
+        && let LirItem::Inst(LirInst::Ld8 {
+            dst: r,
+            src: Op8::Indexed(idx_reg, disp),
+        }) = &lines[i].item
+        && *r != Reg8::A
+        && let LirItem::Inst(ld_a_inst) = &lines[i + 1].item
+        && matches!(
+            ld_a_inst,
+            LirInst::Ld8 { dst: Reg8::A, .. } | LirInst::LdMem8 { .. } | LirInst::LdAInd16(_)
+        )
+        && !ld_a_inst.effects().reads.intersects(RegSet::r8(*r))
+        && let LirItem::Inst(LirInst::Alu8 {
+            op,
+            src: Op8::Reg(r2),
+        }) = &lines[i + 2].item
+        && *r2 == *r
+        && super::index_copy::is_dead_at_for_bc_removal(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            i + 3,
+            RegSet::r8(*r),
+            FlagSet::NONE,
+        )
+    {
+        out.push(lines[i + 1].clone());
+        out.push(LirLine::from(LirInst::Alu8 {
+            op: *op,
+            src: Op8::Indexed(*idx_reg, *disp),
+        }));
+        return Some(i + 3);
+    }
+
     None
 }
 
@@ -2143,6 +2190,51 @@ Game__Play__rz_draw_vfx_entry_bb1:
         assert!(
             !got.contains("push hl") && !got.contains("pop hl") && !got.contains("dec hl"),
             "issue #887: must eliminate push hl / pop hl / dec hl:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue891_fold_ld_r_indexed_ld_a_alu_r() {
+        let asm = "\
+s4_step_ambient:
+    ld b, 0x04
+s4_step_ambient_bb22:
+    ld d, (iy + 1)
+    ld a, (__aun_ram + 1186)
+    sub d
+    add a, 0x06
+    cp 0x0D
+    jr nc, s4_step_ambient_bb23
+    ld d, (iy + 2)
+    ld a, (__aun_ram + 1187)
+    sub d
+    add a, 0x05
+    cp 0x0B
+    jr c, s4_step_ambient_bb25
+s4_step_ambient_bb23:
+    ld de, 0x0003
+    add iy, de
+    djnz s4_step_ambient_bb22
+s4_step_ambient_bb25:
+    ld e, (ix + 8)
+    ld a, (ix + 5)
+    add a, e
+    ret ; @live=a
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = run_late_peep_folds(&lines, &HashSet::new());
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            got.contains("ld a, (__aun_ram + 1186)\n    sub (iy + 1)")
+                && got.contains("ld a, (__aun_ram + 1187)\n    sub (iy + 2)")
+                && got.contains("ld a, (ix + 5)\n    add a, (ix + 8)"),
+            "issue #891: must fold ld r,(ix/iy+d); ld a,X; <alu> r into ld a,X; <alu> (ix/iy+d):\n{got}"
+        );
+        assert!(
+            !got.contains("ld d, (iy + 1)")
+                && !got.contains("ld d, (iy + 2)")
+                && !got.contains("ld e, (ix + 8)"),
+            "issue #891: scratch indexed loads must be eliminated:\n{got}"
         );
     }
 }
