@@ -428,3 +428,444 @@ fn split_callee(
     f.next_val = next_val;
     new_slot
 }
+
+/// #893: Scalarizes read-only 1-byte and 2-byte aggregate (`Struct`/`Bits`/`Array`) reference
+/// parameters of private functions into `u8`/`u16` scalar parameters passed in registers,
+/// eliminating caller RAM temporaries, 16-bit address materialization, and callee `(hl)` loads.
+pub fn scalarize_small_ref_params(program: &mut IrProgram, opt_config: &OptConfig) {
+    let mut fixed = fixed_signature_fns(program);
+    for (i, f) in program.functions.iter().enumerate() {
+        if f.blocks.is_empty() || opt_config.excluded_private_fns.contains(&f.id) {
+            fixed.insert(i);
+        }
+    }
+
+    // 1. Find candidate `(fn_idx, param_idx, scalar_ty, ptr_vals)` per function.
+    // `ptr_vals` maps SSA `ValueId`s (from `LoadLocal(param_idx)` + `FieldAddr`) to byte offsets.
+    struct ParamPlan {
+        param_idx: usize,
+        scalar_ty: IrType,
+        ptr_vals: HashMap<ValueId, u16>,
+    }
+
+    let mut fn_plans: HashMap<u32, Vec<ParamPlan>> = HashMap::new();
+
+    for (fi, f) in program.functions.iter().enumerate() {
+        if fixed.contains(&fi) || f.param_count == 0 {
+            continue;
+        }
+        let mut plans = Vec::new();
+        for param_idx in 0..f.param_count {
+            let Some(local) = f.locals.get(param_idx) else {
+                continue;
+            };
+            let IrType::Ref {
+                mutable: false,
+                inner,
+            } = &local.ty
+            else {
+                continue;
+            };
+            if !inner.is_aggregate() {
+                continue;
+            }
+            let sz = program.type_size(inner);
+            let scalar_ty = match sz {
+                1 => IrType::Int(IntType::U8),
+                2 => IrType::Int(IntType::U16),
+                _ => continue,
+            };
+
+            let slot_id = param_idx as SlotId;
+            let mut ptr_vals: HashMap<ValueId, u16> = HashMap::new();
+            let mut ok = true;
+
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. }
+                            if *slot == slot_id =>
+                        {
+                            ok = false;
+                            break;
+                        }
+                        IrInst::LoadLocal { dst, slot, .. } if *slot == slot_id => {
+                            ptr_vals.insert(*dst, 0);
+                        }
+                        _ => {}
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+
+            // Propagate through `FieldAddr` chains.
+            loop {
+                let mut added = false;
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        if let IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                            ..
+                        } = inst
+                            && let Some(&base_off) = ptr_vals.get(base)
+                            && !ptr_vals.contains_key(dst)
+                        {
+                            ptr_vals.insert(*dst, base_off.wrapping_add(*byte_offset));
+                            added = true;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+
+            // Verify every use of `ptr_vals` is only `FieldAddr` or non-volatile in-bounds `LoadPtr`.
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::FieldAddr { base, .. } if ptr_vals.contains_key(base) => {}
+                        IrInst::LoadPtr {
+                            addr,
+                            ty,
+                            volatile: false,
+                            ..
+                        } if ptr_vals.contains_key(addr) => {
+                            let off = ptr_vals[addr];
+                            let load_sz = program.type_size(ty);
+                            let supported_ty = matches!(
+                                ty,
+                                IrType::Bool
+                                    | IrType::Int(
+                                        IntType::U8 | IntType::I8 | IntType::U16 | IntType::I16
+                                    )
+                                    | IrType::Enum { .. }
+                            );
+                            if !supported_ty || load_sz == 0 || off.saturating_add(load_sz) > sz {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            inst.for_each_use(|v| {
+                                if ptr_vals.contains_key(&v) {
+                                    ok = false;
+                                }
+                            });
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if matches!(
+                    bb.term,
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if ptr_vals.contains_key(&v)
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                plans.push(ParamPlan {
+                    param_idx,
+                    scalar_ty,
+                    ptr_vals,
+                });
+            }
+        }
+        if !plans.is_empty() {
+            fn_plans.insert(f.id, plans);
+        }
+    }
+
+    if fn_plans.is_empty() {
+        return;
+    }
+
+    // 2. Verify all call sites pass a non-escaping `AddrLocal(tmp)` so loading at the call site
+    // cannot observe aliasing mutations inside the callee.
+    let mut rejected: HashSet<(u32, usize)> = HashSet::new();
+    for caller in &program.functions {
+        let mut addr_of_local: HashMap<ValueId, SlotId> = HashMap::new();
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrLocal { dst, slot } = inst {
+                    addr_of_local.insert(*dst, *slot);
+                }
+            }
+        }
+        // Track local slots whose address escapes into memory, globals, externs, or indirect calls.
+        let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+        let mut derived: HashMap<ValueId, SlotId> = addr_of_local.clone();
+        loop {
+            let mut added = false;
+            for bb in &caller.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::FieldAddr { dst, base, .. }
+                    | IrInst::IndexAddr { dst, base, .. }
+                    | IrInst::Cast { dst, val: base, .. } = inst
+                        && let Some(&s) = derived.get(base)
+                        && !derived.contains_key(dst)
+                    {
+                        derived.insert(*dst, s);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::FieldAddr { .. }
+                    | IrInst::IndexAddr { .. }
+                    | IrInst::Cast { .. }
+                    | IrInst::LoadPtr { .. }
+                    | IrInst::MemSet { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemFill { .. } => {}
+                    IrInst::StorePtr { val, .. } => {
+                        if let Some(&s) = derived.get(val) {
+                            escaped_slots.insert(s);
+                        }
+                    }
+                    IrInst::Call { func, args, .. } => {
+                        for (ai, &a) in args.iter().enumerate() {
+                            if let Some(&s) = derived.get(&a) {
+                                let is_cand = fn_plans
+                                    .get(func)
+                                    .is_some_and(|ps| ps.iter().any(|p| p.param_idx == ai));
+                                if !is_cand {
+                                    escaped_slots.insert(s);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        inst.for_each_use(|v| {
+                            if let Some(&s) = derived.get(&v) {
+                                escaped_slots.insert(s);
+                            }
+                        });
+                    }
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && let Some(&s) = derived.get(&v)
+            {
+                escaped_slots.insert(s);
+            }
+        }
+
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                if let IrInst::Call { func, args, .. } = inst
+                    && let Some(plans) = fn_plans.get(func)
+                {
+                    for plan in plans {
+                        let ok = args
+                            .get(plan.param_idx)
+                            .and_then(|a| addr_of_local.get(a))
+                            .is_some_and(|&slot| {
+                                !escaped_slots.contains(&slot)
+                                    && args.iter().enumerate().all(|(j, other)| {
+                                        j == plan.param_idx || derived.get(other) != Some(&slot)
+                                    })
+                            });
+                        if !ok {
+                            rejected.insert((*func, plan.param_idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (&fid, plans) in &mut fn_plans {
+        plans.retain(|p| !rejected.contains(&(fid, p.param_idx)));
+    }
+    fn_plans.retain(|_, ps| !ps.is_empty());
+    if fn_plans.is_empty() {
+        return;
+    }
+
+    let mut dirty_fns: HashSet<usize> = HashSet::new();
+
+    // 3. Rewrite callees.
+    for (fi, f) in program.functions.iter_mut().enumerate() {
+        let Some(plans) = fn_plans.get(&f.id) else {
+            continue;
+        };
+        dirty_fns.insert(fi);
+        let mut val_to_plan: HashMap<ValueId, (SlotId, IrType, u16)> = HashMap::new();
+        for p in plans {
+            f.locals[p.param_idx].ty = p.scalar_ty.clone();
+            for (&vid, &off) in &p.ptr_vals {
+                val_to_plan.insert(vid, (p.param_idx as SlotId, p.scalar_ty.clone(), off));
+            }
+        }
+        let mut next_val = f.next_val;
+        let mut fresh = || {
+            let v = next_val;
+            next_val += 1;
+            v
+        };
+        for bb in &mut f.blocks {
+            let mut out = Vec::with_capacity(bb.insts.len());
+            for inst in std::mem::take(&mut bb.insts) {
+                match &inst {
+                    IrInst::LoadLocal { dst, .. } | IrInst::FieldAddr { dst, .. }
+                        if val_to_plan.contains_key(dst) =>
+                    {
+                        continue;
+                    }
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        ty,
+                        volatile: false,
+                    } if val_to_plan.contains_key(addr) => {
+                        let (slot, scalar_ty, off) = val_to_plan[addr].clone();
+                        let dst = *dst;
+                        let ty = ty.clone();
+                        if off == 0 && ty == scalar_ty {
+                            out.push(IrInst::LoadLocal {
+                                dst,
+                                slot,
+                                ty: scalar_ty,
+                            });
+                            continue;
+                        }
+                        let mut cur = fresh();
+                        out.push(IrInst::LoadLocal {
+                            dst: cur,
+                            slot,
+                            ty: scalar_ty.clone(),
+                        });
+                        if off == 1 {
+                            let c8 = fresh();
+                            let shifted = fresh();
+                            out.push(IrInst::ConstInt {
+                                dst: c8,
+                                ty: scalar_ty.clone(),
+                                val: 8,
+                            });
+                            out.push(IrInst::BinOp {
+                                dst: shifted,
+                                op: crate::IrBinOp::Shr,
+                                mode: crate::ArithMode::Wrapping,
+                                ty: scalar_ty.clone(),
+                                lhs: cur,
+                                rhs: c8,
+                                site_id: 0,
+                            });
+                            cur = shifted;
+                        }
+                        if ty == IrType::Bool {
+                            let u8_ty = IrType::Int(IntType::U8);
+                            let byte_val = if scalar_ty == u8_ty {
+                                cur
+                            } else {
+                                let narrowed = fresh();
+                                out.push(IrInst::Cast {
+                                    dst: narrowed,
+                                    val: cur,
+                                    from_ty: scalar_ty,
+                                    to_ty: u8_ty.clone(),
+                                });
+                                narrowed
+                            };
+                            let zero = fresh();
+                            out.push(IrInst::ConstInt {
+                                dst: zero,
+                                ty: u8_ty.clone(),
+                                val: 0,
+                            });
+                            out.push(IrInst::BinOp {
+                                dst,
+                                op: crate::IrBinOp::Ne,
+                                mode: crate::ArithMode::Wrapping,
+                                ty: u8_ty,
+                                lhs: byte_val,
+                                rhs: zero,
+                                site_id: 0,
+                            });
+                        } else if ty == scalar_ty {
+                            // `off == 1` with `ty == scalar_ty` is unreachable since `off + sz <= sz`.
+                            out.push(IrInst::Cast {
+                                dst,
+                                val: cur,
+                                from_ty: scalar_ty,
+                                to_ty: ty,
+                            });
+                        } else {
+                            out.push(IrInst::Cast {
+                                dst,
+                                val: cur,
+                                from_ty: scalar_ty,
+                                to_ty: ty,
+                            });
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                out.push(inst);
+            }
+            bb.insts = out;
+        }
+        f.next_val = next_val;
+    }
+
+    // 4. Rewrite call sites in all callers.
+    for (ci, caller) in program.functions.iter_mut().enumerate() {
+        let mut changed = false;
+        let mut next_val = caller.next_val;
+        for bb in &mut caller.blocks {
+            let mut out = Vec::with_capacity(bb.insts.len());
+            for mut inst in std::mem::take(&mut bb.insts) {
+                if let IrInst::Call { func, args, .. } = &mut inst
+                    && let Some(plans) = fn_plans.get(func)
+                {
+                    for p in plans {
+                        let old_addr = args[p.param_idx];
+                        let loaded = next_val;
+                        next_val += 1;
+                        out.push(IrInst::LoadPtr {
+                            dst: loaded,
+                            addr: old_addr,
+                            ty: p.scalar_ty.clone(),
+                            volatile: false,
+                        });
+                        args[p.param_idx] = loaded;
+                        changed = true;
+                    }
+                }
+                out.push(inst);
+            }
+            bb.insts = out;
+        }
+        caller.next_val = next_val;
+        if changed {
+            dirty_fns.insert(ci);
+        }
+    }
+
+    // 5. Run cleanup loop on modified callers & callees to forward literal stores and DCE temps.
+    for fi in dirty_fns {
+        run_cleanup_loop(&mut program.functions[fi], opt_config);
+    }
+}

@@ -414,6 +414,7 @@ where
 
     if profile.split_slice_params {
         crate::slice_params::split_slice_params(&mut prog, &opt_config);
+        crate::slice_params::scalarize_small_ref_params(&mut prog, &opt_config);
     }
 
     crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);

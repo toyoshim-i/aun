@@ -2197,3 +2197,73 @@ fn issue892_strided_ldi_recognizes_u8_indexed_static_array_src() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #892: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue893_small_bits_and_struct_passed_by_register() {
+    let src = r#"
+        #[bits]
+        struct StepFlags {
+            is_fm: bool,
+            is_se: bool,
+            can_out: bool,
+        }
+
+        struct Ch {
+            wait: u16,
+            vol: u8,
+        }
+
+        static mut CH0: Ch = Ch { wait: 10u16, vol: 0u8 };
+
+        #[inline(never)]
+        fn step_channel(c: &mut Ch, hw_ch: u8, flags: StepFlags) -> u8 {
+            let mut r: u8 = hw_ch;
+            if flags.is_fm {
+                r = r +% 0x10u8;
+            }
+            if flags.is_se {
+                r = r +% 0x20u8;
+            }
+            if flags.can_out {
+                c.vol = r;
+            }
+            r
+        }
+
+        pub fn main() -> u8 {
+            let a = step_channel(
+                &mut CH0,
+                3u8,
+                StepFlags { is_fm: true, is_se: false, can_out: true },
+            );
+            let b = step_channel(
+                &mut CH0,
+                5u8,
+                StepFlags { is_fm: false, is_se: true, can_out: false },
+            );
+            if a == 0x13u8 && b == 0x25u8 && CH0.vol == 0x13u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #893");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #893");
+    let fn_asm = out
+        .asm_listing
+        .split("\nstep_channel:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !fn_asm.contains("ld h, b\n    ld l, c\n    ld a, (hl)"),
+        "issue #893: 1-byte StepFlags must be passed by value in register instead of BC RAM pointer:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #893: Z80 VM execution must return 1");
+}
