@@ -1183,6 +1183,104 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         }
     }
 
+    // #887: Fold `inc hl` x N; `push hl`; (`dec hl`; `ld r_k, (hl)`) x N; `pop hl`
+    // (with distinct `r_k` not in `{H, L}`) into a stack-free forward walk:
+    // `ld r_N, (hl); inc hl; ...; ld r_1, (hl); inc hl` (saves 17 T and 3 B for N = 2).
+    if !in_asm
+        && !in_volatile
+        && !lines[i].inline_asm
+        && !lines[i].is_barrier()
+        && matches!(&lines[i].item, LirItem::Inst(LirInst::Inc16(Reg16::HL)))
+    {
+        let next_real = |mut idx: usize| -> Option<usize> {
+            while idx < fn_e {
+                match &lines[idx].item {
+                    LirItem::Blank | LirItem::Comment(_) => idx += 1,
+                    _ => return Some(idx),
+                }
+            }
+            None
+        };
+        let mut cur = i;
+        let mut n = 0usize;
+        while let Some(idx) = next_real(cur) {
+            if !lines[idx].inline_asm
+                && !lines[idx].is_barrier()
+                && matches!(&lines[idx].item, LirItem::Inst(LirInst::Inc16(Reg16::HL)))
+            {
+                n += 1;
+                cur = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if n >= 1
+            && let Some(push_idx) = next_real(cur)
+            && !lines[push_idx].inline_asm
+            && !lines[push_idx].is_barrier()
+            && matches!(
+                &lines[push_idx].item,
+                LirItem::Inst(LirInst::Push(Reg16::HL))
+            )
+        {
+            let mut scan = push_idx + 1;
+            let mut regs: Vec<Reg8> = Vec::with_capacity(n);
+            let mut ok = true;
+            for _ in 0..n {
+                let Some(dec_idx) = next_real(scan) else {
+                    ok = false;
+                    break;
+                };
+                if lines[dec_idx].inline_asm
+                    || lines[dec_idx].is_barrier()
+                    || !matches!(
+                        &lines[dec_idx].item,
+                        LirItem::Inst(LirInst::Dec16(Reg16::HL))
+                    )
+                {
+                    ok = false;
+                    break;
+                }
+                let Some(ld_idx) = next_real(dec_idx + 1) else {
+                    ok = false;
+                    break;
+                };
+                if lines[ld_idx].inline_asm || lines[ld_idx].is_barrier() {
+                    ok = false;
+                    break;
+                }
+                match &lines[ld_idx].item {
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst,
+                        src: Op8::HlInd,
+                    }) if *dst != Reg8::H && *dst != Reg8::L && !regs.contains(dst) => {
+                        regs.push(*dst);
+                        scan = ld_idx + 1;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok
+                && let Some(pop_idx) = next_real(scan)
+                && !lines[pop_idx].inline_asm
+                && !lines[pop_idx].is_barrier()
+                && matches!(&lines[pop_idx].item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
+            {
+                for r in regs.into_iter().rev() {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: r,
+                        src: Op8::HlInd,
+                    }));
+                    out.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+                }
+                return Some(pop_idx + 1);
+            }
+        }
+    }
+
     None
 }
 
@@ -1995,4 +2093,56 @@ fn lower_nonzero_guarded_u8_loop_to_djnz(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_late_peep_folds;
+    use crate::lir::{LirLine, format_zilog_lir};
+    use std::collections::HashSet;
+
+    #[test]
+    fn issue887_fold_inc_push_dec_ld_pop_to_forward_walk() {
+        let asm = "\
+Game__Play__rz_draw_vfx_entry:
+    ld c, (ix + 4)
+    ld a, c
+    and 0x20
+    jr z, Game__Play__rz_draw_vfx_entry_bb1
+    ld l, (ix + 2)
+    ld h, (ix + 3)
+    ld a, c
+    cpl
+    and 0x07
+    or 0x70
+    ld d, a
+    inc hl
+    inc hl
+    push hl
+    dec hl
+    ld b, (hl)
+    dec hl
+    ld c, (hl)
+    pop hl
+    ld (__aun_ram + 39), hl
+    ld e, (ix + 1)
+    ld a, (ix + 0)
+    jp gfx_blit_mask_alu
+Game__Play__rz_draw_vfx_entry_bb1:
+    ret
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = run_late_peep_folds(&lines, &HashSet::new());
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            got.contains(
+                "ld c, (hl)\n    inc hl\n    ld b, (hl)\n    inc hl\n    ld (__aun_ram + 39), hl"
+            ),
+            "issue #887: must fold inc hl; inc hl; push hl; dec hl; ld b,(hl); dec hl; ld c,(hl); pop hl to forward walk:\n{got}"
+        );
+        assert!(
+            !got.contains("push hl") && !got.contains("pop hl") && !got.contains("dec hl"),
+            "issue #887: must eliminate push hl / pop hl / dec hl:\n{got}"
+        );
+    }
 }

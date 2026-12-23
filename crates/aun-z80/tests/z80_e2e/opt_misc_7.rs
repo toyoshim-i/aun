@@ -1792,3 +1792,68 @@ fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1, "issue #885: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue887_rz_draw_vfx_entry_forward_hl_walk_without_push_pop() {
+    let src = r#"
+        struct VfxEntry {
+            x: u8,
+            y: u8,
+            ptr: u16,
+            flags: u8,
+        }
+
+        static mut DATA: [u8; 4] = [3u8, 4u8, 0x12u8, 0x34u8];
+        static mut ENTRY: VfxEntry = VfxEntry { x: 10u8, y: 20u8, ptr: 0u16, flags: 0x25u8 };
+        static mut OUT_SUM: u8 = 0u8;
+
+        #[inline(never)]
+        fn sink_blit(x: u8, y: u8, color: u8, w: u8, h: u8, data_ptr: u16) {
+            let b0 = unsafe { mem_read_u8(data_ptr) };
+            let b1 = unsafe { mem_read_u8(data_ptr +% 1u16) };
+            OUT_SUM = x +% y +% color +% w +% h +% b0 +% b1;
+        }
+
+        #[inline(never)]
+        pub fn rz_draw_vfx_entry(e: &VfxEntry) {
+            let fl = e.flags;
+            if (fl & 0x20u8) == 0u8 {
+                return;
+            }
+            let ptr = e.ptr;
+            let color = ((!fl) & 0x07u8) | 0x70u8;
+            let w = unsafe { mem_read_u8(ptr) };
+            let h = unsafe { mem_read_u8(ptr +% 1u16) };
+            sink_blit(e.x, e.y, color, w, h, ptr +% 2u16);
+        }
+
+        pub fn main() -> u8 {
+            ENTRY.ptr = addr_of(DATA);
+            rz_draw_vfx_entry(&ENTRY);
+            // 10 + 20 + 0x72(114) + 3 + 4 + 0x12(18) + 0x34(52) = 221
+            if OUT_SUM == 221u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #887");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #887");
+    let fn_asm = out
+        .asm_listing
+        .split("\nrz_draw_vfx_entry:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !fn_asm.contains("inc hl\n    inc hl\n    push hl") && !fn_asm.contains("dec hl"),
+        "issue #887: rz_draw_vfx_entry must walk forward with inc hl instead of push hl / dec hl / pop hl:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #887: Z80 VM execution must return 1");
+}
