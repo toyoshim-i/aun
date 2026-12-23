@@ -851,10 +851,11 @@ fn optimize_chunk_inter(
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_shift_ptr::fuse_msb_lsb_test_and_shift(&lines);
     lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines);
+    lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
+    lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
     lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
-    lines = loop_bresenham::lower_u8_countdown_break_to_djnz(&lines);
     lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
     lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines);
@@ -863,7 +864,6 @@ fn optimize_chunk_inter(
     lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
     lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
     lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
-    lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);

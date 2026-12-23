@@ -7,6 +7,114 @@ use super::RuleKind;
 use super::buffer::LineBuffer;
 use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16};
 
+/// Fold `dec b; jr/jp nz, target` -> `djnz target` when the branch distance fits in `i8`
+/// (`<= 100` bytes conservatively) and the flags written by `dec b` are dead on both paths (#870).
+fn try_fold_dec_b_nz_to_djnz(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    i: usize,
+    fn_e: usize,
+    label_pos: &HashMap<&str, usize>,
+    out: &mut LineBuffer,
+) -> Option<usize> {
+    use super::index_copy::is_dead_at;
+    use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
+    use crate::lir::{FlagSet, RegSet};
+
+    if matches!(inst_of(&lines[i]), Some(LirInst::Dec8(Op8::Reg(Reg8::B))))
+        && let Some(br_i) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..br_i).any(|k| is_barrier_comment(&lines[k]))
+        && let Some((target, is_jp)) = match inst_of(&lines[br_i]) {
+            Some(LirInst::Jr {
+                cond: Some(crate::lir::Cond::NZ),
+                target,
+            }) => Some((target, false)),
+            Some(LirInst::Jp {
+                cond: Some(crate::lir::Cond::NZ),
+                target,
+            }) => Some((target, true)),
+            _ => None,
+        }
+        && let Some(&tp) = label_pos.get(target.as_str())
+        && (!is_jp || {
+            let (lo, hi) = if tp < br_i { (tp, br_i) } else { (br_i, tp) };
+            let span_bytes: usize = lines[lo..=hi]
+                .iter()
+                .map(|l| match &l.item {
+                    LirItem::Inst(inst) => inst.byte_len(),
+                    _ => 0,
+                })
+                .sum();
+            span_bytes <= 100
+        })
+    {
+        let dec_flags = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
+        if is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            br_i + 1,
+            RegSet::NONE,
+            dec_flags,
+        ) && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            tp + 1,
+            RegSet::NONE,
+            dec_flags,
+        ) {
+            out.push(LirLine::from(LirInst::Djnz(target.clone())));
+            return Some(br_i + 1);
+        }
+    }
+    None
+}
+
+/// Early pass wrapper for [`try_fold_dec_b_nz_to_djnz`] so `djnz`-keyed loop optimizations
+/// see `djnz` backedges produced by MIR countdown loops whose body exceeded codegen's
+/// conservative 16-IR-inst `can_use_direct_djnz` threshold.
+pub(super) fn fold_dec_b_nz_to_djnz(lines: &[LirLine]) -> LineBuffer {
+    use super::index_copy::collect_fn_spans;
+    use super::rule_view;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut prev_end = 0usize;
+
+    for (fn_s, fn_e) in fn_spans {
+        if prev_end < fn_s {
+            out.extend_from_slice(&lines[prev_end..fn_s]);
+        }
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut i = fn_s;
+        while i < fn_e {
+            if !lines[i].inline_asm
+                && let Some(next_i) =
+                    try_fold_dec_b_nz_to_djnz(lines, &kinds, i, fn_e, &label_pos, &mut out)
+            {
+                i = next_i;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        prev_end = fn_e;
+    }
+    if prev_end < lines.len() {
+        out.extend_from_slice(&lines[prev_end..]);
+    }
+    out
+}
+
 /// #858 / #860: Late peephole for redundant `ld a, (m1); ld d, a; ld a, src2; cp d` operand swaps
 /// and page-aligned `ld de, (K << 8); add hl, de` high-byte lowering.
 #[allow(clippy::too_many_arguments)]
@@ -174,54 +282,9 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
     // #870: `dec b; jr/jp nz, target` (3-4 B, 14-16 T) -> `djnz target` (2 B, 13 T)
     // when flags written by `dec b` (`S|Z|H|PV|N`) are dead on both fallthrough and target.
     if !in_asm
-        && matches!(inst_of(&lines[i]), Some(LirInst::Dec8(Op8::Reg(Reg8::B))))
-        && let Some(br_i) = next_inst_idx(lines, kinds, i + 1, fn_e)
-        && !((i + 1)..br_i).any(|k| is_barrier_comment(&lines[k]))
-        && let Some((target, is_jp)) = match inst_of(&lines[br_i]) {
-            Some(LirInst::Jr {
-                cond: Some(crate::lir::Cond::NZ),
-                target,
-            }) => Some((target, false)),
-            Some(LirInst::Jp {
-                cond: Some(crate::lir::Cond::NZ),
-                target,
-            }) => Some((target, true)),
-            _ => None,
-        }
-        && let Some(&tp) = label_pos.get(target.as_str())
-        && (!is_jp || {
-            let (lo, hi) = if tp < br_i { (tp, br_i) } else { (br_i, tp) };
-            let span_bytes: usize = lines[lo..=hi]
-                .iter()
-                .map(|l| match &l.item {
-                    crate::lir::LirItem::Inst(inst) => inst.byte_len(),
-                    _ => 0,
-                })
-                .sum();
-            span_bytes <= 100
-        })
+        && let Some(next_i) = try_fold_dec_b_nz_to_djnz(lines, kinds, i, fn_e, label_pos, out)
     {
-        let dec_flags = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
-        if is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            br_i + 1,
-            RegSet::NONE,
-            dec_flags,
-        ) && is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            tp + 1,
-            RegSet::NONE,
-            dec_flags,
-        ) {
-            out.push(LirLine::from(LirInst::Djnz(target.clone())));
-            return Some(br_i + 1);
-        }
+        return Some(next_i);
     }
 
     // #867: Post-increment/decrement pointer read/write detour:

@@ -746,3 +746,375 @@ pub fn simplify_zero_init_unsigned_guards(func: &mut IrFunction) -> bool {
     func.next_val = next_val;
     true
 }
+
+/// Normalizes `1..=256`-iteration `u8` countdown loops of the form
+/// `loop { body; if rem == 0 { break; } rem = rem -% 1; }` into standard post-decrement
+/// countdown form (`rem = rem +% 1` in preheader; `rem = rem -% 1; if rem != 0 { goto header }`
+/// at the tail) so Z80 lowers them directly to `djnz` (and 6502/MCS-51/etc. to `dex; bne` /
+/// `djnz`) without a separate zero-check block (#838, #839).
+pub(super) fn normalize_u8_countdown_break_loops(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let mut any_changed = false;
+    let mut processed: HashSet<BlockId> = HashSet::new();
+
+    loop {
+        let cfg = cfg::Cfg::build(func);
+        let Some(entry_id) = cfg.entry_block() else {
+            break;
+        };
+        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+        for lp in cfg.natural_loops() {
+            let e = by_header.entry(lp.header).or_default();
+            e.0.push(lp.latch);
+            e.1.extend(&lp.body);
+        }
+        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+            .into_iter()
+            .filter_map(|(h, (latches, body))| {
+                (h != entry_id && latches.len() == 1 && !processed.contains(&h))
+                    .then_some((h, latches[0], body))
+            })
+            .collect();
+        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
+        let Some((header, latch, body)) = loops.into_iter().next() else {
+            break;
+        };
+        processed.insert(header);
+
+        if latch == header {
+            continue;
+        }
+        let outside_preds: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let pre_id = outside_preds[0];
+        let bb_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let (Some(&pre_idx), Some(&latch_idx)) = (bb_idx.get(&pre_id), bb_idx.get(&latch)) else {
+            continue;
+        };
+        if !matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == header) {
+            continue;
+        }
+        if !matches!(func.blocks[latch_idx].term, Terminator::Goto(t) if t == header) {
+            continue;
+        }
+        let latch_preds = cfg.reachable_preds(latch);
+        if latch_preds.len() != 1 {
+            continue;
+        }
+        let test_id = latch_preds[0];
+        if !body.contains(&test_id) {
+            continue;
+        }
+        let Some(&test_idx) = bb_idx.get(&test_id) else {
+            continue;
+        };
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[test_idx].term
+        else {
+            continue;
+        };
+        let (break_on_true, exit_bb) = if else_bb == latch && !body.contains(&then_bb) {
+            (true, then_bb)
+        } else if then_bb == latch && !body.contains(&else_bb) {
+            (false, else_bb)
+        } else {
+            continue;
+        };
+
+        let escaped = func.escaped_locals();
+        let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    consts.insert(*dst, *val);
+                }
+            }
+        }
+
+        // Verify `latch` decrements `rem_slot` (`u8`) by 1, optionally alongside pure
+        // `LoadLocal`/`StoreLocal` backedge copies to non-escaped slots dead at loop exit.
+        let l_insts = &func.blocks[latch_idx].insts;
+        let mut l_sub_idx: Option<usize> = None;
+        let mut l_load_idx: Option<usize> = None;
+        let mut l_store_idx: Option<usize> = None;
+        let mut rem_slot_opt: Option<SlotId> = None;
+        for (ii, inst) in l_insts.iter().enumerate() {
+            if let IrInst::StoreLocal {
+                slot,
+                val,
+                ty: IrType::Int(IntType::U8),
+            } = *inst
+                && let Some(si) = l_insts[..ii].iter().rposition(|x| x.dst() == Some(val))
+                && let IrInst::BinOp {
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U8),
+                    lhs,
+                    rhs,
+                    ..
+                } = l_insts[si]
+                && consts.get(&rhs) == Some(&1)
+                && let Some(li) = l_insts[..si].iter().rposition(|x| {
+                    matches!(
+                        x,
+                        IrInst::LoadLocal {
+                            dst,
+                            slot: ls,
+                            ty: IrType::Int(IntType::U8)
+                        } if *dst == lhs && *ls == slot
+                    )
+                })
+            {
+                rem_slot_opt = Some(slot);
+                l_load_idx = Some(li);
+                l_sub_idx = Some(si);
+                l_store_idx = Some(ii);
+                break;
+            }
+        }
+        let (Some(rem_slot), Some(l_load_i), Some(l_sub_i), Some(l_store_i)) =
+            (rem_slot_opt, l_load_idx, l_sub_idx, l_store_idx)
+        else {
+            continue;
+        };
+        if escaped.get(rem_slot as usize).copied().unwrap_or(true) {
+            continue;
+        }
+        if slot_live_out_at_any_exit(func, &cfg, &body, rem_slot) {
+            continue;
+        }
+        let mut extra_latch_insts: Vec<IrInst> = Vec::new();
+        let mut latch_ok = true;
+        for (ii, inst) in l_insts.iter().enumerate() {
+            if ii == l_load_i || ii == l_sub_i || ii == l_store_i {
+                continue;
+            }
+            match inst {
+                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {
+                    extra_latch_insts.push(inst.clone());
+                }
+                IrInst::LoadLocal { slot, .. } if *slot != rem_slot => {
+                    extra_latch_insts.push(inst.clone());
+                }
+                IrInst::StoreLocal { slot, .. }
+                    if *slot != rem_slot
+                        && !escaped.get(*slot as usize).copied().unwrap_or(true)
+                        && !slot_live_out_at_any_exit(func, &cfg, &body, *slot) =>
+                {
+                    extra_latch_insts.push(inst.clone());
+                }
+                _ => {
+                    latch_ok = false;
+                    break;
+                }
+            }
+        }
+        if !latch_ok {
+            continue;
+        }
+
+        // Verify `test_bb` checks `rem_slot == 0` (when `break_on_true`) or `rem_slot != 0`
+        // (when `!break_on_true`) using a single-use load of `rem_slot`.
+        let t_insts = &func.blocks[test_idx].insts;
+        let Some(t_cmp_i) = t_insts.iter().rposition(|i| i.dst() == Some(cond)) else {
+            continue;
+        };
+        let want_op = if break_on_true {
+            IrBinOp::Eq
+        } else {
+            IrBinOp::Ne
+        };
+        let IrInst::BinOp {
+            op,
+            ty: IrType::Int(IntType::U8),
+            lhs: t_lhs,
+            rhs: t_rhs,
+            ..
+        } = t_insts[t_cmp_i]
+        else {
+            continue;
+        };
+        if op != want_op {
+            continue;
+        }
+        let rem_cmp_v = if consts.get(&t_rhs) == Some(&0) {
+            t_lhs
+        } else if consts.get(&t_lhs) == Some(&0) {
+            t_rhs
+        } else {
+            continue;
+        };
+        let Some(t_load_i) = t_insts[..t_cmp_i].iter().rposition(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal {
+                    dst,
+                    slot,
+                    ty: IrType::Int(IntType::U8)
+                } if *dst == rem_cmp_v && *slot == rem_slot
+            )
+        }) else {
+            continue;
+        };
+
+        // Ensure `rem_slot` is never otherwise read or written inside `body`, and `rem_cmp_v`
+        // / `cond` are not used outside `test_bb`'s branch.
+        let mut body_ok = true;
+        for &bid in &body {
+            let Some(&bi) = bb_idx.get(&bid) else {
+                body_ok = false;
+                break;
+            };
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                if bid == latch {
+                    continue;
+                }
+                if bid == test_id && (ii == t_load_i || ii == t_cmp_i) {
+                    continue;
+                }
+                if matches!(
+                    inst,
+                    IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. }
+                        if *slot == rem_slot
+                ) {
+                    body_ok = false;
+                    break;
+                }
+                inst.for_each_use(|u| {
+                    if u == rem_cmp_v || u == cond {
+                        body_ok = false;
+                    }
+                });
+            }
+            if !body_ok {
+                break;
+            }
+        }
+        if !body_ok {
+            continue;
+        }
+
+        // Rewrite preheader: `rem = rem +% 1u8`.
+        let u8_ty = IrType::Int(IntType::U8);
+        let mut nv = func.next_val;
+        let mut alloc = || {
+            let v = nv;
+            nv += 1;
+            v
+        };
+        let p_cur = alloc();
+        let p_one = alloc();
+        let p_inc = alloc();
+        func.blocks[pre_idx].insts.extend([
+            IrInst::LoadLocal {
+                dst: p_cur,
+                slot: rem_slot,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: p_one,
+                ty: u8_ty.clone(),
+                val: 1,
+            },
+            IrInst::BinOp {
+                dst: p_inc,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty.clone(),
+                lhs: p_cur,
+                rhs: p_one,
+                site_id: 0,
+            },
+            IrInst::StoreLocal {
+                slot: rem_slot,
+                val: p_inc,
+                ty: u8_ty.clone(),
+            },
+        ]);
+
+        // Rewrite `test_bb`: carry over dead-at-exit latch copies, then
+        // `rem = rem -% 1u8; if rem != 0 { goto header } else { goto exit_bb }`.
+        let mut new_t =
+            Vec::with_capacity(func.blocks[test_idx].insts.len() + extra_latch_insts.len() + 6);
+        for (ii, inst) in func.blocks[test_idx].insts.drain(..).enumerate() {
+            if ii == t_load_i || ii == t_cmp_i {
+                continue;
+            }
+            new_t.push(inst);
+        }
+        new_t.extend(extra_latch_insts);
+        let t_cur = alloc();
+        let t_one = alloc();
+        let t_dec = alloc();
+        let t_zero = alloc();
+        let t_nz = alloc();
+        new_t.extend([
+            IrInst::LoadLocal {
+                dst: t_cur,
+                slot: rem_slot,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: t_one,
+                ty: u8_ty.clone(),
+                val: 1,
+            },
+            IrInst::BinOp {
+                dst: t_dec,
+                op: IrBinOp::Sub,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty.clone(),
+                lhs: t_cur,
+                rhs: t_one,
+                site_id: 0,
+            },
+            IrInst::StoreLocal {
+                slot: rem_slot,
+                val: t_dec,
+                ty: u8_ty.clone(),
+            },
+            IrInst::ConstInt {
+                dst: t_zero,
+                ty: u8_ty.clone(),
+                val: 0,
+            },
+            IrInst::BinOp {
+                dst: t_nz,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty,
+                lhs: t_dec,
+                rhs: t_zero,
+                site_id: 0,
+            },
+        ]);
+        func.blocks[test_idx].insts = new_t;
+        func.blocks[test_idx].term = Terminator::Branch {
+            cond: t_nz,
+            then_bb: header,
+            else_bb: exit_bb,
+        };
+        func.next_val = nv;
+        super::countdown::remove_dead_unreachable_blocks(func);
+        any_changed = true;
+    }
+
+    any_changed
+}

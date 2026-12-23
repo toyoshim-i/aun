@@ -247,6 +247,7 @@ pub fn optimize_mir_loops_with_policy(
         if policy.narrow_u16_to_u8 {
             narrow_u16_countdown_locals(func);
         }
+        countdown_u8_rt::normalize_u8_countdown_break_loops(func);
         convert_trip_counters_to_countdown(func);
         if policy.u16_countup_to_countdown {
             convert_u16_countup_to_countdown(func);
