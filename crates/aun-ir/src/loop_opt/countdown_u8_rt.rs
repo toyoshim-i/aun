@@ -584,3 +584,165 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
     }
     any_changed
 }
+
+/// Simplifies unsigned `0 < rhs` / `iv < rhs` branch guards where `iv` is provably `0`
+/// (from a preceding `StoreLocal(iv, 0)` in the same block or its unique `Goto` predecessor)
+/// into `rhs != 0` (#626). Runs after countdown conversion so `countdown_u8_rt` sees the
+/// canonical `0 < bound` guard first, and before `nonzero_guard`.
+pub fn simplify_zero_init_unsigned_guards(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = cfg::Cfg::build(func);
+    let escaped = func.escaped_locals();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+            inst.for_each_use(|u| {
+                *use_counts.entry(u).or_insert(0) += 1;
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } => {
+                *use_counts.entry(u).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let bb_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    struct GuardRewrite {
+        bi: usize,
+        cmp_i: usize,
+        drop_load: Option<usize>,
+        dst: ValueId,
+        rhs: ValueId,
+        ty: IrType,
+        site_id: u16,
+    }
+    let mut rewrites: Vec<GuardRewrite> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let Terminator::Branch { cond, .. } = bb.term else {
+            continue;
+        };
+        let Some(cmp_i) = bb.insts.iter().rposition(|i| i.dst() == Some(cond)) else {
+            continue;
+        };
+        let IrInst::BinOp {
+            dst,
+            op: IrBinOp::Lt,
+            ty: ty @ IrType::Int(IntType::U8),
+            lhs,
+            rhs,
+            site_id,
+            ..
+        } = &bb.insts[cmp_i]
+        else {
+            continue;
+        };
+        let mut drop_load: Option<usize> = None;
+        let lhs_is_zero = if consts.get(lhs) == Some(&0) {
+            true
+        } else if let Some(li) = bb.insts[..cmp_i]
+            .iter()
+            .rposition(|i| i.dst() == Some(*lhs))
+            && let IrInst::LoadLocal { slot, .. } = bb.insts[li]
+            && !escaped.get(slot as usize).copied().unwrap_or(true)
+        {
+            // Check latest store to `slot` before `li` in `bb`, or in unique `Goto` predecessor.
+            let mut found_zero = false;
+            let mut saw_store = false;
+            for inst in bb.insts[..li].iter().rev() {
+                if let IrInst::StoreLocal { slot: s, val, .. } = inst
+                    && *s == slot
+                {
+                    saw_store = true;
+                    found_zero = consts.get(val) == Some(&0);
+                    break;
+                }
+            }
+            if !saw_store {
+                let preds = cfg.reachable_preds(bb.id);
+                if preds.len() == 1
+                    && let Some(&pi) = bb_idx.get(&preds[0])
+                    && matches!(func.blocks[pi].term, Terminator::Goto(t) if t == bb.id)
+                {
+                    for inst in func.blocks[pi].insts.iter().rev() {
+                        if let IrInst::StoreLocal { slot: s, val, .. } = inst
+                            && *s == slot
+                        {
+                            found_zero = consts.get(val) == Some(&0);
+                            break;
+                        }
+                    }
+                }
+            }
+            if found_zero && use_counts.get(lhs).copied() == Some(1) {
+                drop_load = Some(li);
+            }
+            found_zero
+        } else {
+            false
+        };
+        if lhs_is_zero {
+            rewrites.push(GuardRewrite {
+                bi,
+                cmp_i,
+                drop_load,
+                dst: *dst,
+                rhs: *rhs,
+                ty: ty.clone(),
+                site_id: *site_id,
+            });
+        }
+    }
+    if rewrites.is_empty() {
+        return false;
+    }
+    let mut next_val = func.next_val;
+    for GuardRewrite {
+        bi,
+        cmp_i,
+        drop_load,
+        dst,
+        rhs,
+        ty,
+        site_id,
+    } in rewrites
+    {
+        let zero_v = next_val;
+        next_val += 1;
+        let bb = &mut func.blocks[bi];
+        bb.insts[cmp_i] = IrInst::BinOp {
+            dst,
+            op: IrBinOp::Ne,
+            mode: ArithMode::Wrapping,
+            ty: ty.clone(),
+            lhs: rhs,
+            rhs: zero_v,
+            site_id,
+        };
+        bb.insts.insert(
+            cmp_i,
+            IrInst::ConstInt {
+                dst: zero_v,
+                ty,
+                val: 0,
+            },
+        );
+        if let Some(li) = drop_load {
+            bb.insts.remove(li);
+        }
+    }
+    func.next_val = next_val;
+    true
+}
