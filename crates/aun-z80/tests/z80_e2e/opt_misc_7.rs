@@ -1857,3 +1857,61 @@ fn issue887_rz_draw_vfx_entry_forward_hl_walk_without_push_pop() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #887: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue888_u16_shr_13_to_15_uses_rlca_and_mask() {
+    let src = r#"
+        #[inline(never)]
+        pub fn top2(r: u16) -> u8 {
+            ((r >> 14u16) as u8) +% 2u8
+        }
+
+        #[inline(never)]
+        pub fn top3(r: u16) -> u8 {
+            (r >> 13u16) as u8
+        }
+
+        #[inline(never)]
+        pub fn top1(r: u16) -> u8 {
+            (r >> 15u16) as u8
+        }
+
+        pub fn main() -> u8 {
+            let ok1 = top2(0x0000u16) == 2u8
+                && top2(0x4000u16) == 3u8
+                && top2(0x8000u16) == 4u8
+                && top2(0xFFFFu16) == 5u8;
+            let ok2 = top3(0xA000u16) == 5u8 && top3(0xE000u16) == 7u8;
+            let ok3 = top1(0x7FFFu16) == 0u8 && top1(0x8000u16) == 1u8;
+            if ok1 && ok2 && ok3 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #888");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #888");
+    for (name, mask) in [
+        ("top2", "and 0x03"),
+        ("top3", "and 0x07"),
+        ("top1", "and 0x01"),
+    ] {
+        let fn_asm = out
+            .asm_listing
+            .split(&format!("\n{name}:"))
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n")
+            .next()
+            .unwrap_or("");
+        assert!(
+            fn_asm.contains("rlca") && fn_asm.contains(mask) && !fn_asm.contains("srl l"),
+            "issue #888: {name} must lower u16 >> 13..=15 to rlca + {mask} without srl l:\n{fn_asm}"
+        );
+    }
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #888: Z80 VM execution must return 1");
+}

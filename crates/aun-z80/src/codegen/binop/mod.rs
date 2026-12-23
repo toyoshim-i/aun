@@ -378,17 +378,23 @@ pub(super) fn emit_shift16_hl_const(asm: &mut LirEmission, op: IrBinOp, signed: 
             }
             emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         }
-        (IrBinOp::Shr, 8..=14) => {
-            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
-            if signed {
+        (IrBinOp::Shr, 8..=14) if !signed => {
+            if k >= 12 {
+                // #888: Rotate high byte left `(16 - k)` times and mask instead of
+                // `k - 8` (= 4..=6) `srl l` instructions. For `>> 14` narrowed to `u8`,
+                // dead `ld l, a; ld h, 0` folds away to `ld a, h; rlca; rlca; and 0x03`
+                // (19 T, 4 B vs 66 T, 15 B).
+                let rot = 16 - k;
+                let mask = (1u16 << rot) - 1;
                 emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
-                emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
-                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
-                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
-                for _ in 0..(k - 8) {
-                    emit_inst!(asm, Sra, b::r8(Reg8::L)).unwrap();
+                for _ in 0..rot {
+                    emit_inst!(asm, Rlca).unwrap();
                 }
+                emit_inst!(asm, And, b::imm(mask)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
             } else {
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
                 emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                 for _ in 0..(k - 8) {
                     emit_inst!(asm, Srl, b::r8(Reg8::L)).unwrap();
@@ -396,11 +402,22 @@ pub(super) fn emit_shift16_hl_const(asm: &mut LirEmission, op: IrBinOp, signed: 
             }
         }
         (IrBinOp::Shr, 15) if !signed => {
-            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
-            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-            emit_inst!(asm, Rla).unwrap();
+            // #888: `ld a, h; rlca; and 0x01` (15 T, 3 B when narrowed to u8).
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Rlca).unwrap();
+            emit_inst!(asm, And, b::imm(1)).unwrap();
             emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
             emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+        }
+        (IrBinOp::Shr, 8..=14) => {
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            for _ in 0..(k - 8) {
+                emit_inst!(asm, Sra, b::r8(Reg8::L)).unwrap();
+            }
         }
         (IrBinOp::Shr, 16..) if !signed => {
             emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();

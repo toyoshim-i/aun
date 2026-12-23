@@ -95,8 +95,17 @@ impl<'a> EmitCtx<'a> {
                 }
                 (IrBinOp::Shr, 8..=15) => {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
-                    for _ in 0..(k - 8) {
-                        emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                    if k >= 12 {
+                        let rot = 16 - k;
+                        let mask = (1u16 << rot) - 1;
+                        for _ in 0..rot {
+                            emit_inst!(self.asm, Rlca).unwrap();
+                        }
+                        emit_inst!(self.asm, And, b::imm(mask)).unwrap();
+                    } else {
+                        for _ in 0..(k - 8) {
+                            emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                        }
                     }
                     emit_inst!(self.asm, Xor, b::r8(Reg8::L)).unwrap();
                     emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
