@@ -889,6 +889,19 @@ pub(super) fn detect_iy_stepped_slot(
                                     false
                                 }
                             }
+                            IrInst::MemCopy {
+                                dst_addr, src_addr, ..
+                            } if (*dst_addr == v || *src_addr == v)
+                                && (0..=127).contains(&disp) =>
+                            {
+                                score += weight;
+                                deref_count += 1;
+                                if is_loop_bb {
+                                    in_loop_deref = true;
+                                }
+                                est_savings += 3;
+                                true
+                            }
                             IrInst::Call { .. } => disp == 0,
                             IrInst::BinOp { dst, .. } if step_vals.contains_key(dst) => disp == 0,
                             IrInst::StoreLocal { val, .. } => *val == v,

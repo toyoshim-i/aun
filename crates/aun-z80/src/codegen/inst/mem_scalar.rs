@@ -1349,10 +1349,19 @@ impl<'a> EmitCtx<'a> {
                 {
                     return Ok(());
                 }
-                if let Some(&disp) = self.ix_addrs.get(src_addr) {
-                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                if let Some((idx_reg, disp)) = self
+                    .ix_addrs
+                    .get(src_addr)
+                    .map(|&d| (Reg16::IX, d))
+                    .or_else(|| self.iy_addrs.get(src_addr).map(|&d| (Reg16::IY, d)))
+                {
+                    emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                    if disp != 0 {
+                    if (1..=3).contains(&disp) {
+                        for _ in 0..disp {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        }
+                    } else if disp != 0 {
                         emit_inst!(
                             self.asm,
                             Ld,
@@ -1365,13 +1374,24 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_hl_from(*src_addr);
                 }
-                if let Some(&disp) = self.ix_addrs.get(dst_addr) {
+                if let Some((idx_reg, disp)) = self
+                    .ix_addrs
+                    .get(dst_addr)
+                    .map(|&d| (Reg16::IX, d))
+                    .or_else(|| self.iy_addrs.get(dst_addr).map(|&d| (Reg16::IY, d)))
+                {
                     if disp == 0 {
-                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                    } else if (1..=3).contains(&disp) {
+                        emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        for _ in 0..disp {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                        }
                     } else {
                         emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                         emit_inst!(
                             self.asm,

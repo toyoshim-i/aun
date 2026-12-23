@@ -1580,3 +1580,336 @@ pub fn lower_memset_memcpy_loops_with_globals(
     }
     any_changed
 }
+
+/// Coalesces contiguous runs of non-volatile scalar struct/array field copies
+/// (`LoadPtr(src + s_off) -> StorePtr(dst + d_off)`) within a basic block into a single
+/// `IrInst::MemCopy` (`>= 6` bytes, or `>= 3` bytes under `goal = "size"`).
+pub fn coalesce_field_copies(
+    func: &mut IrFunction,
+    globals: &[IrGlobal],
+    pointer_bytes: u16,
+    size_mode: bool,
+) -> bool {
+    let min_bytes: u16 = if size_mode { 3 } else { 6 };
+    let mut defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                defs.insert(d, inst.clone());
+            }
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+            inst.for_each_use(|u| {
+                *use_counts.entry(u).or_insert(0) += 1;
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } => {
+                *use_counts.entry(u).or_insert(0) += 1;
+            }
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    let scalar_size = |ty: &IrType| -> Option<u16> {
+        match ty {
+            IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => Some(1),
+            IrType::Int(IntType::U16 | IntType::I16) => Some(2),
+            IrType::Int(IntType::U32 | IntType::I32) => Some(4),
+            IrType::Ref { .. } => Some(pointer_bytes),
+            _ => None,
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    struct CopyItem {
+        load_idx: usize,
+        store_idx: usize,
+        src_base: ValueId,
+        src_off: u16,
+        dst_base: ValueId,
+        dst_off: u16,
+        size: u16,
+    }
+
+    let mut next_val = func.next_val;
+    let mut any_changed = false;
+
+    for bb in &mut func.blocks {
+        let mut written_or_addr_slots: HashSet<u32> = HashSet::new();
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
+                    written_or_addr_slots.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+        let mut slot_canon: HashMap<u32, ValueId> = HashMap::new();
+        let mut val_canon: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut field_base_off: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { dst, slot, .. } if !written_or_addr_slots.contains(slot) => {
+                    let canon = *slot_canon.entry(*slot).or_insert(*dst);
+                    val_canon.insert(*dst, canon);
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    let cbase = val_canon.get(base).copied().unwrap_or(*base);
+                    let (root, prev_off) = field_base_off
+                        .get(&cbase)
+                        .copied()
+                        .or_else(|| field_base_off.get(base).copied())
+                        .unwrap_or((cbase, 0));
+                    if let Some(off) = prev_off.checked_add(*byte_offset) {
+                        field_base_off.insert(*dst, (root, off));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let resolve_ptr = |p: ValueId| -> (ValueId, u16) {
+            if let Some(&(root, off)) = field_base_off.get(&p) {
+                (root, off)
+            } else {
+                (val_canon.get(&p).copied().unwrap_or(p), 0)
+            }
+        };
+
+        // Track pending single-use non-volatile `LoadPtr` values in the current straight-line
+        // memory-barrier-free window.
+        let mut pending_loads: HashMap<ValueId, (usize, ValueId, u16, u16)> = HashMap::new();
+        let mut run: Vec<CopyItem> = Vec::new();
+        let mut to_delete: HashSet<usize> = HashSet::new();
+        let mut insertions: HashMap<usize, Vec<IrInst>> = HashMap::new();
+
+        let flush_run = |run: &mut Vec<CopyItem>,
+                         to_delete: &mut HashSet<usize>,
+                         insertions: &mut HashMap<usize, Vec<IrInst>>,
+                         next_val: &mut u32,
+                         any_changed: &mut bool| {
+            if run.len() < 2 {
+                run.clear();
+                return;
+            }
+            let src_base = run[0].src_base;
+            let dst_base = run[0].dst_base;
+            // Never coalesce raw integer-literal pointers (MMIO safety).
+            if matches!(defs.get(&src_base), Some(IrInst::ConstInt { .. }))
+                || matches!(defs.get(&dst_base), Some(IrInst::ConstInt { .. }))
+            {
+                run.clear();
+                return;
+            }
+            let mut sorted = run.clone();
+            sorted.sort_by_key(|it| it.src_off);
+            let min_s = sorted[0].src_off;
+            let min_d = sorted[0].dst_off;
+            let mut cur_s = min_s;
+            let mut cur_d = min_d;
+            let mut contiguous = true;
+            for it in &sorted {
+                if it.src_off != cur_s || it.dst_off != cur_d {
+                    contiguous = false;
+                    break;
+                }
+                match (cur_s.checked_add(it.size), cur_d.checked_add(it.size)) {
+                    (Some(ns), Some(nd)) => {
+                        cur_s = ns;
+                        cur_d = nd;
+                    }
+                    _ => {
+                        contiguous = false;
+                        break;
+                    }
+                }
+            }
+            let total_len = cur_s.saturating_sub(min_s);
+            if !contiguous || total_len < min_bytes {
+                run.clear();
+                return;
+            }
+            // Verify non-overlapping source and destination ranges.
+            let disjoint = if src_base == dst_base {
+                (min_s as u32) + (total_len as u32) <= (min_d as u32)
+                    || (min_d as u32) + (total_len as u32) <= (min_s as u32)
+            } else {
+                let r_src = resolve_base_root(&defs, globals, &consts, src_base);
+                let r_dst = resolve_base_root(&defs, globals, &consts, dst_base);
+                let n = total_len as u32;
+                let s_off = min_s as u32;
+                let d_off = min_d as u32;
+                match (r_src, r_dst) {
+                    (BaseRoot::RomGlobal(..), _) => true,
+                    (BaseRoot::Global(g1, o1), BaseRoot::Global(g2, o2)) if g1 == g2 => {
+                        o1 + s_off + n <= o2 + d_off || o2 + d_off + n <= o1 + s_off
+                    }
+                    (BaseRoot::Local(s1, o1), BaseRoot::Local(s2, o2)) if s1 == s2 => {
+                        o1 + s_off + n <= o2 + d_off || o2 + d_off + n <= o1 + s_off
+                    }
+                    (BaseRoot::Fixed(a1), BaseRoot::Fixed(a2)) => {
+                        a1 + s_off + n <= a2 + d_off || a2 + d_off + n <= a1 + s_off
+                    }
+                    (BaseRoot::Slot(s1, o1), BaseRoot::Slot(s2, o2)) if s1 == s2 => {
+                        o1 + s_off + n <= o2 + d_off || o2 + d_off + n <= o1 + s_off
+                    }
+                    (BaseRoot::Val(v1, o1), BaseRoot::Val(v2, o2)) if v1 == v2 => {
+                        o1 + s_off + n <= o2 + d_off || o2 + d_off + n <= o1 + s_off
+                    }
+                    (BaseRoot::Unknown, _) | (_, BaseRoot::Unknown) => false,
+                    _ => true,
+                }
+            };
+            if !disjoint {
+                run.clear();
+                return;
+            }
+            let emit_at = run.iter().map(|it| it.store_idx).max().unwrap();
+            for it in run.iter() {
+                to_delete.insert(it.load_idx);
+                to_delete.insert(it.store_idx);
+            }
+            let mut emit = Vec::with_capacity(3);
+            let eff_src = if min_s == 0 {
+                src_base
+            } else {
+                let v = *next_val;
+                *next_val += 1;
+                emit.push(IrInst::FieldAddr {
+                    dst: v,
+                    base: src_base,
+                    byte_offset: min_s,
+                });
+                v
+            };
+            let eff_dst = if min_d == 0 {
+                dst_base
+            } else {
+                let v = *next_val;
+                *next_val += 1;
+                emit.push(IrInst::FieldAddr {
+                    dst: v,
+                    base: dst_base,
+                    byte_offset: min_d,
+                });
+                v
+            };
+            emit.push(IrInst::MemCopy {
+                dst_addr: eff_dst,
+                src_addr: eff_src,
+                len: total_len,
+            });
+            insertions.entry(emit_at).or_default().extend(emit);
+            *any_changed = true;
+            run.clear();
+        };
+
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } if use_counts.get(dst).copied() == Some(1) => {
+                    if let Some(sz) = scalar_size(ty) {
+                        let (sb, so) = resolve_ptr(*addr);
+                        pending_loads.insert(*dst, (idx, sb, so, sz));
+                    }
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } => {
+                    if let Some(sz) = scalar_size(ty)
+                        && let Some((load_idx, src_base, src_off, lsz)) = pending_loads.remove(val)
+                        && lsz == sz
+                    {
+                        let (dst_base, dst_off) = resolve_ptr(*addr);
+                        if !run.is_empty()
+                            && (run[0].src_base != src_base || run[0].dst_base != dst_base)
+                        {
+                            flush_run(
+                                &mut run,
+                                &mut to_delete,
+                                &mut insertions,
+                                &mut next_val,
+                                &mut any_changed,
+                            );
+                        }
+                        run.push(CopyItem {
+                            load_idx,
+                            store_idx: idx,
+                            src_base,
+                            src_off,
+                            dst_base,
+                            dst_off,
+                            size: sz,
+                        });
+                    } else {
+                        flush_run(
+                            &mut run,
+                            &mut to_delete,
+                            &mut insertions,
+                            &mut next_val,
+                            &mut any_changed,
+                        );
+                        pending_loads.clear();
+                    }
+                }
+                // Pure address / constant / unmodified-local ops may sit between loads and stores.
+                IrInst::FieldAddr { .. }
+                | IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::AddrLocal { .. } => {}
+                IrInst::LoadLocal { slot, .. } if !written_or_addr_slots.contains(slot) => {}
+                _ => {
+                    flush_run(
+                        &mut run,
+                        &mut to_delete,
+                        &mut insertions,
+                        &mut next_val,
+                        &mut any_changed,
+                    );
+                    pending_loads.clear();
+                }
+            }
+        }
+        flush_run(
+            &mut run,
+            &mut to_delete,
+            &mut insertions,
+            &mut next_val,
+            &mut any_changed,
+        );
+
+        if !to_delete.is_empty() {
+            let mut new_insts = Vec::with_capacity(bb.insts.len());
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                if !to_delete.contains(&idx) {
+                    new_insts.push(inst.clone());
+                }
+                if let Some(ins) = insertions.remove(&idx) {
+                    new_insts.extend(ins);
+                }
+            }
+            bb.insts = new_insts;
+        }
+    }
+
+    if any_changed {
+        func.next_val = next_val;
+        remove_dead_pure_insts(func);
+    }
+    any_changed
+}

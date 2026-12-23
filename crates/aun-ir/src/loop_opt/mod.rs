@@ -229,6 +229,9 @@ pub fn optimize_mir_loops_with_policy(
             reduce_loop_bitmask_shifts(func);
         }
         coalesce_zero_field_stores(func);
+        if policy.lower_memset_memcpy {
+            coalesce_field_copies(func, globals, pointer_bytes, size_mode);
+        }
         if policy.sink_cold_loads {
             sink_cold_guard_spills_with_context(func, structs, machines, globals);
             sink_cold_loads_with_context(func, structs, machines, globals);
