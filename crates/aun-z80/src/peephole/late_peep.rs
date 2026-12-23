@@ -879,6 +879,163 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         }
     }
 
+    // #882: Bit 0 variant without `push hl ... pop hl`: when `HL` already equals `(m_sym)` from
+    // a preceding `ld (m_sym), hl` or `ld hl, (m_sym)` in the same straight-line prefix:
+    //   ld a, (hl)
+    //   ld h, b/d ; ld l, c/e   (either order)
+    //   ld <r>, (hl)
+    //   <xor|or|and|add> <r>
+    //   ld hl, (m_sym)
+    //   ld (hl), a
+    // -> `ld a, (bc)/(de); <op> (hl); ld (hl), a` (46 T, 9 B -> 21 T, 3 B, -25 T, -6 B).
+    if !in_asm
+        && !in_volatile
+        && i + 6 < fn_e
+        && matches!(
+            lines[i].item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            })
+        )
+        && let LirItem::Inst(LirInst::Ld16Mem {
+            dst: Reg16::HL,
+            addr: m_sym,
+        }) = &lines[i + 5].item
+        && matches!(
+            lines[i + 6].item,
+            LirItem::Inst(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+    {
+        let ptr_pair = match (&lines[i + 1].item, &lines[i + 2].item) {
+            (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }),
+            )
+            | (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::B),
+                }),
+            ) => Some(Reg16::BC),
+            (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::D),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::E),
+                }),
+            )
+            | (
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::E),
+                }),
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Reg(Reg8::D),
+                }),
+            ) => Some(Reg16::DE),
+            _ => None,
+        };
+        if let Some(pair) = ptr_pair
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: tmp_r,
+                src: Op8::HlInd,
+            }) = lines[i + 3].item
+            && tmp_r != Reg8::A
+            && let LirItem::Inst(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(alu_r),
+            }) = lines[i + 4].item
+            && alu_r == tmp_r
+            && matches!(op, AluOp8::Xor | AluOp8::Or | AluOp8::And | AluOp8::Add)
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                i + 7,
+                RegSet::r8(tmp_r),
+                FlagSet::NONE,
+            )
+        {
+            // Confirm `HL` already equals `(m_sym)` from a recent `ld (m_sym), hl` or
+            // `ld hl, (m_sym)` with no intervening label, write to `HL`, or store to `m_sym`.
+            let mut hl_matches_m = false;
+            let mut back = i;
+            for _ in 0..10 {
+                if back == 0 {
+                    break;
+                }
+                back -= 1;
+                match &lines[back].item {
+                    LirItem::Blank | LirItem::Comment(_) => continue,
+                    LirItem::Label(_) => break,
+                    LirItem::Inst(
+                        LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL,
+                        }
+                        | LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr,
+                        },
+                    ) if addr == m_sym => {
+                        hl_matches_m = true;
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        if lines[back].inline_asm || lines[back].is_barrier() {
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.writes.intersects(RegSet::r16(Reg16::HL))
+                            || matches!(
+                                inst,
+                                LirInst::Call { .. }
+                                    | LirInst::Ret(_)
+                                    | LirInst::Jp { cond: None, .. }
+                                    | LirInst::Jr { cond: None, .. }
+                                    | LirInst::St16Mem { .. }
+                                    | LirInst::StMem8 { .. }
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if hl_matches_m {
+                out.push(LirLine::from(LirInst::LdAInd16(pair)));
+                out.push(LirLine::from(LirInst::Alu8 {
+                    op,
+                    src: Op8::HlInd,
+                }));
+                out.push(LirLine::from(LirInst::StHlInd8 {
+                    src: Op8::Reg(Reg8::A),
+                }));
+                return Some(i + 7);
+            }
+        }
+    }
+
     None
 }
 
@@ -927,6 +1084,339 @@ pub(super) fn run_late_peep_folds(lines: &[LirLine]) -> LineBuffer {
             }
             out.push(lines[i].clone());
             i += 1;
+        }
+    }
+    fold_unrolled_strided_hl_chain(&out)
+}
+
+/// #882: In an unrolled constant-stride chain (e.g. `#[unroll(100%)] sp_xor8_fast`) where
+/// `ld (m_g), hl` saves a base pointer and stages `s = 1..=N` each compute `HL = (m_g) + s*K`
+/// inside a conditional branch while never otherwise touching `HL` or `DE`, hoist `ld de, K`
+/// once before stage 0's branch and step `add hl, de` at each stage label, eliminating `m_g`
+/// and all `N - 1` RAM reloads of `g`.
+fn fold_unrolled_strided_hl_chain(lines: &[LirLine]) -> LineBuffer {
+    use super::index_copy::{collect_fn_spans, is_dead_at};
+    use super::{RuleKind, rule_view};
+    use crate::lir::{FlagSet, RegSet, SymExpr};
+    use std::collections::HashSet;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+
+    let is_private_aun_ram = |sym: &SymExpr| matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram");
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut del_idxs: HashSet<usize> = HashSet::new();
+        let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
+
+        let mut i = fn_s;
+        while i < fn_e {
+            let LirItem::Inst(LirInst::St16Mem {
+                addr: m_g,
+                src: Reg16::HL,
+            }) = &lines[i].item
+            else {
+                i += 1;
+                continue;
+            };
+            if !is_private_aun_ram(m_g) {
+                i += 1;
+                continue;
+            }
+            // Scan stage 0 from `i + 1` to the first label `l1_idx`, finding the first branch
+            // targeting `l1_lbl` and verifying no instruction writes `HL` or `m_g`, and finding
+            // the last read of `DE` before that branch so we can insert `ld de, K` right after it.
+            let mut l1_idx_opt = None;
+            let mut br0_idx_opt = None;
+            let mut last_de_read_before_br0 = i;
+            let mut stage0_ok = true;
+            let mut k = i + 1;
+            while k < fn_e {
+                match &lines[k].item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        k += 1;
+                    }
+                    LirItem::Label(_) => {
+                        l1_idx_opt = Some(k);
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        if lines[k].inline_asm || lines[k].is_barrier() {
+                            stage0_ok = false;
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown || eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                            stage0_ok = false;
+                            break;
+                        }
+                        if br0_idx_opt.is_none() {
+                            if let LirInst::Jr { cond: Some(_), .. }
+                            | LirInst::Jp { cond: Some(_), .. } = inst
+                            {
+                                br0_idx_opt = Some(k);
+                            } else if eff.reads.intersects(RegSet::r16(Reg16::DE)) {
+                                last_de_read_before_br0 = k;
+                            } else if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                                stage0_ok = false;
+                                break;
+                            }
+                        } else if eff.reads.intersects(RegSet::r16(Reg16::DE))
+                            || eff.writes.intersects(RegSet::r16(Reg16::DE))
+                            || eff.flow != ControlFlow::Next
+                        {
+                            stage0_ok = false;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    _ => {
+                        stage0_ok = false;
+                        break;
+                    }
+                }
+            }
+            let (Some(l1_idx), Some(br0_idx)) = (l1_idx_opt, br0_idx_opt) else {
+                i += 1;
+                continue;
+            };
+            if !stage0_ok {
+                i += 1;
+                continue;
+            }
+            let LirItem::Label(l1_lbl) = &lines[l1_idx].item else {
+                i += 1;
+                continue;
+            };
+            let br0_tgt = match &lines[br0_idx].item {
+                LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Jp { target, .. }) => {
+                    Some(target.as_str())
+                }
+                _ => None,
+            };
+            if br0_tgt != Some(l1_lbl.as_str()) {
+                i += 1;
+                continue;
+            }
+
+            // Now match consecutive stages `s = 1, 2, ...` starting at `l1_idx`.
+            let mut stride_k: Option<u16> = None;
+            let mut stage_labels: Vec<usize> = Vec::new();
+            let mut stage_dels: Vec<usize> = Vec::new();
+            let mut cur_lbl_idx = l1_idx;
+            let mut stage_num: u16 = 1;
+            let mut end_lbl_idx_opt = None;
+
+            loop {
+                // Find the next label after `cur_lbl_idx`.
+                let Some(next_lbl_idx) =
+                    ((cur_lbl_idx + 1)..fn_e).find(|&x| matches!(lines[x].item, LirItem::Label(_)))
+                else {
+                    break;
+                };
+                let LirItem::Label(next_lbl) = &lines[next_lbl_idx].item else {
+                    break;
+                };
+                // Scan `(cur_lbl_idx + 1)..next_lbl_idx`:
+                // - guard ending in `jr/jp cc, next_lbl` (not touching HL or DE)
+                // - `[ld hl, (m_g)]; ld de, s*K; add hl, de`
+                // - remaining body not writing HL or reading/writing DE or branching.
+                let mut cur_del: Vec<usize> = Vec::new();
+                let mut saw_br = false;
+                let mut saw_add = false;
+                let mut stage_ok = true;
+                let mut s_idx = cur_lbl_idx + 1;
+                while s_idx < next_lbl_idx {
+                    match &lines[s_idx].item {
+                        LirItem::Blank | LirItem::Comment(_) => {
+                            s_idx += 1;
+                        }
+                        LirItem::Inst(inst) => {
+                            if lines[s_idx].inline_asm || lines[s_idx].is_barrier() {
+                                stage_ok = false;
+                                break;
+                            }
+                            if !saw_br {
+                                match inst {
+                                    LirInst::Jr {
+                                        cond: Some(_),
+                                        target,
+                                    }
+                                    | LirInst::Jp {
+                                        cond: Some(_),
+                                        target,
+                                    } if target == next_lbl => {
+                                        saw_br = true;
+                                        s_idx += 1;
+                                        continue;
+                                    }
+                                    _ => {
+                                        let eff = inst.effects();
+                                        if eff.unknown
+                                            || eff.flow != ControlFlow::Next
+                                            || eff.reads.intersects(
+                                                RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE),
+                                            )
+                                            || eff.writes.intersects(
+                                                RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE),
+                                            )
+                                        {
+                                            stage_ok = false;
+                                            break;
+                                        }
+                                        s_idx += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !saw_add {
+                                // Optional `ld hl, (m_g)` (required for s >= 2).
+                                let mut p = s_idx;
+                                if let LirItem::Inst(LirInst::Ld16Mem {
+                                    dst: Reg16::HL,
+                                    addr,
+                                }) = &lines[p].item
+                                    && addr == m_g
+                                {
+                                    cur_del.push(p);
+                                    p += 1;
+                                    while p < next_lbl_idx
+                                        && matches!(
+                                            lines[p].item,
+                                            LirItem::Blank | LirItem::Comment(_)
+                                        )
+                                    {
+                                        p += 1;
+                                    }
+                                } else if stage_num >= 2 {
+                                    stage_ok = false;
+                                    break;
+                                }
+                                // Expect `ld de, s * K; add hl, de`.
+                                if p + 1 < next_lbl_idx
+                                    && let LirItem::Inst(LirInst::Ld16Imm {
+                                        dst: Reg16::DE,
+                                        val: SymExpr::Addr(off),
+                                    }) = lines[p].item
+                                    && matches!(
+                                        lines[p + 1].item,
+                                        LirItem::Inst(LirInst::Add16 {
+                                            dst: Reg16::HL,
+                                            src: Reg16::DE,
+                                        })
+                                    )
+                                {
+                                    let k_val = if let Some(sk) = stride_k {
+                                        sk
+                                    } else if off > 0 {
+                                        off
+                                    } else {
+                                        stage_ok = false;
+                                        break;
+                                    };
+                                    if off == k_val.wrapping_mul(stage_num) {
+                                        stride_k = Some(k_val);
+                                        cur_del.push(p);
+                                        cur_del.push(p + 1);
+                                        saw_add = true;
+                                        s_idx = p + 2;
+                                        continue;
+                                    }
+                                }
+                                stage_ok = false;
+                                break;
+                            }
+                            // After `add hl, de`: allow reading `(hl)` but no writes to HL/DE or reads of DE.
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.flow != ControlFlow::Next
+                                || eff.writes.intersects(RegSet::r16(Reg16::HL))
+                                || eff.reads.intersects(RegSet::r16(Reg16::DE))
+                                || eff.writes.intersects(RegSet::r16(Reg16::DE))
+                            {
+                                stage_ok = false;
+                                break;
+                            }
+                            s_idx += 1;
+                        }
+                        _ => {
+                            stage_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !stage_ok || !saw_br || !saw_add {
+                    break;
+                }
+                stage_labels.push(cur_lbl_idx);
+                stage_dels.extend(cur_del);
+                end_lbl_idx_opt = Some(next_lbl_idx);
+                cur_lbl_idx = next_lbl_idx;
+                stage_num += 1;
+            }
+
+            if stage_labels.len() >= 3
+                && let (Some(k_val), Some(end_lbl_idx)) = (stride_k, end_lbl_idx_opt)
+            {
+                let m_g_str = m_g.format_zilog();
+                let m_g_used_outside = (fn_s..fn_e).any(|x| {
+                    if x == i || stage_dels.contains(&x) {
+                        return false;
+                    }
+                    lines[x].contains(&m_g_str)
+                });
+                let hl_de_dead_after = is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    end_lbl_idx,
+                    RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE),
+                    FlagSet::NONE,
+                );
+                if !m_g_used_outside && hl_de_dead_after {
+                    del_idxs.insert(i);
+                    for d in stage_dels {
+                        del_idxs.insert(d);
+                    }
+                    insert_after
+                        .entry(last_de_read_before_br0)
+                        .or_default()
+                        .push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: SymExpr::Addr(k_val),
+                        }));
+                    for lbl_idx in stage_labels {
+                        insert_after.entry(lbl_idx).or_default().push(LirLine::from(
+                            LirInst::Add16 {
+                                dst: Reg16::HL,
+                                src: Reg16::DE,
+                            },
+                        ));
+                    }
+                    i = end_lbl_idx;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        for (idx, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
+            if !del_idxs.contains(&idx) {
+                out.push(line.clone());
+            }
+            if let Some(ins) = insert_after.get(&idx) {
+                for l in ins {
+                    out.push(l.clone());
+                }
+            }
         }
     }
     out

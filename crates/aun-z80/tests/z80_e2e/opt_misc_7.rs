@@ -1141,9 +1141,19 @@ fn issue878_unrolled_sp_xor8_uses_ld_a_bc_and_bit_k_r() {
         .next()
         .unwrap_or("");
     assert!(
-        (fn_asm.contains("ld a, (bc)\n    xor (hl)\n    ld (hl), a")
-            || fn_asm.contains("ld a, (de)\n    xor (hl)\n    ld (hl), a")),
-        "issue #878: sp_xor8_fast must fold (hl) ^ (bc)/(de) into `ld a, (bc)/(de); xor (hl); ld (hl), a`:\n{fn_asm}"
+        fn_asm
+            .matches("ld a, (bc)\n    xor (hl)\n    ld (hl), a")
+            .count()
+            == 8
+            || fn_asm
+                .matches("ld a, (de)\n    xor (hl)\n    ld (hl), a")
+                .count()
+                == 8,
+        "issue #878/#882: all 8 unrolled bits of sp_xor8_fast must fold into `ld a, (bc)/(de); xor (hl); ld (hl), a`:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("ld hl, (__aun_ram"),
+        "issue #882: unrolled sp_xor8_fast must step g in HL via hoisted `ld de, 0x0050; add hl, de` with zero RAM reloads of g:\n{fn_asm}"
     );
     assert!(
         !fn_asm.contains("push hl\n    ld a, (hl)\n    ld h, b"),
