@@ -1170,7 +1170,18 @@ gfx_blit_mask_alu_bb22:
     and 0x0F
     ld (__aun_ram + 45), a
     jp z, gfx_blit_mask_alu_bb7
-    ld d, 0x00
+    inc hl
+    ld (__aun_ram + 46), hl
+    ld a, e
+    rlca
+    rlca
+    rlca
+    rlca
+    and 0x0F
+    add a, 0x48
+    ld l, a
+    ld h, 0x00
+    ex de, hl
     ld hl, (__aun_ram + 43)
     add hl, de
     push hl
@@ -1203,7 +1214,11 @@ gfx_blit_mask_alu_bb7:
         let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
         assert!(
             !got.contains("push hl") && !got.contains("pop hl"),
-            "issue #869: unfused `call __aun_bank_exit_*; ret` must allow post-LDIR DE/HL reuse:\n{got}"
+            "issue #869: producer `ld (__aun_ram + 46), hl` before `ld hl, (__aun_ram + 46)` must not invalidate src_mem:\n{got}"
+        );
+        assert!(
+            got.contains("ld (__aun_ram + 43), de") && got.contains("ld b, h\n    ld c, l"),
+            "issue #869: must reuse post-ldir DE and HL directly:\n{got}"
         );
     }
 }

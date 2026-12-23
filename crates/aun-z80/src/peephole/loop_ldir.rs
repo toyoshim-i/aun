@@ -1232,6 +1232,8 @@ fn analyze_ldir_setup(
     let mut a_holds_cnt = false;
     let mut a_loaded_from_hl = false;
     let mut setup_first: Option<usize> = None;
+    let mut writes_since_ldir: Vec<usize> = Vec::new();
+    let mut has_indirect_write_since_ldir = false;
 
     let mut i = ldir_pos;
     while i > start {
@@ -1254,18 +1256,32 @@ fn analyze_ldir_setup(
                         addr,
                         src: Reg16::HL,
                     } if dst_via_ex_hl => {
-                        dst_mem = Some(addr.clone());
+                        let clobbered = has_indirect_write_since_ldir
+                            || writes_since_ldir
+                                .iter()
+                                .any(|&w| sym_overlaps_word(&lines[w], addr));
+                        if !clobbered {
+                            dst_mem = Some(addr.clone());
+                        }
                         break;
                     }
                     LirInst::Ld16Mem {
                         dst: Reg16::HL,
                         addr,
                     } if !hl_done || dst_via_ex_hl => {
+                        let clobbered = has_indirect_write_since_ldir
+                            || writes_since_ldir
+                                .iter()
+                                .any(|&w| sym_overlaps_word(&lines[w], addr));
                         if !hl_done {
-                            src_mem = Some(addr.clone());
+                            if !clobbered {
+                                src_mem = Some(addr.clone());
+                            }
                             hl_done = true;
                         } else {
-                            dst_mem = Some(addr.clone());
+                            if !clobbered {
+                                dst_mem = Some(addr.clone());
+                            }
                             dst_via_ex_hl = false;
                         }
                         setup_first = Some(i);
@@ -1279,7 +1295,13 @@ fn analyze_ldir_setup(
                         dst: Reg16::DE,
                         addr,
                     } if !de_done => {
-                        dst_mem = Some(addr.clone());
+                        let clobbered = has_indirect_write_since_ldir
+                            || writes_since_ldir
+                                .iter()
+                                .any(|&w| sym_overlaps_word(&lines[w], addr));
+                        if !clobbered {
+                            dst_mem = Some(addr.clone());
+                        }
                         de_done = true;
                         setup_first = Some(i);
                     }
@@ -1370,25 +1392,19 @@ fn analyze_ldir_setup(
                                 bc_done = true;
                             }
                         }
-                        let writes_mem = matches!(
-                            inst,
-                            LirInst::StMem8 { .. }
-                                | LirInst::St16Mem { .. }
-                                | LirInst::StHlInd8 { .. }
-                                | LirInst::LdInd8 { .. }
-                                | LirInst::StInd16A(_)
-                        );
-                        if let Some(s) = &src_mem
-                            && writes_mem
-                            && sym_overlaps_word(&lines[i], s)
-                        {
-                            src_mem = None;
-                        }
-                        if let Some(d) = &dst_mem
-                            && writes_mem
-                            && sym_overlaps_word(&lines[i], d)
-                        {
-                            dst_mem = None;
+                        // Record memory writes occurring *between* the load and `ldir` so we
+                        // reject aliases overwritten after the load without falsely invalidating
+                        // `src_mem`/`dst_mem` on stores that *produced* the loaded value (#869).
+                        match inst {
+                            LirInst::StMem8 { .. } | LirInst::St16Mem { .. } => {
+                                writes_since_ldir.push(i);
+                            }
+                            LirInst::StHlInd8 { .. }
+                            | LirInst::LdInd8 { .. }
+                            | LirInst::StInd16A(_) => {
+                                has_indirect_write_since_ldir = true;
+                            }
+                            _ => {}
                         }
                     }
                 }
