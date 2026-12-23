@@ -1627,3 +1627,126 @@ fn issue883_rz_balls_overlap_rect_lowers_to_djnz_and_drops_dead_ld_b_ix() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #883: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue885_hot_2d_ldir_and_bounded_run_use_ldi8_slide() {
+    let src = r#"
+        static mut SRC_BUF: [u8; 64] = [0u8; 64];
+        static mut DST_BUF: [u8; 64] = [0u8; 64];
+        static mut CMDS: [u8; 4] = [0u8; 4];
+
+        #[hot]
+        #[inline(never)]
+        pub fn copy_rect_2d(d_in: u16, s_in: u16, w: u8, h: u8, stride: u16) {
+            if w == 0u8 || h == 0u8 {
+                return;
+            }
+            let mut d = d_in;
+            let mut s = s_in;
+            let ss: u16 = w as u16;
+            unsafe {
+                for _row in 0u8..h {
+                    for x in 0u8..w {
+                        mem_write_u8(d +% (x as u16), mem_read_u8(s +% (x as u16)));
+                    }
+                    d = d +% stride;
+                    s = s +% ss;
+                }
+            }
+        }
+
+        #[hot]
+        #[inline(never)]
+        pub fn blit_runs(dst_in: &mut [u8; 64], src_in: &[u8; 64], cmds: &[u8; 4], n: u8) {
+            let mut d_off: u8 = 0u8;
+            let mut s_off: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < n {
+                let code: u8 = cmds[i];
+                i = i +% 1u8;
+                let cnt: u8 = code & 0x0Fu8;
+                if cnt != 0u8 {
+                    for k in 0u8..cnt {
+                        dst_in[d_off +% k] = src_in[s_off +% k];
+                    }
+                    d_off = d_off +% cnt;
+                    s_off = s_off +% cnt;
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..32u8 {
+                SRC_BUF[i] = i +% 1u8;
+                DST_BUF[i] = 0u8;
+            }
+            copy_rect_2d(addr_of(DST_BUF), addr_of(SRC_BUF), 5u8, 3u8, 8u16);
+            let ok1 = DST_BUF[0] == 1u8
+                && DST_BUF[4] == 5u8
+                && DST_BUF[5] == 0u8
+                && DST_BUF[8] == 6u8
+                && DST_BUF[12] == 10u8
+                && DST_BUF[16] == 11u8
+                && DST_BUF[20] == 15u8;
+
+            for i in 0u8..32u8 {
+                DST_BUF[i] = 0u8;
+            }
+            CMDS[0] = 0x13u8; // cnt = 3
+            CMDS[1] = 0x20u8; // cnt = 0 (skip)
+            CMDS[2] = 0x3Au8; // cnt = 10
+            blit_runs(&mut DST_BUF, &SRC_BUF, &CMDS, 3u8);
+            let ok2 = DST_BUF[0] == 1u8
+                && DST_BUF[2] == 3u8
+                && DST_BUF[3] == 4u8
+                && DST_BUF[12] == 13u8
+                && DST_BUF[13] == 0u8;
+
+            if ok1 && ok2 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #885");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #885");
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "issue #885: stack depth must remain statically proven with __aun_ldi8_:\n{:?}",
+        out.stack_analysis
+    );
+    let rect_asm = out
+        .asm_listing
+        .split("\ncopy_rect_2d:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        rect_asm.contains("__aun_ldi8_2d_")
+            && rect_asm.contains("jp (iy)")
+            && !rect_asm.contains("\tldir")
+            && !rect_asm.contains("    ldir"),
+        "issue #885: #[hot] copy_rect_2d must hoist IY and lower inner ldir to 8x ldi slide:\n{rect_asm}"
+    );
+    let blit_asm = out
+        .asm_listing
+        .split("\nblit_runs:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        blit_asm.contains("__aun_ldi8_")
+            && blit_asm.contains("jp (iy)")
+            && !blit_asm.contains("    ldir"),
+        "issue #885: #[hot] blit_runs outer-loop ldir must lower to 8x ldi slide:\n{blit_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1, "issue #885: Z80 VM execution must return 1");
+}

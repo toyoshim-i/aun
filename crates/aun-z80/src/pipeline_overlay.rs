@@ -1099,6 +1099,7 @@ fn synthesize_overlay_blob_stage1(
         env.fn_private_ranges,
         env.fn_sb_ranges,
     );
+    let ovl_opt_asm = peephole::expand_hot_ldir_to_ldi8(ovl_opt_asm, env.program, env.analysis);
     let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
     peephole::rewrite_external_jp_thunks(
         &mut ovl_lir_items,

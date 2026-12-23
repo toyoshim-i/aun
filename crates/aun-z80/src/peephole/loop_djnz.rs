@@ -1094,6 +1094,498 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
     out
 }
 
+/// #885: Lowers `ldir` inside `#[hot]` functions into `#873`'s computed-entry 8x `ldi` + `jp pe`
+/// Duff's device slide (16 T/byte instead of 21 T/byte), running *after* `keep_2d_ldir_ptrs_in_hl_de`
+/// and `reuse_post_ldir_ptrs` so `#859` 2D pointer promotion and `#869` post-LDIR `HL`/`DE` reuse
+/// remain intact:
+///
+/// 1. 2D `djnz` `LDIR` loops (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`):
+///    hoists `IY = __aun_ldi8_2d_<uid> + 2 * ((-C) & 7)` ONCE into the preheader before `hdr:`,
+///    replacing the inner `ldir` with `jp (iy); __aun_ldi8_2d_<uid>:; ldi x8; jp pe, ...`.
+/// 2. Standalone or outer-loop `ldir` (e.g. `gfx_blit_mask_alu_bb22` bounded `1..=15` runs):
+///    replaces `ldir` in-place with the computed-entry `jp (iy)` 8x `ldi` + `jp pe` slide when
+///    `IY`, `A`, and flags are dead after `ldir`.
+///
+/// Respects `target.reserved_regs` (`IY`) and preserves `IY` with `push iy / pop iy` whenever any
+/// transitive caller in `program` uses `IY` and the function itself does not already save `IY`.
+pub(crate) fn expand_hot_ldir_to_ldi8(
+    asm: crate::lir::LirEmission,
+    program: &aun_ir::IrProgram,
+    analysis: &crate::analysis::ProgramAnalysis,
+) -> crate::lir::LirEmission {
+    use crate::lir::{AluOp8, Cond, FlagSet, LirEmission, LirItem, LirRegion};
+
+    if program
+        .target
+        .as_ref()
+        .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")))
+    {
+        return asm;
+    }
+
+    let mut hot_fn_ids: HashMap<String, usize> = HashMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        if f.is_hot {
+            hot_fn_ids.insert(crate::analysis::z80_sym(&f.name), idx);
+        }
+    }
+    if hot_fn_ids.is_empty() {
+        return asm;
+    }
+
+    // Build reverse call graph to detect whether any transitive caller holds a live `IY`.
+    let n_fns = program.functions.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
+    let mut any_indirect_caller_uses_iy = false;
+    for (caller_idx, f) in program.functions.iter().enumerate() {
+        let caller_uses_iy = analysis
+            .fns
+            .get(caller_idx)
+            .is_some_and(crate::analysis::FnAnalysis::uses_iy);
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    aun_ir::IrInst::Call { func: callee, .. } => {
+                        if let Some(ci) = usize::try_from(*callee).ok().filter(|&c| c < n_fns) {
+                            callers[ci].push(caller_idx);
+                        }
+                    }
+                    aun_ir::IrInst::CallIndirect { .. } => {
+                        if caller_uses_iy {
+                            any_indirect_caller_uses_iy = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let ancestor_uses_iy = |target_idx: usize| -> bool {
+        if any_indirect_caller_uses_iy {
+            return true;
+        }
+        let mut visited = vec![false; n_fns];
+        let mut stack = vec![target_idx];
+        visited[target_idx] = true;
+        while let Some(cur) = stack.pop() {
+            for &c in &callers[cur] {
+                if !visited[c] {
+                    if analysis
+                        .fns
+                        .get(c)
+                        .is_some_and(crate::analysis::FnAnalysis::uses_iy)
+                    {
+                        return true;
+                    }
+                    visited[c] = true;
+                    stack.push(c);
+                }
+            }
+        }
+        false
+    };
+
+    let lines: Vec<LirLine> = asm.lines().to_vec();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let spans = collect_fn_spans(&lines, &kinds);
+
+    let is_ldir_line = |l: &LirLine| -> bool {
+        match &l.item {
+            LirItem::Inst(LirInst::Ldir) => true,
+            LirItem::Inst(LirInst::Raw(s)) => s.trim().eq_ignore_ascii_case("ldir"),
+            _ => false,
+        }
+    };
+
+    // Expand an `ldir` index to include a tightly wrapping `AsmBegin .. AsmEnd` pair if present.
+    let ldir_replace_span = |idx: usize, start: usize, end: usize| -> (usize, usize) {
+        let mut s = idx;
+        let mut e = idx + 1;
+        let mut p = idx;
+        let mut found_begin = None;
+        while p > start {
+            p -= 1;
+            match &lines[p].item {
+                LirItem::Blank | LirItem::Comment(_) => {}
+                LirItem::Region(LirRegion::AsmBegin) => {
+                    found_begin = Some(p);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let mut q = idx + 1;
+        let mut found_end = None;
+        while q < end {
+            match &lines[q].item {
+                LirItem::Blank | LirItem::Comment(_) => q += 1,
+                LirItem::Region(LirRegion::AsmEnd) => {
+                    found_end = Some(q + 1);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let (Some(bs), Some(be)) = (found_begin, found_end) {
+            s = bs;
+            e = be;
+        }
+        (s, e)
+    };
+
+    let emit_iy_setup = |em: &mut LirEmission, lbl: &str, preserve_af: bool| {
+        if preserve_af {
+            em.emit_instruction(LirInst::Push(Reg16::AF)).unwrap();
+        }
+        em.emit_instruction(LirInst::Push(Reg16::DE)).unwrap();
+        em.emit_instruction(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Reg(Reg8::C),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Neg).unwrap();
+        em.emit_instruction(LirInst::Alu8 {
+            op: AluOp8::And,
+            src: Op8::Imm(7),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Alu8 {
+            op: AluOp8::Add,
+            src: Op8::Reg(Reg8::A),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Ld8 {
+            dst: Reg8::E,
+            src: Op8::Reg(Reg8::A),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Ld8 {
+            dst: Reg8::D,
+            src: Op8::Imm(0),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Ld16Imm {
+            dst: Reg16::IY,
+            val: SymExpr::Sym(lbl.to_string()),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Add16 {
+            dst: Reg16::IY,
+            src: Reg16::DE,
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Pop(Reg16::DE)).unwrap();
+        if preserve_af {
+            em.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap();
+        }
+    };
+
+    let emit_ldi8_body = |em: &mut LirEmission, lbl: &str| {
+        em.emit_region(LirRegion::AsmBegin).unwrap();
+        em.emit_instruction(LirInst::JpInd(Reg16::IY)).unwrap();
+        em.emit_item(LirItem::Label(lbl.to_string())).unwrap();
+        for _ in 0..8 {
+            em.emit_instruction(LirInst::Raw("ldi".into())).unwrap();
+        }
+        em.emit_instruction(LirInst::Jp {
+            cond: Some(Cond::PE),
+            target: lbl.to_string(),
+        })
+        .unwrap();
+        em.emit_region(LirRegion::AsmEnd).unwrap();
+    };
+
+    let iy_mask = RegSet::r16(Reg16::IY);
+    let mut uid: usize = 0;
+    let mut all_edits: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
+    let mut any_changed = false;
+
+    for &(start, end) in &spans {
+        let LirItem::Label(ref fn_name) = lines[start].item else {
+            continue;
+        };
+        let Some(&fn_idx) = hot_fn_ids.get(fn_name) else {
+            continue;
+        };
+        let fn_saves_iy = analysis
+            .fns
+            .get(fn_idx)
+            .is_some_and(crate::analysis::FnAnalysis::uses_iy);
+        let save_iy = !fn_saves_iy && ancestor_uses_iy(fn_idx);
+        let fn_uses_iy_in_lir = lines[start..end].iter().any(|l| match &l.item {
+            LirItem::Inst(LirInst::Raw(s)) => s.to_ascii_lowercase().contains("iy"),
+            LirItem::Inst(inst) => {
+                let eff = inst.effects();
+                eff.reads.intersects(iy_mask) || eff.writes.intersects(iy_mask)
+            }
+            _ => false,
+        });
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut covered_ldirs: HashSet<usize> = HashSet::new();
+
+        // Pattern 1: 2D `djnz` `LDIR` loop (`hdr: push bc; ld b, 0x00; ldir; ...; pop bc; djnz hdr`).
+        for be in start..end {
+            let RuleKind::Inst {
+                inst: LirInst::Djnz(ref hdr_lbl),
+                ..
+            } = kinds[be]
+            else {
+                continue;
+            };
+            let Some(&hdr) = label_pos.get(hdr_lbl.as_str()) else {
+                continue;
+            };
+            if hdr < start || hdr >= be {
+                continue;
+            }
+            // Require single fallthrough entry into `hdr`: no other branch targets `hdr_lbl`,
+            // and the preceding real instruction is not an unconditional jump/return.
+            let mut other_target = false;
+            for (k, line) in lines.iter().enumerate().take(end).skip(start) {
+                if k == be {
+                    continue;
+                }
+                if let LirItem::Inst(inst) = &line.item
+                    && let ControlFlow::Branch { target, .. } = inst.effects().flow
+                    && target == hdr_lbl
+                {
+                    other_target = true;
+                    break;
+                }
+            }
+            if other_target {
+                continue;
+            }
+            let mut prev_real = None;
+            let mut p = hdr;
+            while p > start {
+                p -= 1;
+                if let LirItem::Inst(inst) = &lines[p].item {
+                    prev_real = Some(inst);
+                    break;
+                }
+            }
+            if prev_real.is_some_and(|inst| {
+                matches!(
+                    inst.effects().flow,
+                    ControlFlow::Branch {
+                        conditional: false,
+                        ..
+                    } | ControlFlow::Return { conditional: false }
+                        | ControlFlow::Indirect { .. }
+                )
+            }) {
+                continue;
+            }
+
+            // Locate the single `ldir` inside `(hdr + 1)..be`.
+            let mut ldir_indices = Vec::new();
+            for (k, line) in lines.iter().enumerate().take(be).skip(hdr + 1) {
+                if is_ldir_line(line) {
+                    ldir_indices.push(k);
+                }
+            }
+            if ldir_indices.len() != 1 {
+                continue;
+            }
+            let ldir_idx = ldir_indices[0];
+            let (ls, le) = ldir_replace_span(ldir_idx, hdr + 1, be);
+
+            // Check `(hdr + 1)..ls` only contains `push bc` (once) and `ld b, 0x00` (once).
+            let mut saw_push_bc = false;
+            let mut saw_ld_b_0 = false;
+            let mut prefix_ok = true;
+            for line in lines.iter().take(ls).skip(hdr + 1) {
+                match &line.item {
+                    LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {}
+                    LirItem::Inst(LirInst::Push(Reg16::BC)) if !saw_push_bc => {
+                        saw_push_bc = true;
+                    }
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(0),
+                    }) if !saw_ld_b_0 => {
+                        saw_ld_b_0 = true;
+                    }
+                    _ => {
+                        prefix_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !prefix_ok || !saw_push_bc || !saw_ld_b_0 {
+                continue;
+            }
+
+            // Check `le..be`: must have `pop bc` matching `push bc`, no `C` write after `pop bc`,
+            // no `IY` reads/writes, no calls/returns/indirect jumps/exx, and no branches leaving
+            // `hdr..=be`.
+            let mut saw_pop_bc = false;
+            let mut body_ok = true;
+            for line in lines.iter().take(be).skip(le) {
+                if line.inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &line.item {
+                    LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {}
+                    LirItem::Label(_) => {
+                        body_ok = false;
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        if matches!(
+                            inst,
+                            LirInst::Call { .. }
+                                | LirInst::Ret(_)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                                | LirInst::JpInd(_)
+                                | LirInst::Exx
+                        ) {
+                            body_ok = false;
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if let ControlFlow::Branch { target, .. } = eff.flow
+                            && label_pos.get(target).is_none_or(|&t| t < hdr || t > be)
+                        {
+                            body_ok = false;
+                            break;
+                        }
+                        if eff.reads.intersects(iy_mask) || eff.writes.intersects(iy_mask) {
+                            body_ok = false;
+                            break;
+                        }
+                        if matches!(inst, LirInst::Pop(Reg16::BC)) && !saw_pop_bc {
+                            saw_pop_bc = true;
+                            continue;
+                        }
+                        if saw_pop_bc && eff.writes.intersects(RegSet::r8(Reg8::C)) {
+                            body_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        body_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !body_ok || !saw_pop_bc {
+                continue;
+            }
+
+            if fn_uses_iy_in_lir
+                && !super::index_copy::is_dead_at(
+                    &lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be + 1,
+                    iy_mask,
+                    FlagSet::NONE,
+                )
+            {
+                continue;
+            }
+
+            let af_dead = super::index_copy::is_dead_at(
+                &lines,
+                &kinds,
+                end,
+                &label_pos,
+                hdr + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::ALL,
+            );
+            let lbl = format!("__aun_ldi8_2d_{fn_idx}_{uid}");
+            uid += 1;
+
+            let mut pre_em = LirEmission::new();
+            if save_iy {
+                pre_em.emit_instruction(LirInst::Push(Reg16::IY)).unwrap();
+            }
+            emit_iy_setup(&mut pre_em, &lbl, !af_dead);
+            all_edits.push((hdr, hdr, pre_em.into_lines()));
+
+            let mut body_em = LirEmission::new();
+            emit_ldi8_body(&mut body_em, &lbl);
+            all_edits.push((ls, le, body_em.into_lines()));
+
+            if save_iy {
+                let mut post_em = LirEmission::new();
+                post_em.emit_instruction(LirInst::Pop(Reg16::IY)).unwrap();
+                all_edits.push((be + 1, be + 1, post_em.into_lines()));
+            }
+
+            covered_ldirs.insert(ldir_idx);
+            any_changed = true;
+        }
+
+        // Pattern 2: Standalone / outer-loop `ldir` in `#[hot]` functions (e.g. `gfx_blit_mask_alu`).
+        for idx in start..end {
+            if covered_ldirs.contains(&idx) || !is_ldir_line(&lines[idx]) {
+                continue;
+            }
+            let (ls, le) = ldir_replace_span(idx, start, end);
+            let check_regs = if fn_uses_iy_in_lir {
+                iy_mask | RegSet::r8(Reg8::A)
+            } else {
+                RegSet::r8(Reg8::A)
+            };
+            if !super::index_copy::is_dead_at(
+                &lines,
+                &kinds,
+                end,
+                &label_pos,
+                le,
+                check_regs,
+                FlagSet::ALL,
+            ) {
+                continue;
+            }
+            let lbl = format!("__aun_ldi8_hot_{fn_idx}_{uid}");
+            uid += 1;
+
+            let mut em = LirEmission::new();
+            if save_iy {
+                em.emit_instruction(LirInst::Push(Reg16::IY)).unwrap();
+            }
+            emit_iy_setup(&mut em, &lbl, false);
+            emit_ldi8_body(&mut em, &lbl);
+            if save_iy {
+                em.emit_instruction(LirInst::Pop(Reg16::IY)).unwrap();
+            }
+            all_edits.push((ls, le, em.into_lines()));
+            any_changed = true;
+        }
+    }
+
+    if !any_changed {
+        return asm;
+    }
+
+    all_edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut new_lines = Vec::with_capacity(lines.len() + 32);
+    let mut cursor = 0usize;
+    for (s, e, repl) in all_edits {
+        new_lines.extend_from_slice(&lines[cursor..s]);
+        new_lines.extend(repl);
+        cursor = e;
+    }
+    new_lines.extend_from_slice(&lines[cursor..]);
+    LirEmission::from_lines(new_lines)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::lir::{LirLine, format_zilog_lir};

@@ -33,6 +33,7 @@ mod loop_bresenham;
 mod loop_bresenham_ix;
 mod loop_cursor_cold;
 mod loop_djnz;
+pub(crate) use loop_djnz::expand_hot_ldir_to_ldi8;
 mod loop_hl;
 mod loop_ldir;
 mod loop_shift_ptr;
