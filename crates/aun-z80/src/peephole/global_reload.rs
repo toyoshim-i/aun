@@ -1,4 +1,5 @@
-//! Rematerialization of private u8 indexed/static RAM spills (#611).
+//! Eliminates redundant reloads of unmodified static/spilled bytes (#603/#898) and
+//! rematerializes private u8 indexed/static RAM spills (#611).
 
 use std::collections::{HashMap, HashSet};
 
@@ -49,6 +50,408 @@ fn next_code_in_block(kinds: &[RuleKind], from: usize, end: usize) -> Option<usi
         }
     }
     None
+}
+
+fn prev_is_uncond_transfer(kinds: &[RuleKind], start: usize, pos: usize) -> bool {
+    let mut i = pos;
+    while i > start {
+        i -= 1;
+        match &kinds[i] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Inst { mnemonic, ops, .. } => {
+                return (matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1)
+                    || (matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
+                        && ops.is_empty());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolvedByteAddr {
+    Fixed(u16),
+    Uchiguri(u16),
+}
+
+fn resolve_sym_addr(sym: &SymExpr, uchiguri_base: Option<u16>) -> Option<ResolvedByteAddr> {
+    match sym {
+        SymExpr::Addr(v) => Some(ResolvedByteAddr::Fixed(*v)),
+        SymExpr::Sym(s) if s == "__aun_ram" => Some(match uchiguri_base {
+            Some(base) => ResolvedByteAddr::Fixed(base),
+            None => ResolvedByteAddr::Uchiguri(0),
+        }),
+        SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => Some(match uchiguri_base {
+            Some(base) => ResolvedByteAddr::Fixed(base.wrapping_add(*off as u16)),
+            None => ResolvedByteAddr::Uchiguri(*off as u16),
+        }),
+        _ => None,
+    }
+}
+
+fn write_may_alias_byte(
+    write_sym: &SymExpr,
+    write_sz: MemorySize,
+    load_sym: &SymExpr,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    let width = match write_sz {
+        MemorySize::Bytes(w) => u32::from(w.max(1)),
+        _ => return true,
+    };
+    let (Some(wa), Some(la)) = (
+        resolve_sym_addr(write_sym, uchiguri_base),
+        resolve_sym_addr(load_sym, uchiguri_base),
+    ) else {
+        return true;
+    };
+    match (wa, la) {
+        (ResolvedByteAddr::Fixed(w), ResolvedByteAddr::Fixed(l))
+        | (ResolvedByteAddr::Uchiguri(w), ResolvedByteAddr::Uchiguri(l)) => {
+            let w0 = u32::from(w);
+            let l0 = u32::from(l);
+            l0 >= w0 && l0 < w0 + width
+        }
+        _ => true,
+    }
+}
+
+/// Caches duplicate non-volatile `ld a, (ADDR)` reloads (including Z80 `__aun_ram + k` spill
+/// slots and fixed globals) in a free GP register across a dominated forward-only window (#603/#898).
+pub(super) fn cache_duplicate_ld_a_mem(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 8);
+    let mut changed = false;
+
+    for (start, end) in fn_spans {
+        let fn_name = match &kinds[start] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        let forbid_bc = no_bc_fns.contains(fn_name);
+        let protected = compute_protected_mask(lines, start, end);
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (i, kind) in kinds[start..end].iter().enumerate() {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), start + i);
+            }
+        }
+        let mut incoming_edges: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
+                && matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
+                && let Some(tgt) = ops.last()
+                && let Some(&tp) = label_pos.get(tgt.trim())
+            {
+                incoming_edges.entry(tp).or_default().push(i);
+            }
+        }
+
+        let mut insert_after: HashMap<usize, LirLine> = HashMap::new();
+        let mut replace: HashMap<usize, LirLine> = HashMap::new();
+        let mut delete: HashSet<usize> = HashSet::new();
+        let mut min_next_idx = start;
+
+        for i in start..end {
+            if i < min_next_idx || protected[i - start] {
+                continue;
+            }
+            let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: ref load_addr,
+            }) = lines[i].item
+            else {
+                continue;
+            };
+
+            let mut touched_regs = RegSet::NONE;
+            let mut side_exit_targets: Vec<usize> = Vec::new();
+            let mut side_exit_rets: Vec<usize> = Vec::new();
+            let mut side_exit_ext_jps: Vec<usize> = Vec::new();
+            let mut steps = 0usize;
+            let mut matched_end: Option<usize> = None;
+
+            for j in (i + 1)..end {
+                if protected[j - start] {
+                    break;
+                }
+                match &kinds[j] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Directive => break,
+                    RuleKind::Label(_) => {
+                        let preds = incoming_edges.get(&j).map(Vec::as_slice).unwrap_or(&[]);
+                        if (preds.is_empty() && prev_is_uncond_transfer(&kinds, start, j))
+                            || preds.iter().any(|&src| src <= i || src >= j)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    RuleKind::Inst {
+                        mnemonic,
+                        ops,
+                        inst,
+                    } => {
+                        if matches!(inst, LirInst::Raw(_))
+                            || matches!(
+                                mnemonic.as_str(),
+                                "call" | "rst" | "reti" | "retn" | "exx" | "halt"
+                            )
+                        {
+                            break;
+                        }
+
+                        if let LirInst::LdMem8 {
+                            dst: Reg8::A,
+                            addr: addr2,
+                        } = inst
+                            && addr2 == load_addr
+                        {
+                            let reg_safe_across_window = |r: Reg8| -> bool {
+                                if forbid_bc && matches!(r, Reg8::B | Reg8::C) {
+                                    return false;
+                                }
+                                if touched_regs.intersects(RegSet::r8(r)) {
+                                    return false;
+                                }
+                                for &ret_idx in &side_exit_rets {
+                                    if lines[ret_idx]
+                                        .annotations
+                                        .live
+                                        .as_ref()
+                                        .is_none_or(|regs| regs.contains(&r))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                for &jp_idx in &side_exit_ext_jps {
+                                    if lines[jp_idx]
+                                        .annotations
+                                        .uses
+                                        .as_ref()
+                                        .is_none_or(|regs| regs.contains(&r))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                for &tgt_idx in &side_exit_targets {
+                                    if tgt_idx > i && tgt_idx <= j {
+                                        continue;
+                                    }
+                                    if !is_dead_at(
+                                        lines,
+                                        &kinds,
+                                        end,
+                                        &label_pos,
+                                        tgt_idx,
+                                        RegSet::r8(r),
+                                        FlagSet::NONE,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                                true
+                            };
+
+                            if let Some(j_next) = next_code_in_block(&kinds, j + 1, end)
+                                && !protected[j_next - start]
+                                && let LirItem::Inst(LirInst::Ld8 {
+                                    dst: r_dst,
+                                    src: Op8::Reg(Reg8::A),
+                                }) = &lines[j_next].item
+                                && *r_dst != Reg8::A
+                                && reg_safe_across_window(*r_dst)
+                            {
+                                let a_dead_after = is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    end,
+                                    &label_pos,
+                                    j_next + 1,
+                                    RegSet::r8(Reg8::A),
+                                    FlagSet::NONE,
+                                );
+                                insert_after.insert(
+                                    i,
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: *r_dst,
+                                        src: Op8::Reg(Reg8::A),
+                                    }),
+                                );
+                                if a_dead_after {
+                                    delete.insert(j);
+                                    delete.insert(j_next);
+                                } else {
+                                    replace.insert(
+                                        j,
+                                        LirLine::from(LirInst::Ld8 {
+                                            dst: Reg8::A,
+                                            src: Op8::Reg(*r_dst),
+                                        }),
+                                    );
+                                    delete.insert(j_next);
+                                }
+                                matched_end = Some(j_next);
+                                changed = true;
+                                break;
+                            }
+
+                            let mut chosen: Option<Reg8> = None;
+                            for r in [Reg8::E, Reg8::D, Reg8::C, Reg8::B, Reg8::L, Reg8::H] {
+                                if reg_safe_across_window(r)
+                                    && is_dead_at(
+                                        lines,
+                                        &kinds,
+                                        end,
+                                        &label_pos,
+                                        j + 1,
+                                        RegSet::r8(r),
+                                        FlagSet::NONE,
+                                    )
+                                {
+                                    chosen = Some(r);
+                                    break;
+                                }
+                            }
+                            if let Some(r) = chosen {
+                                insert_after.insert(
+                                    i,
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: r,
+                                        src: Op8::Reg(Reg8::A),
+                                    }),
+                                );
+                                replace.insert(
+                                    j,
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::Reg(r),
+                                    }),
+                                );
+                                matched_end = Some(j);
+                                changed = true;
+                                break;
+                            }
+                        }
+
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.io
+                            || eff.changes_interrupts
+                            || matches!(
+                                eff.flow,
+                                ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                            )
+                        {
+                            break;
+                        }
+                        let mut aliases_write = false;
+                        for ma in eff.memory.into_iter().flatten() {
+                            if matches!(ma.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
+                                match ma.address {
+                                    MemoryAddress::Fixed(wsym) => {
+                                        if write_may_alias_byte(
+                                            wsym,
+                                            ma.size,
+                                            load_addr,
+                                            uchiguri_base,
+                                        ) {
+                                            aliases_write = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        aliases_write = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if aliases_write {
+                            break;
+                        }
+
+                        if mnemonic == "ret" {
+                            if ops.is_empty() {
+                                break;
+                            }
+                            side_exit_rets.push(j);
+                        } else if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
+                            let is_uncond =
+                                matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
+                            if let Some(tgt) = ops.last() {
+                                if let Some(&tp) = label_pos.get(tgt.trim()) {
+                                    if tp <= i {
+                                        break;
+                                    }
+                                    side_exit_targets.push(tp);
+                                    if is_uncond {
+                                        let mut nxt = j + 1;
+                                        while nxt < end
+                                            && matches!(kinds[nxt], RuleKind::EmptyOrComment)
+                                        {
+                                            nxt += 1;
+                                        }
+                                        if nxt >= end || !matches!(kinds[nxt], RuleKind::Label(_)) {
+                                            break;
+                                        }
+                                    }
+                                } else if is_uncond && mnemonic == "jp" {
+                                    side_exit_ext_jps.push(j);
+                                    let mut nxt = j + 1;
+                                    while nxt < end
+                                        && matches!(kinds[nxt], RuleKind::EmptyOrComment)
+                                    {
+                                        nxt += 1;
+                                    }
+                                    if nxt >= end || !matches!(kinds[nxt], RuleKind::Label(_)) {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+
+                        touched_regs |= eff.reads | eff.writes;
+                        steps += 1;
+                        if steps > 24 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(end_j) = matched_end {
+                min_next_idx = end_j + 1;
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if delete.contains(&i) {
+                continue;
+            }
+            if let Some(rep) = replace.get(&i) {
+                out.push(rep.clone());
+            } else {
+                out.push(line.clone());
+            }
+            if let Some(ins) = insert_after.get(&i) {
+                out.push(ins.clone());
+            }
+        }
+    }
+
+    (out, changed)
 }
 
 #[derive(Clone, Debug)]

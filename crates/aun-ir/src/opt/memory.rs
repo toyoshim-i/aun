@@ -757,9 +757,21 @@ fn hoist_branch_arm_global_loads(func: &mut IrFunction, layout: DataLayout) -> H
         ty,
     } in work
     {
+        // Insert before the pure condition-producing instruction (e.g. `Cmp`) immediately
+        // feeding `Terminator::Branch { cond }` so backends like Z80 keep `Cmp + Branch`
+        // adjacent for flag fusion (#898).
+        let mut ins_pos = func.blocks[bi].insts.len();
+        if let Terminator::Branch { cond, .. } = func.blocks[bi].term
+            && let Some(last) = func.blocks[bi].insts.last()
+            && last.dst() == Some(cond)
+            && matches!(last, IrInst::BinOp { .. } | IrInst::UnOp { .. })
+        {
+            ins_pos -= 1;
+        }
+        let mut hoisted_insts = Vec::with_capacity(3);
         let addr_v = next_val;
         next_val += 1;
-        func.blocks[bi].insts.push(IrInst::AddrGlobal {
+        hoisted_insts.push(IrInst::AddrGlobal {
             dst: addr_v,
             global: g,
         });
@@ -768,7 +780,7 @@ fn hoist_branch_arm_global_loads(func: &mut IrFunction, layout: DataLayout) -> H
         } else {
             let f_v = next_val;
             next_val += 1;
-            func.blocks[bi].insts.push(IrInst::FieldAddr {
+            hoisted_insts.push(IrInst::FieldAddr {
                 dst: f_v,
                 base: addr_v,
                 byte_offset: off,
@@ -777,12 +789,15 @@ fn hoist_branch_arm_global_loads(func: &mut IrFunction, layout: DataLayout) -> H
         };
         let hoisted_v = next_val;
         next_val += 1;
-        func.blocks[bi].insts.push(IrInst::LoadPtr {
+        hoisted_insts.push(IrInst::LoadPtr {
             dst: hoisted_v,
             addr: load_addr,
             ty,
             volatile: false,
         });
+        func.blocks[bi]
+            .insts
+            .splice(ins_pos..ins_pos, hoisted_insts);
         drop_at.entry(ti).or_default().insert(t_idx);
         drop_at.entry(ei).or_default().insert(e_idx);
         remap.insert(t_dst, hoisted_v);

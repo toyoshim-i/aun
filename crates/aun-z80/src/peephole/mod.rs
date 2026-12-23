@@ -775,7 +775,8 @@ fn optimize_chunk_intra(
         } else {
             next4e
         };
-        let (next4g, changed4g) = shrink_wrap::shrink_wrap_cold_push_pop_ix(&next4e);
+        let (next4f, changed4f) = global_reload::cache_duplicate_ld_a_mem(&next4e, no_bc_fns);
+        let (next4g, changed4g) = shrink_wrap::shrink_wrap_cold_push_pop_ix(&next4f);
         let (next4h, changed4h) = hal_cleanups_ext::sink_sat16_store_above_zero_join(&next4g);
         let (next5, changed5) = optimize_cfg(&next4h);
         lines = next5;
@@ -804,6 +805,7 @@ fn optimize_chunk_intra(
             && !changed4d
             && !changed4d2
             && !changed4e
+            && !changed4f
             && !changed4g
             && !changed4h
             && !changed5
@@ -829,6 +831,7 @@ fn optimize_chunk_intra(
     }
     lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
+    let (lines, _) = opt_wave_ext::coalesce_adjacent_static_copies(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);

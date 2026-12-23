@@ -238,6 +238,7 @@ fn recognize_strided_ldi(
 
     let mut def_map: HashMap<ValueId, (usize, &IrInst)> = HashMap::with_capacity(bb.insts.len());
     let mut pairs: Vec<(usize, ValueId, usize, ValueId)> = Vec::new();
+    let mut mem_copy: Option<(usize, ValueId, ValueId, u16)> = None;
     let mut pending_load: Option<(usize, ValueId, ValueId)> = None;
     let mut store_locals: Vec<(usize, SlotId, ValueId)> = Vec::new();
     let mut last_mem_idx: usize = 0;
@@ -260,7 +261,7 @@ fn recognize_strided_ldi(
                 ty: IrType::Int(IntType::U8),
                 ..
             } => {
-                if pending_load.is_some() {
+                if pending_load.is_some() || mem_copy.is_some() {
                     // Interleaved loads cannot be lowered to sequential `ldi` without changing
                     // memory-access order / aliasing semantics.
                     return None;
@@ -280,40 +281,68 @@ fn recognize_strided_ldi(
                 pairs.push((ld_idx, s_addr, idx, addr));
                 last_mem_idx = idx;
             }
+            IrInst::MemCopy {
+                dst_addr,
+                src_addr,
+                len,
+            } if (2..=8).contains(&len) => {
+                if pending_load.is_some() || !pairs.is_empty() || mem_copy.is_some() {
+                    return None;
+                }
+                mem_copy = Some((idx, src_addr, dst_addr, len));
+                last_mem_idx = idx;
+            }
             IrInst::StoreLocal { slot, val, .. } => {
                 store_locals.push((idx, slot, val));
             }
             _ => return None,
         }
     }
-    if pending_load.is_some() || pairs.len() < 2 || pairs.len() > 8 || store_locals.len() != 3 {
+    if pending_load.is_some() || store_locals.len() != 3 {
         return None;
     }
 
-    let width = pairs.len() as u16;
-    let (src_base, src_slot, s0_off) =
-        parse_addr_expr(pairs[0].1, &def_map, &all_defs, pairs[0].0, 0)?;
-    let (dst_base, dst_slot, d0_off) =
-        parse_addr_expr(pairs[0].3, &def_map, &all_defs, pairs[0].2, 0)?;
-    if s0_off != 0 || d0_off != 0 || src_slot == dst_slot {
-        return None;
-    }
-    if escaped[src_slot as usize] || escaped[dst_slot as usize] {
-        return None;
-    }
-    for (k, &(ld_idx, s_addr, st_idx, d_addr)) in pairs.iter().enumerate().skip(1) {
-        let (sb, ss, so) = parse_addr_expr(s_addr, &def_map, &all_defs, ld_idx, 0)?;
-        let (db, ds, doff) = parse_addr_expr(d_addr, &def_map, &all_defs, st_idx, 0)?;
-        if sb != src_base
-            || ss != src_slot
-            || so != k as u16
-            || db != dst_base
-            || ds != dst_slot
-            || doff != k as u16
-        {
-            return None;
-        }
-    }
+    let (width, src_base, src_slot, dst_base, dst_slot) =
+        if let Some((mc_idx, s_addr, d_addr, len)) = mem_copy {
+            let (sb, ss, s0_off) = parse_addr_expr(s_addr, &def_map, &all_defs, mc_idx, 0)?;
+            let (db, ds, d0_off) = parse_addr_expr(d_addr, &def_map, &all_defs, mc_idx, 0)?;
+            if s0_off != 0 || d0_off != 0 || ss == ds {
+                return None;
+            }
+            if escaped[ss as usize] || escaped[ds as usize] {
+                return None;
+            }
+            (len, sb, ss, db, ds)
+        } else {
+            if pairs.len() < 2 || pairs.len() > 8 {
+                return None;
+            }
+            let width = pairs.len() as u16;
+            let (src_base, src_slot, s0_off) =
+                parse_addr_expr(pairs[0].1, &def_map, &all_defs, pairs[0].0, 0)?;
+            let (dst_base, dst_slot, d0_off) =
+                parse_addr_expr(pairs[0].3, &def_map, &all_defs, pairs[0].2, 0)?;
+            if s0_off != 0 || d0_off != 0 || src_slot == dst_slot {
+                return None;
+            }
+            if escaped[src_slot as usize] || escaped[dst_slot as usize] {
+                return None;
+            }
+            for (k, &(ld_idx, s_addr, st_idx, d_addr)) in pairs.iter().enumerate().skip(1) {
+                let (sb, ss, so) = parse_addr_expr(s_addr, &def_map, &all_defs, ld_idx, 0)?;
+                let (db, ds, doff) = parse_addr_expr(d_addr, &def_map, &all_defs, st_idx, 0)?;
+                if sb != src_base
+                    || ss != src_slot
+                    || so != k as u16
+                    || db != dst_base
+                    || ds != dst_slot
+                    || doff != k as u16
+                {
+                    return None;
+                }
+            }
+            (width, src_base, src_slot, dst_base, dst_slot)
+        };
 
     // Parse constant stride updates for `src_slot` and `dst_slot` (both must occur after all
     // memory accesses in the loop body) and identify the third `StoreLocal` as the row counter.

@@ -239,7 +239,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                         IrInst::LoadPtr {
                             ty: IrType::Int(IntType::U8),
                             ..
-                        }
+                        } | IrInst::MemCopy { len: 2..=8, .. }
                     )
                 })
         }) {
