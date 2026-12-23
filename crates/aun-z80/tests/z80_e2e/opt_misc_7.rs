@@ -2136,3 +2136,64 @@ fn issue889_2byte_strided_volatile_ix_demotes_to_hl() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #889: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue892_strided_ldi_recognizes_u8_indexed_static_array_src() {
+    let src = r#"
+        static mut S_FDD_SEC_BUF: [u8; 64] = [0u8; 64];
+        static mut GVRAM_ALU: [u8; 512] = [0u8; 512];
+
+        #[inline(never)]
+        pub fn draw_bit_orb(gv_in: u16, src_in: u8, rows: u8) {
+            if rows == 0u8 {
+                return;
+            }
+            let mut gv = gv_in;
+            let mut src_i = src_in;
+            for _r in 0u8..rows {
+                GVRAM_ALU[gv] = S_FDD_SEC_BUF[src_i];
+                GVRAM_ALU[gv +% 1u16] = S_FDD_SEC_BUF[src_i +% 1u8];
+                GVRAM_ALU[gv +% 2u16] = S_FDD_SEC_BUF[src_i +% 2u8];
+                src_i = src_i +% 3u8;
+                gv = gv +% 80u16;
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..16u8 {
+                S_FDD_SEC_BUF[i] = i +% 1u8;
+            }
+            draw_bit_orb(10u16, 3u8, 3u8);
+            let ok = GVRAM_ALU[10] == 4u8
+                && GVRAM_ALU[11] == 5u8
+                && GVRAM_ALU[12] == 6u8
+                && GVRAM_ALU[90] == 7u8
+                && GVRAM_ALU[92] == 9u8
+                && GVRAM_ALU[170] == 10u8
+                && GVRAM_ALU[172] == 12u8;
+            if ok { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #892");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #892");
+    let fn_asm = out
+        .asm_listing
+        .split("\ndraw_bit_orb:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        fn_asm.contains("__aun_sldi_") && fn_asm.contains("ldi\n    ldi\n    ldi"),
+        "issue #892: draw_bit_orb must lower GVRAM_ALU[gv+0..3] = S_FDD_SEC_BUF[src_u8+0..3] to strided LDI:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #892: Z80 VM execution must return 1");
+}

@@ -147,7 +147,10 @@ fn parse_addr_expr(
         IrInst::BinOp {
             op: IrBinOp::Add,
             mode: ArithMode::Wrapping | ArithMode::Checked,
-            ty: IrType::Int(IntType::U16) | IrType::Ref { .. } | IrType::VolatileRef { .. },
+            ty:
+                IrType::Int(IntType::U8 | IntType::U16)
+                | IrType::Ref { .. }
+                | IrType::VolatileRef { .. },
             lhs,
             rhs,
             ..
