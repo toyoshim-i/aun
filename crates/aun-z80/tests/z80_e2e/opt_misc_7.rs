@@ -1312,3 +1312,38 @@ fn issue875_cold_arm_clobbers_hl_and_conditional_early_exit() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #875 cold: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue880_ldi8_jp_iy_exempt_in_stack_depth_analysis() {
+    let src = r#"
+        static mut SRC: [u8; 64] = [0u8; 64];
+        static mut DST: [u8; 64] = [0u8; 64];
+
+        #[inline(never)]
+        #[hot]
+        fn copy_bytes_hot(n: u8) {
+            for i in 0u8..n {
+                DST[i as u16] = SRC[i as u16];
+            }
+        }
+
+        pub fn main() -> u8 {
+            SRC[0] = 0x42u8;
+            copy_bytes_hot(19u8);
+            if DST[0] == 0x42u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #880");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #880");
+    assert!(
+        out.asm_listing.contains("jp (iy)") && out.asm_listing.contains("__aun_ldi8_"),
+        "issue #880: copy_bytes_hot must emit __aun_ldi8_* jp (iy) slide:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "issue #880: __aun_ldi8_* jp (iy) must not break static stack-bound verification: {:?}",
+        out.stack_analysis
+    );
+}

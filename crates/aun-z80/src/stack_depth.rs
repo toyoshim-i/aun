@@ -1173,7 +1173,7 @@ impl<'a> StackDepths<'a> {
                     }
                     ControlFlow::Indirect { .. }
                         if matches!(inst, LirInst::JpInd(Reg16::IY))
-                            && matches!(items.get(i + 1), Some(LirItem::Label(l)) if l.starts_with("__aun_ldi_run_")) =>
+                            && matches!(items.get(i + 1), Some(LirItem::Label(l)) if l.starts_with("__aun_ldi_run_") || l.starts_with("__aun_ldi8_")) =>
                         {}
                     ControlFlow::Indirect { .. } => {
                         if d_rel != 0 {

@@ -370,7 +370,8 @@ fn inst_de_clobber_mask(
 /// have unbalanced/branched `push`/`pop`.
 pub(crate) fn inline_asm_can_caller_save(template: &str) -> bool {
     // Compiler-synthesized computed-entry `ldi` run (`jp (iy)` into internal `__aun_ldi_run_*`
-    // followed purely by `ldi` instructions) is stack-balanced and non-escaping (#743, #771).
+    // or `__aun_ldi8_*` followed purely by `ldi` / `jp pe`) is stack-balanced and non-escaping
+    // (#743, #771, #873, #880).
     if template.contains("__aun_ldi_run_")
         && template.lines().all(|l| {
             let s = l.trim();
@@ -378,6 +379,28 @@ pub(crate) fn inline_asm_can_caller_save(template: &str) -> bool {
                 || s == "jp (iy)"
                 || s == "ldi"
                 || (s.starts_with("__aun_ldi_run_") && s.ends_with(':'))
+        })
+    {
+        return true;
+    }
+    if template.contains("__aun_ldi8_")
+        && template.lines().all(|l| {
+            let s = l.trim();
+            s.is_empty()
+                || s == "ldi"
+                || s == "jp (iy)"
+                || s == "push de"
+                || s == "pop de"
+                || s == "ld a, c"
+                || s == "neg"
+                || s == "and 7"
+                || s == "add a, a"
+                || s == "ld e, a"
+                || s == "ld d, 0"
+                || s == "add iy, de"
+                || s.starts_with("ld iy, __aun_ldi8_")
+                || s.starts_with("jp pe, __aun_ldi8_")
+                || (s.starts_with("__aun_ldi8_") && s.ends_with(':'))
         })
     {
         return true;

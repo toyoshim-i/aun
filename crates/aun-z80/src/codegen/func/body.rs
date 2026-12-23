@@ -225,8 +225,11 @@ impl<'a> EmitCtx<'a> {
                             && func.unroll_hints.values().any(|&p| p > 0)
                             && !self.cur_bb_in_loop;
                     if bcl_fast {
-                        // #873: Computed-entry 8x `ldi` + `jp pe` Duff's device slide (17.25 T/B).
-                        let lbl = self.fresh_label("bcl_ldi8");
+                        // #873 / #880: Computed-entry 8x `ldi` + `jp pe` Duff's device slide (17.25 T/B).
+                        // Prefix with `__aun_ldi8_` so stack_depth exempts its internal `jp (iy)`.
+                        let uid = self.label_counter;
+                        self.label_counter += 1;
+                        let lbl = format!("__aun_ldi8_bcl_{}_{}", func.id, uid);
                         self.asm
                             .emit_region(crate::lir::LirRegion::AsmBegin)
                             .unwrap();
