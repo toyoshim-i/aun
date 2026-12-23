@@ -215,6 +215,7 @@ fn inst_de_clobber_mask(
         | IrInst::AddrFn { .. }
         | IrInst::PortIn { .. }
         | IrInst::PortOut { .. }
+        | IrInst::DelayCycles { .. }
         | IrInst::Call { .. }
         | IrInst::CallIndirect { .. }
         | IrInst::ExternCall { .. } => RegMask::NONE,

@@ -2036,3 +2036,44 @@ fn issue891_indexed_alu_fold_unblocks_stride_hoisting() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #891: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue890_opn_write_keeps_args_in_regs_across_delay_cycles() {
+    let src = r#"
+        #[inline(never)]
+        pub fn opn_write(reg: u8, val: u8) {
+            for _i in 0u8..16u8 {
+                if (unsafe { io_in(0x44u8) } & 0x80u8) == 0u8 {
+                    break;
+                }
+            }
+            unsafe { io_out(0x44u8, reg); }
+            delay_cycles(17u16);
+            unsafe { io_out(0x45u8, val); }
+        }
+
+        pub fn main() -> u8 {
+            opn_write(0x28u8, 0x0Fu8);
+            1u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #890");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #890");
+    let fn_asm = out
+        .asm_listing
+        .split("\nopn_write:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !fn_asm.contains("__aun_ram")
+            && fn_asm.contains("ld d, a")
+            && fn_asm.contains("ld a, d")
+            && fn_asm.contains("ld a, e"),
+        "issue #890: opn_write must keep reg/val in D/E across delay_cycles(17) with zero RAM spills:\n{fn_asm}"
+    );
+}
