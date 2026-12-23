@@ -80,6 +80,7 @@ pub(super) fn is_size_outlined_idiom(seq: &[LirInst]) -> bool {
 /// `{helper_prefix}sldi_{id}` subroutine and replacing each site with `call`.
 pub(super) fn deduplicate_sldi_loops(
     items: &mut Vec<LirItem>,
+    protected_fns: &HashSet<String>,
     helper_prefix: &str,
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
@@ -90,9 +91,22 @@ pub(super) fn deduplicate_sldi_loops(
     type SldiKey = (Option<LirInst>, Vec<LirInst>);
     let mut groups: HashMap<SldiKey, Vec<(usize, usize)>> = HashMap::new();
     let mut order: Vec<SldiKey> = Vec::new();
+    let mut cur_fn: Option<String> = None;
     let mut i = 0usize;
     while i < items.len() {
+        if let LirItem::Label(l) = &items[i]
+            && !crate::peephole::is_intra_fn_label(l, cur_fn.as_deref())
+        {
+            cur_fn = Some(l.clone());
+        }
         if items[i] != LirItem::Region(LirRegion::AsmBegin) {
+            i += 1;
+            continue;
+        }
+        if cur_fn
+            .as_deref()
+            .is_some_and(|fn_name| super::is_protected_fn_label(fn_name, protected_fns))
+        {
             i += 1;
             continue;
         }

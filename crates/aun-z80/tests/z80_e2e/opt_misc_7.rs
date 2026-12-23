@@ -1915,3 +1915,62 @@ fn issue888_u16_shr_13_to_15_uses_rlca_and_mask() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #888: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue894_hot_fn_skips_all_size_mode_outlining() {
+    let src = r#"
+        static mut TBL: [u16; 8] = [10u16, 20u16, 30u16, 40u16, 50u16, 60u16, 70u16, 80u16];
+        static mut ACC: u16 = 0u16;
+
+        #[hot]
+        #[inline(never)]
+        pub fn hot_step(a: u8, b: u8, c: u8) -> u16 {
+            let x = TBL[a & 7u8] +% TBL[b & 7u8] +% 0x1234u16;
+            ACC = x;
+            let y = TBL[b & 7u8] +% TBL[c & 7u8] +% 0x1234u16;
+            ACC = ACC +% y;
+            let z = TBL[c & 7u8] +% TBL[a & 7u8] +% 0x1234u16;
+            ACC = ACC +% z;
+            ACC
+        }
+
+        #[inline(never)]
+        pub fn cold_step(a: u8, b: u8, c: u8) -> u16 {
+            let x = TBL[a & 7u8] +% TBL[b & 7u8] +% 0x1234u16;
+            ACC = x;
+            let y = TBL[b & 7u8] +% TBL[c & 7u8] +% 0x1234u16;
+            ACC = ACC +% y;
+            let z = TBL[c & 7u8] +% TBL[a & 7u8] +% 0x1234u16;
+            ACC = ACC +% z;
+            ACC
+        }
+
+        pub fn main() -> u8 {
+            let r1 = hot_step(1u8, 2u8, 3u8);
+            let r2 = cold_step(1u8, 2u8, 3u8);
+            if r1 == r2 && r1 != 0u16 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #894");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #894");
+    let hot_asm = out
+        .asm_listing
+        .split("\nhot_step:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !hot_asm.contains("__aun_out_") && !hot_asm.contains("jp "),
+        "issue #894: #[hot] function must skip all size-mode outlining and tail-merging:\n{hot_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #894: Z80 VM execution must return 1");
+}

@@ -669,7 +669,7 @@ fn_b:
     ret
 ";
     let mut items = parse_zilog_to_lir(asm);
-    let merged = merge_shared_tails(&mut items, None);
+    let merged = merge_shared_tails(&mut items, &HashSet::new(), None);
     assert_eq!(merged, 1, "{items:?}");
     let text = crate::lir::format_zilog_lir(&items);
     assert!(text.contains("jp fn_b_tail9500"), "{text}");
@@ -704,7 +704,7 @@ cold_fn:
     ret
 ";
     let mut items = parse_zilog_to_lir(asm);
-    assert_eq!(merge_shared_tails(&mut items, None), 1);
+    assert_eq!(merge_shared_tails(&mut items, &HashSet::new(), None), 1);
     let text = crate::lir::format_zilog_lir(&items);
     assert!(text.contains("jp hot_fn_tail9500"), "{text}");
 
@@ -713,7 +713,11 @@ cold_fn:
         .replace("    ret\ncold_fn:", "    call cold_fn\n    ret\ncold_fn:")
         .replace("    call hot_fn\n", "    call hot_fn\n    call cold_fn\n");
     let mut items = parse_zilog_to_lir(&asm_hot);
-    assert_eq!(merge_shared_tails(&mut items, None), 0, "{items:?}");
+    assert_eq!(
+        merge_shared_tails(&mut items, &HashSet::new(), None),
+        0,
+        "{items:?}"
+    );
 }
 
 #[test]
@@ -1036,7 +1040,7 @@ fn_b:
 ";
     let mut items = parse_zilog_to_lir(asm);
     let mut annots = crate::superopt::parse_annotations(asm);
-    let merged = merge_shared_tails(&mut items, Some(&mut annots));
+    let merged = merge_shared_tails(&mut items, &HashSet::new(), Some(&mut annots));
     assert_eq!(merged, 1);
     let rewrites = crate::superopt::optimize_lir(&mut items, &mut annots);
     let text = crate::lir::format_zilog_lir(&items);

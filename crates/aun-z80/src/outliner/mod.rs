@@ -604,6 +604,9 @@ impl Hotness {
     fn is_hot(&self, idx: usize) -> bool {
         self.in_loop[idx] || self.item_fn[idx].is_some_and(|fid| self.loop_hot[fid])
     }
+    fn is_protected(&self, idx: usize, hot_fns: &HashSet<String>) -> bool {
+        self.item_fn[idx].is_some_and(|fid| is_protected_fn_label(&self.fn_names[fid], hot_fns))
+    }
 }
 
 fn analyze_hotness(items: &[LirItem]) -> Hotness {
@@ -879,12 +882,7 @@ pub(super) fn is_protected_fn_label(name: &str, hot_fns: &HashSet<String>) -> bo
 
 /// Outlines repeated LIR sequences respecting `program.opt_goal`, per-function
 /// `[opt] speed` / `#[hot]` / `#[inline(always)]` / `#[budget(...)]` protection, and BCD
-/// runtime helpers (#308, #564, #582, #648).
-/// Requires >= 7-byte generic non-call fragments (saving >= 4 B/site) so 5-6 byte fragments
-/// do not pay +27 T `call`/`ret` overhead just to save 2-3 B/site. Under `OptGoal::Size`,
-/// also allows 5-byte tail-jumped call setups (`ends_with_call`) and `#621` `u8` table lookup
-/// suffixes outside loop-called functions, and requires >= 10 B for non-call helpers in
-/// loop-called (`loop_hot`) functions (still skipping instructions strictly inside loops).
+/// runtime helpers (#308, #564, #582, #648, #894).
 pub fn outline_lir_for_program(
     program: &aun_ir::IrProgram,
     items: &mut Vec<LirItem>,
@@ -933,7 +931,12 @@ pub fn outline_lir_for_program_with_catalog(
     }
     let mut created = 0usize;
     if size_mode {
-        created += catalog::deduplicate_sldi_loops(items, helper_prefix, annots.as_deref_mut());
+        created += catalog::deduplicate_sldi_loops(
+            items,
+            &protected_fns,
+            helper_prefix,
+            annots.as_deref_mut(),
+        );
         created += inline_args::outline_inline_arg_calls(
             items,
             forbidden_calls,
@@ -999,8 +1002,7 @@ fn outline_lir_with_goal_and_annots_and_catalog(
     for _ in 0..MAX_ITERS {
         let hot = analyze_hotness(items);
         let is_eligible = |i: usize| -> bool {
-            if hot.item_fn[i].is_some_and(|fid| is_protected_fn_label(&hot.fn_names[fid], hot_fns))
-            {
+            if hot.is_protected(i, hot_fns) {
                 return false;
             }
             if size_mode {
@@ -1578,7 +1580,7 @@ fn outline_lir_with_goal_and_annots_and_catalog(
     collapse_tail_calls_lir(items, forbidden_calls, annots.as_deref_mut());
 
     // Share identical `ret` / `jp` tails across blocks and functions (cross-jumping).
-    merge_shared_tails(items, annots.as_deref_mut());
+    merge_shared_tails(items, hot_fns, annots.as_deref_mut());
 
     // #802: Re-inline any outlined helper whose remaining call count yields net saving <= 0
     // (for example, single-use fragments left behind after tail merging or a later outlining round).
@@ -2142,6 +2144,7 @@ struct TailRun {
 /// another function.
 fn merge_shared_tails(
     items: &mut Vec<LirItem>,
+    hot_fns: &HashSet<String>,
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     const MAX_ITERS: usize = 256;
@@ -2251,7 +2254,11 @@ fn merge_shared_tails(
                     if k < 2 || bytes < MIN_BYTES {
                         continue;
                     }
-                    let suffix_hot = |r: &[usize]| r[r.len() - k..].iter().any(|&i| hot.is_hot(i));
+                    let suffix_hot = |r: &[usize]| {
+                        r[r.len() - k..]
+                            .iter()
+                            .any(|&i| hot.is_hot(i) || hot.is_protected(i, hot_fns))
+                    };
                     // A run that is shared in full is only reachable through its label: rewriting it
                     // would leave a `label: jp other` trampoline, so it can only be the keeper.
                     let (full_a, full_b) = (k == ra.len(), k == rb.len());
