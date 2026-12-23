@@ -201,6 +201,11 @@ pub fn optimize_mir_loops_with_policy(
         {
             crate::opt::simplify_cfg(func);
         }
+        let split_preheaders = if policy.pointer_osr || policy.rotate_counted_loops {
+            ensure_dedicated_loop_preheaders(func)
+        } else {
+            Vec::new()
+        };
         if policy.pointer_osr {
             bias_global_array_index_slots(func, is_release, false);
             osr_byte_copy_loops(func, globals, is_release);
@@ -243,6 +248,9 @@ pub fn optimize_mir_loops_with_policy(
         if policy.u16_countup_to_countdown {
             convert_u16_countup_to_countdown(func);
         }
+        if !split_preheaders.is_empty() {
+            cleanup_empty_split_preheaders(func, &split_preheaders);
+        }
         if policy.narrow_u16_to_u8 {
             narrow_constant_countdowns(func);
             narrow_u16_countup_ivs(func);
@@ -265,4 +273,184 @@ pub fn optimize_mir_loops_with_policy(
         sink_branch_cmp_to_end(func);
     });
     drop_unused_smc_self(program);
+}
+
+/// #896: Splits conditional-branch loop entry edges (`Branch(cond, hdr, other)`) into dedicated
+/// `Goto(hdr)` preheader blocks so pointer OSR (`reduce_loop_index_addrs_impl`) and loop
+/// rotation/countdown (`rotate_counted_loops` / `convert_trip_counters_to_countdown`) apply to
+/// unswitched `#[hot]` loop copies whose empty preheaders were collapsed by `simplify_cfg`.
+fn ensure_dedicated_loop_preheaders(func: &mut IrFunction) -> Vec<BlockId> {
+    let cfg = crate::cfg::Cfg::build(func);
+    let loops = cfg.natural_loops();
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let mut bb_idx: std::collections::HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    type IvInit = (SlotId, IrType, i64);
+    let escaped = func.escaped_locals();
+    let mut to_split: Vec<(BlockId, BlockId, Vec<IvInit>)> = Vec::new();
+    let mut consts: std::collections::HashMap<ValueId, i64> = std::collections::HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = *inst {
+                consts.insert(dst, val);
+            }
+        }
+    }
+    for nl in loops {
+        let header = nl.header;
+        let outside: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !nl.body.contains(p))
+            .collect();
+        if outside.len() != 1 {
+            continue;
+        }
+        let pre = outside[0];
+        let Some(&pre_i) = bb_idx.get(&pre) else {
+            continue;
+        };
+        if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = func.blocks[pre_i].term
+            && (then_bb == header) ^ (else_bb == header)
+        {
+            // Collect constant local initializers in `pre` for slots written inside `nl.body`
+            // (e.g. loop IV `i = 0` shared across two unswitched copies) so `countdown` finds
+            // a dedicated `StoreLocal(iv, init)` in each loop's own preheader.
+            let mut body_written: std::collections::HashSet<SlotId> =
+                std::collections::HashSet::new();
+            for &bid in &nl.body {
+                if let Some(&bi) = bb_idx.get(&bid) {
+                    for inst in &func.blocks[bi].insts {
+                        if let IrInst::StoreLocal { slot, .. } = *inst {
+                            body_written.insert(slot);
+                        }
+                    }
+                }
+            }
+            let mut inits: Vec<(SlotId, IrType, i64)> = Vec::new();
+            let mut seen_slots: std::collections::HashSet<SlotId> =
+                std::collections::HashSet::new();
+            for inst in func.blocks[pre_i].insts.iter().rev() {
+                if let IrInst::StoreLocal { slot, val, ty } = inst
+                    && body_written.contains(slot)
+                    && !escaped.get(*slot as usize).copied().unwrap_or(false)
+                    && seen_slots.insert(*slot)
+                    && let Some(&c) = consts.get(val)
+                {
+                    inits.push((*slot, ty.clone(), c));
+                }
+            }
+            to_split.push((header, pre, inits));
+        }
+    }
+    if to_split.is_empty() {
+        return Vec::new();
+    }
+    let mut next_id = func.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+    let mut created = Vec::with_capacity(to_split.len());
+    for (header, pre, inits) in to_split {
+        let split_id = next_id;
+        next_id += 1;
+        let pre_i = bb_idx[&pre];
+        if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = &mut func.blocks[pre_i].term
+        {
+            if *then_bb == header {
+                *then_bb = split_id;
+            } else if *else_bb == header {
+                *else_bb = split_id;
+            }
+        }
+        let hdr_i = bb_idx[&header];
+        for inst in &mut func.blocks[hdr_i].insts {
+            let IrInst::Phi { incoming, .. } = inst else {
+                break;
+            };
+            for (p, _) in incoming.iter_mut() {
+                if *p == pre {
+                    *p = split_id;
+                }
+            }
+        }
+        let mut split_insts = Vec::with_capacity(inits.len() * 2);
+        for (slot, ty, c) in inits {
+            let cv = func.next_val;
+            func.next_val += 1;
+            split_insts.push(IrInst::ConstInt {
+                dst: cv,
+                ty: ty.clone(),
+                val: c,
+            });
+            split_insts.push(IrInst::StoreLocal { slot, val: cv, ty });
+        }
+        bb_idx.insert(split_id, func.blocks.len());
+        func.blocks.push(BasicBlock {
+            id: split_id,
+            insts: split_insts,
+            term: Terminator::Goto(header),
+        });
+        created.push(split_id);
+    }
+    created
+}
+
+fn cleanup_empty_split_preheaders(func: &mut IrFunction, created: &[BlockId]) {
+    let mut remove: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
+    for &bid in created {
+        let Some(pos) = func.blocks.iter().position(|b| b.id == bid) else {
+            continue;
+        };
+        if !func.blocks[pos].insts.is_empty() {
+            continue;
+        }
+        let Terminator::Goto(target) = func.blocks[pos].term else {
+            continue;
+        };
+        if target == bid {
+            continue;
+        }
+        // Only bypass if `target` has no Phi referencing `bid`.
+        let target_has_phi = func
+            .blocks
+            .iter()
+            .find(|b| b.id == target)
+            .is_some_and(|tb| {
+                tb.insts.iter().any(|i| {
+                    matches!(i, IrInst::Phi { incoming, .. } if incoming.iter().any(|&(p, _)| p == bid))
+                })
+            });
+        if target_has_phi {
+            continue;
+        }
+        for bb in &mut func.blocks {
+            match &mut bb.term {
+                Terminator::Goto(t) if *t == bid => *t = target,
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if *then_bb == bid {
+                        *then_bb = target;
+                    }
+                    if *else_bb == bid {
+                        *else_bb = target;
+                    }
+                }
+                _ => {}
+            }
+        }
+        remove.insert(bid);
+    }
+    if !remove.is_empty() {
+        func.blocks.retain(|b| !remove.contains(&b.id));
+    }
 }

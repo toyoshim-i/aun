@@ -2340,3 +2340,95 @@ fn issue895_speed_u16_const_cmp_avoids_ix_reload_when_reused() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #895: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue896_hot_unswitch_preserves_osr_and_djnz() {
+    let src = r#"
+        struct Ch {
+            flags: u8,
+            ptr: u16,
+            wait: u16,
+            acc: u8,
+            pad: [u8; 37],
+        }
+
+        static mut S_CH: [Ch; 8] = [
+            Ch { flags: 0u8, ptr: 0u16, wait: 0u16, acc: 0u8, pad: [0u8; 37] },
+            Ch { flags: 0u8, ptr: 0u16, wait: 0u16, acc: 0u8, pad: [0u8; 37] },
+            Ch { flags: 0u8, ptr: 0u16, wait: 0u16, acc: 0u8, pad: [0u8; 37] },
+            Ch { flags: 1u8, ptr: 0u16, wait: 5u16, acc: 10u8, pad: [0u8; 37] },
+            Ch { flags: 0u8, ptr: 0u16, wait: 5u16, acc: 20u8, pad: [0u8; 37] },
+            Ch { flags: 1u8, ptr: 0u16, wait: 1u16, acc: 30u8, pad: [0u8; 37] },
+            Ch { flags: 0u8, ptr: 0u16, wait: 0u16, acc: 0u8, pad: [0u8; 37] },
+            Ch { flags: 0u8, ptr: 0u16, wait: 0u16, acc: 0u8, pad: [0u8; 37] },
+        ];
+        static mut S_CHECK: bool = false;
+
+        #[inline(never)]
+        fn owned(i: u8) -> bool {
+            (i & 1u8) == 0u8
+        }
+
+        #[inline(never)]
+        fn fetch(c: &mut Ch, a: u8) {
+            c.wait = 9u16;
+            c.acc = c.acc +% a;
+        }
+
+        #[inline(never)]
+        fn step(c: &mut Ch, a: u8, can_out: bool) {
+            if c.wait > 1u16 {
+                c.wait = c.wait -% 1u16;
+                if can_out {
+                    c.acc = c.acc +% a;
+                }
+                return;
+            }
+            fetch(c, a);
+        }
+
+        #[hot]
+        #[inline(never)]
+        pub fn tick() {
+            let check: bool = S_CHECK;
+            for i in 0u8..3u8 {
+                let idx: u8 = 3u8 +% i;
+                if S_CH[idx].flags != 0u8 {
+                    let can_out: bool = !check || owned(i);
+                    step(&mut S_CH[idx], i, can_out);
+                }
+            }
+        }
+
+        pub fn main() -> u8 {
+            tick();
+            if S_CH[3].wait == 4u16 && S_CH[3].acc == 10u8 && S_CH[5].wait == 9u16 && S_CH[5].acc == 32u8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #896");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #896");
+    let fn_asm = out
+        .asm_listing
+        .split("\ntick:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !fn_asm.contains("__aun_mul_") && fn_asm.contains("djnz "),
+        "issue #896: #[hot] tick must not lose strided pointer + djnz or call __aun_mul_ after loop unswitching:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #896: Z80 VM execution must return 1");
+}
