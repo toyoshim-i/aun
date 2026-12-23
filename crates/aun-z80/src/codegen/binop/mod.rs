@@ -1803,11 +1803,76 @@ impl<'a> EmitCtx<'a> {
                     // #96 Phase 2 (`OptGoal::Speed` only): split 16-bit small-constant unsigned
                     // comparisons (e.g., `wait > 1`) into a high-byte `or a; jp nz` fast path
                     // before checking the low byte with `cp thresh`.
+                    // #895: Skip when `var_v` is not already in `BC`/`DE` and the same value (or
+                    // same `(ix + disp)` field) is used in a successor block — splitting into
+                    // byte tests prevents `HL`/`DE` reuse across the branch and forces a 38 T
+                    // `(ix + d)` reload (plus spilling live `A`).
                     (IrBinOp::Gt, 1..=254, false)
                     | (IrBinOp::Ge, 2..=255, false)
                     | (IrBinOp::Le, 1..=254, false)
                     | (IrBinOp::Lt, 2..=255, false)
-                        if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed =>
+                        if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed
+                            && {
+                                let in_pair = matches!(
+                                    self.val_in_reg.get(&var_v),
+                                    Some(RegLoc::BC | RegLoc::DE)
+                                );
+                                if in_pair {
+                                    true
+                                } else {
+                                    let ix_disp = self.ix_val_loads.get(&var_v).map(|&(d, _)| d);
+                                    let var_load_addr = self
+                                        .func
+                                        .blocks
+                                        .iter()
+                                        .flat_map(|b| b.insts.iter())
+                                        .find_map(|i| match *i {
+                                            IrInst::LoadPtr { dst, addr, .. } if dst == var_v => {
+                                                Some(addr)
+                                            }
+                                            _ => None,
+                                        });
+                                    let reused_in_succ = [then_bb, else_bb].into_iter().any(|bid| {
+                                        self.func.blocks.iter().find(|b| b.id == bid).is_some_and(
+                                            |bb| {
+                                                bb.insts.iter().any(|inst| {
+                                                    let mut uses_var = false;
+                                                    inst.for_each_use(|u| {
+                                                        if u == var_v {
+                                                            uses_var = true;
+                                                        }
+                                                    });
+                                                    if uses_var {
+                                                        return true;
+                                                    }
+                                                    if let IrInst::LoadPtr { addr, .. } = *inst {
+                                                        if var_load_addr == Some(addr) {
+                                                            return true;
+                                                        }
+                                                        if let Some(d) = ix_disp
+                                                            && d >= 0
+                                                            && bb.insts.iter().any(|fi| {
+                                                                matches!(
+                                                                    *fi,
+                                                                    IrInst::FieldAddr {
+                                                                        dst,
+                                                                        byte_offset,
+                                                                        ..
+                                                                    } if dst == addr && byte_offset == d as u16
+                                                                )
+                                                            })
+                                                        {
+                                                            return true;
+                                                        }
+                                                    }
+                                                    false
+                                                })
+                                            },
+                                        )
+                                    });
+                                    !reused_in_succ
+                                }
+                            } =>
                     {
                         let (thresh, hi_nz_is_true, lo_cc) = match norm_op {
                             IrBinOp::Gt => ((c_raw + 1) as u8, true, "nc"),

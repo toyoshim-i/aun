@@ -2267,3 +2267,76 @@ fn issue893_small_bits_and_struct_passed_by_register() {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #893: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue895_speed_u16_const_cmp_avoids_ix_reload_when_reused() {
+    let src = r#"
+        struct Ch {
+            flags: u8,
+            ptr: u16,
+            wait: u16,
+            acc: u8,
+            pad: [u8; 37],
+        }
+
+        static mut S_CH: [Ch; 2] = [
+            Ch { flags: 1u8, ptr: 0u16, wait: 5u16, acc: 10u8, pad: [0u8; 37] },
+            Ch { flags: 1u8, ptr: 0u16, wait: 1u16, acc: 20u8, pad: [0u8; 37] },
+        ];
+
+        #[inline(never)]
+        fn fetch(c: &mut Ch, a: u8) {
+            c.wait = 9u16;
+            c.acc = c.acc +% a;
+        }
+
+        #[inline(never)]
+        pub fn step(c: &mut Ch, a: u8, can_out: bool) {
+            if c.wait > 1u16 {
+                c.wait = c.wait -% 1u16;
+                if can_out {
+                    c.acc = c.acc +% a;
+                }
+                return;
+            }
+            fetch(c, a);
+        }
+
+        pub fn main() -> u8 {
+            step(&mut S_CH[0], 3u8, true);
+            step(&mut S_CH[1], 4u8, false);
+            if S_CH[0].wait == 4u16
+                && S_CH[0].acc == 13u8
+                && S_CH[1].wait == 9u16
+                && S_CH[1].acc == 24u8
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #895");
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #895");
+    let fn_asm = out
+        .asm_listing
+        .split("\nstep:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    // Must not split into `(ix + 4)` high-byte compare followed by reloading `(ix + 3)/(ix + 4)` in successor.
+    assert!(
+        !(fn_asm.contains("ld a, (ix + 4)") && fn_asm.contains("ld l, (ix + 3)")),
+        "issue #895: speed-mode split u16 compare must not reload (ix+3)/(ix+4) in successor:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #895: Z80 VM execution must return 1");
+}
