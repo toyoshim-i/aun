@@ -1347,3 +1347,75 @@ fn issue880_ldi8_jp_iy_exempt_in_stack_depth_analysis() {
         out.stack_analysis
     );
 }
+
+#[test]
+fn issue881_hot_and_unroll_preserve_ldi8_and_djnz_loops() {
+    let src = r#"
+        static mut SRC: [u8; 256] = [0u8; 256];
+        static mut DST: [u8; 256] = [0u8; 256];
+        volatile static mut GVRAM: [u8; 64] @ 0xC000;
+
+        #[inline(never)]
+        fn copy_256_unroll90() {
+            #[unroll(90%)]
+            for i in 0u16..256u16 {
+                DST[i] = SRC[i];
+            }
+        }
+
+        #[inline(never)]
+        #[hot]
+        fn fill_gauge_hot(full: u8) {
+            for x in 0u8..full {
+                GVRAM[x as u16] = 0xFFu8;
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u16..256u16 {
+                SRC[i] = i as u8;
+            }
+            copy_256_unroll90();
+            fill_gauge_hot(8u8);
+            if DST[0] == 0u8 && DST[255] == 255u8 && GVRAM[7] == 0xFFu8 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #881");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile #881");
+    let copy_asm = out
+        .asm_listing
+        .split("\ncopy_256_unroll90:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    let fill_asm = out
+        .asm_listing
+        .split("\nfill_gauge_hot:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        copy_asm.contains("jp pe,") && !copy_asm.contains("push hl"),
+        "issue #881: #[unroll(90%)] on 256B copy must emit 8x ldi + jp pe, not 4x scalar unroll:\n{copy_asm}"
+    );
+    assert!(
+        fill_asm.matches("ld (hl), 0xFF").count() == 1 && !fill_asm.contains("ld (ix + 1)"),
+        "issue #881: #[hot] runtime volatile fill must keep single-step loop, not 2x scalar unroll:\n{fill_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
+    assert_eq!(cpu.a, 1, "issue #881: Z80 VM execution must return 1");
+}

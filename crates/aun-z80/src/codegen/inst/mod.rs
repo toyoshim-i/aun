@@ -724,7 +724,7 @@ fn can_defer_aligned256(
 
 impl<'a> EmitCtx<'a> {
     pub(super) fn emit_memcopy_body(&mut self, len: u16) {
-        let fn_hot = self.func.is_hot;
+        let fn_hot = self.func.is_hot || self.func.unroll_hints.values().any(|&p| p > 0);
         if fn_hot && len <= 16 {
             self.asm
                 .emit_region(crate::lir::LirRegion::AsmBegin)

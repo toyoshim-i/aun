@@ -64,6 +64,52 @@ fn select_unroll_factor_for_efficiency(
     chosen.unwrap_or(best_fit)
 }
 
+/// Returns `true` when `body_ids` is a single-block byte-copy loop (`dst[i] = src[i]`:
+/// one `u8` `LoadPtr` feeding one `u8` `StorePtr`, no other memory ops), which Z80 lowers
+/// into `LDI` / `8x LDI + jp pe` / `jp (iy)` slides much faster than scalar unrolling (#873, #881).
+fn is_simple_byte_copy_body(
+    func: &IrFunction,
+    id_to_idx: &HashMap<BlockId, usize>,
+    body_ids: &[BlockId],
+) -> bool {
+    if body_ids.len() != 1 {
+        return false;
+    }
+    let b_idx = id_to_idx[&body_ids[0]];
+    let mut u8_loads = 0usize;
+    let mut u8_stores = 0usize;
+    let mut other_mem = false;
+    let mut loaded_val = None;
+    let mut stored_loaded = false;
+    for inst in &func.blocks[b_idx].insts {
+        match inst {
+            IrInst::LoadPtr { dst, ty, .. } => {
+                if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
+                    u8_loads += 1;
+                    loaded_val = Some(*dst);
+                } else {
+                    other_mem = true;
+                }
+            }
+            IrInst::StorePtr { val, ty, .. } => {
+                if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
+                    u8_stores += 1;
+                    if loaded_val == Some(*val) {
+                        stored_loaded = true;
+                    }
+                } else {
+                    other_mem = true;
+                }
+            }
+            IrInst::MemCopy { .. } | IrInst::MemFill { .. } | IrInst::MemSet { .. } => {
+                other_mem = true;
+            }
+            _ => {}
+        }
+    }
+    !other_mem && u8_loads == 1 && u8_stores == 1 && stored_loaded
+}
+
 /// Unrolls eligible small constant-trip inner loops in SSA form (automatic + explicit hints).
 /// Returns `true` if any loop was unrolled.
 pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
@@ -291,6 +337,11 @@ pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: 
             continue;
         };
         if const_ints.get(&iv_init).copied() != Some(0) {
+            continue;
+        }
+        // Skip simple single-block byte-copy loops so Z80 `LDI` / `8x LDI + jp pe` lowering
+        // can honor `#[unroll(P%)]` directly instead of scalar-unrolling (#881).
+        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
             continue;
         }
 
@@ -791,10 +842,9 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
 }
 
 pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
-    if !(func.is_hot || func.unroll_hints.values().any(|&p| p > 0)) {
+    if !((allow_auto && func.is_hot) || func.unroll_hints.values().any(|&p| p > 0)) {
         return false;
     }
-    let _ = allow_auto;
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
@@ -824,7 +874,7 @@ pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: 
         if explicit_hint == Some(0) {
             continue;
         }
-        if !(func.is_hot || explicit_hint.is_some_and(|p| p > 0)) {
+        if !((allow_auto && func.is_hot) || explicit_hint.is_some_and(|p| p > 0)) {
             continue;
         }
         if header_id == latch_id
@@ -998,46 +1048,32 @@ pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: 
         if const_ints.get(&iv_init).copied() != Some(0) {
             continue;
         }
+        // Skip simple single-block byte-copy loops so Z80 `LDI` / `8x LDI + jp pe` lowering
+        // can honor `#[unroll(P%)]` directly instead of scalar-unrolling (#881).
+        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
+            continue;
+        }
 
         // Skip simple single-block byte-copy loops (`dst[i] = src[i]`) so backend
         // `LDI`/`LDIR` lowering (8x LDI slide, 2D `jp (iy)` LDI run) can recognize them
-        // and honor `#[unroll(P%)]` directly (#873).
-        if body_ids.len() == 1 {
-            let b_idx = id_to_idx[&body_ids[0]];
-            let mut u8_loads = 0usize;
-            let mut u8_stores = 0usize;
-            let mut other_mem = false;
-            let mut loaded_val = None;
-            let mut stored_loaded = false;
-            for inst in &func.blocks[b_idx].insts {
-                match inst {
-                    IrInst::LoadPtr { dst, ty, .. } => {
-                        if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
-                            u8_loads += 1;
-                            loaded_val = Some(*dst);
-                        } else {
-                            other_mem = true;
-                        }
-                    }
-                    IrInst::StorePtr { val, ty, .. } => {
-                        if matches!(ty, crate::IrType::Int(crate::IntType::U8)) {
-                            u8_stores += 1;
-                            if loaded_val == Some(*val) {
-                                stored_loaded = true;
-                            }
-                        } else {
-                            other_mem = true;
-                        }
-                    }
-                    IrInst::MemCopy { .. } | IrInst::MemFill { .. } => {
-                        other_mem = true;
-                    }
-                    _ => {}
-                }
-            }
-            if !other_mem && u8_loads == 1 && u8_stores == 1 && stored_loaded {
-                continue;
-            }
+        // and honor `#[unroll(P%)]` directly (#873, #881).
+        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
+            continue;
+        }
+        // Without an explicit `#[unroll(P%)]` hint, skip volatile memory loops so Z80
+        // `ld (hl), imm; inc hl; djnz` loops are not scalar-unrolled (#881).
+        if explicit_hint.is_none()
+            && body_ids.iter().any(|&bid| {
+                func.blocks[id_to_idx[&bid]].insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::LoadPtr { volatile: true, .. }
+                            | IrInst::StorePtr { volatile: true, .. }
+                    )
+                })
+            })
+        {
+            continue;
         }
 
         // Verify compact call-free body with `iv_back = iv_phi + 1` and no escaping body defs.
