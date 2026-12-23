@@ -597,12 +597,219 @@ pub(super) fn mem_ranges_overlap(o0: u16, s0: u16, o1: u16, s1: u16) -> bool {
     (o0 as u32) < (o1 as u32 + s1 as u32) && (o1 as u32) < (o0 as u32 + s0 as u32)
 }
 
+/// Hoists identical non-volatile scalar `LoadPtr` reads from the same `(MemBase::Global(g), off)`
+/// at the start of both arms of a conditional branch (`then_bb` and `else_bb`, each with a single
+/// predecessor) into the branch block so the hoisted value dominates both arms and any join (#603).
+fn hoist_branch_arm_global_loads(func: &mut IrFunction, layout: DataLayout) -> HashSet<ValueId> {
+    let mut hoisted_vals = HashSet::new();
+    if func.blocks.len() < 3 {
+        return hoisted_vals;
+    }
+    let cfg = crate::cfg::Cfg::build(func);
+    let mut ptr_map: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_vals.insert(*dst, *val);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    ptr_map.insert(*dst, (*global, 0));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(g, off)) = ptr_map.get(base)
+                        && let Some(noff) = off.checked_add(*byte_offset)
+                    {
+                        ptr_map.insert(*dst, (g, noff));
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    len,
+                    ..
+                } => {
+                    if let Some(&(g, off)) = ptr_map.get(base)
+                        && let Some(&c_idx) = const_vals.get(index)
+                        && (*len == 0 || (c_idx >= 0 && (c_idx as u32) < *len))
+                        && let Some(ioff) = u16::try_from(c_idx)
+                            .ok()
+                            .and_then(|i| i.checked_mul(*elem_size))
+                        && let Some(noff) = off.checked_add(ioff)
+                    {
+                        ptr_map.insert(*dst, (g, noff));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let first_global_load = |bb: &BasicBlock| -> Option<(usize, ValueId, u32, u16, IrType)> {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } => {
+                    let sz = scalar_mem_size(ty, layout);
+                    if sz == 1
+                        && let Some(&(g, off)) = ptr_map.get(addr)
+                    {
+                        return Some((idx, *dst, g, off, ty.clone()));
+                    }
+                    return None;
+                }
+                IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::AddrLocal { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. } => {}
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut bb_idx: HashMap<BlockId, usize> = HashMap::new();
+    for (i, bb) in func.blocks.iter().enumerate() {
+        bb_idx.insert(bb.id, i);
+    }
+
+    struct HoistWork {
+        bi: usize,
+        ti: usize,
+        t_idx: usize,
+        ei: usize,
+        e_idx: usize,
+        t_dst: ValueId,
+        e_dst: ValueId,
+        g: u32,
+        off: u16,
+        ty: IrType,
+    }
+    let mut work: Vec<HoistWork> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = bb.term
+        else {
+            continue;
+        };
+        if then_bb == else_bb {
+            continue;
+        }
+        let (Some(&ti), Some(&ei)) = (bb_idx.get(&then_bb), bb_idx.get(&else_bb)) else {
+            continue;
+        };
+        if cfg.reachable_preds(then_bb).len() != 1 || cfg.reachable_preds(else_bb).len() != 1 {
+            continue;
+        }
+        let (Some((t_idx, t_dst, tg, toff, tty)), Some((e_idx, e_dst, eg, eoff, ety))) = (
+            first_global_load(&func.blocks[ti]),
+            first_global_load(&func.blocks[ei]),
+        ) else {
+            continue;
+        };
+        if tg == eg && toff == eoff && tty == ety {
+            work.push(HoistWork {
+                bi,
+                ti,
+                t_idx,
+                ei,
+                e_idx,
+                t_dst,
+                e_dst,
+                g: tg,
+                off: toff,
+                ty: tty,
+            });
+        }
+    }
+
+    if work.is_empty() {
+        return hoisted_vals;
+    }
+
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut drop_at: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut next_val = func.next_val;
+    for HoistWork {
+        bi,
+        ti,
+        t_idx,
+        ei,
+        e_idx,
+        t_dst,
+        e_dst,
+        g,
+        off,
+        ty,
+    } in work
+    {
+        let addr_v = next_val;
+        next_val += 1;
+        func.blocks[bi].insts.push(IrInst::AddrGlobal {
+            dst: addr_v,
+            global: g,
+        });
+        let load_addr = if off == 0 {
+            addr_v
+        } else {
+            let f_v = next_val;
+            next_val += 1;
+            func.blocks[bi].insts.push(IrInst::FieldAddr {
+                dst: f_v,
+                base: addr_v,
+                byte_offset: off,
+            });
+            f_v
+        };
+        let hoisted_v = next_val;
+        next_val += 1;
+        func.blocks[bi].insts.push(IrInst::LoadPtr {
+            dst: hoisted_v,
+            addr: load_addr,
+            ty,
+            volatile: false,
+        });
+        drop_at.entry(ti).or_default().insert(t_idx);
+        drop_at.entry(ei).or_default().insert(e_idx);
+        remap.insert(t_dst, hoisted_v);
+        remap.insert(e_dst, hoisted_v);
+        hoisted_vals.insert(hoisted_v);
+    }
+    func.next_val = next_val;
+    for (bi, idxs) in drop_at {
+        let mut cur = 0usize;
+        func.blocks[bi].insts.retain(|_| {
+            let keep = !idxs.contains(&cur);
+            cur += 1;
+            keep
+        });
+    }
+    apply_val_remap(func, &remap);
+    hoisted_vals
+}
+
 /// Scalar store-to-load forwarding and redundant load elimination on `AddrGlobal`/`AddrLocal`
 /// derived pointers. Never caches raw `ConstInt` pointers, preserving MMIO semantics.
 pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
+    let hoisted_vals = hoist_branch_arm_global_loads(func, layout);
+    let hoisted = !hoisted_vals.is_empty();
     let cfg = crate::cfg::Cfg::build(func);
     let rpo_indices = cfg.rpo_indices();
     if rpo_indices.is_empty() {
@@ -697,11 +904,26 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
         let bb = &func.blocks[bi];
         let preds = cfg.reachable_preds(bb.id);
         let mut state: MemState = if preds.len() == 1
+            && preds[0] != bb.id
             && let Some(p_state) = out_states.get(&preds[0])
         {
             p_state
                 .iter()
-                .filter(|&(_, (_, v, _))| is_const_val.contains(v))
+                .filter(|&(_, (_, v, _))| is_const_val.contains(v) || hoisted_vals.contains(v))
+                .map(|(&k, v)| (k, v.clone()))
+                .collect()
+        } else if preds.len() >= 2 && preds.iter().all(|p| out_states.contains_key(p)) {
+            let first = &out_states[&preds[0]];
+            first
+                .iter()
+                .filter(|&(&(base, off), (ty, v, sz))| {
+                    (is_const_val.contains(v) || hoisted_vals.contains(v))
+                        && preds[1..].iter().all(|p| {
+                            out_states[p]
+                                .get(&(base, off))
+                                .is_some_and(|(pt, pv, psz)| pt == ty && pv == v && psz == sz)
+                        })
+                })
                 .map(|(&k, v)| (k, v.clone()))
                 .collect()
         } else {
@@ -981,7 +1203,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
         apply_val_remap(func, &remap);
     }
 
-    changed
+    changed || hoisted
 }
 
 fn decode_int_le(bytes: &[u8], off: usize, it: IntType) -> Option<i64> {
@@ -1437,5 +1659,104 @@ mod soundness_tests {
             &mut f_call,
             TargetArch::Z80.data_layout()
         ));
+    }
+
+    #[test]
+    fn issue603_hoists_branch_arm_global_loads_and_eliminates_join_reload() {
+        // Diamond CFG: bb0 branches to bb1/bb2, both load non-volatile global 0 (u8),
+        // then join at bb3 which reloads global 0 a 3rd time. All 3 loads must collapse to 1.
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "cond".into(),
+                ty: IrType::Bool,
+                mutable: false,
+            }],
+            u8t.clone(),
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: IrType::Bool,
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 1, global: 0 },
+                        IrInst::LoadPtr {
+                            dst: 2,
+                            addr: 1,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 3, global: 0 },
+                        IrInst::LoadPtr {
+                            dst: 4,
+                            addr: 3,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 5,
+                            ty: u8t.clone(),
+                            incoming: vec![(1, 2), (2, 4)],
+                        },
+                        IrInst::AddrGlobal { dst: 6, global: 0 },
+                        IrInst::LoadPtr {
+                            dst: 7,
+                            addr: 6,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 5,
+                            rhs: 7,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            9,
+        );
+        assert!(forward_memory_loads(
+            &mut func,
+            TargetArch::Z80.data_layout()
+        ));
+        let total_loads: usize = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, IrInst::LoadPtr { .. }))
+            .count();
+        assert_eq!(
+            total_loads, 1,
+            "issue #603: expected branch-arm hoisting + join CSE to leave 1 LoadPtr"
+        );
     }
 }
