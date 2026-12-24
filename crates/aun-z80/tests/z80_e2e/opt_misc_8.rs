@@ -24,22 +24,22 @@ struct DstState {
 }
 struct Ball {
     active: u8,
-    x: u16,
-    y: u16,
-    vx: u16,
-    vy: u16,
+    x: q8_8,
+    y: q8_8,
+    vx: q8_8,
+    vy: q8_8,
 }
 struct CarryBall {
-    x: u16,
-    y: u16,
-    vx: u16,
-    vy: u16,
+    x: q8_8,
+    y: q8_8,
+    vx: q8_8,
+    vy: q8_8,
 }
 
 static mut SRC: SrcCarry = SrcCarry { a0: 0, a1: 0, a2: 0, b0: 0, b1: 0, b2: 0, b3: 0 };
 static mut DST: DstState = DstState { a0: 0, a1: 0, a2: 0, gap: [0; 8], b0: 0, b1: 0, b2: 0, b3: 0 };
-static mut CBALLS: [CarryBall; 3] = [CarryBall { x: 0, y: 0, vx: 0, vy: 0 }; 3];
-static mut BALLS: [Ball; 3] = [Ball { active: 0, x: 0, y: 0, vx: 0, vy: 0 }; 3];
+static mut CBALLS: [CarryBall; 3] = [CarryBall { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 }; 3];
+static mut BALLS: [Ball; 3] = [Ball { active: 0, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 }; 3];
 
 #[inline(never)]
 pub fn restore_carry(n: u8) {
@@ -63,13 +63,13 @@ pub fn restore_carry(n: u8) {
 
 pub fn main() -> u8 {
     SRC = SrcCarry { a0: 7, a1: 0x1234, a2: 0x5678, b0: 11, b1: 22, b2: 33, b3: 44 };
-    CBALLS[0] = CarryBall { x: 100, y: 200, vx: 3, vy: 4 };
-    CBALLS[1] = CarryBall { x: 300, y: 400, vx: 5, vy: 6 };
+    CBALLS[0] = CarryBall { x: 10.5, y: 20.25, vx: 1.5, vy: 2.0 };
+    CBALLS[1] = CarryBall { x: 30.0, y: 40.5, vx: 2.5, vy: 3.0 };
     restore_carry(2u8);
     if DST.a0 == 7 && DST.a1 == 0x1234 && DST.a2 == 0x5678
         && DST.b0 == 11 && DST.b1 == 22 && DST.b2 == 33 && DST.b3 == 44
-        && BALLS[0].active == 1 && BALLS[0].x == 100 && BALLS[0].vy == 4
-        && BALLS[1].active == 1 && BALLS[1].x == 300 && BALLS[1].vy == 6
+        && BALLS[0].active == 1 && BALLS[0].x == 10.5 && BALLS[0].vy == 2.0
+        && BALLS[1].active == 1 && BALLS[1].x == 30.0 && BALLS[1].vy == 3.0
     {
         1u8
     } else {

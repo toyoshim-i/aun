@@ -1616,9 +1616,10 @@ pub fn coalesce_field_copies(
 
     let scalar_size = |ty: &IrType| -> Option<u16> {
         match ty {
-            IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => Some(1),
-            IrType::Int(IntType::U16 | IntType::I16) => Some(2),
-            IrType::Int(IntType::U32 | IntType::I32) => Some(4),
+            IrType::Bool => Some(1),
+            IrType::Int(it) | IrType::Fixed { base: it, .. } | IrType::Enum { repr: it, .. } => {
+                Some(it.byte_size())
+            }
             IrType::Ref { .. } => Some(pointer_bytes),
             _ => None,
         }
