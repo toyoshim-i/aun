@@ -697,6 +697,16 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             }
         }
 
+        // Determine which CFG blocks start a new IR basic block (`is_bb_label`, i.e. `*_bb<N>`)
+        // so single-block scratch (`fn_sb`) liveness is never propagated across IR BB boundaries
+        // (e.g. a spurious high-byte 16-bit read in another BB cannot keep a dead SB store alive,
+        // #912), while still preserving SB liveness across non-BB sub-labels inside one IR BB
+        // (such as `*_tail*` from tail-merging or `*_cmp_ovf_*`).
+        let is_ir_bb_entry: Vec<bool> = blk_ranges
+            .iter()
+            .map(|&(bs, _)| matches!(&kinds[bs], RuleKind::Label(lbl) if is_bb_label(lbl)))
+            .collect();
+
         let mut live_in: Vec<HashSet<MemAddr>> = vec![HashSet::new(); nb];
         let mut live_out: Vec<HashSet<MemAddr>> = vec![HashSet::new(); nb];
         loop {
@@ -704,7 +714,17 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             for b in (0..nb).rev() {
                 let mut lo = HashSet::new();
                 for &s in &succs[b] {
-                    lo.extend(live_in[s].iter().copied());
+                    if is_ir_bb_entry[s]
+                        && let Some(sb) = fn_sb
+                    {
+                        for &byte_a in &live_in[s] {
+                            if !in_private_ranges(byte_a, uchiguri_base, &[sb]) {
+                                lo.insert(byte_a);
+                            }
+                        }
+                    } else {
+                        lo.extend(live_in[s].iter().copied());
+                    }
                 }
                 let mut li = use_bytes[b].clone();
                 for &byte_a in &lo {
@@ -2321,6 +2341,31 @@ foo_bb2:
         assert!(
             got.contains("ld (__aun_ram + 50), a"),
             "store in BB with ld hl, __aun_ram + 50 followed by ld a, (hl) must be kept:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue912_spurious_high_byte_read_in_other_bb_does_not_keep_sb_store_alive() {
+        let asm = "__aun_ram = 0xC000
+foo:
+    ld (__aun_ram + 52), de
+    jr z, foo_bb1
+    ret
+foo_bb1:
+    ld (__aun_ram + 51), a
+    jp foo_tail9002
+foo_tail9002:
+    ld bc, (__aun_ram + 51)
+    ret";
+        let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc040)])]);
+        let sb = HashMap::from([("foo".to_string(), (0xc034, 0xc036))]);
+        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+        let (out, changed) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+        let got = out.join("\n");
+        assert!(changed, "expected dead SB store to be eliminated:\n{got}");
+        assert!(
+            !got.contains("ld (__aun_ram + 52), de"),
+            "spurious high-byte read in foo_bb1/foo_tail9002 must not keep SB store alive:\n{got}"
         );
     }
 }
