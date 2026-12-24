@@ -301,11 +301,20 @@ fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
         )
 }
 
+fn inst_touches_bc(inst: &crate::lir::LirInst) -> bool {
+    use crate::lir::{LirInst, Reg16, RegSet};
+    let effects = inst.effects();
+    effects.unknown
+        || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::BC))
+        || matches!(inst, LirInst::Djnz(_))
+}
+
 /// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
-/// clobbers `HL` and then reloads `(ix + wd)` into `HL` or `DE` while `DE` is completely
-/// unused in between and dead after the reload (making `ld d, h; ld e, l` a net size & cycle win).
+/// clobbers `HL` and then reloads `(ix + wd)` into `HL` or `DE` while `pair` (`DE` or `BC`)
+/// is completely unused in between and dead after the reload (#551).
 #[allow(clippy::too_many_arguments)]
-fn should_save_ix_store_to_de(
+fn should_save_ix_store_to_pair(
+    pair: crate::lir::Reg16,
     lines: &[LirLine],
     kinds: &[RuleKind],
     start_idx: usize,
@@ -315,6 +324,7 @@ fn should_save_ix_store_to_de(
     cur_private: Option<&Vec<(u16, u16)>>,
     uchiguri_base: Option<u16>,
 ) -> bool {
+    use crate::lir::{FlagSet, MemoryAddress, MemoryKind, MemorySize, Reg16, RegSet};
     let mut hl_clobbered = false;
     let mut j = start_idx;
     while j < kinds.len() {
@@ -355,256 +365,33 @@ fn should_save_ix_store_to_de(
                     if !hl_clobbered {
                         return false;
                     }
-                    if ops[0].eq_ignore_ascii_case("e") {
-                        // Reload writes DE directly, so DE is dead before the reload.
-                        return true;
+                    if pair == Reg16::DE {
+                        if ops[0].eq_ignore_ascii_case("e") {
+                            return true;
+                        }
+                        return reg_pair_dead_after(lines, fn_start, fn_end, nj + 1, 'd', 'e');
                     }
-                    // Reload writes HL; saving into DE is safe only if DE is dead after the reload.
-                    return reg_pair_dead_after(lines, fn_start, fn_end, nj + 1, 'd', 'e');
+                    let label_pos = super::liveness::build_label_pos(kinds, fn_start, fn_end);
+                    return super::liveness::is_dead_at_for_bc_removal(
+                        lines,
+                        kinds,
+                        fn_end,
+                        &label_pos,
+                        nj + 1,
+                        RegSet::r16(Reg16::BC),
+                        FlagSet::NONE,
+                    );
                 }
 
-                // If DE is touched before the reload, we cannot use DE as a free holding pair.
-                if inst_touches_de(inst) {
-                    return false;
-                }
-                if effects
-                    .writes
-                    .intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX))
-                {
+                let touches_pair = if pair == Reg16::DE {
+                    inst_touches_de(inst)
+                } else {
+                    inst_touches_bc(inst)
+                };
+                if touches_pair || effects.writes.intersects(RegSet::r16(Reg16::IX)) {
                     return false;
                 }
                 for access in effects.memory.iter().flatten() {
-                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
-                    if access.kind == MemoryKind::Read {
-                        continue;
-                    }
-                    match access.address {
-                        MemoryAddress::Indirect {
-                            base: Reg16::SP, ..
-                        } => {} // Disjoint hardware stack.
-                        MemoryAddress::Indirect {
-                            base: Reg16::IX,
-                            displacement,
-                        } if matches!(inst, LirInst::LdInd8 { .. }) => {
-                            let MemorySize::Bytes(width) = access.size else {
-                                return false;
-                            };
-                            let start = i32::from(displacement);
-                            let end = start + i32::from(width);
-                            let target = i32::from(wd);
-                            if start < target + 2 && target < end {
-                                return false;
-                            }
-                        }
-                        MemoryAddress::Fixed(expr) => {
-                            let Some(addr) = view::expression_address(expr) else {
-                                return false;
-                            };
-                            let MemorySize::Bytes(width) = access.size else {
-                                return false;
-                            };
-                            let start = match (addr, uchiguri_base) {
-                                (MemAddr::Fixed(a), None) => Some(a),
-                                (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
-                                _ => None,
-                            };
-                            if !start.is_some_and(|start| {
-                                cur_private.is_some_and(|ranges| {
-                                    ranges.iter().any(|&(lo, hi)| {
-                                        start >= lo
-                                            && u32::from(start) + u32::from(width) <= u32::from(hi)
-                                    })
-                                })
-                            }) {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-
-                if inst_writes_hl(inst) {
-                    hl_clobbered = true;
-                }
-                j += 1;
-            }
-        }
-    }
-    false
-}
-
-fn inst_touches_bc(inst: &crate::lir::LirInst) -> bool {
-    use crate::lir::{LirInst, Reg16, RegSet};
-    let effects = inst.effects();
-    effects.unknown
-        || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::BC))
-        || matches!(inst, LirInst::Djnz(_))
-}
-
-/// Conservative CFG check within `fn_start..fn_end`: returns `true` iff `B` and `C` are never
-/// read along any reachable path from `from_idx` before being overwritten or returning from a
-/// function that is already permitted to clobber `BC` (`!no_bc_fns`).
-fn bc_dead_after_in_clobber_fn(
-    lines: &[LirLine],
-    kinds: &[RuleKind],
-    fn_start: usize,
-    fn_end: usize,
-    from_idx: usize,
-) -> bool {
-    use crate::lir::{ControlFlow, Reg16, RegSet};
-    let mut label_pos: HashMap<&str, usize> = HashMap::new();
-    for (idx, kind) in kinds[fn_start..fn_end].iter().enumerate() {
-        if let RuleKind::Label(lbl) = kind {
-            label_pos.insert(lbl.as_str(), fn_start + idx);
-        }
-    }
-    let mut visited: HashSet<(usize, u16)> = HashSet::new();
-    let mut work: Vec<(usize, RegSet)> = vec![(from_idx, RegSet::r16(Reg16::BC))];
-    while let Some((mut cur, mut rem)) = work.pop() {
-        while cur < fn_end {
-            if rem == RegSet::NONE {
-                break;
-            }
-            if !visited.insert((cur, rem.bits())) {
-                break;
-            }
-            if visited.len() > 256 {
-                return false;
-            }
-            match &kinds[cur] {
-                RuleKind::EmptyOrComment => {
-                    if matches!(
-                        lines[cur].annotations.region,
-                        Some(LirRegion::AsmBegin | LirRegion::VolatileBegin)
-                    ) {
-                        return false;
-                    }
-                    cur += 1;
-                }
-                RuleKind::Label(_) => cur += 1,
-                RuleKind::Directive => return false,
-                RuleKind::Inst {
-                    mnemonic,
-                    ops,
-                    inst,
-                } => {
-                    let eff = inst.effects();
-                    if eff.unknown
-                        || matches!(
-                            eff.flow,
-                            ControlFlow::Unknown | ControlFlow::Indirect { .. }
-                        )
-                        || eff.reads.intersects(rem)
-                    {
-                        return false;
-                    }
-                    rem = rem.without(eff.writes);
-                    if rem == RegSet::NONE {
-                        break;
-                    }
-                    match mnemonic.as_str() {
-                        "ret" => {
-                            if ops.is_empty() {
-                                break;
-                            }
-                            cur += 1;
-                        }
-                        "reti" | "retn" | "halt" | "call" | "rst" => return false,
-                        "jp" | "jr" if ops.len() == 1 => {
-                            let Some(&tp) = label_pos.get(ops[0].as_str()) else {
-                                return false;
-                            };
-                            work.push((tp, rem));
-                            break;
-                        }
-                        "jp" | "jr" | "djnz" => {
-                            let Some(t) = ops.last() else {
-                                return false;
-                            };
-                            let Some(&tp) = label_pos.get(t.as_str()) else {
-                                return false;
-                            };
-                            work.push((tp, rem));
-                            cur += 1;
-                        }
-                        _ => cur += 1,
-                    }
-                }
-            }
-        }
-        if cur >= fn_end && rem != RegSet::NONE {
-            return false;
-        }
-    }
-    true
-}
-
-/// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
-/// clobbers `HL` and reloads `(ix + wd)` into `HL` or `DE` while `BC` is completely unused
-/// in between and dead along all subsequent paths in a `BC`-clobbering function (#551).
-#[allow(clippy::too_many_arguments)]
-fn should_save_ix_store_to_bc(
-    lines: &[LirLine],
-    kinds: &[RuleKind],
-    start_idx: usize,
-    wd: i8,
-    fn_start: usize,
-    fn_end: usize,
-    cur_private: Option<&Vec<(u16, u16)>>,
-    uchiguri_base: Option<u16>,
-) -> bool {
-    let mut hl_clobbered = false;
-    let mut j = start_idx;
-    while j < kinds.len() {
-        match &kinds[j] {
-            RuleKind::EmptyOrComment => {
-                if lines[j].is_barrier() {
-                    return false;
-                }
-                j += 1;
-            }
-            RuleKind::Label(_) | RuleKind::Directive => return false,
-            RuleKind::Inst {
-                mnemonic,
-                ops,
-                inst,
-            } => {
-                let effects = inst.effects();
-                if effects.unknown || effects.flow != crate::lir::ControlFlow::Next {
-                    return false;
-                }
-                if mnemonic == "ld"
-                    && ops.len() == 2
-                    && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
-                    && ix_displacement(&ops[1]) == Some(wd)
-                    && let Some(nj) = next_non_comment(kinds, j + 1)
-                    && let RuleKind::Inst {
-                        mnemonic: m2,
-                        ops: ops2,
-                        ..
-                    } = &kinds[nj]
-                    && m2 == "ld"
-                    && ops2.len() == 2
-                    && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
-                        || (ops[0].eq_ignore_ascii_case("e") && ops2[0].eq_ignore_ascii_case("d")))
-                    && ix_displacement(&ops2[1]) == wd.checked_add(1)
-                {
-                    if !hl_clobbered {
-                        return false;
-                    }
-                    return bc_dead_after_in_clobber_fn(lines, kinds, fn_start, fn_end, nj + 1);
-                }
-                if inst_touches_bc(inst) {
-                    return false;
-                }
-                if effects
-                    .writes
-                    .intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX))
-                {
-                    return false;
-                }
-                for access in effects.memory.iter().flatten() {
-                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
                     if access.kind == MemoryKind::Read {
                         continue;
                     }
@@ -1690,7 +1477,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                 // so the later reload becomes a fast register copy (or is eliminated).
                                 if src_l == "l" {
                                     let (fn_start, fn_end) = fn_bounds[i];
-                                    if should_save_ix_store_to_de(
+                                    if should_save_ix_store_to_pair(
+                                        crate::lir::Reg16::DE,
                                         lines,
                                         &kinds,
                                         ni + 1,
@@ -1719,7 +1507,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                         cache.de_imm = None;
                                         changed = true;
                                     } else if cur_can_use_bc
-                                        && should_save_ix_store_to_bc(
+                                        && should_save_ix_store_to_pair(
+                                            crate::lir::Reg16::BC,
                                             lines,
                                             &kinds,
                                             ni + 1,

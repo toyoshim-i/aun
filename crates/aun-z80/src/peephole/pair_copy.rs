@@ -133,8 +133,8 @@ fn is_non_hl_byte_src(op: &str) -> bool {
 /// stored static bytes held in 8-bit registers (#567).
 pub(super) fn optimize_pair_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
     let (s1, c1) = fold_intra_block_bc_hl_roundtrips(lines);
-    let (s2, c2) = coalesce_cfg_join_bc_to_hl(&s1);
-    let (s3, c3) = coalesce_cfg_join_de_to_hl(&s2);
+    let (s2, c2) = coalesce_cfg_join_pair_to_hl(&s1, Reg16::BC);
+    let (s3, c3) = coalesce_cfg_join_pair_to_hl(&s2, Reg16::DE);
     let (s4, c4) = fold_native_ld_mem_de(&s3);
     let (s5, c5) = shrink_dead_source_de_hl_copies(&s4);
     let (s6, c6) = fold_srl_bit0_extract(&s5);
@@ -428,8 +428,9 @@ fn is_direct_mem_operand(op: &str) -> bool {
 }
 
 /// Scans backward from `edge_pos` in `[p_start, edge_pos)` to plan how a predecessor block can
-/// deliver the join value in `HL` instead of `BC`.
-fn plan_bc_pred_to_hl(
+/// deliver the join value in `HL` instead of `pair` (`BC` or `DE`) (#567).
+fn plan_pair_pred_to_hl(
+    pair: Reg16,
     lines: &[LirLine],
     kinds: &[RuleKind],
     p_start: usize,
@@ -438,9 +439,14 @@ fn plan_bc_pred_to_hl(
     claimed: &HashSet<usize>,
 ) -> Option<PredBcRewrite> {
     let hl_set = RegSet::r16(Reg16::HL);
-    let bc_set = RegSet::r16(Reg16::BC);
+    let pair_set = RegSet::r16(pair);
+    let (pair_name, hi, lo, other_hi, other_lo) = if pair == Reg16::BC {
+        ("bc", "b", "c", "d", "e")
+    } else {
+        ("de", "d", "e", "b", "c")
+    };
     let mut cursor = edge_pos;
-    let mut inter_reads_bc = false;
+    let mut inter_reads_pair = false;
     let mut inter_touches_hl = false;
 
     for _ in 0..8 {
@@ -453,164 +459,27 @@ fn plan_bc_pred_to_hl(
         };
         let eff1 = inst1.effects();
 
-        // Check 2-instruction `HL <-> BC` copy (works on both conditional and unconditional edges
-        // when no intervening instruction wrote HL or BC).
+        // Check 2-instruction `HL <-> pair` copy (works on both conditional and unconditional edges).
         if let Some(last0) = prev_inst_in_block(lines, kinds, p_start, last1)
             && !claimed.contains(&last0)
         {
-            if is_hl_to_bc(&kinds[last0], &kinds[last1]) {
-                if is_uncond && !inter_reads_bc {
+            if is_pair_copy(&kinds[last0], &kinds[last1], hi, lo, "h", "l") {
+                if is_uncond && !inter_reads_pair {
                     return Some(PredBcRewrite::Delete(last0, last1 + 1));
                 }
                 return Some(PredBcRewrite::Noop);
             }
-            if is_bc_to_hl(&kinds[last0], &kinds[last1]) {
+            if is_pair_copy(&kinds[last0], &kinds[last1], "h", "l", hi, lo) {
                 return Some(PredBcRewrite::Noop);
             }
         }
 
-        // Unconditional-only rewrites of the BC definition require HL not to be touched after it
-        // and BC not to be read after it.
-        if is_uncond && !inter_reads_bc && !inter_touches_hl {
-            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[last1] {
-                if mnemonic == "ld" && ops.len() == 2 && ops[0].eq_ignore_ascii_case("bc") {
-                    let src = ops[1].trim();
-                    if !src.to_ascii_lowercase().contains("hl") {
-                        return Some(PredBcRewrite::Replace(
-                            last1,
-                            last1 + 1,
-                            vec![format!("    ld hl, {src}")],
-                        ));
-                    }
-                } else if mnemonic == "pop" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("bc") {
-                    return Some(PredBcRewrite::Replace(
-                        last1,
-                        last1 + 1,
-                        vec!["    pop hl".to_string()],
-                    ));
-                }
-            }
-            if let Some(last0) = prev_inst_in_block(lines, kinds, p_start, last1)
-                && !claimed.contains(&last0)
-            {
-                if is_de_to_bc(&kinds[last0], &kinds[last1]) {
-                    return Some(PredBcRewrite::Replace(
-                        last0,
-                        last1 + 1,
-                        vec!["    ld h, d".to_string(), "    ld l, e".to_string()],
-                    ));
-                }
-                if let (
-                    RuleKind::Inst {
-                        mnemonic: m0,
-                        ops: o0,
-                        ..
-                    },
-                    RuleKind::Inst {
-                        mnemonic: m1,
-                        ops: o1,
-                        ..
-                    },
-                ) = (&kinds[last0], &kinds[last1])
-                    && m0 == "ld"
-                    && m1 == "ld"
-                    && o0.len() == 2
-                    && o1.len() == 2
-                    && ((o0[0].eq_ignore_ascii_case("b") && o1[0].eq_ignore_ascii_case("c"))
-                        || (o0[0].eq_ignore_ascii_case("c") && o1[0].eq_ignore_ascii_case("b")))
-                    && is_non_hl_byte_src(&o0[1])
-                    && is_non_hl_byte_src(&o1[1])
-                    && !o0[1].eq_ignore_ascii_case("b")
-                    && !o0[1].eq_ignore_ascii_case("c")
-                    && !o1[1].eq_ignore_ascii_case("b")
-                    && !o1[1].eq_ignore_ascii_case("c")
-                {
-                    let d0 = if o0[0].eq_ignore_ascii_case("b") {
-                        "h"
-                    } else {
-                        "l"
-                    };
-                    let d1 = if o1[0].eq_ignore_ascii_case("b") {
-                        "h"
-                    } else {
-                        "l"
-                    };
-                    return Some(PredBcRewrite::Replace(
-                        last0,
-                        last1 + 1,
-                        vec![
-                            format!("    ld {d0}, {}", o0[1].trim()),
-                            format!("    ld {d1}, {}", o1[1].trim()),
-                        ],
-                    ));
-                }
-            }
-        }
-
-        // Cannot scan past anything that modifies HL or BC or transfers/branches control (calls,
-        // conditional returns/branches, indirect/unknown flow).
-        if eff1.unknown || eff1.flow != ControlFlow::Next || eff1.writes.intersects(hl_set | bc_set)
-        {
-            return None;
-        }
-        if eff1.reads.intersects(bc_set) {
-            inter_reads_bc = true;
-        }
-        if eff1.reads.intersects(hl_set) || eff1.writes.intersects(hl_set) {
-            inter_touches_hl = true;
-        }
-        cursor = last1;
-    }
-    None
-}
-
-/// Scans backward from `edge_pos` in `[p_start, edge_pos)` to plan how a predecessor block can
-/// deliver the join value in `HL` instead of `DE` (#567).
-fn plan_de_pred_to_hl(
-    lines: &[LirLine],
-    kinds: &[RuleKind],
-    p_start: usize,
-    edge_pos: usize,
-    is_uncond: bool,
-    claimed: &HashSet<usize>,
-) -> Option<PredBcRewrite> {
-    let hl_set = RegSet::r16(Reg16::HL);
-    let de_set = RegSet::r16(Reg16::DE);
-    let mut cursor = edge_pos;
-    let mut inter_reads_de = false;
-    let mut inter_touches_hl = false;
-
-    for _ in 0..8 {
-        let last1 = prev_inst_in_block(lines, kinds, p_start, cursor)?;
-        if claimed.contains(&last1) {
-            return None;
-        }
-        let LirItem::Inst(ref inst1) = lines[last1].item else {
-            return None;
-        };
-        let eff1 = inst1.effects();
-
-        // Check 2-instruction `HL <-> DE` copy (works on both conditional and unconditional edges).
-        if let Some(last0) = prev_inst_in_block(lines, kinds, p_start, last1)
-            && !claimed.contains(&last0)
-        {
-            if is_hl_to_de(&kinds[last0], &kinds[last1]) {
-                if is_uncond && !inter_reads_de {
-                    return Some(PredBcRewrite::Delete(last0, last1 + 1));
-                }
-                return Some(PredBcRewrite::Noop);
-            }
-            if is_de_to_hl(&kinds[last0], &kinds[last1]) {
-                return Some(PredBcRewrite::Noop);
-            }
-        }
-
-        if is_uncond && !inter_reads_de && !inter_touches_hl {
-            if is_ex_de_hl(&kinds[last1]) {
+        if is_uncond && !inter_reads_pair && !inter_touches_hl {
+            if pair == Reg16::DE && is_ex_de_hl(&kinds[last1]) {
                 return Some(PredBcRewrite::Delete(last1, last1 + 1));
             }
             if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[last1] {
-                if mnemonic == "ld" && ops.len() == 2 && ops[0].eq_ignore_ascii_case("de") {
+                if mnemonic == "ld" && ops.len() == 2 && ops[0].eq_ignore_ascii_case(pair_name) {
                     let src = ops[1].trim();
                     if !src.to_ascii_lowercase().contains("hl") {
                         return Some(PredBcRewrite::Replace(
@@ -619,7 +488,10 @@ fn plan_de_pred_to_hl(
                             vec![format!("    ld hl, {src}")],
                         ));
                     }
-                } else if mnemonic == "pop" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("de") {
+                } else if mnemonic == "pop"
+                    && ops.len() == 1
+                    && ops[0].eq_ignore_ascii_case(pair_name)
+                {
                     return Some(PredBcRewrite::Replace(
                         last1,
                         last1 + 1,
@@ -630,11 +502,14 @@ fn plan_de_pred_to_hl(
             if let Some(last0) = prev_inst_in_block(lines, kinds, p_start, last1)
                 && !claimed.contains(&last0)
             {
-                if is_pair_copy(&kinds[last0], &kinds[last1], "d", "e", "b", "c") {
+                if is_pair_copy(&kinds[last0], &kinds[last1], hi, lo, other_hi, other_lo) {
                     return Some(PredBcRewrite::Replace(
                         last0,
                         last1 + 1,
-                        vec!["    ld h, b".to_string(), "    ld l, c".to_string()],
+                        vec![
+                            format!("    ld h, {other_hi}"),
+                            format!("    ld l, {other_lo}"),
+                        ],
                     ));
                 }
                 if let (
@@ -653,21 +528,21 @@ fn plan_de_pred_to_hl(
                     && m1 == "ld"
                     && o0.len() == 2
                     && o1.len() == 2
-                    && ((o0[0].eq_ignore_ascii_case("d") && o1[0].eq_ignore_ascii_case("e"))
-                        || (o0[0].eq_ignore_ascii_case("e") && o1[0].eq_ignore_ascii_case("d")))
+                    && ((o0[0].eq_ignore_ascii_case(hi) && o1[0].eq_ignore_ascii_case(lo))
+                        || (o0[0].eq_ignore_ascii_case(lo) && o1[0].eq_ignore_ascii_case(hi)))
                     && is_non_hl_byte_src(&o0[1])
                     && is_non_hl_byte_src(&o1[1])
-                    && !o0[1].eq_ignore_ascii_case("d")
-                    && !o0[1].eq_ignore_ascii_case("e")
-                    && !o1[1].eq_ignore_ascii_case("d")
-                    && !o1[1].eq_ignore_ascii_case("e")
+                    && !o0[1].eq_ignore_ascii_case(hi)
+                    && !o0[1].eq_ignore_ascii_case(lo)
+                    && !o1[1].eq_ignore_ascii_case(hi)
+                    && !o1[1].eq_ignore_ascii_case(lo)
                 {
-                    let d0 = if o0[0].eq_ignore_ascii_case("d") {
+                    let d0 = if o0[0].eq_ignore_ascii_case(hi) {
                         "h"
                     } else {
                         "l"
                     };
-                    let d1 = if o1[0].eq_ignore_ascii_case("d") {
+                    let d1 = if o1[0].eq_ignore_ascii_case(hi) {
                         "h"
                     } else {
                         "l"
@@ -684,12 +559,14 @@ fn plan_de_pred_to_hl(
             }
         }
 
-        if eff1.unknown || eff1.flow != ControlFlow::Next || eff1.writes.intersects(hl_set | de_set)
+        if eff1.unknown
+            || eff1.flow != ControlFlow::Next
+            || eff1.writes.intersects(hl_set | pair_set)
         {
             return None;
         }
-        if eff1.reads.intersects(de_set) {
-            inter_reads_de = true;
+        if eff1.reads.intersects(pair_set) {
+            inter_reads_pair = true;
         }
         if eff1.reads.intersects(hl_set) || eff1.writes.intersects(hl_set) {
             inter_touches_hl = true;
@@ -699,30 +576,25 @@ fn plan_de_pred_to_hl(
     None
 }
 
-/// Pass 2: CFG join `BC -> HL` phi coalescing.
-/// When a join label `L:` begins with `ld h, b; ld l, c` (with `BC` dead immediately after)
-/// and every CFG predecessor reaches `L:` via an unconditional edge (`jp L`, `jr L`, or
-/// fall-through) whose trailing `BC` materialization can be rewritten directly to `HL`
-/// (or dropped if already `ld b, h; ld c, l`), eliminate the `BC` round-trip across the join.
-fn coalesce_cfg_join_bc_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
+/// Pass 2: CFG join `BC/DE -> HL` phi coalescing (#567).
+fn coalesce_cfg_join_pair_to_hl(lines: &[LirLine], pair: Reg16) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end) in fn_spans {
-        // Bail out conservatively on functions with inline asm, volatile barriers, or indirect jumps.
         let unsafe_fn = (start..end).any(|k| {
             matches!(
                 lines[k].annotations.region,
                 Some(LirRegion::AsmBegin | LirRegion::VolatileBegin)
-            ) || matches!(&kinds[k], RuleKind::Inst { inst, .. }
-                if matches!(inst.effects().flow, ControlFlow::Unknown | ControlFlow::Indirect { .. }))
+            ) || matches!(
+                lines[k].item,
+                LirItem::Inst(LirInst::JpInd(_) | LirInst::Raw(_))
+            )
         });
         if unsafe_fn {
-            for l in &lines[start..end] {
-                out.push(l.clone());
-            }
+            out.extend_from_slice(&lines[start..end]);
             continue;
         }
 
@@ -732,324 +604,96 @@ fn coalesce_cfg_join_bc_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                 label_pos.insert(lbl.as_str(), start + idx);
             }
         }
-        // Track labels referenced outside direct branch targets (e.g. jump tables / `ld hl, lbl`).
         let mut non_branch_refs: HashSet<&str> = HashSet::new();
         for kind in &kinds[start..end] {
             if let RuleKind::Inst { mnemonic, ops, .. } = kind {
-                let is_br = matches!(mnemonic.as_str(), "jp" | "jr" | "djnz");
-                for (oi, op) in ops.iter().enumerate() {
-                    if !(is_br && oi + 1 == ops.len()) && label_pos.contains_key(op.as_str()) {
-                        non_branch_refs.insert(op.as_str());
+                let is_direct_br = matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call");
+                for op in ops {
+                    let s = op.trim();
+                    if label_pos.contains_key(s) && !is_direct_br {
+                        non_branch_refs.insert(s);
                     }
                 }
             }
         }
 
-        // Partition `start..end` into basic blocks.
         let mut block_starts: Vec<usize> = vec![start];
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             match kind {
-                RuleKind::Label(_) if idx > start => block_starts.push(idx),
-                RuleKind::Inst { mnemonic, .. } => {
-                    if matches!(
+                RuleKind::Label(_) if idx > start => {
+                    if *block_starts.last().unwrap() != idx {
+                        block_starts.push(idx);
+                    }
+                }
+                RuleKind::Inst { mnemonic, ops, .. } => {
+                    let is_term = matches!(
                         mnemonic.as_str(),
-                        "ret" | "reti" | "retn" | "halt" | "jp" | "jr" | "djnz"
-                    ) && idx + 1 < end
-                    {
+                        "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
+                    ) && (mnemonic != "ret" || ops.is_empty());
+                    if is_term && idx + 1 < end && *block_starts.last().unwrap() != idx + 1 {
                         block_starts.push(idx + 1);
                     }
                 }
                 _ => {}
             }
         }
-        block_starts.sort_unstable();
-        block_starts.dedup();
         let nb = block_starts.len();
-        let mut pos_to_bb: HashMap<usize, usize> = HashMap::with_capacity(nb);
-        for (bi, &bs) in block_starts.iter().enumerate() {
-            pos_to_bb.insert(bs, bi);
-        }
-        let bb_end = |bi: usize| -> usize {
-            if bi + 1 < nb {
-                block_starts[bi + 1]
-            } else {
-                end
+        let bb_end = |b: usize| if b + 1 < nb { block_starts[b + 1] } else { end };
+        let label_to_bb: HashMap<&str, usize> = {
+            let mut m = HashMap::new();
+            for (bi, &bs) in block_starts.iter().enumerate() {
+                if let RuleKind::Label(lbl) = &kinds[bs] {
+                    m.insert(lbl.as_str(), bi);
+                }
             }
+            m
         };
 
-        // Incoming edges to each block: `(pred_bb, is_unconditional, edge_inst_or_end)`.
         let mut in_edges: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); nb];
         for bi in 0..nb {
             let b_start = block_starts[bi];
             let b_end = bb_end(bi);
-            let last_inst = (b_start..b_end)
-                .rev()
-                .find(|&k| matches!(kinds[k], RuleKind::Inst { .. }));
-            let mut falls_through = true;
-            let mut fallthrough_uncond = true;
-            if let Some(li) = last_inst
-                && let RuleKind::Inst { mnemonic, ops, .. } = &kinds[li]
-            {
-                let is_uncond_jmp = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
-                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
-                    && let Some(t) = ops.last()
-                    && let Some(&tp) = label_pos.get(t.as_str())
-                    && let Some(&tbb) = pos_to_bb.get(&tp)
-                {
-                    if mnemonic != "djnz" {
-                        in_edges[tbb].push((bi, is_uncond_jmp, li));
-                    } else {
-                        // `djnz` decrements B, so HL != BC on the taken edge; mark as unrewritable.
-                        in_edges[tbb].push((bi, false, b_start));
-                    }
+            let Some(last_idx) = prev_inst_in_block(lines, &kinds, b_start, b_end) else {
+                if bi + 1 < nb {
+                    in_edges[bi + 1].push((bi, true, b_end));
                 }
-                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "ret") && !ops.is_empty() {
-                    fallthrough_uncond = false;
-                }
-                falls_through = !(matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
-                    && ops.is_empty()
-                    || is_uncond_jmp);
-            }
-            if falls_through && bi + 1 < nb {
-                in_edges[bi + 1].push((bi, fallthrough_uncond, b_end));
-            }
-        }
-
-        let mut replace_spans: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
-        let mut claimed: HashSet<usize> = HashSet::new();
-
-        for bi in 1..nb {
-            let b_start = block_starts[bi];
-            let RuleKind::Label(lbl) = &kinds[b_start] else {
                 continue;
             };
-            if non_branch_refs.contains(lbl.as_str()) || in_edges[bi].is_empty() {
-                continue;
-            }
-            let Some(j0) = next_inst_in_block(lines, &kinds, bb_end(bi), b_start + 1) else {
-                continue;
-            };
-            let Some(j1) = next_inst_in_block(lines, &kinds, bb_end(bi), j0 + 1) else {
-                continue;
-            };
-            if !is_bc_to_hl(&kinds[j0], &kinds[j1]) {
-                continue;
-            }
-            if !super::index_copy::is_dead_at_for_bc_removal(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                j1 + 1,
-                RegSet::r16(Reg16::BC),
-                FlagSet::NONE,
-            ) {
-                continue;
-            }
-            if claimed.contains(&j0) || claimed.contains(&j1) {
-                continue;
-            }
-
-            // Every predecessor edge must deliver the join value in HL (either already equal via
-            // an earlier HL<->BC copy, or by rewriting its trailing BC def on unconditional edges).
-            let mut pred_plans: Vec<PredBcRewrite> = Vec::new();
-            let mut all_ok = true;
-            for &(pbb, is_uncond, edge_pos) in &in_edges[bi] {
-                if pbb == bi {
-                    all_ok = false;
-                    break;
-                }
-                let p_start = block_starts[pbb];
-                if let Some(plan) =
-                    plan_bc_pred_to_hl(lines, &kinds, p_start, edge_pos, is_uncond, &claimed)
-                {
-                    pred_plans.push(plan);
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-
-            if !all_ok || pred_plans.is_empty() {
-                continue;
-            }
-
-            // Parse all replacements before committing.
-            let mut parsed_plans: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
-            for plan in pred_plans {
-                match plan {
-                    PredBcRewrite::Noop => {}
-                    PredBcRewrite::Delete(s, e) => parsed_plans.push((s, e, Vec::new())),
-                    PredBcRewrite::Replace(s, e, texts) => {
-                        if let Some(parsed) = parse_lines_checked(&texts) {
-                            parsed_plans.push((s, e, parsed));
-                        } else {
-                            all_ok = false;
-                            break;
+            match &kinds[last_idx] {
+                RuleKind::Inst { mnemonic, ops, .. } => match mnemonic.as_str() {
+                    "ret" | "reti" | "retn" | "halt" if ops.is_empty() => {}
+                    "jp" | "jr" if ops.len() == 1 => {
+                        if let Some(&tbb) = label_to_bb.get(ops[0].as_str()) {
+                            in_edges[tbb].push((bi, true, last_idx));
                         }
                     }
-                }
-            }
-            if !all_ok {
-                continue;
-            }
-            // Ensure no two plans touch overlapping lines (e.g. duplicate edges).
-            let mut local_touch: HashSet<usize> = HashSet::new();
-            local_touch.insert(j0);
-            local_touch.insert(j1);
-            for &(s, e, _) in &parsed_plans {
-                for k in s..e {
-                    if !local_touch.insert(k) {
-                        all_ok = false;
-                        break;
+                    "jp" | "jr" | "djnz" => {
+                        if let Some(tgt) = ops.last()
+                            && let Some(&tbb) = label_to_bb.get(tgt.as_str())
+                        {
+                            in_edges[tbb].push((bi, false, last_idx));
+                        }
+                        if bi + 1 < nb {
+                            in_edges[bi + 1].push((bi, false, last_idx));
+                        }
                     }
-                }
-                if !all_ok {
-                    break;
-                }
-            }
-            if !all_ok {
-                continue;
-            }
-
-            claimed.extend(local_touch);
-            replace_spans.insert(j0, (j1 + 1, Vec::new()));
-            for (s, e, repl) in parsed_plans {
-                replace_spans.insert(s, (e, repl));
-            }
-            changed = true;
-        }
-
-        let mut i = start;
-        while i < end {
-            if let Some((after, repl)) = replace_spans.remove(&i) {
-                for l in repl {
-                    out.push(l);
-                }
-                i = after;
-            } else {
-                out.push(lines[i].clone());
-                i += 1;
-            }
-        }
-    }
-
-    (out, changed)
-}
-
-/// Pass 2b: CFG join `DE -> HL` phi coalescing (#567).
-/// When a join label `L:` begins with `ex de, hl` or `ld h, d; ld l, e` (with `DE` dead
-/// immediately after) and every predecessor delivers or can be rewritten to deliver the join value
-/// directly in `HL`, drop the join copy and rewrite predecessors accordingly.
-fn coalesce_cfg_join_de_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = collect_fn_spans(lines, &kinds);
-    let mut out = LineBuffer::with_capacity(lines.len());
-    let mut changed = false;
-
-    for (start, end) in fn_spans {
-        let unsafe_fn = (start..end).any(|k| {
-            matches!(
-                lines[k].annotations.region,
-                Some(LirRegion::AsmBegin | LirRegion::VolatileBegin)
-            ) || matches!(&kinds[k], RuleKind::Inst { inst, .. }
-                if matches!(inst.effects().flow, ControlFlow::Unknown | ControlFlow::Indirect { .. }))
-        });
-        if unsafe_fn {
-            for l in &lines[start..end] {
-                out.push(l.clone());
-            }
-            continue;
-        }
-
-        let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, kind) in kinds[start..end].iter().enumerate() {
-            if let RuleKind::Label(lbl) = kind {
-                label_pos.insert(lbl.as_str(), start + idx);
-            }
-        }
-        let mut non_branch_refs: HashSet<&str> = HashSet::new();
-        for kind in &kinds[start..end] {
-            if let RuleKind::Inst { mnemonic, ops, .. } = kind {
-                let is_br = matches!(mnemonic.as_str(), "jp" | "jr" | "djnz");
-                for (oi, op) in ops.iter().enumerate() {
-                    if !(is_br && oi + 1 == ops.len()) && label_pos.contains_key(op.as_str()) {
-                        non_branch_refs.insert(op.as_str());
+                    _ => {
+                        if bi + 1 < nb {
+                            in_edges[bi + 1].push((bi, true, b_end));
+                        }
+                    }
+                },
+                _ => {
+                    if bi + 1 < nb {
+                        in_edges[bi + 1].push((bi, true, b_end));
                     }
                 }
             }
         }
 
-        let mut block_starts: Vec<usize> = vec![start];
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            match kind {
-                RuleKind::Label(_) if idx > start => block_starts.push(idx),
-                RuleKind::Inst { mnemonic, .. } => {
-                    if matches!(
-                        mnemonic.as_str(),
-                        "ret" | "reti" | "retn" | "halt" | "jp" | "jr" | "djnz"
-                    ) && idx + 1 < end
-                    {
-                        block_starts.push(idx + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        block_starts.sort_unstable();
-        block_starts.dedup();
-        let nb = block_starts.len();
-        let mut pos_to_bb: HashMap<usize, usize> = HashMap::with_capacity(nb);
-        for (bi, &bs) in block_starts.iter().enumerate() {
-            pos_to_bb.insert(bs, bi);
-        }
-        let bb_end = |bi: usize| -> usize {
-            if bi + 1 < nb {
-                block_starts[bi + 1]
-            } else {
-                end
-            }
-        };
-
-        let mut in_edges: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); nb];
-        for bi in 0..nb {
-            let b_start = block_starts[bi];
-            let b_end = bb_end(bi);
-            let last_inst = (b_start..b_end)
-                .rev()
-                .find(|&k| matches!(kinds[k], RuleKind::Inst { .. }));
-            let mut falls_through = true;
-            let mut fallthrough_uncond = true;
-            if let Some(li) = last_inst
-                && let RuleKind::Inst { mnemonic, ops, .. } = &kinds[li]
-            {
-                let is_uncond_jmp = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
-                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
-                    && let Some(t) = ops.last()
-                    && let Some(&tp) = label_pos.get(t.as_str())
-                    && let Some(&tbb) = pos_to_bb.get(&tp)
-                {
-                    if mnemonic != "djnz" {
-                        in_edges[tbb].push((bi, is_uncond_jmp, li));
-                    } else {
-                        // `djnz` decrements B, so HL != BC on the taken edge; mark as unrewritable.
-                        in_edges[tbb].push((bi, false, b_start));
-                    }
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "ret") && !ops.is_empty() {
-                    fallthrough_uncond = false;
-                }
-                falls_through = !(matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt")
-                    && ops.is_empty()
-                    || is_uncond_jmp);
-            }
-            if falls_through && bi + 1 < nb {
-                in_edges[bi + 1].push((bi, fallthrough_uncond, b_end));
-            }
-        }
-
-        let mut replace_spans: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
         let mut claimed: HashSet<usize> = HashSet::new();
+        let mut deletions: HashSet<usize> = HashSet::new();
+        let mut replacements: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
 
         for bi in 1..nb {
             let b_start = block_starts[bi];
@@ -1062,27 +706,38 @@ fn coalesce_cfg_join_de_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
             let Some(j0) = next_inst_in_block(lines, &kinds, bb_end(bi), b_start + 1) else {
                 continue;
             };
-            let join_end = if is_ex_de_hl(&kinds[j0]) {
+            let join_end = if pair == Reg16::DE && is_ex_de_hl(&kinds[j0]) {
                 j0 + 1
             } else if let Some(j1) = next_inst_in_block(lines, &kinds, bb_end(bi), j0 + 1)
-                && is_de_to_hl(&kinds[j0], &kinds[j1])
+                && ((pair == Reg16::BC && is_bc_to_hl(&kinds[j0], &kinds[j1]))
+                    || (pair == Reg16::DE && is_de_to_hl(&kinds[j0], &kinds[j1])))
             {
                 j1 + 1
             } else {
                 continue;
             };
-            if !is_dead_at(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                join_end,
-                RegSet::r16(Reg16::DE),
-                FlagSet::NONE,
-            ) {
-                continue;
-            }
-            if (j0..join_end).any(|k| claimed.contains(&k)) {
+            let pair_dead = if pair == Reg16::BC {
+                super::index_copy::is_dead_at_for_bc_removal(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    join_end,
+                    RegSet::r16(Reg16::BC),
+                    FlagSet::NONE,
+                )
+            } else {
+                is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    join_end,
+                    RegSet::r16(Reg16::DE),
+                    FlagSet::NONE,
+                )
+            };
+            if !pair_dead || (j0..join_end).any(|k| claimed.contains(&k)) {
                 continue;
             }
 
@@ -1094,76 +749,87 @@ fn coalesce_cfg_join_de_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                     break;
                 }
                 let p_start = block_starts[pbb];
-                if let Some(plan) =
-                    plan_de_pred_to_hl(lines, &kinds, p_start, edge_pos, is_uncond, &claimed)
-                {
+                if let Some(plan) = plan_pair_pred_to_hl(
+                    pair, lines, &kinds, p_start, edge_pos, is_uncond, &claimed,
+                ) {
                     pred_plans.push(plan);
                 } else {
                     all_ok = false;
                     break;
                 }
             }
-            if !all_ok || pred_plans.is_empty() {
+            if !all_ok {
                 continue;
             }
 
-            let mut parsed_plans: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
-            for plan in pred_plans {
+            let mut overlap = false;
+            let mut pending_claim: HashSet<usize> = (j0..join_end).collect();
+            let mut parsed_reps: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
+            for plan in &pred_plans {
                 match plan {
                     PredBcRewrite::Noop => {}
-                    PredBcRewrite::Delete(s, e) => parsed_plans.push((s, e, Vec::new())),
-                    PredBcRewrite::Replace(s, e, texts) => {
-                        if let Some(parsed) = parse_lines_checked(&texts) {
-                            parsed_plans.push((s, e, parsed));
-                        } else {
-                            all_ok = false;
-                            break;
+                    PredBcRewrite::Delete(a, b) => {
+                        for k in *a..*b {
+                            if !pending_claim.insert(k) {
+                                overlap = true;
+                                break;
+                            }
+                        }
+                    }
+                    PredBcRewrite::Replace(a, b, texts) => {
+                        for k in *a..*b {
+                            if !pending_claim.insert(k) {
+                                overlap = true;
+                                break;
+                            }
+                        }
+                        if !overlap {
+                            if let Some(parsed) = parse_lines_checked(texts) {
+                                parsed_reps.push((*a, *b, parsed));
+                            } else {
+                                overlap = true;
+                            }
                         }
                     }
                 }
-            }
-            if !all_ok {
-                continue;
-            }
-
-            let mut local_touch: HashSet<usize> = HashSet::new();
-            for k in j0..join_end {
-                local_touch.insert(k);
-            }
-            for &(s, e, _) in &parsed_plans {
-                for k in s..e {
-                    if !local_touch.insert(k) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if !all_ok {
+                if overlap {
                     break;
                 }
             }
-            if !all_ok {
+            if overlap {
                 continue;
             }
 
-            claimed.extend(local_touch);
-            replace_spans.insert(j0, (join_end, Vec::new()));
-            for (s, e, repl) in parsed_plans {
-                replace_spans.insert(s, (e, repl));
+            claimed.extend(pending_claim);
+            for k in j0..join_end {
+                deletions.insert(k);
+            }
+            for plan in pred_plans {
+                if let PredBcRewrite::Delete(a, b) = plan {
+                    for k in a..b {
+                        deletions.insert(k);
+                    }
+                }
+            }
+            for (a, b, parsed) in parsed_reps {
+                replacements.insert(a, (b, parsed));
             }
             changed = true;
         }
 
         let mut i = start;
         while i < end {
-            if let Some((after, repl)) = replace_spans.remove(&i) {
-                for l in repl {
-                    out.push(l);
-                }
-                i = after;
-            } else {
-                out.push(lines[i].clone());
-                i += 1;
+            if let Some((b, rep)) = replacements.get(&i) {
+                out.extend_from_slice(rep);
+                i = *b;
+                continue;
             }
+            if deletions.contains(&i) {
+                i += 1;
+                continue;
+            }
+            out.push(lines[i].clone());
+            i += 1;
         }
     }
 
