@@ -633,12 +633,12 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
+        let fn_sb = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied(),
+            _ => None,
+        };
         let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, ranges)
         else {
-            let fn_sb = match &kinds[start] {
-                RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied(),
-                _ => None,
-            };
             if let Some((lo, hi)) = fn_sb
                 && eliminate_dead_sb_stores_in_span(
                     lines,
@@ -849,9 +849,33 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             }
         }
 
-        for idx in start..end {
-            if !drop[idx - start] {
-                out.push(lines[idx].clone());
+        let sb_excluded = fn_sb
+            .is_some_and(|(lo, hi)| !safe_ranges.iter().any(|&(slo, shi)| slo <= lo && hi <= shi));
+        if sb_excluded {
+            let (lo, hi) = fn_sb.unwrap();
+            let mut span_lines: Vec<LirLine> = Vec::with_capacity(end - start);
+            for idx in start..end {
+                if !drop[idx - start] {
+                    span_lines.push(lines[idx].clone());
+                }
+            }
+            let span_kinds: Vec<RuleKind> = span_lines.iter().map(rule_view).collect();
+            if eliminate_dead_sb_stores_in_span(
+                &span_lines,
+                &span_kinds,
+                0,
+                span_lines.len(),
+                uchiguri_base,
+                (lo, hi),
+                &mut out,
+            ) {
+                changed = true;
+            }
+        } else {
+            for idx in start..end {
+                if !drop[idx - start] {
+                    out.push(lines[idx].clone());
+                }
             }
         }
     }
@@ -859,7 +883,9 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
 }
 
 /// Straight-line per-BB fallback for single-block scratch slots (`fn_sb_ranges`) in functions
-/// containing inline asm where full CFG construction bails out (e.g. `vshift` `jp (iy)` / `ldi`).
+/// where full CFG construction bails out (e.g. inline asm `jp (iy)` / `ldi`) or where an
+/// unrelated basic block's `ld hl, __aun_ram + k` excluded the single-block range from
+/// `cfg.safe_ranges` (#912).
 fn eliminate_dead_sb_stores_in_span(
     lines: &[LirLine],
     kinds: &[RuleKind],
@@ -870,6 +896,59 @@ fn eliminate_dead_sb_stores_in_span(
     out: &mut LineBuffer,
 ) -> bool {
     let (lo, hi) = sb_range;
+    let is_ram_addr_load = |mnemonic: &str, ops: &crate::peephole::view::Ops| -> bool {
+        mnemonic == "ld"
+            && ops.len() == 2
+            && matches!(
+                ops[0].to_ascii_lowercase().as_str(),
+                "hl" | "de" | "bc" | "ix" | "iy"
+            )
+            && !ops[1].starts_with('(')
+            && (if uchiguri_base.is_some() {
+                ops[1].contains("__aun_ram")
+            } else {
+                immediate_value(&ops[1]).is_some_and(|a| a >= lo && a < hi)
+            })
+    };
+
+    // Pre-mark straight-line BB segments that materialize a `__aun_ram`/scratch address into a
+    // register pair. Single-block scratch slots are never live across BB boundaries and never
+    // have their address taken in IR, so an indirect `(hl)`/`(de)`/`(bc)` in a BB with no
+    // RAM-address load cannot alias a single-block scratch slot.
+    let mut bb_has_ram_addr = vec![false; end - start];
+    let mut seg_start = start;
+    let mut seg_flag = false;
+    for idx in start..end {
+        match &kinds[idx] {
+            RuleKind::Label(_) | RuleKind::Directive => {
+                if seg_flag {
+                    bb_has_ram_addr[(seg_start - start)..(idx - start)].fill(true);
+                }
+                seg_start = idx + 1;
+                seg_flag = false;
+            }
+            RuleKind::Inst { mnemonic, ops, .. } => {
+                if is_ram_addr_load(mnemonic, ops) {
+                    seg_flag = true;
+                }
+                if matches!(
+                    mnemonic.as_str(),
+                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
+                ) {
+                    if seg_flag {
+                        bb_has_ram_addr[(seg_start - start)..=(idx - start)].fill(true);
+                    }
+                    seg_start = idx + 1;
+                    seg_flag = false;
+                }
+            }
+            RuleKind::EmptyOrComment => {}
+        }
+    }
+    if seg_flag && seg_start < end {
+        bb_has_ram_addr[(seg_start - start)..(end - start)].fill(true);
+    }
+
     let mut drop = vec![false; end - start];
     let mut changed = false;
     let mut live_bytes: HashSet<MemAddr> = HashSet::new();
@@ -906,7 +985,7 @@ fn eliminate_dead_sb_stores_in_span(
             RuleKind::Inst { mnemonic, ops, .. } => {
                 if matches!(
                     mnemonic.as_str(),
-                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn"
+                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
                 ) {
                     live_bytes.clear();
                     all_sb_live = false;
@@ -931,6 +1010,10 @@ fn eliminate_dead_sb_stores_in_span(
                         }
                         continue;
                     }
+                    if is_ram_addr_load(mnemonic, ops) {
+                        all_sb_live = true;
+                        continue;
+                    }
                     if let Some(addr) = memory_address(&ops[1]) {
                         for off in 0..reg_byte_width(&ops[0]) {
                             live_bytes.insert(addr.add(off));
@@ -938,10 +1021,12 @@ fn eliminate_dead_sb_stores_in_span(
                         continue;
                     }
                 }
-                if ops.iter().any(|o| {
-                    let t = o.trim();
-                    t.starts_with('(') && t.ends_with(')') && memory_address(o).is_none()
-                }) {
+                if bb_has_ram_addr[idx - start]
+                    && ops.iter().any(|o| {
+                        let t = o.trim();
+                        t.starts_with('(') && t.ends_with(')') && memory_address(o).is_none()
+                    })
+                {
                     all_sb_live = true;
                 }
             }
@@ -2197,5 +2282,45 @@ foo:
         assert!(!got.contains("__aun_ram + 2"), "{got}");
         assert!(!got.contains("__aun_ram + 10"), "{got}");
         assert!(got.contains("__aun_ram + 6"), "{got}");
+    }
+
+    #[test]
+    fn issue912_sb_dead_stores_eliminated_when_other_bb_uses_hl_static_base() {
+        // Repro for #912 comment: another BB has `ld hl, __aun_ram + 47` inside the same
+        // single-block scratch range, which excludes that range from `cfg.safe_ranges`.
+        // Dead SB stores in clean BBs (including one followed by `ld a, (hl)` dereferencing a
+        // non-RAM pointer) must still be eliminated, while a store in a BB that loads
+        // `ld hl, __aun_ram + ...` before `(hl)` must be preserved.
+        let asm = "__aun_ram = 0xC000
+foo:
+    ld hl, __aun_ram + 47
+    ld a, (hl)
+    jr z, foo_bb2
+foo_bb1:
+    ld h, 0x00
+    add hl, de
+    ld (__aun_ram + 52), hl
+    ld a, (hl)
+    ld (__aun_ram + 112), a
+    ret
+foo_bb2:
+    ld hl, __aun_ram + 50
+    ld (__aun_ram + 50), a
+    ld a, (hl)
+    ret";
+        let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc040)])]);
+        let sb = HashMap::from([("foo".to_string(), (0xc02e, 0xc038))]);
+        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+        let (out, changed) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+        let got = out.join("\n");
+        assert!(changed, "expected dead SB store to be eliminated:\n{got}");
+        assert!(
+            !got.contains("ld (__aun_ram + 52), hl"),
+            "dead SB store in clean BB followed by ld a, (hl) must be dropped:\n{got}"
+        );
+        assert!(
+            got.contains("ld (__aun_ram + 50), a"),
+            "store in BB with ld hl, __aun_ram + 50 followed by ld a, (hl) must be kept:\n{got}"
+        );
     }
 }
