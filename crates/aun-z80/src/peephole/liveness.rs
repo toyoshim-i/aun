@@ -12,6 +12,103 @@ pub(super) struct CalleeLiveness<'a> {
     pub fn_clobbers: Option<&'a HashMap<&'a str, RegSet>>,
     pub fn_kills_a: Option<&'a HashSet<&'a str>>,
     pub fn_no_hl_input: Option<&'a HashSet<&'a str>>,
+    pub fn_entry_dead_mask: Option<&'a HashMap<String, u8>>,
+}
+
+/// Scans a straight-line caller-save span `push <pair> ... pop <pair>` starting at `push_idx`,
+/// returning `Some(pop_idx)` when the tracked subset `tracked` of `<pair>` is never read inside
+/// the span before being overwritten and the span restores `<pair>` with matching `pop <pair>`.
+fn match_caller_save_push_pop(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    push_idx: usize,
+    pair: Reg16,
+    mut inner_live: RegSet,
+) -> Option<usize> {
+    let mut sp_depth: i32 = 1;
+    let mut k = push_idx + 1;
+    let mut steps = 0usize;
+    while k < end && steps < 32 {
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => {
+                if lines[k].annotations.region == Some(LirRegion::AsmBegin) {
+                    return None;
+                }
+                k += 1;
+                continue;
+            }
+            RuleKind::Label(_) | RuleKind::Directive => return None,
+            RuleKind::Inst { .. } => {
+                steps += 1;
+                let LirItem::Inst(ref inst) = lines[k].item else {
+                    return None;
+                };
+                match inst {
+                    LirInst::Pop(p) if sp_depth == 1 => {
+                        return (*p == pair).then_some(k);
+                    }
+                    LirInst::Pop(_) => {
+                        sp_depth -= 1;
+                        inner_live = inner_live.without(inst.effects().writes);
+                    }
+                    LirInst::Push(_) => {
+                        if inst.effects().reads.intersects(inner_live) {
+                            return None;
+                        }
+                        sp_depth += 1;
+                    }
+                    LirInst::Call { target, cond: None } => {
+                        if let Some(uses) = &lines[k].annotations.uses {
+                            let use_set = uses
+                                .iter()
+                                .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
+                            if use_set.intersects(inner_live) {
+                                return None;
+                            }
+                        } else if let Some((reads, _)) = known_runtime_call_abi(target) {
+                            if reads.intersects(inner_live) {
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.reads.intersects(inner_live)
+                        {
+                            return None;
+                        }
+                        inner_live = inner_live.without(eff.writes);
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Converts a `size_peep` 7-bit entry-dead mask (`a=1,b=2,c=4,d=8,e=16,h=32,l=64`) to `RegSet`.
+fn dead_mask_to_regset(mask: u8) -> RegSet {
+    let mut set = RegSet::NONE;
+    for (bit, r) in [
+        (1 << 0, Reg8::A),
+        (1 << 1, Reg8::B),
+        (1 << 2, Reg8::C),
+        (1 << 3, Reg8::D),
+        (1 << 4, Reg8::E),
+        (1 << 5, Reg8::H),
+        (1 << 6, Reg8::L),
+    ] {
+        if (mask & bit) != 0 {
+            set |= RegSet::r8(r);
+        }
+    }
+    set
 }
 
 /// Returns `(reads, clobbers)` for Aun compiler-emitted arithmetic runtime helpers whose exact
@@ -35,6 +132,19 @@ pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
     }
 }
 
+/// How `ret` instructions are modeled during liveness analysis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetPolicy {
+    /// Respect `@live=` on `ret`; unannotated `ret` conservatively assumes all regs live.
+    Strict,
+    /// Respect `@live=` on `ret`; unannotated `ret` assumes only ABI return regs (`A|DE|HL`) live.
+    SummaryAbiRet,
+    /// Ignore `BC` in `@live=` on `ret`; unannotated `ret` assumes only ABI return regs live.
+    IgnoreRetBc,
+    /// Callee-entry overwrite check: any `ret` with remaining regs returns `false`.
+    CalleeEntry,
+}
+
 /// Returns `true` when every register in `reg_mask` and every flag in `flag_mask` is guaranteed
 /// dead (overwritten before read, or reaches a `ret` / external exit not reading it) along all
 /// paths starting at `from_idx` inside `..end`.
@@ -48,7 +158,16 @@ pub(super) fn is_dead_at(
     flag_mask: FlagSet,
 ) -> bool {
     is_dead_at_impl(
-        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, false, false, None,
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        flag_mask,
+        RetPolicy::Strict,
+        false,
+        None,
     )
 }
 
@@ -64,7 +183,16 @@ pub(super) fn is_dead_at_tracking_ex_de_hl(
     flag_mask: FlagSet,
 ) -> bool {
     is_dead_at_impl(
-        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, false, true, None,
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        flag_mask,
+        RetPolicy::Strict,
+        true,
+        None,
     )
 }
 
@@ -81,7 +209,40 @@ pub(super) fn is_dead_at_for_bc_removal(
     flag_mask: FlagSet,
 ) -> bool {
     is_dead_at_impl(
-        lines, kinds, end, label_pos, from_idx, reg_mask, flag_mask, true, false, None,
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        flag_mask,
+        RetPolicy::IgnoreRetBc,
+        false,
+        None,
+    )
+}
+
+/// Returns `true` if `reg_mask` is definitely overwritten before any read or `ret` starting at
+/// `from_idx` (used to build interprocedural callee-entry clobber summaries).
+pub(super) fn is_overwritten_on_entry(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    end: usize,
+    label_pos: &HashMap<&str, usize>,
+    from_idx: usize,
+    reg_mask: RegSet,
+) -> bool {
+    is_dead_at_impl(
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from_idx,
+        reg_mask,
+        FlagSet::NONE,
+        RetPolicy::CalleeEntry,
+        false,
+        None,
     )
 }
 
@@ -99,6 +260,11 @@ pub(super) fn is_dead_at_with_summary(
     ignore_ret_bc: bool,
     summary: CalleeLiveness<'_>,
 ) -> bool {
+    let policy = if ignore_ret_bc {
+        RetPolicy::IgnoreRetBc
+    } else {
+        RetPolicy::SummaryAbiRet
+    };
     is_dead_at_impl(
         lines,
         kinds,
@@ -107,7 +273,7 @@ pub(super) fn is_dead_at_with_summary(
         from_idx,
         reg_mask,
         flag_mask,
-        ignore_ret_bc,
+        policy,
         false,
         Some(summary),
     )
@@ -154,7 +320,7 @@ fn is_dead_at_impl(
     from_idx: usize,
     reg_mask: RegSet,
     flag_mask: FlagSet,
-    ignore_ret_bc: bool,
+    ret_policy: RetPolicy,
     track_ex_de_hl: bool,
     summary: Option<CalleeLiveness<'_>>,
 ) -> bool {
@@ -299,6 +465,16 @@ fn is_dead_at_impl(
                             cur += 1;
                             continue;
                         }
+                        if let LirInst::Push(pair @ (Reg16::BC | Reg16::DE | Reg16::HL)) = inst
+                            && rem_flags == FlagSet::NONE
+                            && rem_regs != RegSet::NONE
+                            && rem_regs.without(RegSet::r16(*pair)) == RegSet::NONE
+                            && let Some(pop_idx) =
+                                match_caller_save_push_pop(lines, kinds, end, cur, *pair, rem_regs)
+                        {
+                            cur = pop_idx + 1;
+                            continue;
+                        }
                         let eff = inst.effects();
                         if matches!(
                             eff.flow,
@@ -333,26 +509,32 @@ fn is_dead_at_impl(
                                 regs.iter()
                                     .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
                             });
-                            let reg_live = match live_set {
-                                Some(ls) => {
-                                    let eff_ls = if ignore_ret_bc {
-                                        ls.without(RegSet::r16(Reg16::BC))
-                                    } else {
-                                        ls
-                                    };
-                                    eff_ls.intersects(rem_regs)
-                                }
-                                None => {
-                                    if summary.is_some() {
-                                        // Unannotated `ret` in ABI summary mode may return A/DE/HL.
+                            let reg_live = match ret_policy {
+                                RetPolicy::CalleeEntry => rem_regs != RegSet::NONE,
+                                RetPolicy::Strict => match live_set {
+                                    Some(ls) => ls.intersects(rem_regs),
+                                    None => rem_regs != RegSet::NONE,
+                                },
+                                RetPolicy::SummaryAbiRet => match live_set {
+                                    Some(ls) => ls.intersects(rem_regs),
+                                    None => {
                                         let abi_ret = RegSet::r8(Reg8::A)
                                             | RegSet::r16(Reg16::DE)
                                             | RegSet::r16(Reg16::HL);
                                         abi_ret.intersects(rem_regs)
-                                    } else {
-                                        rem_regs != RegSet::NONE
                                     }
-                                }
+                                },
+                                RetPolicy::IgnoreRetBc => match live_set {
+                                    Some(ls) => {
+                                        ls.without(RegSet::r16(Reg16::BC)).intersects(rem_regs)
+                                    }
+                                    None => {
+                                        let abi_ret = RegSet::r8(Reg8::A)
+                                            | RegSet::r16(Reg16::DE)
+                                            | RegSet::r16(Reg16::HL);
+                                        abi_ret.intersects(rem_regs)
+                                    }
+                                },
                             };
                             if reg_live {
                                 return false;
@@ -457,6 +639,11 @@ fn is_dead_at_impl(
                                         continue;
                                     }
                                 }
+                                if let Some(dead_map) = sum.fn_entry_dead_mask
+                                    && let Some(&mask) = dead_map.get(target)
+                                {
+                                    rem_regs = rem_regs.without(dead_mask_to_regset(mask));
+                                }
                                 if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
                                     break;
                                 }
@@ -557,8 +744,20 @@ pub(super) fn build_label_pos(
 }
 
 /// Bridge for legacy `&[String]` peepholes (`size_peep*.rs`): parses only the enclosing
-/// function around `start` into typed `LirLine`s and delegates to [`is_dead_at`].
+/// function around `start` into typed `LirLine`s and delegates to [`is_dead_at_impl`].
 pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags: FlagSet) -> bool {
+    str_is_dead_at_with_options(lines, start, regs, flags, false, None)
+}
+
+/// Extended string-slice liveness bridge allowing `assume_abi_ret` and optional callee summaries.
+pub(super) fn str_is_dead_at_with_options(
+    lines: &[String],
+    start: usize,
+    regs: RegSet,
+    flags: FlagSet,
+    assume_abi_ret: bool,
+    summary: Option<&CalleeLiveness<'_>>,
+) -> bool {
     if start >= lines.len() {
         return false;
     }
@@ -599,6 +798,7 @@ pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags
             if let Some(lbl) = label_of(&lines[fn_e])
                 && !is_intra_fn_label(lbl, cur_fn)
                 && !is_local_lbl(lbl)
+                && !cur_fn.is_some_and(|f| lbl.strip_prefix(f).is_some_and(|r| r.starts_with('_')))
             {
                 break;
             }
@@ -630,7 +830,12 @@ pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags
     let parsed = LirLine::parse_legacy_lines(&norm_lines);
     let kinds: Vec<RuleKind> = parsed.iter().map(super::rule_view).collect();
     let label_pos = build_label_pos(&kinds, 0, parsed.len());
-    is_dead_at(
+    let policy = if assume_abi_ret {
+        RetPolicy::IgnoreRetBc
+    } else {
+        RetPolicy::Strict
+    };
+    is_dead_at_impl(
         &parsed,
         &kinds,
         parsed.len(),
@@ -638,5 +843,8 @@ pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags
         start - fn_s,
         regs,
         flags,
+        policy,
+        false,
+        summary.copied(),
     )
 }

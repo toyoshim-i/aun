@@ -31,62 +31,49 @@ fn dead_reg_mask_bit(reg: &str) -> u8 {
     }
 }
 
-fn extract_label_name(line: &str) -> Option<&str> {
-    let code = line.split(';').next().unwrap_or(line).trim();
-    let lbl = code.strip_suffix(':')?;
-    if !lbl.is_empty() && !lbl.contains(char::is_whitespace) && !lbl.starts_with('.') {
-        Some(lbl)
-    } else {
-        None
-    }
-}
-
-fn extract_call_target(line: &str) -> Option<&str> {
-    let code = line.split(';').next().unwrap_or(line).trim();
-    let (mn, rest) = code.split_once(' ')?;
-    if mn != "call" {
-        return None;
-    }
-    let op = rest.trim();
-    if op.is_empty() || op.contains(',') {
-        return None;
-    }
-    Some(op)
-}
-
 pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<String, u8>> {
-    let raw: Vec<String> = LirLine::into_legacy_lines(lines.to_vec());
-    let view = aun_ir::lir_opt::IndexedView::build(
-        &raw,
-        |l| extract_label_name(l),
-        |l| extract_call_target(l),
-    );
+    use super::RuleKind;
+    use super::liveness::{build_label_pos, collect_fn_spans, is_overwritten_on_entry};
+    use crate::lir::{LirInst, Reg8, RegSet};
+    use std::collections::HashSet;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(super::rule_view).collect();
+    let mut called_targets: HashSet<&str> = HashSet::new();
+    for k in &kinds {
+        if let RuleKind::Inst {
+            inst: LirInst::Call { target, cond: None },
+            ..
+        } = k
+        {
+            called_targets.insert(target.as_str());
+        }
+    }
+    let fn_spans = collect_fn_spans(lines, &kinds);
     let mut map: HashMap<String, u8> = HashMap::new();
-    for (idx, line) in raw.iter().enumerate() {
-        let Some(lbl) = extract_label_name(line) else {
+    for (fn_s, fn_e) in fn_spans {
+        let RuleKind::Label(lbl) = &kinds[fn_s] else {
             continue;
         };
-        if !view.called_targets.contains(lbl) {
+        if !called_targets.contains(lbl.as_str()) {
             continue;
         }
+        let label_pos = build_label_pos(&kinds, fn_s, fn_e);
         let mut mask = 0u8;
-        for reg in ["a", "b", "c", "d", "e", "h", "l"] {
-            let mut visited = std::collections::HashSet::new();
-            if is_reg8_dead_forward_rec(
-                &raw,
-                Some(&view.labels),
-                idx + 1,
-                reg,
-                1,
-                &mut visited,
-                true,
-                true,
-            ) {
-                mask |= dead_reg_mask_bit(reg);
+        for (reg_name, r8) in [
+            ("a", Reg8::A),
+            ("b", Reg8::B),
+            ("c", Reg8::C),
+            ("d", Reg8::D),
+            ("e", Reg8::E),
+            ("h", Reg8::H),
+            ("l", Reg8::L),
+        ] {
+            if is_overwritten_on_entry(lines, &kinds, fn_e, &label_pos, fn_s + 1, RegSet::r8(r8)) {
+                mask |= dead_reg_mask_bit(reg_name);
             }
         }
         if mask != 0 {
-            map.insert(lbl.to_string(), mask);
+            map.insert(lbl.clone(), mask);
         }
     }
     Arc::new(map)
@@ -335,58 +322,7 @@ pub(super) fn parse_ld_pair(line: &str) -> Option<(&str, &str)> {
     Some((dst.trim(), src.trim()))
 }
 
-fn pair_for_reg(r: &str) -> &'static str {
-    match r {
-        "b" | "c" => "bc",
-        "d" | "e" => "de",
-        "h" | "l" => "hl",
-        _ => "",
-    }
-}
-
-/// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
-/// definitely overwritten before any read starting at `start_idx`.
-pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
-    let mut visited = std::collections::HashSet::new();
-    if lines.len() > 64 {
-        let idx = aun_ir::lir_opt::LabelIndex::build(lines, |l| extract_label_name(l));
-        is_reg8_dead_forward_rec(
-            lines,
-            Some(&idx),
-            start_idx,
-            reg,
-            0,
-            &mut visited,
-            true,
-            false,
-        )
-    } else {
-        is_reg8_dead_forward_rec(lines, None, start_idx, reg, 0, &mut visited, true, false)
-    }
-}
-
-/// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
-/// elimination in functions with IPRA or inline-asm blocks).
-fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
-    let mut visited = std::collections::HashSet::new();
-    if lines.len() > 64 {
-        let idx = aun_ir::lir_opt::LabelIndex::build(lines, |l| extract_label_name(l));
-        is_reg8_dead_forward_rec(
-            lines,
-            Some(&idx),
-            start_idx,
-            reg,
-            0,
-            &mut visited,
-            false,
-            false,
-        )
-    } else {
-        is_reg8_dead_forward_rec(lines, None, start_idx, reg, 0, &mut visited, false, false)
-    }
-}
-
-fn reg8_bit(reg: &str) -> Option<crate::lir::RegSet> {
+fn reg8_to_regset(reg: &str) -> Option<crate::lir::RegSet> {
     use crate::lir::{Reg8, RegSet};
     match reg {
         "a" => Some(RegSet::r8(Reg8::A)),
@@ -400,501 +336,53 @@ fn reg8_bit(reg: &str) -> Option<crate::lir::RegSet> {
     }
 }
 
-/// Scans a straight-line caller-save region `push <pair> ... pop <pair>` starting at `push_idx`,
-/// returning `Some(pop_idx)` when the pushed value is popped back into the same `<pair>` with no
-/// intervening reads of `reg` (before an inner overwrite) and no stack/control-flow escapes.
-fn match_caller_save_pair_span(
+fn str_dead_with_callees(
     lines: &[String],
-    push_idx: usize,
-    reg: &str,
-    pair: &str,
-) -> Option<usize> {
-    let pair_mem = format!("({pair})");
-    let mut sp_depth: i32 = 1;
-    let mut overwritten_inside = false;
-    let mut k = push_idx + 1;
-    let mut steps = 0usize;
-    while k < lines.len() && steps < 32 {
-        let raw = lines[k].trim();
-        if raw.contains("@aun:asm_begin") {
-            return None;
-        }
-        if raw.is_empty() || raw.starts_with(';') {
-            k += 1;
-            continue;
-        }
-        let (t, comment) = match raw.split_once(';') {
-            Some((a, b)) => (a.trim(), b),
-            None => (raw, ""),
-        };
-        if t.is_empty() {
-            k += 1;
-            continue;
-        }
-        if t.ends_with(':') || t.starts_with('.') {
-            return None;
-        }
-        steps += 1;
-        if let Some((mn, rest)) = t.split_once(' ') {
-            let op = rest.trim();
-            if mn == "push" {
-                if op == pair && !overwritten_inside {
-                    return None;
-                }
-                sp_depth += 1;
-                k += 1;
-                continue;
-            }
-            if mn == "pop" {
-                sp_depth -= 1;
-                if sp_depth == 0 {
-                    return (op == pair).then_some(k);
-                }
-                if sp_depth < 0 {
-                    return None;
-                }
-                if op == pair {
-                    overwritten_inside = true;
-                }
-                k += 1;
-                continue;
-            }
-            if matches!(mn, "jr" | "jp" | "djnz" | "ret" | "rst") || t.contains("sp") {
-                return None;
-            }
-            if mn == "call" && !op.contains(',') {
-                if !overwritten_inside {
-                    if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
-                        if uses.contains(&reg) {
-                            return None;
-                        }
-                    } else if let Some((uses, clobbers)) =
-                        super::index_copy::known_runtime_call_abi(op)
-                        && let Some(rb) = reg8_bit(reg)
-                    {
-                        if uses.intersects(rb) {
-                            return None;
-                        }
-                        if clobbers.intersects(rb) {
-                            overwritten_inside = true;
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                k += 1;
-                continue;
-            }
-        } else if matches!(t, "ret" | "reti" | "retn" | "exx") || t.contains("sp") {
-            return None;
-        }
-        if !overwritten_inside {
-            if let Some((dst, src)) = parse_ld_pair(t) {
-                if src == reg || src == pair || src == pair_mem || src.contains(&format!("({reg})"))
-                {
-                    return None;
-                }
-                if dst == reg || dst == pair {
-                    overwritten_inside = true;
-                } else if dst == pair_mem {
-                    return None;
-                }
-            } else if is_trimmed_inst(t, "xor a") {
-                if reg == "a" {
-                    overwritten_inside = true;
-                }
-            } else if t.contains(reg) || t.contains(pair) {
-                return None;
-            }
-        }
-        k += 1;
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn is_reg8_dead_forward_rec(
-    lines: &[String],
-    label_index: Option<&aun_ir::lir_opt::LabelIndex<'_>>,
     start_idx: usize,
-    reg: &str,
-    callee_depth: u8,
-    visited: &mut std::collections::HashSet<usize>,
-    allow_unannotated_bc_ret: bool,
-    in_callee: bool,
+    regs: crate::lir::RegSet,
+    assume_abi_ret: bool,
 ) -> bool {
-    let lookup_label = |tgt: &str| -> Option<usize> {
-        match label_index {
-            Some(idx) => idx.get(tgt),
-            None => find_label_idx(lines, tgt),
-        }
-    };
-    if callee_depth > 4 {
-        return false;
-    }
-    let pair = pair_for_reg(reg);
-    let pair_mem = if pair.is_empty() {
-        String::new()
-    } else {
-        format!("({pair})")
-    };
-    let mut work: Vec<usize> = vec![start_idx];
-    let mut total_steps = 0usize;
-    'work: while let Some(mut j) = work.pop() {
-        while j < lines.len() {
-            if !visited.insert(j) {
-                continue 'work;
-            }
-            let raw_line = lines[j].trim();
-            if raw_line.contains("@aun:asm_begin") {
-                return false;
-            }
-            if raw_line.is_empty() || raw_line.starts_with(';') {
-                j += 1;
-                continue;
-            }
-            let (t, comment) = match raw_line.split_once(';') {
-                Some((a, b)) => (a.trim(), b),
-                None => (raw_line, ""),
-            };
-            if t.is_empty() {
-                j += 1;
-                continue;
-            }
-            // Labels are fallthrough no-ops (#340.3); directives stop scanning.
-            if t.ends_with(':') {
-                j += 1;
-                continue;
-            }
-            if t.starts_with('.') {
-                return false;
-            }
-            total_steps += 1;
-            if total_steps > 512 {
-                return false;
-            }
-            if is_trimmed_inst(t, "xor a") {
-                if reg == "a" {
-                    continue 'work;
-                }
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "or a")
-                || is_trimmed_inst(t, "and a")
-                || is_trimmed_inst(t, "cpl")
-                || is_trimmed_inst(t, "neg")
-                || is_trimmed_inst(t, "daa")
-                || is_trimmed_inst(t, "rla")
-                || is_trimmed_inst(t, "rra")
-                || is_trimmed_inst(t, "rlca")
-                || is_trimmed_inst(t, "rrca")
-            {
-                if reg == "a" {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "scf")
-                || is_trimmed_inst(t, "ccf")
-                || is_trimmed_inst(t, "nop")
-                || is_trimmed_inst(t, "ei")
-                || is_trimmed_inst(t, "di")
-            {
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "ret") {
-                // Inside a local callee scanned via `call`, returning without overwriting `reg`
-                // means the callee preserves `reg` for the caller — it is NOT dead!
-                if in_callee {
-                    return false;
-                }
-                let dead = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
-                    !live_regs.contains(&reg)
-                } else {
-                    allow_unannotated_bc_ret && matches!(reg, "b" | "c")
-                };
-                if !dead {
-                    return false;
-                }
-                continue 'work;
-            }
-            if let Some(("ret", cc)) = t.split_once(' ')
-                && matches!(cc.trim(), "z" | "nz" | "c" | "nc" | "po" | "pe" | "p" | "m")
-            {
-                // Conditional return: `reg` must be dead both on the taken return edge and on
-                // the fallthrough path (#571, #576).
-                if in_callee {
-                    return false;
-                }
-                let dead_on_ret = if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
-                    !live_regs.contains(&reg)
-                } else {
-                    allow_unannotated_bc_ret && matches!(reg, "b" | "c")
-                };
-                if !dead_on_ret {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "ex de, hl") {
-                if matches!(reg, "d" | "e" | "h" | "l") {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "ex (sp), hl") {
-                if matches!(reg, "h" | "l") {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if is_trimmed_inst(t, "ldir") || is_trimmed_inst(t, "lddr") {
-                if reg != "a" {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if let Some((dst, src)) = parse_ld_pair(t) {
-                let src_reads = src == reg
-                    || (!pair.is_empty() && (src == pair || src == pair_mem))
-                    || src.contains(&format!("({reg})"));
-                if src_reads {
-                    return false;
-                }
-                if dst == reg || (!pair.is_empty() && dst == pair) {
-                    continue 'work;
-                }
-                if !pair.is_empty() && dst == pair_mem {
-                    return false;
-                }
-                j += 1;
-                continue;
-            }
-            if let Some((_, tgt)) = parse_uncond_jump(t) {
-                // Tail call with explicit `@uses=` and `@live=` annotations carries the caller's
-                // own live-out mask: consult it before jumping into a local callee whose IPRA
-                // `@live=` mask may preserve more registers than the caller does (#571).
-                if !in_callee
-                    && let (Some(uses), Some(live)) = (
-                        parse_annot_reg_list(comment, "@uses="),
-                        parse_annot_reg_list(comment, "@live="),
-                    )
-                {
-                    if uses.contains(&reg) || live.contains(&reg) {
-                        return false;
-                    }
-                    continue 'work;
-                }
-                if let Some(ti) = lookup_label(tgt) {
-                    j = ti + 1;
-                    continue;
-                }
-                return false;
-            }
-            if let Some((_, _, tgt)) = parse_cond_jump(t) {
-                let Some(ti) = lookup_label(tgt) else {
-                    return false;
-                };
-                work.push(ti + 1);
-                j += 1;
-                continue;
-            }
-            if let Some((mn, rest)) = t.split_once(' ') {
-                let op = rest.trim();
-                if mn == "djnz" && reg != "b" {
-                    let Some(ti) = lookup_label(op) else {
-                        return false;
-                    };
-                    work.push(ti + 1);
-                    j += 1;
-                    continue;
-                }
-                if mn == "out" && !op.contains("(c)") && op.ends_with(", a") {
-                    if reg == "a" {
-                        return false;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if mn == "in" && !op.contains("(c)") && op.starts_with("a,") {
-                    if reg == "a" {
-                        continue 'work;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if mn == "call" && !op.contains(',') {
-                    if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
-                        if uses.contains(&reg) {
-                            return false;
-                        }
-                        // Callee does not read `reg`. Whether it clobbers or preserves `reg` (IPRA),
-                        // `reg` is dead here if either the local callee overwrites it or it is dead
-                        // after the call (#395).
-                        if lookup_label(op).is_some_and(|ti| {
-                            let mut callee_visited = std::collections::HashSet::new();
-                            is_reg8_dead_forward_rec(
-                                lines,
-                                label_index,
-                                ti + 1,
-                                reg,
-                                callee_depth + 1,
-                                &mut callee_visited,
-                                allow_unannotated_bc_ret,
-                                true,
-                            )
-                        }) {
-                            continue 'work;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if let Some((uses, clobbers)) = super::index_copy::known_runtime_call_abi(op)
-                        && let Some(rb) = reg8_bit(reg)
-                    {
-                        if uses.intersects(rb) {
-                            return false;
-                        }
-                        if clobbers.intersects(rb) {
-                            continue 'work;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    // Local module callee (#340.2): if the callee immediately overwrites `reg`
-                    // before reading it, `reg` is dead at the call site.
-                    let bit = dead_reg_mask_bit(reg);
-                    let dead_in_summary = bit != 0
-                        && CALLEE_ENTRY_DEAD_REGS.with(|c| {
-                            c.borrow()
-                                .as_ref()
-                                .and_then(|m| m.get(op).copied())
-                                .is_some_and(|mask| (mask & bit) != 0)
-                        });
-                    if dead_in_summary
-                        || lookup_label(op).is_some_and(|ti| {
-                            let mut callee_visited = std::collections::HashSet::new();
-                            is_reg8_dead_forward_rec(
-                                lines,
-                                label_index,
-                                ti + 1,
-                                reg,
-                                callee_depth + 1,
-                                &mut callee_visited,
-                                allow_unannotated_bc_ret,
-                                true,
-                            )
-                        })
-                    {
-                        continue 'work;
-                    }
-                    return false;
-                }
-                if matches!(mn, "djnz" | "call" | "rst") {
-                    return false;
-                }
-                if mn == "pop" {
-                    if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
-                        continue 'work;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if mn == "push" {
-                    if !pair.is_empty() && op == pair {
-                        if let Some(pop_idx) = match_caller_save_pair_span(lines, j, reg, pair) {
-                            j = pop_idx + 1;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if reg == "a" && op == "af" {
-                        return false;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if matches!(
-                    mn,
-                    "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
-                ) {
-                    if op == reg || (!pair.is_empty() && (op == pair || op == pair_mem)) {
-                        return false;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if matches!(mn, "cp" | "and" | "or" | "xor" | "sub") {
-                    if reg == "a" || op == reg || (!pair.is_empty() && op == pair_mem) {
-                        return false;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if matches!(mn, "add" | "adc" | "sbc")
-                    && let Some((lhs, rhs)) = op.split_once(',')
-                {
-                    let lhs = lhs.trim();
-                    let rhs = rhs.trim();
-                    if lhs == "a" {
-                        if reg == "a" || rhs == reg || (!pair.is_empty() && rhs == pair_mem) {
-                            return false;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if lhs == "hl" {
-                        if matches!(reg, "h" | "l") || (!pair.is_empty() && rhs == pair) {
-                            return false;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if matches!(lhs, "ix" | "iy") {
-                        if !pair.is_empty() && rhs == pair {
-                            return false;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                }
-                if matches!(mn, "bit" | "set" | "res")
-                    && let Some((_, target)) = op.split_once(',')
-                {
-                    let target = target.trim();
-                    if target == reg || (!pair.is_empty() && target == pair_mem) {
-                        return false;
-                    }
-                    j += 1;
-                    continue;
-                }
-            }
-            return false;
-        }
-        return false;
-    }
-    true
+    use super::liveness::{CalleeLiveness, str_is_dead_at_with_options};
+    use crate::lir::FlagSet;
+    CALLEE_ENTRY_DEAD_REGS.with(|c| {
+        let borrow = c.borrow();
+        let sum = borrow.as_deref().map(|m| CalleeLiveness {
+            fn_entry_dead_mask: Some(m),
+            ..CalleeLiveness::default()
+        });
+        str_is_dead_at_with_options(
+            lines,
+            start_idx,
+            regs,
+            FlagSet::NONE,
+            assume_abi_ret,
+            sum.as_ref(),
+        )
+    })
 }
 
-fn parse_annot_reg_list<'a>(comment: &'a str, key: &str) -> Option<Vec<&'a str>> {
-    let idx = comment.find(key)?;
-    let rest = &comment[idx + key.len()..];
-    let token = rest.split_whitespace().next().unwrap_or("");
-    if token.is_empty() || token == "-" {
-        return Some(Vec::new());
-    }
-    Some(token.split(',').filter(|s| !s.is_empty()).collect())
+/// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
+/// definitely overwritten before any read starting at `start_idx`.
+pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
+    let Some(regs) = reg8_to_regset(reg) else {
+        return false;
+    };
+    str_dead_with_callees(lines, start_idx, regs, true)
 }
 
+/// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
+/// elimination in functions with IPRA or inline-asm blocks).
+fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
+    let Some(regs) = reg8_to_regset(reg) else {
+        return false;
+    };
+    str_dead_with_callees(lines, start_idx, regs, false)
+}
+
+/// Conservatively checks whether both `h` and `l` are dead starting at `start_idx`.
 pub(super) fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
-    is_reg8_dead_forward(lines, start_idx, "h") && is_reg8_dead_forward(lines, start_idx, "l")
+    use crate::lir::{Reg16, RegSet};
+    str_dead_with_callees(lines, start_idx, RegSet::r16(Reg16::HL), true)
 }
 
 /// Parses a static direct memory operand `(0xFE68)` or `(__aun_ram + 888)` or `(_sym)`,

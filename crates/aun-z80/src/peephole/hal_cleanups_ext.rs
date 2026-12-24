@@ -697,6 +697,7 @@ pub(super) fn is_dead_714(
             fn_clobbers: None,
             fn_kills_a: Some(fn_kills_a),
             fn_no_hl_input: None,
+            fn_entry_dead_mask: None,
         },
     )
 }

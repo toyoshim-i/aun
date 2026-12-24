@@ -48,6 +48,7 @@ fn is_dead_742(
             fn_clobbers: Some(fn_clobbers),
             fn_kills_a: Some(fn_kills_a),
             fn_no_hl_input: Some(fn_no_hl_input),
+            fn_entry_dead_mask: None,
         },
     )
 }
