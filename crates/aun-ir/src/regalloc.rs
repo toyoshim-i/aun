@@ -1253,6 +1253,29 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     // mutually exclusive cold arms of large multi-exit loops, and deprioritize
     // cold-arm-only `AddrGlobal` bases (cheap to rematerialize in cold blocks) when
     // live-through a hotter loop header.
+    // A polling self-loop shares its header with the outer service loop.
+    // Its spin frequency is not the frequency of completed requests. Keep
+    // bases used by the likely service path competitive with cold arms (#927).
+    let mut service_bases = HashSet::new();
+    if program.target.as_ref().is_some_and(|t| t.arch == "arm") {
+        for (header, _, body) in &merged_loops {
+            if body.len() <= 1
+                || !merged_loops
+                    .iter()
+                    .any(|(h, _, b)| h == header && b.len() == 1)
+            {
+                continue;
+            }
+            for bid in body {
+                let bi = bb_idx_by_id[bid];
+                if !bb_has_unlikely[bi] && bb_weight[bi] >= 1000 {
+                    bb_use[bi].for_each_set(|o| {
+                        service_bases.insert(o);
+                    });
+                }
+            }
+        }
+    }
     let mut cold_loop_addr_globals: HashSet<usize> = HashSet::new();
     for lp in cfg.natural_loops() {
         let header = bb_idx_by_id[&lp.header];
@@ -1261,6 +1284,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
             if let RegObj::Val(v) = *obj
                 && addr_global_vals.contains(&v)
                 && live_in[header].contains(o)
+                && !service_bases.contains(&o)
                 && max_use_bb_weight[o] < header_w
             {
                 cold_loop_addr_globals.insert(o);
@@ -1271,11 +1295,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         obj_weight[o] = (obj_weight[o] / 4).max(1);
     }
 
-    if program
-        .target
-        .as_ref()
-        .is_some_and(|t| matches!(t.arch.as_str(), "pi32v2" | "arm"))
-    {
+    if program.target.as_ref().is_some_and(|t| t.arch == "pi32v2") {
         for lp in cfg.natural_loops() {
             if lp.body.len() < 12 {
                 continue;

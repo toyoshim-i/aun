@@ -99,3 +99,70 @@ fn issue915_predicate_wrapping_negate_for_abs() {
         assert_eq!(vm.read32(0x20040200 + i as u32 * 4), v);
     }
 }
+
+#[test]
+fn issue927_spin_header_does_not_make_request_base_cold() {
+    use aun_ir::{BasicBlock, IntType, IrInst, IrType, Terminator};
+    let mut p = aun_front::compile_str(
+        0,
+        r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp @ 0x20081000..0x20081FFF;
+        }
+        static mut DATA: u32;
+        pub fn main() {}
+    "#,
+    )
+    .unwrap();
+    // One free register. The buffer base is used twice per request, the
+    // captured value once. Neither is accessed while waiting for the FIFO.
+    let ty = IrType::Int(IntType::U32);
+    let load = |dst| IrInst::LoadPtr {
+        dst,
+        addr: 0,
+        ty: ty.clone(),
+        volatile: true,
+    };
+    let f = &mut p.functions[0];
+    f.next_val = 5;
+    f.blocks = vec![
+        BasicBlock {
+            id: 0,
+            insts: vec![IrInst::AddrGlobal { dst: 0, global: 0 }, load(1)],
+            term: Terminator::Goto(1),
+        },
+        BasicBlock {
+            id: 1,
+            insts: vec![IrInst::ConstBool { dst: 2, val: false }],
+            term: Terminator::Branch {
+                cond: 2,
+                then_bb: 1,
+                else_bb: 2,
+            },
+        },
+        BasicBlock {
+            id: 2,
+            insts: vec![
+                load(3),
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty,
+                    volatile: true,
+                },
+            ],
+            term: Terminator::Goto(1),
+        },
+    ];
+    let alloc = aun_ir::regalloc::allocate_cross_block_regs(
+        &p,
+        &p.functions[0],
+        &[(0, 4), (1, 4), (2, 1), (3, 4)].into(),
+        4,
+        1,
+    );
+    assert_eq!(alloc.val_regs.get(&0), Some(&0), "{alloc:?}");
+}
