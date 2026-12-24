@@ -2370,14 +2370,59 @@ fn ch559_rejects_non_reentrant_helper_shared_across_multiple_isrs() {
         #[space(Data)]
         static mut COUNT: u8 = 0u8;
         fn bump(x: u8) -> u8 { x +% 1u8 }
-        #[interrupt(Timer0)]
+        #[interrupt(Timer0, prio = 0)]
         fn on_t0() { COUNT = bump(COUNT); }
-        #[interrupt(Timer1)]
+        #[interrupt(Timer1, prio = 1)]
         fn on_t1() { COUNT = bump(COUNT); }
         pub fn main() {}
     "#;
     let prog = aun_front::compile_str(0, src).expect("front-end compile");
     let err = aun_mcs51::compile_mcs51(&prog, aun_mcs51::CompileOptions::debug())
-        .expect_err("multi-ISR non-reentrant sharing must be rejected");
+        .expect_err("cross-priority multi-ISR non-reentrant sharing must be rejected");
     assert!(err.contains("bump"), "unexpected error: {err}");
+}
+
+#[test]
+fn ch559_issue921_reentrant_helper_shared_by_main_and_same_priority_isrs_in_debug() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Code  @ 0x0000..0xEFFF;
+            space Data  @ 0x00..0x7F;
+            space IData @ 0x80..0xFF;
+            space XData @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+            interrupt_controller IntCtrl {
+                disable => asm!("clr ea");
+                enable  => asm!("setb ea");
+                source Timer0 @ vector(0x000B);
+                source Timer1 @ vector(0x001B);
+            }
+        }
+        #[space(Data)]
+        static mut COUNT: u8 = 0u8;
+        #[reentrant]
+        fn helper(x: u8) -> u8 {
+            let y = x +% 1u8;
+            y ^ 0x5Au8
+        }
+        #[interrupt(Timer0, using(bank2))]
+        fn isr_tmr0() {
+            COUNT = helper(COUNT);
+        }
+        #[interrupt(Timer1, using(bank3))]
+        fn isr_gpio() {
+            COUNT = helper(COUNT);
+        }
+        pub fn main() {
+            COUNT = helper(COUNT);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let out = aun_mcs51::compile_mcs51(&prog, aun_mcs51::CompileOptions::debug())
+        .expect("#921: same-priority ISRs sharing __isr_p0 clone must compile in debug mode");
+    assert!(
+        out.asm_listing.contains("__fn_helper__isr_p0:"),
+        "expected __isr_p0 clone in debug listing:\n{}",
+        out.asm_listing
+    );
 }

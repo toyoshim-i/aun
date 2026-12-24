@@ -1,7 +1,7 @@
 //! MCS-51 / WCH CH559 memory layout, pointer-space inference, and *Uchiguri* frame allocator.
 
 use aun_ir::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PtrSpace {
@@ -1571,31 +1571,40 @@ pub fn compute_layout(
         let topo = check_acyclic_and_topo(&main_reach, &fn_callees, program)?;
         trees.push((None, main_reach.clone(), topo));
     }
-    let mut seen_isr_reach: HashMap<usize, usize> = HashMap::new();
+    // Group ISRs by hardware priority level: same-priority ISRs on MCS-51 cannot preempt each
+    // other, so they share a single mutually-exclusive Uchiguri call-tree (and can safely share
+    // `__isr_p<prio>` clones created by `split_isr_shared_reentrant_fns`).
+    let mut isr_groups: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for &ir in &isr_roots {
-        let reach = collect_reachable(&[ir], &fn_callees);
+        let prio = program.isr_priority(&program.functions[ir]).unwrap_or(0);
+        isr_groups.entry(prio).or_default().push(ir);
+    }
+    let mut seen_isr_reach: HashMap<usize, (u8, usize)> = HashMap::new();
+    for (prio, group_roots) in &isr_groups {
+        let reach = collect_reachable(group_roots, &fn_callees);
+        let rep_isr = group_roots[0];
         for &fn_id in &reach {
             if main_reach.contains(&fn_id) && !program.functions[fn_id].is_reentrant {
                 return Err(format!(
                     "function `{}` is called by both main thread and ISR `{}` without `#[reentrant]`",
-                    program.functions[fn_id].name, program.functions[ir].name
+                    program.functions[fn_id].name, program.functions[rep_isr].name
                 ));
             }
-            if let Some(&prev_isr) = seen_isr_reach.get(&fn_id)
-                && prev_isr != ir
+            if let Some(&(prev_prio, prev_isr)) = seen_isr_reach.get(&fn_id)
+                && prev_prio != *prio
                 && !program.functions[fn_id].is_reentrant
             {
                 return Err(format!(
-                    "function `{}` is called by multiple ISRs (`{}` and `{}`) without `#[reentrant]`",
+                    "function `{}` is called by multiple ISRs (`{}` and `{}`) at different priorities without `#[reentrant]`",
                     program.functions[fn_id].name,
                     program.functions[prev_isr].name,
-                    program.functions[ir].name
+                    program.functions[rep_isr].name
                 ));
             }
-            seen_isr_reach.entry(fn_id).or_insert(ir);
+            seen_isr_reach.entry(fn_id).or_insert((*prio, rep_isr));
         }
         let topo = check_acyclic_and_topo(&reach, &fn_callees, program)?;
-        trees.push((Some(ir), reach, topo));
+        trees.push((Some(*prio as usize), reach, topo));
     }
 
     // Decide per-slot & per-val sizes (escaped / large local aggregates go to XData so IRAM stays free).
