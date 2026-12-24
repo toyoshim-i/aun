@@ -19,6 +19,117 @@ pub(crate) struct SelectFusionPlan {
     pub(crate) skip: HashSet<usize>,
 }
 
+/// #916: Collects block-local `FieldAddr(base, off)` and constant `IndexAddr(base, Const(k), elem_size)`
+/// values whose every use in the function is a scalar `LoadPtr`/`StorePtr` in the same basic block
+/// (and whose `base` is not clobbered before the last use), so `LoadPtr`/`StorePtr` can address
+/// `[rBase + off]` directly without materializing or spilling intermediate element addresses.
+pub(crate) fn collect_deferred_off_addrs(
+    cg: &CodegenPi32v2<'_>,
+    fid: u32,
+    bb: &BasicBlock,
+    emit_end: usize,
+    le16_skip: &HashSet<usize>,
+    le16_emit_keys: &HashSet<usize>,
+    total_uses: &HashMap<ValueId, usize>,
+) -> HashMap<ValueId, (ValueId, u32)> {
+    let fits_imm = |off: u32, sz: u16| match sz {
+        1 => off <= 255,
+        2 => off <= 510 && off.is_multiple_of(2),
+        4 => off <= 1020 && off.is_multiple_of(4),
+        _ => false,
+    };
+    let mut cands: Vec<(usize, ValueId, ValueId, u32)> = Vec::new();
+    for (idx, inst) in bb.insts[..emit_end].iter().enumerate() {
+        if le16_skip.contains(&idx) || le16_emit_keys.contains(&idx) {
+            continue;
+        }
+        match inst {
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } => {
+                cands.push((idx, *dst, *base, u32::from(*byte_offset)));
+            }
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } => {
+                if let Some(&(k, _)) = cg.cur_consts.get(index)
+                    && let Some(off) = (k as u32).checked_mul(u32::from(*elem_size))
+                    && off <= 1020
+                {
+                    cands.push((idx, *dst, *base, off));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashMap::new();
+    for (idx, dst, base, off) in cands {
+        let tot = total_uses.get(&dst).copied().unwrap_or(0);
+        if tot == 0 {
+            continue;
+        }
+        let mut bb_uses = 0usize;
+        let mut last_use = idx;
+        let mut ok = true;
+        for (j, later) in bb.insts[(idx + 1)..emit_end].iter().enumerate() {
+            let later_idx = idx + 1 + j;
+            if le16_skip.contains(&later_idx) || le16_emit_keys.contains(&later_idx) {
+                let mut touched = false;
+                later.for_each_use(|u| {
+                    if u == dst {
+                        touched = true;
+                    }
+                });
+                if touched {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            match later {
+                IrInst::LoadPtr { addr, ty, .. } if *addr == dst => {
+                    let sz = type_size(cg.program, ty);
+                    if !matches!(sz, 1 | 2 | 4) || (tot > 1 && !fits_imm(off, sz)) {
+                        ok = false;
+                        break;
+                    }
+                    bb_uses += 1;
+                    last_use = later_idx;
+                }
+                IrInst::StorePtr { addr, val, ty, .. } if *addr == dst || *val == dst => {
+                    let sz = type_size(cg.program, ty);
+                    if *val == dst || !matches!(sz, 1 | 2 | 4) || (tot > 1 && !fits_imm(off, sz)) {
+                        ok = false;
+                        break;
+                    }
+                    bb_uses += 1;
+                    last_use = later_idx;
+                }
+                _ => {
+                    later.for_each_use(|u| {
+                        if u == dst {
+                            ok = false;
+                        }
+                    });
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        }
+        if ok && bb_uses == tot && !is_val_clobbered_between(cg, fid, bb, idx, last_use, base) {
+            out.insert(dst, (base, off));
+        }
+    }
+    out
+}
+
 /// Returns `true` if `inst` may clobber `r14` via a large-offset Uchiguri frame load/store
 /// (`off > 255 / 510 / 1020`) on its destination, local slot, or any spilled/aliased operand (#539).
 fn inst_uses_r14_frame_scratch(cg: &CodegenPi32v2<'_>, fid: u32, inst: &IrInst) -> bool {

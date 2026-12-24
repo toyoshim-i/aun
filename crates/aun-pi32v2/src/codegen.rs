@@ -193,6 +193,8 @@ pub(crate) struct CodegenPi32v2<'a> {
     /// `StorePtr` or non-canonical `StoreLocal` of width `<= to_sz` (#917), so sign/zero
     /// extension on the cast result is unobservable and can be skipped.
     cur_trunc_store_only: std::collections::HashSet<ValueId>,
+    /// Block-local `FieldAddr` / const `IndexAddr` deferred into scalar `LoadPtr`/`StorePtr` (#916).
+    cur_deferred_off_addrs: HashMap<ValueId, (ValueId, u32)>,
     /// 1-cycle rematerializable address values (`r15 + off` / ROM symbol) when spilled (#537).
     pub(crate) cur_remat_addrs: HashMap<ValueId, crate::regalloc::RematAddr>,
     /// Spilled `LoadLocal` / same-width 4-byte `Cast` values aliasing immutable param slots (#537).
@@ -236,6 +238,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_val_ext: HashMap::new(),
             cur_canon_slots: std::collections::HashSet::new(),
             cur_trunc_store_only: std::collections::HashSet::new(),
+            cur_deferred_off_addrs: HashMap::new(),
             cur_remat_addrs: HashMap::new(),
             cur_slot_aliases: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
@@ -1109,6 +1112,16 @@ impl<'a> CodegenPi32v2<'a> {
                 &total_uses,
             );
 
+            self.cur_deferred_off_addrs = crate::select_fuse::collect_deferred_off_addrs(
+                self,
+                fid,
+                bb,
+                emit_end,
+                &le16_skip,
+                &le16_emit_keys,
+                &total_uses,
+            );
+
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
             let mut ii = 0usize;
@@ -1302,49 +1315,16 @@ impl<'a> CodegenPi32v2<'a> {
                         _ => {}
                     }
                 }
-                // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr`
-                // directly into `[rBase + byte_offset]`.
-                if ii + 1 < emit_end
-                    && !le16_skip.contains(&(ii + 1))
-                    && !le16_emit.contains_key(&(ii + 1))
-                    && let IrInst::FieldAddr {
-                        dst: fa_dst,
-                        base,
-                        byte_offset,
-                    } = &bb.insts[ii]
-                    && total_uses.get(fa_dst).copied().unwrap_or(0) == 1
+                if let Some(d) = bb.insts[ii].dst()
+                    && self.cur_deferred_off_addrs.contains_key(&d)
                 {
-                    match &bb.insts[ii + 1] {
-                        IrInst::LoadPtr { dst, addr, ty, .. }
-                            if *addr == *fa_dst
-                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
-                        {
-                            let sz = type_size(self.program, ty);
-                            let signed = is_signed_ty(ty);
-                            let br = self.load_val_or_reg(1, fid, *base, 4, false);
-                            let dr = self.dst_reg_or(*dst, 0);
-                            self.emit_load_mem(dr, br, u32::from(*byte_offset), sz, signed, 14);
-                            self.finish_dst(dr, fid, *dst, sz);
-                            ii += 2;
-                            continue;
-                        }
-                        IrInst::StorePtr { addr, val, ty, .. }
-                            if *addr == *fa_dst
-                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
-                        {
-                            let sz = type_size(self.program, ty);
-                            let br = self.load_val_or_reg(1, fid, *base, 4, false);
-                            let vr = self.load_val_or_reg_raw(0, fid, *val, sz);
-                            self.emit_store_mem(vr, br, u32::from(*byte_offset), sz, 14);
-                            ii += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                    ii += 1;
+                    continue;
                 }
                 self.emit_inst(fid, &bb.insts[ii])?;
                 ii += 1;
             }
+            self.cur_deferred_off_addrs.clear();
             if let Some(preloads) = loop_plan.preheader_loads.get(&bi) {
                 for &(reg, src) in preloads {
                     match src {
@@ -1631,30 +1611,40 @@ impl<'a> CodegenPi32v2<'a> {
             }
             IrInst::LoadPtr { dst, addr, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
+                let (base_v, disp) = self
+                    .cur_deferred_off_addrs
+                    .get(addr)
+                    .copied()
+                    .unwrap_or((*addr, 0));
+                let ar = self.load_val_or_reg(1, fid, base_v, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
                     let dr = self.dst_reg_or(*dst, 0);
-                    self.emit_load_mem(dr, ar, 0, sz, is_signed_ty(ty), 14);
+                    self.emit_load_mem(dr, ar, disp, sz, is_signed_ty(ty), 14);
                     self.finish_dst(dr, fid, *dst, sz);
                 } else if sz > 0 {
                     let d_off = self.val_off(fid, *dst);
                     for i in 0..u32::from(sz) {
-                        self.emit_load_mem(0, ar, i, 1, false, 14);
+                        self.emit_load_mem(0, ar, disp + i, 1, false, 14);
                         self.emit_store_state(0, d_off + i, 1);
                     }
                 }
             }
             IrInst::StorePtr { addr, val, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
+                let (base_v, disp) = self
+                    .cur_deferred_off_addrs
+                    .get(addr)
+                    .copied()
+                    .unwrap_or((*addr, 0));
+                let ar = self.load_val_or_reg(1, fid, base_v, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
                     let vr = self.load_val_or_reg_raw(0, fid, *val, sz);
-                    self.emit_store_mem(vr, ar, 0, sz, 14);
+                    self.emit_store_mem(vr, ar, disp, sz, 14);
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
                     for i in 0..u32::from(sz) {
                         self.emit_load_state(0, s_off + i, 1, false);
-                        self.emit_store_mem(0, ar, i, 1, 14);
+                        self.emit_store_mem(0, ar, disp + i, 1, 14);
                     }
                 }
             }

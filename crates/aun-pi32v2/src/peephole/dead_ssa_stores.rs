@@ -39,7 +39,7 @@ pub(super) fn peephole_dead_ssa_stores(
         fn_spans.push((s, lines.len(), name));
     }
 
-    for (start, end, fn_name) in fn_spans {
+    for &(start, end, fn_name) in &fn_spans {
         let Some(ssa_offs) = fn_ssa_offs.get(fn_name) else {
             continue;
         };
@@ -426,6 +426,74 @@ pub(super) fn peephole_dead_ssa_stores(
                             killed_bytes.insert(off + b);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // #916: Backward intra-BB dead pure GPR def sweep (e.g. `r1 = 350184; r0 = r15 + r1`
+    // left behind after a dead `[r15+off] = r0` store is deleted).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(start, end, _) in &fn_spans {
+            let mut overwritten: HashSet<&str> = HashSet::new();
+            let mut pred_depth = 0usize;
+            for idx in (start..end).rev() {
+                if drop[idx] {
+                    continue;
+                }
+                let t = lines[idx].trim();
+                if t.is_empty() || t.starts_with(';') {
+                    continue;
+                }
+                if t == "}" {
+                    pred_depth += 1;
+                    overwritten.clear();
+                    continue;
+                }
+                if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+                    pred_depth = pred_depth.saturating_sub(1);
+                    overwritten.clear();
+                    continue;
+                }
+                if pred_depth > 0
+                    || t.ends_with(':')
+                    || t.starts_with('.')
+                    || t.starts_with("call ")
+                    || t.starts_with("goto ")
+                    || t.starts_with("if ")
+                    || t.starts_with("ifs ")
+                    || t == "rts"
+                    || t.starts_with("{pc")
+                {
+                    overwritten.clear();
+                    continue;
+                }
+                if let Some((lhs, rhs)) = t.split_once(" = ") {
+                    let lhs = lhs.trim();
+                    let rhs = rhs.trim();
+                    let is_pure_addr_or_imm = is_gpr(lhs)
+                        && lhs != "r15"
+                        && (rhs.starts_with("r15 + ")
+                            || rhs.starts_with("__aun_ro_")
+                            || rhs.starts_with("0x")
+                            || rhs.parse::<i64>().is_ok());
+                    if is_pure_addr_or_imm && overwritten.contains(lhs) {
+                        drop[idx] = true;
+                        changed = true;
+                        continue;
+                    }
+                    // If `lhs` is overwritten by a plain `rD = rhs` (without reading `rD` in `rhs`),
+                    // `lhs` becomes dead above this line, while any GPR read in `rhs` becomes live.
+                    if is_gpr(lhs) && lhs != "r15" && !line_mentions_reg(rhs, lhs) {
+                        overwritten.insert(lhs);
+                    }
+                    overwritten.retain(|r| {
+                        !line_mentions_reg(rhs, r) && (lhs == *r || !line_mentions_reg(lhs, r))
+                    });
+                } else {
+                    overwritten.retain(|r| !line_mentions_reg(t, r));
                 }
             }
         }

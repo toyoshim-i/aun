@@ -2078,3 +2078,120 @@ pub fn get_acc() -> i32 {
         assert_eq!(vm.call("get_prev_y", &[ctx, i]) as i32, 0);
     }
 }
+
+/// Regression test for #916: constant-offset array accesses in `rv_mix` (`RV_H[k +% 16*m]`) must
+/// use a single running pointer with immediate displacements (`[rB+64]`, `[rB+128]`, ...) instead
+/// of recomputing `k + 16*m`, shifting `<< 2`, and spilling each element address into the frame.
+#[test]
+fn issue916_const_offset_array_accesses_use_base_displacement() {
+    let src = r#"
+static mut RV_H: [i32; 128] = [0i32; 128];
+
+pub fn init_rv_h() {
+    for i in 0u32..128u32 {
+        RV_H[i] = (i as i32) +% 1i32;
+    }
+}
+
+pub fn rv_mix() {
+    for k in 0u32..16u32 {
+        let h0: i32 = RV_H[k];
+        let h1: i32 = RV_H[k +% 16u32];
+        let h2: i32 = RV_H[k +% 32u32];
+        let h3: i32 = RV_H[k +% 48u32];
+        let h4: i32 = RV_H[k +% 64u32];
+        let h5: i32 = RV_H[k +% 80u32];
+        let h6: i32 = RV_H[k +% 96u32];
+        let h7: i32 = RV_H[k +% 112u32];
+        let s0: i32 = h0 +% h1;
+        let d0: i32 = h0 -% h1;
+        let s1: i32 = h2 +% h3;
+        let d1: i32 = h2 -% h3;
+        let s2: i32 = h4 +% h5;
+        let d2: i32 = h4 -% h5;
+        let s3: i32 = h6 +% h7;
+        let d3: i32 = h6 -% h7;
+        RV_H[k] = s0 +% s1;
+        RV_H[k +% 16u32] = d0 +% d1;
+        RV_H[k +% 32u32] = s0 -% s1;
+        RV_H[k +% 48u32] = d0 -% d1;
+        RV_H[k +% 64u32] = s2 +% s3;
+        RV_H[k +% 80u32] = d2 +% d3;
+        RV_H[k +% 96u32] = s2 -% s3;
+        RV_H[k +% 112u32] = d2 -% d3;
+    }
+}
+
+pub fn get_rv_h(i: u32) -> i32 {
+    RV_H[i]
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let pat = asm
+        .find("_rv_mix:\n")
+        .unwrap_or_else(|| panic!("missing internal rv_mix:\n{asm}"));
+    let body = asm[pat..].split("\n\t.size\t").next().unwrap();
+    let loop_body = body.split(".L_f1_bb2:\n").nth(1).unwrap_or(body);
+    // Must use base+displacement `[rB+128]`..`[rB+448]` with zero `<< 2` or `[r15+` spills in the loop.
+    assert!(
+        !loop_body.contains("<< 2"),
+        "#916: rv_mix loop must not recompute `<< 2` per element:\n{loop_body}"
+    );
+    assert!(
+        !loop_body.contains("[r15+"),
+        "#916: rv_mix loop must not spill element addresses into [r15+...]:\n{loop_body}"
+    );
+    assert!(
+        loop_body.contains("+128]")
+            && loop_body.contains("+192]")
+            && loop_body.contains("+256]")
+            && loop_body.contains("+448]"),
+        "#916: rv_mix loop should use immediate displacements (+128, +192, +256, +448):\n{loop_body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("init_rv_h", &[ctx]);
+    vm.call("rv_mix", &[ctx]);
+    for k in 0u32..16u32 {
+        let h0 = (k as i32) + 1;
+        let h1 = (k as i32) + 17;
+        let h2 = (k as i32) + 33;
+        let h3 = (k as i32) + 49;
+        let h4 = (k as i32) + 65;
+        let h5 = (k as i32) + 81;
+        let h6 = (k as i32) + 97;
+        let h7 = (k as i32) + 113;
+        assert_eq!(vm.call("get_rv_h", &[ctx, k]) as i32, (h0 + h1) + (h2 + h3));
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 16]) as i32,
+            (h0 - h1) + (h2 - h3)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 32]) as i32,
+            (h0 + h1) - (h2 + h3)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 48]) as i32,
+            (h0 - h1) - (h2 - h3)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 64]) as i32,
+            (h4 + h5) + (h6 + h7)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 80]) as i32,
+            (h4 - h5) + (h6 - h7)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 96]) as i32,
+            (h4 + h5) - (h6 + h7)
+        );
+        assert_eq!(
+            vm.call("get_rv_h", &[ctx, k + 112]) as i32,
+            (h4 - h5) - (h6 - h7)
+        );
+    }
+}

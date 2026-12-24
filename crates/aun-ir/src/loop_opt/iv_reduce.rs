@@ -1437,7 +1437,7 @@ pub(super) fn reduce_loop_index_addrs_impl(
             let single_group = groups.len() == 1;
             let unrolled_iv_dead = |g: &OsrGroup| {
                 osr_multi_array_unrolled
-                    && g.step == 2
+                    && g.step >= 2
                     && g.elem_size >= 2
                     && !has_inner_loop
                     && !has_call
@@ -1463,7 +1463,9 @@ pub(super) fn reduce_loop_index_addrs_impl(
                 if is_local_arr {
                     return false;
                 }
+                let has_const_offset_sites = g.sites.len() >= 2 && g.sites.iter().any(|s| s.3 != 0);
                 end_ptr_elig_ivs.contains(&g.iv_slot)
+                    || has_const_offset_sites
                     || (g.step > 1
                         && (g.is_runtime_ptr
                             || unrolled_iv_dead(g)
