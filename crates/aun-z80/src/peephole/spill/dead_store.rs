@@ -609,10 +609,15 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
 pub(in crate::peephole) fn eliminate_dead_scratch_stores(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
+    let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
+    for (k, &r) in fn_sb_ranges {
+        combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
+    }
+    let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -625,7 +630,25 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
         };
         let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, ranges)
         else {
-            out.extend_from_slice(&lines[start..end]);
+            let fn_sb = match &kinds[start] {
+                RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied(),
+                _ => None,
+            };
+            if let Some((lo, hi)) = fn_sb
+                && eliminate_dead_sb_stores_in_span(
+                    lines,
+                    &kinds,
+                    start,
+                    end,
+                    uchiguri_base,
+                    (lo, hi),
+                    &mut out,
+                )
+            {
+                changed = true;
+            } else if fn_sb.is_none() {
+                out.extend_from_slice(&lines[start..end]);
+            }
             continue;
         };
 
@@ -820,218 +843,101 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
     (out, changed)
 }
 
-fn is_pure_bb_branch_stub(
-    kinds: &[RuleKind],
-    label_pos: &HashMap<String, usize>,
-    target: &str,
-    end: usize,
-) -> bool {
-    if !target.contains("_cmp_ovf_") {
-        return false;
-    }
-    let Some(&pos) = label_pos.get(target) else {
-        return false;
-    };
-    let mut saw_jump = false;
-    for kind_k in &kinds[(pos + 1)..end] {
-        match kind_k {
-            RuleKind::EmptyOrComment => {}
-            RuleKind::Label(_) | RuleKind::Directive => break,
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if matches!(mnemonic.as_str(), "jp" | "jr")
-                    && ops.last().is_some_and(|t| is_bb_label(t))
-                {
-                    saw_jump = true;
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-    saw_jump
-}
-
-/// Per-basic-block backward dead-store elimination for single-block colored scratch slots
-/// (`fn_sb_ranges`): because these addresses are provably never live across basic-block
-/// boundaries (labels, jumps, returns), any store `ld (addr), reg` whose bytes are not read
-/// before the next overwrite or end of the basic block is dead and removed!
-pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
+/// Straight-line per-BB fallback for single-block scratch slots (`fn_sb_ranges`) in functions
+/// containing inline asm where full CFG construction bails out (e.g. `vshift` `jp (iy)` / `ldi`).
+fn eliminate_dead_sb_stores_in_span(
     lines: &[LirLine],
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (LineBuffer, bool) {
-    let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let label_pos = build_label_positions(&kinds);
-    let wrapped: HashMap<String, Vec<(u16, u16)>> = fn_sb_ranges
-        .iter()
-        .map(|(k, &r)| (k.clone(), vec![r]))
-        .collect();
-    let fn_spans = partition_fn_spans(lines, &kinds, &wrapped);
-
-    let mut drop = vec![false; lines.len()];
+    kinds: &[RuleKind],
+    start: usize,
+    end: usize,
+    uchiguri_base: Option<u16>,
+    sb_range: (u16, u16),
+    out: &mut LineBuffer,
+) -> bool {
+    let (lo, hi) = sb_range;
+    let mut drop = vec![false; end - start];
     let mut changed = false;
-
-    for (start, end, range_opt) in fn_spans {
-        let Some(ranges) = range_opt else {
+    let mut live_bytes: HashSet<MemAddr> = HashSet::new();
+    let mut all_sb_live = false;
+    let mut in_guard = false;
+    for idx in (start..end).rev() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::VolatileEnd) || region == Some(LirRegion::AsmEnd) {
+            in_guard = true;
             continue;
-        };
-        let (lo, hi) = ranges[0];
-        let mut has_backward_ref: HashSet<String> = HashSet::new();
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            if let RuleKind::Inst { mnemonic, ops, .. } = kind
-                && matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
-                && let Some(t) = ops.last()
-                && label_pos.get(t.as_str()).is_some_and(|&lp| lp < idx)
-            {
-                has_backward_ref.insert(t.to_string());
-            }
         }
-
-        let mut live_bytes: HashSet<MemAddr> = HashSet::new();
-        let mut all_sb_live = false;
-        let mut live_at_label: HashMap<String, (HashSet<MemAddr>, bool)> = HashMap::new();
-        let mut in_guard = false;
-
-        for idx in (start..end).rev() {
-            let region = lines[idx].annotations.region;
-            if region == Some(LirRegion::VolatileEnd) || region == Some(LirRegion::AsmEnd) {
-                in_guard = true;
-                continue;
-            }
-            if region == Some(LirRegion::VolatileBegin) || region == Some(LirRegion::AsmBegin) {
-                in_guard = false;
-                continue;
-            }
-            if in_guard {
-                // A guarded read may be the last use of a single-block slot.
-                if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
-                    && mnemonic == "ld"
-                    && ops.len() == 2
-                    && let Some(addr) = memory_address(&ops[1])
-                {
-                    for off in 0..reg_byte_width(&ops[0]) {
-                        live_bytes.insert(addr.add(off));
-                    }
+        if region == Some(LirRegion::VolatileBegin) || region == Some(LirRegion::AsmBegin) {
+            in_guard = false;
+            continue;
+        }
+        if in_guard {
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && let Some(addr) = memory_address(&ops[1])
+            {
+                for off in 0..reg_byte_width(&ops[0]) {
+                    live_bytes.insert(addr.add(off));
                 }
-                continue;
             }
-            match &kinds[idx] {
-                RuleKind::EmptyOrComment => {}
-                RuleKind::Directive => {
+            continue;
+        }
+        match &kinds[idx] {
+            RuleKind::EmptyOrComment => {}
+            RuleKind::Label(_) | RuleKind::Directive => {
+                live_bytes.clear();
+                all_sb_live = false;
+            }
+            RuleKind::Inst { mnemonic, ops, .. } => {
+                if matches!(
+                    mnemonic.as_str(),
+                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn"
+                ) {
                     live_bytes.clear();
                     all_sb_live = false;
-                    live_at_label.clear();
+                    continue;
                 }
-                RuleKind::Label(lbl) => {
-                    if is_bb_label(lbl) || idx == start {
-                        live_bytes.clear();
-                        all_sb_live = false;
-                        live_at_label.clear();
-                    } else if has_backward_ref.contains(lbl.as_str()) {
-                        all_sb_live = true;
-                        live_at_label.insert(lbl.clone(), (live_bytes.clone(), true));
-                    } else {
-                        live_at_label.insert(lbl.clone(), (live_bytes.clone(), all_sb_live));
+                if mnemonic == "ld" && ops.len() == 2 {
+                    if let Some(addr) = memory_address(&ops[0]) {
+                        let w = reg_byte_width(&ops[1]);
+                        let all_sb = (0..w).all(|off| {
+                            in_private_ranges(addr.add(off), uchiguri_base, &[(lo, hi)])
+                        });
+                        if all_sb
+                            && !all_sb_live
+                            && (0..w).all(|off| !live_bytes.contains(&addr.add(off)))
+                        {
+                            drop[idx - start] = true;
+                            changed = true;
+                            continue;
+                        }
+                        for off in 0..w {
+                            live_bytes.remove(&addr.add(off));
+                        }
+                        continue;
+                    }
+                    if let Some(addr) = memory_address(&ops[1]) {
+                        for off in 0..reg_byte_width(&ops[0]) {
+                            live_bytes.insert(addr.add(off));
+                        }
+                        continue;
                     }
                 }
-                RuleKind::Inst { mnemonic, ops, .. } => {
-                    if matches!(mnemonic.as_str(), "ret" | "reti" | "halt") && ops.is_empty() {
-                        live_bytes.clear();
-                        all_sb_live = false;
-                        continue;
-                    }
-                    if matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1 {
-                        if is_bb_label(&ops[0])
-                            || is_pure_bb_branch_stub(&kinds, &label_pos, &ops[0], end)
-                        {
-                            live_bytes.clear();
-                            all_sb_live = false;
-                        } else if let Some((tl, ta)) = live_at_label.get(ops[0].as_str()) {
-                            live_bytes = tl.clone();
-                            all_sb_live = *ta;
-                        } else {
-                            all_sb_live = true;
-                        }
-                        continue;
-                    }
-                    if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "ret") {
-                        if mnemonic == "ret" {
-                            continue;
-                        }
-                        if let Some(t) = ops.last() {
-                            if is_bb_label(t) || is_pure_bb_branch_stub(&kinds, &label_pos, t, end)
-                            {
-                                continue;
-                            } else if let Some((tl, ta)) = live_at_label.get(t.as_str()) {
-                                live_bytes.extend(tl.iter().copied());
-                                all_sb_live |= *ta;
-                                continue;
-                            }
-                        }
-                        all_sb_live = true;
-                        continue;
-                    }
-                    if mnemonic == "ld" && ops.len() == 2 {
-                        // Store `ld (addr), reg`
-                        if let Some(addr) = memory_address(&ops[0]) {
-                            let is_16 = matches!(
-                                ops[1].to_ascii_lowercase().as_str(),
-                                "hl" | "de" | "bc" | "ix" | "iy" | "sp"
-                            );
-                            if !all_sb_live && addr_in_sb(addr, uchiguri_base, 1, lo, hi) {
-                                let lo_live = live_bytes.contains(&addr);
-                                let hi_live = is_16 && live_bytes.contains(&addr.add(1));
-                                if !lo_live && !hi_live {
-                                    drop[idx] = true;
-                                    changed = true;
-                                    continue;
-                                }
-                            }
-                            live_bytes.remove(&addr);
-                            if is_16 {
-                                live_bytes.remove(&addr.add(1));
-                            }
-                            continue;
-                        }
-                        // Address-of `__aun_ram` (`ld rr, __aun_ram + off`) may be dereferenced
-                        // via `(hl)`/`(de)`/`(bc)` (e.g. `cp (hl)`), so treat scratch bytes as live.
-                        if matches!(
-                            ops[0].to_ascii_lowercase().as_str(),
-                            "hl" | "de" | "bc" | "ix" | "iy"
-                        ) && !ops[1].starts_with('(')
-                            && ops[1].contains("__aun_ram")
-                        {
-                            all_sb_live = true;
-                            continue;
-                        }
-                        // Load `ld reg, (addr)`
-                        if let Some(addr) = memory_address(&ops[1]) {
-                            let is_16 = matches!(
-                                ops[0].to_ascii_lowercase().as_str(),
-                                "hl" | "de" | "bc" | "ix" | "iy" | "sp"
-                            );
-                            live_bytes.insert(addr);
-                            if is_16 {
-                                live_bytes.insert(addr.add(1));
-                            }
-                            continue;
-                        }
-                    }
+                if ops.iter().any(|o| {
+                    let t = o.trim();
+                    t.starts_with('(') && t.ends_with(')') && memory_address(o).is_none()
+                }) {
+                    all_sb_live = true;
                 }
             }
         }
     }
-
-    if !changed {
-        return (lines.to_vec().into(), false);
+    for idx in start..end {
+        if !drop[idx - start] {
+            out.push(lines[idx].clone());
+        }
     }
-    let out: LineBuffer = lines
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| !drop[i])
-        .map(|(_, l)| l.clone())
-        .collect();
-    (out, true)
+    changed
 }
 
 fn safe_to_reorder_before_global_store(

@@ -61,8 +61,7 @@ use pair_copy::optimize_pair_copies;
 use reg_cache::eliminate_redundant_reg_reloads_with_bc;
 use spill::{
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
-    eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
-    hoist_loop_invariant_ix_iy_stride_de, hoist_zero_reg_b,
+    eliminate_dead_scratch_stores, hoist_loop_invariant_ix_iy_stride_de, hoist_zero_reg_b,
     promote_entry_16bit_spills_to_hl_or_stack, promote_leaf_u8_spills_to_hl,
     promote_single_block_spills_to_regs, promote_single_block_spills_to_stack,
     rematerialize_indexed_spills,
@@ -704,21 +703,16 @@ fn optimize_chunk_intra(
         } else {
             coalesce_duplicate_private_spills(&next1c, fn_private_ranges, fn_sb_ranges)
         };
-        let (next2, changed2) = if fn_private_ranges.is_empty() {
+        let (next2, changed2) = if fn_private_ranges.is_empty() && fn_sb_ranges.is_empty() {
             (next1d, false)
         } else {
-            eliminate_dead_scratch_stores(&next1d, fn_private_ranges)
-        };
-        let (next2b, changed2b) = if fn_sb_ranges.is_empty() {
-            (next2, false)
-        } else {
-            eliminate_dead_bb_scratch_stores(&next2, fn_sb_ranges)
+            eliminate_dead_scratch_stores(&next1d, fn_private_ranges, fn_sb_ranges)
         };
         let (next2c, changed2c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
-            (next2b, false)
+            (next2, false)
         } else {
             let (p, ch) = promote_single_block_spills_to_regs(
-                &next2b,
+                &next2,
                 fn_private_ranges,
                 fn_sb_ranges,
                 &['h', 'l', 'b', 'c'],
@@ -786,7 +780,6 @@ fn optimize_chunk_intra(
             && !changed1e
             && !changed1e2
             && !changed2
-            && !changed2b
             && !changed2c
             && !changed3b
             && !changed3b2

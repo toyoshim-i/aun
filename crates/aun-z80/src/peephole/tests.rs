@@ -1501,8 +1501,9 @@ fn issue59_scan_labels_partial_imm_exclusion_fwd_cmp_and_16_to_8_spills() {
     .join("\n");
     let mut cmp_sb = HashMap::new();
     cmp_sb.insert("cmp_fn".to_string(), (0xC000u16, 0xC010u16));
-    let (opt_cmp_lines, changed_cmp) = super::spill::eliminate_dead_bb_scratch_stores(
+    let (opt_cmp_lines, changed_cmp) = super::spill::eliminate_dead_scratch_stores(
         &cmp_asm.lines().map(LirLine::from).collect::<Vec<_>>(),
+        &HashMap::new(),
         &cmp_sb,
     );
     let opt_cmp = opt_cmp_lines.join("\n");
@@ -2463,14 +2464,10 @@ foo:
     let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc020)])]);
     let sb = HashMap::from([("foo".to_string(), (0xc000, 0xc020))]);
     let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
-    for (out, _) in [
-        eliminate_dead_scratch_stores(&lines, &ranges),
-        eliminate_dead_bb_scratch_stores(&lines, &sb),
-    ] {
-        let got = out.join("\n");
-        assert!(got.contains("ld (__aun_ram + 10), a"), "{got}");
-        assert!(!got.contains("ld (__aun_ram + 8), a"), "{got}");
-    }
+    let (out, _) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+    let got = out.join("\n");
+    assert!(got.contains("ld (__aun_ram + 10), a"), "{got}");
+    assert!(!got.contains("ld (__aun_ram + 8), a"), "{got}");
 }
 
 #[test]
