@@ -842,7 +842,6 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
     lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
-    lines = loop_djnz::keep_djnz_cursor_in_hl(&lines, fn_private_ranges);
     lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
     lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
