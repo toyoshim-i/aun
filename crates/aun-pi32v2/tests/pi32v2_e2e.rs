@@ -462,6 +462,8 @@ pub fn render_osc_fast(phase0: u32, step: u32, out: &mut [i32; 8]) -> i32 {
     let mut phase: u32 = phase0;
     let mut acc: i32 = 0;
     let mut i: u32 = 0;
+    // Keep a partially unrolled loop to exercise immediate counter increments.
+    #[unroll(85%)]
     while i < 8 {
         let idx: u32 = ((phase >> 17) & 7) << 1;
         let lo: u16 = PCM[idx] as u16;
@@ -1494,6 +1496,7 @@ fn pi32v2_issues478_to_481_shared_le16_wrap_and_post_inc_loop() {
 pub fn fill_and_scale(out: &mut [i16; 16], n: u32, bias: i16) -> i32 {
     let mut acc: i32 = 0;
     let mut i: u32 = 0;
+    #[unroll(0%)]
     while i < n {
         let v: i16 = (out[i] as i16) + bias;
         out[i] = v;

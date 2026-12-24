@@ -135,8 +135,8 @@ pub struct OptConfig {
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
     pub unroll_small_loops: bool,
-    /// Limit loop duplication on targets with tight executable SRAM (#918).
-    pub compact_loops: bool,
+    /// Avoid duplicating stack argument setup during loop unswitching (#918).
+    pub avoid_stack_call_duplication: bool,
     /// Keep scalar byte-copy loops intact for backend-specific copy instructions.
     pub preserve_byte_copy_loops: bool,
     /// Shifts fold into arithmetic operands, so avoid introducing wide mask constants.
@@ -167,7 +167,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: true,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -190,7 +190,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -213,7 +213,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -236,7 +236,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -260,7 +260,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -284,7 +284,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -308,7 +308,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -332,7 +332,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: true,
             fold_narrow_mul_shr16: true,
@@ -355,7 +355,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: true,
             fold_narrow_mul_shr16: false,
@@ -378,7 +378,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
-            compact_loops: true,
+            avoid_stack_call_duplication: true,
             preserve_byte_copy_loops: true,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -401,7 +401,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
-            compact_loops: false,
+            avoid_stack_call_duplication: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -475,8 +475,10 @@ pub fn optimize_program_with_cost_model(
     // Elide redundant BCD operand snapshots before LICM + SSA destruction can hoist and
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
     elide_bcd_operand_snapshots(program);
+    let goal = program.opt_goal;
+    let goals = &program.fn_opt_goals;
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-        optimize_function_with_config(func, cfg);
+        optimize_function_for_goal(func, cfg, goals.get(&func.id).copied().unwrap_or(goal));
     });
     if program.target.as_ref().and_then(|t| t.resolved_arch().ok()) == Some(TargetArch::Arm) {
         crate::ssa::recycle_phi_slots(program);
@@ -601,15 +603,19 @@ pub fn optimize_function(func: &mut IrFunction) {
 
 /// Optimizes a single `IrFunction` in-place until fixed point with `cfg`.
 pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
+    optimize_function_for_goal(func, cfg, OptGoal::default());
+}
+
+pub(crate) fn optimize_function_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) {
     if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
         return;
     }
     run_cleanup_loop(func, cfg);
-    optimize_function_ssa_with_config(func, cfg);
+    optimize_ssa_for_goal(func, cfg, goal);
     if run_cleanup_loop_with_sroa_flag(func, cfg) {
         // Re-promote newly SROA'd local-array elements (e.g. FDN `h[0..8]` after full unroll)
         // into SSA registers and fold away dead array zero-initializations (#523).
-        optimize_function_ssa_with_config(func, cfg);
+        optimize_ssa_for_goal(func, cfg, goal);
         run_cleanup_loop(func, cfg);
     }
     if cfg.pack_bool_locals && pack_bool_locals(func) {
@@ -1262,6 +1268,10 @@ pub fn optimize_function_ssa(func: &mut IrFunction) {
 
 /// Target-configurable variant of `optimize_function_ssa`.
 pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig) {
+    optimize_ssa_for_goal(func, cfg, OptGoal::default());
+}
+
+fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) {
     if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
         return;
     }
@@ -1290,7 +1300,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         if cfg.unroll_small_loops {
             changed |= crate::loop_opt::unswitch_with_policy(
                 func,
-                cfg.compact_loops,
+                cfg.avoid_stack_call_duplication,
                 &mut conjunctive_unswitched,
             );
         }
@@ -1298,16 +1308,20 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             break;
         }
     }
-    if cfg.unroll_small_loops || !func.unroll_hints.is_empty() {
+    let default_pct = if cfg.unroll_small_loops {
+        (if func.is_hot { OptGoal::Speed } else { goal }).default_unroll_pct()
+    } else {
+        0
+    };
+    if default_pct != 0 || !func.unroll_hints.is_empty() {
         for _ in 0..8 {
             let changed = crate::loop_opt::unroll_small_constant_loops_with_policy(
                 func,
-                cfg.unroll_small_loops,
+                default_pct,
                 cfg.preserve_byte_copy_loops,
-                cfg.compact_loops,
             ) || crate::loop_opt::unroll_hot_runtime_loops_2x_with_policy(
                 func,
-                cfg.unroll_small_loops,
+                default_pct,
                 cfg.preserve_byte_copy_loops,
             );
             if !changed {

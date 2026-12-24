@@ -4,9 +4,24 @@
 //! - Full unrolling (`factor = N`) for tiny `2..=8` loops that index a local array
 //!   (e.g. `for j in 0..8 { h[j] = ... }` around FDN Hadamard), turning dynamic indices
 //!   into constants so `sroa_local_arrays` promotes `h: [i32; 8]` into 8 scalar registers.
-//! - Partial exact-divisor unrolling (`U in {5, 4, 2}` where `U | N`) for single-block
-//!   and small multi-block (`<= 5` blocks, single latch) inner loops (e.g. SDM `0..25`
-//!   5x unroll and SVF `0..32` 2x unroll), eliminating phi-swap `mov`s with zero epilogue.
+//! - Otherwise choose an exact divisor using the effective efficiency target.
+
+impl crate::OptGoal {
+    pub(crate) const fn default_unroll_pct(self) -> u8 {
+        match self {
+            Self::Speed => 95,
+            Self::Size => 0,
+        }
+    }
+}
+
+fn auto_pct(allow: bool) -> u8 {
+    if allow {
+        crate::OptGoal::Speed.default_unroll_pct()
+    } else {
+        0
+    }
+}
 
 use crate::cfg::Cfg;
 use crate::{
@@ -120,14 +135,13 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 /// When `allow_auto` is `false` (e.g. `size` mode), only loops carrying an explicit
 /// `#[unroll(P%)]` hint (`P > 0`) are unrolled.
 pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
-    unroll_small_constant_loops_with_policy(func, allow_auto, false, false)
+    unroll_small_constant_loops_with_policy(func, auto_pct(allow_auto), false)
 }
 
 pub(crate) fn unroll_small_constant_loops_with_policy(
     func: &mut IrFunction,
-    allow_auto: bool,
+    default_pct: u8,
     preserve_byte_copy_loops: bool,
-    compact: bool,
 ) -> bool {
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
@@ -173,10 +187,8 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
             continue;
         }
         let explicit_hint = func.unroll_hints.get(&header_id).copied();
-        if explicit_hint == Some(0) {
-            continue;
-        }
-        if !allow_auto && explicit_hint.is_none() {
+        let target_pct = explicit_hint.unwrap_or(default_pct);
+        if target_pct == 0 {
             continue;
         }
         // Only innermost loops (no nested loop header inside `nl.body \ {header}`).
@@ -458,23 +470,16 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
             used || (bb.id != header_id
                 && matches!(bb.term, Terminator::Branch { cond: c, .. } | Terminator::Return(Some(c)) if c == cond))
         });
-        let full_local_or_iv_branch = trip_n <= 8
-            && !cond_used_elsewhere
-            && (indexes_local_array || (func.is_hot && branches_on_iv));
-        if !full_local_or_iv_branch && !func.is_hot && explicit_hint.is_none() && nl.body.len() > 8
-        {
-            continue;
-        }
+        let full_local_or_iv_branch =
+            trip_n <= 8 && !cond_used_elsewhere && (indexes_local_array || branches_on_iv);
         let max_body_insts = if explicit_hint.is_some() {
             256
         } else if indexes_local_array && branches_on_iv && trip_n <= 8 {
             192
         } else if full_local_or_iv_branch {
             128
-        } else if func.is_hot {
-            96
         } else {
-            48
+            96
         };
         if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > max_body_insts {
             continue;
@@ -555,58 +560,29 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let factor: usize = if let Some(target_pct) = explicit_hint {
-            let f = select_unroll_factor_for_efficiency(
+        let factor = if explicit_hint.is_none() && full_local_or_iv_branch {
+            // Expose constant indices to SROA and fold IV-dependent branches.
+            trip_n as usize
+        } else {
+            let (inst_cap, block_cap) = if explicit_hint.is_some() {
+                (2048, 64)
+            } else {
+                (512, 32)
+            };
+            select_unroll_factor_for_efficiency(
                 trip_n as usize,
                 body_work_insts,
                 total_body_insts,
                 body_ids.len(),
                 target_pct,
-                2048,
-                64,
+                inst_cap,
+                block_cap,
                 !cond_used_elsewhere,
-            );
-            if f <= 1 {
-                continue;
-            }
-            f
-        } else if full_local_or_iv_branch && total_body_insts <= max_body_insts {
-            // Full unroll of tiny 2..=8 local-array / IV-branching loops folds static IV branches
-            // and unlocks whole-function SROA (#300, #302, #332, #523).
-            trip_n as usize
-        } else if compact
-            && trip_n > 8
-            && func.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 96
-        {
-            // In large functions, expanding inner loops pushes private slots
-            // beyond short displacement range. Keep explicit hints and SROA.
-            continue;
-        } else if func.is_hot {
-            // Automatic efficiency-based unrolling for `#[hot]` loops in `speed` mode:
-            // target 95% useful work (`B / (B + J/U) >= 0.95`) within a 512-inst safety cap.
-            let f = select_unroll_factor_for_efficiency(
-                trip_n as usize,
-                body_work_insts,
-                total_body_insts,
-                body_ids.len(),
-                95,
-                512,
-                32,
-                !cond_used_elsewhere,
-            );
-            if f <= 1 {
-                continue;
-            }
-            f
-        } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 32 {
-            5
-        } else if trip_n % 4 == 0 && trip_n >= 8 && total_body_insts <= 20 {
-            4
-        } else if trip_n % 2 == 0 && trip_n >= 4 && total_body_insts <= 32 {
-            2
-        } else {
-            continue;
+            )
         };
+        if factor <= 1 {
+            continue;
+        }
 
         let full_unroll = factor == trip_n as usize;
         let final_latch: BlockId;
@@ -843,7 +819,7 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
     unrolled_any
 }
 
-/// 2x-unrolls compact `#[hot]` runtime-bound counted inner loops (`0..limit`) in Pruned SSA form
+/// 2x-unrolls compact speed-optimized runtime-bound counted inner loops (`0..limit`) in Pruned SSA form
 /// with a 1-iteration remainder epilogue (#392).
 ///
 /// Transforms `for i in 0..limit` into:
@@ -858,15 +834,15 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
 }
 
 pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
-    unroll_hot_runtime_loops_2x_with_policy(func, allow_auto, false)
+    unroll_hot_runtime_loops_2x_with_policy(func, auto_pct(allow_auto), false)
 }
 
 pub(crate) fn unroll_hot_runtime_loops_2x_with_policy(
     func: &mut IrFunction,
-    allow_auto: bool,
+    default_pct: u8,
     preserve_byte_copy_loops: bool,
 ) -> bool {
-    if !((allow_auto && func.is_hot) || func.unroll_hints.values().any(|&p| p > 0)) {
+    if default_pct == 0 && !func.unroll_hints.values().any(|&p| p > 0) {
         return false;
     }
     let cfg = Cfg::build(func);
@@ -895,10 +871,7 @@ pub(crate) fn unroll_hot_runtime_loops_2x_with_policy(
         let header_id = nl.header;
         let latch_id = nl.latch;
         let explicit_hint = func.unroll_hints.get(&header_id).copied();
-        if explicit_hint == Some(0) {
-            continue;
-        }
-        if !((allow_auto && func.is_hot) || explicit_hint.is_some_and(|p| p > 0)) {
+        if explicit_hint.unwrap_or(default_pct) == 0 {
             continue;
         }
         if header_id == latch_id

@@ -166,3 +166,58 @@ fn issue927_spin_header_does_not_make_request_base_cold() {
     );
     assert_eq!(alloc.val_regs.get(&0), Some(&0), "{alloc:?}");
 }
+
+#[test]
+fn unroll_goal_and_local_overrides() {
+    use aun_ir::OptGoal::{Size, Speed};
+    let stores = |goal, file_goal: Option<aun_ir::OptGoal>, attr: &str, hint: &str| {
+        let src = format!(
+            r#"
+            target pico2 : arm(cortex_m33) {{
+                space XipFlash @ 0x10000000..0x103FFFFF;
+                space SramCode @ 0x20000000..0x2003FFFF;
+                space SramData @ 0x20040000..0x2007FFFF;
+                stack Msp @ 0x20081000..0x20081FFF;
+            }}
+            static mut BUF: [u32; 64];
+            {attr}
+            #[inline(never)]
+            pub fn shift_scope() {{
+                {hint}
+                for i in 0u32..25u32 {{ BUF[i] = BUF[i +% 25u32] ^ i; }}
+            }}
+            pub fn main() {{ shift_scope(); }}
+        "#
+        );
+        let mut prog = aun_front::compile_str(0, &src).unwrap();
+        prog.opt_goal = goal;
+        if let Some(g) = file_goal {
+            prog.fn_opt_goals.insert(
+                prog.functions
+                    .iter()
+                    .find(|f| f.name == "shift_scope")
+                    .unwrap()
+                    .id,
+                g,
+            );
+        }
+        let out = compile_arm(&prog, CompileOptions::release()).unwrap();
+        let body = out
+            .asm_listing
+            .split("// fn shift_scope")
+            .nth(1)
+            .unwrap()
+            .split("// fn ")
+            .next()
+            .unwrap();
+        body.matches("    str").count()
+    };
+    let speed = stores(Speed, None, "", "");
+    let size = stores(Size, None, "", "");
+    assert!(speed > size, "speed={speed}, size={size}");
+    assert_eq!(stores(Size, None, "#[hot]", ""), speed);
+    assert_eq!(stores(Speed, Some(Size), "", ""), size);
+    assert_eq!(stores(Size, Some(Speed), "", ""), speed);
+    assert_eq!(stores(Size, None, "", "#[unroll(95%)]"), speed);
+    assert_eq!(stores(Size, None, "#[hot]", "#[unroll(0%)]"), size);
+}

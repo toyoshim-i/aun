@@ -1740,9 +1740,15 @@ pub fn inline_functions_with_cost_model(
             }
         }
 
+        let goal = program.opt_goal;
+        let goals = &program.fn_opt_goals;
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |caller_idx, func| {
             if modified_callers[caller_idx] {
-                opt::optimize_function_with_config(func, cfg);
+                opt::optimize_function_for_goal(
+                    func,
+                    cfg,
+                    goals.get(&func.id).copied().unwrap_or(goal),
+                );
             }
         });
 

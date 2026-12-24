@@ -5,7 +5,7 @@
 //! constants into the clone, optimizes the clone via SCCP/VRP/CFG simplification,
 //! and rewrites matching call sites to drop the constant argument.
 
-use crate::opt::{OptConfig, optimize_function_with_config};
+use crate::opt::{OptConfig, optimize_function_for_goal};
 use crate::{IrBinOp, IrInst, IrProgram, IrType, OptGoal, SlotId, Terminator, ValueId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -349,7 +349,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
                 }
             }
 
-            optimize_function_with_config(&mut clone, cfg);
+            optimize_function_for_goal(&mut clone, cfg, program.fn_opt_goal(callee_id as u32));
 
             let orig_expensive = count_expensive(&program.functions[callee_id]);
             let new_expensive = count_expensive(&clone);

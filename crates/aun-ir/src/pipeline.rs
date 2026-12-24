@@ -491,8 +491,14 @@ where
         if !crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None).is_empty()
             && crate::finite::fold_proven_branches(&mut prog, &opt_config)
         {
+            let goal = prog.opt_goal;
+            let goals = &prog.fn_opt_goals;
             crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
-                crate::opt::optimize_function_with_config(func, &opt_config);
+                crate::opt::optimize_function_for_goal(
+                    func,
+                    &opt_config,
+                    goals.get(&func.id).copied().unwrap_or(goal),
+                );
             });
             crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
         }

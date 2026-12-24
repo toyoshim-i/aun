@@ -820,7 +820,7 @@ impl CodegenPi32v2<'_> {
                 let idx_scratch = if br == 2 { 1 } else { 2 };
                 let ir = self.load_val_or_reg(idx_scratch, fid, index, idx_sz, false);
                 let val_scratch = if br == 0 || ir == 0 { 14 } else { 0 };
-                let vr = self.load_val_or_reg(val_scratch, fid, *val, elem_size, false);
+                let vr = self.load_val_or_reg_raw(val_scratch, fid, *val, elem_size);
                 match elem_size {
                     1 => {
                         let _ = writeln!(self.asm, "\tb[r{br}+r{ir}] = r{vr}");
@@ -1402,7 +1402,7 @@ impl CodegenPi32v2<'_> {
             IrInst::StorePtr { val, ty, .. } => {
                 let sz = type_size(self.program, ty);
                 let br = self.load_val_or_reg(1, fid, base_val, 4, false);
-                let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                let vr = self.load_val_or_reg_raw(0, fid, *val, sz);
                 self.emit_store_mem(vr, br, byte_off, sz, 14);
                 true
             }

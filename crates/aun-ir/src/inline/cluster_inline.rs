@@ -415,7 +415,8 @@ pub(super) fn run_cluster_local_inlining(
             let mut modified_fns = Vec::new();
             for (li, mut func) in local_fns.into_iter().enumerate() {
                 if modified_local[li] {
-                    opt::optimize_function_with_config(&mut func, cfg);
+                    let goal = program.fn_opt_goal(func.id);
+                    opt::optimize_function_for_goal(&mut func, cfg, goal);
                     modified_fns.push((cluster.functions[li], func));
                 }
             }
