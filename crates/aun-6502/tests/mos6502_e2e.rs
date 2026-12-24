@@ -204,6 +204,15 @@ fn rp2a03_e2e_ppu_oam_mmio_nmi_and_state_machine() {
     assert_eq!(vm.oam[0], 0x55, "OAM DMA must copy OAM_BUF[0]");
     assert_eq!(vm.oam[1], 0xAA, "OAM DMA must copy OAM_BUF[1]");
     assert!(out.max_stack_bytes <= 256);
+    let wrapper = out
+        .asm_listing
+        .split("__aun_nmi:")
+        .nth(1)
+        .unwrap()
+        .split("__aun_irq:")
+        .next()
+        .unwrap();
+    assert!(!wrapper.contains("isr_save"), "{wrapper}");
 }
 
 #[test]
@@ -449,5 +458,173 @@ fn rp2a03_e2e_saturating_arith_large_return_and_check() {
         assert_eq!(vm.ram[0x0459], 0x34, "release={release}");
         assert_eq!(vm.ram[0x045A], 0x14, "release={release}");
         assert_eq!(vm.ram[0x045B], 0x77, "release={release}");
+    }
+}
+
+#[test]
+fn issue901_shift_in_keeps_high_bit_tests() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+        volatile static mut INPUT: u8 @ 0x0400;
+        volatile static mut OUT: u8 @ 0x0401;
+
+        fn read_bits() -> u8 {
+            let mut bits: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < 8u8 {
+                bits = bits << 1u8;
+                if (INPUT & 3u8) != 0u8 { bits = bits | 1u8; }
+                i = i +% 1u8;
+            }
+            bits
+        }
+
+        pub fn main() {
+            INPUT = 1u8;
+            let bits = read_bits();
+            OUT = 0u8;
+            if (bits & 0x80u8) != 0u8 { OUT = 1u8; }
+            if (bits & 0x40u8) != 0u8 { OUT = OUT | 2u8; }
+        }
+    "#;
+    let (_, vm) = compile_and_run_nes(src, true);
+    assert_eq!(vm.ram[0x0401], 3);
+}
+
+#[test]
+fn issue902_to_909_direct_indexed_copy_and_bit_tests() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+        volatile static mut INPUT: u8 @ 0x0400;
+        volatile static mut OUT: u8 @ 0x0401;
+        static mut SRC: [u8; 64] @ 0x0500;
+        volatile static mut DST: [u8; 64] @ 0x0600;
+        pub fn main() {
+            INPUT = 0xC1u8;
+            SRC[17u8] = INPUT >> 5u8;
+            for i in 0u8..64u8 { DST[i] = SRC[i]; }
+            if (INPUT & 0x80u8) != 0u8 { OUT = DST[17u8]; }
+            if (INPUT & 0x40u8) != 0u8 { OUT = OUT +% 1u8; }
+        }
+    "#;
+    let (out, vm) = compile_and_run_nes(src, true);
+    let main = out
+        .asm_listing
+        .split("main:")
+        .nth(1)
+        .unwrap()
+        .split("__aun_nmi:")
+        .next()
+        .unwrap();
+    assert!(
+        main.contains("lda !$0500,x") && main.contains("sta !$0600,x"),
+        "{main}"
+    );
+    assert!(main.contains("inx\n    cpx #$40\n    bne"), "{main}");
+    assert!(
+        main.contains("bit $0400\n    bpl") && main.contains("bit $0400\n    bvc"),
+        "{main}"
+    );
+    assert_eq!(main.matches("lsr a").count(), 5);
+    assert!(!main.contains("($00),y"), "{main}");
+    assert_eq!(vm.ram[0x0401], 7);
+    assert_eq!(vm.ram[0x0611], 6);
+}
+
+#[test]
+fn issue908_shift_word_across_byte_boundary() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+        volatile static mut WORD: u16 @ 0x0400;
+        static mut OUT: [u16;6] @ 0x0410;
+        pub fn main() {
+            WORD=0xA5CBu16;
+            let x=WORD;
+            OUT[0]=x << 6u16;
+            OUT[1]=x << 7u16;
+            OUT[2]=x << 8u16;
+            OUT[3]=x >> 6u16;
+            OUT[4]=x >> 7u16;
+            OUT[5]=x >> 8u16;
+        }
+    "#;
+    let (out, vm) = compile_and_run_nes(src, true);
+    for i in 0..6 {
+        let addr = 0x410 + i * 2;
+        let got = u16::from_le_bytes([vm.ram[addr], vm.ram[addr + 1]]);
+        let x = 0xA5CBu16;
+        assert_eq!(
+            got,
+            if i < 3 { x << (6 + i) } else { x >> (3 + i) },
+            "{}",
+            out.asm_listing
+        );
+    }
+}
+
+#[test]
+fn issue907_inline_isr_saves_sparse_scratch_and_falls_back_for_indirect_writes() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+            interrupt_controller NesInt {
+                disable => asm!("sei");
+                enable  => asm!("cli");
+                source Nmi @ vector(0xFFFA);
+            }
+        }
+        #[interrupt(Nmi)]
+        fn on_nmi() { unsafe { asm!("
+            sta $00
+            sta $02
+            inc $0400
+        "); } }
+        pub fn main() {}
+    "#;
+    for indirect in [false, true] {
+        let input = if indirect {
+            src.replace("sta $02", "sta ($02),y")
+        } else {
+            src.to_owned()
+        };
+        let (out, _) = compile_and_run_nes(&input, true);
+        let wrapper = out
+            .asm_listing
+            .split("__aun_nmi:")
+            .nth(1)
+            .unwrap()
+            .split("__aun_irq:")
+            .next()
+            .unwrap();
+        if indirect {
+            assert!(wrapper.contains("cpx #$10"), "{wrapper}");
+        } else {
+            assert!(
+                wrapper.contains("lda $00\n    pha\n    lda $02\n    pha"),
+                "{wrapper}"
+            );
+            assert!(
+                wrapper.contains("pla\n    sta $02\n    pla\n    sta $00"),
+                "{wrapper}"
+            );
+        }
     }
 }

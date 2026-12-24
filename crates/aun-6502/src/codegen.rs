@@ -43,6 +43,265 @@ fn addr_fmt_for(addr: u16, zp_base: u16) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Address {
+    Fixed(u16),
+    Rom(usize, u16),
+}
+
+impl Address {
+    fn offset(self, n: u16) -> Self {
+        match self {
+            Self::Fixed(a) => Self::Fixed(a.wrapping_add(n)),
+            Self::Rom(id, off) => Self::Rom(id, off.wrapping_add(n)),
+        }
+    }
+
+    fn operand(self, zp: u16, suffix: &str) -> String {
+        match self {
+            Self::Fixed(a) if !suffix.is_empty() => format!("!${a:04X}{suffix}"),
+            Self::Fixed(a) => addr_fmt_for(a, zp),
+            Self::Rom(id, off) => {
+                format!("__aun_rom_g{id}+{off}{suffix}")
+            }
+        }
+    }
+}
+
+struct Selection {
+    fn_consts: HashMap<ValueId, (u64, u16)>,
+    addresses: HashMap<ValueId, Address>,
+    total_uses: HashMap<ValueId, usize>,
+    counters: Vec<crate::counter::Counter>,
+    indexed_x: HashMap<ValueId, Address>,
+    spill_x: HashSet<ValueId>,
+    omitted: HashSet<ValueId>,
+}
+
+// The set of folded definitions depends on address availability, never on
+// concrete local addresses. During frame coloring those addresses are pending.
+fn select_operands(
+    program: &IrProgram,
+    f: &IrFunction,
+    globals: &HashMap<usize, GlobalLoc>,
+    slot_addrs: &[u16],
+) -> Selection {
+    let fn_consts = aun_ir::regalloc::collect_fn_consts(program, f, 4, &HashSet::new());
+    let sizes: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| program.inst_dst_and_size(inst))
+        .collect();
+    let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
+        }
+        match &bb.term {
+            Terminator::Branch { cond, .. } => {
+                *total_uses.entry(*cond).or_insert(0) += 1;
+            }
+            Terminator::Return(Some(v)) => {
+                *total_uses.entry(*v).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // A constant address can be rematerialized at any use. Count only uses
+    // which actually need its bytes in the frame.
+    let mut addresses: HashMap<ValueId, Address> = HashMap::new();
+    let mut needed = total_uses.clone();
+    for inst in f.blocks.iter().flat_map(|bb| &bb.insts) {
+        let addr = match *inst {
+            IrInst::AddrGlobal { global, .. } => Some(match globals[&(global as usize)] {
+                GlobalLoc::Ram(a) => Address::Fixed(a),
+                GlobalLoc::Rom(id) => Address::Rom(id, 0),
+            }),
+            IrInst::AddrLocal { slot, .. } => Some(Address::Fixed(slot_addrs[slot as usize])),
+            IrInst::ConstInt { val, .. } => Some(Address::Fixed(val as u16)),
+            IrInst::FieldAddr {
+                base, byte_offset, ..
+            } => addresses.get(&base).map(|a| a.offset(byte_offset)),
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size,
+                ..
+            } => addresses
+                .get(&base)
+                .zip(fn_consts.get(&index))
+                .map(|(a, &(n, _))| a.offset((n as u16).wrapping_mul(elem_size))),
+            _ => None,
+        };
+        if let Some(a) = addr {
+            addresses.insert(inst.dst().unwrap(), a);
+        }
+    }
+    let counters = crate::counter::find(f, &fn_consts, &total_uses);
+
+    let bodies: HashMap<_, _> = counters.iter().map(|c| (c.body, c)).collect();
+    let mut indexed_x = HashMap::new();
+    let mut spill_x = HashSet::new();
+    for body in &f.blocks {
+        let Some(c) = bodies.get(&body.id) else {
+            continue;
+        };
+        let mut folded = 2;
+        let mut indices = HashMap::new();
+        for inst in &body.insts {
+            match *inst {
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size: 1,
+                    ..
+                } if index == c.value
+                    && total_uses.get(&dst) == Some(&1)
+                    && addresses.contains_key(&base) =>
+                {
+                    indices.insert(dst, base);
+                }
+                IrInst::LoadPtr { addr, ref ty, .. } | IrInst::StorePtr { addr, ref ty, .. }
+                    if type_size(program, ty) == 1 =>
+                {
+                    if let Some(&base) = indices.get(&addr) {
+                        indexed_x.insert(addr, addresses[&base]);
+                        *needed.get_mut(&base).unwrap() -= 1;
+                        folded += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if total_uses[&c.value] != folded {
+            spill_x.insert(c.value);
+        }
+    }
+    let mut omitted: HashSet<_> = indexed_x.keys().copied().collect();
+    for bb in &f.blocks {
+        for (i, inst) in bb.insts.iter().enumerate() {
+            let mut consume = |v| {
+                *needed.get_mut(&v).unwrap() -= 1;
+            };
+            match *inst {
+                IrInst::LoadPtr { addr, .. } | IrInst::StorePtr { addr, .. } => {
+                    if addresses.contains_key(&addr) {
+                        consume(addr);
+                    } else if !indexed_x.contains_key(&addr)
+                        && i > 0
+                        && total_uses.get(&addr) == Some(&1)
+                        && let IrInst::IndexAddr {
+                            dst,
+                            base,
+                            index,
+                            elem_size: 1,
+                            ..
+                        } = bb.insts[i - 1]
+                        && dst == addr
+                        && sizes[&index] == 1
+                        && matches!(inst, IrInst::LoadPtr {ty,..} | IrInst::StorePtr {ty,..} if type_size(program,ty)==1)
+                    {
+                        omitted.insert(addr);
+                        if addresses.contains_key(&base) {
+                            consume(base);
+                        }
+                    }
+                    if let IrInst::StorePtr { val, .. } = *inst
+                        && fn_consts.contains_key(&val)
+                    {
+                        consume(val);
+                    }
+                }
+                IrInst::MemCopy {
+                    dst_addr,
+                    src_addr,
+                    len: 1..=256,
+                } if addresses.contains_key(&dst_addr) && addresses.contains_key(&src_addr) => {
+                    consume(dst_addr);
+                    consume(src_addr);
+                }
+                IrInst::StoreLocal { val, .. } if fn_consts.contains_key(&val) => consume(val),
+                IrInst::BinOp {
+                    op:
+                        IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor,
+                    rhs,
+                    ..
+                } if fn_consts.contains_key(&rhs) => consume(rhs),
+                _ => {}
+            }
+        }
+    }
+    for bb in &f.blocks {
+        if let Some((IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Ge, _, _, rhs)) =
+            aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses)
+            && fn_consts.contains_key(&rhs)
+        {
+            *needed.get_mut(&rhs).unwrap() -= 1;
+        }
+        for inst in &bb.insts {
+            if let IrInst::BinOp {
+                op: op @ (IrBinOp::Shl | IrBinOp::Shr),
+                ty,
+                rhs,
+                ..
+            } = inst
+                && let Some(&(count, _)) = fn_consts.get(rhs)
+            {
+                let bytes = type_size(program, ty);
+                let logical = *op == IrBinOp::Shl || !is_signed_ty(ty);
+                if bytes <= 2 && (count <= 3 || logical && (bytes == 1 || (6..=8).contains(&count)))
+                {
+                    *needed.get_mut(rhs).unwrap() -= 1;
+                }
+            }
+        }
+    }
+    // Propagate through folded address chains without dropping shared definitions.
+    for inst in f.blocks.iter().flat_map(|b| &b.insts).rev() {
+        if let Some(dst) = inst.dst()
+            && needed.get(&dst).copied().unwrap_or(0) == 0
+            && (addresses.contains_key(&dst) || matches!(inst, IrInst::ConstBool { .. }))
+        {
+            omitted.insert(dst);
+            inst.for_each_use(|v| *needed.get_mut(&v).unwrap() -= 1);
+        }
+    }
+
+    Selection {
+        fn_consts,
+        addresses,
+        total_uses,
+        counters,
+        indexed_x,
+        spill_x,
+        omitted,
+    }
+}
+
+pub(crate) fn colored_frame(
+    program: &IrProgram,
+    f: &IrFunction,
+    globals: &HashMap<usize, GlobalLoc>,
+) -> aun_ir::frame_alloc::FunctionFrameLayout {
+    let selection = select_operands(program, f, globals, &vec![0; f.locals.len()]);
+    let mut live = f.clone();
+    for bb in &mut live.blocks {
+        // Retain dynamic IndexAddr uses to keep the index and base live up
+        // to the fused load/store. Pure constant definitions need no storage.
+        bb.insts.retain(|inst| {
+            !inst.dst().is_some_and(|v| {
+                selection.omitted.contains(&v)
+                    && (selection.addresses.contains_key(&v)
+                        || selection.fn_consts.contains_key(&v))
+            })
+        });
+    }
+    aun_ir::frame_alloc::layout_function_frame(program, &live, 1, 1)
+}
+
 struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a Layout6502,
@@ -51,6 +310,7 @@ struct Codegen<'a> {
     lbl_scope: Option<u32>,
     used_helpers: BTreeSet<&'static str>,
     fn_consts: HashMap<ValueId, (u64, u16)>,
+    addresses: HashMap<ValueId, Address>,
 }
 
 impl<'a> Codegen<'a> {
@@ -71,6 +331,7 @@ impl<'a> Codegen<'a> {
             lbl_scope,
             used_helpers: BTreeSet::new(),
             fn_consts: HashMap::new(),
+            addresses: HashMap::new(),
         }
     }
 
@@ -213,18 +474,73 @@ impl<'a> Codegen<'a> {
                 local.emit_function(fid)?;
                 Ok((local.asm, local.used_helpers))
             });
-        for part in parts {
+        let mut scratch = HashMap::new();
+        for (&fid, part) in fids.iter().zip(parts) {
             let (fn_asm, helpers) = part?;
-            self.asm.push_str(&fn_asm);
+            let f = &self.program.functions[fid as usize];
+            let mut opaque = false;
+            let mut mask = if helpers.is_empty() { 0 } else { u16::MAX };
+            for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                match inst {
+                    IrInst::InlineAsm { template, .. } => {
+                        opaque = true;
+                        mask |= crate::asm::inline_scratch(template, layout.zp_base)
+                            .unwrap_or(u16::MAX);
+                    }
+                    IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } => {
+                        opaque = true;
+                        mask = u16::MAX;
+                    }
+                    _ => {}
+                }
+            }
+            for line in fn_asm.lines() {
+                let Some((_, arg)) = line.trim().split_once(' ') else {
+                    continue;
+                };
+                if let Some(hex) = arg.strip_prefix('$')
+                    && let Ok(n) = u8::from_str_radix(hex, 16)
+                    && n < 16
+                {
+                    mask |= 1u16 << n;
+                }
+            }
+            scratch.insert(fid, mask);
+            if opaque {
+                self.asm.push_str(&fn_asm);
+            } else {
+                let mut private = HashSet::new();
+                for v in f
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter_map(IrInst::dst)
+                {
+                    if let Some(&addr) = layout.val_addrs.get(&(fid, v)) {
+                        for i in 0..layout.val_sizes[&(fid, v)] {
+                            private.insert(self.addr_fmt(addr + i));
+                        }
+                    }
+                }
+                let optimized = aun_ir::lir_opt::run_parallel_text_peephole(
+                    "mos6502::peephole",
+                    &fn_asm,
+                    |_| false,
+                    |chunk| crate::peephole::optimize(chunk, &private),
+                );
+                self.asm.push_str(&optimized);
+            }
             self.used_helpers.extend(helpers);
         }
 
+        // Include state-machine dispatch and indirect callees in ISR scratch use.
+        let callees = aun_ir::call_graph::build_call_graph(self.program);
         // Emit NMI / IRQ vector wrappers (plus IRQ2 / TIMER for HuC6280).
-        self.emit_isr_wrapper("__aun_nmi", self.layout.nmi_fn);
-        self.emit_isr_wrapper("__aun_irq", self.layout.irq_fn);
+        self.emit_isr_wrapper("__aun_nmi", self.layout.nmi_fn, &scratch, &callees);
+        self.emit_isr_wrapper("__aun_irq", self.layout.irq_fn, &scratch, &callees);
         if self.layout.variant == Mos6502Variant::HuC6280 {
-            self.emit_isr_wrapper("__aun_irq2", self.layout.irq2_fn);
-            self.emit_isr_wrapper("__aun_timer", self.layout.timer_fn);
+            self.emit_isr_wrapper("__aun_irq2", self.layout.irq2_fn, &scratch, &callees);
+            self.emit_isr_wrapper("__aun_timer", self.layout.timer_fn, &scratch, &callees);
         }
 
         // Emit runtime helpers.
@@ -294,30 +610,59 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_isr_wrapper(&mut self, label: &str, handler: Option<usize>) {
+    fn emit_isr_wrapper(
+        &mut self,
+        label: &str,
+        handler: Option<usize>,
+        scratch: &HashMap<u32, u16>,
+        callees: &[Vec<usize>],
+    ) {
         let _ = writeln!(self.asm, "{label}:");
         let Some(fid) = handler else {
             let _ = writeln!(self.asm, "    rti");
             return;
         };
-        // Save A, X, Y and compiler ZP scratch ($00..=$0F) on the hardware stack.
+        let mut work = vec![fid as u32];
+        let mut seen = HashSet::new();
+        let mut mask = 0u16;
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            mask |= scratch.get(&id).copied().unwrap_or(u16::MAX);
+            work.extend(callees[id as usize].iter().map(|&callee| callee as u32));
+        }
         let _ = writeln!(self.asm, "    pha\n    txa\n    pha\n    tya\n    pha");
-        let save_lbl = self.fresh_lbl("isr_save");
-        let _ = writeln!(self.asm, "    ldx #$00");
-        let _ = writeln!(self.asm, "{save_lbl}:");
-        let _ = writeln!(
-            self.asm,
-            "    lda $00,x\n    pha\n    inx\n    cpx #$10\n    bne {save_lbl}"
-        );
+        let count = 16 - mask.leading_zeros();
+        if mask.count_ones() <= 4 {
+            for n in 0..count {
+                if mask & (1 << n) != 0 {
+                    let _ = writeln!(self.asm, "    lda ${n:02X}\n    pha");
+                }
+            }
+        } else {
+            let save = self.fresh_lbl("isr_save");
+            let _ = writeln!(
+                self.asm,
+                "    ldx #$00\n{save}:\n    lda $00,x\n    pha\n    inx\n    cpx #${count:02X}\n    bne {save}"
+            );
+        }
         let target = fn_label(self.program, fid as u32);
         let _ = writeln!(self.asm, "    jsr {target}");
-        let rest_lbl = self.fresh_lbl("isr_rest");
-        let _ = writeln!(self.asm, "    ldx #$0F");
-        let _ = writeln!(self.asm, "{rest_lbl}:");
-        let _ = writeln!(
-            self.asm,
-            "    pla\n    sta $00,x\n    dex\n    bpl {rest_lbl}"
-        );
+        if mask.count_ones() <= 4 {
+            for n in (0..count).rev() {
+                if mask & (1 << n) != 0 {
+                    let _ = writeln!(self.asm, "    pla\n    sta ${n:02X}");
+                }
+            }
+        } else {
+            let rest = self.fresh_lbl("isr_rest");
+            let _ = writeln!(
+                self.asm,
+                "    ldx #${:02X}\n{rest}:\n    pla\n    sta $00,x\n    dex\n    bpl {rest}",
+                count - 1
+            );
+        }
         let _ = writeln!(
             self.asm,
             "    pla\n    tay\n    pla\n    tax\n    pla\n    rti"
@@ -329,23 +674,24 @@ impl<'a> Codegen<'a> {
         let lbl = fn_label(self.program, fid);
         let _ = writeln!(self.asm, "{lbl}:");
 
-        self.fn_consts = aun_ir::regalloc::collect_fn_consts(self.program, f, 4, &HashSet::new());
-        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
-            }
-            match &bb.term {
-                Terminator::Branch { cond, .. } => {
-                    *total_uses.entry(*cond).or_insert(0) += 1;
-                }
-                Terminator::Return(Some(v)) => {
-                    *total_uses.entry(*v).or_insert(0) += 1;
-                }
-                _ => {}
-            }
-        }
-
+        let Selection {
+            fn_consts,
+            addresses,
+            total_uses,
+            counters,
+            indexed_x,
+            spill_x,
+            mut omitted,
+        } = select_operands(
+            self.program,
+            f,
+            &self.layout.global_locs,
+            &self.layout.slot_addrs[fid as usize],
+        );
+        self.fn_consts = fn_consts;
+        self.addresses = addresses;
+        let headers: HashMap<_, _> = counters.iter().map(|c| (c.header, c)).collect();
+        let bodies: HashMap<_, _> = counters.iter().map(|c| (c.body, c)).collect();
         for (bi, bb) in f.blocks.iter().enumerate() {
             let next_bb = f.blocks.get(bi + 1).map(|b| b.id);
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
@@ -354,9 +700,262 @@ impl<'a> Codegen<'a> {
             } else {
                 bb.insts.len()
             };
+            // Only replace adjacent, single-use operations. BIT reads volatile
+            // memory exactly once, whereas INC/DEC perform a dummy write on NMOS.
+            let active: Vec<_> = bb.insts[..inst_count]
+                .iter()
+                .filter(|inst| !inst.dst().is_some_and(|v| omitted.contains(&v)))
+                .collect();
+            let mut bit_branch = None;
+            if let Some((op @ (IrBinOp::Eq | IrBinOp::Ne), _, test, zero)) = fused_cmp
+                && self.fn_consts.get(&zero).is_some_and(|c| c.0 == 0)
+                && let [
+                    ..,
+                    IrInst::LoadPtr {
+                        dst: v, addr, ty, ..
+                    },
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::BitAnd,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                ] = active.as_slice()
+                && *dst == test
+                && v == lhs
+                && type_size(self.program, ty) == 1
+                && total_uses.get(v) == Some(&1)
+                && total_uses.get(dst) == Some(&1)
+                && let Some(a) = self.addresses.get(addr)
+                && let Some(&(mask @ (64 | 128), _)) = self.fn_consts.get(rhs)
+            {
+                omitted.extend([*v, *dst]);
+                bit_branch = Some((a.operand(self.layout.zp_base, ""), mask, op));
+            }
+            let mut updates = HashMap::new();
+            for w in active.windows(3) {
+                let [
+                    load,
+                    IrInst::BinOp {
+                        dst,
+                        op: op @ (IrBinOp::Add | IrBinOp::Sub),
+                        mode: ArithMode::Wrapping,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    store,
+                ] = w
+                else {
+                    continue;
+                };
+                if type_size(self.program, ty) != 1
+                    || self.fn_consts.get(rhs).map(|c| c.0) != Some(1)
+                    || total_uses.get(lhs) != Some(&1)
+                    || total_uses.get(dst) != Some(&1)
+                {
+                    continue;
+                }
+                let addr = match (load, store) {
+                    (
+                        IrInst::LoadLocal { slot, dst: v, .. },
+                        IrInst::StoreLocal { slot: s, val, .. },
+                    ) if slot == s && v == lhs && val == dst => self.slot_addr(fid, *slot),
+                    (
+                        IrInst::LoadPtr {
+                            addr,
+                            dst: v,
+                            volatile: false,
+                            ..
+                        },
+                        IrInst::StorePtr {
+                            addr: a,
+                            val,
+                            volatile: false,
+                            ..
+                        },
+                    ) if addr == a
+                        && v == lhs
+                        && val == dst
+                        && matches!(self.addresses.get(addr), Some(Address::Fixed(_))) =>
+                    {
+                        let Address::Fixed(n) = self.addresses[addr] else {
+                            unreachable!()
+                        };
+                        n
+                    }
+                    _ => continue,
+                };
+                omitted.extend([*lhs, *dst]);
+                updates.insert(
+                    *dst,
+                    (if *op == IrBinOp::Add { "inc" } else { "dec" }, addr),
+                );
+            }
             let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
-            for inst in &bb.insts[..inst_count] {
+            if let Some(c) = headers.get(&bb.id) {
+                let _ = writeln!(
+                    self.asm,
+                    "    ldx {}",
+                    self.addr_fmt(self.slot_addr(fid, c.slot))
+                );
+                let pass = if c.down {
+                    "bne"
+                } else {
+                    let _ = writeln!(self.asm, "    cpx #${:02X}", c.limit);
+                    "bcc"
+                };
+                let skip = self.fresh_lbl("enter");
+                let _ = writeln!(
+                    self.asm,
+                    "    {pass} {skip}\n    jmp {lbl}_bb{}\n{skip}:",
+                    c.exit
+                );
+                if next_bb != Some(c.body) {
+                    let _ = writeln!(self.asm, "    jmp {lbl}_bb{}", c.body);
+                }
+                continue;
+            }
+            let counter = bodies.get(&bb.id);
+            if let Some(c) = counter
+                && spill_x.contains(&c.value)
+            {
+                let _ = writeln!(
+                    self.asm,
+                    "    stx {}",
+                    self.addr_fmt(self.val_addr(fid, c.value))
+                );
+            }
+            let mut forwarded_to = None;
+            for (i, inst) in bb.insts[..inst_count].iter().enumerate() {
+                if forwarded_to == Some(i) {
+                    continue;
+                }
+                if let IrInst::LoadPtr { addr, dst, .. } = inst
+                    && total_uses.get(dst) == Some(&1)
+                    && let Some(IrInst::StorePtr { addr: to, val, .. }) = bb.insts.get(i + 1)
+                    && dst == val
+                    && let (Some(src), Some(dest)) = (indexed_x.get(addr), indexed_x.get(to))
+                {
+                    let _ = writeln!(
+                        self.asm,
+                        "    lda {}\n    sta {}",
+                        src.operand(self.layout.zp_base, ",x"),
+                        dest.operand(self.layout.zp_base, ",x")
+                    );
+                    forwarded_to = Some(i + 1);
+                    continue;
+                }
+                if counter.is_some_and(|c| {
+                    inst.dst() == Some(c.step)
+                        || matches!(inst,IrInst::StoreLocal{val,..} if *val==c.step)
+                }) {
+                    continue;
+                }
+                if let IrInst::LoadPtr { addr, .. } | IrInst::StorePtr { addr, .. } = *inst
+                    && let Some(a) = indexed_x.get(&addr)
+                {
+                    let operand = a.operand(self.layout.zp_base, ",x");
+                    if let IrInst::LoadPtr { dst, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {operand}\n    sta {}",
+                            self.addr_fmt(self.val_addr(fid, dst))
+                        );
+                    } else if let IrInst::StorePtr { val, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {}\n    sta {operand}",
+                            self.value_byte(fid, val, 0)
+                        );
+                    }
+                    continue;
+                }
+                if inst.dst().is_some_and(|v| omitted.contains(&v)) {
+                    continue;
+                }
+                if let IrInst::StorePtr { val, .. } | IrInst::StoreLocal { val, .. } = inst
+                    && let Some(&(op, addr)) = updates.get(val)
+                {
+                    let _ = writeln!(self.asm, "    {op} {}", self.addr_fmt(addr));
+                    continue;
+                }
+                if let IrInst::LoadPtr { addr, .. } | IrInst::StorePtr { addr, .. } = *inst
+                    && omitted.contains(&addr)
+                    && !self.addresses.contains_key(&addr)
+                    && let IrInst::IndexAddr { base, index, .. } = bb.insts[i - 1]
+                {
+                    let operand = if let Some(a) = self.addresses.get(&base) {
+                        a.operand(self.layout.zp_base, ",y")
+                    } else {
+                        self.emit_copy_bytes(self.zp(ZP_PTR0), self.val_addr(fid, base), 2);
+                        format!("(${ZP_PTR0:02X}),y")
+                    };
+                    let _ = writeln!(
+                        self.asm,
+                        "    ldy {}",
+                        self.addr_fmt(self.val_addr(fid, index))
+                    );
+                    if let IrInst::LoadPtr { dst, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {operand}\n    sta {}",
+                            self.addr_fmt(self.val_addr(fid, dst))
+                        );
+                    } else if let IrInst::StorePtr { val, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {}\n    sta {operand}",
+                            self.value_byte(fid, val, 0)
+                        );
+                    }
+                    continue;
+                }
                 self.emit_inst(fid, inst)?;
+            }
+            if let Some(c) = counter {
+                if c.down {
+                    let _ = writeln!(self.asm, "    dex");
+                } else {
+                    let _ = writeln!(self.asm, "    inx\n    cpx #${:02X}", c.limit);
+                }
+                let done = self.fresh_lbl("done");
+                let _ = writeln!(
+                    self.asm,
+                    "    beq {done}\n    jmp {lbl}_bb{}\n{done}:",
+                    c.body
+                );
+                if next_bb != Some(c.exit) {
+                    let _ = writeln!(self.asm, "    jmp {lbl}_bb{}", c.exit);
+                }
+                continue;
+            }
+            if let Some((operand, mask, op)) = bit_branch
+                && let Terminator::Branch {
+                    then_bb, else_bb, ..
+                } = bb.term
+            {
+                let (set, clear) = if op == IrBinOp::Ne {
+                    (then_bb, else_bb)
+                } else {
+                    (else_bb, then_bb)
+                };
+                let skip = self.fresh_lbl("bit");
+                let (branch, target, fall) = if next_bb == Some(set) {
+                    (if mask == 128 { "bmi" } else { "bvs" }, clear, set)
+                } else {
+                    (if mask == 128 { "bpl" } else { "bvc" }, set, clear)
+                };
+                let _ = writeln!(
+                    self.asm,
+                    "    bit {operand}\n    {branch} {skip}\n    jmp {lbl}_bb{target}\n{skip}:"
+                );
+                if next_bb != Some(fall) {
+                    let _ = writeln!(self.asm, "    jmp {lbl}_bb{fall}");
+                }
+                continue;
             }
             self.emit_terminator(fid, &lbl, &bb.term, next_bb, fused_cmp)?;
         }
@@ -427,6 +1026,14 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    fn value_byte(&self, fid: u32, val: ValueId, i: u16) -> String {
+        if let Some(&(c, _)) = self.fn_consts.get(&val) {
+            format!("#${:02X}", (c >> (i * 8)) as u8)
+        } else {
+            self.addr_fmt(self.val_addr(fid, val) + i)
+        }
+    }
+
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
             IrInst::ConstInt { dst, ty, val } => {
@@ -452,9 +1059,14 @@ impl<'a> Codegen<'a> {
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let d = self.slot_addr(fid, *slot);
-                let s = self.val_addr(fid, *val);
-                let sz = type_size(self.program, ty);
-                self.emit_copy_bytes(d, s, sz);
+                for i in 0..type_size(self.program, ty) {
+                    let _ = writeln!(
+                        self.asm,
+                        "    lda {}\n    sta {}",
+                        self.value_byte(fid, *val, i),
+                        self.addr_fmt(d + i)
+                    );
+                }
             }
             IrInst::AddrLocal { dst, slot } => {
                 let d = self.val_addr(fid, *dst);
@@ -543,32 +1155,34 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    adc ${:02X}", ZP_TMP0 + 1);
                 let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
             }
-            IrInst::LoadPtr { dst, addr, ty, .. } => {
-                let d = self.val_addr(fid, *dst);
-                let p = self.val_addr(fid, *addr);
-                let sz = type_size(self.program, ty);
-                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
-                for i in 0..sz {
-                    if i > 0 && (i & 0xFF) == 0 {
-                        let _ = writeln!(self.asm, "    inc ${:02X}", ZP_PTR0 + 1);
-                    }
-                    let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
-                    let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
-                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
+            IrInst::LoadPtr { addr, ty, .. } | IrInst::StorePtr { addr, ty, .. } => {
+                let direct = self.addresses.get(addr).copied();
+                if direct.is_none() {
+                    self.emit_copy_bytes(self.zp(ZP_PTR0), self.val_addr(fid, *addr), 2);
                 }
-            }
-            IrInst::StorePtr { addr, val, ty, .. } => {
-                let p = self.val_addr(fid, *addr);
-                let v = self.val_addr(fid, *val);
-                let sz = type_size(self.program, ty);
-                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
-                for i in 0..sz {
-                    if i > 0 && (i & 0xFF) == 0 {
-                        let _ = writeln!(self.asm, "    inc ${:02X}", ZP_PTR0 + 1);
+                for i in 0..type_size(self.program, ty) {
+                    let mem = if let Some(a) = direct {
+                        a.offset(i).operand(self.layout.zp_base, "")
+                    } else {
+                        if i > 0 && (i & 0xFF) == 0 {
+                            let _ = writeln!(self.asm, "    inc ${:02X}", ZP_PTR0 + 1);
+                        }
+                        let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
+                        format!("(${ZP_PTR0:02X}),y")
+                    };
+                    if let IrInst::LoadPtr { dst, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {mem}\n    sta {}",
+                            self.addr_fmt(self.val_addr(fid, dst) + i)
+                        );
+                    } else if let IrInst::StorePtr { val, .. } = *inst {
+                        let _ = writeln!(
+                            self.asm,
+                            "    lda {}\n    sta {mem}",
+                            self.value_byte(fid, val, i)
+                        );
                     }
-                    let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
-                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(v + i));
-                    let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
                 }
             }
             IrInst::MakeSlice { dst, ptr, len, .. } => {
@@ -613,6 +1227,24 @@ impl<'a> Codegen<'a> {
                 src_addr,
                 len,
             } => {
+                // MIR may already have replaced a counted byte loop with MemCopy.
+                if (1..=256).contains(len)
+                    && let (Some(src), Some(dst)) =
+                        (self.addresses.get(src_addr), self.addresses.get(dst_addr))
+                {
+                    let src = src.operand(self.layout.zp_base, ",x");
+                    let dst = dst.operand(self.layout.zp_base, ",x");
+                    let label = self.fresh_lbl("copy");
+                    let _ = writeln!(
+                        self.asm,
+                        "    ldx #$00\n{label}:\n    lda {src}\n    sta {dst}\n    inx"
+                    );
+                    if *len < 256 {
+                        let _ = writeln!(self.asm, "    cpx #${len:02X}");
+                    }
+                    let _ = writeln!(self.asm, "    bne {label}");
+                    return Ok(());
+                }
                 let dp = self.val_addr(fid, *dst_addr);
                 let sp = self.val_addr(fid, *src_addr);
                 self.emit_copy_bytes(self.zp(ZP_PTR0), dp, 2);
@@ -1003,10 +1635,10 @@ impl<'a> Codegen<'a> {
         else_bb: u32,
         next_bb: Option<u32>,
     ) {
-        let mut l = self.val_addr(fid, lhs);
-        let mut r = self.val_addr(fid, rhs);
-        let mut lhs_c = self.fn_consts.get(&lhs).map(|&(c, _)| c);
-        let mut rhs_c = self.fn_consts.get(&rhs).map(|&(c, _)| c);
+        let mut l = lhs;
+        let mut r = rhs;
+        let lhs_c = self.fn_consts.get(&lhs).map(|&(c, _)| c);
+        let rhs_c = self.fn_consts.get(&rhs).map(|&(c, _)| c);
         let sz = type_size(self.program, ty);
         let signed = is_signed_ty(ty);
 
@@ -1014,12 +1646,15 @@ impl<'a> Codegen<'a> {
             IrBinOp::Eq | IrBinOp::Ne => {
                 if rhs_c.is_none() && lhs_c.is_some() {
                     std::mem::swap(&mut l, &mut r);
-                    std::mem::swap(&mut lhs_c, &mut rhs_c);
                 }
                 let ne_lbl = self.fresh_lbl("br_ne");
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    cmp {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(
+                        self.asm,
+                        "    lda {}",
+                        self.addr_fmt(self.val_addr(fid, l) + i)
+                    );
+                    let _ = writeln!(self.asm, "    cmp {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    bne {ne_lbl}");
                 }
                 let (eq_bb, ne_bb) = if op == IrBinOp::Eq {
@@ -1034,18 +1669,22 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrBinOp::Lt | IrBinOp::Ge | IrBinOp::Gt | IrBinOp::Le => {
-                let (a, b, b_const, invert) = match op {
-                    IrBinOp::Lt => (l, r, rhs_c, false),
-                    IrBinOp::Ge => (l, r, rhs_c, true),
-                    IrBinOp::Gt => (r, l, lhs_c, false),
-                    IrBinOp::Le => (r, l, lhs_c, true),
+                let (a, b, invert) = match op {
+                    IrBinOp::Lt => (l, r, false),
+                    IrBinOp::Ge => (l, r, true),
+                    IrBinOp::Gt => (r, l, false),
+                    IrBinOp::Le => (r, l, true),
                     _ => unreachable!(),
                 };
                 let lt_lbl = self.fresh_lbl("br_lt");
                 let _ = writeln!(self.asm, "    sec");
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(a + i));
-                    let _ = writeln!(self.asm, "    sbc {}", self.rhs_op(b, b_const, i));
+                    let _ = writeln!(
+                        self.asm,
+                        "    lda {}",
+                        self.addr_fmt(self.val_addr(fid, a) + i)
+                    );
+                    let _ = writeln!(self.asm, "    sbc {}", self.value_byte(fid, b, i));
                 }
                 if signed {
                     let no_ov = self.fresh_lbl("br_nv");
@@ -1081,8 +1720,8 @@ impl<'a> Codegen<'a> {
         rhs: ValueId,
     ) -> Result<(), String> {
         let d = self.val_addr(fid, dst);
-        let mut l = self.val_addr(fid, lhs);
-        let mut r = self.val_addr(fid, rhs);
+        let mut l = lhs;
+        let mut r = rhs;
         let mut lhs_c = self.fn_consts.get(&lhs).map(|&(c, _)| c);
         let mut rhs_c = self.fn_consts.get(&rhs).map(|&(c, _)| c);
         let sz = type_size(self.program, ty);
@@ -1103,12 +1742,66 @@ impl<'a> Codegen<'a> {
             std::mem::swap(&mut lhs_c, &mut rhs_c);
         }
 
+        let l = self.val_addr(fid, l);
+        if matches!(op, IrBinOp::Shl | IrBinOp::Shr)
+            && let Some(n) = rhs_c
+        {
+            if sz == 1 && (op == IrBinOp::Shl || !signed) {
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l));
+                let shift = if op == IrBinOp::Shl { "asl" } else { "lsr" };
+                if n >= 8 {
+                    let _ = writeln!(self.asm, "    lda #$00");
+                } else if n == 7 {
+                    let seq = if op == IrBinOp::Shl {
+                        "lsr a\n    lda #$00\n    ror a"
+                    } else {
+                        "asl a\n    lda #$00\n    rol a"
+                    };
+                    let _ = writeln!(self.asm, "    {seq}");
+                } else {
+                    for _ in 0..n {
+                        let _ = writeln!(self.asm, "    {shift} a");
+                    }
+                }
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
+                return Ok(());
+            }
+            if sz == 2 && (6..=8).contains(&n) && (op == IrBinOp::Shl || !signed) {
+                let (src, dst, zero) = if op == IrBinOp::Shl {
+                    (l, d + 1, d)
+                } else {
+                    (l + 1, d, d + 1)
+                };
+                self.emit_copy_bytes(dst, src, 1);
+                let _ = writeln!(self.asm, "    lda #$00\n    sta {}", self.addr_fmt(zero));
+                // Start with a byte shift, then rotate back through the
+                // discarded byte to recover the remaining one or two bits.
+                if n < 8 {
+                    let (discard, shift, rotate) = if op == IrBinOp::Shl {
+                        (l + 1, "lsr", "ror")
+                    } else {
+                        (l, "asl", "rol")
+                    };
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(discard));
+                    for _ in n..8 {
+                        let _ = writeln!(
+                            self.asm,
+                            "    {shift} a\n    {rotate} {}\n    {rotate} {}",
+                            self.addr_fmt(dst),
+                            self.addr_fmt(zero)
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         match op {
             IrBinOp::Add => {
                 let _ = writeln!(self.asm, "    clc");
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    adc {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    adc {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
@@ -1116,28 +1809,28 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    sec");
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    sbc {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    sbc {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitAnd => {
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    and {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    and {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitOr => {
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    ora {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    ora {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitXor => {
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    eor {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    eor {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
@@ -1153,7 +1846,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     let loop_lbl = self.fresh_lbl("shl");
                     let done_lbl = self.fresh_lbl("shl_done");
-                    let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(r));
+                    let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(self.val_addr(fid, r)));
                     let _ = writeln!(self.asm, "    beq {done_lbl}");
                     let _ = writeln!(self.asm, "{loop_lbl}:");
                     let _ = writeln!(self.asm, "    asl {}", self.addr_fmt(d));
@@ -1184,7 +1877,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     let loop_lbl = self.fresh_lbl("shr");
                     let done_lbl = self.fresh_lbl("shr_done");
-                    let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(r));
+                    let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(self.val_addr(fid, r)));
                     let _ = writeln!(self.asm, "    beq {done_lbl}");
                     let _ = writeln!(self.asm, "{loop_lbl}:");
                     if signed {
@@ -1206,13 +1899,13 @@ impl<'a> Codegen<'a> {
             IrBinOp::Mul => {
                 if sz <= 2 {
                     self.emit_load_ext16(self.zp(ZP_TMP0), l, sz, false);
-                    self.emit_load_ext16(self.zp(ZP_TMP4), r, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP4), self.val_addr(fid, r), sz, false);
                     self.used_helpers.insert("mul16");
                     let _ = writeln!(self.asm, "    jsr __aun_mul16");
                     self.emit_copy_bytes(d, self.zp(ZP_RET0), sz);
                 } else {
                     self.emit_copy_bytes(self.zp(ZP_TMP0), l, 4);
-                    self.emit_copy_bytes(self.zp(ZP_TMP4), r, 4);
+                    self.emit_copy_bytes(self.zp(ZP_TMP4), self.val_addr(fid, r), 4);
                     self.used_helpers.insert("mul32");
                     let _ = writeln!(self.asm, "    jsr __aun_mul32");
                     self.emit_copy_bytes(d, self.zp(ZP_RET0), 4);
@@ -1221,7 +1914,7 @@ impl<'a> Codegen<'a> {
             IrBinOp::Div | IrBinOp::Rem => {
                 if sz <= 2 && !signed {
                     self.emit_load_ext16(self.zp(ZP_TMP0), l, sz, false);
-                    self.emit_load_ext16(self.zp(ZP_TMP4), r, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP4), self.val_addr(fid, r), sz, false);
                     self.used_helpers.insert("udiv16");
                     let _ = writeln!(self.asm, "    jsr __aun_udiv16");
                     if op == IrBinOp::Div {
@@ -1241,7 +1934,7 @@ impl<'a> Codegen<'a> {
                 let done_lbl = self.fresh_lbl("cmp_done");
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    cmp {}", self.rhs_op(r, rhs_c, i));
+                    let _ = writeln!(self.asm, "    cmp {}", self.value_byte(fid, r, i));
                     let _ = writeln!(self.asm, "    bne {ne_lbl}");
                 }
                 let eq_val = u8::from(op == IrBinOp::Eq);
@@ -1251,11 +1944,27 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "{done_lbl}:\n    sta {}", self.addr_fmt(d));
             }
             IrBinOp::Lt | IrBinOp::Ge => {
-                self.emit_cmp_lt(d, l, r, rhs_c, sz, signed, op == IrBinOp::Ge);
+                self.emit_cmp_lt(
+                    d,
+                    l,
+                    self.val_addr(fid, r),
+                    rhs_c,
+                    sz,
+                    signed,
+                    op == IrBinOp::Ge,
+                );
             }
             IrBinOp::Gt | IrBinOp::Le => {
                 // `l > r` is `r < l`; `l <= r` is `!(r < l)`.
-                self.emit_cmp_lt(d, r, l, lhs_c, sz, signed, op == IrBinOp::Le);
+                self.emit_cmp_lt(
+                    d,
+                    self.val_addr(fid, r),
+                    l,
+                    lhs_c,
+                    sz,
+                    signed,
+                    op == IrBinOp::Le,
+                );
             }
             IrBinOp::MulFixedTrunc => {
                 return Err("aun-6502: MulFixedTrunc not yet implemented".to_string());

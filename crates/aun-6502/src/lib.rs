@@ -2,7 +2,9 @@
 
 pub mod asm;
 pub mod codegen;
+mod counter;
 pub mod layout;
+mod peephole;
 
 use aun_ir::{IrProgram, Mos6502Variant};
 use std::collections::HashMap;

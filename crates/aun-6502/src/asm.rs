@@ -798,6 +798,76 @@ pub fn assemble_mos6502(
     })
 }
 
+/// Scratch written by a self-contained inline assembly fragment. Unknown
+/// destinations, calls and jumps out of the fragment require the full save.
+pub(crate) fn inline_scratch(src: &str, zp_base: u16) -> Option<u16> {
+    let lines = || {
+        src.lines()
+            .map(|s| strip_comment(s).trim())
+            .filter(|s| !s.is_empty())
+    };
+    let labels: std::collections::HashSet<_> =
+        lines().filter_map(|s| s.strip_suffix(':')).collect();
+    let mut mask = 0;
+    for line in lines() {
+        if line.ends_with(':') {
+            if line.contains(char::is_whitespace) {
+                return None;
+            }
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let op = parts.next()?.to_ascii_uppercase();
+        let arg = parts.next().unwrap_or("").trim();
+        match op.as_str() {
+            "STA" | "STX" | "STY" | "STZ" | "INC" | "DEC" | "ASL" | "LSR" | "ROL" | "ROR" => {
+                if arg.eq_ignore_ascii_case("a") {
+                    continue;
+                }
+                let (base, indexed) = arg.split_once(',').map_or((arg, false), |(a, _)| (a, true));
+                let forced = base.starts_with('!');
+                let a = u16::from_str_radix(base.trim_start_matches('!').strip_prefix('$')?, 16)
+                    .ok()?;
+                if a < 256 && !forced {
+                    if indexed {
+                        return None;
+                    }
+                    if a < 16 {
+                        mask |= 1 << a;
+                    }
+                } else if indexed {
+                    if a > u16::MAX - 255 || (a <= zp_base + 15 && a + 255 >= zp_base) {
+                        return None;
+                    }
+                } else if (zp_base..=zp_base + 15).contains(&a) {
+                    mask |= 1 << (a - zp_base);
+                }
+            }
+            "JMP" | "BRA" | "BCC" | "BCS" | "BEQ" | "BMI" | "BNE" | "BPL" | "BVC" | "BVS"
+                if labels.contains(arg) => {}
+            "LDA" | "LDX" | "LDY" | "BIT" | "CMP" | "CPX" | "CPY" | "AND" | "ORA" | "EOR"
+            | "ADC" | "SBC" | "TAX" | "TAY" | "TXA" | "TYA" | "INY" | "INX" | "DEY" | "DEX"
+            | "CLC" | "SEC" | "CLD" | "CLV" | "NOP" | "PHA" | "PLA" | "PHP" | "PLP" => {}
+            _ => return None,
+        }
+    }
+    Some(mask)
+}
+
+/// Size a compiler-generated instruction. Unknown labels are conservatively absolute.
+pub(crate) fn instruction_size(line: &str) -> Option<i32> {
+    let mut parts = line.splitn(2, ' ');
+    let op = parts.next()?.to_ascii_uppercase();
+    let operand = parts.next();
+    let zp = operand_expr_str(operand)
+        .and_then(|s| s.strip_prefix('$'))
+        .and_then(|s| u16::from_str_radix(s, 16).ok())
+        .is_some_and(|a| a <= 255);
+    let (mode, _) = parse_operand(&op, operand, zp).ok()?;
+    opcode_for(&op, mode)?;
+    Some(i32::from(mode_size(mode)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

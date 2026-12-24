@@ -86,7 +86,11 @@ impl TargetArch {
             },
             TargetArch::Mos6502 => TargetOptProfile {
                 opt_config: OptConfig::mos6502(),
-                loop_opt: LoopOptPolicy::accumulator_8bit(),
+                // Keep u8 indices available for absolute indexed addressing (#903).
+                loop_opt: LoopOptPolicy {
+                    pointer_osr: false,
+                    ..LoopOptPolicy::accumulator_8bit()
+                },
                 has_hw_bcd: false,
                 has_native_saturating: false,
                 lower_bcd_before_opt: false,

@@ -1,7 +1,7 @@
 //! Unified Zero Page / RAM memory model, call-graph *Uchiguri* layout,
 //! and compile-time 256-byte hardware stack depth proof for MOS 6502 / RP2A03.
 
-use aun_ir::{IrGlobal, IrInst, IrProgram, IrType, Mos6502Variant, TargetCpu, ValueId};
+use aun_ir::{IrGlobal, IrProgram, IrType, Mos6502Variant, TargetCpu, ValueId};
 use std::collections::{HashMap, HashSet};
 
 /// Compiler-reserved Zero Page scratch addresses (`$00..=$0F`).
@@ -342,24 +342,33 @@ pub fn compute_layout(
                 f_ram += sz;
             }
         }
-        // Allocate SSA value slots inside the function's Uchiguri frame (preferring ZP for
-        // small temporaries, spilling cleanly to RAM if the per-function ZP budget is full).
-        let mut seen_vals = HashSet::new();
+        // Keep explicitly placed locals separate. Translate the colored SSA span
+        // as a unit so multi-byte values never straddle the ZP/RAM boundary.
+        let frame = crate::codegen::colored_frame(program, f, &global_locs);
         let mut vrels = Vec::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((vid, sz)) = inst_dst_and_size(program, inst)
-                    && seen_vals.insert(vid)
-                {
-                    let sz = sz.max(1);
-                    if sz <= 4 && f_zp + sz <= 64 {
-                        vrels.push((vid, sz, SlotRegion::Zp(f_zp)));
-                        f_zp += sz;
+        if let Some(first) = frame.val_offs.iter().map(|v| v.2).min() {
+            let end = frame
+                .val_offs
+                .iter()
+                .map(|&(_, sz, off)| off + u32::from(sz))
+                .max()
+                .unwrap();
+            let span = u16::try_from(end - first).map_err(|_| "6502 SSA frame too large")?;
+            let zp = span <= 64u16.saturating_sub(f_zp);
+            let base = if zp { &mut f_zp } else { &mut f_ram };
+            let start = *base;
+            *base = start.checked_add(span).ok_or("6502 frame overflow")?;
+            for (vid, sz, off) in frame.val_offs {
+                let pos = start + (off - first) as u16;
+                vrels.push((
+                    vid,
+                    sz,
+                    if zp {
+                        SlotRegion::Zp(pos)
                     } else {
-                        vrels.push((vid, sz, SlotRegion::Ram(f_ram)));
-                        f_ram += sz;
-                    }
-                }
+                        SlotRegion::Ram(pos)
+                    },
+                ));
             }
         }
         fn_slot_rel[idx] = rels;
@@ -506,12 +515,6 @@ pub fn compute_layout(
         timer_fn,
         ret_buf_addr,
     })
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }
 
 fn align_up(addr: u16, align: u16) -> u16 {
