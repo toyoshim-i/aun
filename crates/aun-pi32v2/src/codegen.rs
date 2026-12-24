@@ -189,6 +189,10 @@ pub(crate) struct CodegenPi32v2<'a> {
     /// Narrow slots whose every `LoadLocal`/`StoreLocal` uses the declared type, so a
     /// register holding the slot always stays extended to that type (#523).
     cur_canon_slots: std::collections::HashSet<SlotId>,
+    /// Narrowing `Cast` values (`to_sz` in `1|2`, non-`Bool`) whose every use is a sub-word
+    /// `StorePtr` or non-canonical `StoreLocal` of width `<= to_sz` (#917), so sign/zero
+    /// extension on the cast result is unobservable and can be skipped.
+    cur_trunc_store_only: std::collections::HashSet<ValueId>,
     /// 1-cycle rematerializable address values (`r15 + off` / ROM symbol) when spilled (#537).
     pub(crate) cur_remat_addrs: HashMap<ValueId, crate::regalloc::RematAddr>,
     /// Spilled `LoadLocal` / same-width 4-byte `Cast` values aliasing immutable param slots (#537).
@@ -231,6 +235,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_hoisted_consts: std::collections::HashSet::new(),
             cur_val_ext: HashMap::new(),
             cur_canon_slots: std::collections::HashSet::new(),
+            cur_trunc_store_only: std::collections::HashSet::new(),
             cur_remat_addrs: HashMap::new(),
             cur_slot_aliases: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
@@ -521,6 +526,28 @@ impl<'a> CodegenPi32v2<'a> {
             return reg;
         }
         self.emit_load_val(scratch, fid, vid, sz, signed);
+        scratch
+    }
+
+    /// Returns the register holding `vid` directly without sign/zero extension when the consumer
+    /// only writes the low `sz` bytes (`h[...] = r` / `b[...] = r`, #917).
+    pub(crate) fn load_val_or_reg_raw(
+        &mut self,
+        scratch: u8,
+        fid: u32,
+        vid: ValueId,
+        sz: u16,
+    ) -> u8 {
+        if let Some(&reg) = self.cur_val_regs.get(&vid) {
+            return reg;
+        }
+        if let Some(&(slot, a_sz, _)) = self.cur_slot_aliases.get(&vid)
+            && sz <= a_sz
+            && let Some(&reg) = self.cur_slot_regs.get(&slot)
+        {
+            return reg;
+        }
+        self.emit_load_val(scratch, fid, vid, sz, false);
         scratch
     }
 
@@ -883,6 +910,8 @@ impl<'a> CodegenPi32v2<'a> {
         );
         self.cur_val_ext = crate::regalloc::collect_known_val_exts(self.program, f);
         self.cur_canon_slots = canonical_narrow_slots(self.program, f);
+        self.cur_trunc_store_only =
+            crate::regalloc::collect_trunc_store_only_casts(self.program, f, &self.cur_canon_slots);
         // #434: Allocate intra-block SSA temporaries to `r3` (zero prologue cost) and any
         // unused callee-saved registers in `avail_pool` so hot loops avoid `[r15]` spill/reload.
         let used_cross_regs: std::collections::HashSet<u8> = self
@@ -1255,7 +1284,7 @@ impl<'a> CodegenPi32v2<'a> {
                             let idx_scratch = if br == 2 { 1 } else { 2 };
                             let ir = self.load_val_or_reg(idx_scratch, fid, *index, idx_sz, false);
                             let val_scratch = if br == 0 || ir == 0 { 14 } else { 0 };
-                            let vr = self.load_val_or_reg(val_scratch, fid, *val, sz, false);
+                            let vr = self.load_val_or_reg_raw(val_scratch, fid, *val, sz);
                             match sz {
                                 1 => {
                                     let _ = writeln!(self.asm, "\tb[r{br}+r{ir}] = r{vr}");
@@ -1305,7 +1334,7 @@ impl<'a> CodegenPi32v2<'a> {
                         {
                             let sz = type_size(self.program, ty);
                             let br = self.load_val_or_reg(1, fid, *base, 4, false);
-                            let vr = self.load_val_or_reg(0, fid, *val, sz, false);
+                            let vr = self.load_val_or_reg_raw(0, fid, *val, sz);
                             self.emit_store_mem(vr, br, u32::from(*byte_offset), sz, 14);
                             ii += 2;
                             continue;
@@ -1619,7 +1648,7 @@ impl<'a> CodegenPi32v2<'a> {
                 let sz = type_size(self.program, ty);
                 let ar = self.load_val_or_reg(1, fid, *addr, 4, false);
                 if matches!(sz, 1 | 2 | 4) {
-                    let vr = self.load_val_or_reg(0, fid, *val, sz, is_signed_ty(ty));
+                    let vr = self.load_val_or_reg_raw(0, fid, *val, sz);
                     self.emit_store_mem(vr, ar, 0, sz, 14);
                 } else if sz > 0 {
                     let s_off = self.val_off(fid, *val);
@@ -1703,6 +1732,7 @@ impl<'a> CodegenPi32v2<'a> {
                     let _ = writeln!(self.asm, "\tr{dr} = 1");
                     let _ = writeln!(self.asm, "{z_lbl}:");
                 } else if to_sz < 4
+                    && !self.cur_trunc_store_only.contains(dst)
                     && !((to_sz == from_sz && to_signed == from_signed)
                         || (to_sz > from_sz && (!from_signed || to_signed)))
                 {

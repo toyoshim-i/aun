@@ -1935,3 +1935,75 @@ pub fn get_sample(i: u32) -> i32 {
         }
     }
 }
+
+/// Regression test for #917: narrowing `i32 -> i16` and `i32 -> u8` casts feeding halfword/byte
+/// stores must not emit redundant `.l (s)` / `.l (u)` / `.b0` extensions before `h[...]` / `b[...]`.
+#[test]
+fn issue917_drop_ext_before_halfword_and_byte_stores() {
+    let src = r#"
+static mut RV_H: [i32; 64] = [0i32; 64];
+static mut REV_L: [i16; 64] = [0i16; 64];
+static mut REV_B: [u8; 64] = [0u8; 64];
+
+pub fn init_rv() {
+    for i in 0u32..64u32 {
+        RV_H[i] = (i as i32) *% 1000i32 -% 20000i32;
+    }
+}
+
+pub fn copy_half(hb: u32, w1: u32) {
+    for k in 0u32..8u32 {
+        REV_L[w1 +% k] = RV_H[hb +% k] as i16;
+    }
+}
+
+pub fn copy_byte(hb: u32, w1: u32) {
+    for k in 0u32..8u32 {
+        REV_B[w1 +% k] = RV_H[hb +% k] as u8;
+    }
+}
+
+pub fn read_half(idx: u32) -> i32 {
+    REV_L[idx] as i32
+}
+
+pub fn read_byte(idx: u32) -> u32 {
+    REV_B[idx] as u32
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let extract_fn = |name: &str| {
+        let marker = format!("__{name}:\n");
+        let pat = asm
+            .find(&format!("{name}:\n"))
+            .or_else(|| asm.find(&marker))
+            .unwrap_or_else(|| panic!("missing fn {name}:\n{asm}"));
+        asm[pat..].split("\n.size\t").next().unwrap()
+    };
+    let half_fn = extract_fn("copy_half");
+    let byte_fn = extract_fn("copy_byte");
+    assert!(
+        !half_fn.contains(".l (s)") && !half_fn.contains(".l (u)"),
+        "#917: copy_half must not emit .l (s)/.l (u) before h[...] store:\n{half_fn}"
+    );
+    assert!(
+        !byte_fn.contains(".b0 (s)") && !byte_fn.contains(".b0 (u)"),
+        "#917: copy_byte must not emit .b0 (s)/.b0 (u) before b[...] store:\n{byte_fn}"
+    );
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("init_rv", &[ctx]);
+    vm.call("copy_half", &[ctx, 4, 2]);
+    vm.call("copy_byte", &[ctx, 4, 2]);
+    for k in 0u32..8u32 {
+        let src_val = ((4 + k) as i32).wrapping_mul(1000).wrapping_sub(20000);
+        assert_eq!(
+            vm.call("read_half", &[ctx, 2 + k]) as i32,
+            (src_val as i16) as i32
+        );
+        assert_eq!(vm.call("read_byte", &[ctx, 2 + k]), (src_val as u8) as u32);
+    }
+}

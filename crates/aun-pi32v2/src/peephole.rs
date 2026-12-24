@@ -56,7 +56,8 @@ fn peephole_pi32v2_chunk(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>)
     let pass4b = peephole_djnz_loops(&pass4);
     let pass4bc = copy_coalesce::peephole_coalesce_copy_into_def(&pass4b);
     let pass4bd = peephole_forward_and_local(&pass4bc, fn_ssa_offs);
-    let pass4be = peephole_dead_ssa_stores(&pass4bd, fn_ssa_offs);
+    let pass4bd2 = peephole_drop_ext_before_subword_store(&pass4bd);
+    let pass4be = peephole_dead_ssa_stores(&pass4bd2, fn_ssa_offs);
     let pass4bf = peephole_const_reg_tracking(&pass4be);
     let pass4bg = copy_coalesce::peephole_coalesce_copy_into_def(&pass4bf);
     let cursors = post_inc::fold_private_cursors(&pass4bg, fn_ssa_offs);
@@ -64,6 +65,92 @@ fn peephole_pi32v2_chunk(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>)
     let pass4d = peephole_thread_empty_gotos(&pass4c);
     let pass5 = peephole_parallel_pack(&pass4d);
     ac79::enforce(&pass5)
+}
+
+/// #917: Drops redundant `.l (s)/(u)` before `h[...] = rD` and `.b0 (s)/(u)` before `b[...] = rD`
+/// (including chains like `r10 = r10.l (s); r0 = r10.l (u); h[...] = r0` and extensions separated
+/// from the store by up to 2 unrelated address-setup instructions).
+fn peephole_drop_ext_before_subword_store(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut j = 0usize;
+        while j < lines.len() {
+            if let Some((rt_raw, rhs)) = lines[j].trim().split_once(" = ")
+                && is_gpr(rt_raw.trim())
+                && let Some((rs, ext_w, _)) = parse_reg_ext_rhs(rhs.trim())
+                && matches!(ext_w, 1 | 2)
+            {
+                let rt = rt_raw.trim();
+                // Look ahead up to 3 lines within the same basic block for `h[...] = rt` / `b[...] = rt`.
+                let mut found_store: Option<usize> = None;
+                let max_k = (j + 4).min(lines.len());
+                for (k, line_k) in lines.iter().enumerate().take(max_k).skip(j + 1) {
+                    let tk = line_k.trim();
+                    if tk.is_empty() || tk.starts_with(';') {
+                        continue;
+                    }
+                    if tk.ends_with(':')
+                        || tk.starts_with('.')
+                        || tk.starts_with("call ")
+                        || tk.starts_with("goto ")
+                        || tk.starts_with("if ")
+                        || tk.starts_with("ifs ")
+                        || tk.starts_with('{')
+                        || tk == "}"
+                        || tk == "rts"
+                    {
+                        break;
+                    }
+                    if let Some((store_lhs_raw, store_rhs)) = tk.split_once(" = ")
+                        && store_rhs.trim() == rt
+                        && ((store_lhs_raw.trim().starts_with("h[")
+                            && store_lhs_raw.trim().ends_with(']')
+                            && ext_w == 2)
+                            || (store_lhs_raw.trim().starts_with("b[")
+                                && store_lhs_raw.trim().ends_with(']')
+                                && ext_w == 1))
+                        && !line_mentions_reg(store_lhs_raw.trim(), rt)
+                        && is_reg_dead_after(&lines[k + 1..], rt)
+                    {
+                        found_store = Some(k);
+                        break;
+                    }
+                    // Stop if an intervening instruction reads/writes `rt` or writes `rs`.
+                    if line_mentions_reg(tk, rt)
+                        || (rs != rt
+                            && tk
+                                .split_once(" = ")
+                                .is_some_and(|(lhs, _)| lhs.trim() == rs))
+                        || (rs != rt && tk.split_whitespace().next().is_some_and(|lhs| lhs == rs))
+                    {
+                        break;
+                    }
+                }
+                if let Some(sk) = found_store {
+                    let store_lhs = lines[sk].trim().split_once(" = ").unwrap().0.trim();
+                    let new_store = format!("\t{store_lhs} = {rs}");
+                    for mid in &lines[(j + 1)..sk] {
+                        out.push(mid.clone());
+                    }
+                    out.push(new_store);
+                    j = sk + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(lines[j].clone());
+            j += 1;
+        }
+        lines = out;
+    }
+    let mut res = lines.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
 }
 
 /// #520: Threads jumps past empty `.L_f*: goto .L_f*` trampolines left by self-move
@@ -1356,11 +1443,11 @@ fn peephole_loop_and_step(asm: &str) -> String {
             j += 2;
             continue;
         }
-        // #479: Drop redundant `rT = rS.l (u)/(s)` before `h[...] = rT` (and `.b0` before `b[...] = rT`)
-        // when `rT` is a dead scratch GPR and `<addr>` does not read `rT`.
+        // #479 / #917: Drop redundant `rT = rS.l (u)/(s)` before `h[...] = rT` (and `.b0` before
+        // `b[...] = rT`) when `rT` is dead after the store and `<addr>` does not read `rT`.
         if j + 1 < step_out.len()
             && let Some((rt_raw, rhs)) = step_out[j].trim().split_once(" = ")
-            && is_scratch_gpr(rt_raw.trim())
+            && is_gpr(rt_raw.trim())
             && let Some((rs, ext_w, _)) = parse_reg_ext_rhs(rhs.trim())
             && let Some((store_lhs_raw, store_rhs)) = step_out[j + 1].trim().split_once(" = ")
             && store_rhs.trim() == rt_raw.trim()

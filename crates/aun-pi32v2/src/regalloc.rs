@@ -186,6 +186,83 @@ pub(crate) fn inst_clobbers_r2(program: &IrProgram, inst: &IrInst) -> bool {
         || matches!(inst, IrInst::LoadPtr { ty, .. } if type_size(program, ty) > 4)
 }
 
+/// Collects narrowing `Cast` values (`to_sz` in `1|2`, non-`Bool`, `to_sz < from_sz`) whose
+/// every use in `f` is a sub-word `StorePtr` (or non-canonical `StoreLocal`) of width `<= to_sz`.
+/// Because those stores only write the low `to_sz` bytes, sign/zero extension on the cast result
+/// is unobservable and can be skipped (#917).
+pub(crate) fn collect_trunc_store_only_casts(
+    program: &IrProgram,
+    f: &IrFunction,
+    canon_slots: &HashSet<SlotId>,
+) -> HashSet<ValueId> {
+    let mut cands: HashMap<ValueId, u16> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::Cast {
+                dst,
+                from_ty,
+                to_ty,
+                ..
+            } = inst
+                && !matches!(to_ty, IrType::Bool)
+            {
+                let from_sz = type_size(program, from_ty);
+                let to_sz = type_size(program, to_ty);
+                if matches!(to_sz, 1 | 2) && to_sz < from_sz {
+                    cands.insert(*dst, to_sz);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return HashSet::new();
+    }
+    let mut has_valid_use: HashSet<ValueId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StorePtr { addr, val, ty, .. } => {
+                    cands.remove(addr);
+                    if let Some(&to_sz) = cands.get(val) {
+                        if type_size(program, ty) <= to_sz {
+                            has_valid_use.insert(*val);
+                        } else {
+                            cands.remove(val);
+                        }
+                    }
+                }
+                IrInst::StoreLocal { slot, val, ty } => {
+                    if let Some(&to_sz) = cands.get(val) {
+                        if type_size(program, ty) <= to_sz && !canon_slots.contains(slot) {
+                            has_valid_use.insert(*val);
+                        } else {
+                            cands.remove(val);
+                        }
+                    }
+                }
+                _ => {
+                    inst.for_each_use(|u| {
+                        cands.remove(&u);
+                    });
+                }
+            }
+        }
+        match &bb.term {
+            aun_ir::Terminator::Branch { cond, .. } => {
+                cands.remove(cond);
+            }
+            aun_ir::Terminator::Return(Some(v)) => {
+                cands.remove(v);
+            }
+            _ => {}
+        }
+    }
+    cands
+        .into_keys()
+        .filter(|v| has_valid_use.contains(v))
+        .collect()
+}
+
 /// Collects SSA values whose defining instruction is guaranteed to leave the value
 /// already sign- or zero-extended to 32 bits for its `(byte_size, signed)` type (#455, #456).
 pub(crate) fn collect_known_val_exts(
