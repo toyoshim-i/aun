@@ -312,7 +312,8 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
         let shifted: Vec<((u32, SlotId), (i64, i64))> = program
             .local_ranges
             .iter()
-            .filter_map(|(&(f, s), &r)| (f == fn_id && s > 0).then_some(((f, s - 1), r)))
+            .filter(|&(&(f, s), _)| f == fn_id && s > 0)
+            .map(|(&(f, s), &r)| ((f, s - 1), r))
             .collect();
         program.local_ranges.retain(|&(f, _), _| f != fn_id);
         program.local_ranges.extend(shifted);

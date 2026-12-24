@@ -862,7 +862,7 @@ fn optimize_chunk_inter(
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let lines = late_peep::run_late_peep_folds(&lines);
-    lines.into_vec()
+    loop_djnz::hoist_scan_stride(&lines).into_vec()
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {

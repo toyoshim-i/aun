@@ -375,6 +375,7 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
     let mut slot_out: Vec<Vec<Option<u64>>> = vec![vec![None; n_slots]; n_bbs];
     let mut val_may1: HashMap<ValueId, u64> = HashMap::new();
 
+    let mut converged = false;
     for _iter in 0..8 {
         let mut df_changed = false;
         for bi in 0..n_bbs {
@@ -544,8 +545,13 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
             }
         }
         if !df_changed {
+            converged = true;
             break;
         }
+    }
+    // Loop backedges can still introduce set bits after the iteration limit (#901).
+    if !converged {
+        return false;
     }
 
     // Rewrite redundant `BitAnd`s whose cleared bits are already known-zero.

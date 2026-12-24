@@ -10,6 +10,116 @@ use crate::lir::{
     RegSet, SymExpr,
 };
 
+use super::loop_hl::is_regpair_dead_from;
+
+/// Eliminate the cursor exchanges around a strided scan (#913). On the early
+/// exit HL already holds the current cursor. Only DE may differ on that path.
+pub(super) fn hoist_scan_stride(lines: &[LirLine]) -> LineBuffer {
+    use LirInst::*;
+    let kinds: Vec<_> = lines.iter().map(rule_view).collect();
+    let mut labels = HashMap::new();
+    let mut refs = HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        match &line.item {
+            LirItem::Label(l) => {
+                labels.insert(l.as_str(), i);
+            }
+            LirItem::Inst(
+                Jr { target, .. } | Jp { target, .. } | Djnz(target) | Call { target, .. },
+            ) => {
+                *refs.entry(target.as_str()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let mut prev = 0;
+    for (start, end) in collect_fn_spans(lines, &kinds) {
+        for i in start..end.saturating_sub(10) {
+            if i < prev || !matches!(lines[i].item, LirItem::Inst(ExDeHl)) {
+                continue;
+            }
+            let w = &lines[i..i + 11];
+            let LirItem::Label(head) = &w[2].item else {
+                continue;
+            };
+            if !super::is_bb_label(head)
+                || refs.get(head.as_str()) != Some(&1)
+                || w.iter().any(|l| l.inline_asm || l.is_barrier())
+            {
+                continue;
+            }
+            let inst = |j: usize| match &w[j].item {
+                LirItem::Inst(op) => Some(op),
+                _ => None,
+            };
+            let Some(
+                Jr {
+                    cond: Some(_),
+                    target,
+                }
+                | Jp {
+                    cond: Some(_),
+                    target,
+                },
+            ) = inst(6)
+            else {
+                continue;
+            };
+            let Some(&exit) = labels.get(target.as_str()) else {
+                continue;
+            };
+            if exit < start
+                || exit >= end
+                || (i..i + 11).contains(&exit)
+                || !matches!(
+                    inst(1),
+                    Some(Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(_)
+                    })
+                )
+                || !matches!(inst(3), Some(ExDeHl))
+                || !matches!(
+                    inst(4),
+                    Some(Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::HlInd
+                    })
+                )
+                || !matches!(
+                    inst(5),
+                    Some(Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A)
+                    })
+                )
+                || !matches!(inst(7), Some(Ld16Imm { dst: Reg16::DE, .. }))
+                || !matches!(
+                    inst(8),
+                    Some(Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE
+                    })
+                )
+                || !matches!(inst(9), Some(ExDeHl))
+                || !matches!(inst(10),Some(Djnz(t)) if t==head)
+                || !is_regpair_dead_from(lines, &kinds, &labels, end, &[exit, i + 11], Reg16::DE)
+                || !is_regpair_dead_from(lines, &kinds, &labels, end, &[i + 11], Reg16::HL)
+            {
+                continue;
+            }
+            out.extend_from_slice(&lines[prev..i]);
+            for j in [1, 7, 2, 4, 5, 6, 8, 10] {
+                out.push(w[j].clone());
+            }
+            prev = i + 11;
+        }
+    }
+    out.extend_from_slice(&lines[prev..]);
+    out
+}
+
 /// Keeps a contiguous row pointer in `HL` across sequential constant-count `djnz` loops inside an
 /// outer loop when each inner loop advances `HL` by `count * inc_hl_per_iter`, every intermediate
 /// `ld hl, (M) [+ off]` reloads the exact address `HL` already holds, and the outer step
@@ -1948,6 +2058,40 @@ mod tests {
     use super::fold_port_plus_one_reload_to_inc_c;
     use crate::lir::{LirLine, format_zilog_lir};
     use crate::peephole::loop_ldir::reuse_post_ldir_ptrs;
+
+    #[test]
+    fn issue913_hoist_stride_only_when_exit_registers_are_dead() {
+        let src = "scan:
+    ld hl, 0xF000
+    ex de, hl
+    ld b, 0x06
+scan_bb14:
+    ex de, hl
+    ld a, (hl)
+    or a
+    jr z, scan_bb17
+    ld de, 0x0005
+    add hl, de
+    ex de, hl
+    djnz scan_bb14
+    ld hl, 0x0000
+    ld de, 0x0000
+    ret
+scan_bb17:
+    ld de, 0x0000
+    ret";
+        let run = |asm: &str| {
+            let lines: Vec<_> = asm.lines().map(LirLine::from).collect();
+            super::hoist_scan_stride(&lines).join("\n")
+        };
+        let got = run(src);
+        assert!(
+            got.contains("ld de, 0x0005\nscan_bb14:") && !got.contains("ex de, hl"),
+            "{got}"
+        );
+        let live = src.replace("scan_bb17:\n    ld de, 0x0000", "scan_bb17:\n    ld a, e");
+        assert_eq!(run(&live), live);
+    }
 
     #[test]
     fn issue889_fold_port_plus_one_reload_to_inc_c_and_2byte_ix_to_hl() {

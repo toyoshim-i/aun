@@ -1894,9 +1894,35 @@ pub fn allocate_fn_regs_full(
         live_de: usize,
         score: isize,
     }
+    let is_single_bb_leaf = func.blocks.len() == 1
+        && func.blocks[0].insts.iter().all(|i| {
+            !matches!(
+                i,
+                IrInst::Call { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemFill { .. }
+                    | IrInst::MemSet { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::BinOp {
+                        op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
+                        ..
+                    }
+            )
+        });
     let incoming_param_reg = |s: usize| -> Option<RegLoc> {
         if s >= func.param_count || s >= func.locals.len() {
             return None;
+        }
+        if is_single_bb_leaf && program.type_size(&func.locals[s].ty) == 2 {
+            return match s {
+                1 if reg_p1 => Some(RegLoc::DE),
+                2 if reg_p2 => Some(RegLoc::BC),
+                _ => None,
+            };
         }
         if program.type_size(&func.locals[s].ty) != 1 {
             return None;
@@ -1946,25 +1972,6 @@ pub fn allocate_fn_regs_full(
     // #627: A 1-byte param arriving in `E`/`C`/`B`/`D` already occupies that register in
     // `fn_clobbers`; keeping it in its exact incoming register when `lc == 0` saves the 4B
     // prologue spill (`ld a, r; ld (slot), a`) plus the 3-4B reload even for a single use!
-    let is_single_bb_leaf = func.blocks.len() == 1
-        && func.blocks[0].insts.iter().all(|i| {
-            !matches!(
-                i,
-                IrInst::Call { .. }
-                    | IrInst::CallIndirect { .. }
-                    | IrInst::ExternCall { .. }
-                    | IrInst::InlineAsm { .. }
-                    | IrInst::MemCopy { .. }
-                    | IrInst::MemFill { .. }
-                    | IrInst::MemSet { .. }
-                    | IrInst::StateDispatch { .. }
-                    | IrInst::StateTransition { .. }
-                    | IrInst::BinOp {
-                        op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
-                        ..
-                    }
-            )
-        });
     let is_profitable_for_reg = |s: usize, target_reg: RegLoc, u: usize, lc: usize, wlc: usize| {
         (lc == 0
             && u >= 1
@@ -1972,6 +1979,10 @@ pub fn allocate_fn_regs_full(
                 || (is_single_bb_leaf
                     && s < func.param_count
                     && program.type_size(&func.locals[s].ty) == 2
+                    // A scalar arriving in HL can be consumed directly. A reference
+                    // may feed several accesses from one LoadLocal (#597, #900).
+                    && (s != 0 || matches!(func.locals[s].ty, IrType::Ref { .. })
+                        || func.blocks[0].insts.iter().any(|i| matches!(i, IrInst::LoadPtr {..} | IrInst::StorePtr {..})))
                     && matches!(target_reg, RegLoc::BC | RegLoc::DE))))
             || is_profitable(s, u, lc, wlc)
     };
@@ -2067,11 +2078,16 @@ pub fn allocate_fn_regs_full(
             let mut score = (w_uses[s] as isize) * 2 - (w_min_calls as isize) * 2;
             if let Some(in_reg) = incoming_param_reg(s) {
                 let in_free = match in_reg {
+                    RegLoc::BC => {
+                        can_use_b && can_use_c && !blocked_b[s] && !blocked_c[s] && lbc == 0
+                    }
+                    RegLoc::DE => {
+                        can_use_d && can_use_e && !blocked_d[s] && !blocked_e[s] && lde == 0
+                    }
                     RegLoc::B => can_use_b && !blocked_b[s] && lb == 0,
                     RegLoc::C => can_use_c && !blocked_c[s] && lc == 0,
                     RegLoc::D => can_use_d && !blocked_d[s] && ld == 0,
                     RegLoc::E => can_use_e && !blocked_e[s] && le == 0,
-                    _ => false,
                 };
                 if in_free {
                     // Reflects avoiding the 4-byte entry spill + 3-byte reload (#627).

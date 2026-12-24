@@ -620,7 +620,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
     for (k, &r) in fn_sb_ranges {
-        combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
+        combined_ranges.entry(k.clone()).or_default().push(r);
     }
     let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
 
@@ -2179,5 +2179,23 @@ _f_loop:
             2,
             "reads of __aun_ram + 16 must not be aliased to __aun_ram + 15 after inc (hl):\n{rendered}"
         );
+    }
+
+    #[test]
+    fn issue912_dead_stores_in_disjoint_private_and_single_block_ranges() {
+        let asm = "__aun_ram = 0xC000
+foo:
+    ld (__aun_ram + 2), hl
+    ld (__aun_ram + 10), de
+    ld (__aun_ram + 6), hl
+    ret";
+        let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc004)])]);
+        let sb = HashMap::from([("foo".to_string(), (0xc008, 0xc00c))]);
+        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+        let (out, _) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+        let got = out.join("\n");
+        assert!(!got.contains("__aun_ram + 2"), "{got}");
+        assert!(!got.contains("__aun_ram + 10"), "{got}");
+        assert!(got.contains("__aun_ram + 6"), "{got}");
     }
 }

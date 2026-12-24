@@ -353,9 +353,10 @@ pub fn compute_fn_possible_bits(
             }
         }
         if !changed {
-            break;
+            return (val_bits, slot_bits, addr_taken_locals);
         }
     }
 
-    (val_bits, slot_bits, addr_taken_locals)
+    // Partial masks can underestimate loop-carried bits. Missing facts are unknown.
+    (HashMap::new(), HashMap::new(), addr_taken_locals)
 }
