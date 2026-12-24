@@ -392,7 +392,7 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
 ///    where `eff_mask = ((mask & ((1 << (W - r)) - 1)) << l) & ((1 << W) - 1)`.
 /// 3. Zero-test of shifted mask: `((x << k) & mask) == 0` / `!= 0` -> `(x & (mask >> k)) == 0` / `!= 0`
 ///    so unrolled `fm = fm << 1; if (fm & 0x80) != 0` folds to `(fm_in & (0x80 >> k)) != 0` -> `bit (7-k), r`.
-fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
+fn fold_shift_mask_shift(func: &mut IrFunction, shifted_operands: bool) -> bool {
     let mut const_ints: HashMap<ValueId, (IntType, u64)> = HashMap::new();
     let mut binops: HashMap<ValueId, (IrBinOp, IntType, ValueId, ValueId)> = HashMap::new();
     for bb in &func.blocks {
@@ -556,6 +556,25 @@ fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
                     let width_mask = (1u64 << bits) - 1;
                     let shr_valid = (1u64 << (bits - r)) - 1;
                     let eff_mask = ((mask & shr_valid) << l) & width_mask;
+                    if shifted_operands && l != r && eff_mask > 0xff {
+                        // Both shifts can be free operands. If the left shift discards
+                        // every masked-out bit, bypass the AND altogether (#911).
+                        if eff_mask == (shr_valid << l) & width_mask {
+                            new_insts.push(IrInst::BinOp {
+                                dst: *dst,
+                                op: IrBinOp::Shl,
+                                mode: *mode,
+                                ty: IrType::Int(*it),
+                                lhs: shr_val,
+                                rhs: *shl_rhs,
+                                site_id: *site_id,
+                            });
+                            changed = true;
+                        } else {
+                            new_insts.push(inst);
+                        }
+                        continue;
+                    }
                     let ir_ty = IrType::Int(*it);
                     let mask_v = next_val;
                     next_val += 1;
@@ -621,10 +640,15 @@ fn fold_shift_mask_shift(func: &mut IrFunction) -> bool {
 
 /// Runs scoped dominator-tree Global Value Numbering / CSE on `func`.
 pub fn gvn(func: &mut IrFunction) -> bool {
+    gvn_with_shifted_operands(func, false)
+}
+
+pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
-    let reassociated = fold_chained_const_adds(func) | fold_shift_mask_shift(func);
+    let reassociated =
+        fold_chained_const_adds(func) | fold_shift_mask_shift(func, shifted_operands);
 
     let cfg = Cfg::build(func);
     let Some(entry_id) = cfg.entry_block() else {

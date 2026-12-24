@@ -135,6 +135,10 @@ pub struct OptConfig {
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
     pub unroll_small_loops: bool,
+    /// Keep scalar byte-copy loops intact for backend-specific copy instructions.
+    pub preserve_byte_copy_loops: bool,
+    /// Shifts fold into arithmetic operands, so avoid introducing wide mask constants.
+    pub shifted_operands: bool,
     /// Let VRP rewrite `(a *% b) >> 16` on `i32` into the exact `fixed<i32, 16>` multiply when
     /// one operand is a sign-extended narrow value and the operand ranges prove the 32-bit
     /// product cannot overflow (both forms then agree). Only for targets with a cheap exact
@@ -161,6 +165,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: true,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Z80.data_layout(),
@@ -181,6 +187,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Mcs51.data_layout(),
@@ -201,6 +209,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Mos6502.data_layout(),
@@ -221,6 +231,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Wdc65816.data_layout(),
@@ -242,6 +254,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Spc700.data_layout(),
@@ -263,6 +277,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::M68k.data_layout(),
@@ -284,6 +300,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::I8086.data_layout(),
@@ -305,6 +323,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            preserve_byte_copy_loops: false,
+            shifted_operands: true,
             fold_narrow_mul_shr16: true,
             remat_u16_offsets: true,
             data_layout: TargetArch::Arm.data_layout(),
@@ -325,6 +345,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            preserve_byte_copy_loops: false,
+            shifted_operands: true,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Aarch64.data_layout(),
@@ -345,6 +367,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            preserve_byte_copy_loops: true,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
@@ -365,6 +389,8 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            preserve_byte_copy_loops: false,
+            shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             data_layout: TargetArch::Wasm32.data_layout(),
@@ -439,6 +465,9 @@ pub fn optimize_program_with_cost_model(
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         optimize_function_with_config(func, cfg);
     });
+    if program.target.as_ref().and_then(|t| t.resolved_arch().ok()) == Some(TargetArch::Arm) {
+        crate::ssa::recycle_phi_slots(program);
+    }
     fold_const_rom_loads(program, cfg);
     elide_bcd_operand_snapshots(program);
     optimize_bcd_chains(program);
@@ -1234,7 +1263,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= fold_bool_select_diamonds(func);
         changed |= simplify::fold_unsigned_abs_diff_bounds(func);
         changed |= narrow_index_addr_u8_casts(func);
-        changed |= crate::gvn::gvn(func);
+        changed |= crate::gvn::gvn_with_shifted_operands(func, cfg.shifted_operands);
         changed |= forward_memory_loads(func, cfg.data_layout);
         changed |= crate::select::fuse_same_cond_diamonds(func);
         changed |= crate::licm::licm_with_costs(
@@ -1257,18 +1286,20 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     }
     if cfg.unroll_small_loops || !func.unroll_hints.is_empty() {
         for _ in 0..8 {
-            let changed = crate::loop_opt::unroll_small_constant_loops_with_mode(
+            let changed = crate::loop_opt::unroll_small_constant_loops_with_policy(
                 func,
                 cfg.unroll_small_loops,
-            ) || crate::loop_opt::unroll_hot_runtime_loops_2x_with_mode(
+                cfg.preserve_byte_copy_loops,
+            ) || crate::loop_opt::unroll_hot_runtime_loops_2x_with_policy(
                 func,
                 cfg.unroll_small_loops,
+                cfg.preserve_byte_copy_loops,
             );
             if !changed {
                 break;
             }
             let _ = crate::sccp::sccp(func);
-            let _ = crate::gvn::gvn(func);
+            let _ = crate::gvn::gvn_with_shifted_operands(func, cfg.shifted_operands);
             let _ = dce(func);
         }
     }

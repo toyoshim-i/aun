@@ -120,6 +120,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 /// When `allow_auto` is `false` (e.g. `size` mode), only loops carrying an explicit
 /// `#[unroll(P%)]` hint (`P > 0`) are unrolled.
 pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
+    unroll_small_constant_loops_with_policy(func, allow_auto, false)
+}
+
+pub(crate) fn unroll_small_constant_loops_with_policy(
+    func: &mut IrFunction,
+    allow_auto: bool,
+    preserve_byte_copy_loops: bool,
+) -> bool {
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
     for (i, bb) in func.blocks.iter().enumerate() {
@@ -341,7 +349,7 @@ pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: 
         }
         // Skip simple single-block byte-copy loops so Z80 `LDI` / `8x LDI + jp pe` lowering
         // can honor `#[unroll(P%)]` directly instead of scalar-unrolling (#881).
-        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
+        if preserve_byte_copy_loops && is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
             continue;
         }
 
@@ -842,6 +850,14 @@ pub fn unroll_hot_runtime_loops_2x(func: &mut IrFunction) -> bool {
 }
 
 pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
+    unroll_hot_runtime_loops_2x_with_policy(func, allow_auto, false)
+}
+
+pub(crate) fn unroll_hot_runtime_loops_2x_with_policy(
+    func: &mut IrFunction,
+    allow_auto: bool,
+    preserve_byte_copy_loops: bool,
+) -> bool {
     if !((allow_auto && func.is_hot) || func.unroll_hints.values().any(|&p| p > 0)) {
         return false;
     }
@@ -1050,16 +1066,10 @@ pub fn unroll_hot_runtime_loops_2x_with_mode(func: &mut IrFunction, allow_auto: 
         }
         // Skip simple single-block byte-copy loops so Z80 `LDI` / `8x LDI + jp pe` lowering
         // can honor `#[unroll(P%)]` directly instead of scalar-unrolling (#881).
-        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
+        if preserve_byte_copy_loops && is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
             continue;
         }
 
-        // Skip simple single-block byte-copy loops (`dst[i] = src[i]`) so backend
-        // `LDI`/`LDIR` lowering (8x LDI slide, 2D `jp (iy)` LDI run) can recognize them
-        // and honor `#[unroll(P%)]` directly (#873, #881).
-        if is_simple_byte_copy_body(func, &id_to_idx, &body_ids) {
-            continue;
-        }
         // Without an explicit `#[unroll(P%)]` hint, skip volatile memory loops so Z80
         // `ld (hl), imm; inc hl; djnz` loops are not scalar-unrolled (#881).
         if explicit_hint.is_none()

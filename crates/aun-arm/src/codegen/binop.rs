@@ -1,3 +1,4 @@
+use super::reg_loop::FusedSelect;
 use super::*;
 use aun_ir::{IntType, IrFunction};
 
@@ -81,12 +82,13 @@ impl<'a> Codegen<'a> {
                         ValExt::Unknown
                     });
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                } else if commutative
+                } else if (commutative || self.const_val_ext(lhs, sz, signed) == Some(0))
                     && let Some(lc) = self.const_val_ext(lhs, sz, signed).filter(|&c| fits_imm(c))
                 {
                     let rr = self.read_val_reg("r0", fid, rhs, sz, signed);
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
+                    let mn = if commutative { mn } else { "rsb" };
                     let _ = writeln!(self.asm, "    {mn} {dr}, {rr}, #{lc}");
                     let ext = self.fn_val_ext.get(&dst).copied().unwrap_or(if sz >= 4 {
                         ValExt::Full
@@ -850,9 +852,9 @@ impl<'a> Codegen<'a> {
         &mut self,
         fid: u32,
         inst: &IrInst,
-        fused: Option<&(IrBinOp, IrType, ValueId, ValueId)>,
+        fused: Option<&FusedSelect>,
     ) -> bool {
-        let Some((op, cty, lhs, rhs)) = fused else {
+        let Some(fused) = fused else {
             return false;
         };
         let IrInst::Select {
@@ -865,7 +867,24 @@ impl<'a> Codegen<'a> {
         else {
             return false;
         };
-        self.emit_select_cmp(fid, *dst, ty, *op, cty, *lhs, *rhs, *true_val, *false_val);
+        match fused {
+            FusedSelect::Compare(op, cty, lhs, rhs) => {
+                self.emit_select_cmp(fid, *dst, ty, *op, cty, *lhs, *rhs, *true_val, *false_val)
+            }
+            FusedSelect::Abs(x) => {
+                let src = self.read_val_reg("r0", fid, *x, 4, true);
+                let dest = self.alloc_dst_reg(*dst, 4, "r0");
+                let dr = dest.reg;
+                if src != dr {
+                    let _ = writeln!(self.asm, "    mov {dr}, {src}");
+                }
+                let _ = writeln!(
+                    self.asm,
+                    "    cmp {dr}, #0\n    it lt\n    rsblt {dr}, {dr}, #0"
+                );
+                self.commit_dst_reg(dest, fid, *dst, 4, ValExt::Full);
+            }
+        }
         true
     }
 

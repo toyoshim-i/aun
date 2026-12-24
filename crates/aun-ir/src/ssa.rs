@@ -1645,6 +1645,63 @@ fn rewrite_phi_pred(bb: &mut BasicBlock, old_pred: BlockId, new_pred: BlockId) {
     }
 }
 
+/// Rehome lowered phis in unused slots only at program scope, where the old
+/// local's range and placement metadata can be retired atomically (#856, #914).
+pub(crate) fn recycle_phi_slots(program: &mut crate::IrProgram) {
+    for f in &mut program.functions {
+        let mut used = vec![false; f.locals.len()];
+        for inst in f.blocks.iter().flat_map(|bb| &bb.insts) {
+            if let IrInst::LoadLocal { slot, .. }
+            | IrInst::StoreLocal { slot, .. }
+            | IrInst::AddrLocal { slot, .. } = inst
+            {
+                used[*slot as usize] = true;
+            }
+        }
+        let mut remap = HashMap::new();
+        for src in f.param_count..f.locals.len() {
+            if !used[src]
+                || !f.locals[src].name.starts_with("__phi_")
+                || program.local_ranges.contains_key(&(f.id, src as u32))
+                || program.local_spaces.contains_key(&(f.id, src as u32))
+            {
+                continue;
+            }
+            let Some(dst) =
+                (f.param_count..src).find(|&i| !used[i] && f.locals[i].ty == f.locals[src].ty)
+            else {
+                continue;
+            };
+            let key = (f.id, dst as u32);
+            program.local_ranges.remove(&key);
+            program.local_spaces.remove(&key);
+            f.locals.swap(src, dst);
+            f.locals[dst].id = dst as u32;
+            f.locals[src].id = src as u32;
+            used[dst] = true;
+            used[src] = false;
+            remap.insert(src as u32, dst as u32);
+        }
+        if !remap.is_empty() {
+            for inst in f.blocks.iter_mut().flat_map(|bb| &mut bb.insts) {
+                if let IrInst::LoadLocal { slot, .. }
+                | IrInst::StoreLocal { slot, .. }
+                | IrInst::AddrLocal { slot, .. } = inst
+                    && let Some(&new) = remap.get(slot)
+                {
+                    *slot = new;
+                }
+            }
+            while f.locals.len() > f.param_count
+                && remap.contains_key(&((f.locals.len() - 1) as u32))
+                && !used[f.locals.len() - 1]
+            {
+                f.locals.pop();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1695,6 +1752,32 @@ mod tests {
             ty: IrType::Int(IntType::U8),
             mutable: true,
         }
+    }
+
+    #[test]
+    fn issue914_reused_phi_slot_drops_user_metadata() {
+        let mut program = make_program(base_fn(
+            vec![u8_local(0, "old"), u8_local(1, "__phi_2")],
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 1,
+                    ty: IrType::Int(IntType::U8),
+                }],
+                term: Terminator::Return(Some(0)),
+            }],
+            1,
+        ));
+        program.local_ranges.insert((0, 0), (0, 2));
+        program.local_spaces.insert((0, 0), "ZeroPage".into());
+        recycle_phi_slots(&mut program);
+        assert!(program.local_ranges.is_empty() && program.local_spaces.is_empty());
+        assert_eq!(program.functions[0].locals.len(), 1);
+        assert!(matches!(
+            program.functions[0].blocks[0].insts[0],
+            IrInst::LoadLocal { slot: 0, .. }
+        ));
     }
 
     #[test]

@@ -511,7 +511,7 @@ fn encode_inst(
                 emit_t32(&mut out, hw1, (rd << 8) | rm);
             }
         }
-        "RSB" | "RSBS" => {
+        "RSB" | "RSBS" | "RSBLT" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             let set_flags = base == "RSBS";

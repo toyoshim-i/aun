@@ -22,7 +22,11 @@ use crate::layout::{GlobalLoc, type_size};
 use aun_ir::{BasicBlock, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator};
 use std::collections::{HashMap, HashSet};
 
-pub(super) type FusedSelectCmpMap = HashMap<usize, (IrBinOp, IrType, ValueId, ValueId)>;
+pub(super) enum FusedSelect {
+    Compare(IrBinOp, IrType, ValueId, ValueId),
+    Abs(ValueId),
+}
+pub(super) type FusedSelectCmpMap = HashMap<usize, FusedSelect>;
 
 impl BlockRegState {
     /// Returns `true` when `vid` is a block-local SSA value whose every use in the current
@@ -313,7 +317,40 @@ impl<'a> Codegen<'a> {
                 continue;
             }
             skip.insert(di);
-            fused.insert(si, (*op, ty.clone(), *lhs, *rhs));
+            // Fuse the single-use wrapping negate into the IT block. The
+            // original input already stays live through the false arm (#915).
+            let selection = if let IrInst::Select {
+                true_val,
+                false_val,
+                ty: sel_ty,
+                ..
+            } = inst
+                && *op == IrBinOp::Lt
+                && ty == sel_ty
+                && matches!(ty, IrType::Int(aun_ir::IntType::I32))
+                && self.fn_consts.get(rhs) == Some(&(0, 4))
+                && false_val == lhs
+                && total_uses.get(true_val) == Some(&1)
+                && let Some(&neg) = def_pos.get(true_val)
+                && neg < si
+                && !sat_skip.contains(&neg)
+                && !sat_emit.contains_key(&neg)
+                && let IrInst::BinOp {
+                    op: IrBinOp::Sub,
+                    mode: aun_ir::ArithMode::Wrapping,
+                    lhs: zero,
+                    rhs: x,
+                    ..
+                } = &insts[neg]
+                && x == lhs
+                && self.fn_consts.get(zero) == Some(&(0, 4))
+            {
+                skip.insert(neg);
+                FusedSelect::Abs(*lhs)
+            } else {
+                FusedSelect::Compare(*op, ty.clone(), *lhs, *rhs)
+            };
+            fused.insert(si, selection);
             for op_v in [*lhs, *rhs] {
                 let uses = self.reg.val_use_pos.entry(op_v).or_default();
                 uses.push(si);
