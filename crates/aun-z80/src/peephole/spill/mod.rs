@@ -1319,7 +1319,12 @@ pub(super) fn promote_single_block_spills_to_stack(
                                 ))],
                             )
                         } else {
-                            if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
+                            if !reg_a_dead_after(
+                                &lines[..reg_end],
+                                &kinds[..reg_end],
+                                &label_pos,
+                                i + 1,
+                            ) {
                                 continue;
                             }
                             (

@@ -890,8 +890,8 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && ops2.len() == 2
                     && memory_address(&ops2[0]) == Some(addr)
                     && ops2[1].eq_ignore_ascii_case("a")
-                    && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
-                    && reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
+                    && reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
+                    && reg_hl_dead_after(lines, &kinds, &label_pos, n2 + 1)
                 {
                     out.push(LirLine::from(b::build(
                         b::Opcode::Ld,
@@ -944,7 +944,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(addr) = memory_address(&ops2[0])
                     && ops2[1].eq_ignore_ascii_case(dst)
                     && (if dst == "hl" {
-                        reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
+                        reg_hl_dead_after(lines, &kinds, &label_pos, n2 + 1)
                     } else {
                         reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'd')
                             && reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'e')
@@ -993,7 +993,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     span_idxs.truncate(last_zero_end);
                     if zero_count >= 2 {
                         let last_idx = *span_idxs.last().unwrap();
-                        let a_dead = reg_a_dead_after(&kinds, &label_pos, last_idx + 1)
+                        let a_dead = reg_a_dead_after(lines, &kinds, &label_pos, last_idx + 1)
                             || next_non_comment(&kinds, last_idx + 1).is_some_and(
                                 |n3| matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl)),
                             );
@@ -1072,7 +1072,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops3[1].eq_ignore_ascii_case("a")
                             && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
                             && let Some((opcode, bit)) = bit_rmw
-                            && (((reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                            && (((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
                                 || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
                                 && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
                                 || super::index_copy::is_dead_at(
@@ -1117,7 +1117,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         if m2 == "and"
                             && imm.count_ones() == 1
                             && (is_z_branch || is_z_ret)
-                            && (reg_a_dead_after(&kinds, &label_pos, n2)
+                            && (reg_a_dead_after(lines, &kinds, &label_pos, n2)
                                 || reg8_dead_after(lines, 0, lines.len(), n2, 'a')
                                 || super::index_copy::is_dead_at(
                                     lines,
@@ -1154,7 +1154,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             src: crate::lir::Reg8::A,
                         }) = &lines[n2].item
                         && addr == st_addr
-                        && (((reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                        && (((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
                             || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
                             && reg_pair_dead_after(lines, 0, lines.len(), n2 + 1, 'h', 'l')
                             && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
@@ -1612,7 +1612,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             ops2[0].to_ascii_lowercase().as_str(),
                             "b" | "c" | "d" | "e" | "h" | "l"
                         )
-                        && reg_a_dead_after(&kinds, &label_pos, ni + 1)
+                        && reg_a_dead_after(lines, &kinds, &label_pos, ni + 1)
                     {
                         let r1 = ops[1].to_ascii_lowercase();
                         let r2 = ops2[0].to_ascii_lowercase();
@@ -2018,7 +2018,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops4.len() == 2
                         && ops4[0].eq_ignore_ascii_case("c")
                         && ops4[1].eq_ignore_ascii_case("l")
-                        && reg_hl_dead_after(&kinds, &label_pos, ni4 + 1)
+                        && reg_hl_dead_after(lines, &kinds, &label_pos, ni4 + 1)
                     {
                         out.push(LirLine::from(b::build(
                             rule_opcode(&kinds[ni2]),

@@ -1157,7 +1157,11 @@ pub(super) fn flags_dead_after_cfg(
     label_pos: &HashMap<String, usize>,
     start: usize,
 ) -> bool {
-    let lp: HashMap<&str, usize> = label_pos.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    let lp: HashMap<&str, usize> = label_pos
+        .iter()
+        .filter(|(k, _)| is_bb_label(k) || k.contains("_tail") || k.contains("_cmp_"))
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
     liveness::is_dead_at(
         lines,
         kinds,
@@ -1181,49 +1185,6 @@ pub(super) fn build_label_positions(kinds: &[RuleKind]) -> HashMap<String, usize
         }
     }
     map
-}
-
-pub(super) fn inst_reads_a(kind: &RuleKind) -> bool {
-    use crate::lir::{AluOp8, LirInst, Op8, Reg8, RegSet};
-    let RuleKind::Inst { inst, .. } = kind else {
-        return true;
-    };
-    if matches!(
-        inst,
-        LirInst::Alu8 {
-            op: AluOp8::Xor | AluOp8::Sub,
-            src: Op8::Reg(Reg8::A)
-        }
-    ) {
-        return false;
-    }
-    // Retain this DFS's deliberately narrow scan policy. These instruction forms
-    // previously consulted operands; other forms remain conservative barriers.
-    match inst {
-        LirInst::Ld8 { .. }
-        | LirInst::LdAInd16(_)
-        | LirInst::StInd16A(_)
-        | LirInst::LdMem8 { .. }
-        | LirInst::StMem8 { .. }
-        | LirInst::LdInd8 { .. }
-        | LirInst::StHlInd8 { .. }
-        | LirInst::Ld16Imm { .. }
-        | LirInst::Ld16Mem { .. }
-        | LirInst::St16Mem { .. }
-        | LirInst::LdSp(_)
-        | LirInst::Inc8(_)
-        | LirInst::Dec8(_)
-        | LirInst::Inc16(_)
-        | LirInst::Dec16(_)
-        | LirInst::Shift8 { .. }
-        | LirInst::Bit { .. }
-        | LirInst::Set { .. }
-        | LirInst::Res { .. }
-        | LirInst::Push(_)
-        | LirInst::OutImmA(_)
-        | LirInst::OutCA => inst.effects().reads.contains(RegSet::r8(Reg8::A)),
-        _ => true,
-    }
 }
 
 pub(super) fn inst_writes_a_without_reading(kind: &RuleKind) -> bool {
@@ -1255,232 +1216,50 @@ pub(super) fn inst_writes_a_without_reading(kind: &RuleKind) -> bool {
         && !effects.reads.contains(RegSet::r8(Reg8::A))
 }
 
-/// Returns `true` if `A` is provably overwritten before being read on all reachable
-/// intra-function control-flow paths starting at `start` (bounded DFS across conditional branches).
+/// Returns `true` if `A` is dead on all reachable intra-function paths starting at `start`.
 pub(super) fn reg_a_dead_after(
+    lines: &[LirLine],
     kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     start: usize,
 ) -> bool {
-    let mut visited = HashSet::new();
-    let mut budget = 48usize;
-    reg_a_dead_dfs(kinds, label_pos, start, &mut visited, &mut budget)
-}
-
-fn reg_a_dead_dfs(
-    kinds: &[RuleKind],
-    label_pos: &HashMap<String, usize>,
-    mut k: usize,
-    visited: &mut HashSet<usize>,
-    budget: &mut usize,
-) -> bool {
-    while k < kinds.len() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        if !visited.insert(k) {
-            return true;
-        }
-        match &kinds[k] {
-            RuleKind::EmptyOrComment => k += 1,
-            RuleKind::Label(lbl) => {
-                if is_bb_label(lbl) {
-                    k += 1;
-                } else {
-                    return false;
-                }
-            }
-            RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if inst_writes_a_without_reading(&kinds[k]) {
-                    return true;
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr") {
-                    if ops.len() == 1
-                        && is_bb_label(&ops[0])
-                        && let Some(&tp) = label_pos.get(ops[0].as_str())
-                    {
-                        k = tp + 1;
-                        continue;
-                    }
-                    if ops.len() == 2
-                        && is_bb_label(&ops[1])
-                        && let Some(&tp) = label_pos.get(ops[1].as_str())
-                    {
-                        return reg_a_dead_dfs(kinds, label_pos, k + 1, visited, budget)
-                            && reg_a_dead_dfs(kinds, label_pos, tp + 1, visited, budget);
-                    }
-                    return false;
-                }
-                if inst_reads_a(&kinds[k]) {
-                    return false;
-                }
-                k += 1;
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` if both `H` and `L` are provably overwritten before being read on all reachable
-/// intra-function control-flow paths starting at `start` (bounded DFS across conditional branches).
-pub(super) fn reg_hl_dead_after(
-    kinds: &[RuleKind],
-    label_pos: &HashMap<String, usize>,
-    start: usize,
-) -> bool {
-    let mut visited = HashSet::new();
-    let mut budget = 48usize;
-    reg_hl_dead_dfs(
+    let lp: HashMap<&str, usize> = label_pos
+        .iter()
+        .filter(|(k, _)| is_bb_label(k) || k.contains("_tail") || k.contains("_cmp_"))
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    liveness::is_dead_at(
+        lines,
         kinds,
-        label_pos,
+        lines.len(),
+        &lp,
         start,
-        false,
-        false,
-        &mut visited,
-        &mut budget,
+        crate::lir::RegSet::r8(crate::lir::Reg8::A),
+        crate::lir::FlagSet::NONE,
     )
 }
 
-fn reg_hl_dead_dfs(
+/// Returns `true` if `HL` is dead on all reachable intra-function paths starting at `start`.
+pub(super) fn reg_hl_dead_after(
+    lines: &[LirLine],
     kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
-    mut k: usize,
-    mut h_dead: bool,
-    mut l_dead: bool,
-    visited: &mut HashSet<(usize, u8)>,
-    budget: &mut usize,
+    start: usize,
 ) -> bool {
-    while k < kinds.len() {
-        if h_dead && l_dead {
-            return true;
-        }
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        let state = u8::from(h_dead) | (u8::from(l_dead) << 1);
-        if !visited.insert((k, state)) {
-            return true;
-        }
-        match &kinds[k] {
-            RuleKind::EmptyOrComment => k += 1,
-            RuleKind::Label(lbl) => {
-                if is_bb_label(lbl) {
-                    k += 1;
-                } else {
-                    return false;
-                }
-            }
-            RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if ops.iter().any(|o| o.eq_ignore_ascii_case("(hl)")) {
-                    return false;
-                }
-                if matches!(mnemonic.as_str(), "jp" | "jr") {
-                    if ops.len() == 1
-                        && is_bb_label(&ops[0])
-                        && let Some(&tp) = label_pos.get(ops[0].as_str())
-                    {
-                        k = tp + 1;
-                        continue;
-                    }
-                    if ops.len() == 2
-                        && is_bb_label(&ops[1])
-                        && let Some(&tp) = label_pos.get(ops[1].as_str())
-                    {
-                        return reg_hl_dead_dfs(
-                            kinds,
-                            label_pos,
-                            k + 1,
-                            h_dead,
-                            l_dead,
-                            visited,
-                            budget,
-                        ) && reg_hl_dead_dfs(
-                            kinds,
-                            label_pos,
-                            tp + 1,
-                            h_dead,
-                            l_dead,
-                            visited,
-                            budget,
-                        );
-                    }
-                    return false;
-                }
-                if mnemonic == "ld" && ops.len() == 2 {
-                    let dst = ops[0].to_ascii_lowercase();
-                    let src = ops[1].to_ascii_lowercase();
-                    if src == "hl" || (src == "h" && !h_dead) || (src == "l" && !l_dead) {
-                        return false;
-                    }
-                    match dst.as_str() {
-                        "hl" => return true,
-                        "h" => {
-                            h_dead = true;
-                            k += 1;
-                            continue;
-                        }
-                        "l" => {
-                            l_dead = true;
-                            k += 1;
-                            continue;
-                        }
-                        _ => {
-                            k += 1;
-                            continue;
-                        }
-                    }
-                }
-                if mnemonic == "pop" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("hl") {
-                    return true;
-                }
-                // Instructions guaranteed not to read/clobber live H or L:
-                if matches!(
-                    mnemonic.as_str(),
-                    "push"
-                        | "pop"
-                        | "xor"
-                        | "and"
-                        | "or"
-                        | "cp"
-                        | "sub"
-                        | "adc"
-                        | "sbc"
-                        | "add"
-                        | "inc"
-                        | "dec"
-                        | "sla"
-                        | "sra"
-                        | "srl"
-                        | "rl"
-                        | "rr"
-                        | "bit"
-                        | "set"
-                        | "res"
-                        | "neg"
-                        | "cpl"
-                        | "rla"
-                        | "rra"
-                        | "rlca"
-                        | "rrca"
-                        | "scf"
-                        | "ccf"
-                        | "nop"
-                ) && !ops
-                    .iter()
-                    .any(|o| matches!(o.to_ascii_lowercase().as_str(), "h" | "l" | "hl" | "(hl)"))
-                {
-                    k += 1;
-                    continue;
-                }
-                return false;
-            }
-        }
-    }
-    h_dead && l_dead
+    let lp: HashMap<&str, usize> = label_pos
+        .iter()
+        .filter(|(k, _)| is_bb_label(k) || k.contains("_tail") || k.contains("_cmp_"))
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    liveness::is_dead_at(
+        lines,
+        kinds,
+        lines.len(),
+        &lp,
+        start,
+        crate::lir::RegSet::r16(crate::lir::Reg16::HL),
+        crate::lir::FlagSet::NONE,
+    )
 }
 
 /// Keep both call inputs and return outputs when fusing a tail jump.

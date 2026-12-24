@@ -65,7 +65,12 @@ fn build_private_fn_cfg(
                                         if matches!(nm.as_str(), "inc" | "dec")
                                             && nops.len() == 1
                                             && nops[0].eq_ignore_ascii_case("(hl)")
-                                ) && reg_hl_dead_after(&kinds[..end], &label_pos, ni + 1)
+                                ) && reg_hl_dead_after(
+                                    &lines[..end],
+                                    &kinds[..end],
+                                    &label_pos,
+                                    ni + 1,
+                                )
                             });
                         if is_rule_3d2 {
                             let ni = next_non_comment(&kinds[..end], idx + 1).unwrap();
@@ -782,8 +787,18 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                                 });
                             let reg_dead = next_overwrites
                                 || match reg.as_str() {
-                                    "a" => reg_a_dead_after(&kinds[..end], &label_pos, idx + 1),
-                                    "hl" => reg_hl_dead_after(&kinds[..end], &label_pos, idx + 1),
+                                    "a" => reg_a_dead_after(
+                                        &lines[..end],
+                                        &kinds[..end],
+                                        &label_pos,
+                                        idx + 1,
+                                    ),
+                                    "hl" => reg_hl_dead_after(
+                                        &lines[..end],
+                                        &kinds[..end],
+                                        &label_pos,
+                                        idx + 1,
+                                    ),
                                     _ => false,
                                 };
                             if reg_dead
@@ -1271,9 +1286,9 @@ fn coalesce_forward_store_copies_once(
             let adjacent = next_non_comment(&kinds, idx + 1) == Some(load_idx);
             let reg_dead = adjacent
                 || if sz == 1 {
-                    reg_a_dead_after(&kinds, &label_pos, copy_idx + 1)
+                    reg_a_dead_after(lines, &kinds, &label_pos, copy_idx + 1)
                 } else {
-                    reg_hl_dead_after(&kinds, &label_pos, copy_idx + 1)
+                    reg_hl_dead_after(lines, &kinds, &label_pos, copy_idx + 1)
                 };
 
             for k in idx..=copy_idx {
@@ -1448,7 +1463,7 @@ fn coalesce_cross_bb_private_slot_copies(
             }
             if let Some((setup_idx, _)) = cur_hl
                 && !chain_escaped
-                && reg_hl_dead_after(&kinds, &label_pos, be)
+                && reg_hl_dead_after(lines, &kinds, &label_pos, be)
             {
                 known_hl_setup.insert(setup_idx);
             }
@@ -1843,8 +1858,8 @@ fn coalesce_cross_bb_private_slot_copies(
             }
 
             let reg_dead = match r2.as_str() {
-                "a" => reg_a_dead_after(&kinds, &label_pos, copy_idx + 1),
-                "hl" => reg_hl_dead_after(&kinds, &label_pos, copy_idx + 1),
+                "a" => reg_a_dead_after(lines, &kinds, &label_pos, copy_idx + 1),
+                "hl" => reg_hl_dead_after(lines, &kinds, &label_pos, copy_idx + 1),
                 "de" => super::super::loop_hl::is_regpair_dead_from(
                     lines,
                     &kinds,
@@ -2027,7 +2042,7 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
             || i16::from(d1) != i16::from(d) + 1
             || !st_src.eq_ignore_ascii_case("hl")
             || !addr_in_sb(slot, uchiguri_base, 2, sb_lo, sb_hi)
-            || !reg_hl_dead_after(&kinds, &label_pos, i2 + 1)
+            || !reg_hl_dead_after(lines, &kinds, &label_pos, i2 + 1)
         {
             continue;
         }
