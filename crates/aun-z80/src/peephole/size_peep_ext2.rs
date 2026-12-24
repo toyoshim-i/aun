@@ -445,20 +445,6 @@ fn strip_comment(line: &str) -> &str {
     line.split(';').next().unwrap_or("").trim()
 }
 
-fn live_annotation(line: &str) -> Option<&str> {
-    let (_, comment) = line.split_once(';')?;
-    let idx = comment.find("@live=")?;
-    let rest = &comment[idx + 6..];
-    Some(rest.split_whitespace().next().unwrap_or(""))
-}
-
-fn uses_annotation(line: &str) -> Option<&str> {
-    let (_, comment) = line.split_once(';')?;
-    let idx = comment.find("@uses=")?;
-    let rest = &comment[idx + 6..];
-    Some(rest.split_whitespace().next().unwrap_or(""))
-}
-
 fn is_blank_or_comment(line: &str) -> bool {
     strip_comment(line).is_empty()
 }
@@ -557,328 +543,73 @@ fn build_label_map(lines: &[String]) -> HashMap<String, usize> {
     map
 }
 
-fn is_bb_label_name(lbl: &str) -> bool {
-    lbl.contains("_bb") || lbl.contains("_j") || lbl.contains("_L") || lbl.starts_with('.')
-}
-
 /// Conservative check: returns `true` if `reg` (one of `"a"`, `"hl"`, `"de"`, `"bc"`, `"flags"`)
-/// is definitely dead starting at `start` (respecting `@live=` on `ret`/`call` and following `jr`/`jp`).
+/// is definitely dead starting at `start`, delegating to [`super::liveness::str_is_dead_at`].
 fn reg_dead_after(
     lines: &[String],
-    label_pos: &HashMap<String, usize>,
+    _label_pos: &HashMap<String, usize>,
     start: usize,
     reg: &str,
 ) -> bool {
-    let mut visited = HashSet::new();
-    let mut budget = 40usize;
-    reg_dead_dfs(lines, label_pos, start, reg, &mut visited, &mut budget)
-}
-
-fn live_set_contains_reg(live: &str, reg: &str) -> bool {
-    let regs: Vec<&str> = live.split(',').filter(|s| !s.is_empty()).collect();
-    match reg {
-        "a" => regs
-            .iter()
-            .any(|&r| r.eq_ignore_ascii_case("a") || r.eq_ignore_ascii_case("af")),
-        "hl" => regs.iter().any(|&r| {
-            r.eq_ignore_ascii_case("hl")
-                || r.eq_ignore_ascii_case("h")
-                || r.eq_ignore_ascii_case("l")
-        }),
-        "de" => regs.iter().any(|&r| {
-            r.eq_ignore_ascii_case("de")
-                || r.eq_ignore_ascii_case("d")
-                || r.eq_ignore_ascii_case("e")
-        }),
-        "bc" => regs.iter().any(|&r| {
-            r.eq_ignore_ascii_case("bc")
-                || r.eq_ignore_ascii_case("b")
-                || r.eq_ignore_ascii_case("c")
-        }),
-        "flags" => regs.iter().any(|&r| {
-            r.eq_ignore_ascii_case("f")
-                || r.eq_ignore_ascii_case("af")
-                || r.eq_ignore_ascii_case("flags")
-        }),
-        _ => true,
-    }
-}
-
-fn reg_dead_dfs(
-    lines: &[String],
-    label_pos: &HashMap<String, usize>,
-    mut k: usize,
-    reg: &str,
-    visited: &mut HashSet<usize>,
-    budget: &mut usize,
-) -> bool {
-    while k < lines.len() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        if !visited.insert(k) {
-            return true;
-        }
-        let raw = &lines[k];
-        let code = strip_comment(raw);
-        if code.is_empty() {
-            k += 1;
-            continue;
-        }
-        if let Some(lbl) = is_label(code) {
-            if is_bb_label_name(lbl) {
-                k += 1;
-                continue;
-            }
-            return false;
-        }
-        if is_directive(code) {
-            return false;
-        }
-
-        // Control transfer with optional `@live=`
-        if code == "ret" {
-            if let Some(live) = live_annotation(raw) {
-                return !live_set_contains_reg(live, reg);
-            }
-            return reg == "flags";
-        }
-        if let Some(rest) = code.strip_prefix("ret ") {
-            let _ = rest;
-            if reg == "flags" {
-                return false;
-            }
-            if let Some(live) = live_annotation(raw)
-                && !live_set_contains_reg(live, reg)
-            {
-                k += 1;
-                continue;
-            }
-            return false;
-        }
-        if let Some(rest) = code.strip_prefix("call ") {
-            if rest.contains(',') {
-                if reg == "flags" {
-                    return false;
-                }
-                return false;
-            }
-            if let Some(uses) = uses_annotation(raw)
-                && live_set_contains_reg(uses, reg)
-            {
-                return false;
-            }
-            if let Some(live) = live_annotation(raw) {
-                return !live_set_contains_reg(live, reg);
-            }
-            return reg == "flags";
-        }
-        if let Some(rest) = code
-            .strip_prefix("jp ")
-            .or_else(|| code.strip_prefix("jr "))
-        {
-            if let Some((_cc, tgt)) = rest.split_once(',') {
-                if reg == "flags" {
-                    return false;
-                }
-                let tgt = tgt.trim();
-                let Some(&tp) = label_pos.get(tgt) else {
-                    return false;
-                };
-                return reg_dead_dfs(lines, label_pos, k + 1, reg, visited, budget)
-                    && reg_dead_dfs(lines, label_pos, tp + 1, reg, visited, budget);
-            } else {
-                let tgt = rest.trim();
-                if tgt == "(hl)" || tgt == "(ix)" || tgt == "(iy)" {
-                    return false;
-                }
-                if let Some(&tp) = label_pos.get(tgt) {
-                    k = tp + 1;
-                    continue;
-                }
-                if let Some(uses) = uses_annotation(raw)
-                    && live_set_contains_reg(uses, reg)
-                {
-                    return false;
-                }
-                if let Some(live) = live_annotation(raw) {
-                    return !live_set_contains_reg(live, reg);
-                }
-                return false;
-            }
-        }
-        if code.starts_with("djnz ") {
-            if reg == "bc" {
-                return false;
-            }
-            let tgt = code.strip_prefix("djnz ").unwrap().trim();
-            let Some(&tp) = label_pos.get(tgt) else {
-                return false;
-            };
-            return reg_dead_dfs(lines, label_pos, k + 1, reg, visited, budget)
-                && reg_dead_dfs(lines, label_pos, tp + 1, reg, visited, budget);
-        }
-
-        // Check if `code` overwrites `reg` without reading it, or reads `reg`.
-        let (reads, kills) = inst_reads_kills_reg(code, reg);
-        if reads {
-            return false;
-        }
-        if kills {
-            return true;
-        }
-        k += 1;
-    }
-    false
-}
-
-/// Conservative `(reads_reg, kills_reg_without_reading)` for a single Z80 instruction.
-fn inst_reads_kills_reg(code: &str, reg: &str) -> (bool, bool) {
-    let lower = code.to_ascii_lowercase();
-    let (mn, ops_s) = lower
-        .split_once(char::is_whitespace)
-        .map(|(m, r)| (m, r.trim()))
-        .unwrap_or((lower.as_str(), ""));
-    let ops: Vec<&str> = if ops_s.is_empty() {
-        Vec::new()
-    } else {
-        ops_s.split(',').map(str::trim).collect()
+    use crate::lir::{FlagSet, Reg8, Reg16, RegSet};
+    let (regs, flags) = match reg {
+        "a" => (RegSet::r8(Reg8::A), FlagSet::NONE),
+        "hl" => (RegSet::r16(Reg16::HL), FlagSet::NONE),
+        "de" => (RegSet::r16(Reg16::DE), FlagSet::NONE),
+        "bc" => (RegSet::r16(Reg16::BC), FlagSet::NONE),
+        "flags" => (RegSet::NONE, FlagSet::ALL),
+        _ => return false,
     };
+    super::liveness::str_is_dead_at(lines, start, regs, flags)
+}
 
-    if reg == "flags" {
-        let reads_f = matches!(
-            mn,
-            "adc" | "sbc" | "ccf" | "daa" | "rla" | "rra" | "rl" | "rr"
-        ) || (mn == "push" && ops.first() == Some(&"af"))
-            || (matches!(mn, "jr" | "jp" | "call" | "ret") && ops.len() >= 2)
-            || (mn == "ret" && ops.len() == 1);
-        if reads_f {
-            return (true, false);
+fn inst_reads_hl(code: &str) -> bool {
+    use crate::lir::{ControlFlow, LirItem, Reg16, RegSet};
+    match LirLine::from_cached_spelling(code.to_string(), false).item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || matches!(
+                    eff.flow,
+                    ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                )
+                || eff.reads.intersects(RegSet::r16(Reg16::HL))
         }
-        let writes_all_f = matches!(
-            mn,
-            "add" | "sub" | "and" | "or" | "xor" | "cp" | "rlc" | "rrc" | "sla" | "sra" | "srl"
-        ) && !(mn == "add" && ops.first() == Some(&"hl"));
-        let writes_all_f = writes_all_f || (mn == "pop" && ops.first() == Some(&"af"));
-        return (false, writes_all_f);
-    }
-
-    let op_mentions = |op: &str, target: &str| -> bool {
-        match target {
-            "a" => op == "a" || op == "af",
-            "hl" => op == "hl" || op == "h" || op == "l" || op == "(hl)",
-            "de" => op == "de" || op == "d" || op == "e" || op == "(de)",
-            "bc" => op == "bc" || op == "b" || op == "c" || op == "(bc)",
-            _ => true,
-        }
-    };
-
-    match mn {
-        "ld" if ops.len() == 2 => {
-            let dst = ops[0];
-            let src = ops[1];
-            let reads_src = op_mentions(src, reg);
-            let reads_dst_mem = dst.starts_with('(') && op_mentions(dst, reg);
-            if reads_src || reads_dst_mem {
-                return (true, false);
-            }
-            if dst == reg {
-                return (false, true);
-            }
-            (false, false)
-        }
-        "xor" if ops.len() == 1 && ops[0] == "a" => {
-            if reg == "a" {
-                (false, true)
-            } else {
-                (false, false)
-            }
-        }
-        "pop" if ops.len() == 1 => {
-            if ops[0] == reg || (reg == "a" && ops[0] == "af") {
-                (false, true)
-            } else {
-                (false, false)
-            }
-        }
-        "push" if ops.len() == 1 => (op_mentions(ops[0], reg), false),
-        "inc" | "dec" if ops.len() == 1 => (op_mentions(ops[0], reg), false),
-        "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cp" => {
-            let reads_a = reg == "a" && (ops.len() == 1 || ops.first() == Some(&"a"));
-            let reads_any = ops.iter().any(|o| op_mentions(o, reg));
-            (reads_a || reads_any, false)
-        }
-        "ex" => {
-            if ops.len() == 2 && ops[0] == "de" && ops[1] == "hl" {
-                (reg == "de" || reg == "hl", false)
-            } else {
-                (true, false)
-            }
-        }
-        "bit" | "set" | "res" | "rlc" | "rrc" | "rl" | "rr" | "sla" | "sra" | "srl" => {
-            (ops.iter().any(|o| op_mentions(o, reg)), false)
-        }
-        "scf" | "ccf" | "nop" => (false, false),
-        "cpl" | "neg" | "daa" | "rla" | "rra" | "rlca" | "rrca" => (reg == "a", false),
-        _ => (true, false),
+        _ => false,
     }
 }
 
 fn inst_touches_reg8(code: &str, r: &str) -> bool {
-    let pair = match r {
-        "b" | "c" => "bc",
-        "d" | "e" => "de",
-        "h" | "l" => "hl",
+    use crate::lir::{ControlFlow, LirItem, Reg8, RegSet};
+    let reg = match r {
+        "a" => Reg8::A,
+        "b" => Reg8::B,
+        "c" => Reg8::C,
+        "d" => Reg8::D,
+        "e" => Reg8::E,
+        "h" => Reg8::H,
+        "l" => Reg8::L,
         _ => return true,
     };
-    let lower = code.to_ascii_lowercase();
-    let (mn, ops_s) = lower
-        .split_once(char::is_whitespace)
-        .map(|(m, rest)| (m, rest.trim()))
-        .unwrap_or((lower.as_str(), ""));
-    if matches!(
-        mn,
-        "call" | "jp" | "jr" | "ret" | "djnz" | "ldir" | "lddr" | "exx" | "ex" | "rst"
-    ) {
-        if mn == "ex" && ops_s == "de, hl" {
-            return pair == "de" || pair == "hl";
+    match LirLine::from_cached_spelling(code.to_string(), false).item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || eff.flow != ControlFlow::Next
+                || (eff.reads | eff.writes).intersects(RegSet::r8(reg))
         }
-        return true;
+        _ => false,
     }
-    let ops: Vec<&str> = if ops_s.is_empty() {
-        Vec::new()
-    } else {
-        ops_s.split(',').map(str::trim).collect()
-    };
-    ops.iter()
-        .any(|&op| op == r || op == pair || op == format!("({pair})"))
 }
 
 fn inst_writes_hl(code: &str) -> bool {
-    let lower = code.to_ascii_lowercase();
-    let (mn, ops_s) = lower
-        .split_once(char::is_whitespace)
-        .map(|(m, rest)| (m, rest.trim()))
-        .unwrap_or((lower.as_str(), ""));
-    if matches!(
-        mn,
-        "call" | "jp" | "jr" | "ret" | "djnz" | "ldir" | "lddr" | "exx" | "rst"
-    ) {
-        return true;
-    }
-    let ops: Vec<&str> = if ops_s.is_empty() {
-        Vec::new()
-    } else {
-        ops_s.split(',').map(str::trim).collect()
-    };
-    match mn {
-        "ld" if ops.len() == 2 => matches!(ops[0], "hl" | "h" | "l"),
-        "inc" | "dec" | "pop" if ops.len() == 1 => matches!(ops[0], "hl" | "h" | "l"),
-        "add" | "adc" | "sbc" if ops.len() == 2 => ops[0] == "hl",
-        "ex" => ops.contains(&"hl"),
-        "set" | "res" | "rlc" | "rrc" | "rl" | "rr" | "sla" | "sra" | "srl" => {
-            ops.iter().any(|&o| matches!(o, "h" | "l"))
+    use crate::lir::{ControlFlow, LirItem, Reg16, RegSet};
+    match LirLine::from_cached_spelling(code.to_string(), false).item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || eff.flow != ControlFlow::Next
+                || eff.writes.intersects(RegSet::r16(Reg16::HL))
         }
         _ => false,
     }
@@ -1575,11 +1306,15 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
         }
 
         // 8b: `ld d, h; ld e, l` (or `ld e, l; ld d, h`) -> `ex de, hl` when `HL` is dead after.
+        // Leave `djnz`-tail `HL -> DE` copies to `pair_copy`/`loop_hl` (#823) so paired
+        // `DE -> HL ... HL -> DE` loop wraps stay symmetric.
         if let Some(i1) = next_code(lines, i + 1) {
             let c1 = strip_comment(&lines[i1]);
             let is_hl_to_de =
                 (code == "ld d, h" && c1 == "ld e, l") || (code == "ld e, l" && c1 == "ld d, h");
-            if is_hl_to_de && reg_dead_after(lines, &label_pos, i1 + 1, "hl") {
+            let before_djnz = next_code(lines, i1 + 1)
+                .is_some_and(|n| strip_comment(&lines[n]).starts_with("djnz "));
+            if is_hl_to_de && !before_djnz && reg_dead_after(lines, &label_pos, i1 + 1, "hl") {
                 lines[i] = "    ex de, hl".to_string();
                 mark_deleted(&mut lines[i1]);
                 changed = true;
@@ -1637,7 +1372,7 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
                     break;
                 }
                 if inst_writes_hl(ck)
-                    || inst_reads_kills_reg(ck, "hl").0
+                    || inst_reads_hl(ck)
                     || ck.contains(&mem)
                     || ck.starts_with("call ")
                     || ck.starts_with("jp ")

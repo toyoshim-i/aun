@@ -331,6 +331,89 @@ pub(super) fn find_pushed_dst_before_ldir(
     None
 }
 
+/// Scans backward from `ldir_idx` (crossing conditional fallthrough branches, stopping at labels
+/// or `A` writes) to find `ld a, (M)` / `ld (M), a` that supplied `A` to `ld c, a` before `ldir`.
+pub(super) fn find_a_u8_mem_before_ldir(
+    kinds: &[RuleKind],
+    start: usize,
+    ldir_idx: usize,
+) -> Option<SymExpr> {
+    let mut q = ldir_idx;
+    let mut saw_c_from_a = false;
+    let mut written_syms: Vec<SymExpr> = Vec::new();
+    while q > start {
+        q -= 1;
+        match &kinds[q] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) | RuleKind::Directive => return None,
+            RuleKind::Inst { inst, .. } => {
+                let eff = inst.effects();
+                if eff.unknown
+                    || !matches!(
+                        eff.flow,
+                        ControlFlow::Next
+                            | ControlFlow::Branch {
+                                conditional: true,
+                                ..
+                            }
+                    )
+                {
+                    return None;
+                }
+                if !saw_c_from_a {
+                    if matches!(
+                        inst,
+                        LirInst::Ld8 {
+                            dst: Reg8::C,
+                            src: Op8::Reg(Reg8::A)
+                        }
+                    ) {
+                        saw_c_from_a = true;
+                        continue;
+                    }
+                    if eff.writes.intersects(RegSet::r8(Reg8::C)) {
+                        return None;
+                    }
+                    continue;
+                }
+                match inst {
+                    LirInst::LdMem8 { dst: Reg8::A, addr }
+                    | LirInst::StMem8 { addr, src: Reg8::A } => {
+                        if !written_syms.contains(addr) {
+                            return Some(addr.clone());
+                        }
+                        return None;
+                    }
+                    LirInst::StMem8 { addr, .. } => written_syms.push(addr.clone()),
+                    LirInst::St16Mem { addr, .. } => {
+                        written_syms.push(addr.clone());
+                        if let SymExpr::SymOffset(s, off) = addr {
+                            written_syms.push(SymExpr::SymOffset(s.clone(), off + 1));
+                        }
+                    }
+                    LirInst::StHlInd8 { .. } | LirInst::LdInd8 { .. } | LirInst::StInd16A(_) => {
+                        return None;
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    inst,
+                    LirInst::Alu8 {
+                        op: crate::lir::AluOp8::Or | crate::lir::AluOp8::And,
+                        src: Op8::Reg(Reg8::A),
+                    }
+                ) {
+                    continue;
+                }
+                if eff.writes.intersects(RegSet::r8(Reg8::A)) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// #862/#869: Matches `DE = zext(m_w)` followed by 1-2 `ld hl, (m_src|m_dst) | pop hl;
 /// add hl, de; <sink>` updates after a 1D `ldir`, where `<sink>` is `ld (m_out), hl` or
 /// `ld b, h; ld c, l`.

@@ -10,8 +10,8 @@ use super::hal_cleanups_ext::{
 };
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_djnz::{
-    PostLdirSink, find_pushed_dst_before_ldir, is_de_and_flags_dead_after_ldir,
-    match_shared_post_ldir_sinks,
+    PostLdirSink, find_a_u8_mem_before_ldir, find_pushed_dst_before_ldir,
+    is_de_and_flags_dead_after_ldir, match_shared_post_ldir_sinks,
 };
 use super::{RuleKind, rule_view};
 use crate::lir::{
@@ -1410,6 +1410,12 @@ fn analyze_ldir_setup(
                 }
             }
         }
+    }
+
+    let need_u8 = len_spec.is_none() && c_from_a && b_val == Some(0) && !bc_done;
+    if need_u8 && let Some(addr) = find_a_u8_mem_before_ldir(kinds, start, ldir_pos) {
+        len_spec = Some(LdirLenSpec::U8Mem(addr));
+        a_holds_cnt = !a_written_since_c;
     }
 
     (src_mem, dst_mem, len_spec, a_holds_cnt, setup_first)

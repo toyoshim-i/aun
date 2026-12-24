@@ -1166,9 +1166,6 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
     if promote_late_dead_reg_u8_reads(&mut out, &mut insertions) {
         changed = true;
     }
-    if strip_unused_push_pop_ix(&mut out) {
-        changed = true;
-    }
     let mut appended_helpers: Vec<String> = Vec::new();
     if outline_countdown_to_zero_helpers(&mut out, &mut appended_helpers) {
         changed = true;
@@ -1232,72 +1229,6 @@ fn parse_sym_plus_off(expr: &str) -> Option<(String, u16)> {
         return Some((t.to_string(), 0));
     }
     None
-}
-
-/// #431.3: Removes unused `push ix` / `pop ix` pairs from functions that never touch `ix`/`ixh`/`ixl`
-/// and have no inline asm, stack-pointer arithmetic, or external calls.
-fn strip_unused_push_pop_ix(out: &mut [String]) -> bool {
-    let mut fn_bounds: Vec<(usize, usize)> = Vec::new();
-    let mut cur_start: Option<usize> = None;
-    let mut cur_name: Option<String> = None;
-    for (idx, line) in out.iter().enumerate() {
-        if is_top_level_fn_label(line) {
-            let lbl = line.trim().trim_end_matches(':');
-            let is_intra = cur_name
-                .as_deref()
-                .is_some_and(|fn_n| super::is_intra_fn_label(lbl, Some(fn_n)));
-            if !is_intra {
-                if let Some(s) = cur_start {
-                    fn_bounds.push((s, idx));
-                }
-                cur_start = Some(idx);
-                cur_name = Some(lbl.to_string());
-            }
-        }
-    }
-    if let Some(s) = cur_start {
-        fn_bounds.push((s, out.len()));
-    }
-    let mut any_changed = false;
-    for (fn_s, fn_e) in fn_bounds {
-        let Some(first_i) = next_real_idx(out, fn_s + 1) else {
-            continue;
-        };
-        if first_i >= fn_e || !is_trimmed_inst(&out[first_i], "push ix") {
-            continue;
-        }
-        let mut pop_idxs: Vec<usize> = Vec::new();
-        let mut ok = true;
-        for (idx, line) in out.iter().enumerate().take(fn_e).skip(first_i + 1) {
-            let low = line.to_ascii_lowercase();
-            let code = low.split(';').next().unwrap_or("").trim();
-            if code.is_empty() || code == DELETED_LINE.trim() || code.ends_with(':') {
-                continue;
-            }
-            if code == "pop ix" {
-                pop_idxs.push(idx);
-                continue;
-            }
-            if code.contains("ix")
-                || code.contains("sp")
-                || code.contains("__aun_asm_")
-                || code.starts_with("call ")
-                || code.starts_with("rst ")
-            {
-                ok = false;
-                break;
-            }
-        }
-        if !ok || pop_idxs.is_empty() {
-            continue;
-        }
-        out[first_i] = DELETED_LINE.to_string();
-        for pi in pop_idxs {
-            out[pi] = DELETED_LINE.to_string();
-        }
-        any_changed = true;
-    }
-    any_changed
 }
 
 /// #430: Outlines repeated 16-bit and 8-bit countdown-to-zero idioms
@@ -1602,114 +1533,36 @@ fn is_top_level_fn_label(line: &str) -> bool {
 }
 
 fn inst_touches_reg_e_or_d(t: &str, reg: char) -> bool {
-    let low = t.to_ascii_lowercase();
-    let code = low.split(';').next().unwrap_or("").trim();
-    if code.is_empty() || code.ends_with(':') {
-        return false;
-    }
-    let mut parts = code.splitn(2, char::is_whitespace);
-    let op = parts.next().unwrap_or("");
-    let args = parts.next().unwrap_or("").trim();
-    if matches!(
-        op,
-        "call" | "rst" | "exx" | "ldir" | "lddr" | "ldi" | "ldd" | "cpir" | "cpdr" | "djnz"
-    ) {
-        return true;
-    }
-    if op == "ex" && args.contains("de") {
-        return true;
-    }
-    if op == "ret" {
-        // Check `@live=` annotation if present.
-        if let Some(live_part) = low.split("@live=").nth(1) {
-            return live_part
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == "de" || tok.len() == 1 && tok.starts_with(reg));
+    use crate::lir::{ControlFlow, LirInst, LirItem, Reg8, RegSet};
+    let r = match reg {
+        'd' => Reg8::D,
+        'e' => Reg8::E,
+        _ => return true,
+    };
+    let parsed = LirLine::from_cached_spelling(t.to_string(), false);
+    match &parsed.item {
+        LirItem::Inst(LirInst::Ret(_)) => parsed
+            .annotations
+            .live
+            .as_ref()
+            .is_some_and(|regs| regs.contains(&r)),
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || matches!(inst, LirInst::Djnz(_))
+                || matches!(
+                    eff.flow,
+                    ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                )
+                || (eff.reads | eff.writes).intersects(RegSet::r8(r))
         }
-        return false;
+        _ => false,
     }
-    // Check all register tokens in `args`.
-    for tok in args.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if tok == "de" || (tok.len() == 1 && tok.starts_with(reg)) {
-            return true;
-        }
-    }
-    false
-}
-
-fn inst_overwrites_a_without_reading(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    let code = low.split(';').next().unwrap_or("").trim();
-    if code.is_empty() || code.ends_with(':') {
-        return false;
-    }
-    if code == "xor a" {
-        return true;
-    }
-    if let Some(("a", src)) = parse_ld_pair(line) {
-        return !src.eq_ignore_ascii_case("a");
-    }
-    false
 }
 
 fn reg_a_dead_at_idx(out: &[String], start: usize, fn_e: usize) -> bool {
-    let mut k = start;
-    while k < fn_e {
-        let low = out[k].to_ascii_lowercase();
-        let code = low.split(';').next().unwrap_or("").trim();
-        if code.is_empty() || code == DELETED_LINE.trim() || code.ends_with(':') {
-            k += 1;
-            continue;
-        }
-        if inst_overwrites_a_without_reading(&out[k]) {
-            return true;
-        }
-        let op = code.split_whitespace().next().unwrap_or("");
-        if op == "ret" {
-            if let Some(live_part) = low.split("@live=").nth(1) {
-                return !live_part
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|tok| tok == "a" || tok == "af");
-            }
-            return false;
-        }
-        // Any instruction that might read A or branch conservatively stops the scan.
-        let args = code.strip_prefix(op).unwrap_or("").trim();
-        let reads_a = matches!(
-            op,
-            "and"
-                | "or"
-                | "xor"
-                | "cp"
-                | "add"
-                | "adc"
-                | "sub"
-                | "sbc"
-                | "inc"
-                | "dec"
-                | "rla"
-                | "rra"
-                | "rlca"
-                | "rrca"
-                | "cpl"
-                | "neg"
-                | "daa"
-                | "call"
-                | "jp"
-                | "jr"
-                | "djnz"
-                | "rst"
-                | "out"
-                | "push"
-        ) || args
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok == "a" || tok == "af");
-        if reads_a {
-            return false;
-        }
-        k += 1;
-    }
-    false
+    use crate::lir::{FlagSet, Reg8, RegSet};
+    super::liveness::str_is_dead_at(&out[..fn_e], start, RegSet::r8(Reg8::A), FlagSet::NONE)
 }
 
 fn promote_late_dead_reg_u8_reads(
