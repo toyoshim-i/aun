@@ -2230,3 +2230,208 @@ fn issue245_adce_eliminates_dead_loop_local_cycle() {
         "live loop counter `i` (slot 0) must be preserved"
     );
 }
+
+#[test]
+fn issue922_sroa_local_slices_splits_conditional_slice_into_ref_and_const_len() {
+    let u8_ty = IrType::Int(IntType::U8);
+    let u16_ty = IrType::Int(IntType::U16);
+    let ref_u8 = IrType::Ref {
+        inner: Box::new(u8_ty.clone()),
+        mutable: false,
+    };
+    let slice_u8 = IrType::Slice {
+        elem: Box::new(u8_ty.clone()),
+        mutable: false,
+    };
+    let mut func = IrFunction {
+        id: 0,
+        name: "pick".into(),
+        param_count: 3,
+        is_pub: true,
+        inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
+        unroll_hints: Default::default(),
+        locals: vec![
+            LocalSlot {
+                id: 0,
+                name: "cond".into(),
+                ty: IrType::Bool,
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "p0".into(),
+                ty: ref_u8.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 2,
+                name: "p1".into(),
+                ty: ref_u8.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 3,
+                name: "s".into(),
+                ty: slice_u8.clone(),
+                mutable: true,
+            },
+        ],
+        ret_ty: u16_ty.clone(),
+        is_test: false,
+        expected_panic: None,
+        is_reentrant: false,
+        interrupt_source: None,
+        isr_using: None,
+        requires_banks: vec![],
+        requires_di: false,
+        overlay_state: None,
+        owner_state: None,
+        mock_target: None,
+        export_name: None,
+        cycle_budget: None,
+        loop_bounds: std::collections::HashMap::new(),
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: IrType::Bool,
+                }],
+                term: Terminator::Branch {
+                    cond: 0,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: ref_u8.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u16_ty.clone(),
+                        val: 16,
+                    },
+                    IrInst::MakeSlice {
+                        dst: 3,
+                        ptr: 1,
+                        len: 2,
+                        ty: slice_u8.clone(),
+                    },
+                    IrInst::StoreLocal {
+                        slot: 3,
+                        val: 3,
+                        ty: slice_u8.clone(),
+                    },
+                ],
+                term: Terminator::Goto(3),
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 4,
+                        slot: 2,
+                        ty: ref_u8.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: u16_ty.clone(),
+                        val: 16,
+                    },
+                    IrInst::MakeSlice {
+                        dst: 6,
+                        ptr: 4,
+                        len: 5,
+                        ty: slice_u8.clone(),
+                    },
+                    IrInst::StoreLocal {
+                        slot: 3,
+                        val: 6,
+                        ty: slice_u8.clone(),
+                    },
+                ],
+                term: Terminator::Goto(3),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 7,
+                        slot: 3,
+                        ty: slice_u8.clone(),
+                    },
+                    IrInst::SlicePtr {
+                        dst: 8,
+                        slice: 7,
+                        ty: ref_u8.clone(),
+                    },
+                    IrInst::SliceLen { dst: 9, slice: 7 },
+                    IrInst::LoadPtr {
+                        dst: 10,
+                        addr: 8,
+                        ty: u8_ty.clone(),
+                        volatile: false,
+                    },
+                    IrInst::Cast {
+                        dst: 11,
+                        from_ty: u8_ty.clone(),
+                        to_ty: u16_ty.clone(),
+                        val: 10,
+                    },
+                    IrInst::BinOp {
+                        dst: 12,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u16_ty.clone(),
+                        lhs: 11,
+                        rhs: 9,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(12)),
+            },
+        ],
+        next_val: 13,
+    };
+
+    assert!(sroa::sroa_local_slices(&mut func));
+    run_cleanup_loop(&mut func, &OptConfig::mcs51());
+    let has_slice_inst = func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::MakeSlice { .. } | IrInst::SlicePtr { .. } | IrInst::SliceLen { .. }
+            )
+        })
+    });
+    assert!(
+        !has_slice_inst,
+        "MakeSlice/SlicePtr/SliceLen should be eliminated after slice SROA + cleanup"
+    );
+    let has_const_16 = func.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::ConstInt { val: 16, .. }))
+    });
+    assert!(
+        has_const_16,
+        "uniform constant slice length 16 should be folded into ConstInt"
+    );
+    // Only one new scalar slot (`s__ptr`) should be created (no `s__len` slot).
+    assert!(
+        func.locals.iter().any(|l| l.name == "s__ptr"),
+        "expected s__ptr local slot"
+    );
+    assert!(
+        !func.locals.iter().any(|l| l.name == "s__len"),
+        "expected no s__len slot for uniform constant length"
+    );
+}

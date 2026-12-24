@@ -603,3 +603,132 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue922_conditional_local_slice_binding_no_xdata_spill() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Code  @ 0x0000..0xEFFF;
+            space Data  @ 0x00..0x7F;
+            space IData @ 0x80..0xFF;
+            space XData @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        struct SmpSession {
+            mrand: [u8; 16],
+            srand: [u8; 16],
+            pres: [u8; 7],
+            preq: [u8; 7],
+            rat: u8,
+            iat: u8,
+        }
+
+        #[space(XData)]
+        static mut SESS: SmpSession @ 0x0200;
+        #[space(XData)]
+        static mut SMP_TMP_BLK: [u8; 16] @ 0x0100;
+        #[space(XData)]
+        static mut SMP_OUT_2: [u8; 16] @ 0x0110;
+
+        #[inline(never)]
+        #[export_name = "smp_c1"]
+        pub fn smp_c1(s: &SmpSession, use_mrand: bool) {
+            let r_msb: &[u8] = if use_mrand { &s.mrand } else { &s.srand };
+            for i in 0u16..7u16 {
+                SMP_TMP_BLK[i] = s.pres[i] ^ r_msb[i];
+                SMP_TMP_BLK[7u16 +% i] = s.preq[i] ^ r_msb[7u16 +% i];
+            }
+            SMP_TMP_BLK[14] = s.rat ^ r_msb[14];
+            SMP_TMP_BLK[15] = s.iat ^ r_msb[15];
+        }
+
+        pub fn main() {
+            // Force `demote_non_scalars = true` in Uchiguri layout via a large local array
+            // (matching real `ble_example` IRAM pressure from #922).
+            let mut pad: [u8; 240] = [0u8; 240];
+            pad[0] = 1u8;
+            for i in 0u16..16u16 {
+                SESS.mrand[i] = (0x10u8 +% (i as u8));
+                SESS.srand[i] = (0x80u8 +% (i as u8));
+            }
+            for i in 0u16..7u16 {
+                SESS.pres[i] = (0x01u8 +% (i as u8));
+                SESS.preq[i] = (0x20u8 +% (i as u8));
+            }
+            SESS.rat = 0x55u8;
+            SESS.iat = 0xAAu8;
+
+            smp_c1(&SESS, true);
+            for i in 0u16..16u16 {
+                SMP_OUT_2[i] = SMP_TMP_BLK[i];
+            }
+            smp_c1(&SESS, false);
+            // Keep `pad` live past calls.
+            SMP_TMP_BLK[0] = SMP_TMP_BLK[0] ^ (pad[0] & 0u8);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 200_000, release);
+        // Verify mrand run (SMP_OUT_2 @ 0x0110) and srand run (SMP_TMP_BLK @ 0x0100).
+        for i in 0..7usize {
+            let pres = 0x01u8.wrapping_add(i as u8);
+            let preq = 0x20u8.wrapping_add(i as u8);
+            assert_eq!(
+                sim.memory.xram[0x0110 + i],
+                pres ^ (0x10u8 + i as u8),
+                "mrand low mismatch at {i} (release={release})"
+            );
+            assert_eq!(
+                sim.memory.xram[0x0110 + 7 + i],
+                preq ^ (0x10u8 + 7 + i as u8),
+                "mrand high mismatch at {i} (release={release})"
+            );
+            assert_eq!(
+                sim.memory.xram[0x0100 + i],
+                pres ^ (0x80u8 + i as u8),
+                "srand low mismatch at {i} (release={release})"
+            );
+            assert_eq!(
+                sim.memory.xram[0x0100 + 7 + i],
+                preq ^ (0x80u8 + 7 + i as u8),
+                "srand high mismatch at {i} (release={release})"
+            );
+        }
+        assert_eq!(sim.memory.xram[0x0110 + 14], 0x55 ^ (0x10 + 14));
+        assert_eq!(sim.memory.xram[0x0110 + 15], 0xAA ^ (0x10 + 15));
+        assert_eq!(sim.memory.xram[0x0100 + 14], 0x55 ^ (0x80 + 14));
+        assert_eq!(sim.memory.xram[0x0100 + 15], 0xAA ^ (0x80 + 15));
+
+        if release {
+            // Extract `smp_c1` assembly block and verify compact codegen without XData spills.
+            let smp_start = out
+                .asm_listing
+                .find("\nsmp_c1:\n")
+                .expect("smp_c1 label in listing");
+            let smp_rest = &out.asm_listing[smp_start + 1..];
+            let smp_end = smp_rest.find("\nmain:\n").unwrap_or(smp_rest.len());
+            let smp_asm = &smp_rest[..smp_end];
+            // Only the 4 writes to SMP_TMP_BLK and 8 reads from SESS/r_msb should use `movx`
+            // (zero XData spills or reloads of `r_msb`).
+            let movx_stores = smp_asm.matches("movx @dptr, a").count();
+            let movx_loads = smp_asm.matches("movx a, @dptr").count();
+            assert!(
+                movx_stores <= 4,
+                "expected <= 4 movx stores in smp_c1 (only SMP_TMP_BLK writes, no XData slice spill), got {movx_stores}:\n{smp_asm}"
+            );
+            assert!(
+                movx_loads <= 8,
+                "expected <= 8 movx loads in smp_c1 (only SESS/r_msb data reads, no XData slice reload), got {movx_loads}:\n{smp_asm}"
+            );
+            let smp_addr = out.symbols["smp_c1"];
+            let main_addr = out.symbols["main"];
+            let smp_size = main_addr.saturating_sub(smp_addr);
+            assert!(
+                smp_size <= 350,
+                "expected compact smp_c1 (<= 350 B), got {smp_size} B:\n{smp_asm}"
+            );
+        }
+    }
+}
