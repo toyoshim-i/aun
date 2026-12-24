@@ -103,19 +103,6 @@ fn prev_inst_in_block(
     None
 }
 
-fn parse_lines_checked(texts: &[String]) -> Option<Vec<LirLine>> {
-    let parsed = LirLine::parse_legacy_lines(texts);
-    if parsed.len() == texts.len()
-        && parsed
-            .iter()
-            .all(|l| !matches!(l.item, LirItem::Inst(LirInst::Raw(_))))
-    {
-        Some(parsed)
-    } else {
-        None
-    }
-}
-
 /// Checks whether `operand` (an 8-bit load source) is safe to redirect from `B`/`C` into `H`/`L`
 /// without clobbering or reading `H`/`L` or memory through `(hl)`.
 fn is_non_hl_byte_src(op: &str) -> bool {
@@ -195,19 +182,17 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                 // followed by a non-clobbering test (e.g. `bit 7, h; jr nz, neg`) and
                 // `ld h, b; ld l, c`. Redirecting `ld c, <src_lo>` -> `ld l, <src_lo>` and
                 // dropping `ld b, h` + `ld h, b; ld l, c` keeps the value directly in `HL`.
-                let split_c_via_h: Option<(usize, String)> = if !from_hl
+                let split_c_via_h: Option<(usize, crate::lir::Op8)> = if !from_hl
                     && !from_de
                     && let Some(i2) = next_inst_in_block(lines, &kinds, end, i1 + 1)
-                    && let RuleKind::Inst {
-                        mnemonic: m0,
-                        ops: o0,
-                        ..
-                    } = &kinds[idx]
-                    && m0 == "ld"
-                    && o0.len() == 2
-                    && o0[0].as_str() == "c"
-                    && is_non_hl_byte_src(&o0[1])
-                    && !matches!(o0[1].as_str(), "ixh" | "ixl" | "iyh" | "iyl")
+                    && let LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::C,
+                        src: src_lo,
+                    }) = lines[idx].item
+                    && !matches!(
+                        src_lo,
+                        crate::lir::Op8::Reg(Reg8::H | Reg8::L) | crate::lir::Op8::HlInd
+                    )
                     && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: o1,
@@ -227,7 +212,7 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && o2[0].as_str() == "b"
                     && o2[1].as_str() == "h"
                 {
-                    Some((i2, o0[1].to_string()))
+                    Some((i2, src_lo))
                 } else {
                     None
                 };
@@ -339,12 +324,18 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 RegSet::r16(Reg16::BC),
                                 FlagSet::NONE,
                             );
-                        if let Some((i2, ref src_lo)) = split_c_via_h {
-                            if bc_dead_after
-                                && let Some(parsed) =
-                                    parse_lines_checked(&[format!("    ld l, {src_lo}")])
-                            {
-                                replace_spans.insert(idx, (idx + 1, parsed));
+                        if let Some((i2, src_lo)) = split_c_via_h {
+                            if bc_dead_after {
+                                replace_spans.insert(
+                                    idx,
+                                    (
+                                        idx + 1,
+                                        vec![LirLine::from(LirInst::Ld8 {
+                                            dst: Reg8::L,
+                                            src: src_lo,
+                                        })],
+                                    ),
+                                );
                                 replace_spans.insert(i2, (i2 + 1, Vec::new()));
                                 replace_spans.insert(r0, (r1 + 1, Vec::new()));
                                 changed = true;
@@ -360,15 +351,21 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
                             idx = r1 + 1;
                             continue;
                         } else if from_de && bc_dead_after {
-                            let repl_texts =
-                                vec!["    ld h, d".to_string(), "    ld l, e".to_string()];
-                            if let Some(parsed) = parse_lines_checked(&repl_texts) {
-                                replace_spans.insert(idx, (i1 + 1, Vec::new()));
-                                replace_spans.insert(r0, (r1 + 1, parsed));
-                                changed = true;
-                                idx = r1 + 1;
-                                continue;
-                            }
+                            let parsed = vec![
+                                LirLine::from(LirInst::Ld8 {
+                                    dst: Reg8::H,
+                                    src: crate::lir::Op8::Reg(Reg8::D),
+                                }),
+                                LirLine::from(LirInst::Ld8 {
+                                    dst: Reg8::L,
+                                    src: crate::lir::Op8::Reg(Reg8::E),
+                                }),
+                            ];
+                            replace_spans.insert(idx, (i1 + 1, Vec::new()));
+                            replace_spans.insert(r0, (r1 + 1, parsed));
+                            changed = true;
+                            idx = r1 + 1;
+                            continue;
                         }
                     }
                 }
@@ -397,7 +394,7 @@ fn fold_intra_block_bc_hl_roundtrips(lines: &[LirLine]) -> (LineBuffer, bool) {
 enum PredBcRewrite {
     Noop,
     Delete(usize, usize),
-    Replace(usize, usize, Vec<String>),
+    Replace(usize, usize, Vec<LirLine>),
 }
 
 fn is_ex_de_hl(kind: &RuleKind) -> bool {
@@ -409,22 +406,6 @@ fn is_ex_de_hl(kind: &RuleKind) -> bool {
                 && ((ops[0].eq_ignore_ascii_case("de") && ops[1].eq_ignore_ascii_case("hl"))
                     || (ops[0].eq_ignore_ascii_case("hl") && ops[1].eq_ignore_ascii_case("de")))
     )
-}
-
-fn is_direct_mem_operand(op: &str) -> bool {
-    let t = op.trim();
-    if !(t.starts_with('(') && t.ends_with(')')) {
-        return false;
-    }
-    let inner = t[1..t.len() - 1].trim().to_ascii_lowercase();
-    !inner.is_empty()
-        && !matches!(inner.as_str(), "hl" | "de" | "bc" | "sp" | "ix" | "iy")
-        && !inner.starts_with("ix")
-        && !inner.starts_with("iy")
-        && !inner.contains("hl")
-        && !inner.contains("de")
-        && !inner.contains("bc")
-        && !inner.contains("sp")
 }
 
 /// Scans backward from `edge_pos` in `[p_start, edge_pos)` to plan how a predecessor block can
@@ -478,81 +459,96 @@ fn plan_pair_pred_to_hl(
             if pair == Reg16::DE && is_ex_de_hl(&kinds[last1]) {
                 return Some(PredBcRewrite::Delete(last1, last1 + 1));
             }
-            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[last1] {
-                if mnemonic == "ld" && ops.len() == 2 && ops[0].eq_ignore_ascii_case(pair_name) {
-                    let src = ops[1].trim();
-                    if !src.to_ascii_lowercase().contains("hl") {
-                        return Some(PredBcRewrite::Replace(
-                            last1,
-                            last1 + 1,
-                            vec![format!("    ld hl, {src}")],
-                        ));
-                    }
-                } else if mnemonic == "pop"
-                    && ops.len() == 1
-                    && ops[0].eq_ignore_ascii_case(pair_name)
-                {
+            match inst1 {
+                LirInst::Ld16Imm { dst, val } if *dst == pair => {
                     return Some(PredBcRewrite::Replace(
                         last1,
                         last1 + 1,
-                        vec!["    pop hl".to_string()],
+                        vec![LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::HL,
+                            val: val.clone(),
+                        })],
                     ));
                 }
+                LirInst::Ld16Mem { dst, addr } if *dst == pair => {
+                    return Some(PredBcRewrite::Replace(
+                        last1,
+                        last1 + 1,
+                        vec![LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr: addr.clone(),
+                        })],
+                    ));
+                }
+                LirInst::Pop(dst) if *dst == pair => {
+                    return Some(PredBcRewrite::Replace(
+                        last1,
+                        last1 + 1,
+                        vec![LirLine::from(LirInst::Pop(Reg16::HL))],
+                    ));
+                }
+                _ => {}
             }
+            let _ = pair_name;
             if let Some(last0) = prev_inst_in_block(lines, kinds, p_start, last1)
                 && !claimed.contains(&last0)
             {
+                let (other_hi_r, other_lo_r) = if pair == Reg16::BC {
+                    (Reg8::D, Reg8::E)
+                } else {
+                    (Reg8::B, Reg8::C)
+                };
                 if is_pair_copy(&kinds[last0], &kinds[last1], hi, lo, other_hi, other_lo) {
                     return Some(PredBcRewrite::Replace(
                         last0,
                         last1 + 1,
                         vec![
-                            format!("    ld h, {other_hi}"),
-                            format!("    ld l, {other_lo}"),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::H,
+                                src: crate::lir::Op8::Reg(other_hi_r),
+                            }),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::L,
+                                src: crate::lir::Op8::Reg(other_lo_r),
+                            }),
                         ],
                     ));
                 }
+                let (hi_r, lo_r) = if pair == Reg16::BC {
+                    (Reg8::B, Reg8::C)
+                } else {
+                    (Reg8::D, Reg8::E)
+                };
                 if let (
-                    RuleKind::Inst {
-                        mnemonic: m0,
-                        ops: o0,
-                        ..
-                    },
-                    RuleKind::Inst {
-                        mnemonic: m1,
-                        ops: o1,
-                        ..
-                    },
-                ) = (&kinds[last0], &kinds[last1])
-                    && m0 == "ld"
-                    && m1 == "ld"
-                    && o0.len() == 2
-                    && o1.len() == 2
-                    && ((o0[0].eq_ignore_ascii_case(hi) && o1[0].eq_ignore_ascii_case(lo))
-                        || (o0[0].eq_ignore_ascii_case(lo) && o1[0].eq_ignore_ascii_case(hi)))
-                    && is_non_hl_byte_src(&o0[1])
-                    && is_non_hl_byte_src(&o1[1])
-                    && !o0[1].eq_ignore_ascii_case(hi)
-                    && !o0[1].eq_ignore_ascii_case(lo)
-                    && !o1[1].eq_ignore_ascii_case(hi)
-                    && !o1[1].eq_ignore_ascii_case(lo)
+                    LirItem::Inst(LirInst::Ld8 { dst: d0_r, src: s0 }),
+                    LirItem::Inst(LirInst::Ld8 { dst: d1_r, src: s1 }),
+                ) = (lines[last0].item.clone(), lines[last1].item.clone())
+                    && ((d0_r == hi_r && d1_r == lo_r) || (d0_r == lo_r && d1_r == hi_r))
+                    && !matches!(
+                        s0,
+                        crate::lir::Op8::Reg(r) if r == Reg8::H || r == Reg8::L || r == hi_r || r == lo_r
+                    )
+                    && !matches!(s0, crate::lir::Op8::HlInd)
+                    && !matches!(
+                        s1,
+                        crate::lir::Op8::Reg(r) if r == Reg8::H || r == Reg8::L || r == hi_r || r == lo_r
+                    )
+                    && !matches!(s1, crate::lir::Op8::HlInd)
                 {
-                    let d0 = if o0[0].eq_ignore_ascii_case(hi) {
-                        "h"
-                    } else {
-                        "l"
-                    };
-                    let d1 = if o1[0].eq_ignore_ascii_case(hi) {
-                        "h"
-                    } else {
-                        "l"
-                    };
+                    let new_d0 = if d0_r == hi_r { Reg8::H } else { Reg8::L };
+                    let new_d1 = if d1_r == hi_r { Reg8::H } else { Reg8::L };
                     return Some(PredBcRewrite::Replace(
                         last0,
                         last1 + 1,
                         vec![
-                            format!("    ld {d0}, {}", o0[1].trim()),
-                            format!("    ld {d1}, {}", o1[1].trim()),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: new_d0,
+                                src: s0,
+                            }),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: new_d1,
+                                src: s1,
+                            }),
                         ],
                     ));
                 }
@@ -776,7 +772,7 @@ fn coalesce_cfg_join_pair_to_hl(lines: &[LirLine], pair: Reg16) -> (LineBuffer, 
                             }
                         }
                     }
-                    PredBcRewrite::Replace(a, b, texts) => {
+                    PredBcRewrite::Replace(a, b, repl_lines) => {
                         for k in *a..*b {
                             if !pending_claim.insert(k) {
                                 overlap = true;
@@ -784,11 +780,7 @@ fn coalesce_cfg_join_pair_to_hl(lines: &[LirLine], pair: Reg16) -> (LineBuffer, 
                             }
                         }
                         if !overlap {
-                            if let Some(parsed) = parse_lines_checked(texts) {
-                                parsed_reps.push((*a, *b, parsed));
-                            } else {
-                                overlap = true;
-                            }
+                            parsed_reps.push((*a, *b, repl_lines.clone()));
                         }
                     }
                 }
@@ -879,27 +871,27 @@ fn fold_native_ld_mem_de(lines: &[LirLine]) -> (LineBuffer, bool) {
                 && let Some(i_ex) = next_inst_in_block(lines, &kinds, end, idx + 1)
                 && is_ex_de_hl(&kinds[i_ex])
             {
-                let mut stores: Vec<String> = Vec::new();
+                let mut stores: Vec<crate::lir::SymExpr> = Vec::new();
                 let mut cur = i_ex + 1;
                 let mut trailing_ld_de: Option<usize> = None;
                 let mut pop_idx: Option<usize> = None;
                 while let Some(ni) = next_inst_in_block(lines, &kinds, end, cur) {
+                    if trailing_ld_de.is_none()
+                        && let LirItem::Inst(LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL,
+                        }) = &lines[ni].item
+                    {
+                        stores.push(addr.clone());
+                        cur = ni + 1;
+                        continue;
+                    }
                     if let RuleKind::Inst {
                         mnemonic: m,
                         ops: o,
                         ..
                     } = &kinds[ni]
                     {
-                        if trailing_ld_de.is_none()
-                            && m == "ld"
-                            && o.len() == 2
-                            && o[1].eq_ignore_ascii_case("hl")
-                            && is_direct_mem_operand(&o[0])
-                        {
-                            stores.push(o[0].trim().to_string());
-                            cur = ni + 1;
-                            continue;
-                        }
                         if trailing_ld_de.is_none()
                             && !stores.is_empty()
                             && m == "ld"
@@ -936,38 +928,38 @@ fn fold_native_ld_mem_de(lines: &[LirLine]) -> (LineBuffer, bool) {
                             FlagSet::NONE,
                         );
                     if de_ok {
-                        let repl_texts: Vec<String> =
-                            stores.iter().map(|m| format!("    ld {m}, de")).collect();
-                        if let Some(mut parsed) = parse_lines_checked(&repl_texts) {
-                            if let Some(ti) = trailing_ld_de {
-                                parsed.push(lines[ti].clone());
-                            }
-                            replace_spans.insert(idx, (p_i + 1, parsed));
-                            changed = true;
-                            idx = p_i + 1;
-                            continue;
+                        let mut parsed: Vec<LirLine> = stores
+                            .into_iter()
+                            .map(|addr| {
+                                LirLine::from(LirInst::St16Mem {
+                                    addr,
+                                    src: Reg16::DE,
+                                })
+                            })
+                            .collect();
+                        if let Some(ti) = trailing_ld_de {
+                            parsed.push(lines[ti].clone());
                         }
+                        replace_spans.insert(idx, (p_i + 1, parsed));
+                        changed = true;
+                        idx = p_i + 1;
+                        continue;
                     }
                 }
             }
 
             // Pattern B/C: `ex de, hl; (ld (M), hl){1..=2}; (ex de, hl | ld h, d; ld l, e)`
             if is_ex_de_hl(&kinds[idx]) {
-                let mut stores: Vec<String> = Vec::new();
+                let mut stores: Vec<crate::lir::SymExpr> = Vec::new();
                 let mut cur = idx + 1;
                 let mut end_after: Option<(usize, bool)> = None;
                 while let Some(ni) = next_inst_in_block(lines, &kinds, end, cur) {
-                    if let RuleKind::Inst {
-                        mnemonic: m,
-                        ops: o,
-                        ..
-                    } = &kinds[ni]
-                        && m == "ld"
-                        && o.len() == 2
-                        && o[1].eq_ignore_ascii_case("hl")
-                        && is_direct_mem_operand(&o[0])
+                    if let LirItem::Inst(LirInst::St16Mem {
+                        addr,
+                        src: Reg16::HL,
+                    }) = &lines[ni].item
                     {
-                        stores.push(o[0].trim().to_string());
+                        stores.push(addr.clone());
                         cur = ni + 1;
                         continue;
                     }
@@ -999,14 +991,19 @@ fn fold_native_ld_mem_de(lines: &[LirLine]) -> (LineBuffer, bool) {
                             FlagSet::NONE,
                         );
                     if de_ok {
-                        let repl_texts: Vec<String> =
-                            stores.iter().map(|m| format!("    ld {m}, de")).collect();
-                        if let Some(parsed) = parse_lines_checked(&repl_texts) {
-                            replace_spans.insert(idx, (after_i, parsed));
-                            changed = true;
-                            idx = after_i;
-                            continue;
-                        }
+                        let parsed: Vec<LirLine> = stores
+                            .into_iter()
+                            .map(|addr| {
+                                LirLine::from(LirInst::St16Mem {
+                                    addr,
+                                    src: Reg16::DE,
+                                })
+                            })
+                            .collect();
+                        replace_spans.insert(idx, (after_i, parsed));
+                        changed = true;
+                        idx = after_i;
+                        continue;
                     }
                 }
             }
@@ -1083,9 +1080,8 @@ fn shrink_dead_source_de_hl_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
                         src_reg,
                         FlagSet::NONE,
                     )
-                    && let Some(parsed) = parse_lines_checked(&["    ex de, hl".to_string()])
                 {
-                    replace_spans.insert(idx, (i1 + 1, parsed));
+                    replace_spans.insert(idx, (i1 + 1, vec![LirLine::from(LirInst::ExDeHl)]));
                     changed = true;
                     idx = i1 + 1;
                     continue;
@@ -1224,14 +1220,17 @@ fn fold_srl_bit0_extract(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     FlagSet::ALL,
                                 )
                             {
-                                let repl_texts =
-                                    vec!["    ld a, 0x00".to_string(), "    rla".to_string()];
-                                if let Some(parsed) = parse_lines_checked(&repl_texts) {
-                                    replace_spans.insert(k0, (k1 + 1, parsed));
-                                    changed = true;
-                                    matched_end = Some(k1 + 1);
-                                    break;
-                                }
+                                let parsed = vec![
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: crate::lir::Op8::Imm(0),
+                                    }),
+                                    LirLine::from(LirInst::Rla),
+                                ];
+                                replace_spans.insert(k0, (k1 + 1, parsed));
+                                changed = true;
+                                matched_end = Some(k1 + 1);
+                                break;
                             }
                             let LirItem::Inst(ref inst) = lines[k0].item else {
                                 break;
@@ -1393,29 +1392,35 @@ fn fold_page_aligned_ldir_pos_spill(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && lines[i_ret].annotations.live.as_ref().is_none_or(|regs| {
                             !regs.iter().any(|&r| matches!(r, Reg8::H | Reg8::L))
                         })
+                        && let Some(hi_val) = od[1].immediate().and_then(|v| u8::try_from(v).ok())
                     {
-                        let hi_str = od[1].trim().to_string();
-                        let repl_texts = vec![
-                            "    ld l, a".to_string(),
-                            "    ld a, c".to_string(),
-                            "    or a".to_string(),
+                        let parsed = vec![
+                            LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::L,
+                                src: crate::lir::Op8::Reg(Reg8::A),
+                            }),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: crate::lir::Op8::Reg(Reg8::C),
+                            }),
+                            LirLine::from(LirInst::Alu8 {
+                                op: crate::lir::AluOp8::Or,
+                                src: crate::lir::Op8::Reg(Reg8::A),
+                            }),
+                            lines[seq[2]].clone(),
+                            LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::H,
+                                src: crate::lir::Op8::Imm(hi_val),
+                            }),
+                            LirLine::from(LirInst::ExDeHl),
+                            lines[i_b0].clone(),
+                            lines[i_ldir].clone(),
+                            lines[i_ret].clone(),
                         ];
-                        let mid_texts =
-                            vec![format!("    ld h, {hi_str}"), "    ex de, hl".to_string()];
-                        if let (Some(mut parsed), Some(mid_parsed)) = (
-                            parse_lines_checked(&repl_texts),
-                            parse_lines_checked(&mid_texts),
-                        ) {
-                            parsed.push(lines[seq[2]].clone());
-                            parsed.extend(mid_parsed);
-                            parsed.push(lines[i_b0].clone());
-                            parsed.push(lines[i_ldir].clone());
-                            parsed.push(lines[i_ret].clone());
-                            replace_spans.insert(idx, (i_ret + 1, parsed));
-                            changed = true;
-                            idx = i_ret + 1;
-                            continue;
-                        }
+                        replace_spans.insert(idx, (i_ret + 1, parsed));
+                        changed = true;
+                        idx = i_ret + 1;
+                        continue;
                     }
                 }
             }
@@ -1714,14 +1719,18 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     .iter()
                     .enumerate()
                     .find(|(_, slot)| slot.as_ref() == Some(&addr))
+                    && let Some(src_r) = Reg8::parse(GP8_NAMES[ri])
                 {
-                    let repl_text = format!("    ld a, {}", GP8_NAMES[ri]);
-                    if let Some(parsed) = parse_lines_checked(&[repl_text]) {
-                        replace_lines.insert(idx, parsed.into_iter().next().unwrap());
-                        changed = true;
-                        state.a_mem = Some(addr);
-                        continue;
-                    }
+                    replace_lines.insert(
+                        idx,
+                        LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: crate::lir::Op8::Reg(src_r),
+                        }),
+                    );
+                    changed = true;
+                    state.a_mem = Some(addr);
+                    continue;
                 }
                 state.a_mem = Some(addr);
                 continue;

@@ -743,6 +743,39 @@ pub(super) fn build_label_pos(
     label_pos
 }
 
+/// Straight-line (intra-basic-block) flag deadness check using typed `LirInst::effects()`.
+/// Returns `true` if all CPU flags are overwritten before any read within the current basic block.
+pub(super) fn flags_dead_in_block(kinds: &[RuleKind], start: usize) -> bool {
+    let mut k = start;
+    while k < kinds.len() {
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            RuleKind::Inst { inst, .. } => {
+                let eff = inst.effects();
+                if eff.unknown {
+                    return false;
+                }
+                if eff.flags_read != FlagSet::NONE {
+                    return false;
+                }
+                if eff.flags_written == FlagSet::ALL && !matches!(inst, LirInst::Pop(Reg16::AF)) {
+                    return true;
+                }
+                if eff.flow != ControlFlow::Next {
+                    return false;
+                }
+                if eff.flags_written == FlagSet::NONE {
+                    k += 1;
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
 /// Typed liveness query over a mutable `Option<LirLine>` buffer (`None` = deleted slot).
 /// Automatically slices to the enclosing function span around `start`.
 pub(super) fn opt_lines_is_dead_at(

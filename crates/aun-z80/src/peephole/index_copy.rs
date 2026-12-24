@@ -1,7 +1,7 @@
 use super::{
     LineBuffer, LirLine, LirRegion, RuleKind, is_intra_fn_label, next_non_comment, rule_view,
 };
-use crate::lir::{ControlFlow, FlagSet, IndexReg, LirInst, LirItem, Reg8, Reg16, RegSet};
+use crate::lir::{ControlFlow, FlagSet, IndexReg, LirInst, LirItem, Op8, Reg8, Reg16, RegSet};
 use std::collections::{HashMap, HashSet};
 
 /// Eliminates redundant `push iy; pop ix` (or `push ix; pop iy`) register copies when
@@ -158,7 +158,7 @@ pub(super) fn eliminate_redundant_index_reg_copies(lines: &[LirLine]) -> (LineBu
                 None
             };
 
-            let Some((j, src_reg, dst_reg, src_name, dst_name, src_set, dst_set)) = copy_pair
+            let Some((j, src_reg, dst_reg, _src_name, dst_name, src_set, dst_set)) = copy_pair
             else {
                 i += 1;
                 continue;
@@ -297,29 +297,66 @@ pub(super) fn eliminate_redundant_index_reg_copies(lines: &[LirLine]) -> (LineBu
             }
 
             if ok {
-                let mut rewrites: Vec<(usize, LirLine)> = Vec::with_capacity(rewrite_indices.len());
-                let from_pat = format!("({dst_name}");
-                let to_pat = format!("({src_name}");
-                for &rk in &rewrite_indices {
-                    let text: &str = &lines[rk];
-                    let replaced = text.replace(&from_pat, &to_pat);
-                    if replaced == text {
-                        ok = false;
-                        break;
+                let rewrite_op8 = |op: Op8| -> Option<Op8> {
+                    match op {
+                        Op8::Indexed(r, d) if r == dst_reg => Some(Op8::Indexed(src_reg, d)),
+                        _ => None,
                     }
-                    let Some(mut new_line) = LirLine::parse_legacy_lines(&[replaced]).pop() else {
+                };
+                let mut rewrites: Vec<(usize, LirLine)> = Vec::with_capacity(rewrite_indices.len());
+                for &rk in &rewrite_indices {
+                    let LirItem::Inst(ref inst) = lines[rk].item else {
                         ok = false;
                         break;
                     };
-                    if matches!(new_line.item, LirItem::Inst(LirInst::Raw(_))) {
+                    let new_inst = match inst {
+                        LirInst::Ld8 { dst, src } => {
+                            rewrite_op8(*src).map(|s| LirInst::Ld8 { dst: *dst, src: s })
+                        }
+                        LirInst::LdInd8 { reg, disp, src } if *reg == dst_reg => {
+                            Some(LirInst::LdInd8 {
+                                reg: src_reg,
+                                disp: *disp,
+                                src: *src,
+                            })
+                        }
+                        LirInst::Alu8 { op, src } => {
+                            rewrite_op8(*src).map(|s| LirInst::Alu8 { op: *op, src: s })
+                        }
+                        LirInst::Inc8(op) => rewrite_op8(*op).map(LirInst::Inc8),
+                        LirInst::Dec8(op) => rewrite_op8(*op).map(LirInst::Dec8),
+                        LirInst::Shift8 { op, target } => {
+                            rewrite_op8(*target).map(|t| LirInst::Shift8 { op: *op, target: t })
+                        }
+                        LirInst::Bit { bit, target } => {
+                            rewrite_op8(*target).map(|t| LirInst::Bit {
+                                bit: *bit,
+                                target: t,
+                            })
+                        }
+                        LirInst::Set { bit, target } => {
+                            rewrite_op8(*target).map(|t| LirInst::Set {
+                                bit: *bit,
+                                target: t,
+                            })
+                        }
+                        LirInst::Res { bit, target } => {
+                            rewrite_op8(*target).map(|t| LirInst::Res {
+                                bit: *bit,
+                                target: t,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let Some(new_inst) = new_inst else {
                         ok = false;
                         break;
-                    }
+                    };
+                    let mut new_line = LirLine::from(new_inst);
                     new_line.annotations = lines[rk].annotations.clone();
                     rewrites.push((rk, new_line));
                 }
                 if ok {
-                    let _ = src_reg;
                     drop_set.insert(i);
                     drop_set.insert(j);
                     for (rk, nl) in rewrites {
@@ -801,7 +838,12 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                     let flag_req = if used_de { FlagSet::ALL } else { FlagSet::NONE };
 
                     // Pattern 1: 16-bit load into HL (`ld e,(hl); inc hl; ld d,(hl); ex de,hl`)
-                    let mut replacement: Option<(usize, Vec<String>)> = None;
+                    let idx_ir = if idx_reg == "ix" {
+                        IndexReg::IX
+                    } else {
+                        IndexReg::IY
+                    };
+                    let mut replacement: Option<(usize, Vec<LirLine>)> = None;
                     if off <= 126
                         && pos + 3 < seq.len()
                         && is_op2(seq[pos], "ld", "e", "(hl)")
@@ -822,8 +864,14 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                             replacement = Some((
                                 after,
                                 vec![
-                                    format!("    ld l, ({idx_reg} + {off})"),
-                                    format!("    ld h, ({idx_reg} + {})", off + 1),
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::L,
+                                        src: Op8::Indexed(idx_ir, off as i8),
+                                    }),
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::H,
+                                        src: Op8::Indexed(idx_ir, (off + 1) as i8),
+                                    }),
                                 ],
                             ));
                         }
@@ -847,8 +895,14 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                             replacement = Some((
                                 after,
                                 vec![
-                                    format!("    ld e, ({idx_reg} + {off})"),
-                                    format!("    ld d, ({idx_reg} + {})", off + 1),
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::E,
+                                        src: Op8::Indexed(idx_ir, off as i8),
+                                    }),
+                                    LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::D,
+                                        src: Op8::Indexed(idx_ir, (off + 1) as i8),
+                                    }),
                                 ],
                             ));
                         }
@@ -861,8 +915,13 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                             RegSet::r16(Reg16::HL)
                         };
                         if is_dead_at(lines, &kinds, end, &label_pos, after, reg_req, flag_req) {
-                            replacement =
-                                Some((after, vec![format!("    ld a, ({idx_reg} + {off})")]));
+                            replacement = Some((
+                                after,
+                                vec![LirLine::from(LirInst::Ld8 {
+                                    dst: Reg8::A,
+                                    src: Op8::Indexed(idx_ir, off as i8),
+                                })],
+                            ));
                         }
                     } else if off <= 127 && pos < seq.len() && is_op2(seq[pos], "ld", "(hl)", "a") {
                         // Pattern 4: 8-bit store from A
@@ -873,34 +932,33 @@ pub(super) fn rewrite_live_ix_ram_reloads(lines: &[LirLine]) -> (LineBuffer, boo
                             RegSet::r16(Reg16::HL)
                         };
                         if is_dead_at(lines, &kinds, end, &label_pos, after, reg_req, flag_req) {
-                            replacement =
-                                Some((after, vec![format!("    ld ({idx_reg} + {off}), a")]));
+                            replacement = Some((
+                                after,
+                                vec![LirLine::from(LirInst::LdInd8 {
+                                    reg: idx_ir,
+                                    disp: off as i8,
+                                    src: Op8::Reg(Reg8::A),
+                                })],
+                            ));
                         }
                     }
 
-                    if let Some((after_idx, texts)) = replacement {
-                        let parsed = LirLine::parse_legacy_lines(&texts);
-                        if parsed.len() == texts.len()
-                            && parsed
-                                .iter()
-                                .all(|l| !matches!(l.item, LirItem::Inst(LirInst::Raw(_))))
-                        {
-                            replace_spans.insert(idx, (after_idx, parsed));
-                            changed = true;
-                            for step_k in idx..after_idx {
-                                step_inst(
-                                    step_k,
-                                    &mut cur_ix,
-                                    &mut cur_iy,
-                                    &mut hl_mem,
-                                    &mut pushed_hl,
-                                    &mut hl_from_idx,
-                                    &mut pushed_idx,
-                                );
-                            }
-                            idx = after_idx;
-                            continue;
+                    if let Some((after_idx, parsed)) = replacement {
+                        replace_spans.insert(idx, (after_idx, parsed));
+                        changed = true;
+                        for step_k in idx..after_idx {
+                            step_inst(
+                                step_k,
+                                &mut cur_ix,
+                                &mut cur_iy,
+                                &mut hl_mem,
+                                &mut pushed_hl,
+                                &mut hl_from_idx,
+                                &mut pushed_idx,
+                            );
                         }
+                        idx = after_idx;
+                        continue;
                     }
                 }
 
@@ -1172,17 +1230,20 @@ pub(super) fn fuse_bool_materialization_branches(lines: &[LirLine]) -> (LineBuff
                         FlagSet::ALL,
                     )
                 {
-                    let out_mnem = if br_mnem == "jr" && matches!(eff_cc, "pe" | "po" | "p" | "m") {
-                        "jp"
-                    } else {
-                        br_mnem
-                    };
-                    let text = format!("    {out_mnem} {eff_cc}, {tgt}");
-                    let parsed = LirLine::parse_legacy_lines(&[text]);
-                    if parsed.len() == 1
-                        && !matches!(parsed[0].item, LirItem::Inst(LirInst::Raw(_)))
-                    {
-                        replace_spans.insert(idx, (br_idx + 1, parsed));
+                    if let Some(cond) = crate::lir::Cond::parse(eff_cc) {
+                        let use_jr = br_mnem == "jr" && cond.is_jr_compatible();
+                        let inst = if use_jr {
+                            LirInst::Jr {
+                                cond: Some(cond),
+                                target: tgt.to_string(),
+                            }
+                        } else {
+                            LirInst::Jp {
+                                cond: Some(cond),
+                                target: tgt.to_string(),
+                            }
+                        };
+                        replace_spans.insert(idx, (br_idx + 1, vec![LirLine::from(inst)]));
                         changed = true;
                         idx = br_idx + 1;
                         continue;
@@ -1260,9 +1321,25 @@ pub(super) fn fuse_bool_materialization_branches(lines: &[LirLine]) -> (LineBuff
                     FlagSet::ALL,
                 ) {
                     let want_c = br_cc.eq_ignore_ascii_case("nz") ^ has_ccf;
-                    let eff_cc = if want_c { "c" } else { "nc" };
+                    let make_br = |cond: crate::lir::Cond| -> LirLine {
+                        if br_mnem == "jr" && cond.is_jr_compatible() {
+                            LirLine::from(LirInst::Jr {
+                                cond: Some(cond),
+                                target: tgt.to_string(),
+                            })
+                        } else {
+                            LirLine::from(LirInst::Jp {
+                                cond: Some(cond),
+                                target: tgt.to_string(),
+                            })
+                        }
+                    };
                     let mut span_start = idx;
-                    let mut repl_texts = vec![format!("    {br_mnem} {eff_cc}, {tgt}")];
+                    let mut repl_lines = vec![make_br(if want_c {
+                        crate::lir::Cond::C
+                    } else {
+                        crate::lir::Cond::NC
+                    })];
                     // If preceded by `cp 0x01` or `add a, 0xFF` (from branchless zero-bool lowering),
                     // fold the pair into the shorter 1-byte `or a; jr|jp z|nz, tgt`.
                     if !has_ccf
@@ -1271,36 +1348,43 @@ pub(super) fn fuse_bool_materialization_branches(lines: &[LirLine]) -> (LineBuff
                         && let RuleKind::Inst { mnemonic, ops, .. } = &kinds[prev_idx]
                     {
                         if mnemonic == "cp" && ops.len() == 1 && parse_u16_imm(&ops[0]) == Some(1) {
-                            let z_cc = if want_c { "z" } else { "nz" };
+                            let z_cc = if want_c {
+                                crate::lir::Cond::Z
+                            } else {
+                                crate::lir::Cond::NZ
+                            };
                             span_start = prev_idx;
-                            repl_texts = vec![
-                                "    or a".to_string(),
-                                format!("    {br_mnem} {z_cc}, {tgt}"),
+                            repl_lines = vec![
+                                LirLine::from(LirInst::Alu8 {
+                                    op: crate::lir::AluOp8::Or,
+                                    src: Op8::Reg(Reg8::A),
+                                }),
+                                make_br(z_cc),
                             ];
                         } else if mnemonic == "add"
                             && ops.len() == 2
                             && ops[0].eq_ignore_ascii_case("a")
                             && parse_u16_imm(&ops[1]) == Some(0xFF)
                         {
-                            let z_cc = if want_c { "nz" } else { "z" };
+                            let z_cc = if want_c {
+                                crate::lir::Cond::NZ
+                            } else {
+                                crate::lir::Cond::Z
+                            };
                             span_start = prev_idx;
-                            repl_texts = vec![
-                                "    or a".to_string(),
-                                format!("    {br_mnem} {z_cc}, {tgt}"),
+                            repl_lines = vec![
+                                LirLine::from(LirInst::Alu8 {
+                                    op: crate::lir::AluOp8::Or,
+                                    src: Op8::Reg(Reg8::A),
+                                }),
+                                make_br(z_cc),
                             ];
                         }
                     }
-                    let parsed = LirLine::parse_legacy_lines(&repl_texts);
-                    if parsed.len() == repl_texts.len()
-                        && parsed
-                            .iter()
-                            .all(|l| !matches!(l.item, LirItem::Inst(LirInst::Raw(_))))
-                    {
-                        replace_spans.insert(span_start, (br_idx + 1, parsed));
-                        changed = true;
-                        idx = br_idx + 1;
-                        continue;
-                    }
+                    replace_spans.insert(span_start, (br_idx + 1, repl_lines));
+                    changed = true;
+                    idx = br_idx + 1;
+                    continue;
                 }
             }
 

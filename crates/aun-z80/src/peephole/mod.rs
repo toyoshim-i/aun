@@ -1121,32 +1121,7 @@ pub(super) fn clobbers_all_flags(kind: &RuleKind) -> bool {
 /// Returns `true` if modifying flags at `start` cannot affect any subsequent flag consumer
 /// within the current basic block.
 pub(super) fn flags_dead_after(kinds: &[RuleKind], start: usize) -> bool {
-    let mut k = start;
-    while k < kinds.len() {
-        match &kinds[k] {
-            RuleKind::EmptyOrComment => k += 1,
-            RuleKind::Label(_) | RuleKind::Directive => return false,
-            kind @ RuleKind::Inst { mnemonic, .. } => {
-                if reads_flags(kind) {
-                    return false;
-                }
-                if clobbers_all_flags(kind) {
-                    return true;
-                }
-                // Flag-preserving instructions: keep scanning forward
-                if matches!(
-                    mnemonic.as_str(),
-                    "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei"
-                ) {
-                    k += 1;
-                    continue;
-                }
-                // Unconditional control transfer or unknown flag behavior: conservative
-                return false;
-            }
-        }
-    }
-    false
+    liveness::flags_dead_in_block(kinds, start)
 }
 
 /// CFG-aware check that all CPU flags are dead starting at `start` (overwritten or
