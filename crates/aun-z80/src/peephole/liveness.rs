@@ -749,6 +749,107 @@ pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags
     str_is_dead_at_with_options(lines, start, regs, flags, false, None)
 }
 
+/// Typed liveness query over a mutable `Option<LirLine>` buffer (`None` = deleted slot).
+/// Automatically slices to the enclosing function span around `start`.
+pub(super) fn opt_lines_is_dead_at(
+    lines: &[Option<LirLine>],
+    start: usize,
+    regs: RegSet,
+    flags: FlagSet,
+    assume_abi_ret: bool,
+    summary: Option<&CalleeLiveness<'_>>,
+) -> bool {
+    if start >= lines.len() {
+        return false;
+    }
+    fn label_of(slot: &Option<LirLine>) -> Option<&str> {
+        match slot.as_ref().map(|l| &l.item) {
+            Some(LirItem::Label(lbl)) => Some(lbl.as_str()),
+            _ => None,
+        }
+    }
+    let is_local_lbl = |lbl: &str| -> bool {
+        lbl.contains("_bb")
+            || lbl.contains("_j")
+            || lbl.contains("_L")
+            || lbl.contains("_tail")
+            || lbl.contains("_sat")
+            || lbl.contains("_cmp_")
+            || lbl.contains("_memset_")
+            || lbl.starts_with('.')
+    };
+    let mut fn_s = start;
+    while fn_s > 0 {
+        if let Some(lbl) = label_of(&lines[fn_s])
+            && !is_local_lbl(lbl)
+        {
+            break;
+        }
+        fn_s -= 1;
+    }
+    let cur_fn = label_of(&lines[fn_s]);
+    let mut fn_e = start;
+    let mut in_asm = false;
+    while fn_e < lines.len() {
+        if let Some(line) = &lines[fn_e] {
+            match line.annotations.region {
+                Some(LirRegion::AsmBegin) => in_asm = true,
+                Some(LirRegion::AsmEnd) => in_asm = false,
+                _ if !in_asm && fn_e > fn_s => {
+                    if let LirItem::Label(lbl) = &line.item
+                        && !is_intra_fn_label(lbl, cur_fn)
+                        && !is_local_lbl(lbl)
+                        && !cur_fn.is_some_and(|f| {
+                            lbl.strip_prefix(f).is_some_and(|r| r.starts_with('_'))
+                        })
+                    {
+                        break;
+                    }
+                    if matches!(
+                        line.item,
+                        LirItem::Org(_)
+                            | LirItem::Bndry(_)
+                            | LirItem::Equ(_, _)
+                            | LirItem::DataBytes(_)
+                            | LirItem::DataWords(_)
+                    ) || matches!(&line.item, LirItem::Inst(LirInst::Raw(s)) if s.trim_start().starts_with('.'))
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn_e += 1;
+    }
+    let fn_lines: Vec<LirLine> = lines[fn_s..fn_e]
+        .iter()
+        .map(|slot| {
+            slot.clone()
+                .unwrap_or_else(|| LirLine::from_cached_spelling(String::new(), false))
+        })
+        .collect();
+    let kinds: Vec<RuleKind> = fn_lines.iter().map(super::rule_view).collect();
+    let label_pos = build_label_pos(&kinds, 0, fn_lines.len());
+    let policy = if assume_abi_ret {
+        RetPolicy::IgnoreRetBc
+    } else {
+        RetPolicy::Strict
+    };
+    is_dead_at_impl(
+        &fn_lines,
+        &kinds,
+        fn_lines.len(),
+        &label_pos,
+        start - fn_s,
+        regs,
+        flags,
+        policy,
+        false,
+        summary.copied(),
+    )
+}
+
 /// Extended string-slice liveness bridge allowing `assume_abi_ret` and optional callee summaries.
 pub(super) fn str_is_dead_at_with_options(
     lines: &[String],

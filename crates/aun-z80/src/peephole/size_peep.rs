@@ -415,119 +415,152 @@ pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str
     str_dead_with_callees(lines, start_idx, regs, true)
 }
 
-/// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
-/// elimination in functions with IPRA or inline-asm blocks).
-fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
-    let Some(regs) = reg8_to_regset(reg) else {
-        return false;
-    };
-    str_dead_with_callees(lines, start_idx, regs, false)
-}
-
 /// Conservatively checks whether both `h` and `l` are dead starting at `start_idx`.
 pub(super) fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
     use crate::lir::{Reg16, RegSet};
     str_dead_with_callees(lines, start_idx, RegSet::r16(Reg16::HL), true)
 }
 
-/// Parses a static direct memory operand `(0xFE68)` or `(__aun_ram + 888)` or `(_sym)`,
-/// returning `(base_sym, offset, is_pure_hex)` where `base_sym` is empty for pure numeric addresses.
-fn parse_static_addr_mem(s: &str) -> Option<(String, u16, bool)> {
-    let t = s.trim();
-    let inner = t.strip_prefix('(')?.strip_suffix(')')?.trim();
-    if inner.is_empty()
-        || matches!(inner, "hl" | "de" | "bc" | "sp" | "ix" | "iy")
-        || inner.starts_with("ix")
-        || inner.starts_with("iy")
-    {
-        return None;
-    }
-    if let Some(hex) = inner
-        .strip_prefix("0x")
-        .or_else(|| inner.strip_prefix("0X"))
-    {
-        let v = u16::from_str_radix(hex, 16).ok()?;
-        return Some((String::new(), v, true));
-    }
-    if inner.bytes().all(|b| b.is_ascii_digit()) {
-        let v = inner.parse::<u16>().ok()?;
-        return Some((String::new(), v, false));
-    }
-    if let Some((sym, off_s)) = inner.split_once('+') {
-        let sym = sym.trim();
-        let off_s = off_s.trim();
-        let off = if let Some(hex) = off_s
-            .strip_prefix("0x")
-            .or_else(|| off_s.strip_prefix("0X"))
-        {
-            u16::from_str_radix(hex, 16).ok()?
-        } else {
-            off_s.parse::<u16>().ok()?
-        };
-        if !sym.is_empty() && !sym.contains(' ') {
-            return Some((sym.to_string(), off, false));
-        }
-        return None;
-    }
-    if !inner.contains(' ') && !inner.contains('-') {
-        return Some((inner.to_string(), 0, false));
-    }
-    None
+fn lir_dead_with_callees(
+    lines: &[Option<LirLine>],
+    start_idx: usize,
+    regs: crate::lir::RegSet,
+    assume_abi_ret: bool,
+) -> bool {
+    use super::liveness::{CalleeLiveness, opt_lines_is_dead_at};
+    use crate::lir::FlagSet;
+    CALLEE_ENTRY_DEAD_REGS.with(|c| {
+        let borrow = c.borrow();
+        let sum = borrow.as_deref().map(|m| CalleeLiveness {
+            fn_entry_dead_mask: Some(m),
+            ..CalleeLiveness::default()
+        });
+        opt_lines_is_dead_at(
+            lines,
+            start_idx,
+            regs,
+            FlagSet::NONE,
+            assume_abi_ret,
+            sum.as_ref(),
+        )
+    })
 }
 
-/// Parses `ld a, imm8` (or `xor a` -> `0`, returning `(val, has_hash, is_xor)`).
-fn parse_load_a_imm8(line: &str) -> Option<(u8, bool, bool)> {
-    if is_trimmed_inst(line, "xor a") {
-        return Some((0, false, true));
-    }
-    let (dst, src) = parse_ld_pair(line)?;
-    if dst != "a" {
-        return None;
-    }
-    let (v, h) = parse_u8_imm(src)?;
-    Some((v, h, false))
+fn is_reg8_dead_lir(
+    lines: &[Option<LirLine>],
+    start_idx: usize,
+    reg: crate::lir::Reg8,
+    assume_abi_ret: bool,
+) -> bool {
+    lir_dead_with_callees(
+        lines,
+        start_idx,
+        crate::lir::RegSet::r8(reg),
+        assume_abi_ret,
+    )
 }
 
-/// Parses an 8-bit ALU instruction whose sole register operand is `r` in `{b,c,d,e,h,l}`:
-/// returns `(prefix_before_reg, reg)` (e.g. `("add a, ", "d")` or `("cp ", "d")`).
-fn parse_alu_reg8(line: &str) -> Option<(&'static str, &str)> {
-    let t = line.trim();
-    for (prefix, mn_prefix) in [
-        ("add a, ", "add a, "),
-        ("adc a, ", "adc a, "),
-        ("sbc a, ", "sbc a, "),
-        ("sub ", "sub "),
-        ("and ", "and "),
-        ("or ", "or "),
-        ("xor ", "xor "),
-        ("cp ", "cp "),
-    ] {
-        if let Some(rest) = t.strip_prefix(prefix) {
-            let r = rest.trim();
-            if is_gpr8(r) {
-                return Some((mn_prefix, r));
+fn is_hl_dead_lir(lines: &[Option<LirLine>], start_idx: usize) -> bool {
+    lir_dead_with_callees(
+        lines,
+        start_idx,
+        crate::lir::RegSet::r16(crate::lir::Reg16::HL),
+        true,
+    )
+}
+
+fn is_gpr8_reg(r: crate::lir::Reg8) -> bool {
+    use crate::lir::Reg8;
+    matches!(r, Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L)
+}
+
+fn find_label_idx_lir(lines: &[Option<LirLine>], lbl: &str) -> Option<usize> {
+    lines.iter().position(|slot| {
+        matches!(
+            slot.as_ref().map(|l| &l.item),
+            Some(crate::lir::LirItem::Label(l)) if l == lbl
+        )
+    })
+}
+
+fn cond_jump_lir(line: &LirLine) -> Option<(crate::lir::Cond, &str)> {
+    use crate::lir::{LirInst, LirItem};
+    match &line.item {
+        LirItem::Inst(
+            LirInst::Jr {
+                cond: Some(cc),
+                target,
             }
-        }
+            | LirInst::Jp {
+                cond: Some(cc),
+                target,
+            },
+        ) => Some((*cc, target.as_str())),
+        _ => None,
     }
-    None
+}
+
+fn load_a_imm8_lir(line: &LirLine) -> Option<(u8, bool)> {
+    use crate::lir::{AluOp8, LirInst, LirItem, Op8, Reg8};
+    match &line.item {
+        LirItem::Inst(LirInst::Alu8 {
+            op: AluOp8::Xor,
+            src: Op8::Reg(Reg8::A),
+        }) => Some((0, true)),
+        LirItem::Inst(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Imm(v),
+        }) => Some((*v, false)),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `line` is `ld a, (<mem>)` (static, `(hl)`, `(ix±d)`, `(iy±d)`, `(bc)`, `(de)`).
+fn is_ld_a_mem_lir(line: &LirLine) -> bool {
+    use crate::lir::{LirInst, LirItem, Op8, Reg8, Reg16};
+    matches!(
+        line.item,
+        LirItem::Inst(
+            LirInst::LdMem8 { dst: Reg8::A, .. }
+                | LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::HlInd | Op8::Indexed(_, _),
+                }
+                | LirInst::LdAInd16(Reg16::BC | Reg16::DE)
+        )
+    )
 }
 
 /// Returns `true` if starting at `start_idx`, flags are only consumed by `jr/jp z|nz`
 /// (never carry/parity/overflow) after optional flag-preserving `ld` instructions (#325.4).
-fn next_flag_consumer_is_z_only(lines: &[String], start_idx: usize) -> bool {
+fn next_flag_consumer_is_z_only_lir(lines: &[Option<LirLine>], start_idx: usize) -> bool {
+    use crate::lir::{Cond, LirInst, LirItem};
     let limit = (start_idx + 8).min(lines.len());
-    for line in lines.iter().take(limit).skip(start_idx) {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with(';') {
+    for slot in lines.iter().take(limit).skip(start_idx) {
+        let Some(line) = slot else {
             continue;
+        };
+        match &line.item {
+            LirItem::Blank | LirItem::Comment(_) => continue,
+            LirItem::Inst(
+                LirInst::Jr { cond: Some(cc), .. } | LirInst::Jp { cond: Some(cc), .. },
+            ) => return matches!(cc, Cond::Z | Cond::NZ),
+            LirItem::Inst(
+                LirInst::Ld8 { .. }
+                | LirInst::Ld8SymHi { .. }
+                | LirInst::LdAInd16(_)
+                | LirInst::StInd16A(_)
+                | LirInst::LdMem8 { .. }
+                | LirInst::StMem8 { .. }
+                | LirInst::LdInd8 { .. }
+                | LirInst::StHlInd8 { .. }
+                | LirInst::Ld16Imm { .. }
+                | LirInst::Ld16Mem { .. }
+                | LirInst::St16Mem { .. }
+                | LirInst::LdSp(_),
+            ) => continue,
+            _ => return false,
         }
-        if let Some((_, cc, _)) = parse_cond_jump(t) {
-            return matches!(cc, "z" | "nz");
-        }
-        if parse_ld_pair(t).is_some() {
-            continue;
-        }
-        return false;
     }
     false
 }
@@ -536,59 +569,75 @@ pub(super) fn find_label_idx(lines: &[String], lbl: &str) -> Option<usize> {
     lines.iter().position(|l| parse_label(l) == Some(lbl))
 }
 
-/// Applies the three Z80 size peepholes from #307:
-/// 1. Commutable `==`/`!=` comparison via temporary register (`-2 B`, `-8 T`).
-/// 2. Adjacent 8-bit immediate loads to register pairs (`ld bc/de/hl, imm16`, `-1 B`, `-4 T`).
-/// 3. `A`-targeted ternary `u8` immediate select (`-1 B`, `-4 T`).
+/// Applies Z80 size peepholes (#307, #322, #323, #325, #351, #393, #394, #396, #397, #403, #557, #576).
 pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bool) {
-    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    use crate::lir::{
+        AluOp8, Cond, ControlFlow, LirInst, LirItem, LirRegion, Op8, Reg8, Reg16, RegSet, SymExpr,
+    };
+
+    let mut out: Vec<Option<LirLine>> = lines.iter().cloned().map(Some).collect();
     let n = out.len();
     let mut changed = false;
     let mut i = 0usize;
     let mut in_inline_asm = false;
 
     while i < n {
-        if out[i].contains("@aun:asm_begin") {
+        let Some(cur_line) = out[i].clone() else {
+            i += 1;
+            continue;
+        };
+        if matches!(cur_line.annotations.region, Some(LirRegion::AsmBegin)) {
             in_inline_asm = true;
             i += 1;
             continue;
         }
-        if out[i].contains("@aun:asm_end") {
+        if matches!(cur_line.annotations.region, Some(LirRegion::AsmEnd)) {
             in_inline_asm = false;
             i += 1;
             continue;
         }
-        if in_inline_asm || out[i].is_empty() || out[i] == DELETED_LINE {
+        if in_inline_asm || matches!(cur_line.item, LirItem::Blank) {
             i += 1;
             continue;
         }
 
         // Pattern 1: Commutable `==`/`!=` comparison via temporary register (#307).
         if i + 4 < n
-            && let Some(("a", mem_src)) = parse_ld_pair(&out[i])
-            && mem_src.starts_with('(')
-            && mem_src.ends_with(')')
-            && let Some((tmp, "a")) = parse_ld_pair(&out[i + 1])
-            && is_gpr8(tmp)
-            && let Some(("a", r2)) = parse_ld_pair(&out[i + 2])
-            && is_gpr8(r2)
+            && is_ld_a_mem_lir(&cur_line)
+            && let (Some(l1), Some(l2), Some(l3), Some(l4)) =
+                (&out[i + 1], &out[i + 2], &out[i + 3], &out[i + 4])
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: tmp,
+                src: Op8::Reg(Reg8::A),
+            }) = l1.item
+            && is_gpr8_reg(tmp)
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r2),
+            }) = l2.item
+            && is_gpr8_reg(r2)
             && r2 != tmp
-            && out[i + 3].trim() == format!("cp {tmp}")
-            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i + 4])
-            && matches!(cc, "z" | "nz")
+            && let LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: Op8::Reg(cp_r),
+            }) = l3.item
+            && cp_r == tmp
+            && let Some((cc, tgt)) = cond_jump_lir(l4)
+            && matches!(cc, Cond::Z | Cond::NZ)
         {
-            let tmp_s = tmp.to_string();
-            let r2_s = r2.to_string();
             let tgt_s = tgt.to_string();
-            let tgt_idx = find_label_idx(&out, &tgt_s);
-            let tmp_dead = is_reg8_dead_forward(&out, i + 5, &tmp_s)
-                && tgt_idx.is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, &tmp_s));
-            let a_dead = is_reg8_dead_forward(&out, i + 5, "a")
-                && tgt_idx.is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, "a"));
+            let tgt_idx = find_label_idx_lir(&out, &tgt_s);
+            let tmp_dead = is_reg8_dead_lir(&out, i + 5, tmp, true)
+                && tgt_idx.is_some_and(|ti| is_reg8_dead_lir(&out, ti + 1, tmp, true));
+            let a_dead = is_reg8_dead_lir(&out, i + 5, Reg8::A, true)
+                && tgt_idx.is_some_and(|ti| is_reg8_dead_lir(&out, ti + 1, Reg8::A, true));
             if tmp_dead && a_dead {
-                out[i + 1] = DELETED_LINE.to_string();
-                out[i + 2] = DELETED_LINE.to_string();
-                out[i + 3] = format!("    cp {r2_s}");
+                out[i + 1] = None;
+                out[i + 2] = None;
+                out[i + 3] = Some(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    src: Op8::Reg(r2),
+                }));
                 changed = true;
                 i += 5;
                 continue;
@@ -597,24 +646,31 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
 
         // Pattern 2: Adjacent 8-bit immediate loads to register pairs (#307).
         if i + 1 < n
-            && let Some((r1, imm1_s)) = parse_ld_pair(&out[i])
-            && let Some((r2, imm2_s)) = parse_ld_pair(&out[i + 1])
-            && let Some((v1, h1)) = parse_u8_imm(imm1_s)
-            && let Some((v2, h2)) = parse_u8_imm(imm2_s)
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r1,
+                src: Op8::Imm(v1),
+            }) = cur_line.item
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r2,
+                src: Op8::Imm(v2),
+            }) = l1.item
         {
-            let pair_val: Option<(&str, u16)> = match (r1, r2) {
-                ("c", "b") => Some(("bc", (u16::from(v2) << 8) | u16::from(v1))),
-                ("b", "c") => Some(("bc", (u16::from(v1) << 8) | u16::from(v2))),
-                ("e", "d") => Some(("de", (u16::from(v2) << 8) | u16::from(v1))),
-                ("d", "e") => Some(("de", (u16::from(v1) << 8) | u16::from(v2))),
-                ("l", "h") => Some(("hl", (u16::from(v2) << 8) | u16::from(v1))),
-                ("h", "l") => Some(("hl", (u16::from(v1) << 8) | u16::from(v2))),
+            let pair_val: Option<(Reg16, u16)> = match (r1, r2) {
+                (Reg8::C, Reg8::B) => Some((Reg16::BC, (u16::from(v2) << 8) | u16::from(v1))),
+                (Reg8::B, Reg8::C) => Some((Reg16::BC, (u16::from(v1) << 8) | u16::from(v2))),
+                (Reg8::E, Reg8::D) => Some((Reg16::DE, (u16::from(v2) << 8) | u16::from(v1))),
+                (Reg8::D, Reg8::E) => Some((Reg16::DE, (u16::from(v1) << 8) | u16::from(v2))),
+                (Reg8::L, Reg8::H) => Some((Reg16::HL, (u16::from(v2) << 8) | u16::from(v1))),
+                (Reg8::H, Reg8::L) => Some((Reg16::HL, (u16::from(v1) << 8) | u16::from(v2))),
                 _ => None,
             };
             if let Some((pair, val)) = pair_val {
-                let prefix = if h1 || h2 { "#" } else { "" };
-                out[i] = format!("    ld {pair}, {prefix}0x{val:04X}");
-                out[i + 1] = DELETED_LINE.to_string();
+                out[i] = Some(LirLine::from(LirInst::Ld16Imm {
+                    dst: pair,
+                    val: SymExpr::Addr(val),
+                }));
+                out[i + 1] = None;
                 changed = true;
                 i += 2;
                 continue;
@@ -623,30 +679,41 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
 
         // Pattern 3: Ternary u8 immediate select into non-A register followed by `ld a, r` (#307).
         if i + 4 < n
-            && let Some((r1, imm1_s)) = parse_ld_pair(&out[i])
-            && is_gpr8(r1)
-            && parse_u8_imm(imm1_s).is_some()
-            && let Some((_, _, lbl_jmp)) = parse_cond_jump(&out[i + 1])
-            && let Some((r2, imm2_s)) = parse_ld_pair(&out[i + 2])
+            && let (Some(l1), Some(l2), Some(l3), Some(l4)) =
+                (&out[i + 1], &out[i + 2], &out[i + 3], &out[i + 4])
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r1,
+                src: Op8::Imm(v1),
+            }) = cur_line.item
+            && is_gpr8_reg(r1)
+            && let Some((_, lbl_jmp)) = cond_jump_lir(l1)
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r2,
+                src: Op8::Imm(v2),
+            }) = l2.item
             && r2 == r1
-            && parse_u8_imm(imm2_s).is_some()
-            && let Some(lbl_def) = parse_label(&out[i + 3])
+            && let LirItem::Label(lbl_def) = &l3.item
             && lbl_def == lbl_jmp
-            && let Some(("a", r3)) = parse_ld_pair(&out[i + 4])
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r3),
+            }) = l4.item
             && r3 == r1
         {
-            let r_s = r1.to_string();
-            let lbl_s = lbl_def.to_string();
-            let imm1_owned = imm1_s.to_string();
-            let imm2_owned = imm2_s.to_string();
-            let other_lbl_refs = out
-                .iter()
-                .enumerate()
-                .any(|(idx, line)| idx != i + 1 && idx != i + 3 && line.contains(&lbl_s));
-            if !other_lbl_refs && is_reg8_dead_forward(&out, i + 5, &r_s) {
-                out[i] = format!("    ld a, {imm1_owned}");
-                out[i + 2] = format!("    ld a, {imm2_owned}");
-                out[i + 4] = DELETED_LINE.to_string();
+            let lbl_s = lbl_def.clone();
+            let other_lbl_refs = out.iter().enumerate().any(|(idx, slot)| {
+                idx != i + 1 && idx != i + 3 && slot.as_ref().is_some_and(|l| l.contains(&lbl_s))
+            });
+            if !other_lbl_refs && is_reg8_dead_lir(&out, i + 5, r1, true) {
+                out[i] = Some(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(v1),
+                }));
+                out[i + 2] = Some(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(v2),
+                }));
+                out[i + 4] = None;
                 changed = true;
                 i += 5;
                 continue;
@@ -656,28 +723,41 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 4 (#322): Coalesce adjacent 8-bit immediate stores to consecutive static
         // addresses (`ld a, lo; ld (m), a; ld a, hi; ld (m+1), a` -> `ld hl, imm16; ld (m), hl`).
         if i + 3 < n
-            && let Some((v1, h1, is_xor1)) = parse_load_a_imm8(&out[i])
-            && let Some((addr1, "a")) = parse_ld_pair(&out[i + 1])
-            && let Some((sym1, off1, _)) = parse_static_addr_mem(addr1)
-            && let Some((v2, h2, is_xor2)) = parse_load_a_imm8(&out[i + 2])
-            && let Some((addr2, "a")) = parse_ld_pair(&out[i + 3])
-            && let Some((sym2, off2, _)) = parse_static_addr_mem(addr2)
+            && let (Some(l1), Some(l2), Some(l3)) = (&out[i + 1], &out[i + 2], &out[i + 3])
+            && let Some((v1, is_xor1)) = load_a_imm8_lir(&cur_line)
+            && let LirItem::Inst(LirInst::StMem8 {
+                addr: addr1,
+                src: Reg8::A,
+            }) = &l1.item
+            && let Some((sym1, off1)) = sym_expr_base_off(addr1)
+            && off1 >= 0
+            && let Some((v2, is_xor2)) = load_a_imm8_lir(l2)
+            && let LirItem::Inst(LirInst::StMem8 {
+                addr: addr2,
+                src: Reg8::A,
+            }) = &l3.item
+            && let Some((sym2, off2)) = sym_expr_base_off(addr2)
             && sym1 == sym2
             && off1.checked_add(1) == Some(off2)
             && (!is_xor1 && !is_xor2
                 || out
                     .get(i + 4)
-                    .is_some_and(|nx| parse_cond_jump(nx).is_none()))
-            && is_hl_dead_forward(&out, i + 4)
-            && is_reg8_dead_forward(&out, i + 4, "a")
+                    .is_some_and(|nx| nx.as_ref().is_none_or(|l| cond_jump_lir(l).is_none())))
+            && is_hl_dead_lir(&out, i + 4)
+            && is_reg8_dead_lir(&out, i + 4, Reg8::A, true)
         {
-            let addr1_s = addr1.to_string();
+            let addr1_owned = addr1.clone();
             let val16 = (u16::from(v2) << 8) | u16::from(v1);
-            let prefix = if h1 || h2 { "#" } else { "" };
-            out[i] = format!("    ld hl, {prefix}0x{val16:04X}");
-            out[i + 1] = format!("    ld {addr1_s}, hl");
-            out[i + 2] = DELETED_LINE.to_string();
-            out[i + 3] = DELETED_LINE.to_string();
+            out[i] = Some(LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Addr(val16),
+            }));
+            out[i + 1] = Some(LirLine::from(LirInst::St16Mem {
+                addr: addr1_owned,
+                src: Reg16::HL,
+            }));
+            out[i + 2] = None;
+            out[i + 3] = None;
             changed = true;
             i += 4;
             continue;
@@ -686,24 +766,35 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 5 (#323): Lower static 8-bit inc/dec (`ld a, (m); inc/dec a; ld (m), a`)
         // to `ld hl, m; inc/dec (hl)` when `HL` and `A` are dead afterward.
         if i + 2 < n
-            && let Some(("a", addr1)) = parse_ld_pair(&out[i])
-            && parse_static_addr_mem(addr1).is_some()
-            && let Some(op_mn) = if is_trimmed_inst(&out[i + 1], "inc a") {
-                Some("inc")
-            } else if is_trimmed_inst(&out[i + 1], "dec a") {
-                Some("dec")
-            } else {
-                None
+            && let (Some(l1), Some(l2)) = (&out[i + 1], &out[i + 2])
+            && let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: addr1,
+            }) = &cur_line.item
+            && let Some(is_inc) = match l1.item {
+                LirItem::Inst(LirInst::Inc8(Op8::Reg(Reg8::A))) => Some(true),
+                LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::A))) => Some(false),
+                _ => None,
             }
-            && let Some((addr2, "a")) = parse_ld_pair(&out[i + 2])
+            && let LirItem::Inst(LirInst::StMem8 {
+                addr: addr2,
+                src: Reg8::A,
+            }) = &l2.item
             && addr2 == addr1
-            && is_hl_dead_forward(&out, i + 3)
-            && is_reg8_dead_forward(&out, i + 3, "a")
+            && is_hl_dead_lir(&out, i + 3)
+            && is_reg8_dead_lir(&out, i + 3, Reg8::A, true)
         {
-            let inner = addr1[1..addr1.len() - 1].trim().to_string();
-            out[i] = format!("    ld hl, {inner}");
-            out[i + 1] = format!("    {op_mn} (hl)");
-            out[i + 2] = DELETED_LINE.to_string();
+            let addr_owned = addr1.clone();
+            out[i] = Some(LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: addr_owned,
+            }));
+            out[i + 1] = Some(LirLine::from(if is_inc {
+                LirInst::Inc8(Op8::HlInd)
+            } else {
+                LirInst::Dec8(Op8::HlInd)
+            }));
+            out[i + 2] = None;
             changed = true;
             i += 3;
             continue;
@@ -712,23 +803,34 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 6 (#325.2): Non-destructive `bit b, a` for single-bit `and (1<<b)` followed
         // by a Z/NZ branch and reload of the same static address into `A`.
         if i + 3 < n
-            && let Some(("a", addr1)) = parse_ld_pair(&out[i])
-            && parse_static_addr_mem(addr1).is_some()
-            && let Some(and_rest) = out[i + 1].trim().strip_prefix("and ")
-            && let Some((mask, _)) = parse_u8_imm(and_rest)
+            && let (Some(l1), Some(l2), Some(l3)) = (&out[i + 1], &out[i + 2], &out[i + 3])
+            && let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: addr1,
+            }) = &cur_line.item
+            && let LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Imm(mask),
+            }) = l1.item
             && mask.count_ones() == 1
-            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i + 2])
-            && matches!(cc, "z" | "nz")
-            && let Some(("a", addr2)) = parse_ld_pair(&out[i + 3])
+            && let Some((cc, tgt)) = cond_jump_lir(l2)
+            && matches!(cc, Cond::Z | Cond::NZ)
+            && let LirItem::Inst(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: addr2,
+            }) = &l3.item
             && addr2 == addr1
         {
             let tgt_s = tgt.to_string();
-            if find_label_idx(&out, &tgt_s)
-                .is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, "a"))
+            if find_label_idx_lir(&out, &tgt_s)
+                .is_some_and(|ti| is_reg8_dead_lir(&out, ti + 1, Reg8::A, true))
             {
-                let bit = mask.trailing_zeros();
-                out[i + 1] = format!("    bit {bit}, a");
-                out[i + 3] = DELETED_LINE.to_string();
+                let bit = mask.trailing_zeros() as u8;
+                out[i + 1] = Some(LirLine::from(LirInst::Bit {
+                    bit,
+                    target: Op8::Reg(Reg8::A),
+                }));
+                out[i + 3] = None;
                 changed = true;
                 i += 4;
                 continue;
@@ -738,38 +840,61 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 7 (#325.3, #401.3): `ld a, r; ld (hl)|(ix±d)|(iy±d), a` -> `ld (dst), r`
         // for `r in {b,c,d,e}` (and `h,l` when dst is `(ix±d)`/`(iy±d)`) when `A` is dead afterward.
         if i + 1 < n
-            && let Some(("a", r)) = parse_ld_pair(&out[i])
-            && is_gpr8(r)
-            && let Some((mem_dst, "a")) = parse_ld_pair(&out[i + 1])
-            && (mem_dst == "(hl)" && matches!(r, "b" | "c" | "d" | "e")
-                || ((mem_dst.starts_with("(ix ") || mem_dst.starts_with("(iy "))
-                    && mem_dst.ends_with(')')))
-            && is_reg8_dead_forward(&out, i + 2, "a")
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r),
+            }) = cur_line.item
+            && is_gpr8_reg(r)
         {
-            let r_s = r.to_string();
-            let dst_s = mem_dst.to_string();
-            out[i] = format!("    ld {dst_s}, {r_s}");
-            out[i + 1] = DELETED_LINE.to_string();
-            changed = true;
-            i += 2;
-            continue;
+            let folded = match l1.item {
+                LirItem::Inst(LirInst::StHlInd8 {
+                    src: Op8::Reg(Reg8::A),
+                }) if matches!(r, Reg8::B | Reg8::C | Reg8::D | Reg8::E) => {
+                    Some(LirInst::StHlInd8 { src: Op8::Reg(r) })
+                }
+                LirItem::Inst(LirInst::LdInd8 {
+                    reg,
+                    disp,
+                    src: Op8::Reg(Reg8::A),
+                }) => Some(LirInst::LdInd8 {
+                    reg,
+                    disp,
+                    src: Op8::Reg(r),
+                }),
+                _ => None,
+            };
+            if let Some(new_inst) = folded
+                && is_reg8_dead_lir(&out, i + 2, Reg8::A, true)
+            {
+                out[i] = Some(LirLine::from(new_inst));
+                out[i + 1] = None;
+                changed = true;
+                i += 2;
+                continue;
+            }
         }
 
         // Pattern 7b (#557): `ld a, (hl)|(ix±d)|(iy±d); ld r, a` -> `ld r, (src)`
         // for `r in {b,c,d,e,h,l}` when `A` is dead afterward (-1 B, -4 T).
         if i + 1 < n
-            && let Some(("a", mem_src)) = parse_ld_pair(&out[i])
-            && (mem_src == "(hl)"
-                || ((mem_src.starts_with("(ix ") || mem_src.starts_with("(iy "))
-                    && mem_src.ends_with(')')))
-            && let Some((r, "a")) = parse_ld_pair(&out[i + 1])
-            && is_gpr8(r)
-            && is_reg8_dead_forward(&out, i + 2, "a")
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: mem_src @ (Op8::HlInd | Op8::Indexed(_, _)),
+            }) = cur_line.item
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r,
+                src: Op8::Reg(Reg8::A),
+            }) = l1.item
+            && is_gpr8_reg(r)
+            && is_reg8_dead_lir(&out, i + 2, Reg8::A, true)
         {
-            let r_s = r.to_string();
-            let src_s = mem_src.to_string();
-            out[i] = format!("    ld {r_s}, {src_s}");
-            out[i + 1] = DELETED_LINE.to_string();
+            out[i] = Some(LirLine::from(LirInst::Ld8 {
+                dst: r,
+                src: mem_src,
+            }));
+            out[i + 1] = None;
             changed = true;
             i += 2;
             continue;
@@ -778,18 +903,24 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 7c (#576): `ld r, (ix±d)|(iy±d)|(hl); ld a, r` -> `ld a, (src)`
         // for `r in {b,c,d,e,h,l}` when `r` is dead afterward (-1 B, -4 T).
         if i + 1 < n
-            && let Some((r, mem_src)) = parse_ld_pair(&out[i])
-            && is_gpr8(r)
-            && (mem_src == "(hl)"
-                || ((mem_src.starts_with("(ix ") || mem_src.starts_with("(iy "))
-                    && mem_src.ends_with(')')))
-            && let Some(("a", r2)) = parse_ld_pair(&out[i + 1])
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r,
+                src: mem_src @ (Op8::HlInd | Op8::Indexed(_, _)),
+            }) = cur_line.item
+            && is_gpr8_reg(r)
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r2),
+            }) = l1.item
             && r2 == r
-            && is_reg8_dead_forward(&out, i + 2, r)
+            && is_reg8_dead_lir(&out, i + 2, r, true)
         {
-            let src_s = mem_src.to_string();
-            out[i] = format!("    ld a, {src_s}");
-            out[i + 1] = DELETED_LINE.to_string();
+            out[i] = Some(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: mem_src,
+            }));
+            out[i + 1] = None;
             changed = true;
             i += 2;
             continue;
@@ -798,11 +929,21 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 8 (#325.4): Drop redundant `or a` after `inc a` / `dec a` when only Z/NZ
         // is tested afterward.
         if i + 1 < n
-            && (is_trimmed_inst(&out[i], "inc a") || is_trimmed_inst(&out[i], "dec a"))
-            && is_trimmed_inst(&out[i + 1], "or a")
-            && next_flag_consumer_is_z_only(&out, i + 2)
+            && let Some(l1) = &out[i + 1]
+            && matches!(
+                cur_line.item,
+                LirItem::Inst(LirInst::Inc8(Op8::Reg(Reg8::A)) | LirInst::Dec8(Op8::Reg(Reg8::A)))
+            )
+            && matches!(
+                l1.item,
+                LirItem::Inst(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::A),
+                })
+            )
+            && next_flag_consumer_is_z_only_lir(&out, i + 2)
         {
-            out[i + 1] = DELETED_LINE.to_string();
+            out[i + 1] = None;
             changed = true;
             i += 2;
             continue;
@@ -810,17 +951,26 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
 
         // Pattern 9 (#325.5): `ld r1, r2; <alu> r1` -> `<alu> r2` when `r1` is dead afterward.
         if i + 1 < n
-            && let Some((r1, r2)) = parse_ld_pair(&out[i])
-            && is_gpr8(r1)
-            && is_gpr8(r2)
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r1,
+                src: Op8::Reg(r2),
+            }) = cur_line.item
+            && is_gpr8_reg(r1)
+            && is_gpr8_reg(r2)
             && r1 != r2
-            && let Some((alu_prefix, alu_r)) = parse_alu_reg8(&out[i + 1])
+            && let LirItem::Inst(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(alu_r),
+            }) = l1.item
             && alu_r == r1
-            && is_reg8_dead_forward(&out, i + 2, r1)
+            && is_reg8_dead_lir(&out, i + 2, r1, true)
         {
-            let r2_s = r2.to_string();
-            out[i] = format!("    {alu_prefix}{r2_s}");
-            out[i + 1] = DELETED_LINE.to_string();
+            out[i] = Some(LirLine::from(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(r2),
+            }));
+            out[i + 1] = None;
             changed = true;
             i += 2;
             continue;
@@ -829,61 +979,78 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         // Pattern 9b (#397.3): `ld r1, r2; ld a, (mem); <alu> r1` -> `ld a, (mem); <alu> r2`
         // when `r1` is dead afterward.
         if i + 2 < n
-            && let Some((r1, r2)) = parse_ld_pair(&out[i])
-            && is_gpr8(r1)
-            && is_gpr8(r2)
+            && let (Some(l1), Some(l2)) = (&out[i + 1], &out[i + 2])
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r1,
+                src: Op8::Reg(r2),
+            }) = cur_line.item
+            && is_gpr8_reg(r1)
+            && is_gpr8_reg(r2)
             && r1 != r2
-            && let Some(("a", mem_src)) = parse_ld_pair(&out[i + 1])
-            && mem_src.starts_with('(')
-            && mem_src.ends_with(')')
-            && !mem_src.contains(r1)
-            && let Some((alu_prefix, alu_r)) = parse_alu_reg8(&out[i + 2])
+            && is_ld_a_mem_lir(l1)
+            && let LirItem::Inst(ref mem_inst) = l1.item
+            && !mem_inst.effects().reads.intersects(RegSet::r8(r1))
+            && let LirItem::Inst(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(alu_r),
+            }) = l2.item
             && alu_r == r1
-            && is_reg8_dead_forward(&out, i + 3, r1)
+            && is_reg8_dead_lir(&out, i + 3, r1, true)
         {
-            let r2_s = r2.to_string();
-            out[i] = DELETED_LINE.to_string();
-            out[i + 2] = format!("    {alu_prefix}{r2_s}");
+            out[i] = None;
+            out[i + 2] = Some(LirLine::from(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(r2),
+            }));
             changed = true;
             i += 3;
             continue;
         }
 
-        // Pattern 12 (#396.2): `ld (ram), hl; ld ix, (ram)` -> `ld (ram), hl; push hl; pop ix` (-1 B),
-        // and also drop `ld (ram), hl` (-4 B total) when `(ram)` is overwritten in the same block.
+        // Pattern 12 (#396.2): `ld (ram), hl; ld ix, (ram)` -> `push hl; pop ix` (-4 B)
+        // when `(ram)` is overwritten in the same block.
         if i + 1 < n
-            && let Some((addr1, "hl")) = parse_ld_pair(&out[i])
-            && addr1.starts_with("(__aun_ram")
-            && let Some(("ix", addr2)) = parse_ld_pair(&out[i + 1])
+            && let Some(l1) = &out[i + 1]
+            && let LirItem::Inst(LirInst::St16Mem {
+                addr: addr1,
+                src: Reg16::HL,
+            }) = &cur_line.item
+            && matches!(addr1, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s.starts_with("__aun_ram"))
+            && let LirItem::Inst(LirInst::Ld16Mem {
+                dst: Reg16::IX,
+                addr: addr2,
+            }) = &l1.item
             && addr2 == addr1
         {
-            if is_static_mem_overwritten_in_block(&out, i + 2, addr1) {
-                out[i] = "    push hl".to_string();
-                out[i + 1] = "    pop ix".to_string();
-            } else {
-                // Keep `out[i]` (`ld (ram), hl`) intact for global/escaped static soundness,
-                // and replace `ld ix, (ram)` (4 B) with `push hl; pop ix` (3 B) if we can't
-                // prove `(ram)` is dead. (Handled by emitting two lines at final filter? Skip
-                // unless we can overwrite in place — here we only rewrite when dead in block.)
-                i += 1;
+            if is_static_mem_overwritten_in_block_lir(&out, i + 2, addr1) {
+                out[i] = Some(LirLine::from(LirInst::Push(Reg16::HL)));
+                out[i + 1] = Some(LirLine::from(LirInst::Pop(Reg16::IX)));
+                changed = true;
+                i += 2;
                 continue;
             }
-            changed = true;
-            i += 2;
+            i += 1;
             continue;
         }
 
         // Pattern 13a (#397.1): Dead `ld hl, (mem)` / `ld hl, imm` immediately overwritten by
         // `ld l, r1; ld h, r2` (or `ld h, r1; ld l, r2`) where neither reads `h`/`l` (-3 B).
         if i + 2 < n
-            && let Some(("hl", _)) = parse_ld_pair(&out[i])
-            && let Some((d1, s1)) = parse_ld_pair(&out[i + 1])
-            && let Some((d2, s2)) = parse_ld_pair(&out[i + 2])
-            && ((d1 == "l" && d2 == "h") || (d1 == "h" && d2 == "l"))
-            && !matches!(s1, "h" | "l" | "(hl)")
-            && !matches!(s2, "h" | "l" | "(hl)")
+            && let (Some(l1), Some(l2)) = (&out[i + 1], &out[i + 2])
+            && matches!(
+                cur_line.item,
+                LirItem::Inst(
+                    LirInst::Ld16Imm { dst: Reg16::HL, .. }
+                        | LirInst::Ld16Mem { dst: Reg16::HL, .. }
+                )
+            )
+            && let LirItem::Inst(LirInst::Ld8 { dst: d1, src: s1 }) = l1.item
+            && let LirItem::Inst(LirInst::Ld8 { dst: d2, src: s2 }) = l2.item
+            && matches!((d1, d2), (Reg8::L, Reg8::H) | (Reg8::H, Reg8::L))
+            && !matches!(s1, Op8::Reg(Reg8::H | Reg8::L) | Op8::HlInd)
+            && !matches!(s2, Op8::Reg(Reg8::H | Reg8::L) | Op8::HlInd)
         {
-            out[i] = DELETED_LINE.to_string();
+            out[i] = None;
             changed = true;
             i += 1;
             continue;
@@ -891,120 +1058,112 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
 
         // Pattern 13b (#397.3): Dead `ld r, src` where `r` in `{b,c,d,e,h,l}` and `src` is an
         // 8-bit register (`a,b,c,d,e,h,l`), and `r` is strictly dead forward (-1 B).
-        if let Some((dst, src)) = parse_ld_pair(&out[i])
-            && is_gpr8(dst)
-            && (is_gpr8(src) || src == "a")
-            && is_reg8_dead_forward_strict(&out, i + 1, dst)
+        if let LirItem::Inst(LirInst::Ld8 {
+            dst,
+            src: Op8::Reg(_),
+        }) = cur_line.item
+            && is_gpr8_reg(dst)
+            && is_reg8_dead_lir(&out, i + 1, dst, false)
         {
-            out[i] = DELETED_LINE.to_string();
+            out[i] = None;
             changed = true;
             i += 1;
             continue;
         }
 
         // Pattern 11 (#393): Eliminate `push af; <body not touching r/sp/cf>; ex (sp), hl; ld r, h; pop hl`
-        // for `r in {"b", "d"}` by replacing `push af` with `ld r, a` (and folding preceding
+        // for `r in {B, D}` by replacing `push af` with `ld r, a` (and folding preceding
         // `ld a, src` -> `ld r, src` when `a` is dead in body).
-        if is_trimmed_inst(&out[i], "push af") {
-            let mut match_end: Option<(usize, &str)> = None;
+        if matches!(cur_line.item, LirItem::Inst(LirInst::Push(Reg16::AF))) {
+            let mut match_end: Option<(usize, usize, usize, Reg8)> = None;
             let mut k = i + 1;
             let mut steps = 0usize;
             while k + 2 < n && steps < 16 {
-                if out[k] == DELETED_LINE {
+                let Some(lk) = &out[k] else {
                     k += 1;
                     continue;
-                }
-                let tk = out[k].split(';').next().unwrap_or("").trim();
-                if tk.is_empty() {
-                    k += 1;
-                    continue;
-                }
-                if tk == "ex (sp), hl" {
-                    // Find next two non-deleted lines: `ld r, h` and `pop hl`.
-                    let mut k1 = k + 1;
-                    while k1 < n && out[k1] == DELETED_LINE {
-                        k1 += 1;
+                };
+                match &lk.item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        k += 1;
+                        continue;
                     }
-                    let mut k2 = k1 + 1;
-                    while k2 < n && out[k2] == DELETED_LINE {
-                        k2 += 1;
+                    LirItem::Inst(LirInst::ExSpHl) => {
+                        let mut k1 = k + 1;
+                        while k1 < n && out[k1].is_none() {
+                            k1 += 1;
+                        }
+                        let mut k2 = k1 + 1;
+                        while k2 < n && out[k2].is_none() {
+                            k2 += 1;
+                        }
+                        if k2 < n
+                            && let (Some(lk1), Some(lk2)) = (&out[k1], &out[k2])
+                            && let LirItem::Inst(LirInst::Ld8 {
+                                dst: r @ (Reg8::B | Reg8::D),
+                                src: Op8::Reg(Reg8::H),
+                            }) = lk1.item
+                            && matches!(lk2.item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
+                        {
+                            match_end = Some((k, k1, k2, r));
+                        }
+                        break;
                     }
-                    if k2 < n
-                        && let Some((r, "h")) = parse_ld_pair(&out[k1])
-                        && matches!(r, "b" | "d")
-                        && is_trimmed_inst(&out[k2], "pop hl")
-                    {
-                        match_end = Some((k, r));
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if lk.inline_asm
+                            || eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
+                            || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::SP))
+                        {
+                            break;
+                        }
+                        steps += 1;
+                        k += 1;
                     }
-                    break;
+                    _ => break,
                 }
-                // Stop if control flow, stack op, or label intervenes.
-                if tk.ends_with(':')
-                    || tk.starts_with('.')
-                    || tk.starts_with("push ")
-                    || tk.starts_with("pop ")
-                    || tk.starts_with("call ")
-                    || tk.starts_with("jp ")
-                    || tk.starts_with("jr ")
-                    || tk.starts_with("djnz ")
-                    || tk.starts_with("ret")
-                    || tk.contains("sp")
-                {
-                    break;
-                }
-                steps += 1;
-                k += 1;
             }
-            if let Some((ex_idx, target_r)) = match_end {
-                let target_r_owned = target_r.to_string();
-                let pair = if target_r == "b" { "bc" } else { "de" };
+            if let Some((ex_idx, k1, k2, target_r)) = match_end {
+                let touch_mask = RegSet::r8(target_r);
                 let body_touches_r = (i + 1..ex_idx).any(|m| {
-                    if out[m] == DELETED_LINE {
+                    let Some(lm) = &out[m] else {
                         return false;
-                    }
-                    let tm = out[m].split(';').next().unwrap_or("").trim();
-                    if tm.is_empty() {
-                        return false;
-                    }
-                    if let Some((lhs, rhs)) = parse_ld_pair(&out[m]) {
-                        lhs == target_r
-                            || rhs == target_r
-                            || lhs == pair
-                            || rhs == pair
-                            || lhs.contains(pair)
-                            || rhs.contains(pair)
-                    } else {
-                        tm.split(|c: char| !c.is_ascii_alphanumeric())
-                            .any(|tok| tok == target_r || tok == pair)
+                    };
+                    match &lm.item {
+                        LirItem::Blank | LirItem::Comment(_) => false,
+                        LirItem::Inst(inst) => {
+                            let eff = inst.effects();
+                            eff.unknown || (eff.reads | eff.writes).intersects(touch_mask)
+                        }
+                        _ => true,
                     }
                 });
                 if !body_touches_r {
-                    let mut k1 = ex_idx + 1;
-                    while k1 < n && out[k1] == DELETED_LINE {
-                        k1 += 1;
-                    }
-                    let mut k2 = k1 + 1;
-                    while k2 < n && out[k2] == DELETED_LINE {
-                        k2 += 1;
-                    }
-                    out[i] = format!("    ld {target_r_owned}, a");
-                    out[ex_idx] = DELETED_LINE.to_string();
-                    out[k1] = DELETED_LINE.to_string();
-                    out[k2] = DELETED_LINE.to_string();
+                    out[i] = Some(LirLine::from(LirInst::Ld8 {
+                        dst: target_r,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    out[ex_idx] = None;
+                    out[k1] = None;
+                    out[k2] = None;
                     // Fold immediately preceding `ld a, src; ld r, a` -> `ld r, src` when `a` is dead.
                     if i > 0
-                        && out[i - 1] != DELETED_LINE
-                        && let Some(("a", src)) = parse_ld_pair(&out[i - 1])
-                        && (is_gpr8(src)
-                            || src == "(hl)"
-                            || src.starts_with("(ix")
-                            || src.starts_with("(iy")
-                            || parse_u8_imm(src).is_some())
-                        && is_reg8_dead_forward(&out, i + 1, "a")
+                        && let Some(prev) = &out[i - 1]
+                        && let LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src:
+                                prev_src @ (Op8::Reg(_) | Op8::HlInd | Op8::Indexed(_, _) | Op8::Imm(_)),
+                        }) = prev.item
+                        && !matches!(prev_src, Op8::Reg(Reg8::A))
+                        && is_reg8_dead_lir(&out, i + 1, Reg8::A, true)
                     {
-                        let src_s = src.to_string();
-                        out[i - 1] = format!("    ld {target_r_owned}, {src_s}");
-                        out[i] = DELETED_LINE.to_string();
+                        out[i - 1] = Some(LirLine::from(LirInst::Ld8 {
+                            dst: target_r,
+                            src: prev_src,
+                        }));
+                        out[i] = None;
                     }
                     changed = true;
                     i += 1;
@@ -1014,37 +1173,41 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         }
 
         // Pattern 15 (#403.2): Drop useless `push hl; <1..=8 insns not touching hl/sp/cf>; pop hl` (-2 B).
-        if is_trimmed_inst(&out[i], "push hl") {
+        if matches!(cur_line.item, LirItem::Inst(LirInst::Push(Reg16::HL))) {
             let mut pop_idx: Option<usize> = None;
             let mut k = i + 1;
             let mut steps = 0usize;
             while k < n && steps < 8 {
-                if out[k] == DELETED_LINE {
+                let Some(lk) = &out[k] else {
                     k += 1;
                     continue;
+                };
+                match &lk.item {
+                    LirItem::Blank | LirItem::Comment(_) => {
+                        k += 1;
+                        continue;
+                    }
+                    LirItem::Inst(LirInst::Pop(Reg16::HL)) => {
+                        pop_idx = Some(k);
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        let eff = inst.effects();
+                        if lir_touches_hl_or_barrier(lk)
+                            || matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
+                            || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::SP))
+                        {
+                            break;
+                        }
+                        steps += 1;
+                        k += 1;
+                    }
+                    _ => break,
                 }
-                let tk = out[k].split(';').next().unwrap_or("").trim();
-                if tk.is_empty() {
-                    k += 1;
-                    continue;
-                }
-                if tk == "pop hl" {
-                    pop_idx = Some(k);
-                    break;
-                }
-                if line_touches_hl_or_barrier(tk)
-                    || tk.starts_with("push ")
-                    || tk.starts_with("pop ")
-                    || tk.contains("sp")
-                {
-                    break;
-                }
-                steps += 1;
-                k += 1;
             }
             if let Some(pidx) = pop_idx {
-                out[i] = DELETED_LINE.to_string();
-                out[pidx] = DELETED_LINE.to_string();
+                out[i] = None;
+                out[pidx] = None;
                 changed = true;
                 i += 1;
                 continue;
@@ -1058,30 +1221,33 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     // non-HL-touching instruction) to drop duplicate `ld hl, imm16` (-3 B) and fold ±1 deltas
     // into `inc hl` / `dec hl` (-2 B, flags unaffected).
     let mut known_hl: Option<u16> = None;
-    for line in &mut out {
-        if line == DELETED_LINE {
+    for slot in &mut out {
+        let Some(line) = slot else {
+            continue;
+        };
+        if matches!(line.item, LirItem::Blank | LirItem::Comment(_)) {
+            if lir_touches_hl_or_barrier(line) {
+                known_hl = None;
+            }
             continue;
         }
-        let t = line.split(';').next().unwrap_or("").trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(("hl", rhs)) = parse_ld_pair(line)
-            && !rhs.starts_with('(')
-            && let Some(val) = parse_u16_lit(rhs)
+        if let LirItem::Inst(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: SymExpr::Addr(val),
+        }) = line.item
         {
             if let Some(prev) = known_hl {
                 if val == prev {
-                    *line = DELETED_LINE.to_string();
+                    *slot = None;
                     changed = true;
                     continue;
                 } else if val == prev.wrapping_add(1) {
-                    *line = "    inc hl".to_string();
+                    *slot = Some(LirLine::from(LirInst::Inc16(Reg16::HL)));
                     known_hl = Some(val);
                     changed = true;
                     continue;
                 } else if val == prev.wrapping_sub(1) {
-                    *line = "    dec hl".to_string();
+                    *slot = Some(LirLine::from(LirInst::Dec16(Reg16::HL)));
                     known_hl = Some(val);
                     changed = true;
                     continue;
@@ -1091,166 +1257,128 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             continue;
         }
         // `ld (addr), hl` reads `HL` without modifying it.
-        if let Some((lhs, "hl")) = parse_ld_pair(line)
-            && lhs.starts_with('(')
-            && lhs.ends_with(')')
-        {
+        if matches!(
+            line.item,
+            LirItem::Inst(LirInst::St16Mem { src: Reg16::HL, .. })
+        ) {
             continue;
         }
-        if line_touches_hl_or_barrier(t) {
+        if lir_touches_hl_or_barrier(line) {
             known_hl = None;
         }
     }
 
     // Pattern 13d (#397.3): Track known-zero 8-bit registers and elide `ld a, r; or z; ld r, a`
     // when `z` is known `0x00`, `a` is dead afterward, and no conditional jump reads flags (-3 B).
-    let mut zero_mask: u8 = 0; // bit 0=a, 1=b, 2=c, 3=d, 4=e, 5=h, 6=l
-    let reg_bit = |r: &str| -> Option<u8> {
-        match r {
-            "a" => Some(0),
-            "b" => Some(1),
-            "c" => Some(2),
-            "d" => Some(3),
-            "e" => Some(4),
-            "h" => Some(5),
-            "l" => Some(6),
-            _ => None,
-        }
-    };
+    let mut zero_regs = RegSet::NONE;
     let mut zi = 0usize;
     while zi < n {
-        if out[zi] == DELETED_LINE {
+        let Some(line) = out[zi].clone() else {
+            zi += 1;
+            continue;
+        };
+        if matches!(line.item, LirItem::Blank | LirItem::Comment(_)) {
+            if line.annotations.barrier
+                || matches!(
+                    line.annotations.region,
+                    Some(LirRegion::AsmBegin | LirRegion::AsmEnd)
+                )
+            {
+                zero_regs = RegSet::NONE;
+            }
             zi += 1;
             continue;
         }
-        let tz = out[zi].split(';').next().unwrap_or("").trim();
-        if tz.is_empty() {
+        let LirItem::Inst(ref inst) = line.item else {
+            zero_regs = RegSet::NONE;
             zi += 1;
             continue;
-        }
-        if tz.ends_with(':')
-            || tz.starts_with('.')
-            || tz.starts_with("call ")
-            || tz.starts_with("jp ")
-            || tz.starts_with("jr ")
-            || tz.starts_with("djnz ")
-            || tz.starts_with("ret")
-            || tz == "ex de, hl"
-            || tz == "ex (sp), hl"
-            || tz == "ldir"
-            || tz == "lddr"
+        };
+        let eff = inst.effects();
+        if line.inline_asm
+            || eff.unknown
+            || eff.flow != ControlFlow::Next
+            || matches!(
+                inst,
+                LirInst::ExDeHl
+                    | LirInst::ExSpHl
+                    | LirInst::ExSpIndex(_)
+                    | LirInst::Exx
+                    | LirInst::Ldir
+                    | LirInst::Lddr
+                    | LirInst::Pop(_)
+            )
         {
-            zero_mask = 0;
+            zero_regs = RegSet::NONE;
             zi += 1;
             continue;
         }
         if zi + 2 < n
-            && out[zi + 1] != DELETED_LINE
-            && out[zi + 2] != DELETED_LINE
-            && let Some(("a", r1)) = parse_ld_pair(&out[zi])
-            && is_gpr8(r1)
-            && let Some(zreg) = out[zi + 1]
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .strip_prefix("or ")
-                .map(str::trim)
-            && let Some(zb) = reg_bit(zreg)
-            && (zero_mask & (1 << zb)) != 0
-            && let Some((r2, "a")) = parse_ld_pair(&out[zi + 2])
+            && let (Some(l1), Some(l2)) = (&out[zi + 1], &out[zi + 2])
+            && let LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r1),
+            } = *inst
+            && is_gpr8_reg(r1)
+            && let LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(zreg),
+            }) = l1.item
+            && zero_regs.contains(RegSet::r8(zreg))
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r2,
+                src: Op8::Reg(Reg8::A),
+            }) = l2.item
             && r2 == r1
-            && is_reg8_dead_forward(&out, zi + 3, "a")
+            && is_reg8_dead_lir(&out, zi + 3, Reg8::A, true)
             && out
                 .get(zi + 3)
-                .is_none_or(|nx| parse_cond_jump(nx).is_none())
+                .is_none_or(|nx| nx.as_ref().is_none_or(|l| cond_jump_lir(l).is_none()))
         {
-            out[zi] = DELETED_LINE.to_string();
-            out[zi + 1] = DELETED_LINE.to_string();
-            out[zi + 2] = DELETED_LINE.to_string();
+            out[zi] = None;
+            out[zi + 1] = None;
+            out[zi + 2] = None;
             changed = true;
             zi += 3;
             continue;
         }
-        if tz == "xor a" {
-            zero_mask |= 1 << 0;
-        } else if let Some((dst, src)) = parse_ld_pair(&out[zi]) {
-            if let Some(db) = reg_bit(dst) {
-                if parse_u8_imm(src).is_some_and(|(v, _)| v == 0) {
-                    zero_mask |= 1 << db;
-                } else if let Some(sb) = reg_bit(src) {
-                    if (zero_mask & (1 << sb)) != 0 {
-                        zero_mask |= 1 << db;
-                    } else {
-                        zero_mask &= !(1 << db);
-                    }
+        match inst {
+            LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            } => {
+                zero_regs |= RegSet::r8(Reg8::A);
+            }
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Imm(0),
+            } => {
+                zero_regs |= RegSet::r8(*dst);
+            }
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(src),
+            } => {
+                if zero_regs.contains(RegSet::r8(*src)) {
+                    zero_regs |= RegSet::r8(*dst);
                 } else {
-                    zero_mask &= !(1 << db);
-                }
-            } else if dst == "hl" {
-                zero_mask &= !((1 << 5) | (1 << 6));
-                if parse_u16_lit(src) == Some(0) {
-                    zero_mask |= (1 << 5) | (1 << 6);
-                }
-            } else if dst == "bc" {
-                zero_mask &= !((1 << 1) | (1 << 2));
-                if parse_u16_lit(src) == Some(0) {
-                    zero_mask |= (1 << 1) | (1 << 2);
-                }
-            } else if dst == "de" {
-                zero_mask &= !((1 << 3) | (1 << 4));
-                if parse_u16_lit(src) == Some(0) {
-                    zero_mask |= (1 << 3) | (1 << 4);
+                    zero_regs = zero_regs.without(RegSet::r8(*dst));
                 }
             }
-        } else if tz.starts_with("pop ") {
-            zero_mask = 0;
-        } else if tz.starts_with("add ")
-            || tz.starts_with("adc ")
-            || tz.starts_with("sub ")
-            || tz.starts_with("sbc ")
-            || tz.starts_with("and ")
-            || tz.starts_with("or ")
-            || tz.starts_with("xor ")
-            || tz.starts_with("inc ")
-            || tz.starts_with("dec ")
-            || tz.starts_with("sla ")
-            || tz.starts_with("sra ")
-            || tz.starts_with("srl ")
-            || tz == "rla"
-            || tz == "rra"
-            || tz == "rlca"
-            || tz == "rrca"
-            || tz == "cpl"
-            || tz == "neg"
-            || tz == "daa"
-        {
-            if let Some((_, op)) = tz.split_once(' ') {
-                let op = op.trim();
-                if let Some(b) = reg_bit(op) {
-                    zero_mask &= !(1 << b);
-                } else if op.starts_with("hl") {
-                    zero_mask &= !((1 << 5) | (1 << 6));
-                } else if op.starts_with("bc") {
-                    zero_mask &= !((1 << 1) | (1 << 2));
-                } else if op.starts_with("de") {
-                    zero_mask &= !((1 << 3) | (1 << 4));
+            LirInst::Ld16Imm {
+                dst: dst @ (Reg16::HL | Reg16::BC | Reg16::DE),
+                val,
+            } => {
+                let pair = RegSet::r16(*dst);
+                if matches!(val, SymExpr::Addr(0)) {
+                    zero_regs |= pair;
                 } else {
-                    zero_mask &= !(1 << 0);
+                    zero_regs = zero_regs.without(pair);
                 }
-            } else {
-                zero_mask &= !(1 << 0);
             }
-        } else if tz.starts_with("cp ")
-            || tz.starts_with("bit ")
-            || tz.starts_with("push ")
-            || tz == "scf"
-            || tz == "ccf"
-            || tz == "nop"
-        {
-            // Pure flag/stack reads — preserve `zero_mask`.
-        } else {
-            zero_mask = 0;
+            _ => {
+                zero_regs = zero_regs.without(eff.writes);
+            }
         }
         zi += 1;
     }
@@ -1258,159 +1386,234 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     // Pattern 14 (#394, #403.1): Reuse `HL` via `inc hl` / `inc l` when consecutive static/fixed
     // or `#[align(256)]` page-aligned base+index calculations compute `base + (idx + k)` and
     // `base + (idx + k + 1)`.
-    let mut hl_idx: Option<(String, String, u8, bool)> = None; // (base_key, idx_src, off, is_page_aligned)
+    #[derive(Clone, PartialEq, Eq)]
+    enum BaseKey {
+        Sym(SymExpr),
+        Page(u8),
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    enum IdxSrc {
+        Reg(Reg8),
+        Mem(SymExpr),
+    }
+    let mut hl_idx: Option<(BaseKey, IdxSrc, u8, bool)> = None;
     let mut hi = 0usize;
     while hi < n {
-        if out[hi] == DELETED_LINE {
+        let Some(line) = out[hi].clone() else {
+            hi += 1;
+            continue;
+        };
+        if matches!(line.item, LirItem::Blank | LirItem::Comment(_)) {
+            if lir_touches_hl_or_barrier(&line) {
+                hl_idx = None;
+            }
             hi += 1;
             continue;
         }
-        let th = out[hi].split(';').next().unwrap_or("").trim();
-        if th.is_empty() {
-            hi += 1;
-            continue;
-        }
-        if let Some(("a", idx_src)) = parse_ld_pair(&out[hi])
-            && (is_gpr8(idx_src) || parse_static_addr_mem(idx_src).is_some())
-        {
+        let idx_loaded = match &line.item {
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r),
+            }) if is_gpr8_reg(*r) => Some(IdxSrc::Reg(*r)),
+            LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) => {
+                Some(IdxSrc::Mem(addr.clone()))
+            }
+            _ => None,
+        };
+        if let Some(idx_src) = idx_loaded {
             let mut next_k = hi + 1;
             let mut off = 0u8;
             let mut inc_count = 0u8;
-            while next_k < n && out[next_k] != DELETED_LINE && inc_count < 3 {
-                let tn = out[next_k].split(';').next().unwrap_or("").trim();
-                if tn == "inc a" {
-                    off = off.wrapping_add(1);
-                    inc_count += 1;
-                    next_k += 1;
-                } else if inc_count == 0
-                    && let Some(imm_s) = tn.strip_prefix("add a,")
-                    && let Some((v, _)) = parse_u8_imm(imm_s.trim())
-                {
-                    off = v;
-                    next_k += 1;
+            while next_k < n && inc_count < 3 {
+                let Some(lk) = &out[next_k] else {
                     break;
-                } else {
-                    break;
+                };
+                match lk.item {
+                    LirItem::Inst(LirInst::Inc8(Op8::Reg(Reg8::A))) => {
+                        off = off.wrapping_add(1);
+                        inc_count += 1;
+                        next_k += 1;
+                    }
+                    LirItem::Inst(LirInst::Alu8 {
+                        op: AluOp8::Add,
+                        src: Op8::Imm(v),
+                    }) if inc_count == 0 => {
+                        off = v;
+                        next_k += 1;
+                        break;
+                    }
+                    _ => break,
                 }
             }
             // Variant A (#394): `ld l, a; ld h, 0x00; ld de, <base>; add hl, de` (GPR idx only).
             let seq_end = next_k + 4;
-            if is_gpr8(idx_src)
+            if matches!(idx_src, IdxSrc::Reg(_))
                 && seq_end <= n
-                && (next_k..seq_end).all(|k| out[k] != DELETED_LINE)
-                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
-                && let Some(("h", h_imm)) = parse_ld_pair(&out[next_k + 1])
-                && parse_u8_imm(h_imm).is_some_and(|(v, _)| v == 0)
-                && let Some(("de", base_expr)) = parse_ld_pair(&out[next_k + 2])
-                && !base_expr.starts_with('(')
-                && is_trimmed_inst(&out[next_k + 3], "add hl, de")
+                && let (Some(k0), Some(k1), Some(k2), Some(k3)) = (
+                    &out[next_k],
+                    &out[next_k + 1],
+                    &out[next_k + 2],
+                    &out[next_k + 3],
+                )
+                && matches!(
+                    k0.item,
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                )
+                && matches!(
+                    k1.item,
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::H,
+                        src: Op8::Imm(0),
+                    })
+                )
+                && let LirItem::Inst(LirInst::Ld16Imm {
+                    dst: Reg16::DE,
+                    val: base_expr,
+                }) = &k2.item
+                && matches!(
+                    k3.item,
+                    LirItem::Inst(LirInst::Add16 {
+                        dst: Reg16::HL,
+                        src: Reg16::DE,
+                    })
+                )
             {
-                let idx_s = idx_src.to_string();
-                let base_s = base_expr.to_string();
+                let base_key = BaseKey::Sym(base_expr.clone());
                 if let Some((ref prev_base, ref prev_idx, prev_off, false)) = hl_idx
-                    && prev_base == &base_s
-                    && prev_idx == &idx_s
+                    && prev_base == &base_key
+                    && prev_idx == &idx_src
                     && prev_off < 255
                     && off == prev_off + 1
-                    && is_reg8_dead_forward(&out, seq_end, "a")
-                    && is_reg8_dead_forward(&out, seq_end, "d")
-                    && is_reg8_dead_forward(&out, seq_end, "e")
+                    && is_reg8_dead_lir(&out, seq_end, Reg8::A, true)
+                    && is_reg8_dead_lir(&out, seq_end, Reg8::D, true)
+                    && is_reg8_dead_lir(&out, seq_end, Reg8::E, true)
                 {
-                    out[hi] = "    inc hl".to_string();
+                    out[hi] = Some(LirLine::from(LirInst::Inc16(Reg16::HL)));
                     for slot in &mut out[hi + 1..seq_end] {
-                        *slot = DELETED_LINE.to_string();
+                        *slot = None;
                     }
-                    hl_idx = Some((base_s, idx_s, off, false));
+                    hl_idx = Some((base_key, idx_src, off, false));
                     changed = true;
                     hi = seq_end;
                     continue;
                 }
-                hl_idx = Some((base_s, idx_s, off, false));
+                hl_idx = Some((base_key, idx_src, off, false));
                 hi = seq_end;
                 continue;
             }
             // Variant B (#403.1, #409.3): `#[align(256)]` page-aligned `ld l, a; [ld h, <HI>]` (`HI != 0`).
-            // Also handles the case where `reg_cache` already removed the redundant `ld h, <HI>`
-            // when `hl_idx` already tracks the same page.
-            let has_explicit_h = next_k + 2 <= n
-                && out[next_k] != DELETED_LINE
-                && out[next_k + 1] != DELETED_LINE
-                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
-                && parse_ld_pair(&out[next_k + 1]).is_some_and(|(lhs, rhs)| {
-                    lhs == "h" && parse_u8_imm(rhs).is_some_and(|(v, _)| v != 0)
-                });
-            let has_implicit_h = !has_explicit_h
+            let explicit_h = if next_k + 2 <= n
+                && let (Some(k0), Some(k1)) = (&out[next_k], &out[next_k + 1])
+                && matches!(
+                    k0.item,
+                    LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                )
+                && let LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Imm(h_val),
+                }) = k1.item
+                && h_val != 0
+            {
+                Some(h_val)
+            } else {
+                None
+            };
+            let has_implicit_h = explicit_h.is_none()
                 && next_k < n
-                && out[next_k] != DELETED_LINE
-                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
+                && out[next_k].as_ref().is_some_and(|k0| {
+                    matches!(
+                        k0.item,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(Reg8::A),
+                        })
+                    )
+                })
                 && matches!(hl_idx, Some((_, _, _, true)));
-            if has_explicit_h || has_implicit_h {
-                let page_end = if has_explicit_h {
+            if explicit_h.is_some() || has_implicit_h {
+                let page_end = if explicit_h.is_some() {
                     next_k + 2
                 } else {
                     next_k + 1
                 };
-                let idx_s = idx_src.to_string();
-                let base_s = if has_explicit_h {
-                    let (_, h_imm) = parse_ld_pair(&out[next_k + 1]).unwrap();
-                    format!("PAGE:{h_imm}")
+                let base_key = if let Some(h_val) = explicit_h {
+                    BaseKey::Page(h_val)
                 } else {
                     hl_idx.as_ref().unwrap().0.clone()
                 };
                 if let Some((ref prev_base, ref prev_idx, prev_off, true)) = hl_idx
-                    && prev_base == &base_s
-                    && prev_idx == &idx_s
+                    && prev_base == &base_key
+                    && prev_idx == &idx_src
                     && prev_off < 255
                     && off == prev_off + 1
-                    && is_reg8_dead_forward(&out, page_end, "a")
+                    && is_reg8_dead_lir(&out, page_end, Reg8::A, true)
                 {
-                    out[hi] = "    inc l".to_string();
+                    out[hi] = Some(LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::L))));
                     for slot in &mut out[hi + 1..page_end] {
-                        *slot = DELETED_LINE.to_string();
+                        *slot = None;
                     }
-                    hl_idx = Some((base_s, idx_s, off, true));
+                    hl_idx = Some((base_key, idx_src, off, true));
                     changed = true;
                     hi = page_end;
                     continue;
                 }
-                hl_idx = Some((base_s, idx_s, off, true));
+                hl_idx = Some((base_key, idx_src, off, true));
                 hi = page_end;
                 continue;
             }
         } else if hi + 1 < n
-            && out[hi + 1] != DELETED_LINE
-            && let Some(("l", idx_reg)) = parse_ld_pair(&out[hi])
-            && is_gpr8(idx_reg)
-            && idx_reg != "a"
-            && let Some(("h", h_imm)) = parse_ld_pair(&out[hi + 1])
-            && parse_u8_imm(h_imm).is_some_and(|(v, _)| v != 0)
+            && let Some(l1) = &out[hi + 1]
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(idx_reg),
+            }) = line.item
+            && is_gpr8_reg(idx_reg)
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Imm(h_val),
+            }) = l1.item
+            && h_val != 0
         {
-            hl_idx = Some((format!("PAGE:{h_imm}"), idx_reg.to_string(), 0, true));
+            hl_idx = Some((BaseKey::Page(h_val), IdxSrc::Reg(idx_reg), 0, true));
             hi += 2;
             continue;
         }
         // Invalidate `hl_idx` if `HL` or `idx_src` is clobbered, or at any control-flow barrier.
-        if let Some((ref base_s, ref idx_s, prev_off, is_page)) = hl_idx.clone() {
-            if (is_page && th == "inc l") || (!is_page && th == "inc hl") {
+        if let Some((ref base_k, ref idx_s, prev_off, is_page)) = hl_idx.clone() {
+            if (is_page && matches!(line.item, LirItem::Inst(LirInst::Inc8(Op8::Reg(Reg8::L)))))
+                || (!is_page && matches!(line.item, LirItem::Inst(LirInst::Inc16(Reg16::HL))))
+            {
                 if prev_off < 255 {
-                    hl_idx = Some((base_s.clone(), idx_s.clone(), prev_off + 1, is_page));
+                    hl_idx = Some((base_k.clone(), idx_s.clone(), prev_off + 1, is_page));
                 } else {
                     hl_idx = None;
                 }
                 hi += 1;
                 continue;
             }
-            let kills_hl = line_touches_hl_or_barrier(th)
-                && !matches!(
-                    parse_ld_pair(&out[hi]),
-                    Some(("(hl)", _)) | Some((_, "(hl)"))
-                );
-            let kills_idx = if idx_s.starts_with('(') {
-                parse_ld_pair(&out[hi]).is_some_and(|(lhs, _)| lhs == idx_s)
-            } else {
-                parse_ld_pair(&out[hi]).is_some_and(|(lhs, _)| lhs == idx_s)
-                    || th == format!("inc {idx_s}")
-                    || th == format!("dec {idx_s}")
+            let is_hl_ind_rw = matches!(
+                line.item,
+                LirItem::Inst(
+                    LirInst::Ld8 {
+                        src: Op8::HlInd,
+                        ..
+                    } | LirInst::StHlInd8 { .. }
+                )
+            );
+            let kills_hl = lir_touches_hl_or_barrier(&line) && !is_hl_ind_rw;
+            let kills_idx = match (idx_s, &line.item) {
+                (IdxSrc::Mem(addr), LirItem::Inst(LirInst::StMem8 { addr: a, .. })) => a == addr,
+                (IdxSrc::Mem(addr), LirItem::Inst(LirInst::St16Mem { addr: a, .. })) => a == addr,
+                (IdxSrc::Reg(r), LirItem::Inst(inst)) => {
+                    inst.effects().writes.intersects(RegSet::r8(*r))
+                }
+                _ => false,
             };
             if kills_hl || kills_idx {
                 hl_idx = None;
@@ -1420,45 +1623,50 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     }
 
     if !changed {
-        return (
-            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
-            false,
-        );
+        return (LineBuffer::from(lines.to_vec()), false);
     }
-    let filtered: Vec<String> = out.into_iter().filter(|l| l != DELETED_LINE).collect();
     (
-        LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
+        LineBuffer::from(out.into_iter().flatten().collect::<Vec<_>>()),
         true,
     )
 }
 
-fn is_static_mem_overwritten_in_block(lines: &[String], start_idx: usize, mem: &str) -> bool {
+fn is_static_mem_overwritten_in_block_lir(
+    lines: &[Option<LirLine>],
+    start_idx: usize,
+    mem: &crate::lir::SymExpr,
+) -> bool {
+    use crate::lir::{ControlFlow, LirInst, LirItem};
     let mut j = start_idx;
     let mut steps = 0usize;
     while j < lines.len() && steps < 32 {
-        let t = lines[j].split(';').next().unwrap_or("").trim();
-        if t.is_empty() || lines[j] == DELETED_LINE {
+        let Some(line) = &lines[j] else {
             j += 1;
             continue;
-        }
-        if t.ends_with(':') || t.starts_with('.') {
-            return false;
-        }
-        steps += 1;
-        if let Some((lhs, rhs)) = parse_ld_pair(&lines[j]) {
-            if rhs == mem {
-                return false;
+        };
+        match &line.item {
+            LirItem::Blank | LirItem::Comment(_) => {
+                j += 1;
+                continue;
             }
-            if lhs == mem {
-                return true;
+            LirItem::Inst(inst) => {
+                steps += 1;
+                match inst {
+                    LirInst::Ld16Mem { addr, .. } | LirInst::LdMem8 { addr, .. } if addr == mem => {
+                        return false;
+                    }
+                    LirInst::St16Mem { addr, .. } | LirInst::StMem8 { addr, .. } if addr == mem => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                if inst.effects().flow != ControlFlow::Next {
+                    return false;
+                }
+                j += 1;
             }
-            j += 1;
-            continue;
+            _ => return false,
         }
-        if t == "ret" || t.starts_with("call ") || t.starts_with("jp ") || t.starts_with("jr ") {
-            return false;
-        }
-        j += 1;
     }
     false
 }
@@ -1501,17 +1709,6 @@ fn lir_touches_hl_or_barrier(line: &LirLine) -> bool {
         }
         _ => true,
     }
-}
-
-fn line_touches_hl_or_barrier(t: &str) -> bool {
-    let trimmed = t.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with(';') {
-        return trimmed.contains("@aun:volatile_") || trimmed.contains("@aun:asm_");
-    }
-    lir_touches_hl_or_barrier(&LirLine::from_cached_spelling(trimmed.to_string(), false))
 }
 
 fn sym_expr_base_off(expr: &crate::lir::SymExpr) -> Option<(String, i32)> {
