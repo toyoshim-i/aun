@@ -379,6 +379,99 @@ pub(crate) fn licm_with_costs(
             continue;
         }
 
+        // #919: Avoid hoisting `FieldAddr(base, byte_offset)` when every use is a scalar
+        // `LoadPtr`/`StorePtr` in the same basic block whose `byte_offset` fits direct
+        // base+displacement addressing, and the `FieldAddr` is either branch-local (not
+        // unconditionally executed) or part of a multi-offset cluster (>= 4) from the same base.
+        // Hoisting those addresses breaks `FieldAddr + LoadPtr/StorePtr` fusion and spills
+        // dozens of pointer slots into the function frame.
+        {
+            let mut same_bb_mem_only: HashMap<ValueId, bool> = HashMap::new();
+            let mut base_hoist_counts: HashMap<ValueId, usize> = HashMap::new();
+            let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+            for &(bb_id, idx) in &compute_hoist {
+                if let IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } = func.blocks[bb_map[&bb_id]].insts[idx]
+                    && byte_offset <= 255
+                {
+                    same_bb_mem_only.insert(dst, true);
+                    def_bb.insert(dst, bb_id);
+                    *base_hoist_counts.entry(base).or_default() += 1;
+                }
+            }
+            if !same_bb_mem_only.is_empty() {
+                for bb in &func.blocks {
+                    for inst in &bb.insts {
+                        match inst {
+                            IrInst::LoadPtr { addr, .. } => {
+                                if let Some(ok) = same_bb_mem_only.get_mut(addr)
+                                    && def_bb.get(addr).copied() != Some(bb.id)
+                                {
+                                    *ok = false;
+                                }
+                            }
+                            IrInst::StorePtr { addr, val, .. } => {
+                                if let Some(ok) = same_bb_mem_only.get_mut(val) {
+                                    *ok = false;
+                                }
+                                if let Some(ok) = same_bb_mem_only.get_mut(addr)
+                                    && def_bb.get(addr).copied() != Some(bb.id)
+                                {
+                                    *ok = false;
+                                }
+                            }
+                            _ => {
+                                inst.for_each_use(|u| {
+                                    if let Some(ok) = same_bb_mem_only.get_mut(&u) {
+                                        *ok = false;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    match &bb.term {
+                        Terminator::Branch { cond, .. } => {
+                            if let Some(ok) = same_bb_mem_only.get_mut(cond) {
+                                *ok = false;
+                            }
+                        }
+                        Terminator::Return(Some(v)) => {
+                            if let Some(ok) = same_bb_mem_only.get_mut(v) {
+                                *ok = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut used_by_hoisted: HashSet<ValueId> = HashSet::new();
+                for &(bb_id, idx) in &compute_hoist {
+                    func.blocks[bb_map[&bb_id]].insts[idx].for_each_use(|u| {
+                        used_by_hoisted.insert(u);
+                    });
+                }
+                compute_hoist.retain(|&(bb_id, idx)| {
+                    if let IrInst::FieldAddr { dst, base, .. } =
+                        func.blocks[bb_map[&bb_id]].insts[idx]
+                        && !used_by_hoisted.contains(&dst)
+                        && same_bb_mem_only.get(&dst).copied().unwrap_or(false)
+                    {
+                        let branch_local = !latches.iter().all(|&l| cfg.dominates(bb_id, l));
+                        let cluster = base_hoist_counts.get(&base).copied().unwrap_or(0) >= 4;
+                        if branch_local || cluster {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            if compute_hoist.is_empty() {
+                continue;
+            }
+        }
+
         // Prune leaf hoists on 8-bit targets (#568) and ARM (#655) whose
         // spill/reload cost exceeds in-place recomputation. Iterate to fixed point so pruning
         // a leaf Cast can also expose an underlying branch-local immediate byte op.

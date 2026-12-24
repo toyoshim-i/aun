@@ -343,10 +343,23 @@ pub fn layout_function_frame_with_byte_priority(
     }
 
     // 6. Greedy first-fit offset packing (largest alignment & size first to reduce fragmentation).
+    // When `byte_first` is enabled (e.g. pi32v2 where b[r15+imm] <= 255, h[r15+imm] <= 510,
+    // [r15+imm] <= 1020), prioritize 1-byte slots first and 2-byte halfword slots second (#919).
     let mut order: Vec<usize> = (0..num_objs).collect();
+    let narrow_tier = |sz: u32| -> u8 {
+        if !byte_first {
+            2
+        } else if sz == 1 {
+            0
+        } else if sz == 2 {
+            1
+        } else {
+            2
+        }
+    };
     order.sort_unstable_by(|&a, &b| {
-        (byte_first && obj_sizes[b] == 1)
-            .cmp(&(byte_first && obj_sizes[a] == 1))
+        narrow_tier(obj_sizes[a])
+            .cmp(&narrow_tier(obj_sizes[b]))
             .then_with(|| obj_aligns[b].cmp(&obj_aligns[a]))
             .then_with(|| obj_sizes[b].cmp(&obj_sizes[a]))
             .then_with(|| a.cmp(&b))

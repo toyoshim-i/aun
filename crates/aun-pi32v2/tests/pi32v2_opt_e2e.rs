@@ -2007,3 +2007,74 @@ pub fn read_byte(idx: u32) -> u32 {
         assert_eq!(vm.call("read_byte", &[ctx, 2 + k]), (src_val as u8) as u32);
     }
 }
+
+/// Regression test for #919: an unrolled constant clear loop inside a conditional branch of an
+/// outer loop must not hoist all 32 element addresses into frame slots before the outer loop.
+#[test]
+fn issue919_unrolled_const_clear_loop_does_not_hoist_and_spill_element_addrs() {
+    let src = r#"
+static mut V_ACTIVE: [bool; 16] = [false; 16];
+static mut IS_MOD: [bool; 16] = [false; 16];
+static mut PREV_Y: [i16; 32] = [0i16; 32];
+static mut OUT_ACC: i32 = 0i32;
+
+pub fn setup() {
+    for i in 0u8..32u8 {
+        PREV_Y[i] = 77i16;
+    }
+    V_ACTIVE[0] = true;
+    IS_MOD[1] = true;
+}
+
+pub fn render_block() {
+    let mut acc: i32 = 0i32;
+    for v in 0u8..16u8 {
+        if V_ACTIVE[v] {
+            acc = acc +% (PREV_Y[v] as i32);
+        } else if IS_MOD[v] {
+            for n in 0u8..32u8 {
+                PREV_Y[n] = 0i16;
+            }
+        }
+    }
+    OUT_ACC = acc;
+}
+
+pub fn get_prev_y(i: u32) -> i32 {
+    PREV_Y[i] as i32
+}
+
+pub fn get_acc() -> i32 {
+    OUT_ACC
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let pat = asm
+        .find("render_block:\n")
+        .or_else(|| asm.find("__render_block:\n"))
+        .unwrap_or_else(|| panic!("missing render_block:\n{asm}"));
+    let body = asm[pat..].split("\n.size\t").next().unwrap();
+    // Must not spill dozens of hoisted element addresses into [r15+off] frame slots!
+    let r15_word_stores = body
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("[r15+") && t.contains("] = r")
+        })
+        .count();
+    assert!(
+        r15_word_stores <= 8,
+        "#919: render_block must not hoist/spill 32 element addresses into [r15+off] (found {r15_word_stores}):\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    vm.call("setup", &[ctx]);
+    vm.call("render_block", &[ctx]);
+    assert_eq!(vm.call("get_acc", &[ctx]) as i32, 77);
+    for i in 0u32..32u32 {
+        assert_eq!(vm.call("get_prev_y", &[ctx, i]) as i32, 0);
+    }
+}
