@@ -64,8 +64,8 @@ use spill::{
     eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
     hoist_loop_invariant_ix_iy_stride_de, hoist_zero_reg_b,
     promote_entry_16bit_spills_to_hl_or_stack, promote_leaf_u8_spills_to_hl,
-    promote_single_block_spills_to_bc, promote_single_block_spills_to_regs,
-    promote_single_block_spills_to_stack, rematerialize_indexed_spills,
+    promote_single_block_spills_to_regs, promote_single_block_spills_to_stack,
+    rematerialize_indexed_spills,
 };
 
 /// Runs peephole optimization passes on Aun-generated Z80 assembly until convergence.
@@ -730,16 +730,11 @@ fn optimize_chunk_intra(
                 (p, false)
             }
         };
-        let (next3, changed3) = if fn_private_ranges.is_empty() {
+        let (next3, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
             (next2c, false)
         } else {
-            promote_single_block_spills_to_bc(&next2c, fn_private_ranges, fn_sb_ranges, no_bc_fns)
-        };
-        let (next3, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
-            (next3, false)
-        } else {
             global_reload::rematerialize_u8_indexed_and_static_spills(
-                &next3,
+                &next2c,
                 fn_private_ranges,
                 fn_sb_ranges,
                 remat_info,
@@ -793,7 +788,6 @@ fn optimize_chunk_intra(
             && !changed2
             && !changed2b
             && !changed2c
-            && !changed3
             && !changed3b
             && !changed3b2
             && !changed3b4
