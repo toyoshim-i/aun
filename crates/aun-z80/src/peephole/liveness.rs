@@ -743,12 +743,6 @@ pub(super) fn build_label_pos(
     label_pos
 }
 
-/// Bridge for legacy `&[String]` peepholes (`size_peep*.rs`): parses only the enclosing
-/// function around `start` into typed `LirLine`s and delegates to [`is_dead_at_impl`].
-pub(super) fn str_is_dead_at(lines: &[String], start: usize, regs: RegSet, flags: FlagSet) -> bool {
-    str_is_dead_at_with_options(lines, start, regs, flags, false, None)
-}
-
 /// Typed liveness query over a mutable `Option<LirLine>` buffer (`None` = deleted slot).
 /// Automatically slices to the enclosing function span around `start`.
 pub(super) fn opt_lines_is_dead_at(
@@ -840,106 +834,6 @@ pub(super) fn opt_lines_is_dead_at(
         &fn_lines,
         &kinds,
         fn_lines.len(),
-        &label_pos,
-        start - fn_s,
-        regs,
-        flags,
-        policy,
-        false,
-        summary.copied(),
-    )
-}
-
-/// Extended string-slice liveness bridge allowing `assume_abi_ret` and optional callee summaries.
-pub(super) fn str_is_dead_at_with_options(
-    lines: &[String],
-    start: usize,
-    regs: RegSet,
-    flags: FlagSet,
-    assume_abi_ret: bool,
-    summary: Option<&CalleeLiveness<'_>>,
-) -> bool {
-    if start >= lines.len() {
-        return false;
-    }
-    fn label_of(raw: &str) -> Option<&str> {
-        let code = raw.split(';').next().unwrap_or("").trim();
-        let lbl = code.strip_suffix(':')?;
-        (!lbl.is_empty() && !lbl.contains(char::is_whitespace)).then_some(lbl)
-    }
-    let is_local_lbl = |lbl: &str| -> bool {
-        lbl.contains("_bb")
-            || lbl.contains("_j")
-            || lbl.contains("_L")
-            || lbl.contains("_tail")
-            || lbl.contains("_sat")
-            || lbl.contains("_cmp_")
-            || lbl.contains("_memset_")
-            || lbl.starts_with('.')
-    };
-    let mut fn_s = start;
-    while fn_s > 0 {
-        if let Some(lbl) = label_of(&lines[fn_s])
-            && !is_local_lbl(lbl)
-        {
-            break;
-        }
-        fn_s -= 1;
-    }
-    let cur_fn = label_of(&lines[fn_s]);
-    let mut fn_e = start;
-    let mut in_asm = false;
-    while fn_e < lines.len() {
-        let t = lines[fn_e].trim();
-        if t.contains("@aun:asm_begin") {
-            in_asm = true;
-        } else if t.contains("@aun:asm_end") {
-            in_asm = false;
-        } else if !in_asm && fn_e > fn_s {
-            if let Some(lbl) = label_of(&lines[fn_e])
-                && !is_intra_fn_label(lbl, cur_fn)
-                && !is_local_lbl(lbl)
-                && !cur_fn.is_some_and(|f| lbl.strip_prefix(f).is_some_and(|r| r.starts_with('_')))
-            {
-                break;
-            }
-            let code = t.split(';').next().unwrap_or("").trim();
-            if code.starts_with('.') && !code.ends_with(':') {
-                break;
-            }
-        }
-        fn_e += 1;
-    }
-    let norm_lines: Vec<String> = lines[fn_s..fn_e]
-        .iter()
-        .map(|s| {
-            if s == "\0" {
-                String::new()
-            } else if let Some((code, cmt)) = s.split_once(';')
-                && (cmt.contains("@live=") || cmt.contains("@uses="))
-            {
-                let cmt = cmt
-                    .replace("hl", "h,l")
-                    .replace("de", "d,e")
-                    .replace("bc", "b,c");
-                format!("{code};{cmt}")
-            } else {
-                s.clone()
-            }
-        })
-        .collect();
-    let parsed = LirLine::parse_legacy_lines(&norm_lines);
-    let kinds: Vec<RuleKind> = parsed.iter().map(super::rule_view).collect();
-    let label_pos = build_label_pos(&kinds, 0, parsed.len());
-    let policy = if assume_abi_ret {
-        RetPolicy::IgnoreRetBc
-    } else {
-        RetPolicy::Strict
-    };
-    is_dead_at_impl(
-        &parsed,
-        &kinds,
-        parsed.len(),
         &label_pos,
         start - fn_s,
         regs,

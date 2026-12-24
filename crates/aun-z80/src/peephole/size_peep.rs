@@ -94,55 +94,6 @@ pub(super) fn with_callee_entry_dead_regs<R>(
     f()
 }
 
-pub(super) fn is_trimmed_inst(line: &str, expected: &str) -> bool {
-    line.split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case(expected)
-}
-
-pub(super) fn parse_cond_jump(line: &str) -> Option<(&str, &str, &str)> {
-    let t = line.trim();
-    let (mn, rest) = t.split_once(' ')?;
-    if !matches!(mn, "jr" | "jp") {
-        return None;
-    }
-    let (cc, tgt) = rest.split_once(',')?;
-    let cc = cc.trim();
-    let tgt = tgt.trim();
-    if matches!(cc, "z" | "nz" | "c" | "nc") && !tgt.is_empty() {
-        Some((mn, cc, tgt))
-    } else {
-        None
-    }
-}
-
-pub(super) fn parse_uncond_jump(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
-    let (mn, rest) = t.split_once(' ')?;
-    if !matches!(mn, "jr" | "jp") || rest.contains(',') {
-        return None;
-    }
-    let tgt = rest.trim();
-    if !tgt.is_empty() {
-        Some((mn, tgt))
-    } else {
-        None
-    }
-}
-
-pub(super) fn parse_label(line: &str) -> Option<&str> {
-    let t = line.trim();
-    if t.ends_with(':') && !t.ends_with("::") && !t.contains(' ') {
-        Some(&t[..t.len() - 1])
-    } else {
-        None
-    }
-}
-
-pub(super) const DELETED_LINE: &str = "\0";
-
 /// Collapses BCD equality/inequality compare tails that materialize `0/1` into `A` and
 /// immediately test `or a; jr/jp nz|z, target` into a direct branch from the compare loop (#306).
 pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, bool) {
@@ -336,91 +287,6 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
     )
 }
 
-pub(super) fn is_gpr8(s: &str) -> bool {
-    matches!(s, "b" | "c" | "d" | "e" | "h" | "l")
-}
-
-pub(super) fn parse_u8_imm(s: &str) -> Option<(u8, bool)> {
-    let t = s.trim();
-    let (has_hash, body) = match t.strip_prefix('#') {
-        Some(b) => (true, b.trim()),
-        None => (false, t),
-    };
-    let val = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()?
-    } else if body.bytes().all(|b| b.is_ascii_digit()) && !body.is_empty() {
-        body.parse::<u16>().ok()?
-    } else {
-        return None;
-    };
-    if val <= 0xFF {
-        Some((val as u8, has_hash))
-    } else {
-        None
-    }
-}
-
-pub(super) fn parse_ld_pair(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
-    let rest = t.strip_prefix("ld ")?;
-    let (dst, src) = rest.split_once(',')?;
-    Some((dst.trim(), src.trim()))
-}
-
-fn reg8_to_regset(reg: &str) -> Option<crate::lir::RegSet> {
-    use crate::lir::{Reg8, RegSet};
-    match reg {
-        "a" => Some(RegSet::r8(Reg8::A)),
-        "b" => Some(RegSet::r8(Reg8::B)),
-        "c" => Some(RegSet::r8(Reg8::C)),
-        "d" => Some(RegSet::r8(Reg8::D)),
-        "e" => Some(RegSet::r8(Reg8::E)),
-        "h" => Some(RegSet::r8(Reg8::H)),
-        "l" => Some(RegSet::r8(Reg8::L)),
-        _ => None,
-    }
-}
-
-fn str_dead_with_callees(
-    lines: &[String],
-    start_idx: usize,
-    regs: crate::lir::RegSet,
-    assume_abi_ret: bool,
-) -> bool {
-    use super::liveness::{CalleeLiveness, str_is_dead_at_with_options};
-    use crate::lir::FlagSet;
-    CALLEE_ENTRY_DEAD_REGS.with(|c| {
-        let borrow = c.borrow();
-        let sum = borrow.as_deref().map(|m| CalleeLiveness {
-            fn_entry_dead_mask: Some(m),
-            ..CalleeLiveness::default()
-        });
-        str_is_dead_at_with_options(
-            lines,
-            start_idx,
-            regs,
-            FlagSet::NONE,
-            assume_abi_ret,
-            sum.as_ref(),
-        )
-    })
-}
-
-/// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
-/// definitely overwritten before any read starting at `start_idx`.
-pub(super) fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
-    let Some(regs) = reg8_to_regset(reg) else {
-        return false;
-    };
-    str_dead_with_callees(lines, start_idx, regs, true)
-}
-
-/// Conservatively checks whether both `h` and `l` are dead starting at `start_idx`.
-pub(super) fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
-    use crate::lir::{Reg16, RegSet};
-    str_dead_with_callees(lines, start_idx, RegSet::r16(Reg16::HL), true)
-}
-
 fn lir_dead_with_callees(
     lines: &[Option<LirLine>],
     start_idx: usize,
@@ -446,7 +312,7 @@ fn lir_dead_with_callees(
     })
 }
 
-fn is_reg8_dead_lir(
+pub(super) fn is_reg8_dead_lir(
     lines: &[Option<LirLine>],
     start_idx: usize,
     reg: crate::lir::Reg8,
@@ -460,7 +326,7 @@ fn is_reg8_dead_lir(
     )
 }
 
-fn is_hl_dead_lir(lines: &[Option<LirLine>], start_idx: usize) -> bool {
+pub(super) fn is_hl_dead_lir(lines: &[Option<LirLine>], start_idx: usize) -> bool {
     lir_dead_with_callees(
         lines,
         start_idx,
@@ -469,12 +335,12 @@ fn is_hl_dead_lir(lines: &[Option<LirLine>], start_idx: usize) -> bool {
     )
 }
 
-fn is_gpr8_reg(r: crate::lir::Reg8) -> bool {
+pub(super) fn is_gpr8_reg(r: crate::lir::Reg8) -> bool {
     use crate::lir::Reg8;
     matches!(r, Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L)
 }
 
-fn find_label_idx_lir(lines: &[Option<LirLine>], lbl: &str) -> Option<usize> {
+pub(super) fn find_label_idx_lir(lines: &[Option<LirLine>], lbl: &str) -> Option<usize> {
     lines.iter().position(|slot| {
         matches!(
             slot.as_ref().map(|l| &l.item),
@@ -483,7 +349,7 @@ fn find_label_idx_lir(lines: &[Option<LirLine>], lbl: &str) -> Option<usize> {
     })
 }
 
-fn cond_jump_lir(line: &LirLine) -> Option<(crate::lir::Cond, &str)> {
+pub(super) fn cond_jump_lir(line: &LirLine) -> Option<(crate::lir::Cond, &str)> {
     use crate::lir::{LirInst, LirItem};
     match &line.item {
         LirItem::Inst(
@@ -563,10 +429,6 @@ fn next_flag_consumer_is_z_only_lir(lines: &[Option<LirLine>], start_idx: usize)
         }
     }
     false
-}
-
-pub(super) fn find_label_idx(lines: &[String], lbl: &str) -> Option<usize> {
-    lines.iter().position(|l| parse_label(l) == Some(lbl))
 }
 
 /// Applies Z80 size peepholes (#307, #322, #323, #325, #351, #393, #394, #396, #397, #403, #557, #576).
@@ -1671,17 +1533,6 @@ fn is_static_mem_overwritten_in_block_lir(
     false
 }
 
-pub(super) fn parse_u16_lit(s: &str) -> Option<u16> {
-    let raw = s.trim().strip_prefix('#').unwrap_or(s.trim());
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()
-    } else if raw.chars().all(|c| c.is_ascii_digit()) && !raw.is_empty() {
-        raw.parse::<u16>().ok()
-    } else {
-        None
-    }
-}
-
 /// Returns `true` if `line` touches `HL` or is a control-flow / barrier / label / directive.
 fn lir_touches_hl_or_barrier(line: &LirLine) -> bool {
     use crate::lir::{ControlFlow, LirItem, LirRegion, Reg16, RegSet};
@@ -1711,7 +1562,7 @@ fn lir_touches_hl_or_barrier(line: &LirLine) -> bool {
     }
 }
 
-fn sym_expr_base_off(expr: &crate::lir::SymExpr) -> Option<(String, i32)> {
+pub(super) fn sym_expr_base_off(expr: &crate::lir::SymExpr) -> Option<(String, i32)> {
     use crate::lir::SymExpr;
     match expr {
         SymExpr::Sym(s) => Some((s.clone(), 0)),
