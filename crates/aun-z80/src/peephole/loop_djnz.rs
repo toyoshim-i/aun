@@ -1,11 +1,425 @@
 //! Shared post-`ldir` helpers, whole-function `IX -> HL` demotion, and `out (c)` port-reload folding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
-use super::index_copy::collect_fn_spans;
+use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
-use crate::lir::{ControlFlow, LirInst, LirLine, Op8, Reg8, Reg16, RegSet, SymExpr};
+use crate::lir::{
+    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
+    RegSet, SymExpr,
+};
+
+/// Keeps a contiguous row pointer in `HL` across sequential constant-count `djnz` loops inside an
+/// outer loop when each inner loop advances `HL` by `count * inc_hl_per_iter`, every intermediate
+/// `ld hl, (M) [+ off]` reloads the exact address `HL` already holds, and the outer step
+/// `ld hl, (M); ld de, stride; add hl, de; ld (M), hl` matches the total advance (#690, #691).
+pub(super) fn continue_hl_across_djnz_loops(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let hl_mask = RegSet::r16(Reg16::HL);
+    let add_sym_bias = |base: &SymExpr, delta: u16| -> Option<SymExpr> {
+        if delta == 0 {
+            return Some(base.clone());
+        }
+        match base {
+            SymExpr::Addr(a) => Some(SymExpr::Addr(a.wrapping_add(delta))),
+            SymExpr::Sym(s) => i16::try_from(delta)
+                .ok()
+                .map(|d| SymExpr::SymOffset(s.clone(), d)),
+            SymExpr::SymOffset(s, o) => i16::try_from(delta)
+                .ok()
+                .and_then(|d| o.checked_add(d))
+                .map(|sum| SymExpr::SymOffset(s.clone(), sum)),
+        }
+    };
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut delete_idxs: HashSet<usize> = HashSet::new();
+        let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
+
+        for (be_abs, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            // Match outer loop backedge: `djnz outer_hdr` or `dec r; jr/jp nz, outer_hdr`.
+            let (outer_target, latch_start) = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(t),
+                    ..
+                } => (t.as_str(), be_abs),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(Cond::NZ),
+                            target: t,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(Cond::NZ),
+                            target: t,
+                        },
+                    ..
+                } => {
+                    let mut q = be_abs;
+                    let mut dec_idx = None;
+                    while q > start {
+                        q -= 1;
+                        if matches!(kinds[q], RuleKind::EmptyOrComment) {
+                            continue;
+                        }
+                        if matches!(
+                            kinds[q],
+                            RuleKind::Inst {
+                                inst: LirInst::Dec8(Op8::Reg(r)),
+                                ..
+                            } if !matches!(r, Reg8::H | Reg8::L)
+                        ) {
+                            dec_idx = Some(q);
+                        }
+                        break;
+                    }
+                    let Some(di) = dec_idx else {
+                        continue;
+                    };
+                    (t.as_str(), di)
+                }
+                _ => continue,
+            };
+            let Some(&hdr_abs) = label_pos.get(outer_target) else {
+                continue;
+            };
+            if hdr_abs >= be_abs {
+                continue;
+            }
+            // Reject any external jump into `(hdr_abs..=be_abs)`.
+            let ext_entry = kinds
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(start)
+                .any(|(idx, k)| {
+                    if idx >= hdr_abs && idx <= be_abs {
+                        return false;
+                    }
+                    let RuleKind::Inst { inst, .. } = k else {
+                        return false;
+                    };
+                    let tgt = match inst {
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                        _ => None,
+                    };
+                    tgt.and_then(|t| label_pos.get(t))
+                        .is_some_and(|&tp| tp >= hdr_abs && tp <= be_abs)
+                });
+            if ext_entry {
+                continue;
+            }
+            // `HL` must be dead on outer loop exit.
+            if !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be_abs + 1,
+                hl_mask,
+                FlagSet::NONE,
+            ) {
+                continue;
+            }
+
+            // Walk backward in the preheader (same block before `hdr_abs`) to find
+            // `ld hl, INIT_EXPR; ld (M), hl` with no intervening `HL` touch.
+            let mut pre_init: Option<(usize, usize, SymExpr, SymExpr)> = None;
+            let mut p = hdr_abs;
+            while p > start {
+                p -= 1;
+                if matches!(kinds[p], RuleKind::EmptyOrComment) {
+                    continue;
+                }
+                if lines[p].is_barrier() || lines[p].inline_asm {
+                    break;
+                }
+                match &kinds[p] {
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst {
+                        inst:
+                            LirInst::St16Mem {
+                                addr: m_sym,
+                                src: Reg16::HL,
+                            },
+                        ..
+                    } if super::loop_ldir::is_private_aun_ram(m_sym) => {
+                        let mut q = p;
+                        while q > start {
+                            q -= 1;
+                            if matches!(kinds[q], RuleKind::EmptyOrComment) {
+                                continue;
+                            }
+                            if let RuleKind::Inst {
+                                inst:
+                                    LirInst::Ld16Imm {
+                                        dst: Reg16::HL,
+                                        val,
+                                    },
+                                ..
+                            } = &kinds[q]
+                            {
+                                pre_init = Some((q, p, val.clone(), m_sym.clone()));
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.reads.intersects(hl_mask)
+                            || eff.writes.intersects(hl_mask)
+                        {
+                            break;
+                        }
+                    }
+                    RuleKind::EmptyOrComment => {}
+                }
+            }
+            let Some((init_imm_idx, init_st_idx, init_expr, m_slot)) = pre_init else {
+                continue;
+            };
+            if delete_idxs.contains(&init_st_idx) || replace_line.contains_key(&init_imm_idx) {
+                continue;
+            }
+
+            // Collect non-comment indices in `(hdr_abs + 1)..latch_start`.
+            let body_idxs: Vec<usize> = ((hdr_abs + 1)..latch_start)
+                .filter(|&i| !matches!(lines[i].item, LirItem::Comment(_) | LirItem::Blank))
+                .collect();
+            if body_idxs.is_empty() {
+                continue;
+            }
+
+            // Helper: match `ld hl, (m_slot)` + optional `ld de, K; add hl, de` at `body_idxs[pos..]`.
+            // Returns `(next_pos, K, matched_abs_indices)`.
+            let match_m_reload = |pos: usize| -> Option<(usize, u16, Vec<usize>)> {
+                if pos >= body_idxs.len() {
+                    return None;
+                }
+                if !matches!(
+                    &lines[body_idxs[pos]].item,
+                    LirItem::Inst(LirInst::Ld16Mem { dst: Reg16::HL, addr }) if *addr == m_slot
+                ) {
+                    return None;
+                }
+                if pos + 2 < body_idxs.len()
+                    && let LirItem::Inst(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val: SymExpr::Addr(k),
+                    }) = &lines[body_idxs[pos + 1]].item
+                    && matches!(
+                        &lines[body_idxs[pos + 2]].item,
+                        LirItem::Inst(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE,
+                        })
+                    )
+                {
+                    return Some((
+                        pos + 3,
+                        *k,
+                        vec![body_idxs[pos], body_idxs[pos + 1], body_idxs[pos + 2]],
+                    ));
+                }
+                Some((pos + 1, 0, vec![body_idxs[pos]]))
+            };
+
+            let Some((mut pos, base_bias, first_del)) = match_m_reload(0) else {
+                continue;
+            };
+            let Some(biased_init) = add_sym_bias(&init_expr, base_bias) else {
+                continue;
+            };
+            let mut to_delete: Vec<usize> = vec![init_st_idx];
+            to_delete.extend(first_del);
+            let mut m_touched: HashSet<usize> = [init_st_idx, body_idxs[0]].into_iter().collect();
+
+            let mut cur_off: u16 = 0;
+            let mut saw_step = false;
+            let mut ok = true;
+
+            while pos < body_idxs.len() {
+                // Case 1: `ld hl, (m_slot) [+ off]` (either field restart or final outer step).
+                if let Some((next_p, off, del_list)) = match_m_reload(pos) {
+                    m_touched.insert(body_idxs[pos]);
+                    if next_p < body_idxs.len()
+                        && matches!(
+                            &lines[body_idxs[next_p]].item,
+                            LirItem::Inst(LirInst::St16Mem { addr, src: Reg16::HL }) if *addr == m_slot
+                        )
+                    {
+                        // Outer loop cursor step: `M = M + stride`.
+                        if off != cur_off || cur_off == 0 || next_p + 1 != body_idxs.len() {
+                            ok = false;
+                            break;
+                        }
+                        m_touched.insert(body_idxs[next_p]);
+                        to_delete.extend(del_list);
+                        to_delete.push(body_idxs[next_p]);
+                        saw_step = true;
+                        pos = next_p + 1;
+                        continue;
+                    }
+                    // Intermediate field-loop restart: must match `base_bias + cur_off`.
+                    if off != base_bias.wrapping_add(cur_off) {
+                        ok = false;
+                        break;
+                    }
+                    to_delete.extend(del_list);
+                    pos = next_p;
+                    continue;
+                }
+
+                // Case 2: constant-count inner `djnz` loop `ld b, N; L:; <body with K x inc hl>; djnz L`.
+                if pos + 2 < body_idxs.len()
+                    && let LirItem::Inst(LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(cnt),
+                    }) = &lines[body_idxs[pos]].item
+                    && *cnt > 0
+                    && let LirItem::Label(inner_lbl) = &lines[body_idxs[pos + 1]].item
+                {
+                    let mut k = pos + 2;
+                    let mut inc_count: u16 = 0;
+                    let mut inner_ok = false;
+                    while k < body_idxs.len() {
+                        let line = &lines[body_idxs[k]];
+                        if matches!(
+                            &line.item,
+                            LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+                        ) {
+                            k += 1;
+                            continue;
+                        }
+                        if line.is_barrier() || line.inline_asm {
+                            break;
+                        }
+                        if let LirItem::Inst(LirInst::Djnz(t)) = &line.item
+                            && t == inner_lbl
+                        {
+                            inner_ok = inc_count > 0;
+                            k += 1;
+                            break;
+                        }
+                        if matches!(&line.item, LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B))))
+                            && k + 1 < body_idxs.len()
+                            && matches!(
+                                &lines[body_idxs[k + 1]].item,
+                                LirItem::Inst(
+                                    LirInst::Jr { cond: Some(Cond::NZ), target: t }
+                                    | LirInst::Jp { cond: Some(Cond::NZ), target: t }
+                                ) if t == inner_lbl
+                            )
+                        {
+                            inner_ok = inc_count > 0;
+                            k += 2;
+                            break;
+                        }
+                        if matches!(&line.item, LirItem::Inst(LirInst::Inc16(Reg16::HL))) {
+                            inc_count += 1;
+                            k += 1;
+                            continue;
+                        }
+                        let LirItem::Inst(inst) = &line.item else {
+                            break;
+                        };
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.writes.intersects(hl_mask)
+                        {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if inner_ok
+                        && let Some(adv) = u16::from(*cnt).checked_mul(inc_count)
+                        && let Some(next_off) = cur_off.checked_add(adv)
+                    {
+                        cur_off = next_off;
+                        pos = k;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+
+                // Case 3: dead `xor a` (e.g. leftover zeroing before a field loop, #691).
+                if matches!(
+                    &lines[body_idxs[pos]].item,
+                    LirItem::Inst(LirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        src: Op8::Reg(Reg8::A),
+                    })
+                ) && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    body_idxs[pos] + 1,
+                    RegSet::r8(Reg8::A),
+                    FlagSet::ALL,
+                ) {
+                    to_delete.push(body_idxs[pos]);
+                    pos += 1;
+                    continue;
+                }
+
+                ok = false;
+                break;
+            }
+
+            if !ok || !saw_step {
+                continue;
+            }
+            // Verify `m_slot` is not touched anywhere else in the function.
+            let m_other = (start..end).any(|k| {
+                !m_touched.contains(&k) && super::loop_ldir::sym_overlaps_word(&lines[k], &m_slot)
+            });
+            if m_other {
+                continue;
+            }
+
+            replace_line.insert(
+                init_imm_idx,
+                LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val: biased_init,
+                }),
+            );
+            for d in to_delete {
+                delete_idxs.insert(d);
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if delete_idxs.contains(&i) {
+                continue;
+            }
+            if let Some(rep) = replace_line.get(&i) {
+                out.push(rep.clone());
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    out
+}
 
 pub(super) enum PostLdirSink {
     Mem(SymExpr),

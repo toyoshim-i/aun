@@ -850,7 +850,7 @@ fn optimize_chunk_inter(
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
     lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
-    lines = loop_ldir::continue_hl_across_djnz_loops(&lines);
+    lines = loop_djnz::continue_hl_across_djnz_loops(&lines);
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
