@@ -339,9 +339,6 @@ fn optimize_lines(lines: &mut Vec<String>, multi_fn_ram_syms: Option<&HashSet<St
     if fold_hl_page_offset_step(lines) {
         any_changed = true;
     }
-    if fold_rmw_a_inc_dec_to_hl(lines) {
-        any_changed = true;
-    }
     if fold_u32_carry_preserving_direct_store(lines) {
         any_changed = true;
     }
@@ -1086,47 +1083,6 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Pattern 5 (#460.1): `ld a, (ADDR); inc/dec a; ld (ADDR), a` -> `ld hl, ADDR; inc/dec (hl)`
-// ---------------------------------------------------------------------------
-
-fn fold_rmw_a_inc_dec_to_hl(lines: &mut Vec<String>) -> bool {
-    let mut changed = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
-        if let Some(addr) = c0
-            .strip_prefix("ld a, ")
-            .and_then(parse_direct_mem)
-            .map(str::to_string)
-            && let Some(i1) = next_code(lines, i + 1)
-            && let c1 = strip_comment(&lines[i1])
-            && (c1 == "inc a" || c1 == "dec a")
-            && let Some(i2) = next_code(lines, i1 + 1)
-            && let Some(addr2) = strip_comment(&lines[i2])
-                .strip_prefix("ld ")
-                .and_then(|s| s.strip_suffix(", a"))
-                .and_then(parse_direct_mem)
-            && addr2 == addr
-            && reg_dead_after(lines, i2 + 1, "a")
-            && reg_dead_after(lines, i2 + 1, "hl")
-        {
-            let op = if c1 == "inc a" { "inc" } else { "dec" };
-            lines[i] = format!("    ld hl, {addr}");
-            lines[i1] = format!("    {op} (hl)");
-            mark_deleted(&mut lines[i2]);
-            changed = true;
-            i = i2 + 1;
-            continue;
-        }
-        i += 1;
-    }
-    if changed {
-        lines.retain(|l| l != DELETED);
-    }
-    changed
-}
-
-// ---------------------------------------------------------------------------
 // Pattern 6 (#460.2): Carry-preserving direct low-word store in `u32 += u32`
 // ---------------------------------------------------------------------------
 
@@ -1731,10 +1687,14 @@ mod tests {
         let mut lines: Vec<String> = asm.lines().map(String::from).collect();
         let changed = optimize_lines(&mut lines, None);
         let buf = LineBuffer::from(LirLine::parse_legacy_lines(&lines));
+        let (buf, changed_rmw) = super::super::opt_wave_ext::fold_mem_inc_dec_to_hl(&buf);
         let final_buf = fold_adjacent_hl_sym_addrs_final(&buf);
         let final_lines = LirLine::into_legacy_lines(final_buf.into_vec());
         let changed_final = final_lines != lines;
-        (final_lines.join("\n"), changed || changed_final)
+        (
+            final_lines.join("\n"),
+            changed || changed_rmw || changed_final,
+        )
     }
 
     #[test]
