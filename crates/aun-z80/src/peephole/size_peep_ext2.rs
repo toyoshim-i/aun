@@ -37,11 +37,99 @@ pub(super) fn optimize_z80_size_peepholes_ext2(
 /// spill promotion see only direct `(ADDR)` / `ld rr, ADDR` references), so it runs once,
 /// after that loop has converged.
 pub(super) fn fold_adjacent_hl_sym_addrs_final(buf: &LineBuffer) -> LineBuffer {
-    let mut lines: Vec<String> = LirLine::into_legacy_lines(buf.iter().cloned().collect());
-    if !fold_adjacent_hl_sym_addr(&mut lines) {
+    use crate::lir::{ControlFlow, LirInst, LirItem, Reg16, RegSet, SymExpr};
+
+    let sym_base_off = |expr: &SymExpr| -> Option<(String, i32)> {
+        match expr {
+            SymExpr::Sym(s) => Some((s.clone(), 0)),
+            SymExpr::SymOffset(s, off) => Some((s.clone(), i32::from(*off))),
+            SymExpr::Addr(_) => None,
+        }
+    };
+
+    let mut out: Vec<LirLine> = Vec::with_capacity(buf.len());
+    let mut hl_addr: Option<(String, i32)> = None;
+    let mut changed = false;
+
+    for line in buf.iter() {
+        if line.inline_asm || line.annotations.barrier || line.annotations.region.is_some() {
+            hl_addr = None;
+            out.push(line.clone());
+            continue;
+        }
+        match &line.item {
+            LirItem::Blank | LirItem::Comment(_) => {
+                out.push(line.clone());
+            }
+            LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val,
+            }) => {
+                if let Some((base, off)) = sym_base_off(val) {
+                    if let Some((ref cur_base, cur_off)) = hl_addr
+                        && cur_base == &base
+                    {
+                        let delta = off - cur_off;
+                        if (-2..=2).contains(&delta) {
+                            let step = if delta > 0 {
+                                LirInst::Inc16(Reg16::HL)
+                            } else {
+                                LirInst::Dec16(Reg16::HL)
+                            };
+                            for _ in 0..delta.abs() {
+                                out.push(LirLine::from(step.clone()));
+                            }
+                            hl_addr = Some((base, off));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    hl_addr = Some((base, off));
+                } else {
+                    hl_addr = None;
+                }
+                out.push(line.clone());
+            }
+            LirItem::Inst(LirInst::Inc16(Reg16::HL)) => {
+                if let Some((_, ref mut off)) = hl_addr {
+                    *off += 1;
+                }
+                out.push(line.clone());
+            }
+            LirItem::Inst(LirInst::Dec16(Reg16::HL)) => {
+                if let Some((_, ref mut off)) = hl_addr {
+                    *off -= 1;
+                }
+                out.push(line.clone());
+            }
+            LirItem::Inst(inst) => {
+                let eff = inst.effects();
+                let cond_br = matches!(
+                    eff.flow,
+                    ControlFlow::Branch {
+                        conditional: true,
+                        ..
+                    }
+                );
+                if eff.unknown
+                    || (!cond_br && eff.flow != ControlFlow::Next)
+                    || eff.writes.intersects(RegSet::r16(Reg16::HL))
+                {
+                    hl_addr = None;
+                }
+                out.push(line.clone());
+            }
+            _ => {
+                hl_addr = None;
+                out.push(line.clone());
+            }
+        }
+    }
+
+    if !changed {
         return LineBuffer::from(buf.to_vec());
     }
-    LineBuffer::from(LirLine::parse_legacy_lines(&lines))
+    LineBuffer::from(out)
 }
 
 /// #560: coalesces consecutive `pop rr; <middle>; push rr` save/restore boundaries for `BC`/`DE`
@@ -477,15 +565,6 @@ fn parse_u8_imm(s: &str) -> Option<u8> {
     }
 }
 
-fn parse_i32_imm(s: &str) -> Option<i32> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        i32::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<i32>().ok()
-    }
-}
-
 /// Parses a fixed memory expression `(EXPR)` -> `EXPR` (excluding `(hl)`, `(de)`, `(bc)`, `(sp)`, `(ix...)`, `(iy...)`).
 fn parse_direct_mem(op: &str) -> Option<&str> {
     let inner = op.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
@@ -497,40 +576,6 @@ fn parse_direct_mem(op: &str) -> Option<&str> {
         return None;
     }
     Some(inner)
-}
-
-/// Parses `BASE + OFF`, `BASE - OFF`, or `0xNNNN` into `(base_sym, offset)`.
-fn parse_sym_offset(expr: &str) -> Option<(String, i32)> {
-    let t = expr.trim();
-    if let Some(val) = parse_i32_imm(t) {
-        return Some((String::new(), val));
-    }
-    if let Some((base, off_s)) = t.rsplit_once(" + ")
-        && let Ok(off) = off_s.trim().parse::<i32>()
-    {
-        let b = base.trim();
-        if !b.is_empty() && !b.contains('(') && !b.contains(')') {
-            return Some((b.to_string(), off));
-        }
-    }
-    if let Some((base, off_s)) = t.rsplit_once(" - ")
-        && let Ok(off) = off_s.trim().parse::<i32>()
-    {
-        let b = base.trim();
-        if !b.is_empty() && !b.contains('(') && !b.contains(')') {
-            return Some((b.to_string(), -off));
-        }
-    }
-    if !t.is_empty()
-        && !t.contains(' ')
-        && !t.contains('(')
-        && !t.contains(')')
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-    {
-        return Some((t.to_string(), 0));
-    }
-    None
 }
 
 fn build_label_map(lines: &[String]) -> HashMap<String, usize> {
@@ -545,12 +590,7 @@ fn build_label_map(lines: &[String]) -> HashMap<String, usize> {
 
 /// Conservative check: returns `true` if `reg` (one of `"a"`, `"hl"`, `"de"`, `"bc"`, `"flags"`)
 /// is definitely dead starting at `start`, delegating to [`super::liveness::str_is_dead_at`].
-fn reg_dead_after(
-    lines: &[String],
-    _label_pos: &HashMap<String, usize>,
-    start: usize,
-    reg: &str,
-) -> bool {
+fn reg_dead_after(lines: &[String], start: usize, reg: &str) -> bool {
     use crate::lir::{FlagSet, Reg8, Reg16, RegSet};
     let (regs, flags) = match reg {
         "a" => (RegSet::r8(Reg8::A), FlagSet::NONE),
@@ -620,7 +660,6 @@ fn inst_writes_hl(code: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn fold_consecutive_add_a_imm(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
@@ -630,7 +669,7 @@ fn fold_consecutive_add_a_imm(lines: &mut Vec<String>) -> bool {
             && let Some(n1) = next_code(lines, i + 1)
             && let Some(imm2_s) = strip_comment(&lines[n1]).strip_prefix("add a, ")
             && let Some(c2) = parse_u8_imm(imm2_s)
-            && reg_dead_after(lines, &label_pos, n1 + 1, "flags")
+            && reg_dead_after(lines, n1 + 1, "flags")
         {
             let sum = c1.wrapping_add(c2);
             if sum == 0 {
@@ -662,7 +701,6 @@ fn fold_loop_counter_spill(
     lines: &mut Vec<String>,
     multi_fn_ram_syms: Option<&HashSet<String>>,
 ) -> bool {
-    let label_pos = build_label_map(lines);
     // Count how many times each `(__aun_ram + N)` appears across the entire listing.
     let mut ram_refs: HashMap<String, usize> = HashMap::new();
     for line in lines.iter() {
@@ -750,7 +788,7 @@ fn fold_loop_counter_spill(
             lines[i] = format!("    {op} {r}");
             lines[i1] = format!("    ld a, {r}");
             mark_deleted(&mut lines[i2]);
-            if reg_dead_after(lines, &label_pos, mov_r_i + 1, "a") {
+            if reg_dead_after(lines, mov_r_i + 1, "a") {
                 mark_deleted(&mut lines[reload_i]);
             } else {
                 lines[reload_i] = format!("    ld a, {r}");
@@ -847,7 +885,7 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             continue;
         };
         if !is_bc_to_hl(strip_comment(&lines[ft0]), strip_comment(&lines[ft1]))
-            || !reg_dead_after(lines, &label_pos, ft1 + 1, "bc")
+            || !reg_dead_after(lines, ft1 + 1, "bc")
         {
             i += 1;
             continue;
@@ -887,7 +925,7 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
         };
         let ct0 = strip_comment(&lines[t0]);
         let ct1 = strip_comment(&lines[t1]);
-        if is_bc_to_hl(ct0, ct1) && reg_dead_after(lines, &label_pos, t1 + 1, "bc") {
+        if is_bc_to_hl(ct0, ct1) && reg_dead_after(lines, t1 + 1, "bc") {
             mark_deleted(&mut lines[i]);
             mark_deleted(&mut lines[i1]);
             mark_deleted(&mut lines[ft0]);
@@ -905,11 +943,11 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
                 .or_else(|| strip_comment(&lines[t2]).strip_prefix("jp "))
             && let Some((_, l4)) = rest2.split_once(',')
             && let Some(&l4_idx) = label_pos.get(l4.trim())
-            && reg_dead_after(lines, &label_pos, l4_idx + 1, "bc")
+            && reg_dead_after(lines, l4_idx + 1, "bc")
             && let Some(t3) = next_code(lines, t2 + 1)
             && let Some(t4) = next_code(lines, t3 + 1)
             && is_bc_to_hl(strip_comment(&lines[t3]), strip_comment(&lines[t4]))
-            && reg_dead_after(lines, &label_pos, t4 + 1, "bc")
+            && reg_dead_after(lines, t4 + 1, "bc")
         {
             mark_deleted(&mut lines[i]);
             mark_deleted(&mut lines[i1]);
@@ -968,7 +1006,6 @@ fn match_hl_page_expr(lines: &[String], i: usize) -> Option<(usize, u8, &'static
 }
 
 fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut hl_state: Option<(u8, &'static str, u8)> = None;
     let mut i = 0;
@@ -989,8 +1026,8 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
             if let Some((cur_hi, cur_reg, cur_off)) = hl_state
                 && cur_hi == hi
                 && cur_reg == reg
-                && reg_dead_after(lines, &label_pos, last_idx + 1, "a")
-                && reg_dead_after(lines, &label_pos, last_idx + 1, "flags")
+                && reg_dead_after(lines, last_idx + 1, "a")
+                && reg_dead_after(lines, last_idx + 1, "flags")
             {
                 let delta = off.wrapping_sub(cur_off) as i8;
                 if (-2..=2).contains(&delta) {
@@ -1053,7 +1090,6 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
 // ---------------------------------------------------------------------------
 
 fn fold_rmw_a_inc_dec_to_hl(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
@@ -1071,8 +1107,8 @@ fn fold_rmw_a_inc_dec_to_hl(lines: &mut Vec<String>) -> bool {
                 .and_then(|s| s.strip_suffix(", a"))
                 .and_then(parse_direct_mem)
             && addr2 == addr
-            && reg_dead_after(lines, &label_pos, i2 + 1, "a")
-            && reg_dead_after(lines, &label_pos, i2 + 1, "hl")
+            && reg_dead_after(lines, i2 + 1, "a")
+            && reg_dead_after(lines, i2 + 1, "hl")
         {
             let op = if c1 == "inc a" { "inc" } else { "dec" };
             lines[i] = format!("    ld hl, {addr}");
@@ -1095,7 +1131,6 @@ fn fold_rmw_a_inc_dec_to_hl(lines: &mut Vec<String>) -> bool {
 // ---------------------------------------------------------------------------
 
 fn fold_u32_carry_preserving_direct_store(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
@@ -1129,7 +1164,7 @@ fn fold_u32_carry_preserving_direct_store(lines: &mut Vec<String>) -> bool {
                 .map(str::to_string)
             && parse_direct_mem(hl_src) != Some(dst_lo.as_str())
             && parse_direct_mem(de_src) != Some(dst_lo.as_str())
-            && reg_dead_after(lines, &label_pos, i9 + 1, "de")
+            && reg_dead_after(lines, i9 + 1, "de")
         {
             // `ld (dst_lo), hl` preserves the Carry flag on Z80!
             lines[i1] = format!("    ld ({dst_lo}), hl");
@@ -1181,7 +1216,7 @@ fn fold_hoist_hl_test_and_set(lines: &mut Vec<String>) -> bool {
                 .or_else(|| strip_comment(&lines[i2]).strip_prefix("jp "))
             && let Some((_, tgt)) = rest2.split_once(',')
             && let Some(&tgt_idx) = label_pos.get(tgt.trim())
-            && reg_dead_after(lines, &label_pos, tgt_idx + 1, "hl")
+            && reg_dead_after(lines, tgt_idx + 1, "hl")
             && let Some(i3) = next_code(lines, i2 + 1)
             && strip_comment(&lines[i3]) == format!("ld hl, {addr}")
             && let Some(i4) = next_code(lines, i3 + 1)
@@ -1207,87 +1242,10 @@ fn fold_hoist_hl_test_and_set(lines: &mut Vec<String>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Pattern 7b (#460.3): Adjacent `ld hl, BASE + N1` -> `ld hl, BASE + N2` via `inc/dec hl`
-// ---------------------------------------------------------------------------
-
-fn fold_adjacent_hl_sym_addr(lines: &mut Vec<String>) -> bool {
-    let mut changed = false;
-    let mut hl_addr: Option<(String, i32)> = None;
-    let mut i = 0;
-
-    while i < lines.len() {
-        let code = strip_comment(&lines[i]);
-        if code.is_empty() {
-            i += 1;
-            continue;
-        }
-        if is_label(code).is_some() || is_directive(code) {
-            hl_addr = None;
-            i += 1;
-            continue;
-        }
-        if let Some(expr) = code.strip_prefix("ld hl, ")
-            && !expr.starts_with('(')
-            && let Some((base, off)) = parse_sym_offset(expr)
-        {
-            if let Some((ref cur_base, cur_off)) = hl_addr
-                && cur_base == &base
-            {
-                let delta = off - cur_off;
-                if (-2..=2).contains(&delta) {
-                    match delta {
-                        0 => mark_deleted(&mut lines[i]),
-                        1 => lines[i] = "    inc hl".to_string(),
-                        -1 => lines[i] = "    dec hl".to_string(),
-                        2 => lines[i] = "    inc hl\n    inc hl".to_string(),
-                        -2 => lines[i] = "    dec hl\n    dec hl".to_string(),
-                        _ => {}
-                    }
-                    hl_addr = Some((base, off));
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-            }
-            hl_addr = Some((base, off));
-            i += 1;
-            continue;
-        }
-        if code == "inc hl" {
-            if let Some((_, ref mut off)) = hl_addr {
-                *off += 1;
-            }
-        } else if code == "dec hl" {
-            if let Some((_, ref mut off)) = hl_addr {
-                *off -= 1;
-            }
-        } else if (code.starts_with("jr ") || code.starts_with("jp ")) && code.contains(',') {
-            // Conditional branch does not modify HL on the fallthrough path.
-        } else if code.starts_with("djnz ") {
-            // `djnz` only modifies B, preserving HL on the fallthrough path.
-        } else if inst_writes_hl(code) {
-            hl_addr = None;
-        }
-        i += 1;
-    }
-
-    if changed {
-        let expanded: Vec<String> = lines
-            .iter()
-            .filter(|l| l.as_str() != DELETED)
-            .flat_map(|l| l.split('\n').map(String::from))
-            .collect();
-        *lines = expanded;
-    }
-    changed
-}
-
-// ---------------------------------------------------------------------------
 // Pattern 8 (#460.4): Dead `xor a` + `ld d, h; ld e, l; call F` -> `ex de, hl`
 // ---------------------------------------------------------------------------
 
 fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut i = 0;
 
@@ -1296,8 +1254,8 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
 
         // 8a: Dead `xor a` when both `A` and `flags` are dead immediately after it.
         if code == "xor a"
-            && reg_dead_after(lines, &label_pos, i + 1, "a")
-            && reg_dead_after(lines, &label_pos, i + 1, "flags")
+            && reg_dead_after(lines, i + 1, "a")
+            && reg_dead_after(lines, i + 1, "flags")
         {
             mark_deleted(&mut lines[i]);
             changed = true;
@@ -1314,7 +1272,7 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
                 (code == "ld d, h" && c1 == "ld e, l") || (code == "ld e, l" && c1 == "ld d, h");
             let before_djnz = next_code(lines, i1 + 1)
                 .is_some_and(|n| strip_comment(&lines[n]).starts_with("djnz "));
-            if is_hl_to_de && !before_djnz && reg_dead_after(lines, &label_pos, i1 + 1, "hl") {
+            if is_hl_to_de && !before_djnz && reg_dead_after(lines, i1 + 1, "hl") {
                 lines[i] = "    ex de, hl".to_string();
                 mark_deleted(&mut lines[i1]);
                 changed = true;
@@ -1338,7 +1296,6 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
 // ---------------------------------------------------------------------------
 
 fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
-    let label_pos = build_label_map(lines);
     let mut changed = false;
     let mut i = 0usize;
 
@@ -1385,7 +1342,7 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
                 steps += 1;
             }
             if let Some((cur, c_inc, c_st)) = found
-                && reg_dead_after(lines, &label_pos, c_st + 1, "hl")
+                && reg_dead_after(lines, c_st + 1, "hl")
             {
                 lines[i1] = format!("    ld a, (hl)\n    inc hl\n    ld ({mem}), hl");
                 mark_deleted(&mut lines[cur]);
@@ -1766,13 +1723,18 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_adjacent_hl_sym_addr, optimize_lines};
+    use super::super::buffer::LineBuffer;
+    use super::{fold_adjacent_hl_sym_addrs_final, optimize_lines};
+    use crate::lir::LirLine;
 
     fn optimize_str(asm: &str) -> (String, bool) {
         let mut lines: Vec<String> = asm.lines().map(String::from).collect();
         let changed = optimize_lines(&mut lines, None);
-        let changed_final = fold_adjacent_hl_sym_addr(&mut lines);
-        (lines.join("\n"), changed || changed_final)
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(&lines));
+        let final_buf = fold_adjacent_hl_sym_addrs_final(&buf);
+        let final_lines = LirLine::into_legacy_lines(final_buf.into_vec());
+        let changed_final = final_lines != lines;
+        (final_lines.join("\n"), changed || changed_final)
     }
 
     #[test]

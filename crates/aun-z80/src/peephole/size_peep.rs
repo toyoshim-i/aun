@@ -146,90 +146,133 @@ pub(super) const DELETED_LINE: &str = "\0";
 /// Collapses BCD equality/inequality compare tails that materialize `0/1` into `A` and
 /// immediately test `or a; jr/jp nz|z, target` into a direct branch from the compare loop (#306).
 pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, bool) {
-    let raw: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    let n = raw.len();
+    use crate::lir::{AluOp8, Cond, LirInst, LirItem, Op8, Reg8};
+
+    let n = lines.len();
     if n < 7 {
-        return (
-            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
-            false,
-        );
+        return (LineBuffer::from(lines.to_vec()), false);
     }
 
-    let mut out = raw.clone();
+    let is_xor_a = |line: &LirLine| {
+        matches!(
+            line.item,
+            LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+    };
+    let is_ld_a_1 = |line: &LirLine| {
+        matches!(
+            line.item,
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Imm(1),
+            })
+        )
+    };
+    let is_or_a = |line: &LirLine| {
+        matches!(
+            line.item,
+            LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+    };
+    fn uncond_jmp(line: &LirLine) -> Option<&str> {
+        match &line.item {
+            LirItem::Inst(
+                LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target },
+            ) => Some(target.as_str()),
+            _ => None,
+        }
+    }
+    fn cond_jmp(line: &LirLine) -> Option<(bool, Cond, &str)> {
+        match &line.item {
+            LirItem::Inst(LirInst::Jr {
+                cond: Some(c),
+                target,
+            }) => Some((true, *c, target.as_str())),
+            LirItem::Inst(LirInst::Jp {
+                cond: Some(c),
+                target,
+            }) => Some((false, *c, target.as_str())),
+            _ => None,
+        }
+    }
+    fn label_name(line: &LirLine) -> Option<&str> {
+        match &line.item {
+            LirItem::Label(l) => Some(l.as_str()),
+            _ => None,
+        }
+    }
+
+    let mut out: Vec<Option<LirLine>> = lines.iter().cloned().map(Some).collect();
     let mut changed = false;
     let mut i = 0usize;
     while i + 6 < n {
-        // Match the 7-line BCD eq/ne materialization + branch tail:
-        //   [i+0]: `xor a`           OR `ld a, 0x01` / `ld a, #0x01`
-        //   [i+1]: `jr/jp <done>`
-        //   [i+2]: `<diff>:`
-        //   [i+3]: `ld a, 0x01`      OR `xor a`
-        //   [i+4]: `<done>:`
-        //   [i+5]: `or a`
-        //   [i+6]: `jr/jp nz|z, <tgt>`
-        let is_ne_pat = is_trimmed_inst(&out[i], "xor a")
-            && (is_trimmed_inst(&out[i + 3], "ld a, 0x01")
-                || is_trimmed_inst(&out[i + 3], "ld a, #0x01")
-                || is_trimmed_inst(&out[i + 3], "ld a, 1")
-                || is_trimmed_inst(&out[i + 3], "ld a, #1"));
-        let is_eq_pat = (is_trimmed_inst(&out[i], "ld a, 0x01")
-            || is_trimmed_inst(&out[i], "ld a, #0x01")
-            || is_trimmed_inst(&out[i], "ld a, 1")
-            || is_trimmed_inst(&out[i], "ld a, #1"))
-            && is_trimmed_inst(&out[i + 3], "xor a");
-
+        let (Some(l0), Some(l1), Some(l2), Some(l3), Some(l4), Some(l5), Some(l6)) = (
+            &out[i],
+            &out[i + 1],
+            &out[i + 2],
+            &out[i + 3],
+            &out[i + 4],
+            &out[i + 5],
+            &out[i + 6],
+        ) else {
+            i += 1;
+            continue;
+        };
+        let is_ne_pat = is_xor_a(l0) && is_ld_a_1(l3);
+        let is_eq_pat = is_ld_a_1(l0) && is_xor_a(l3);
         if !(is_ne_pat || is_eq_pat) {
             i += 1;
             continue;
         }
-        let Some((_, done_jmp)) = parse_uncond_jump(&out[i + 1]) else {
+        let Some(done_jmp) = uncond_jmp(l1) else {
             i += 1;
             continue;
         };
-        let Some(diff_lbl) = parse_label(&out[i + 2]) else {
+        let Some(diff_lbl) = label_name(l2) else {
             i += 1;
             continue;
         };
-        let Some(done_lbl) = parse_label(&out[i + 4]) else {
+        let Some(done_lbl) = label_name(l4) else {
             i += 1;
             continue;
         };
         if done_jmp != done_lbl
             || !diff_lbl.contains("_bcd_cmp_diff_")
             || !done_lbl.contains("_bcd_cmp_done_")
-            || !is_trimmed_inst(&out[i + 5], "or a")
+            || !is_or_a(l5)
         {
             i += 1;
             continue;
         }
-        let Some((br_mn, br_cc, tgt)) = parse_cond_jump(&out[i + 6]) else {
+        let Some((br_is_jr, br_cc, tgt)) = cond_jmp(l6) else {
             i += 1;
             continue;
         };
-        if !matches!(br_cc, "z" | "nz") {
+        if !matches!(br_cc, Cond::Z | Cond::NZ) {
             i += 1;
             continue;
         }
 
         let diff_lbl_s = diff_lbl.to_string();
         let done_lbl_s = done_lbl.to_string();
-        let br_mn_s = br_mn.to_string();
         let tgt_s = tgt.to_string();
+        let diff_jumps_to_tgt = (is_ne_pat && br_cc == Cond::NZ) || (is_eq_pat && br_cc == Cond::Z);
 
-        // Determine whether mismatch (`diff`) jumps to `tgt` or falls through:
-        // - Ne (`diff` sets A=1): `nz` => diff jumps to `tgt`; `z` => equal jumps to `tgt`.
-        // - Eq (`diff` sets A=0): `z`  => diff jumps to `tgt`; `nz` => equal jumps to `tgt`.
-        let diff_jumps_to_tgt = (is_ne_pat && br_cc == "nz") || (is_eq_pat && br_cc == "z");
-
-        // Find all `jr nz, <diff>` / `jp nz, <diff>` in the preceding ~24 lines.
         let scan_start = i.saturating_sub(24);
-        let mut diff_refs = Vec::new();
-        for (idx, line) in out.iter().enumerate().take(i).skip(scan_start) {
-            if let Some((jmn, jcc, jtgt)) = parse_cond_jump(line)
-                && jcc == "nz"
+        let mut diff_refs: Vec<(usize, bool)> = Vec::new();
+        for (idx, slot) in out.iter().enumerate().take(i).skip(scan_start) {
+            if let Some(line) = slot
+                && let Some((j_is_jr, jcc, jtgt)) = cond_jmp(line)
+                && jcc == Cond::NZ
                 && jtgt == diff_lbl_s
             {
-                diff_refs.push((idx, jmn.to_string()));
+                diff_refs.push((idx, j_is_jr));
             }
         }
         if diff_refs.is_empty() {
@@ -237,8 +280,7 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
             continue;
         }
 
-        // Ensure `diff_lbl` and `done_lbl` are not referenced anywhere else.
-        let other_refs = out.iter().enumerate().any(|(idx, line)| {
+        let other_refs = out.iter().enumerate().any(|(idx, slot)| {
             if idx == i + 1
                 || idx == i + 2
                 || idx == i + 4
@@ -246,47 +288,50 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
             {
                 return false;
             }
-            line.contains(&diff_lbl_s) || line.contains(&done_lbl_s)
+            slot.as_ref()
+                .is_some_and(|l| l.contains(&diff_lbl_s) || l.contains(&done_lbl_s))
         });
         if other_refs {
             i += 1;
             continue;
         }
 
+        let make_jmp = |is_jr: bool, cond: Option<Cond>, target: String| -> LirLine {
+            if is_jr {
+                LirLine::from(LirInst::Jr { cond, target })
+            } else {
+                LirLine::from(LirInst::Jp { cond, target })
+            }
+        };
+
         if diff_jumps_to_tgt {
-            // Mismatch jumps directly to `tgt`; equal falls through!
             for (idx, _) in diff_refs {
-                out[idx] = format!("    {br_mn_s} nz, {tgt_s}");
+                out[idx] = Some(make_jmp(br_is_jr, Some(Cond::NZ), tgt_s.clone()));
             }
             for slot in &mut out[i..=i + 6] {
-                *slot = DELETED_LINE.to_string();
+                *slot = None;
             }
         } else {
-            // Equal jumps to `tgt`; mismatch jumps to `done_lbl` (fallthrough).
-            for (idx, jmn) in diff_refs {
-                out[idx] = format!("    {jmn} nz, {done_lbl_s}");
+            for (idx, j_is_jr) in diff_refs {
+                out[idx] = Some(make_jmp(j_is_jr, Some(Cond::NZ), done_lbl_s.clone()));
             }
-            out[i] = format!("    {br_mn_s} {tgt_s}");
-            out[i + 1] = DELETED_LINE.to_string();
-            out[i + 2] = DELETED_LINE.to_string();
-            out[i + 3] = DELETED_LINE.to_string();
+            out[i] = Some(make_jmp(br_is_jr, None, tgt_s));
+            out[i + 1] = None;
+            out[i + 2] = None;
+            out[i + 3] = None;
             // keep out[i + 4] (`<done>:`)
-            out[i + 5] = DELETED_LINE.to_string();
-            out[i + 6] = DELETED_LINE.to_string();
+            out[i + 5] = None;
+            out[i + 6] = None;
         }
         changed = true;
         i += 7;
     }
 
     if !changed {
-        return (
-            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
-            false,
-        );
+        return (LineBuffer::from(lines.to_vec()), false);
     }
-    let filtered: Vec<String> = out.into_iter().filter(|l| l != DELETED_LINE).collect();
     (
-        LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
+        LineBuffer::from(out.into_iter().flatten().collect::<Vec<_>>()),
         true,
     )
 }
@@ -1429,91 +1474,114 @@ pub(super) fn parse_u16_lit(s: &str) -> Option<u16> {
     }
 }
 
-/// Returns `true` if Z80 instruction line `t` reads or writes `h`, `l`, `hl`, or `(hl)`,
-/// or is a control-flow / call / label / directive barrier.
-fn line_touches_hl_or_barrier(t: &str) -> bool {
-    if t.starts_with(';') {
-        return t.contains("@aun:volatile_") || t.contains("@aun:asm_");
+/// Returns `true` if `line` touches `HL` or is a control-flow / barrier / label / directive.
+fn lir_touches_hl_or_barrier(line: &LirLine) -> bool {
+    use crate::lir::{ControlFlow, LirItem, LirRegion, Reg16, RegSet};
+    if line.inline_asm
+        || line.annotations.barrier
+        || matches!(
+            line.annotations.region,
+            Some(
+                LirRegion::VolatileBegin
+                    | LirRegion::VolatileEnd
+                    | LirRegion::AsmBegin
+                    | LirRegion::AsmEnd
+            )
+        )
+    {
+        return true;
     }
-    if t.is_empty() {
+    match &line.item {
+        LirItem::Blank | LirItem::Comment(_) => false,
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || eff.flow != ControlFlow::Next
+                || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::HL))
+        }
+        _ => true,
+    }
+}
+
+fn line_touches_hl_or_barrier(t: &str) -> bool {
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    if t.ends_with(':') || t.starts_with('.') {
-        return true;
+    if trimmed.starts_with(';') {
+        return trimmed.contains("@aun:volatile_") || trimmed.contains("@aun:asm_");
     }
-    let (mn, rest) = match t.split_once(' ') {
-        Some((m, r)) => (m, r.trim()),
-        None => (t, ""),
-    };
-    if matches!(
-        mn,
-        "jp" | "jr"
-            | "djnz"
-            | "call"
-            | "rst"
-            | "ret"
-            | "reti"
-            | "retn"
-            | "ex"
-            | "exx"
-            | "ldir"
-            | "lddr"
-            | "ldi"
-            | "ldd"
-            | "cpir"
-            | "cpdr"
-            | "cpi"
-            | "cpd"
-    ) {
-        return true;
+    lir_touches_hl_or_barrier(&LirLine::from_cached_spelling(trimmed.to_string(), false))
+}
+
+fn sym_expr_base_off(expr: &crate::lir::SymExpr) -> Option<(String, i32)> {
+    use crate::lir::SymExpr;
+    match expr {
+        SymExpr::Sym(s) => Some((s.clone(), 0)),
+        SymExpr::SymOffset(s, off) => Some((s.clone(), i32::from(*off))),
+        SymExpr::Addr(a) => Some((String::new(), i32::from(*a))),
     }
-    // Check if any register token in `rest` is `h`, `l`, or `hl`.
-    rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| matches!(tok, "h" | "l" | "hl"))
 }
 
 /// Shares an `HL` base pointer (`ld hl, base` + `inc hl`/`dec hl`) across consecutive
 /// static 8-bit loads/stores within `±2` bytes of each other in an `HL`-free span when
 /// strictly smaller in encoded bytes (#342).
 pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
-    let raw: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    let n = raw.len();
+    use super::liveness::{build_label_pos, collect_fn_spans, is_dead_at_for_bc_removal};
+    use crate::lir::{FlagSet, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr};
+
+    let n = lines.len();
     if n < 3 {
-        return (
-            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
-            false,
-        );
+        return (LineBuffer::from(lines.to_vec()), false);
     }
+
+    let kinds: Vec<super::RuleKind> = lines.iter().map(super::rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let label_maps: Vec<HashMap<&str, usize>> = fn_spans
+        .iter()
+        .map(|&(s, e)| build_label_pos(&kinds, s, e))
+        .collect();
+    let is_dead_in_fn = |idx: usize, regs: RegSet| -> bool {
+        let Some(fi) = fn_spans.iter().position(|&(s, e)| idx >= s && idx < e) else {
+            return false;
+        };
+        is_dead_at_for_bc_removal(
+            lines,
+            &kinds,
+            fn_spans[fi].1,
+            &label_maps[fi],
+            idx,
+            regs,
+            FlagSet::NONE,
+        )
+    };
 
     #[derive(Clone)]
     enum AccessKind {
         LoadA,
         StoreA,
-        StoreImm(usize, String), // (ld_imm_idx, imm_str)
+        StoreImm(usize, u8),
     }
     #[derive(Clone)]
     struct Access {
         inst_idx: usize,
         sym: String,
-        off: u16,
-        raw_inner: String,
+        off: i32,
+        addr: SymExpr,
         kind: AccessKind,
     }
 
-    let mut inserts_before: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut replace_line: std::collections::HashMap<usize, String> =
-        std::collections::HashMap::new();
+    let mut inserts_before: HashMap<usize, Vec<LirLine>> = HashMap::new();
+    let mut replace_line: HashMap<usize, Option<LirLine>> = HashMap::new();
     let mut changed = false;
 
     let mut pos = 0usize;
     while pos < n {
-        // Find maximal `HL`-free / barrier-free span `[span_start .. span_end)`.
-        while pos < n && line_touches_hl_or_barrier(raw[pos].trim()) {
+        while pos < n && lir_touches_hl_or_barrier(&lines[pos]) {
             pos += 1;
         }
         let span_start = pos;
-        while pos < n && !line_touches_hl_or_barrier(raw[pos].trim()) {
+        while pos < n && !lir_touches_hl_or_barrier(&lines[pos]) {
             pos += 1;
         }
         let span_end = pos;
@@ -1521,61 +1589,61 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
             continue;
         }
 
-        // Collect static 8-bit accesses in `[span_start .. span_end)`.
         let mut accesses: Vec<Access> = Vec::new();
         let mut k = span_start;
         while k < span_end {
-            if let Some(("a", addr)) = parse_ld_pair(&raw[k])
-                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
+            if let LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) = &lines[k].item
+                && let Some((sym, off)) = sym_expr_base_off(addr)
             {
                 accesses.push(Access {
                     inst_idx: k,
                     sym,
                     off,
-                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
+                    addr: addr.clone(),
                     kind: AccessKind::LoadA,
                 });
                 k += 1;
                 continue;
             }
             if k + 1 < span_end
-                && let Some(("a", imm_s)) = parse_ld_pair(&raw[k])
-                && parse_u8_imm(imm_s).is_some()
-                && let Some((addr, "a")) = parse_ld_pair(&raw[k + 1])
-                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
-                && is_reg8_dead_forward(&raw, k + 2, "a")
+                && let LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(imm),
+                }) = &lines[k].item
+                && let LirItem::Inst(LirInst::StMem8 { addr, src: Reg8::A }) = &lines[k + 1].item
+                && let Some((sym, off)) = sym_expr_base_off(addr)
+                && is_dead_in_fn(k + 2, RegSet::r8(Reg8::A))
             {
                 accesses.push(Access {
                     inst_idx: k + 1,
                     sym,
                     off,
-                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
-                    kind: AccessKind::StoreImm(k, imm_s.to_string()),
+                    addr: addr.clone(),
+                    kind: AccessKind::StoreImm(k, *imm),
                 });
                 k += 2;
                 continue;
             }
-            if let Some((addr, "a")) = parse_ld_pair(&raw[k])
-                && let Some((sym, off, _)) = parse_static_addr_mem(addr)
+            if let LirItem::Inst(LirInst::StMem8 { addr, src: Reg8::A }) = &lines[k].item
+                && let Some((sym, off)) = sym_expr_base_off(addr)
             {
                 accesses.push(Access {
                     inst_idx: k,
                     sym,
                     off,
-                    raw_inner: addr[1..addr.len() - 1].trim().to_string(),
+                    addr: addr.clone(),
                     kind: AccessKind::StoreA,
                 });
             }
             k += 1;
         }
 
-        // Partition accesses into contiguous runs with same `sym` and `|delta| <= 2`.
         let mut r = 0usize;
         while r < accesses.len() {
             let mut end = r + 1;
             while end < accesses.len()
                 && accesses[end].sym == accesses[end - 1].sym
-                && (i32::from(accesses[end].off) - i32::from(accesses[end - 1].off)).abs() <= 2
+                && (accesses[end].off - accesses[end - 1].off).abs() <= 2
             {
                 end += 1;
             }
@@ -1585,10 +1653,9 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
                 let mut new_bytes = 3usize; // `ld hl, first`
                 for (ri, acc) in run.iter().enumerate() {
                     if ri > 0 {
-                        new_bytes += (i32::from(acc.off) - i32::from(run[ri - 1].off))
-                            .unsigned_abs() as usize;
+                        new_bytes += (acc.off - run[ri - 1].off).unsigned_abs() as usize;
                     }
-                    match &acc.kind {
+                    match acc.kind {
                         AccessKind::LoadA | AccessKind::StoreA => {
                             orig_bytes += 3;
                             new_bytes += 1;
@@ -1600,7 +1667,7 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
                     }
                 }
                 let last_idx = run.last().unwrap().inst_idx;
-                if new_bytes < orig_bytes && is_hl_dead_forward(&raw, last_idx + 1) {
+                if new_bytes < orig_bytes && is_dead_in_fn(last_idx + 1, RegSet::r16(Reg16::HL)) {
                     let first = &run[0];
                     let first_pos = match first.kind {
                         AccessKind::StoreImm(ld_idx, _) => ld_idx,
@@ -1609,14 +1676,17 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
                     inserts_before
                         .entry(first_pos)
                         .or_default()
-                        .push(format!("    ld hl, {}", first.raw_inner));
+                        .push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::HL,
+                            val: first.addr.clone(),
+                        }));
                     for (ri, acc) in run.iter().enumerate() {
                         if ri > 0 {
-                            let delta = i32::from(acc.off) - i32::from(run[ri - 1].off);
+                            let delta = acc.off - run[ri - 1].off;
                             let step_inst = if delta > 0 {
-                                "    inc hl"
+                                LirInst::Inc16(Reg16::HL)
                             } else {
-                                "    dec hl"
+                                LirInst::Dec16(Reg16::HL)
                             };
                             let target_pos = match acc.kind {
                                 AccessKind::StoreImm(ld_idx, _) => ld_idx,
@@ -1626,19 +1696,33 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
                                 inserts_before
                                     .entry(target_pos)
                                     .or_default()
-                                    .push(step_inst.to_string());
+                                    .push(LirLine::from(step_inst.clone()));
                             }
                         }
-                        match &acc.kind {
+                        match acc.kind {
                             AccessKind::LoadA => {
-                                replace_line.insert(acc.inst_idx, "    ld a, (hl)".to_string());
+                                replace_line.insert(
+                                    acc.inst_idx,
+                                    Some(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::HlInd,
+                                    })),
+                                );
                             }
                             AccessKind::StoreA => {
-                                replace_line.insert(acc.inst_idx, "    ld (hl), a".to_string());
+                                replace_line.insert(
+                                    acc.inst_idx,
+                                    Some(LirLine::from(LirInst::StHlInd8 {
+                                        src: Op8::Reg(Reg8::A),
+                                    })),
+                                );
                             }
                             AccessKind::StoreImm(ld_idx, imm) => {
-                                replace_line.insert(*ld_idx, DELETED_LINE.to_string());
-                                replace_line.insert(acc.inst_idx, format!("    ld (hl), {imm}"));
+                                replace_line.insert(ld_idx, None);
+                                replace_line.insert(
+                                    acc.inst_idx,
+                                    Some(LirLine::from(LirInst::StHlInd8 { src: Op8::Imm(imm) })),
+                                );
                             }
                         }
                     }
@@ -1650,66 +1734,117 @@ pub(super) fn share_hl_static_base(lines: &LineBuffer) -> (LineBuffer, bool) {
     }
 
     if !changed {
-        return (
-            LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
-            false,
-        );
+        return (LineBuffer::from(lines.to_vec()), false);
     }
 
-    let mut out = Vec::with_capacity(n + 16);
-    for (idx, line) in raw.into_iter().enumerate() {
+    let mut out: Vec<LirLine> = Vec::with_capacity(n + 16);
+    for (idx, line) in lines.iter().enumerate() {
         if let Some(ins) = inserts_before.remove(&idx) {
             out.extend(ins);
         }
         if let Some(rep) = replace_line.remove(&idx) {
-            if rep != DELETED_LINE {
-                out.push(rep);
+            if let Some(l) = rep {
+                out.push(l);
             }
         } else {
-            out.push(line);
+            out.push(line.clone());
         }
     }
+
     // Fold newly exposed `ld a, (hl); ld r, a` -> `ld r, (hl)` and
     // `ld a, r; [inc/dec hl]*; ld (hl), a` -> `[inc/dec hl]*; ld (hl), r` when `A` is dead (#557).
-    let out_len = out.len();
+    let out_kinds: Vec<super::RuleKind> = out.iter().map(super::rule_view).collect();
+    let out_spans = collect_fn_spans(&out, &out_kinds);
+    let out_label_maps: Vec<HashMap<&str, usize>> = out_spans
+        .iter()
+        .map(|&(s, e)| build_label_pos(&out_kinds, s, e))
+        .collect();
+    let a_dead_out = |idx: usize| -> bool {
+        let Some(fi) = out_spans.iter().position(|&(s, e)| idx >= s && idx < e) else {
+            return false;
+        };
+        is_dead_at_for_bc_removal(
+            &out,
+            &out_kinds,
+            out_spans[fi].1,
+            &out_label_maps[fi],
+            idx,
+            RegSet::r8(Reg8::A),
+            FlagSet::NONE,
+        )
+    };
+    let mut keep = vec![true; out.len()];
+    let mut edits: HashMap<usize, LirLine> = HashMap::new();
     let mut j = 0usize;
-    while j < out_len {
-        if j + 1 < out_len
-            && let Some(("a", "(hl)")) = parse_ld_pair(&out[j])
-            && let Some((r, "a")) = parse_ld_pair(&out[j + 1])
-            && is_gpr8(r)
-            && is_reg8_dead_forward(&out, j + 2, "a")
+    while j < out.len() {
+        if j + 1 < out.len()
+            && matches!(
+                out[j].item,
+                LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::HlInd
+                })
+            )
+            && let LirItem::Inst(LirInst::Ld8 {
+                dst: r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L),
+                src: Op8::Reg(Reg8::A),
+            }) = out[j + 1].item
+            && a_dead_out(j + 2)
         {
-            let r_s = r.to_string();
-            out[j] = format!("    ld {r_s}, (hl)");
-            out[j + 1] = DELETED_LINE.to_string();
+            edits.insert(
+                j,
+                LirLine::from(LirInst::Ld8 {
+                    dst: r,
+                    src: Op8::HlInd,
+                }),
+            );
+            keep[j + 1] = false;
             j += 2;
             continue;
         }
-        if let Some(("a", r)) = parse_ld_pair(&out[j])
-            && matches!(r, "b" | "c" | "d" | "e")
+        if let LirItem::Inst(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Reg(r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E)),
+        }) = out[j].item
         {
             let mut k = j + 1;
-            while k < out_len
-                && (is_trimmed_inst(&out[k], "inc hl") || is_trimmed_inst(&out[k], "dec hl"))
+            while k < out.len()
+                && matches!(
+                    out[k].item,
+                    LirItem::Inst(LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL))
+                )
             {
                 k += 1;
             }
-            if k < out_len
-                && parse_ld_pair(&out[k]) == Some(("(hl)", "a"))
-                && is_reg8_dead_forward(&out, k + 1, "a")
+            if k < out.len()
+                && matches!(
+                    out[k].item,
+                    LirItem::Inst(LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A)
+                    })
+                )
+                && a_dead_out(k + 1)
             {
-                let r_s = r.to_string();
-                out[j] = DELETED_LINE.to_string();
-                out[k] = format!("    ld (hl), {r_s}");
+                keep[j] = false;
+                edits.insert(k, LirLine::from(LirInst::StHlInd8 { src: Op8::Reg(r) }));
                 j = k + 1;
                 continue;
             }
         }
         j += 1;
     }
-    out.retain(|l| l != DELETED_LINE);
-    (LineBuffer::from(LirLine::parse_legacy_lines(&out)), true)
+    let final_out: Vec<LirLine> = out
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, l)| {
+            if !keep[idx] {
+                None
+            } else {
+                Some(edits.remove(&idx).unwrap_or(l))
+            }
+        })
+        .collect();
+    (LineBuffer::from(final_out), true)
 }
 
 #[cfg(test)]
