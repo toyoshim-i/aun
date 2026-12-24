@@ -120,13 +120,14 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
 /// When `allow_auto` is `false` (e.g. `size` mode), only loops carrying an explicit
 /// `#[unroll(P%)]` hint (`P > 0`) are unrolled.
 pub fn unroll_small_constant_loops_with_mode(func: &mut IrFunction, allow_auto: bool) -> bool {
-    unroll_small_constant_loops_with_policy(func, allow_auto, false)
+    unroll_small_constant_loops_with_policy(func, allow_auto, false, false)
 }
 
 pub(crate) fn unroll_small_constant_loops_with_policy(
     func: &mut IrFunction,
     allow_auto: bool,
     preserve_byte_copy_loops: bool,
+    compact: bool,
 ) -> bool {
     let cfg = Cfg::build(func);
     let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
@@ -573,6 +574,13 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
             // Full unroll of tiny 2..=8 local-array / IV-branching loops folds static IV branches
             // and unlocks whole-function SROA (#300, #302, #332, #523).
             trip_n as usize
+        } else if compact
+            && trip_n > 8
+            && func.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 96
+        {
+            // In large functions, expanding inner loops pushes private slots
+            // beyond short displacement range. Keep explicit hints and SROA.
+            continue;
         } else if func.is_hot {
             // Automatic efficiency-based unrolling for `#[hot]` loops in `speed` mode:
             // target 95% useful work (`B / (B + J/U) >= 0.95`) within a 512-inst safety cap.

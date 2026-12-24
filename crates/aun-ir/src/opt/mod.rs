@@ -135,6 +135,8 @@ pub struct OptConfig {
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
     pub unroll_small_loops: bool,
+    /// Limit loop duplication on targets with tight executable SRAM (#918).
+    pub compact_loops: bool,
     /// Keep scalar byte-copy loops intact for backend-specific copy instructions.
     pub preserve_byte_copy_loops: bool,
     /// Shifts fold into arithmetic operands, so avoid introducing wide mask constants.
@@ -165,6 +167,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: true,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -187,6 +190,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -209,6 +213,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -231,6 +236,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -254,6 +260,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -277,6 +284,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -300,6 +308,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -323,6 +332,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: true,
             fold_narrow_mul_shr16: true,
@@ -345,6 +355,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: true,
             fold_narrow_mul_shr16: false,
@@ -367,6 +378,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
+            compact_loops: true,
             preserve_byte_copy_loops: true,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -389,6 +401,7 @@ impl OptConfig {
             assertions_enabled: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
+            compact_loops: false,
             preserve_byte_copy_loops: false,
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
@@ -1275,8 +1288,9 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
         changed |= dce(func);
         if cfg.unroll_small_loops {
-            changed |= crate::loop_opt::unswitch_hot_invariant_loop_branches_tracking(
+            changed |= crate::loop_opt::unswitch_with_policy(
                 func,
+                cfg.compact_loops,
                 &mut conjunctive_unswitched,
             );
         }
@@ -1290,6 +1304,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
                 func,
                 cfg.unroll_small_loops,
                 cfg.preserve_byte_copy_loops,
+                cfg.compact_loops,
             ) || crate::loop_opt::unroll_hot_runtime_loops_2x_with_policy(
                 func,
                 cfg.unroll_small_loops,

@@ -238,6 +238,7 @@ fn arm_side_effect_score(
 fn find_candidate(
     func: &IrFunction,
     cfg: &Cfg,
+    compact: bool,
     conjunctive_done: &HashSet<BlockId>,
 ) -> Option<Candidate> {
     let entry = cfg.entry_block()?;
@@ -287,6 +288,15 @@ fn find_candidate(
         for &b in &body {
             let bb = &func.blocks[*idx.get(&b)?];
             n_insts += bb.insts.len();
+            // Calls beyond four argument registers duplicate stack setup (#918).
+            if compact && bb.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } if args.len() > 4
+                )
+            }) {
+                continue 'loops;
+            }
             if !bb.insts.iter().all(clonable) {
                 continue 'loops;
             }
@@ -556,11 +566,19 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
     func: &mut IrFunction,
     conjunctive_done: &mut HashSet<BlockId>,
 ) -> bool {
+    unswitch_with_policy(func, false, conjunctive_done)
+}
+
+pub(crate) fn unswitch_with_policy(
+    func: &mut IrFunction,
+    compact: bool,
+    conjunctive_done: &mut HashSet<BlockId>,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
     let cfg = Cfg::build(func);
-    let Some(cand) = find_candidate(func, &cfg, conjunctive_done) else {
+    let Some(cand) = find_candidate(func, &cfg, compact, conjunctive_done) else {
         return false;
     };
     if cand.conjunctive {

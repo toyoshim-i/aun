@@ -2337,3 +2337,34 @@ pub fn check_sum() -> u32 {
         (10 + 11 + 12 + 13) + (20 + 21 + 22 + 23)
     );
 }
+
+#[test]
+fn issue918_do_not_duplicate_calls_across_invariant_branches() {
+    let src = r#"
+        static mut A: [u32;32] = [0u32;32];
+        #[inline(never)]
+        pub fn step(x:u32,a:u32,b:u32,c:u32,d:u32)->u32 { (x *% a) ^ b ^ c ^ d }
+        #[hot]
+        pub fn render(flag:bool, seed:u32) -> u32 {
+            let mut s = seed;
+            for i in 0u32..32u32 {
+                s = step(s, i, seed, s, i);
+                if flag { A[i] = s; } else { A[i] = s +% 1u32; }
+            }
+            s
+        }
+    "#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = out
+        .asm_listing
+        .split("__aun_fn_1_render:\n")
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        asm.lines()
+            .filter(|l| l.trim().starts_with("call ") && l.contains("step"))
+            .count(),
+        1,
+        "{asm}"
+    );
+}
