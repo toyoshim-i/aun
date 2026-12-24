@@ -17,6 +17,7 @@ mod range;
 mod stmt;
 #[cfg(test)]
 mod tests;
+mod weak;
 
 pub(super) use range::IntRange;
 
@@ -129,6 +130,7 @@ pub struct Checker {
     /// Struct names with an `#[iterable]` impl block supporting scalar-state `for` loops.
     pub(super) iterable_structs: std::collections::HashSet<String>,
     pub(super) top_fn_ids: Vec<u32>,
+    empty_hooks: std::collections::HashSet<u32>,
     pub(super) current_self_machine: Option<u32>,
     pub(super) current_self_type: Option<(String, IrType)>,
     pub(super) queue_spsc_accesses: Vec<(usize, u32, bool, Span)>,
@@ -402,6 +404,8 @@ impl Checker {
     }
 
     pub fn check_and_lower(file: &File) -> Result<IrProgram, Vec<Diagnostic>> {
+        let (resolved, hooks) = weak::prepare(file)?;
+        let file = resolved.as_ref();
         let mut checker = Self {
             program: IrProgram::default(),
             diagnostics: Vec::new(),
@@ -442,6 +446,7 @@ impl Checker {
             fn_ref_return_param: HashMap::new(),
             iterable_structs: std::collections::HashSet::new(),
             top_fn_ids: Vec::new(),
+            empty_hooks: Default::default(),
             current_self_machine: None,
             current_self_type: None,
             queue_spsc_accesses: Vec::new(),
@@ -457,6 +462,7 @@ impl Checker {
             dyn_bank_switch_fns: HashMap::new(),
         };
         checker.collect_items(file);
+        checker.bind_hooks(hooks);
         checker.prepare_dynamic_bank_globals();
         // Static initializers do not go through expression lowering.
         for item in &file.items {
@@ -1200,6 +1206,13 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn emit_call(&mut self, inst: IrInst, callee_id: u32, span: Span) {
+        // Argument expressions have already been evaluated and checked. Avoid
+        // introducing parameter slots for an empty default during inlining.
+        if matches!(inst, IrInst::Call { dst: None, .. })
+            && self.checker.empty_hooks.contains(&callee_id)
+        {
+            return;
+        }
         let fn_id = self.func().id;
         let bb_id = self.cur_bb;
         let inst_idx = self.func().blocks[bb_id as usize].insts.len();

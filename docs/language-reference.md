@@ -493,6 +493,31 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 
 ---
 
+### 8.4 Optional hooks
+
+A free function marked `#[weak]` supplies a whole-program default. A public
+definition of the same symbol takes precedence regardless of source order.
+Use an explicit hook name when the functions live in different modules.
+
+```aun
+mod usb {
+    #[weak(usb_send)]
+    pub fn trace(ep: u8, buf: &[u8]) {}
+}
+
+mod logger {
+    #[override(usb_send)]
+    fn record(ep: u8, buf: &[u8]) { /* record the transaction */ }
+}
+```
+
+With plain `#[weak]`, the key is the resolved function name. A hook may
+have one default and one implementation. Their parameter and return types,
+range constraints and safety must agree. Selection happens before call
+lowering. No runtime dispatch table or C export is required for the default.
+In release builds an unused empty default and pure argument setup disappear.
+Argument expressions with side effects still run.
+
 ## 9. Attributes Summary
 
 | Attribute | Target | Effect |

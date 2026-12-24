@@ -732,3 +732,35 @@ fn ch559_e2e_issue922_conditional_local_slice_binding_no_xdata_spill() {
         }
     }
 }
+
+#[test]
+fn issue925_optional_usb_hook() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+        #[space(XData)]
+        static mut REQ: [u8; 8] @ 0x0080;
+        #[space(XData)]
+        static mut OUT_X: [u8; 8] @ 0x0100;
+        #[weak]
+        pub fn usb_log(ep: u8, buf: &[u8]) {}
+        pub fn main() {
+            REQ[0] = 17u8;
+            usb_log(3u8, &REQ);
+        }
+    "#;
+    let (empty, _) = compile_and_run_ch559(src, 100_000, true);
+    let (baseline, _) =
+        compile_and_run_ch559(&src.replace("usb_log(3u8, &REQ);", ""), 100_000, true);
+    assert_eq!(empty.intel_hex, baseline.intel_hex);
+    assert!(!empty.asm_listing.contains("usb_log:"));
+    let logger = format!("{src}\npub fn usb_log(ep:u8, buf:&[u8]) {{ OUT_X[0] = ep +% buf[0]; }}");
+    for release in [false, true] {
+        let (_, sim) = compile_and_run_ch559(&logger, 100_000, release);
+        assert_eq!(sim.memory.xram[0x0100], 20);
+    }
+}

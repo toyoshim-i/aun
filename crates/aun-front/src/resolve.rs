@@ -1114,6 +1114,7 @@ impl Resolver {
                 Item::Fn(f) => {
                     if is_unit_root
                         && f.is_pub
+                        && !f.attrs.iter().any(|a| a.name == "weak")
                         && let Some(prev) = seen_pub_fns.insert(f.name.clone(), f.span)
                     {
                         let _ = prev;
