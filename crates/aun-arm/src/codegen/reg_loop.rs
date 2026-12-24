@@ -1554,7 +1554,11 @@ impl<'a> Codegen<'a> {
                 }
             }
 
-            // Verify no `StoreLocal { slot }` can execute while `dst` is live.
+            // The frame allocator can recycle a local immediately after
+            // LoadLocal. Check physical writes, including partially overlapping
+            // SSA spills and the last consumer's destination (#926).
+            let start = self.layout.slot_addrs[func.id as usize][slot as usize];
+            let end = start + self.program.type_size_u32(&func.locals[slot as usize].ty);
             let mut clobbered = false;
             for (bi, blk) in func.blocks.iter().enumerate() {
                 let (check_start, check_end) = if bi == def_bi {
@@ -1567,7 +1571,7 @@ impl<'a> Codegen<'a> {
                     if live_out[bi] {
                         (0, blk.insts.len())
                     } else if let Some(lu) = bb_last_use[bi] {
-                        (0, lu)
+                        (0, (lu + 1).min(blk.insts.len()))
                     } else {
                         continue;
                     }
@@ -1575,7 +1579,17 @@ impl<'a> Codegen<'a> {
                     continue;
                 };
                 for inst in &blk.insts[check_start..check_end] {
-                    if matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot) {
+                    let (addr, size) = if let IrInst::StoreLocal { slot: s, .. } = inst {
+                        (
+                            self.layout.slot_addrs[func.id as usize][*s as usize],
+                            self.program.type_size_u32(&func.locals[*s as usize].ty),
+                        )
+                    } else if let Some((v, size)) = self.program.inst_dst_and_size(inst) {
+                        (self.layout.val_addrs[&(func.id, v)], u32::from(size))
+                    } else {
+                        continue;
+                    };
+                    if addr < end && start < addr + size {
                         clobbered = true;
                         break;
                     }
@@ -1589,5 +1603,79 @@ impl<'a> Codegen<'a> {
             }
         }
         out
+    }
+}
+
+#[test]
+fn issue926_cross_block_load_survives_frame_reuse() {
+    use aun_ir::{IntType, LocalSlot};
+    let p = aun_front::compile_str(
+        0,
+        r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp @ 0x20081000..0x20081FFF;
+        }
+        pub fn main() {}
+    "#,
+    )
+    .unwrap();
+    let mut prepared = super::reg::prepare_arm_mir(&p, &super::CompileOptions::release());
+    let f = &mut prepared.as_program_mut().functions[0];
+    let ty = IrType::Int(IntType::U32);
+    f.locals = vec![LocalSlot {
+        id: 0,
+        name: "offset".into(),
+        ty: ty.clone(),
+        mutable: true,
+    }];
+    f.next_val = 3;
+    f.ret_ty = ty.clone();
+    f.blocks = vec![
+        BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::ConstInt {
+                    dst: 0,
+                    ty: ty.clone(),
+                    val: 7,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 0,
+                    ty: ty.clone(),
+                },
+                IrInst::LoadLocal {
+                    dst: 1,
+                    slot: 0,
+                    ty: ty.clone(),
+                },
+            ],
+            term: Terminator::Goto(1),
+        },
+        BasicBlock {
+            id: 1,
+            insts: vec![IrInst::ConstInt {
+                dst: 2,
+                ty,
+                val: 99,
+            }],
+            term: Terminator::Goto(2),
+        },
+        BasicBlock {
+            id: 2,
+            insts: vec![],
+            term: Terminator::Return(Some(1)),
+        },
+    ];
+    let mut layout = super::compute_layout(&prepared).unwrap();
+    let slot = layout.slot_addrs[0][0];
+    let f = &prepared.functions[0];
+    for (offset, safe) in [(0, false), (2, false), (4, true)] {
+        layout.val_addrs.insert((0, 2), slot + offset);
+        let cg = Codegen::new(&prepared, &layout);
+        assert_eq!(cg.compute_aliased_spilled_loads(f).contains_key(&1), safe);
     }
 }
