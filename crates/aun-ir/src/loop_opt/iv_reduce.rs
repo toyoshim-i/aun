@@ -1463,9 +1463,11 @@ pub(super) fn reduce_loop_index_addrs_impl(
                 if is_local_arr {
                     return false;
                 }
+                // Leave competing static bases for post-layout clustering when
+                // the target limits multi-array OSR (#305, #916).
                 let has_const_offset_sites = g.sites.len() >= 2 && g.sites.iter().any(|s| s.3 != 0);
                 end_ptr_elig_ivs.contains(&g.iv_slot)
-                    || has_const_offset_sites
+                    || (has_const_offset_sites && (single_group || osr_multi_array_unrolled))
                     || (g.step > 1
                         && (g.is_runtime_ptr
                             || unrolled_iv_dead(g)
