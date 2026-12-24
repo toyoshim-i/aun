@@ -522,6 +522,8 @@ Argument expressions with side effects still run.
 
 | Attribute | Target | Effect |
 | :--- | :--- | :--- |
+| `#[weak]` / `#[weak(key)]` | Free function | Supplies a [default hook](#84-optional-hooks) selected when no strong definition exists |
+| `#[override(key)]` | Free function | Implements the named hook across modules. See [optional driver logging](idiomatic-aun.md#optional-driver-logging-with-weak) |
 | `#[layout(soa)]` | `Pool` / `static` array | Lays out each struct field of `Pool<Struct, N>` or `[Struct; N]` as a separate contiguous array (combine with `#[align(N)]` for page-aligned indexing; see 4.3) |
 | `#[align(N)]` | `static` / `const` / `struct` / field | Forces address or field-offset alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |

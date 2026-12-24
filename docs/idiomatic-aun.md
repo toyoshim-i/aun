@@ -227,6 +227,45 @@ You do not need to rewrite an entire retro project in Aun at once:
    - When a resident image hands assembly services to a separately linked scene, define a typed struct using `extern "asm" fn(...) -> ... clobbers(...)` function pointers and `&volatile T` references (e.g. `struct Api { wait_vsync: extern "asm" fn(prev: u8 in A) -> u16 in DE clobbers(..), vrtc_ticks: &volatile u16, .. }`) instead of raw `u16` addresses with `unsafe { call_u16(..) }` and ASM call shims.
 5. **Export Aun modules to an existing C linker (`--format sdasz80`)**: mark C-facing entry points as `pub fn` (keep Aun-only cross-module helpers `pub(crate)`), and annotate any C-called interrupt routine `#[isr_entry]` so *Uchiguri* isolates its RAM completely from main-thread frames.
 
+### Optional driver logging with `#[weak]`
+
+Use a weak default when the firmware build determines whether a driver
+records transactions. Keep the default next to the driver and include the
+override only in builds that need logging. For a logger that users can
+toggle at runtime, put the runtime check inside the override.
+
+```aun
+mod usb {
+    #[weak(usb_send)]
+    pub fn trace(ep: u8, buf: &[u8]) {}
+
+    pub fn send(ep: u8, buf: &[u8]) {
+        trace(ep, buf);
+        // Start the transfer here.
+    }
+}
+
+mod logger {
+    static mut LAST_EP: u8 = 0u8;
+
+    #[override(usb_send)]
+    fn record(ep: u8, buf: &[u8]) { LAST_EP = ep; }
+
+    pub fn last_endpoint() -> u8 { LAST_EP }
+}
+```
+
+Choose a driver-specific key such as `usb_send` when the two modules use
+different function names. For a shared public symbol, plain `#[weak]`
+and a matching public definition suffice.
+
+Pass values the driver already has. A volatile register read in a call
+argument still runs even if the hook is empty. Keep diagnostic reads,
+formatting and buffer copies inside the override. To check the cost on
+your target, compare release builds with the empty hook call present and
+removed. See [Optional hooks](language-reference.md#84-optional-hooks)
+for signature and selection rules.
+
 ### Suggested Development Loop
 
 1. Write `#[test]`, `#[cfg(test)]`, and `#[mock("extern_sym")]` unit tests (with optional multi-file `test_sources = [...]` in `aun.toml`) and run **`aun test`** (or **`aun test --strict-externs`**) on the host interpreter for fast logic, extern-mocking, and state-transition verification (including full LCA `on_enter`/`on_exit` hook traces).
