@@ -12,24 +12,14 @@ use super::buffer::LineBuffer;
 use crate::lir::LirLine;
 use std::collections::{HashMap, HashSet};
 
-const DELETED: &str = "\x00";
-
-fn mark_deleted(slot: &mut String) {
-    slot.clear();
-    slot.push_str(DELETED);
-}
-
 /// Applies all #459 and #460 Z80 size peepholes to a Z80 `LineBuffer`.
 pub(super) fn optimize_z80_size_peepholes_ext2(
     buf: &LineBuffer,
     multi_fn_ram_syms: Option<&HashSet<String>>,
 ) -> (LineBuffer, bool) {
-    let mut lines: Vec<String> = LirLine::into_legacy_lines(buf.iter().cloned().collect());
+    let mut lines: Vec<LirLine> = buf.to_vec();
     let any_changed = optimize_lines(&mut lines, multi_fn_ram_syms);
-    if !any_changed {
-        return (LineBuffer::from(buf.to_vec()), false);
-    }
-    (LineBuffer::from(LirLine::parse_legacy_lines(&lines)), true)
+    (LineBuffer::from(lines), any_changed)
 }
 
 /// #504: steps `ld hl, BASE + N` to an adjacent address via `inc hl` / `dec hl`. This hides
@@ -324,7 +314,7 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
     (LineBuffer::from(lines), any_changed)
 }
 
-fn optimize_lines(lines: &mut Vec<String>, multi_fn_ram_syms: Option<&HashSet<String>>) -> bool {
+fn optimize_lines(lines: &mut Vec<LirLine>, multi_fn_ram_syms: Option<&HashSet<String>>) -> bool {
     let mut any_changed = false;
 
     if fold_consecutive_add_a_imm(lines) {
@@ -361,150 +351,414 @@ fn optimize_lines(lines: &mut Vec<String>, multi_fn_ram_syms: Option<&HashSet<St
     any_changed
 }
 
-fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<String>) -> bool {
+// ---------------------------------------------------------------------------
+// Typed LIR helpers
+// ---------------------------------------------------------------------------
+
+use crate::lir::{
+    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr,
+};
+
+fn is_blank_or_comment(line: &LirLine) -> bool {
+    matches!(line.item, LirItem::Blank | LirItem::Comment(_))
+}
+
+fn next_code(lines: &[LirLine], mut i: usize) -> Option<usize> {
+    while i < lines.len() {
+        if !is_blank_or_comment(&lines[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn next_live_code(lines: &[LirLine], deleted: &[bool], mut i: usize) -> Option<usize> {
+    while i < lines.len() {
+        if !deleted[i] && !is_blank_or_comment(&lines[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn label_of(line: &LirLine) -> Option<&str> {
+    match &line.item {
+        LirItem::Label(l) => Some(l.as_str()),
+        _ => None,
+    }
+}
+
+fn inst_of(line: &LirLine) -> Option<&LirInst> {
+    match &line.item {
+        LirItem::Inst(inst) => Some(inst),
+        _ => None,
+    }
+}
+
+fn is_aun_ram_sym(sym: &SymExpr) -> bool {
+    matches!(sym, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram")
+}
+
+fn build_label_map(lines: &[LirLine]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(lbl) = label_of(line) {
+            map.insert(lbl.to_string(), i);
+        }
+    }
+    map
+}
+
+fn reg_dead_after(lines: &[LirLine], start: usize, regs: RegSet, flags: FlagSet) -> bool {
+    if start >= lines.len() {
+        return false;
+    }
+    let kinds: Vec<super::RuleKind> = lines.iter().map(super::rule_view).collect();
+    let fn_spans = super::liveness::collect_fn_spans(lines, &kinds);
+    let (fn_s, fn_e) = fn_spans
+        .iter()
+        .copied()
+        .find(|&(s, e)| start >= s && start < e)
+        .unwrap_or((0, lines.len()));
+    let label_pos = super::liveness::build_label_pos(&kinds, fn_s, fn_e);
+    super::liveness::is_dead_at(lines, &kinds, fn_e, &label_pos, start, regs, flags)
+}
+
+fn reg_dead_after_abi(lines: &[LirLine], start: usize, regs: RegSet) -> bool {
+    if start >= lines.len() {
+        return false;
+    }
+    let kinds: Vec<super::RuleKind> = lines.iter().map(super::rule_view).collect();
+    let fn_spans = super::liveness::collect_fn_spans(lines, &kinds);
+    let (fn_s, fn_e) = fn_spans
+        .iter()
+        .copied()
+        .find(|&(s, e)| start >= s && start < e)
+        .unwrap_or((0, lines.len()));
+    let label_pos = super::liveness::build_label_pos(&kinds, fn_s, fn_e);
+    super::liveness::is_dead_at_for_bc_removal(
+        lines,
+        &kinds,
+        fn_e,
+        &label_pos,
+        start,
+        regs,
+        FlagSet::NONE,
+    )
+}
+
+fn inst_reads_hl(line: &LirLine) -> bool {
+    match &line.item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || matches!(
+                    eff.flow,
+                    ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
+                )
+                || eff.reads.intersects(RegSet::r16(Reg16::HL))
+        }
+        _ => false,
+    }
+}
+
+fn inst_touches_reg8(line: &LirLine, reg: Reg8) -> bool {
+    match &line.item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || eff.flow != ControlFlow::Next
+                || (eff.reads | eff.writes).intersects(RegSet::r8(reg))
+        }
+        _ => false,
+    }
+}
+
+fn inst_writes_hl(line: &LirLine) -> bool {
+    match &line.item {
+        LirItem::Inst(inst) => {
+            let eff = inst.effects();
+            eff.unknown
+                || eff.flow != ControlFlow::Next
+                || eff.writes.intersects(RegSet::r16(Reg16::HL))
+        }
+        _ => false,
+    }
+}
+
+fn retain_non_deleted(lines: &mut Vec<LirLine>, deleted: &[bool]) {
+    let mut idx = 0usize;
+    lines.retain(|_| {
+        let keep = !deleted[idx];
+        idx += 1;
+        keep
+    });
+}
+
+fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<LirLine>) -> bool {
     let mut changed = false;
     let mut out = Vec::with_capacity(lines.len() + 8);
     let mut i = 0usize;
     let n = lines.len();
-    fn ld_pair(line: &str) -> Option<(&str, &str)> {
-        let rest = strip_comment(line).strip_prefix("ld ")?;
-        let (a, b) = rest.split_once(',')?;
-        Some((a.trim(), b.trim()))
-    }
-    let parse_u16_hex = |s: &str| -> Option<u16> {
-        let t = s.trim();
-        if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            u16::from_str_radix(h, 16).ok()
-        } else {
-            t.parse::<u16>().ok()
-        }
-    };
 
     while i < n {
         // 1. Page-aligned `0xHH00 + r` via `#599` `ld de, 0xHH00; add hl, de; ex de, hl` (-4 B).
-        if let Some(("l", r)) = ld_pair(&lines[i])
-            && matches!(r, "a" | "b" | "c" | "d" | "e")
+        if let Some(LirInst::Ld8 {
+            dst: Reg8::L,
+            src: Op8::Reg(r @ (Reg8::A | Reg8::B | Reg8::C | Reg8::D | Reg8::E)),
+        }) = inst_of(&lines[i])
             && let Some(i1) = next_code(lines, i + 1)
-            && ld_pair(&lines[i1]) == Some(("h", "0x00"))
+            && matches!(
+                inst_of(&lines[i1]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::H,
+                    src: Op8::Imm(0)
+                })
+            )
             && let Some(i2) = next_code(lines, i1 + 1)
-            && let Some(("de", imm_s)) = ld_pair(&lines[i2])
-            && let Some(base_u16) = parse_u16_hex(imm_s)
-            && (base_u16 & 0x00FF) == 0
+            && let Some(LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::Addr(base_u16),
+            }) = inst_of(&lines[i2])
+            && (*base_u16 & 0x00FF) == 0
             && let Some(i3) = next_code(lines, i2 + 1)
-            && strip_comment(&lines[i3]) == "add hl, de"
+            && matches!(
+                inst_of(&lines[i3]),
+                Some(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: Reg16::DE
+                })
+            )
             && let Some(i4) = next_code(lines, i3 + 1)
-            && strip_comment(&lines[i4]) == "ex de, hl"
+            && matches!(inst_of(&lines[i4]), Some(LirInst::ExDeHl))
         {
-            let hi = (base_u16 >> 8) as u8;
-            out.push(format!("    ld d, 0x{hi:02X}"));
-            out.push(format!("    ld e, {r}"));
+            let hi = (*base_u16 >> 8) as u8;
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Imm(hi),
+            }));
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: Reg8::E,
+                src: Op8::Reg(*r),
+            }));
             changed = true;
             i = i4 + 1;
             continue;
         }
 
         // 2. Leaf `ldir` wrapper (`#422.3`) after `#599` puts `BASE` in `DE` directly.
-        if let Some((m_pos, "a")) = ld_pair(&lines[i])
-            && m_pos.starts_with("(__aun_ram")
+        if let Some(LirInst::StMem8 {
+            addr: m_pos,
+            src: Reg8::A,
+        }) = inst_of(&lines[i])
+            && is_aun_ram_sym(m_pos)
             && let Some(i1) = next_code(lines, i + 1)
-            && ld_pair(&lines[i1]) == Some(("a", "c"))
+            && matches!(
+                inst_of(&lines[i1]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::C)
+                })
+            )
             && let Some(i2) = next_code(lines, i1 + 1)
-            && strip_comment(&lines[i2]) == "or a"
+            && matches!(
+                inst_of(&lines[i2]),
+                Some(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::A)
+                })
+            )
             && let Some(i3) = next_code(lines, i2 + 1)
-            && strip_comment(&lines[i3]) == "ret z"
+            && matches!(inst_of(&lines[i3]), Some(LirInst::Ret(Some(Cond::Z))))
             && let Some(i4) = next_code(lines, i3 + 1)
         {
-            // Match either:
-            //  (A) `ex de, hl; ld de, BASE; ld (m_src), hl; ld a, (m_pos); ld l, a; ld h, 0x00; add hl, de; ex de, hl`
-            //  (B) `(ld (m_src), de | ex de, hl; ld (m_src), hl); ld a, (m_pos); ld l, a; ld h, 0x00; ld de, BASE; add hl, de; ex de, hl`
-            let parsed: Option<(&str, &str, usize)> = if strip_comment(&lines[i4]) == "ex de, hl"
-                && let Some(i5) = next_code(lines, i4 + 1)
-                && let Some(("de", base_s)) = ld_pair(&lines[i5])
-                && !base_s.starts_with('(')
-                && let Some(i6) = next_code(lines, i5 + 1)
-                && let Some((m_src, "hl")) = ld_pair(&lines[i6])
-                && m_src.starts_with("(__aun_ram")
-                && let Some(i7) = next_code(lines, i6 + 1)
-                && ld_pair(&lines[i7]) == Some(("a", m_pos))
-                && let Some(i8) = next_code(lines, i7 + 1)
-                && ld_pair(&lines[i8]) == Some(("l", "a"))
-                && let Some(i9) = next_code(lines, i8 + 1)
-                && ld_pair(&lines[i9]) == Some(("h", "0x00"))
-                && let Some(i10) = next_code(lines, i9 + 1)
-                && strip_comment(&lines[i10]) == "add hl, de"
-                && let Some(i11) = next_code(lines, i10 + 1)
-                && strip_comment(&lines[i11]) == "ex de, hl"
-            {
-                Some((m_src, base_s, i11))
-            } else {
-                let src_spill = if let Some((m_src, "de")) = ld_pair(&lines[i4])
-                    && m_src.starts_with("(__aun_ram")
-                {
-                    Some((m_src, i4))
-                } else if strip_comment(&lines[i4]) == "ex de, hl"
+            let parsed: Option<(&SymExpr, &SymExpr, usize)> =
+                if matches!(inst_of(&lines[i4]), Some(LirInst::ExDeHl))
                     && let Some(i5) = next_code(lines, i4 + 1)
-                    && let Some((m_src, "hl")) = ld_pair(&lines[i5])
-                    && m_src.starts_with("(__aun_ram")
-                {
-                    Some((m_src, i5))
-                } else {
-                    None
-                };
-                if let Some((m_src, isrc)) = src_spill
-                    && let Some(i5) = next_code(lines, isrc + 1)
-                    && ld_pair(&lines[i5]) == Some(("a", m_pos))
+                    && let Some(LirInst::Ld16Imm {
+                        dst: Reg16::DE,
+                        val: base_sym,
+                    }) = inst_of(&lines[i5])
                     && let Some(i6) = next_code(lines, i5 + 1)
-                    && ld_pair(&lines[i6]) == Some(("l", "a"))
+                    && let Some(LirInst::St16Mem {
+                        addr: m_src,
+                        src: Reg16::HL,
+                    }) = inst_of(&lines[i6])
+                    && is_aun_ram_sym(m_src)
                     && let Some(i7) = next_code(lines, i6 + 1)
-                    && ld_pair(&lines[i7]) == Some(("h", "0x00"))
+                    && let Some(LirInst::LdMem8 {
+                        dst: Reg8::A,
+                        addr: m_pos2,
+                    }) = inst_of(&lines[i7])
+                    && m_pos2 == m_pos
                     && let Some(i8) = next_code(lines, i7 + 1)
-                    && let Some(("de", base_s)) = ld_pair(&lines[i8])
-                    && !base_s.starts_with('(')
+                    && matches!(
+                        inst_of(&lines[i8]),
+                        Some(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(Reg8::A)
+                        })
+                    )
                     && let Some(i9) = next_code(lines, i8 + 1)
-                    && strip_comment(&lines[i9]) == "add hl, de"
+                    && matches!(
+                        inst_of(&lines[i9]),
+                        Some(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::Imm(0)
+                        })
+                    )
                     && let Some(i10) = next_code(lines, i9 + 1)
-                    && strip_comment(&lines[i10]) == "ex de, hl"
+                    && matches!(
+                        inst_of(&lines[i10]),
+                        Some(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE
+                        })
+                    )
+                    && let Some(i11) = next_code(lines, i10 + 1)
+                    && matches!(inst_of(&lines[i11]), Some(LirInst::ExDeHl))
                 {
-                    Some((m_src, base_s, i10))
+                    Some((m_src, base_sym, i11))
                 } else {
-                    None
-                }
-            };
-            if let Some((m_src, base_s, i_end)) = parsed
+                    let src_spill = if let Some(LirInst::St16Mem {
+                        addr: m_src,
+                        src: Reg16::DE,
+                    }) = inst_of(&lines[i4])
+                        && is_aun_ram_sym(m_src)
+                    {
+                        Some((m_src, i4))
+                    } else if matches!(inst_of(&lines[i4]), Some(LirInst::ExDeHl))
+                        && let Some(i5) = next_code(lines, i4 + 1)
+                        && let Some(LirInst::St16Mem {
+                            addr: m_src,
+                            src: Reg16::HL,
+                        }) = inst_of(&lines[i5])
+                        && is_aun_ram_sym(m_src)
+                    {
+                        Some((m_src, i5))
+                    } else {
+                        None
+                    };
+                    if let Some((m_src, isrc)) = src_spill
+                        && let Some(i5) = next_code(lines, isrc + 1)
+                        && let Some(LirInst::LdMem8 {
+                            dst: Reg8::A,
+                            addr: m_pos2,
+                        }) = inst_of(&lines[i5])
+                        && m_pos2 == m_pos
+                        && let Some(i6) = next_code(lines, i5 + 1)
+                        && matches!(
+                            inst_of(&lines[i6]),
+                            Some(LirInst::Ld8 {
+                                dst: Reg8::L,
+                                src: Op8::Reg(Reg8::A)
+                            })
+                        )
+                        && let Some(i7) = next_code(lines, i6 + 1)
+                        && matches!(
+                            inst_of(&lines[i7]),
+                            Some(LirInst::Ld8 {
+                                dst: Reg8::H,
+                                src: Op8::Imm(0)
+                            })
+                        )
+                        && let Some(i8) = next_code(lines, i7 + 1)
+                        && let Some(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: base_sym,
+                        }) = inst_of(&lines[i8])
+                        && let Some(i9) = next_code(lines, i8 + 1)
+                        && matches!(
+                            inst_of(&lines[i9]),
+                            Some(LirInst::Add16 {
+                                dst: Reg16::HL,
+                                src: Reg16::DE
+                            })
+                        )
+                        && let Some(i10) = next_code(lines, i9 + 1)
+                        && matches!(inst_of(&lines[i10]), Some(LirInst::ExDeHl))
+                    {
+                        Some((m_src, base_sym, i10))
+                    } else {
+                        None
+                    }
+                };
+            if let Some((m_src, base_sym, i_end)) = parsed
                 && let Some(mut nxt) = next_code(lines, i_end + 1)
             {
-                if ld_pair(&lines[nxt]) == Some(("a", "c"))
-                    && let Some(nn) = next_code(lines, nxt + 1)
+                if matches!(
+                    inst_of(&lines[nxt]),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(Reg8::C)
+                    })
+                ) && let Some(nn) = next_code(lines, nxt + 1)
                 {
                     nxt = nn;
                 }
-                if ld_pair(&lines[nxt]) == Some(("hl", m_src))
+                if let Some(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr: m_src2,
+                }) = inst_of(&lines[nxt])
+                    && m_src2 == m_src
                     && let Some(i_b0) = next_code(lines, nxt + 1)
-                    && ld_pair(&lines[i_b0]) == Some(("b", "0x00"))
+                    && matches!(
+                        inst_of(&lines[i_b0]),
+                        Some(LirInst::Ld8 {
+                            dst: Reg8::B,
+                            src: Op8::Imm(0)
+                        })
+                    )
                     && let Some(i_ldir) = next_code(lines, i_b0 + 1)
-                    && strip_comment(&lines[i_ldir]) == "ldir"
+                    && matches!(inst_of(&lines[i_ldir]), Some(LirInst::Ldir))
                     && let Some(i_ret) = next_code(lines, i_ldir + 1)
-                    && strip_comment(&lines[i_ret]) == "ret"
+                    && matches!(inst_of(&lines[i_ret]), Some(LirInst::Ret(None)))
                 {
-                    out.push("    ld b, 0x00".to_string());
-                    out.push("    ld l, a".to_string());
-                    out.push("    ld a, c".to_string());
-                    out.push("    or a".to_string());
-                    out.push("    ret z".to_string());
-                    if let Some(u) = parse_u16_hex(base_s)
-                        && (u & 0x00FF) == 0
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::B,
+                        src: Op8::Imm(0),
+                    }));
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::L,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(Reg8::C),
+                    }));
+                    out.push(LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Or,
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    out.push(LirLine::from(LirInst::Ret(Some(Cond::Z))));
+                    if let SymExpr::Addr(u) = base_sym
+                        && (*u & 0x00FF) == 0
                     {
-                        out.push(format!("    ld h, 0x{:02X}", (u >> 8) as u8));
-                        out.push("    ex de, hl".to_string());
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::Imm((*u >> 8) as u8),
+                        }));
+                        out.push(LirLine::from(LirInst::ExDeHl));
                     } else {
-                        out.push("    ld h, 0x00".to_string());
-                        out.push("    push de".to_string());
-                        out.push(format!("    ld de, {base_s}"));
-                        out.push("    add hl, de".to_string());
-                        out.push("    ex de, hl".to_string());
-                        out.push("    pop hl".to_string());
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::Imm(0),
+                        }));
+                        out.push(LirLine::from(LirInst::Push(Reg16::DE)));
+                        out.push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: base_sym.clone(),
+                        }));
+                        out.push(LirLine::from(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::DE,
+                        }));
+                        out.push(LirLine::from(LirInst::ExDeHl));
+                        out.push(LirLine::from(LirInst::Pop(Reg16::HL)));
                     }
-                    out.push("    ldir".to_string());
+                    out.push(LirLine::from(LirInst::Ldir));
                     out.push(lines[i_ret].clone());
                     changed = true;
                     i = i_ret + 1;
@@ -523,158 +777,35 @@ fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<String>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Parsing & liveness helpers
-// ---------------------------------------------------------------------------
-
-fn strip_comment(line: &str) -> &str {
-    line.split(';').next().unwrap_or("").trim()
-}
-
-fn is_blank_or_comment(line: &str) -> bool {
-    strip_comment(line).is_empty()
-}
-
-fn is_label(code: &str) -> Option<&str> {
-    code.strip_suffix(':')
-        .filter(|s| !s.is_empty() && !s.contains(' ') && !s.contains('\t'))
-}
-
-fn is_directive(code: &str) -> bool {
-    code.starts_with('.') || code.contains(" = ")
-}
-
-fn next_code(lines: &[String], mut i: usize) -> Option<usize> {
-    while i < lines.len() {
-        if !is_blank_or_comment(&lines[i]) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_u8_imm(s: &str) -> Option<u8> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u8::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u8>().ok()
-    }
-}
-
-/// Parses a fixed memory expression `(EXPR)` -> `EXPR` (excluding `(hl)`, `(de)`, `(bc)`, `(sp)`, `(ix...)`, `(iy...)`).
-fn parse_direct_mem(op: &str) -> Option<&str> {
-    let inner = op.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
-    let lower = inner.to_ascii_lowercase();
-    if matches!(lower.as_str(), "hl" | "de" | "bc" | "sp" | "c")
-        || lower.starts_with("ix")
-        || lower.starts_with("iy")
-    {
-        return None;
-    }
-    Some(inner)
-}
-
-fn build_label_map(lines: &[String]) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(lbl) = is_label(strip_comment(line)) {
-            map.insert(lbl.to_string(), i);
-        }
-    }
-    map
-}
-
-/// Conservative check: returns `true` if `reg` (one of `"a"`, `"hl"`, `"de"`, `"bc"`, `"flags"`)
-/// is definitely dead starting at `start`, delegating to [`super::liveness::str_is_dead_at`].
-fn reg_dead_after(lines: &[String], start: usize, reg: &str) -> bool {
-    use crate::lir::{FlagSet, Reg8, Reg16, RegSet};
-    let (regs, flags) = match reg {
-        "a" => (RegSet::r8(Reg8::A), FlagSet::NONE),
-        "hl" => (RegSet::r16(Reg16::HL), FlagSet::NONE),
-        "de" => (RegSet::r16(Reg16::DE), FlagSet::NONE),
-        "bc" => (RegSet::r16(Reg16::BC), FlagSet::NONE),
-        "flags" => (RegSet::NONE, FlagSet::ALL),
-        _ => return false,
-    };
-    super::liveness::str_is_dead_at(lines, start, regs, flags)
-}
-
-fn inst_reads_hl(code: &str) -> bool {
-    use crate::lir::{ControlFlow, LirItem, Reg16, RegSet};
-    match LirLine::from_cached_spelling(code.to_string(), false).item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.unknown
-                || matches!(
-                    eff.flow,
-                    ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
-                )
-                || eff.reads.intersects(RegSet::r16(Reg16::HL))
-        }
-        _ => false,
-    }
-}
-
-fn inst_touches_reg8(code: &str, r: &str) -> bool {
-    use crate::lir::{ControlFlow, LirItem, Reg8, RegSet};
-    let reg = match r {
-        "a" => Reg8::A,
-        "b" => Reg8::B,
-        "c" => Reg8::C,
-        "d" => Reg8::D,
-        "e" => Reg8::E,
-        "h" => Reg8::H,
-        "l" => Reg8::L,
-        _ => return true,
-    };
-    match LirLine::from_cached_spelling(code.to_string(), false).item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.unknown
-                || eff.flow != ControlFlow::Next
-                || (eff.reads | eff.writes).intersects(RegSet::r8(reg))
-        }
-        _ => false,
-    }
-}
-
-fn inst_writes_hl(code: &str) -> bool {
-    use crate::lir::{ControlFlow, LirItem, Reg16, RegSet};
-    match LirLine::from_cached_spelling(code.to_string(), false).item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.unknown
-                || eff.flow != ControlFlow::Next
-                || eff.writes.intersects(RegSet::r16(Reg16::HL))
-        }
-        _ => false,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Pattern 1 (#459.1a): Consecutive `add a, c1; add a, c2` -> `add a, (c1+c2)&0xFF`
 // ---------------------------------------------------------------------------
 
-fn fold_consecutive_add_a_imm(lines: &mut Vec<String>) -> bool {
+fn fold_consecutive_add_a_imm(lines: &mut Vec<LirLine>) -> bool {
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
-        let code = strip_comment(&lines[i]);
-        if let Some(imm1_s) = code.strip_prefix("add a, ")
-            && let Some(c1) = parse_u8_imm(imm1_s)
+        if let Some(LirInst::Alu8 {
+            op: AluOp8::Add,
+            src: Op8::Imm(c1),
+        }) = inst_of(&lines[i])
             && let Some(n1) = next_code(lines, i + 1)
-            && let Some(imm2_s) = strip_comment(&lines[n1]).strip_prefix("add a, ")
-            && let Some(c2) = parse_u8_imm(imm2_s)
-            && reg_dead_after(lines, n1 + 1, "flags")
+            && let Some(LirInst::Alu8 {
+                op: AluOp8::Add,
+                src: Op8::Imm(c2),
+            }) = inst_of(&lines[n1])
+            && reg_dead_after(lines, n1 + 1, RegSet::NONE, FlagSet::ALL)
         {
-            let sum = c1.wrapping_add(c2);
+            let sum = c1.wrapping_add(*c2);
             if sum == 0 {
-                mark_deleted(&mut lines[i]);
-                mark_deleted(&mut lines[n1]);
+                deleted[i] = true;
+                deleted[n1] = true;
             } else {
-                lines[i] = format!("    add a, 0x{sum:02X}");
-                mark_deleted(&mut lines[n1]);
+                lines[i] = LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Add,
+                    src: Op8::Imm(sum),
+                });
+                deleted[n1] = true;
             }
             changed = true;
             i = n1 + 1;
@@ -683,52 +814,55 @@ fn fold_consecutive_add_a_imm(lines: &mut Vec<String>) -> bool {
         i += 1;
     }
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
 
 // ---------------------------------------------------------------------------
 // Pattern 2 (#459.1b): Eliminate intra-BB loop-counter spill
-//   ld a, r; (inc a | dec a); ld (S), a; ...; ld a, (S); ld r, a
-// -> (inc r | dec r); ld a, r; ...; ld a, r
 // ---------------------------------------------------------------------------
 
 fn fold_loop_counter_spill(
-    lines: &mut Vec<String>,
+    lines: &mut Vec<LirLine>,
     multi_fn_ram_syms: Option<&HashSet<String>>,
 ) -> bool {
-    // Count how many times each `(__aun_ram + N)` appears across the entire listing.
     let mut ram_refs: HashMap<String, usize> = HashMap::new();
     for line in lines.iter() {
-        let code = strip_comment(line);
-        if let Some(idx) = code.find("(__aun_ram")
-            && let Some(end) = code[idx..].find(')')
-        {
-            let key = code[idx + 1..idx + end].trim().to_string();
-            *ram_refs.entry(key).or_default() += 1;
+        if let Some(inst) = inst_of(line) {
+            let sym_opt = match inst {
+                LirInst::LdMem8 { addr, .. }
+                | LirInst::StMem8 { addr, .. }
+                | LirInst::Ld16Mem { addr, .. }
+                | LirInst::St16Mem { addr, .. } => Some(addr),
+                _ => None,
+            };
+            if let Some(sym) = sym_opt
+                && is_aun_ram_sym(sym)
+            {
+                *ram_refs.entry(sym.format_zilog()).or_default() += 1;
+            }
         }
     }
 
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
-        let Some(r) = c0
-            .strip_prefix("ld a, ")
-            .map(str::trim)
-            .filter(|r| matches!(*r, "b" | "c" | "d" | "e"))
-            .map(str::to_string)
+        let Some(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Reg(r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E)),
+        }) = inst_of(&lines[i])
         else {
             i += 1;
             continue;
         };
+        let r = *r;
         let Some(i1) = next_code(lines, i + 1) else {
             break;
         };
-        let c1 = strip_comment(&lines[i1]);
-        let is_inc = c1 == "inc a";
-        let is_dec = c1 == "dec a";
+        let is_inc = matches!(inst_of(&lines[i1]), Some(LirInst::Inc8(Op8::Reg(Reg8::A))));
+        let is_dec = matches!(inst_of(&lines[i1]), Some(LirInst::Dec8(Op8::Reg(Reg8::A))));
         if !is_inc && !is_dec {
             i += 1;
             continue;
@@ -736,61 +870,75 @@ fn fold_loop_counter_spill(
         let Some(i2) = next_code(lines, i1 + 1) else {
             break;
         };
-        let c2 = strip_comment(&lines[i2]);
-        let Some(slot) = c2
-            .strip_prefix("ld ")
-            .and_then(|s| s.strip_suffix(", a"))
-            .and_then(parse_direct_mem)
-            .filter(|m| m.starts_with("__aun_ram"))
-            .map(str::to_string)
+        let Some(LirInst::StMem8 {
+            addr: slot,
+            src: Reg8::A,
+        }) = inst_of(&lines[i2])
         else {
             i += 1;
             continue;
         };
-        // Only safe if `slot` is referenced exactly twice (this store + the matching reload)
-        // and not shared with any other function in the module.
-        if ram_refs.get(&slot).copied().unwrap_or(0) != 2
-            || multi_fn_ram_syms.is_some_and(|s| s.contains(&slot))
+        if !is_aun_ram_sym(slot) {
+            i += 1;
+            continue;
+        }
+        let slot = slot.clone();
+        let slot_key = slot.format_zilog();
+        if ram_refs.get(&slot_key).copied().unwrap_or(0) != 2
+            || multi_fn_ram_syms.is_some_and(|s| s.contains(&slot_key))
         {
             i += 1;
             continue;
         }
 
-        // Scan forward in the same straight-line block for `ld a, (slot); ld r, a`.
         let mut k = i2 + 1;
         let mut found: Option<(usize, usize)> = None;
         while let Some(cur) = next_code(lines, k) {
-            let ck = strip_comment(&lines[cur]);
-            if is_label(ck).is_some() || is_directive(ck) {
+            if !matches!(lines[cur].item, LirItem::Inst(_)) {
                 break;
             }
-            if let Some(m) = ck.strip_prefix("ld a, ").and_then(parse_direct_mem)
-                && m == slot
+            if let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[cur])
+                && addr == &slot
             {
                 if let Some(next) = next_code(lines, cur + 1)
-                    && strip_comment(&lines[next]) == format!("ld {r}, a")
+                    && matches!(
+                        inst_of(&lines[next]),
+                        Some(LirInst::Ld8 {
+                            dst,
+                            src: Op8::Reg(Reg8::A)
+                        }) if *dst == r
+                    )
                 {
                     found = Some((cur, next));
                 }
                 break;
             }
-            if inst_touches_reg8(ck, &r) || ck.contains(&slot) {
+            if inst_touches_reg8(&lines[cur], r) || lines[cur].contains(&slot_key) {
                 break;
             }
             k = cur + 1;
         }
 
         if let Some((reload_i, mov_r_i)) = found {
-            let op = if is_inc { "inc" } else { "dec" };
-            lines[i] = format!("    {op} {r}");
-            lines[i1] = format!("    ld a, {r}");
-            mark_deleted(&mut lines[i2]);
-            if reg_dead_after(lines, mov_r_i + 1, "a") {
-                mark_deleted(&mut lines[reload_i]);
+            lines[i] = LirLine::from(if is_inc {
+                LirInst::Inc8(Op8::Reg(r))
             } else {
-                lines[reload_i] = format!("    ld a, {r}");
+                LirInst::Dec8(Op8::Reg(r))
+            });
+            lines[i1] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r),
+            });
+            deleted[i2] = true;
+            if reg_dead_after(lines, mov_r_i + 1, RegSet::r8(Reg8::A), FlagSet::NONE) {
+                deleted[reload_i] = true;
+            } else {
+                lines[reload_i] = LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(r),
+                });
             }
-            mark_deleted(&mut lines[mov_r_i]);
+            deleted[mov_r_i] = true;
             changed = true;
             i = mov_r_i + 1;
             continue;
@@ -799,7 +947,7 @@ fn fold_loop_counter_spill(
     }
 
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
@@ -808,40 +956,96 @@ fn fold_loop_counter_spill(
 // Pattern 3 (#459.2): Eliminate dead `HL -> BC -> HL` round-trips
 // ---------------------------------------------------------------------------
 
-fn is_hl_to_bc(c0: &str, c1: &str) -> bool {
-    (c0 == "ld b, h" && c1 == "ld c, l") || (c0 == "ld c, l" && c1 == "ld b, h")
+fn is_hl_to_bc(l0: &LirLine, l1: &LirLine) -> bool {
+    matches!(
+        (inst_of(l0), inst_of(l1)),
+        (
+            Some(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Reg(Reg8::H)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::C,
+                src: Op8::Reg(Reg8::L)
+            })
+        ) | (
+            Some(LirInst::Ld8 {
+                dst: Reg8::C,
+                src: Op8::Reg(Reg8::L)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Reg(Reg8::H)
+            })
+        )
+    )
 }
 
-fn is_bc_to_hl(c0: &str, c1: &str) -> bool {
-    (c0 == "ld h, b" && c1 == "ld l, c") || (c0 == "ld l, c" && c1 == "ld h, b")
+fn is_bc_to_hl(l0: &LirLine, l1: &LirLine) -> bool {
+    matches!(
+        (inst_of(l0), inst_of(l1)),
+        (
+            Some(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::B)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::C)
+            })
+        ) | (
+            Some(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::C)
+            }),
+            Some(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::B)
+            })
+        )
+    )
 }
 
-fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
+fn cond_branch_target(line: &LirLine) -> Option<(Cond, &str)> {
+    match inst_of(line)? {
+        LirInst::Jr {
+            cond: Some(c),
+            target,
+        }
+        | LirInst::Jp {
+            cond: Some(c),
+            target,
+        } => Some((*c, target.as_str())),
+        _ => None,
+    }
+}
+
+fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<LirLine>) -> bool {
     let label_pos = build_label_map(lines);
-    // Count incoming references to every label.
     let mut ref_count: HashMap<String, usize> = HashMap::new();
     for line in lines.iter() {
-        let code = strip_comment(line);
-        for prefix in ["jr ", "jp ", "djnz ", "call "] {
-            if let Some(rest) = code.strip_prefix(prefix) {
-                let tgt = rest.rsplit(',').next().unwrap_or("").trim();
-                *ref_count.entry(tgt.to_string()).or_default() += 1;
-            }
+        if let Some(
+            LirInst::Jr { target, .. }
+            | LirInst::Jp { target, .. }
+            | LirInst::Djnz(target)
+            | LirInst::Call { target, .. },
+        ) = inst_of(line)
+        {
+            *ref_count.entry(target.clone()).or_default() += 1;
         }
     }
 
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
         let Some(i1) = next_code(lines, i + 1) else {
             break;
         };
-        if !is_hl_to_bc(c0, strip_comment(&lines[i1])) {
+        if !is_hl_to_bc(&lines[i], &lines[i1]) {
             i += 1;
             continue;
         }
-        // Scan 1..=3 instructions that don't touch HL or BC up to a conditional `jr/jp cc, L1`.
         let mut cur = i1 + 1;
         let mut branch_idx = None;
         let mut target_lbl = String::new();
@@ -849,20 +1053,16 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             let Some(ni) = next_code(lines, cur) else {
                 break;
             };
-            let cn = strip_comment(&lines[ni]);
-            if let Some(rest) = cn.strip_prefix("jr ").or_else(|| cn.strip_prefix("jp "))
-                && let Some((_, tgt)) = rest.split_once(',')
-            {
+            if let Some((_, tgt)) = cond_branch_target(&lines[ni]) {
                 branch_idx = Some(ni);
-                target_lbl = tgt.trim().to_string();
+                target_lbl = tgt.to_string();
                 break;
             }
-            if is_label(cn).is_some()
-                || is_directive(cn)
-                || inst_touches_reg8(cn, "h")
-                || inst_touches_reg8(cn, "l")
-                || inst_touches_reg8(cn, "b")
-                || inst_touches_reg8(cn, "c")
+            if !matches!(lines[ni].item, LirItem::Inst(_))
+                || inst_touches_reg8(&lines[ni], Reg8::H)
+                || inst_touches_reg8(&lines[ni], Reg8::L)
+                || inst_touches_reg8(&lines[ni], Reg8::B)
+                || inst_touches_reg8(&lines[ni], Reg8::C)
             {
                 break;
             }
@@ -872,7 +1072,6 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        // Check fallthrough immediately restores `BC -> HL` and `BC` is dead after.
         let Some(ft0) = next_code(lines, br_i + 1) else {
             i += 1;
             continue;
@@ -881,13 +1080,12 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        if !is_bc_to_hl(strip_comment(&lines[ft0]), strip_comment(&lines[ft1]))
-            || !reg_dead_after(lines, ft1 + 1, "bc")
+        if !is_bc_to_hl(&lines[ft0], &lines[ft1])
+            || !reg_dead_after(lines, ft1 + 1, RegSet::r16(Reg16::BC), FlagSet::NONE)
         {
             i += 1;
             continue;
         }
-        // Target label `L1` must have exactly 1 branch ref and no fallthrough from predecessor.
         if ref_count.get(&target_lbl).copied().unwrap_or(0) != 1 {
             i += 1;
             continue;
@@ -896,22 +1094,24 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        // Verify instruction immediately preceding `L1:` is unconditional control transfer.
         let prev_is_barrier = (0..t_lbl_idx)
             .rev()
             .find(|&p| !is_blank_or_comment(&lines[p]))
             .is_some_and(|p| {
-                let pc = strip_comment(&lines[p]);
-                pc == "ret"
-                    || (pc.starts_with("jp ") && !pc.contains(','))
-                    || (pc.starts_with("jr ") && !pc.contains(','))
+                matches!(
+                    inst_of(&lines[p]),
+                    Some(
+                        LirInst::Ret(None)
+                            | LirInst::Jp { cond: None, .. }
+                            | LirInst::Jr { cond: None, .. }
+                    )
+                )
             });
         if !prev_is_barrier {
             i += 1;
             continue;
         }
 
-        // Check `L1:` body: either `ld h,b; ld l,c` directly, OR `ld a,b; or c; jr/jp cc, L4; ld h,b; ld l,c`.
         let Some(t0) = next_code(lines, t_lbl_idx + 1) else {
             i += 1;
             continue;
@@ -920,40 +1120,65 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        let ct0 = strip_comment(&lines[t0]);
-        let ct1 = strip_comment(&lines[t1]);
-        if is_bc_to_hl(ct0, ct1) && reg_dead_after(lines, t1 + 1, "bc") {
-            mark_deleted(&mut lines[i]);
-            mark_deleted(&mut lines[i1]);
-            mark_deleted(&mut lines[ft0]);
-            mark_deleted(&mut lines[ft1]);
-            mark_deleted(&mut lines[t0]);
-            mark_deleted(&mut lines[t1]);
+        if is_bc_to_hl(&lines[t0], &lines[t1])
+            && reg_dead_after(lines, t1 + 1, RegSet::r16(Reg16::BC), FlagSet::NONE)
+        {
+            deleted[i] = true;
+            deleted[i1] = true;
+            deleted[ft0] = true;
+            deleted[ft1] = true;
+            deleted[t0] = true;
+            deleted[t1] = true;
             changed = true;
             i = ft1 + 1;
             continue;
         }
-        if ((ct0 == "ld a, b" && ct1 == "or c") || (ct0 == "ld a, c" && ct1 == "or b"))
+        let is_bc_zero_test = matches!(
+            (inst_of(&lines[t0]), inst_of(&lines[t1])),
+            (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::B)
+                }),
+                Some(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::C)
+                })
+            ) | (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::C)
+                }),
+                Some(LirInst::Alu8 {
+                    op: AluOp8::Or,
+                    src: Op8::Reg(Reg8::B)
+                })
+            )
+        );
+        if is_bc_zero_test
             && let Some(t2) = next_code(lines, t1 + 1)
-            && let Some(rest2) = strip_comment(&lines[t2])
-                .strip_prefix("jr ")
-                .or_else(|| strip_comment(&lines[t2]).strip_prefix("jp "))
-            && let Some((_, l4)) = rest2.split_once(',')
-            && let Some(&l4_idx) = label_pos.get(l4.trim())
-            && reg_dead_after(lines, l4_idx + 1, "bc")
+            && let Some((_, l4)) = cond_branch_target(&lines[t2])
+            && let Some(&l4_idx) = label_pos.get(l4)
+            && reg_dead_after(lines, l4_idx + 1, RegSet::r16(Reg16::BC), FlagSet::NONE)
             && let Some(t3) = next_code(lines, t2 + 1)
             && let Some(t4) = next_code(lines, t3 + 1)
-            && is_bc_to_hl(strip_comment(&lines[t3]), strip_comment(&lines[t4]))
-            && reg_dead_after(lines, t4 + 1, "bc")
+            && is_bc_to_hl(&lines[t3], &lines[t4])
+            && reg_dead_after(lines, t4 + 1, RegSet::r16(Reg16::BC), FlagSet::NONE)
         {
-            mark_deleted(&mut lines[i]);
-            mark_deleted(&mut lines[i1]);
-            mark_deleted(&mut lines[ft0]);
-            mark_deleted(&mut lines[ft1]);
-            lines[t0] = "    ld a, h".to_string();
-            lines[t1] = "    or l".to_string();
-            mark_deleted(&mut lines[t3]);
-            mark_deleted(&mut lines[t4]);
+            deleted[i] = true;
+            deleted[i1] = true;
+            deleted[ft0] = true;
+            deleted[ft1] = true;
+            lines[t0] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::H),
+            });
+            lines[t1] = LirLine::from(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::L),
+            });
+            deleted[t3] = true;
+            deleted[t4] = true;
             changed = true;
             i = ft1 + 1;
             continue;
@@ -962,7 +1187,7 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
     }
 
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
@@ -971,49 +1196,56 @@ fn fold_hl_bc_hl_roundtrip(lines: &mut Vec<String>) -> bool {
 // Pattern 4 (#459.3): `0xHH00 + r + k1` -> `0xHH00 + r + k2` via `inc l` / `dec l`
 // ---------------------------------------------------------------------------
 
-/// Matches `ld a, <r>; [add a, <imm8>]; ld l, a; ld h, <hi>` starting at `i`.
-/// Returns `(last_idx, hi, reg, off)`.
-fn match_hl_page_expr(lines: &[String], i: usize) -> Option<(usize, u8, &'static str, u8)> {
-    let c0 = strip_comment(&lines[i]);
-    let reg = match c0.strip_prefix("ld a, ").map(str::trim)? {
-        "b" => "b",
-        "c" => "c",
-        "d" => "d",
-        "e" => "e",
-        _ => return None,
+fn match_hl_page_expr(lines: &[LirLine], i: usize) -> Option<(usize, u8, Reg8, u8)> {
+    let LirInst::Ld8 {
+        dst: Reg8::A,
+        src: Op8::Reg(reg @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E)),
+    } = inst_of(&lines[i])?
+    else {
+        return None;
     };
     let i1 = next_code(lines, i + 1)?;
-    let c1 = strip_comment(&lines[i1]);
-    let (off, l_idx) = if let Some(imm_s) = c1.strip_prefix("add a, ") {
-        let off = parse_u8_imm(imm_s)?;
-        (off, next_code(lines, i1 + 1)?)
-    } else if c1 == "inc a" {
-        (1, next_code(lines, i1 + 1)?)
-    } else if c1 == "dec a" {
-        (0xFF, next_code(lines, i1 + 1)?)
-    } else {
-        (0, i1)
+    let (off, l_idx) = match inst_of(&lines[i1])? {
+        LirInst::Alu8 {
+            op: AluOp8::Add,
+            src: Op8::Imm(off),
+        } => (*off, next_code(lines, i1 + 1)?),
+        LirInst::Inc8(Op8::Reg(Reg8::A)) => (1, next_code(lines, i1 + 1)?),
+        LirInst::Dec8(Op8::Reg(Reg8::A)) => (0xFF, next_code(lines, i1 + 1)?),
+        _ => (0, i1),
     };
-    if strip_comment(&lines[l_idx]) != "ld l, a" {
+    if !matches!(
+        inst_of(&lines[l_idx]),
+        Some(LirInst::Ld8 {
+            dst: Reg8::L,
+            src: Op8::Reg(Reg8::A)
+        })
+    ) {
         return None;
     }
     let h_idx = next_code(lines, l_idx + 1)?;
-    let hi = parse_u8_imm(strip_comment(&lines[h_idx]).strip_prefix("ld h, ")?)?;
-    Some((h_idx, hi, reg, off))
+    let LirInst::Ld8 {
+        dst: Reg8::H,
+        src: Op8::Imm(hi),
+    } = inst_of(&lines[h_idx])?
+    else {
+        return None;
+    };
+    Some((h_idx, *hi, *reg, off))
 }
 
-fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
+fn fold_hl_page_offset_step(lines: &mut Vec<LirLine>) -> bool {
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
-    let mut hl_state: Option<(u8, &'static str, u8)> = None;
+    let mut hl_state: Option<(u8, Reg8, u8)> = None;
     let mut i = 0;
 
     while i < lines.len() {
-        let code = strip_comment(&lines[i]);
-        if code.is_empty() {
+        if is_blank_or_comment(&lines[i]) {
             i += 1;
             continue;
         }
-        if is_label(code).is_some() || is_directive(code) {
+        if !matches!(lines[i].item, LirItem::Inst(_)) {
             hl_state = None;
             i += 1;
             continue;
@@ -1023,24 +1255,33 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
             if let Some((cur_hi, cur_reg, cur_off)) = hl_state
                 && cur_hi == hi
                 && cur_reg == reg
-                && reg_dead_after(lines, last_idx + 1, "a")
-                && reg_dead_after(lines, last_idx + 1, "flags")
+                && reg_dead_after(lines, last_idx + 1, RegSet::r8(Reg8::A), FlagSet::ALL)
             {
                 let delta = off.wrapping_sub(cur_off) as i8;
                 if (-2..=2).contains(&delta) {
-                    for line in lines.iter_mut().take(last_idx + 1).skip(i) {
-                        mark_deleted(line);
+                    for del in deleted.iter_mut().take(last_idx + 1).skip(i) {
+                        *del = true;
                     }
                     match delta {
-                        1 => lines[i] = "    inc l".to_string(),
-                        -1 => lines[i] = "    dec l".to_string(),
+                        1 => {
+                            deleted[i] = false;
+                            lines[i] = LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::L)));
+                        }
+                        -1 => {
+                            deleted[i] = false;
+                            lines[i] = LirLine::from(LirInst::Dec8(Op8::Reg(Reg8::L)));
+                        }
                         2 => {
-                            lines[i] = "    inc l".to_string();
-                            lines[i + 1] = "    inc l".to_string();
+                            deleted[i] = false;
+                            deleted[i + 1] = false;
+                            lines[i] = LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::L)));
+                            lines[i + 1] = LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::L)));
                         }
                         -2 => {
-                            lines[i] = "    dec l".to_string();
-                            lines[i + 1] = "    dec l".to_string();
+                            deleted[i] = false;
+                            deleted[i + 1] = false;
+                            lines[i] = LirLine::from(LirInst::Dec8(Op8::Reg(Reg8::L)));
+                            lines[i + 1] = LirLine::from(LirInst::Dec8(Op8::Reg(Reg8::L)));
                         }
                         _ => {}
                     }
@@ -1056,28 +1297,27 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
         }
 
         if let Some((hi, reg, off)) = hl_state {
-            if code == "inc l" {
-                hl_state = Some((hi, reg, off.wrapping_add(1)));
-            } else if code == "dec l" {
-                hl_state = Some((hi, reg, off.wrapping_sub(1)));
-            } else if inst_writes_hl(code) || inst_touches_reg8(code, reg) {
-                // Note: reading `reg` doesn't invalidate `reg`, only writing it does;
-                // `inst_touches_reg8` is conservative and safe.
-                let is_pure_read_of_reg = code.starts_with("ld (hl), ")
-                    || code.starts_with("cp ")
-                    || code.starts_with("or ")
-                    || code.starts_with("and ")
-                    || code.starts_with("xor ");
-                if inst_writes_hl(code) || !is_pure_read_of_reg {
-                    hl_state = None;
+            match inst_of(&lines[i]) {
+                Some(LirInst::Inc8(Op8::Reg(Reg8::L))) => {
+                    hl_state = Some((hi, reg, off.wrapping_add(1)));
                 }
+                Some(LirInst::Dec8(Op8::Reg(Reg8::L))) => {
+                    hl_state = Some((hi, reg, off.wrapping_sub(1)));
+                }
+                Some(inst) => {
+                    let eff = inst.effects();
+                    if inst_writes_hl(&lines[i]) || eff.writes.intersects(RegSet::r8(reg)) {
+                        hl_state = None;
+                    }
+                }
+                None => hl_state = None,
             }
         }
         i += 1;
     }
 
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
@@ -1086,49 +1326,73 @@ fn fold_hl_page_offset_step(lines: &mut Vec<String>) -> bool {
 // Pattern 6 (#460.2): Carry-preserving direct low-word store in `u32 += u32`
 // ---------------------------------------------------------------------------
 
-fn fold_u32_carry_preserving_direct_store(lines: &mut Vec<String>) -> bool {
+fn fold_u32_carry_preserving_direct_store(lines: &mut Vec<LirLine>) -> bool {
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
-        if (c0 == "add hl, de" || c0 == "add hl, bc")
-            && let Some(i1) = next_code(lines, i + 1)
-            && strip_comment(&lines[i1]) == "push hl"
+        if matches!(
+            inst_of(&lines[i]),
+            Some(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::DE | Reg16::BC
+            })
+        ) && let Some(i1) = next_code(lines, i + 1)
+            && matches!(inst_of(&lines[i1]), Some(LirInst::Push(Reg16::HL)))
             && let Some(i2) = next_code(lines, i1 + 1)
-            && let Some(hl_src) = strip_comment(&lines[i2]).strip_prefix("ld hl, ")
+            && let Some(hl_mem_opt) = match inst_of(&lines[i2]) {
+                Some(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr,
+                }) => Some(Some(addr)),
+                Some(LirInst::Ld16Imm { dst: Reg16::HL, .. }) => Some(None),
+                _ => None,
+            }
             && let Some(i3) = next_code(lines, i2 + 1)
-            && let Some(de_src) = strip_comment(&lines[i3]).strip_prefix("ld de, ")
+            && let Some(de_mem_opt) = match inst_of(&lines[i3]) {
+                Some(LirInst::Ld16Mem {
+                    dst: Reg16::DE,
+                    addr,
+                }) => Some(Some(addr)),
+                Some(LirInst::Ld16Imm { dst: Reg16::DE, .. }) => Some(None),
+                _ => None,
+            }
             && let Some(i4) = next_code(lines, i3 + 1)
-            && strip_comment(&lines[i4]) == "adc hl, de"
+            && matches!(inst_of(&lines[i4]), Some(LirInst::AdcHl { src: Reg16::DE }))
             && let Some(i5) = next_code(lines, i4 + 1)
-            && strip_comment(&lines[i5]) == "ex de, hl"
+            && matches!(inst_of(&lines[i5]), Some(LirInst::ExDeHl))
             && let Some(i6) = next_code(lines, i5 + 1)
-            && strip_comment(&lines[i6]) == "pop hl"
+            && matches!(inst_of(&lines[i6]), Some(LirInst::Pop(Reg16::HL)))
             && let Some(i7) = next_code(lines, i6 + 1)
-            && let Some(dst_lo) = strip_comment(&lines[i7])
-                .strip_prefix("ld ")
-                .and_then(|s| s.strip_suffix(", hl"))
-                .and_then(parse_direct_mem)
-                .map(str::to_string)
+            && let Some(LirInst::St16Mem {
+                addr: dst_lo,
+                src: Reg16::HL,
+            }) = inst_of(&lines[i7])
             && let Some(i8) = next_code(lines, i7 + 1)
-            && strip_comment(&lines[i8]) == "ex de, hl"
+            && matches!(inst_of(&lines[i8]), Some(LirInst::ExDeHl))
             && let Some(i9) = next_code(lines, i8 + 1)
-            && let Some(dst_hi) = strip_comment(&lines[i9])
-                .strip_prefix("ld ")
-                .and_then(|s| s.strip_suffix(", hl"))
-                .and_then(parse_direct_mem)
-                .map(str::to_string)
-            && parse_direct_mem(hl_src) != Some(dst_lo.as_str())
-            && parse_direct_mem(de_src) != Some(dst_lo.as_str())
-            && reg_dead_after(lines, i9 + 1, "de")
+            && let Some(LirInst::St16Mem {
+                addr: dst_hi,
+                src: Reg16::HL,
+            }) = inst_of(&lines[i9])
+            && hl_mem_opt != Some(dst_lo)
+            && de_mem_opt != Some(dst_lo)
+            && reg_dead_after(lines, i9 + 1, RegSet::r16(Reg16::DE), FlagSet::NONE)
         {
-            // `ld (dst_lo), hl` preserves the Carry flag on Z80!
-            lines[i1] = format!("    ld ({dst_lo}), hl");
-            lines[i5] = format!("    ld ({dst_hi}), hl");
-            mark_deleted(&mut lines[i6]);
-            mark_deleted(&mut lines[i7]);
-            mark_deleted(&mut lines[i8]);
-            mark_deleted(&mut lines[i9]);
+            let dst_lo = dst_lo.clone();
+            let dst_hi = dst_hi.clone();
+            lines[i1] = LirLine::from(LirInst::St16Mem {
+                addr: dst_lo,
+                src: Reg16::HL,
+            });
+            lines[i5] = LirLine::from(LirInst::St16Mem {
+                addr: dst_hi,
+                src: Reg16::HL,
+            });
+            deleted[i6] = true;
+            deleted[i7] = true;
+            deleted[i8] = true;
+            deleted[i9] = true;
             changed = true;
             i = i9 + 1;
             continue;
@@ -1136,50 +1400,62 @@ fn fold_u32_carry_preserving_direct_store(lines: &mut Vec<String>) -> bool {
         i += 1;
     }
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
 
 // ---------------------------------------------------------------------------
 // Pattern 7a (#460.3): Hoist `ld hl, ADDR` across test-and-set
-//   ld a, (ADDR); <alu_a_no_hl>; jr/jp cc, L; ld hl, ADDR; ld a, (hl)
-// -> ld hl, ADDR; ld a, (hl); <alu_a_no_hl>; jr/jp cc, L; ld a, (hl)
 // ---------------------------------------------------------------------------
 
-fn fold_hoist_hl_test_and_set(lines: &mut Vec<String>) -> bool {
+fn fold_hoist_hl_test_and_set(lines: &mut Vec<LirLine>) -> bool {
     let label_pos = build_label_map(lines);
+    let mut inserts_before: HashMap<usize, LirLine> = HashMap::new();
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
-        if let Some(addr) = c0
-            .strip_prefix("ld a, ")
-            .and_then(parse_direct_mem)
-            .map(str::to_string)
+        if let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[i])
             && let Some(i1) = next_code(lines, i + 1)
-            && let c1 = strip_comment(&lines[i1])
-            && (c1.starts_with("and ")
-                || c1.starts_with("or ")
-                || c1.starts_with("xor ")
-                || c1.starts_with("cp ")
-                || c1 == "or a")
-            && !c1.contains("(hl)")
-            && !inst_writes_hl(c1)
+            && let Some(LirInst::Alu8 {
+                op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp,
+                src,
+            }) = inst_of(&lines[i1])
+            && *src != Op8::HlInd
+            && !inst_writes_hl(&lines[i1])
             && let Some(i2) = next_code(lines, i1 + 1)
-            && let Some(rest2) = strip_comment(&lines[i2])
-                .strip_prefix("jr ")
-                .or_else(|| strip_comment(&lines[i2]).strip_prefix("jp "))
-            && let Some((_, tgt)) = rest2.split_once(',')
-            && let Some(&tgt_idx) = label_pos.get(tgt.trim())
-            && reg_dead_after(lines, tgt_idx + 1, "hl")
+            && let Some((_, tgt)) = cond_branch_target(&lines[i2])
+            && let Some(&tgt_idx) = label_pos.get(tgt)
+            && reg_dead_after(lines, tgt_idx + 1, RegSet::r16(Reg16::HL), FlagSet::NONE)
             && let Some(i3) = next_code(lines, i2 + 1)
-            && strip_comment(&lines[i3]) == format!("ld hl, {addr}")
+            && let Some(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val,
+            }) = inst_of(&lines[i3])
+            && val == addr
             && let Some(i4) = next_code(lines, i3 + 1)
-            && strip_comment(&lines[i4]) == "ld a, (hl)"
+            && matches!(
+                inst_of(&lines[i4]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::HlInd
+                })
+            )
         {
-            lines[i] = format!("    ld hl, {addr}\n    ld a, (hl)");
-            mark_deleted(&mut lines[i3]);
+            let addr = addr.clone();
+            inserts_before.insert(
+                i,
+                LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val: addr,
+                }),
+            );
+            lines[i] = LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            });
+            deleted[i3] = true;
             changed = true;
             i = i4 + 1;
             continue;
@@ -1187,12 +1463,16 @@ fn fold_hoist_hl_test_and_set(lines: &mut Vec<String>) -> bool {
         i += 1;
     }
     if changed {
-        let expanded: Vec<String> = lines
-            .iter()
-            .filter(|l| l.as_str() != DELETED)
-            .flat_map(|l| l.split('\n').map(String::from))
-            .collect();
-        *lines = expanded;
+        let mut out = Vec::with_capacity(lines.len() + inserts_before.len());
+        for (idx, line) in lines.drain(..).enumerate() {
+            if let Some(ins) = inserts_before.remove(&idx) {
+                out.push(ins);
+            }
+            if !deleted[idx] {
+                out.push(line);
+            }
+        }
+        *lines = out;
     }
     changed
 }
@@ -1201,36 +1481,60 @@ fn fold_hoist_hl_test_and_set(lines: &mut Vec<String>) -> bool {
 // Pattern 8 (#460.4): Dead `xor a` + `ld d, h; ld e, l; call F` -> `ex de, hl`
 // ---------------------------------------------------------------------------
 
-fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
+fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<LirLine>) -> bool {
+    let mut deleted = vec![false; lines.len()];
     let mut changed = false;
     let mut i = 0;
 
     while i < lines.len() {
-        let code = strip_comment(&lines[i]);
-
         // 8a: Dead `xor a` when both `A` and `flags` are dead immediately after it.
-        if code == "xor a"
-            && reg_dead_after(lines, i + 1, "a")
-            && reg_dead_after(lines, i + 1, "flags")
+        if matches!(
+            inst_of(&lines[i]),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Xor,
+                src: Op8::Reg(Reg8::A)
+            })
+        ) && reg_dead_after(lines, i + 1, RegSet::r8(Reg8::A), FlagSet::ALL)
         {
-            mark_deleted(&mut lines[i]);
+            deleted[i] = true;
             changed = true;
             i += 1;
             continue;
         }
 
         // 8b: `ld d, h; ld e, l` (or `ld e, l; ld d, h`) -> `ex de, hl` when `HL` is dead after.
-        // Leave `djnz`-tail `HL -> DE` copies to `pair_copy`/`loop_hl` (#823) so paired
-        // `DE -> HL ... HL -> DE` loop wraps stay symmetric.
+        // Leave `djnz`-tail `HL -> DE` copies to `pair_copy`/`loop_hl` (#823).
         if let Some(i1) = next_code(lines, i + 1) {
-            let c1 = strip_comment(&lines[i1]);
-            let is_hl_to_de =
-                (code == "ld d, h" && c1 == "ld e, l") || (code == "ld e, l" && c1 == "ld d, h");
+            let is_hl_to_de = matches!(
+                (inst_of(&lines[i]), inst_of(&lines[i1])),
+                (
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: Op8::Reg(Reg8::H)
+                    }),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::L)
+                    })
+                ) | (
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(Reg8::L)
+                    }),
+                    Some(LirInst::Ld8 {
+                        dst: Reg8::D,
+                        src: Op8::Reg(Reg8::H)
+                    })
+                )
+            );
             let before_djnz = next_code(lines, i1 + 1)
-                .is_some_and(|n| strip_comment(&lines[n]).starts_with("djnz "));
-            if is_hl_to_de && !before_djnz && reg_dead_after(lines, i1 + 1, "hl") {
-                lines[i] = "    ex de, hl".to_string();
-                mark_deleted(&mut lines[i1]);
+                .is_some_and(|n| matches!(inst_of(&lines[n]), Some(LirInst::Djnz(_))));
+            if is_hl_to_de
+                && !before_djnz
+                && reg_dead_after(lines, i1 + 1, RegSet::r16(Reg16::HL), FlagSet::NONE)
+            {
+                lines[i] = LirLine::from(LirInst::ExDeHl);
+                deleted[i1] = true;
                 changed = true;
                 i = i1 + 1;
                 continue;
@@ -1240,57 +1544,64 @@ fn fold_dead_xor_a_and_ex_de_hl_call(lines: &mut Vec<String>) -> bool {
     }
 
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
 
 // ---------------------------------------------------------------------------
 // Pattern 9 (#473.5): Hoist `inc hl; ld (MEM), hl` right after `ld hl, (MEM); ld a, (hl)`
-// when `HL` and `MEM` are unused in the intervening gap (`-3 B`), and fold
-// `ld a, IMM; ld (ADDR), a; ...; ld a, IMM; ld (ADDR+1), a` -> `ld hl, ADDR; ld (hl), IMM; ...; inc hl; ld (hl), IMM`
 // ---------------------------------------------------------------------------
 
-fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
+fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<LirLine>) -> bool {
     let mut changed = false;
     let mut i = 0usize;
 
     while i < lines.len() {
-        let c0 = strip_comment(&lines[i]);
-        if let Some(mem) = c0
-            .strip_prefix("ld hl, ")
-            .and_then(parse_direct_mem)
-            .map(str::to_string)
+        if let Some(LirInst::Ld16Mem {
+            dst: Reg16::HL,
+            addr: mem,
+        }) = inst_of(&lines[i])
             && let Some(i1) = next_code(lines, i + 1)
-            && strip_comment(&lines[i1]) == "ld a, (hl)"
+            && matches!(
+                inst_of(&lines[i1]),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::HlInd
+                })
+            )
         {
-            // Scan forward up to 8 instructions that don't touch HL or `mem` for `ld hl, (mem); inc hl; ld (mem), hl`.
+            let mem = mem.clone();
+            let mem_str = mem.format_zilog();
             let mut k = i1 + 1;
             let mut steps = 0usize;
             let mut found = None;
             while steps < 8
                 && let Some(cur) = next_code(lines, k)
             {
-                let ck = strip_comment(&lines[cur]);
-                if is_label(ck).is_some() || is_directive(ck) {
+                if !matches!(lines[cur].item, LirItem::Inst(_)) {
                     break;
                 }
-                if ck == format!("ld hl, ({mem})")
+                if let Some(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr,
+                }) = inst_of(&lines[cur])
+                    && addr == &mem
                     && let Some(c_inc) = next_code(lines, cur + 1)
-                    && strip_comment(&lines[c_inc]) == "inc hl"
+                    && matches!(inst_of(&lines[c_inc]), Some(LirInst::Inc16(Reg16::HL)))
                     && let Some(c_st) = next_code(lines, c_inc + 1)
-                    && strip_comment(&lines[c_st]) == format!("ld ({mem}), hl")
+                    && let Some(LirInst::St16Mem {
+                        addr: st_addr,
+                        src: Reg16::HL,
+                    }) = inst_of(&lines[c_st])
+                    && st_addr == &mem
                 {
                     found = Some((cur, c_inc, c_st));
                     break;
                 }
-                if inst_writes_hl(ck)
-                    || inst_reads_hl(ck)
-                    || ck.contains(&mem)
-                    || ck.starts_with("call ")
-                    || ck.starts_with("jp ")
-                    || ck.starts_with("jr ")
-                    || ck.starts_with("ret")
+                if inst_writes_hl(&lines[cur])
+                    || inst_reads_hl(&lines[cur])
+                    || lines[cur].contains(&mem_str)
                 {
                     break;
                 }
@@ -1298,19 +1609,24 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
                 steps += 1;
             }
             if let Some((cur, c_inc, c_st)) = found
-                && reg_dead_after(lines, c_st + 1, "hl")
+                && reg_dead_after(lines, c_st + 1, RegSet::r16(Reg16::HL), FlagSet::NONE)
             {
-                lines[i1] = format!("    ld a, (hl)\n    inc hl\n    ld ({mem}), hl");
-                mark_deleted(&mut lines[cur]);
-                mark_deleted(&mut lines[c_inc]);
-                mark_deleted(&mut lines[c_st]);
+                let mut out = Vec::with_capacity(lines.len());
+                for (idx, line) in lines.drain(..).enumerate() {
+                    if idx == cur || idx == c_inc || idx == c_st {
+                        continue;
+                    }
+                    out.push(line);
+                    if idx == i1 {
+                        out.push(LirLine::from(LirInst::Inc16(Reg16::HL)));
+                        out.push(LirLine::from(LirInst::St16Mem {
+                            addr: mem.clone(),
+                            src: Reg16::HL,
+                        }));
+                    }
+                }
+                *lines = out;
                 changed = true;
-                let expanded: Vec<String> = lines
-                    .iter()
-                    .filter(|l| l.as_str() != DELETED)
-                    .flat_map(|l| l.split('\n').map(String::from))
-                    .collect();
-                *lines = expanded;
                 i += 3;
                 continue;
             }
@@ -1321,216 +1637,195 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<String>) -> bool {
     changed
 }
 
-/// #571: Folds a 20-byte scratch-register two-sided `u8` clamp (`x as| u8 in LO..=HI`):
-/// ```z80
-///     ld r, a
-///     cp LO
-///     jr c, L_lo
-///     cp HI+1
-///     jr c, L_done
-///     ld r, HI
-///     jr L_done
-/// L_lo:
-///     ld r, LO
-/// L_done:
-///     ld a, r      ; r dead afterward (or `ld dst, r` when dst != r)
-/// ```
-/// (and the symmetric upper-first order) into a compact 12-byte `A`-register clamp:
-/// ```z80
-///     cp LO
-///     jr nc, L_lo
-///     ld a, LO
-/// L_lo:
-///     cp HI+1
-///     jr c, L_done
-///     ld a, HI
-/// L_done:
-/// ```
-fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
-    // Count explicit jump references to every label so we only rewrite clamps whose
-    // internal labels `L_lo` and `L_done` have no external predecessors.
+/// #571 / #580: Folds scratch-register and direct-store two-sided `u8` clamps into a compact
+/// `A`-register clamp.
+fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<LirLine>) -> bool {
     let mut ref_counts: HashMap<String, usize> = HashMap::new();
     for line in lines.iter() {
-        let t = strip_comment(line);
-        if let Some((_, tgt)) = t.split_once(',') {
-            if t.starts_with("jr ") || t.starts_with("jp ") {
-                *ref_counts.entry(tgt.trim().to_string()).or_insert(0) += 1;
-            }
-        } else if let Some(rest) = t
-            .strip_prefix("jr ")
-            .or_else(|| t.strip_prefix("jp "))
-            .or_else(|| t.strip_prefix("djnz "))
+        if let Some(
+            LirInst::Jr { target, .. } | LirInst::Jp { target, .. } | LirInst::Djnz(target),
+        ) = inst_of(line)
         {
-            *ref_counts.entry(rest.trim().to_string()).or_insert(0) += 1;
+            *ref_counts.entry(target.clone()).or_default() += 1;
         }
     }
 
-    let parse_cp_imm = |t: &str| -> Option<u8> { parse_u8_imm(t.strip_prefix("cp ")?.trim()) };
-    let parse_ld_r_imm = |t: &str, r: &str| -> Option<u8> {
-        let rest = t.strip_prefix("ld ")?;
-        let (dst, src) = rest.split_once(',')?;
-        if dst.trim() != r {
-            return None;
+    let parse_cp_imm = |line: &LirLine| -> Option<u8> {
+        match inst_of(line)? {
+            LirInst::Alu8 {
+                op: AluOp8::Cp,
+                src: Op8::Imm(v),
+            } => Some(*v),
+            _ => None,
         }
-        parse_u8_imm(src.trim())
     };
-    fn parse_cond_jr_jp(t: &str) -> Option<(&str, &str)> {
-        let rest = t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp "))?;
-        let (cc, tgt) = rest.split_once(',')?;
-        Some((cc.trim(), tgt.trim()))
-    }
-    fn parse_uncond_jr_jp(t: &str) -> Option<&str> {
-        let rest = t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp "))?;
-        if rest.contains(',') {
-            return None;
+    let parse_ld_r_imm = |line: &LirLine, r: Reg8| -> Option<u8> {
+        match inst_of(line)? {
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Imm(v),
+            } if *dst == r => Some(*v),
+            _ => None,
         }
-        Some(rest.trim())
-    }
-    fn parse_lbl(t: &str) -> Option<&str> {
-        if t.ends_with(':') && !t.ends_with("::") && !t.contains(' ') {
-            Some(&t[..t.len() - 1])
-        } else {
-            None
-        }
-    }
-
-    let next_code_idx = |lines: &[String], mut k: usize| -> Option<usize> {
-        while k < lines.len() {
-            if lines[k] != DELETED && !strip_comment(&lines[k]).is_empty() {
-                return Some(k);
+    };
+    fn uncond_jr_jp(line: &LirLine) -> Option<&str> {
+        match inst_of(line)? {
+            LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => {
+                Some(target.as_str())
             }
-            k += 1;
+            _ => None,
         }
-        None
+    }
+    let is_store_a = |line: &LirLine| -> bool {
+        matches!(
+            inst_of(line),
+            Some(
+                LirInst::Ld8 {
+                    dst: Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L,
+                    src: Op8::Reg(Reg8::A)
+                } | LirInst::StMem8 { src: Reg8::A, .. }
+                    | LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A)
+                    }
+                    | LirInst::LdInd8 {
+                        src: Op8::Reg(Reg8::A),
+                        ..
+                    }
+                    | LirInst::StInd16A(_)
+            )
+        )
     };
 
     let n = lines.len();
+    let mut deleted = vec![false; n];
     let mut changed = false;
     let mut i = 0usize;
     while i < n {
-        if lines[i] == DELETED {
+        if deleted[i] {
             i += 1;
             continue;
         }
-        let t0 = strip_comment(&lines[i]);
 
-        // Form 2 (#580.2): Direct-store two-sided clamp duplicating `ld <dst>, a`:
-        //   cp LO; jr c, L_lo; cp HI+1; jr c, L_st; ld a, HI; L_st: ld <dst>, a; jr L_done;
-        //   L_lo: ld a, LO; ld <dst>, a; L_done:
-        // (and symmetric upper-first order) -> compact single-store A-register clamp.
-        if let Some(c1) = parse_cp_imm(t0) {
+        // Form 2 (#580.2): Direct-store two-sided clamp duplicating `ld <dst>, a`.
+        if let Some(c1) = parse_cp_imm(&lines[i]) {
             let mut idxs = [0usize; 12];
             idxs[0] = i;
             let mut ok_seq = true;
             for slot in 1..12 {
-                if let Some(nk) = next_code_idx(lines, idxs[slot - 1] + 1) {
+                if let Some(nk) = next_live_code(lines, &deleted, idxs[slot - 1] + 1) {
                     idxs[slot] = nk;
                 } else {
                     ok_seq = false;
                     break;
                 }
             }
-            if ok_seq {
-                fn parse_store_a(t: &str) -> Option<&str> {
-                    let rest = t.strip_prefix("ld ")?;
-                    let (dst, src) = rest.split_once(',')?;
-                    let dst = dst.trim();
-                    (src.trim() == "a" && dst != "a").then_some(dst)
-                }
-                if let Some((cc1, l_mid)) = parse_cond_jr_jp(strip_comment(&lines[idxs[1]]))
-                    && let Some(c2) = parse_cp_imm(strip_comment(&lines[idxs[2]]))
-                    && let Some((cc2, l_st)) = parse_cond_jr_jp(strip_comment(&lines[idxs[3]]))
-                    && let Some(v_fall) = parse_ld_r_imm(strip_comment(&lines[idxs[4]]), "a")
-                    && let Some(lbl5) = parse_lbl(strip_comment(&lines[idxs[5]]))
-                    && let Some(dst6) = parse_store_a(strip_comment(&lines[idxs[6]]))
-                    && let Some(l_jmp) = parse_uncond_jr_jp(strip_comment(&lines[idxs[7]]))
-                    && let Some(lbl8) = parse_lbl(strip_comment(&lines[idxs[8]]))
-                    && let Some(v_mid) = parse_ld_r_imm(strip_comment(&lines[idxs[9]]), "a")
-                    && let Some(dst10) = parse_store_a(strip_comment(&lines[idxs[10]]))
-                    && let Some(lbl11) = parse_lbl(strip_comment(&lines[idxs[11]]))
-                    && lbl5 == l_st
-                    && lbl8 == l_mid
-                    && lbl11 == l_jmp
-                    && dst6 == dst10
-                    && l_mid != l_st
-                    && l_mid != l_jmp
-                    && l_st != l_jmp
-                    && ref_counts.get(l_mid).copied().unwrap_or(0) == 1
-                    && ref_counts.get(l_st).copied().unwrap_or(0) == 1
+            if ok_seq
+                && let Some((cc1, l_mid)) = cond_branch_target(&lines[idxs[1]])
+                && let Some(c2) = parse_cp_imm(&lines[idxs[2]])
+                && let Some((cc2, l_st)) = cond_branch_target(&lines[idxs[3]])
+                && let Some(v_fall) = parse_ld_r_imm(&lines[idxs[4]], Reg8::A)
+                && let Some(lbl5) = label_of(&lines[idxs[5]])
+                && is_store_a(&lines[idxs[6]])
+                && let Some(l_jmp) = uncond_jr_jp(&lines[idxs[7]])
+                && let Some(lbl8) = label_of(&lines[idxs[8]])
+                && let Some(v_mid) = parse_ld_r_imm(&lines[idxs[9]], Reg8::A)
+                && inst_of(&lines[idxs[10]]) == inst_of(&lines[idxs[6]])
+                && let Some(lbl11) = label_of(&lines[idxs[11]])
+                && lbl5 == l_st
+                && lbl8 == l_mid
+                && lbl11 == l_jmp
+                && l_mid != l_st
+                && l_mid != l_jmp
+                && l_st != l_jmp
+                && ref_counts.get(l_mid).copied().unwrap_or(0) == 1
+                && ref_counts.get(l_st).copied().unwrap_or(0) == 1
+            {
+                let bounds = if cc1 == Cond::C
+                    && cc2 == Cond::C
+                    && v_mid == c1
+                    && c1 > 0
+                    && v_fall < 255
+                    && c2 == v_fall + 1
+                    && c1 <= v_fall
                 {
-                    let bounds = if cc1 == "c"
-                        && cc2 == "c"
-                        && v_mid == c1
-                        && c1 > 0
-                        && v_fall < 255
-                        && c2 == v_fall + 1
-                        && c1 <= v_fall
-                    {
-                        Some((c1, v_fall))
-                    } else if cc1 == "nc"
-                        && cc2 == "nc"
-                        && v_fall == c2
-                        && c2 > 0
-                        && v_mid < 255
-                        && c1 == v_mid + 1
-                        && c2 <= v_mid
-                    {
-                        Some((c2, v_mid))
-                    } else {
-                        None
-                    };
-                    if let Some((lo, hi)) = bounds {
-                        let hi_plus_1 = hi + 1;
-                        let l_mid_s = l_mid.to_string();
-                        let l_st_s = l_st.to_string();
-                        let dst_s = dst6.to_string();
-                        lines[idxs[0]] = format!("    cp 0x{lo:02X}");
-                        lines[idxs[1]] = format!("    jr nc, {l_mid_s}");
-                        lines[idxs[2]] = format!("    ld a, 0x{lo:02X}");
-                        lines[idxs[3]] = format!("{l_mid_s}:");
-                        lines[idxs[4]] = format!("    cp 0x{hi_plus_1:02X}");
-                        lines[idxs[5]] = format!("    jr c, {l_st_s}");
-                        lines[idxs[6]] = format!("    ld a, 0x{hi:02X}");
-                        lines[idxs[7]] = format!("{l_st_s}:");
-                        lines[idxs[8]] = format!("    ld {dst_s}, a");
-                        mark_deleted(&mut lines[idxs[9]]);
-                        mark_deleted(&mut lines[idxs[10]]);
-                        changed = true;
-                        i = idxs[11] + 1;
-                        continue;
-                    }
+                    Some((c1, v_fall))
+                } else if cc1 == Cond::NC
+                    && cc2 == Cond::NC
+                    && v_fall == c2
+                    && c2 > 0
+                    && v_mid < 255
+                    && c1 == v_mid + 1
+                    && c2 <= v_mid
+                {
+                    Some((c2, v_mid))
+                } else {
+                    None
+                };
+                if let Some((lo, hi)) = bounds {
+                    let hi_plus_1 = hi + 1;
+                    let l_mid_s = l_mid.to_string();
+                    let l_st_s = l_st.to_string();
+                    let l_mid_line = lines[idxs[8]].clone();
+                    let l_st_line = lines[idxs[5]].clone();
+                    let store_line = lines[idxs[6]].clone();
+                    lines[idxs[0]] = LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Cp,
+                        src: Op8::Imm(lo),
+                    });
+                    lines[idxs[1]] = LirLine::from(LirInst::Jr {
+                        cond: Some(Cond::NC),
+                        target: l_mid_s,
+                    });
+                    lines[idxs[2]] = LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Imm(lo),
+                    });
+                    lines[idxs[3]] = l_mid_line;
+                    lines[idxs[4]] = LirLine::from(LirInst::Alu8 {
+                        op: AluOp8::Cp,
+                        src: Op8::Imm(hi_plus_1),
+                    });
+                    lines[idxs[5]] = LirLine::from(LirInst::Jr {
+                        cond: Some(Cond::C),
+                        target: l_st_s,
+                    });
+                    lines[idxs[6]] = LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Imm(hi),
+                    });
+                    lines[idxs[7]] = l_st_line;
+                    lines[idxs[8]] = store_line;
+                    deleted[idxs[9]] = true;
+                    deleted[idxs[10]] = true;
+                    changed = true;
+                    i = idxs[11] + 1;
+                    continue;
                 }
             }
             i += 1;
             continue;
         }
 
-        // Form 1 (#571, #580.1): Scratch-register two-sided clamp entered via either
-        // `ld r, a` (input already in A) or `ld a, r` (input already in r).
-        let Some(rest0) = t0.strip_prefix("ld ") else {
-            i += 1;
-            continue;
-        };
-        let Some((lhs0_raw, rhs0_raw)) = rest0.split_once(',') else {
-            i += 1;
-            continue;
-        };
-        let lhs0 = lhs0_raw.trim();
-        let rhs0 = rhs0_raw.trim();
-        let (r, entry_from_reg) =
-            if rhs0 == "a" && matches!(lhs0, "b" | "c" | "d" | "e" | "h" | "l") {
-                (lhs0, false)
-            } else if lhs0 == "a" && matches!(rhs0, "b" | "c" | "d" | "e" | "h" | "l") {
-                (rhs0, true)
-            } else {
+        // Form 1 (#571, #580.1): Scratch-register two-sided clamp entered via `ld r, a` or `ld a, r`.
+        let (r, entry_from_reg) = match inst_of(&lines[i]) {
+            Some(LirInst::Ld8 {
+                dst: r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L),
+                src: Op8::Reg(Reg8::A),
+            }) => (*r, false),
+            Some(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L)),
+            }) => (*r, true),
+            _ => {
                 i += 1;
                 continue;
-            };
+            }
+        };
         let mut idxs = [0usize; 11];
         idxs[0] = i;
         let mut ok_seq = true;
         for slot in 1..11 {
-            if let Some(nk) = next_code_idx(lines, idxs[slot - 1] + 1) {
+            if let Some(nk) = next_live_code(lines, &deleted, idxs[slot - 1] + 1) {
                 idxs[slot] = nk;
             } else {
                 ok_seq = false;
@@ -1540,49 +1835,28 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
         if !ok_seq {
             break;
         }
-        let t1 = strip_comment(&lines[idxs[1]]);
-        let t2 = strip_comment(&lines[idxs[2]]);
-        let t3 = strip_comment(&lines[idxs[3]]);
-        let t4 = strip_comment(&lines[idxs[4]]);
-        let t5 = strip_comment(&lines[idxs[5]]);
-        let t6 = strip_comment(&lines[idxs[6]]);
-        let t7 = strip_comment(&lines[idxs[7]]);
-        let t8 = strip_comment(&lines[idxs[8]]);
-        let t9 = strip_comment(&lines[idxs[9]]);
-
-        let Some(c1) = parse_cp_imm(t1) else {
-            i += 1;
-            continue;
-        };
-        let Some((cc1, l_mid)) = parse_cond_jr_jp(t2) else {
-            i += 1;
-            continue;
-        };
-        let Some(c2) = parse_cp_imm(t3) else {
-            i += 1;
-            continue;
-        };
-        let Some((cc2, l_done)) = parse_cond_jr_jp(t4) else {
-            i += 1;
-            continue;
-        };
-        let Some(v_fall) = parse_ld_r_imm(t5, r) else {
-            i += 1;
-            continue;
-        };
-        let Some(l_jump) = parse_uncond_jr_jp(t6) else {
-            i += 1;
-            continue;
-        };
-        let Some(lbl7) = parse_lbl(t7) else {
-            i += 1;
-            continue;
-        };
-        let Some(v_mid) = parse_ld_r_imm(t8, r) else {
-            i += 1;
-            continue;
-        };
-        let Some(lbl9) = parse_lbl(t9) else {
+        let (
+            Some(c1),
+            Some((cc1, l_mid)),
+            Some(c2),
+            Some((cc2, l_done)),
+            Some(v_fall),
+            Some(l_jump),
+            Some(lbl7),
+            Some(v_mid),
+            Some(lbl9),
+        ) = (
+            parse_cp_imm(&lines[idxs[1]]),
+            cond_branch_target(&lines[idxs[2]]),
+            parse_cp_imm(&lines[idxs[3]]),
+            cond_branch_target(&lines[idxs[4]]),
+            parse_ld_r_imm(&lines[idxs[5]], r),
+            uncond_jr_jp(&lines[idxs[6]]),
+            label_of(&lines[idxs[7]]),
+            parse_ld_r_imm(&lines[idxs[8]], r),
+            label_of(&lines[idxs[9]]),
+        )
+        else {
             i += 1;
             continue;
         };
@@ -1596,11 +1870,8 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         }
-
-        // Order A: `cp LO; jr c, L_lo; cp HI+1; jr c, L_done; ld r, HI; jr L_done; L_lo: ld r, LO`
-        // Order B: `cp HI+1; jr nc, L_hi; cp LO; jr nc, L_done; ld r, LO; jr L_done; L_hi: ld r, HI`
-        let bounds = if cc1 == "c"
-            && cc2 == "c"
+        let bounds = if cc1 == Cond::C
+            && cc2 == Cond::C
             && v_mid == c1
             && c1 > 0
             && v_fall < 255
@@ -1608,8 +1879,8 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
             && c1 <= v_fall
         {
             Some((c1, v_fall))
-        } else if cc1 == "nc"
-            && cc2 == "nc"
+        } else if cc1 == Cond::NC
+            && cc2 == Cond::NC
             && v_fall == c2
             && c2 > 0
             && v_mid < 255
@@ -1625,525 +1896,73 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<String>) -> bool {
             continue;
         };
 
-        // Check `idxs[10]`: `ld a, r` (or `ld dst, r` for another 8-bit reg when `r` is dead).
-        let t10 = strip_comment(&lines[idxs[10]]);
-        let Some(rest10) = t10.strip_prefix("ld ") else {
+        let Some(LirInst::Ld8 {
+            dst: dst10 @ (Reg8::A | Reg8::B | Reg8::C | Reg8::D | Reg8::E | Reg8::H | Reg8::L),
+            src: Op8::Reg(src10),
+        }) = inst_of(&lines[idxs[10]])
+        else {
             i += 1;
             continue;
         };
-        let Some((dst10_raw, src10_raw)) = rest10.split_once(',') else {
-            i += 1;
-            continue;
-        };
-        let dst10 = dst10_raw.trim();
-        if src10_raw.trim() != r || !matches!(dst10, "a" | "b" | "c" | "d" | "e" | "h" | "l") {
+        if *src10 != r || !reg_dead_after_abi(lines, idxs[10] + 1, RegSet::r8(r)) {
             i += 1;
             continue;
         }
-        if !super::size_peep::is_reg8_dead_forward(lines, idxs[10] + 1, r) {
-            i += 1;
-            continue;
-        }
-
+        let dst10 = *dst10;
         let hi_plus_1 = hi + 1;
         let l_mid_s = l_mid.to_string();
         let l_done_s = l_done.to_string();
-        let dst10_s = dst10.to_string();
+        let l_mid_line = lines[idxs[7]].clone();
+        let l_done_line = lines[idxs[9]].clone();
 
         let base = usize::from(entry_from_reg);
-        lines[idxs[base]] = format!("    cp 0x{lo:02X}");
-        lines[idxs[base + 1]] = format!("    jr nc, {l_mid_s}");
-        lines[idxs[base + 2]] = format!("    ld a, 0x{lo:02X}");
-        lines[idxs[base + 3]] = format!("{l_mid_s}:");
-        lines[idxs[base + 4]] = format!("    cp 0x{hi_plus_1:02X}");
-        lines[idxs[base + 5]] = format!("    jr c, {l_done_s}");
-        lines[idxs[base + 6]] = format!("    ld a, 0x{hi:02X}");
-        lines[idxs[base + 7]] = format!("{l_done_s}:");
+        lines[idxs[base]] = LirLine::from(LirInst::Alu8 {
+            op: AluOp8::Cp,
+            src: Op8::Imm(lo),
+        });
+        lines[idxs[base + 1]] = LirLine::from(LirInst::Jr {
+            cond: Some(Cond::NC),
+            target: l_mid_s,
+        });
+        lines[idxs[base + 2]] = LirLine::from(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Imm(lo),
+        });
+        lines[idxs[base + 3]] = l_mid_line;
+        lines[idxs[base + 4]] = LirLine::from(LirInst::Alu8 {
+            op: AluOp8::Cp,
+            src: Op8::Imm(hi_plus_1),
+        });
+        lines[idxs[base + 5]] = LirLine::from(LirInst::Jr {
+            cond: Some(Cond::C),
+            target: l_done_s,
+        });
+        lines[idxs[base + 6]] = LirLine::from(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Imm(hi),
+        });
+        lines[idxs[base + 7]] = l_done_line;
         for del_slot in (base + 8)..10 {
-            mark_deleted(&mut lines[idxs[del_slot]]);
+            deleted[idxs[del_slot]] = true;
         }
-        if dst10_s == "a" {
-            mark_deleted(&mut lines[idxs[10]]);
+        if dst10 == Reg8::A {
+            deleted[idxs[10]] = true;
         } else {
-            lines[idxs[10]] = format!("    ld {dst10_s}, a");
+            lines[idxs[10]] = LirLine::from(LirInst::Ld8 {
+                dst: dst10,
+                src: Op8::Reg(Reg8::A),
+            });
         }
         changed = true;
         i = idxs[10] + 1;
     }
 
     if changed {
-        lines.retain(|l| l != DELETED);
+        retain_non_deleted(lines, &deleted);
     }
     changed
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::buffer::LineBuffer;
-    use super::{fold_adjacent_hl_sym_addrs_final, optimize_lines};
-    use crate::lir::LirLine;
-
-    fn optimize_str(asm: &str) -> (String, bool) {
-        let mut lines: Vec<String> = asm.lines().map(String::from).collect();
-        let changed = optimize_lines(&mut lines, None);
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(&lines));
-        let (buf, changed_rmw) = super::super::opt_wave_ext::fold_mem_inc_dec_to_hl(&buf);
-        let final_buf = fold_adjacent_hl_sym_addrs_final(&buf);
-        let final_lines = LirLine::into_legacy_lines(final_buf.into_vec());
-        let changed_final = final_lines != lines;
-        (
-            final_lines.join("\n"),
-            changed || changed_rmw || changed_final,
-        )
-    }
-
-    #[test]
-    fn issue459_add_imm_loop_spill_hl_bc_roundtrip_and_page_step() {
-        let asm = [
-            "hud_score_digits_add_u16_bb24:",
-            "    ld a, b",
-            "    dec a",
-            "    ld (__aun_ram + 563), a",
-            "    add a, 0x04",
-            "    add a, 0x2C",
-            "    ld l, a",
-            "    ld h, 0xF1",
-            "    ld (hl), 0x30",
-            "    ld a, (__aun_ram + 563)",
-            "    ld b, a",
-            "    dec ix",
-            "    or a",
-            "    jr nz, hud_score_digits_add_u16_bb24",
-            "    ret ; @live=",
-            "hud_div60_range:",
-            "    ld (__aun_ram + 555), bc",
-            "    ld b, h",
-            "    ld c, l",
-            "    ld a, e",
-            "    or a",
-            "    jr nz, hud_div60_range_bb1",
-            "    ld l, c",
-            "    ld h, b",
-            "    ld de, 0x001E",
-            "    call __aun_udiv16 ; @live=hl,de",
-            "    ret ; @live=hl",
-            "hud_div60_range_bb1:",
-            "    ld a, b",
-            "    or c",
-            "    jr z, hud_div60_range_bb4",
-            "    ld h, b",
-            "    ld l, c",
-            "    ret ; @live=hl",
-            "hud_div60_range_bb4:",
-            "    ld hl, 0x0000",
-            "    ret ; @live=hl",
-            "hud_update_hand_bb36:",
-            "    ld a, c",
-            "    add a, 0x03",
-            "    ld l, a",
-            "    ld h, 0xF1",
-            "    ld (hl), e",
-            "    ld a, c",
-            "    add a, 0x04",
-            "    ld l, a",
-            "    ld h, 0xF1",
-            "    ld (hl), 0x5D",
-            "    ret ; @live=",
-        ]
-        .join("\n");
-
-        let (opt, changed) = optimize_str(&asm);
-        assert!(changed);
-        // #459.1a: `add a, 0x04; add a, 0x2C` -> `add a, 0x30`
-        assert!(opt.contains("add a, 0x30"), "expected add a, 0x30:\n{opt}");
-        assert!(
-            !opt.contains("add a, 0x04"),
-            "unexpected add a, 0x04:\n{opt}"
-        );
-        // #459.1b: `ld (__aun_ram + 563), a` eliminated via `dec b; ld a, b`
-        assert!(
-            opt.contains("dec b\n    ld a, b"),
-            "expected dec b; ld a, b:\n{opt}"
-        );
-        assert!(
-            !opt.contains("__aun_ram + 563"),
-            "spill should be gone:\n{opt}"
-        );
-        // #459.2: `HL -> BC -> HL` round-trip eliminated
-        assert!(!opt.contains("ld b, h"), "ld b, h should be gone:\n{opt}");
-        assert!(!opt.contains("ld l, c"), "ld l, c should be gone:\n{opt}");
-        assert!(
-            opt.contains("ld a, h\n    or l"),
-            "expected ld a, h; or l:\n{opt}"
-        );
-        // #459.3: `0xF100 + c + 4` -> `inc l`
-        assert!(
-            opt.contains("ld (hl), e\n    inc l\n    ld (hl), 0x5D"),
-            "expected inc l:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue460_rmw_u32_store_hoist_hl_adjacent_hl_xor_and_ex_de_hl() {
-        let asm = [
-            "test_rmw:",
-            "    ld a, (__aun_ram + 719)",
-            "    inc a",
-            "    ld (__aun_ram + 719), a",
-            "    ret ; @live=",
-            "test_u32:",
-            "    ld hl, (__aun_ram + 558)",
-            "    ld de, 0x93E0",
-            "    add hl, de",
-            "    push hl",
-            "    ld hl, (__aun_ram + 560)",
-            "    ld de, 0x0004",
-            "    adc hl, de",
-            "    ex de, hl",
-            "    pop hl",
-            "    ld (__aun_ram + 558), hl",
-            "    ex de, hl",
-            "    ld (__aun_ram + 560), hl",
-            "    ret ; @live=",
-            "test_hoist_and_adj:",
-            "    ld a, (__aun_ram + 721)",
-            "    and b",
-            "    jr nz, test_hoist_and_adj_bb43",
-            "    ld hl, __aun_ram + 721",
-            "    ld a, (hl)",
-            "    or b",
-            "    ld (hl), a",
-            "    ld hl, __aun_ram + 720",
-            "    inc (hl)",
-            "test_hoist_and_adj_bb43:",
-            "    ret ; @live=",
-            "test_dead_xor_and_ex:",
-            "    xor a",
-            "    ld (0xF021), hl",
-            "    ld hl, 0xF024",
-            "    ld a, (hl)",
-            "    ld d, h",
-            "    ld e, l",
-            "    call hud_put_2ch ; @live=a,de",
-            "    ret ; @live=",
-        ]
-        .join("\n");
-
-        let (opt, changed) = optimize_str(&asm);
-        assert!(changed);
-        // #460.1
-        assert!(
-            opt.contains("ld hl, __aun_ram + 719\n    inc (hl)"),
-            "expected ld hl, __aun_ram + 719; inc (hl):\n{opt}"
-        );
-        // #460.2
-        assert!(
-            opt.contains("add hl, de\n    ld (__aun_ram + 558), hl\n    ld hl, (__aun_ram + 560)"),
-            "expected direct low-word store preserving carry:\n{opt}"
-        );
-        assert!(!opt.contains("push hl"), "push hl should be gone:\n{opt}");
-        // #460.3
-        assert!(
-            opt.contains("ld hl, __aun_ram + 721\n    ld a, (hl)\n    and b"),
-            "expected hoisted ld hl, __aun_ram + 721:\n{opt}"
-        );
-        assert!(
-            opt.contains("ld (hl), a\n    dec hl\n    inc (hl)"),
-            "expected dec hl instead of ld hl, __aun_ram + 720:\n{opt}"
-        );
-        // #460.4
-        assert!(!opt.contains("xor a"), "dead xor a should be gone:\n{opt}");
-        assert!(
-            opt.contains("ex de, hl\n    call hud_put_2ch"),
-            "expected ex de, hl before call:\n{opt}"
-        );
-    }
-
-    #[test]
-    fn issue458_rematerialize_readonly_global_loads_without_ram_copy() {
-        let src = r#"
-static mut G_CUR_TIME: u16 @ 0xEC8C = 0;
-static mut G_PREV_TIME: u16 @ 0xECAD = 0;
-static mut G_FLAG: u8 @ 0xEC89 = 0;
-static mut G_OUT: u16 @ 0xF024 = 0;
-
-pub fn hud_update_time_like(force: u8) {
-    let cur: u16 = G_CUR_TIME;
-    let prev: u16 = G_PREV_TIME;
-    let flg: u8 = G_FLAG;
-    if force != 0 || cur != prev {
-        G_OUT = cur +% (flg as u16);
-        G_PREV_TIME = cur;
-    }
-}
-"#;
-        let mut program = aun_front::compile_str(0, src).expect("compile_str");
-        aun_ir::opt::optimize_program(&mut program);
-        let out = crate::compile_z80(&program).expect("compile_z80");
-        let asm = &out.asm_listing;
-        // #458: Fixed-address globals must NOT be copied into `__aun_ram` spill slots at entry!
-        assert!(
-            !asm.contains("ld hl, (0xEC8C)\n    ld (__aun_ram")
-                && !asm.contains("ld hl, (0xECAD)\n    ld (__aun_ram")
-                && !asm.contains("ld a, (0xEC89)\n    ld (__aun_ram"),
-            "issue #458: expected zero global-to-__aun_ram spill copies:\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue469_rematerialize_global_across_disjoint_ptr_arg_call_and_sibling_field() {
-        let src = r#"
-struct State {
-    a: u16,
-    b: u16,
-}
-struct Win {
-    lo: u8,
-    hi: u8,
-}
-struct Hud {
-    win: Win,
-    out: u16,
-}
-static mut G_STATE: State @ 0xEC8C = State { a: 0, b: 0 };
-static mut G_HUD: Hud @ 0xF020 = Hud { win: Win { lo: 0, hi: 0 }, out: 0 };
-
-#[inline(never)]
-fn write_win(v: u16, w: &mut Win) {
-    w.lo = (v & 0xFF) as u8;
-    w.hi = (v >> 8) as u8;
-}
-
-pub fn hud_update_time_469(force: u8) {
-    let cur: u16 = G_STATE.a;
-    if force != 0 || cur != G_STATE.b {
-        write_win(cur, &mut G_HUD.win);
-        G_STATE.b = cur;
-        G_HUD.out = cur;
-    }
-}
-"#;
-        let mut program = aun_front::compile_str(0, src).expect("compile_str");
-        aun_ir::opt::optimize_program(&mut program);
-        let out = crate::compile_z80(&program).expect("compile_z80");
-        let asm = &out.asm_listing;
-        assert!(
-            !asm.contains("ld hl, (0xEC8C)\n    ld (__aun_ram"),
-            "issue #469: expected G_STATE.a (0xEC8C) to rematerialize across write_win(&mut G_HUD.win) and G_STATE.b write:\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue472_rematerialize_global_across_osr_and_index_calls() {
-        let src = r#"
-struct CampaignState {
-    fev_mult: u8,
-}
-struct HudWork {
-    line: [u8; 44],
-}
-static mut G_CAMPAIGN: CampaignState @ 0xF020 = CampaignState { fev_mult: 0 };
-#[align(256)]
-static mut G_HUD: HudWork = HudWork { line: [0; 44] };
-
-#[inline(never)]
-pub fn hud_fill_blank() {
-    G_HUD.line = [b' '; 44];
-}
-
-#[inline(never)]
-pub fn hud_put_str(pos: u8, s: &const [u8]) {
-    let mut p: u8 = pos;
-    for i in 0u16..s.len() {
-        G_HUD.line[p] = s[i];
-        p = p +% 1u8;
-    }
-}
-
-#[inline(never)]
-pub fn hud_put_2d(pos: u8, val: u8) {
-    let tens: u8 = (val / 10u8) +% b'0';
-    let ones: u8 = (val % 10u8) +% b'0';
-    G_HUD.line[pos] = tens;
-    G_HUD.line[pos +% 1u8] = ones;
-}
-
-pub fn hud_update_hand_472() -> u8 {
-    let fm: u8 = G_CAMPAIGN.fev_mult;
-    hud_fill_blank();
-    hud_put_str(1u8, b"FEVER x .0   s");
-    hud_put_2d(8u8, fm >> 1u8);
-    let half: u8 = if (fm & 1u8) != 0u8 { b'5' } else { b'0' };
-    return half;
-}
-"#;
-        let mut program = aun_front::compile_str(0, src).expect("compile_str");
-        aun_ir::opt::optimize_program(&mut program);
-        let out = crate::compile_z80(&program).expect("compile_z80");
-        let asm = &out.asm_listing;
-        assert!(
-            !asm.contains("ld a, (0xF020)\n    ld (__aun_ram"),
-            "issue #472: expected G_CAMPAIGN.fev_mult (0xF020) to rematerialize without __aun_ram spill:\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue560_coalesce_pop_push_pairs_positive_and_negative_soundness() {
-        use super::{LineBuffer, LirLine, coalesce_pop_push_pairs};
-        // Positive: consecutive calls with dead BC/DE in between collapse both pop/push pairs.
-        let pos = "\
-foo:
-    push de
-    push bc
-    call f1 ; @uses=a,e
-    pop bc
-    pop de
-    push de
-    ld e, 0x05
-    ld a, 0x0A
-    push bc
-    call f2 ; @uses=a,e
-    pop bc
-    pop de
-    ret ; @live=a
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &pos.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (out, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(
-            changed,
-            "expected nested DE and BC pop/push pairs to coalesce"
-        );
-        let text = LirLine::into_legacy_lines(out.to_vec()).join("\n");
-        assert_eq!(
-            text.matches("push bc").count(),
-            1,
-            "expected 1 push bc:\n{text}"
-        );
-        assert_eq!(
-            text.matches("pop bc").count(),
-            1,
-            "expected 1 pop bc:\n{text}"
-        );
-        assert_eq!(
-            text.matches("push de").count(),
-            1,
-            "expected 1 push de:\n{text}"
-        );
-        assert_eq!(
-            text.matches("pop de").count(),
-            1,
-            "expected 1 pop de:\n{text}"
-        );
-
-        // Negative 1: middle instruction reads B -> must NOT drop pop bc / push bc.
-        let neg_mid = "\
-foo:
-    push bc
-    call f1 ; @uses=a
-    pop bc
-    ld a, b
-    push bc
-    call f2 ; @uses=a
-    pop bc
-    ret ; @live=a
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &neg_mid.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (_, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(!changed, "must not coalesce when middle reads B");
-
-        // Negative 2: post-push call reads B via @uses=a,b -> must NOT drop pop bc / push bc.
-        let neg_after = "\
-foo:
-    push bc
-    call f1 ; @uses=a
-    pop bc
-    ld a, 0x01
-    push bc
-    call f2 ; @uses=a,b
-    pop bc
-    ret ; @live=a
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &neg_after.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (_, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(
-            !changed,
-            "must not coalesce when callee reads B after push bc"
-        );
-
-        // Negative 3: unbalanced stack depth between pop bc and push bc -> must NOT coalesce.
-        let neg_sp = "\
-foo:
-    push bc
-    call f1 ; @uses=a
-    pop bc
-    push de
-    push bc
-    call f2 ; @uses=a
-    pop bc
-    pop de
-    ret ; @live=a
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &neg_sp.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (_, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(!changed, "must not coalesce across unbalanced push de");
-    }
-
-    #[test]
-    fn issue597_eliminates_adjacent_noop_push_pop_pairs() {
-        use super::{LineBuffer, LirLine, coalesce_pop_push_pairs};
-
-        let pos = "\
-foo:
-    ld a, (hl)
-    push bc
-    push af
-    pop af
-    pop bc
-    sub 0x01
-    ret
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &pos.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (out, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(changed);
-        let text = LirLine::into_legacy_lines(out.to_vec()).join("\n");
-        assert!(
-            !text.contains("push") && !text.contains("pop"),
-            "adjacent nested push/pop pairs must be eliminated:\n{text}"
-        );
-
-        let neg_mismatch = "\
-foo:
-    push hl
-    pop de
-    ret
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &neg_mismatch.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (_, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(!changed, "mismatched push hl; pop de must not be dropped");
-
-        let neg_label = "\
-foo:
-    push af
-mid:
-    pop af
-    ret
-";
-        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
-            &neg_label.lines().map(String::from).collect::<Vec<_>>(),
-        ));
-        let (_, changed) = coalesce_pop_push_pairs(&buf);
-        assert!(!changed, "must not drop push/pop across a label");
-    }
-}
+#[path = "size_peep_ext2_tests.rs"]
+mod tests;
