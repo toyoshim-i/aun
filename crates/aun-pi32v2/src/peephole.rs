@@ -63,7 +63,8 @@ fn peephole_pi32v2_chunk(asm: &str, fn_ssa_offs: &HashMap<String, HashSet<u32>>)
     let cursors = post_inc::fold_private_cursors(&pass4bg, fn_ssa_offs);
     let pass4c = loop_const::peephole_loop_const_r14(&cursors, fn_ssa_offs);
     let pass4d = peephole_thread_empty_gotos(&pass4c);
-    let pass5 = peephole_parallel_pack(&pass4d);
+    let pass4e = peephole_merge_predicated_groups(&pass4d);
+    let pass5 = peephole_parallel_pack(&pass4e);
     ac79::enforce(&pass5)
 }
 
@@ -147,6 +148,105 @@ fn peephole_drop_ext_before_subword_store(asm: &str) -> String {
         lines = out;
     }
     let mut res = lines.join("\n");
+    if asm.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+/// #920: Merges back-to-back predicated groups with identical `if/ifs (cond) {` headers into
+/// one predicated group (up to 3 instructions) when the first group does not modify any register
+/// read by `cond` or perform control flow.
+fn peephole_merge_predicated_groups(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if (t.starts_with("if (") || t.starts_with("ifs ("))
+            && t.ends_with(") {")
+            && let Some(close1) = (i + 1..lines.len()).find(|&k| lines[k].trim() == "}")
+        {
+            let body1 = &lines[(i + 1)..close1];
+            let cond_slice = t
+                .split_once('(')
+                .and_then(|(_, rest)| rest.rsplit_once(')'))
+                .map(|(c, _)| c)
+                .unwrap_or("");
+            let body1_safe = !body1.is_empty()
+                && body1.len() < 3
+                && body1.iter().all(|l| {
+                    let s = l.trim();
+                    if s.is_empty() || s.starts_with(';') {
+                        return true;
+                    }
+                    if s.starts_with("call ")
+                        || s.starts_with("goto ")
+                        || s.starts_with("if ")
+                        || s.starts_with("ifs ")
+                        || s == "rts"
+                        || s.contains('{')
+                    {
+                        return false;
+                    }
+                    if let Some((lhs, _)) = s.split_once(" = ") {
+                        let dst = lhs.trim();
+                        if is_gpr(dst) && line_mentions_reg(cond_slice, dst) {
+                            return false;
+                        }
+                        if dst == "r1_r0"
+                            && (line_mentions_reg(cond_slice, "r0")
+                                || line_mentions_reg(cond_slice, "r1"))
+                        {
+                            return false;
+                        }
+                    } else if let Some(lhs) = s.split_whitespace().next()
+                        && is_gpr(lhs)
+                        && line_mentions_reg(cond_slice, lhs)
+                    {
+                        return false;
+                    }
+                    if let Some(pn) = post_inc_base(s)
+                        && line_mentions_reg(cond_slice, &format!("r{pn}"))
+                    {
+                        return false;
+                    }
+                    true
+                });
+            if body1_safe
+                && close1 + 1 < lines.len()
+                && lines[close1 + 1].trim() == t
+                && let Some(close2) = (close1 + 2..lines.len()).find(|&k| lines[k].trim() == "}")
+            {
+                let body2 = &lines[(close1 + 2)..close2];
+                let count1 = body1
+                    .iter()
+                    .filter(|l| {
+                        let s = l.trim();
+                        !s.is_empty() && !s.starts_with(';')
+                    })
+                    .count();
+                let count2 = body2
+                    .iter()
+                    .filter(|l| {
+                        let s = l.trim();
+                        !s.is_empty() && !s.starts_with(';')
+                    })
+                    .count();
+                if count1 + count2 <= 3 {
+                    out.push(lines[i]);
+                    out.extend_from_slice(body1);
+                    out.extend_from_slice(body2);
+                    out.push(lines[close2]);
+                    i = close2 + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    let mut res = out.join("\n");
     if asm.ends_with('\n') {
         res.push('\n');
     }

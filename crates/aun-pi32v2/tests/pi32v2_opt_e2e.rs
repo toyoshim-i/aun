@@ -2195,3 +2195,38 @@ pub fn get_rv_h(i: u32) -> i32 {
         );
     }
 }
+
+/// Regression test for #920: multiple selects sharing one comparison condition in the same block
+/// must not materialize a bool (0/1) and retest it, and adjacent identical predicated blocks
+/// merge into one predicated group.
+#[test]
+fn issue920_shared_cond_selects_no_bool_materialization() {
+    let src = r#"
+pub fn norm_step(a: u32, b: u32, shift: u32) -> u32 {
+    let mut x: u32 = a;
+    let mut s: u32 = shift;
+    if x < b {
+        x = x << 8u32;
+        s = s +% 8u32;
+    }
+    x ^ s
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let pat = asm
+        .find("_norm_step:\n")
+        .unwrap_or_else(|| panic!("missing internal norm_step:\n{asm}"));
+    let body = asm[pat..].split("\n\t.size\t").next().unwrap();
+    // Must not materialize `rX = 0; if (...) { rX = 1 }` and retest `if (rX == 0)` / `if (rX != 0)`.
+    assert!(
+        !body.contains("== 0)") && !body.contains("!= 0)"),
+        "#920: norm_step must not materialize and retest a bool for shared-cond selects:\n{body}"
+    );
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    assert_eq!(vm.call("norm_step", &[ctx, 3, 10, 4]), (3u32 << 8) ^ 12u32);
+    assert_eq!(vm.call("norm_step", &[ctx, 20, 10, 4]), 20u32 ^ 4u32);
+}

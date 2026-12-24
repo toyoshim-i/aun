@@ -268,7 +268,7 @@ impl SelectFusionPlan {
         le16_emit_keys: &HashSet<usize>,
         total_uses: &HashMap<ValueId, usize>,
     ) -> Self {
-        let mut select_cond_pos: HashMap<ValueId, usize> = HashMap::new();
+        let mut select_cond_uses: HashMap<ValueId, Vec<usize>> = HashMap::new();
         let mut select_arm_pos: HashMap<ValueId, usize> = HashMap::new();
         for (idx, inst) in bb.insts[..emit_end].iter().enumerate() {
             if let IrInst::Select {
@@ -278,7 +278,9 @@ impl SelectFusionPlan {
                 ..
             } = inst
             {
-                select_cond_pos.insert(*cond, idx);
+                if *true_val != *cond && *false_val != *cond {
+                    select_cond_uses.entry(*cond).or_default().push(idx);
+                }
                 select_arm_pos.insert(*true_val, idx);
                 select_arm_pos.insert(*false_val, idx);
             }
@@ -309,12 +311,14 @@ impl SelectFusionPlan {
                         | IrBinOp::Gt
                         | IrBinOp::Ge
                 )
-                && total_uses.get(dst).copied().unwrap_or(0) == 1
-                && let Some(&sel_idx) = select_cond_pos.get(dst)
-                && sel_idx > idx
+                && let Some(&tot) = total_uses.get(dst)
+                && tot >= 1
+                && let Some(uses) = select_cond_uses.get(dst)
+                && uses.len() == tot
+                && uses[0] > idx
                 && type_size(cg.program, ty) <= 4
-                && !is_val_clobbered_between(cg, fid, bb, idx, sel_idx, *lhs)
-                && !is_val_clobbered_between(cg, fid, bb, idx, sel_idx, *rhs)
+                && !is_val_clobbered_between(cg, fid, bb, idx, *uses.last().unwrap(), *lhs)
+                && !is_val_clobbered_between(cg, fid, bb, idx, *uses.last().unwrap(), *rhs)
             {
                 deferred_cmps.insert(*dst, (*op, ty.clone(), *lhs, *rhs));
                 skip.insert(idx);
