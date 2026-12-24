@@ -2230,3 +2230,110 @@ pub fn norm_step(a: u32, b: u32, shift: u32) -> u32 {
     assert_eq!(vm.call("norm_step", &[ctx, 3, 10, 4]), (3u32 << 8) ^ 12u32);
     assert_eq!(vm.call("norm_step", &[ctx, 20, 10, 4]), 20u32 ^ 4u32);
 }
+
+/// Regression test for #924: after folding struct-field + constant-index array accesses in an
+/// unrolled loop to base+displacement (`b[rBase+off]`), no dead `rX = rY + imm` address
+/// computations may remain in the block.
+#[test]
+fn issue924_unrolled_struct_array_loop_no_dead_addr_computations() {
+    let src = r#"
+struct EvState {
+    a0: [u8; 16],
+    a1: [u8; 16],
+    b0: [u8; 16],
+    b1: [u8; 16],
+    z0: [u8; 16],
+}
+
+static mut EV: EvState = EvState {
+    a0: [0u8; 16],
+    a1: [0u8; 16],
+    b0: [0u8; 16],
+    b1: [0u8; 16],
+    z0: [0u8; 16],
+};
+
+pub fn ev_begin_block() {
+    for i in 0u32..4u32 {
+        EV.b0[i] = EV.a0[i];
+        EV.b1[i] = EV.a1[i];
+        EV.z0[i] = 0u8;
+    }
+}
+
+pub fn set_a(i: u32, v0: u8, v1: u8) {
+    EV.a0[i] = v0;
+    EV.a1[i] = v1;
+    EV.z0[i] = 99u8;
+}
+
+pub fn check_sum() -> u32 {
+    let mut s: u32 = 0u32;
+    for i in 0u32..4u32 {
+        s = s +% (EV.b0[i] as u32) +% (EV.b1[i] as u32) +% (EV.z0[i] as u32);
+    }
+    s
+}
+"#;
+    let out = compile(src, StateModel::Context, true);
+    let asm = &out.asm_listing;
+    let pat = asm
+        .find("_ev_begin_block:\n")
+        .unwrap_or_else(|| panic!("missing _ev_begin_block:\n{asm}"));
+    let body = asm[pat..].split("\n\t.size\t").next().unwrap();
+
+    // Verify no dead `rX = rY + imm` overwritten before being read in `_ev_begin_block`.
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let Some((lhs, rhs)) = line.split_once(" = ") else {
+            continue;
+        };
+        let Some((base, imm)) = rhs.split_once(" + ") else {
+            continue;
+        };
+        if !lhs.starts_with('r') || !base.starts_with('r') || imm.parse::<i64>().is_err() {
+            continue;
+        }
+        // Check if `lhs` is read before being overwritten or block end.
+        let mut read = false;
+        let mut overwritten = false;
+        for &next in &lines[i + 1..] {
+            if next.ends_with(':')
+                || next.starts_with("goto ")
+                || next.starts_with("call ")
+                || next == "rts"
+            {
+                break;
+            }
+            if let Some((nl, nr)) = next.split_once(" = ") {
+                if nr.contains(lhs) || (nl != lhs && nl.contains(lhs)) {
+                    read = true;
+                    break;
+                }
+                if nl == lhs {
+                    overwritten = true;
+                    break;
+                }
+            } else if next.contains(lhs) {
+                read = true;
+                break;
+            }
+        }
+        assert!(
+            read || !overwritten,
+            "#924: dead address computation `{line}` left behind in _ev_begin_block:\n{body}"
+        );
+    }
+
+    let mut vm = Pi32v2Vm::load(asm);
+    let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
+    vm.call("aun_state_init", &[ctx]);
+    for i in 0..4u32 {
+        vm.call("set_a", &[ctx, i, 10 + i, 20 + i]);
+    }
+    vm.call("ev_begin_block", &[ctx]);
+    assert_eq!(
+        vm.call("check_sum", &[ctx]),
+        (10 + 11 + 12 + 13) + (20 + 21 + 22 + 23)
+    );
+}

@@ -478,7 +478,10 @@ pub(super) fn peephole_dead_ssa_stores(
                         && (rhs.starts_with("r15 + ")
                             || rhs.starts_with("__aun_ro_")
                             || rhs.starts_with("0x")
-                            || rhs.parse::<i64>().is_ok());
+                            || rhs.parse::<i64>().is_ok()
+                            || rhs.split_once(" + ").is_some_and(|(base, imm)| {
+                                is_gpr(base) && imm.parse::<i64>().is_ok()
+                            }));
                     if is_pure_addr_or_imm && overwritten.contains(lhs) {
                         drop[idx] = true;
                         changed = true;
