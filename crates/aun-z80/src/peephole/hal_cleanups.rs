@@ -371,148 +371,170 @@ fn reuse_known_zero_a_after_nz_branch(lines: &[LirLine]) -> LineBuffer {
     out
 }
 
+/// Removes a single entry `push ix|iy` and its matching exit `pop ix|iy` when `reg` is never
+/// otherwise read or written in `fn_lines` (including across callees proven to preserve `reg`).
+pub(super) fn strip_unused_index_save_restore(
+    fn_lines: &mut Vec<LirLine>,
+    reg: Reg16,
+    callee_preserves_reg: &impl Fn(&str, Reg16) -> bool,
+) {
+    let kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
+    let mut label_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, kind) in kinds.iter().enumerate() {
+        if let RuleKind::Label(lbl) = kind {
+            label_pos.insert(lbl.as_str(), idx);
+        }
+    }
+    let is_safe_region_or_ldi = |idx: usize| -> bool {
+        matches!(
+            &fn_lines[idx].item,
+            LirItem::Inst(LirInst::Ldir)
+                | LirItem::Region(
+                    crate::lir::LirRegion::AsmBegin
+                        | crate::lir::LirRegion::AsmEnd
+                        | crate::lir::LirRegion::VolatileBegin
+                        | crate::lir::LirRegion::VolatileEnd
+                )
+        ) || matches!(&fn_lines[idx].item, LirItem::Inst(LirInst::Raw(s)) if s.trim() == "ldi")
+    };
+    let fn_has_unsafe_barrier = (0..fn_lines.len()).any(|idx| {
+        ((fn_lines[idx].is_barrier() || fn_lines[idx].inline_asm) && !is_safe_region_or_ldi(idx))
+            || matches!(
+                &kinds[idx],
+                RuleKind::Directive
+                    | RuleKind::Inst {
+                        inst: LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn,
+                        ..
+                    }
+            )
+    });
+    if fn_has_unsafe_barrier {
+        return;
+    }
+
+    let mask = RegSet::r16(reg);
+    let mut pushes = Vec::new();
+    let mut pops = Vec::new();
+    let mut seen_branch_or_label = false;
+    for (idx, kind) in kinds.iter().enumerate() {
+        match kind {
+            RuleKind::Label(_) if idx > 0 => seen_branch_or_label = true,
+            RuleKind::Inst { inst, .. } => {
+                if *inst == LirInst::Push(reg) {
+                    if seen_branch_or_label {
+                        return;
+                    }
+                    pushes.push(idx);
+                } else if *inst == LirInst::Pop(reg) {
+                    pops.push(idx);
+                } else if let LirInst::Call { target, .. } = inst {
+                    if !callee_preserves_reg(target.as_str(), reg) {
+                        return;
+                    }
+                    seen_branch_or_label = true;
+                } else {
+                    let eff = inst.effects();
+                    if eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask) {
+                        return;
+                    }
+                    if eff.flow != ControlFlow::Next {
+                        seen_branch_or_label = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if pushes.len() != 1 || pops.is_empty() {
+        return;
+    }
+
+    // Verify every exit (`ret` or external tail `jp`) is preceded by a `pop reg` (ignoring
+    // sibling `pop ix|iy`, `ei`, and comments) and every `pop reg` feeds an exit.
+    let mut matched_pops: HashSet<usize> = HashSet::new();
+    for (idx, kind) in kinds.iter().enumerate() {
+        let is_exit = match kind {
+            RuleKind::Inst {
+                inst: LirInst::Ret(cond),
+                ..
+            } => {
+                if cond.is_some() {
+                    return;
+                }
+                true
+            }
+            RuleKind::Inst {
+                inst: LirInst::Jp { cond, target },
+                ..
+            } if !label_pos.contains_key(target.as_str()) => {
+                if cond.is_some() {
+                    return;
+                }
+                true
+            }
+            RuleKind::Inst {
+                inst: LirInst::Jr { target, .. } | LirInst::Djnz(target),
+                ..
+            } if !label_pos.contains_key(target.as_str()) => return,
+            _ => false,
+        };
+        if !is_exit {
+            continue;
+        }
+        let mut p = idx;
+        let mut found_pop = None;
+        while p > 0 {
+            p -= 1;
+            match &kinds[p] {
+                RuleKind::EmptyOrComment => continue,
+                RuleKind::Inst {
+                    inst: LirInst::Pop(r),
+                    ..
+                } if *r == reg => {
+                    found_pop = Some(p);
+                    break;
+                }
+                RuleKind::Inst {
+                    inst: LirInst::Pop(Reg16::IX | Reg16::IY) | LirInst::Ei,
+                    ..
+                } => continue,
+                _ => break,
+            }
+        }
+        let Some(pp) = found_pop else {
+            return;
+        };
+        matched_pops.insert(pp);
+    }
+    if matched_pops.len() != pops.len() {
+        return;
+    }
+    let mut delete: HashSet<usize> = HashSet::with_capacity(pops.len() + 1);
+    delete.insert(pushes[0]);
+    delete.extend(pops);
+    let mut idx = 0usize;
+    fn_lines.retain(|_| {
+        let keep = !delete.contains(&idx);
+        idx += 1;
+        keep
+    });
+}
+
 fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
-
+    let callee_preserves = |target: &str, reg: Reg16| -> bool {
+        let mask = RegSet::r16(reg);
+        super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
+            || super::index_copy::known_runtime_call_abi(target)
+                .is_some_and(|(u, c)| !(u | c).intersects(mask))
+    };
     for (start, end) in fn_spans {
-        let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            if let RuleKind::Label(lbl) = kind {
-                label_pos.insert(lbl.as_str(), idx);
-            }
-        }
-        let mut delete: HashSet<usize> = HashSet::new();
-        let is_pure_ldi_asm_line = |idx: usize| -> bool {
-            matches!(
-                &lines[idx].item,
-                LirItem::Inst(LirInst::Ldir)
-                    | LirItem::Region(
-                        crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd
-                    )
-            ) || matches!(&lines[idx].item, LirItem::Inst(LirInst::Raw(s)) if s.trim() == "ldi")
-        };
-        let fn_has_unsafe_barrier = (start..end).any(|idx| {
-            ((lines[idx].is_barrier() || lines[idx].inline_asm) && !is_pure_ldi_asm_line(idx))
-                || matches!(
-                    &kinds[idx],
-                    RuleKind::Directive
-                        | RuleKind::Inst {
-                            inst: LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn,
-                            ..
-                        }
-                )
-                || matches!(
-                    &kinds[idx],
-                    RuleKind::Inst {
-                        inst: LirInst::Jp { target, .. } | LirInst::Jr { target, .. },
-                        ..
-                    } if !label_pos.contains_key(target.as_str())
-                )
-        });
-        if !fn_has_unsafe_barrier {
-            for reg in [Reg16::IX, Reg16::IY] {
-                let mask = RegSet::r16(reg);
-                let mut pushes = Vec::new();
-                let mut pops = Vec::new();
-                let mut other_use = false;
-                let mut seen_branch_or_label = false;
-                let mut push_in_entry = true;
-                for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-                    match kind {
-                        RuleKind::Label(_) if idx > start => seen_branch_or_label = true,
-                        RuleKind::Inst { inst, .. } => {
-                            if *inst == LirInst::Push(reg) {
-                                if seen_branch_or_label {
-                                    push_in_entry = false;
-                                }
-                                pushes.push(idx);
-                            } else if *inst == LirInst::Pop(reg) {
-                                pops.push(idx);
-                            } else if let LirInst::Call { target, .. } = inst {
-                                let preserved = super::hal_cleanups_ext::module_callee_preserves_reg(
-                                    target.as_str(),
-                                    reg,
-                                )
-                                    || super::index_copy::known_runtime_call_abi(target.as_str())
-                                        .is_some_and(|(u, c)| !(u | c).intersects(mask));
-                                if !preserved {
-                                    other_use = true;
-                                    break;
-                                }
-                                seen_branch_or_label = true;
-                            } else {
-                                let eff = inst.effects();
-                                if eff.reads.intersects(mask) || eff.writes.intersects(mask) {
-                                    other_use = true;
-                                    break;
-                                }
-                                if eff.flow != ControlFlow::Next {
-                                    seen_branch_or_label = true;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if other_use || pushes.len() != 1 || pops.is_empty() || !push_in_entry {
-                    continue;
-                }
-                // Verify every `ret` in the function is preceded by a `pop reg` (ignoring
-                // sibling `pop ix|iy` and comments) and every `pop reg` feeds a `ret`.
-                let mut rets_ok = true;
-                let mut matched_pops: HashSet<usize> = HashSet::new();
-                for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-                    let RuleKind::Inst {
-                        inst: LirInst::Ret(cond),
-                        ..
-                    } = kind
-                    else {
-                        continue;
-                    };
-                    if cond.is_some() {
-                        rets_ok = false;
-                        break;
-                    }
-                    let mut p = idx;
-                    let mut found_pop = None;
-                    while p > start {
-                        p -= 1;
-                        match &kinds[p] {
-                            RuleKind::EmptyOrComment => continue,
-                            RuleKind::Inst {
-                                inst: LirInst::Pop(r),
-                                ..
-                            } if *r == reg => {
-                                found_pop = Some(p);
-                                break;
-                            }
-                            RuleKind::Inst {
-                                inst: LirInst::Pop(Reg16::IX | Reg16::IY),
-                                ..
-                            } => continue,
-                            _ => break,
-                        }
-                    }
-                    if let Some(pp) = found_pop {
-                        matched_pops.insert(pp);
-                    } else {
-                        rets_ok = false;
-                        break;
-                    }
-                }
-                if rets_ok && matched_pops.len() == pops.len() {
-                    delete.insert(pushes[0]);
-                    delete.extend(pops);
-                }
-            }
-        }
-        for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
-            if !delete.contains(&idx) {
-                out.push(line.clone());
-            }
-        }
+        let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        strip_unused_index_save_restore(&mut fn_lines, Reg16::IX, &callee_preserves);
+        strip_unused_index_save_restore(&mut fn_lines, Reg16::IY, &callee_preserves);
+        out.extend(fn_lines);
     }
     out
 }

@@ -1769,8 +1769,16 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
         if !claimed_ranges.is_empty() {
             fold_ex_de_hl_ld_a_hl_pair(&mut fn_lines);
             drop_noop_entry_de_spill(&mut fn_lines);
-            strip_unused_index_save_restore(&mut fn_lines, Reg16::IY, &callee_preserves_reg);
-            strip_unused_index_save_restore(&mut fn_lines, Reg16::IX, &callee_preserves_reg);
+            super::hal_cleanups::strip_unused_index_save_restore(
+                &mut fn_lines,
+                Reg16::IY,
+                &callee_preserves_reg,
+            );
+            super::hal_cleanups::strip_unused_index_save_restore(
+                &mut fn_lines,
+                Reg16::IX,
+                &callee_preserves_reg,
+            );
         }
 
         for line in fn_lines {
@@ -1980,165 +1988,6 @@ fn drop_noop_entry_de_spill(fn_lines: &mut Vec<LirLine>) {
         }
         i += 1;
     }
-}
-
-pub(super) fn strip_unused_index_save_restore(
-    fn_lines: &mut Vec<LirLine>,
-    reg: Reg16,
-    callee_preserves_reg: &impl Fn(&str, Reg16) -> bool,
-) {
-    let first_inst = fn_lines
-        .iter()
-        .position(|l| matches!(l.item, LirItem::Inst(_)));
-    let Some(first_idx) = first_inst else {
-        return;
-    };
-    let (push_idx, outer_reg) = if matches!(fn_lines[first_idx].item, LirItem::Inst(LirInst::Push(r)) if r == reg)
-    {
-        (first_idx, None)
-    } else if reg == Reg16::IY
-        && matches!(
-            fn_lines[first_idx].item,
-            LirItem::Inst(LirInst::Push(Reg16::IX))
-        )
-        && let Some(second_idx) = fn_lines[first_idx + 1..]
-            .iter()
-            .position(|l| matches!(l.item, LirItem::Inst(_)))
-            .map(|o| first_idx + 1 + o)
-        && matches!(
-            fn_lines[second_idx].item,
-            LirItem::Inst(LirInst::Push(Reg16::IY))
-        )
-    {
-        (second_idx, Some(Reg16::IX))
-    } else {
-        return;
-    };
-
-    let fn_labels: HashSet<&str> = fn_lines
-        .iter()
-        .filter_map(|l| match &l.item {
-            LirItem::Label(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-    let mut pop_indices: Vec<usize> = Vec::new();
-    let mut i = push_idx + 1;
-    let reg_mask = RegSet::r16(reg);
-    while i < fn_lines.len() {
-        let is_vol_region = matches!(
-            fn_lines[i].item,
-            LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-        );
-        if is_vol_region {
-            i += 1;
-            continue;
-        }
-        if fn_lines[i].is_barrier() || fn_lines[i].inline_asm {
-            return;
-        }
-        let LirItem::Inst(inst) = &fn_lines[i].item else {
-            i += 1;
-            continue;
-        };
-        if matches!(inst, LirInst::Pop(r) if *r == reg) {
-            // Must be immediately followed by `[pop outer_reg;] ret`.
-            let mut j = i + 1;
-            while j < fn_lines.len()
-                && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
-            {
-                j += 1;
-            }
-            if let Some(outer) = outer_reg {
-                if j >= fn_lines.len()
-                    || !matches!(fn_lines[j].item, LirItem::Inst(LirInst::Pop(r)) if r == outer)
-                {
-                    return;
-                }
-                j += 1;
-                while j < fn_lines.len()
-                    && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
-                {
-                    j += 1;
-                }
-            }
-            if j < fn_lines.len() && matches!(fn_lines[j].item, LirItem::Inst(LirInst::Ei)) {
-                j += 1;
-                while j < fn_lines.len()
-                    && matches!(fn_lines[j].item, LirItem::Comment(_) | LirItem::Blank)
-                {
-                    j += 1;
-                }
-            }
-            if j < fn_lines.len()
-                && matches!(
-                    fn_lines[j].item,
-                    LirItem::Inst(LirInst::Ret(None) | LirInst::Jp { cond: None, .. })
-                )
-            {
-                pop_indices.push(i);
-                i = j + 1;
-                continue;
-            }
-            return;
-        }
-        // Any jump outside this function span aborts cleanup.
-        if let Some(target) = match inst {
-            LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target) => {
-                Some(target.as_str())
-            }
-            _ => None,
-        } && !fn_labels.contains(target)
-        {
-            return;
-        }
-        // Allow internal calls whose callee is proven not to touch `reg` (#684).
-        if let LirInst::Call { target, .. } = inst {
-            if !callee_preserves_reg(target.as_str(), reg) {
-                return;
-            }
-            i += 1;
-            continue;
-        }
-        // Any other touch of `reg`, SP-relative instruction, conditional/unmatched `ret`, or
-        // inter-function tail jump aborts cleanup.
-        let eff = inst.effects();
-        if eff.unknown
-            || eff.reads.intersects(reg_mask)
-            || eff.writes.intersects(reg_mask)
-            || matches!(
-                inst,
-                LirInst::Ret(_)
-                    | LirInst::Reti
-                    | LirInst::Retn
-                    | LirInst::LdSp(_)
-                    | LirInst::ExSpHl
-                    | LirInst::ExSpIndex(_)
-                    | LirInst::Add16 { src: Reg16::SP, .. }
-                    | LirInst::Inc16(Reg16::SP)
-                    | LirInst::Dec16(Reg16::SP)
-                    | LirInst::Push(_)
-                    | LirInst::Pop(_)
-                    | LirInst::Call { .. }
-                    | LirInst::JpInd(_)
-            )
-        {
-            return;
-        }
-        i += 1;
-    }
-    if pop_indices.is_empty() {
-        return;
-    }
-    let mut drop: HashSet<usize> = HashSet::with_capacity(pop_indices.len() + 1);
-    drop.insert(push_idx);
-    drop.extend(pop_indices);
-    let mut idx = 0usize;
-    fn_lines.retain(|_| {
-        let keep = !drop.contains(&idx);
-        idx += 1;
-        keep
-    });
 }
 
 /// Keeps a `djnz` loop's 8-bit accumulator directly in `A` instead of reloading/storing a

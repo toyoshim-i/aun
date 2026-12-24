@@ -551,9 +551,8 @@ pub(super) fn match_shared_post_ldir_sinks(
 /// prologue/epilogue. Handles multi-loop functions (e.g. `fill` followed by `trail` sharing a
 /// cursor) that single-loop demotion cannot transform one loop at a time.
 pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
-    use super::loop_hl::{
-        is_non_volatile_barrier, rewrite_ix_loop_inst, strip_unused_index_save_restore,
-    };
+    use super::hal_cleanups::strip_unused_index_save_restore;
+    use super::loop_hl::{is_non_volatile_barrier, rewrite_ix_loop_inst};
 
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);

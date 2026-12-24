@@ -975,100 +975,15 @@ fn reg_dead_after_inst(
     from: usize,
     mask: RegSet,
 ) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut work = vec![from];
-    while let Some(mut cur) = work.pop() {
-        while cur < end {
-            if !visited.insert(cur) {
-                break;
-            }
-            if visited.len() > 256 {
-                return false;
-            }
-            if lines[cur].is_barrier() {
-                // Allow stepping over `; @aun:asm_begin` / `; @aun:asm_end` when checking
-                // deadness of `A` around a straight-line `ldir` block transfer (#678).
-                if matches!(
-                    lines[cur].annotations.region,
-                    Some(crate::lir::LirRegion::AsmBegin | crate::lir::LirRegion::AsmEnd)
-                ) {
-                    cur += 1;
-                    continue;
-                }
-                return false;
-            }
-            match &kinds[cur] {
-                RuleKind::EmptyOrComment | RuleKind::Label(_) => cur += 1,
-                RuleKind::Directive => return false,
-                RuleKind::Inst {
-                    mnemonic,
-                    ops,
-                    inst,
-                } => {
-                    if let LirInst::Raw(s) = inst
-                        && s.trim().eq_ignore_ascii_case("ldir")
-                    {
-                        let ldir_reads = RegSet::r16(Reg16::HL)
-                            | RegSet::r16(Reg16::DE)
-                            | RegSet::r16(Reg16::BC);
-                        if ldir_reads.intersects(mask) {
-                            return false;
-                        }
-                        cur += 1;
-                        continue;
-                    }
-                    if matches!(inst, LirInst::Raw(_))
-                        || matches!(mnemonic.as_str(), "call" | "rst" | "reti" | "retn")
-                    {
-                        return false;
-                    }
-                    if mnemonic == "ret" {
-                        let live = lines[cur].annotations.live.as_ref().is_none_or(|regs| {
-                            regs.iter().any(|&r| RegSet::r8(r).intersects(mask))
-                        });
-                        if live {
-                            return false;
-                        }
-                        if ops.is_empty() {
-                            break;
-                        }
-                        cur += 1;
-                        continue;
-                    }
-                    let eff = inst.effects();
-                    if eff.reads.intersects(mask) {
-                        return false;
-                    }
-                    if eff.writes.contains(mask) {
-                        break;
-                    }
-                    if matches!(
-                        eff.flow,
-                        ControlFlow::Unknown | ControlFlow::Indirect { .. }
-                    ) {
-                        return false;
-                    }
-                    if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
-                        let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1;
-                        if let Some(tgt) = ops.last() {
-                            if let Some(&tp) = label_pos.get(tgt.trim()) {
-                                work.push(tp);
-                                if is_uncond {
-                                    break;
-                                }
-                            } else {
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                    cur += 1;
-                }
-            }
-        }
-    }
-    true
+    super::liveness::is_dead_at(
+        lines,
+        kinds,
+        end,
+        label_pos,
+        from,
+        mask,
+        crate::lir::FlagSet::NONE,
+    )
 }
 
 fn any_load_reachable_from_after_load(
