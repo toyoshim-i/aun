@@ -1409,4 +1409,185 @@ impl<'a> Codegen<'a> {
         }
         out
     }
+
+    /// Identifies cross-block `LoadLocal { dst, slot, ty }` instructions where BOTH `slot` and `dst`
+    /// are spilled to frame memory, `dst` is not used in its defining block, and `slot` cannot be
+    /// overwritten while `dst` is live (#923).
+    ///
+    /// Aliasing `val_loc(fid, dst)` to `slot_loc(fid, slot)` eliminates the redundant hot-block
+    /// slot-to-slot copy (`ldr r0, [r9, #slot]; str r0, [r9, #copy]`) on every loop iteration.
+    pub(super) fn compute_aliased_spilled_loads(
+        &self,
+        func: &IrFunction,
+    ) -> HashMap<ValueId, SlotId> {
+        let mut out = HashMap::new();
+        let n_bbs = func.blocks.len();
+        if n_bbs < 2 {
+            return out;
+        }
+        let mut addr_taken: HashSet<SlotId> = HashSet::new();
+        let mut candidates: Vec<(usize, usize, ValueId, SlotId)> = Vec::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                match inst {
+                    IrInst::AddrLocal { slot, .. } => {
+                        addr_taken.insert(*slot);
+                    }
+                    IrInst::LoadLocal { dst, slot, ty } => {
+                        let sz = type_size(self.program, ty);
+                        let slot_sz = func
+                            .locals
+                            .get(*slot as usize)
+                            .map_or(0, |l| type_size(self.program, &l.ty));
+                        if matches!(sz, 1 | 2 | 4)
+                            && sz == slot_sz
+                            && !self.fn_slot_regs.contains_key(slot)
+                            && !self.fn_val_regs.contains_key(dst)
+                            && !self.fn_consts.contains_key(dst)
+                        {
+                            candidates.push((bi, ii, *dst, *slot));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return out;
+        }
+
+        let bid_to_bi: HashMap<aun_ir::BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            match &blk.term {
+                Terminator::Goto(t) => {
+                    if let Some(&ti) = bid_to_bi.get(t) {
+                        succs[bi].push(ti);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = bid_to_bi.get(then_bb) {
+                        succs[bi].push(ti);
+                    }
+                    if let Some(&ei) = bid_to_bi.get(else_bb)
+                        && !succs[bi].contains(&ei)
+                    {
+                        succs[bi].push(ei);
+                    }
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        for (def_bi, def_ii, dst, slot) in candidates {
+            if addr_taken.contains(&slot) {
+                continue;
+            }
+            // Only alias when `dst` has no uses in `def_bi` and at least one use in another BB.
+            let mut used_in_def_bb = false;
+            let mut has_other_bb_use = false;
+            let mut has_phi_use = false;
+            let mut bb_last_use: Vec<Option<usize>> = vec![None; n_bbs];
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    let mut used = false;
+                    inst.for_each_use(|v| {
+                        if v == dst {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        if matches!(inst, IrInst::Phi { .. }) {
+                            has_phi_use = true;
+                        }
+                        if bi == def_bi {
+                            used_in_def_bb = true;
+                        } else {
+                            has_other_bb_use = true;
+                        }
+                        bb_last_use[bi] = Some(ii);
+                    }
+                }
+                let term_used = match &blk.term {
+                    Terminator::Branch { cond, .. } => *cond == dst,
+                    Terminator::Return(Some(v)) => *v == dst,
+                    _ => false,
+                };
+                if term_used {
+                    if bi == def_bi {
+                        used_in_def_bb = true;
+                    } else {
+                        has_other_bb_use = true;
+                    }
+                    bb_last_use[bi] = Some(blk.insts.len());
+                }
+            }
+            if used_in_def_bb || !has_other_bb_use || has_phi_use {
+                continue;
+            }
+
+            // Compute exact backward liveness of `dst` across blocks.
+            let mut live_in = vec![false; n_bbs];
+            let mut live_out = vec![false; n_bbs];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..n_bbs).rev() {
+                    let lo = succs[bi].iter().any(|&s| live_in[s]);
+                    let li = if bi == def_bi {
+                        false
+                    } else {
+                        bb_last_use[bi].is_some() || lo
+                    };
+                    if lo != live_out[bi] || li != live_in[bi] {
+                        live_out[bi] = lo;
+                        live_in[bi] = li;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Verify no `StoreLocal { slot }` can execute while `dst` is live.
+            let mut clobbered = false;
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                let (check_start, check_end) = if bi == def_bi {
+                    if live_out[bi] {
+                        (def_ii + 1, blk.insts.len())
+                    } else {
+                        continue;
+                    }
+                } else if live_in[bi] {
+                    if live_out[bi] {
+                        (0, blk.insts.len())
+                    } else if let Some(lu) = bb_last_use[bi] {
+                        (0, lu)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                for inst in &blk.insts[check_start..check_end] {
+                    if matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if clobbered {
+                    break;
+                }
+            }
+            if !clobbered {
+                out.insert(dst, slot);
+            }
+        }
+        out
+    }
 }

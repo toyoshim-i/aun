@@ -1249,11 +1249,35 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         }
     }
 
-    // #520: prioritize loop-carried locals over values used only in
-    // mutually exclusive cold arms of large multi-exit loops.
-    if program.target.as_ref().is_some_and(|t| t.arch == "pi32v2") {
+    // #520 / #923: prioritize loop-carried mutable locals over values used only in
+    // mutually exclusive cold arms of large multi-exit loops, and deprioritize
+    // cold-arm-only `AddrGlobal` bases (cheap to rematerialize in cold blocks) when
+    // live-through a hotter loop header.
+    let mut cold_loop_addr_globals: HashSet<usize> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        let header = bb_idx_by_id[&lp.header];
+        let header_w = bb_weight[header];
+        for (o, obj) in objs.iter().enumerate() {
+            if let RegObj::Val(v) = *obj
+                && addr_global_vals.contains(&v)
+                && live_in[header].contains(o)
+                && max_use_bb_weight[o] < header_w
+            {
+                cold_loop_addr_globals.insert(o);
+            }
+        }
+    }
+    for o in cold_loop_addr_globals {
+        obj_weight[o] = (obj_weight[o] / 4).max(1);
+    }
+
+    if program
+        .target
+        .as_ref()
+        .is_some_and(|t| matches!(t.arch.as_str(), "pi32v2" | "arm"))
+    {
         for lp in cfg.natural_loops() {
-            if lp.body.len() < 16 {
+            if lp.body.len() < 12 {
                 continue;
             }
             let header = bb_idx_by_id[&lp.header];
@@ -1856,5 +1880,194 @@ mod tests {
         assert_eq!(alloc.slot_regs.get(&1), Some(&0));
         // v2 never crosses the Call -> takes caller-saved color 1 without spilling!
         assert_eq!(alloc.val_regs.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn issue923_loop_carried_local_beats_cold_arm_addr_global() {
+        let u32t = IrType::Int(IntType::U32);
+        let boolt = IrType::Bool;
+        let mut prog = IrProgram::default();
+        prog.globals.push(crate::IrGlobal {
+            name: "MMC1_REGS".into(),
+            ty: IrType::Array {
+                elem: Box::new(u32t.clone()),
+                len: 8,
+            },
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 4,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![],
+        });
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "mmc1_poll".into(),
+            is_pub: true,
+            inline_hint: crate::InlineHint::Auto,
+            is_hot: true,
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "cond".into(),
+                    ty: boolt.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "ram_page".into(),
+                    ty: u32t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
+            blocks: vec![
+                // bb0 (depth 0): init ram_page = 0, define MMC1_REGS = AddrGlobal(0)
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::AddrGlobal { dst: 1, global: 0 },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                // bb1 (depth 1 hot poll header): reads cond, branches to cold arm bb2 or hot latch bb3
+                BasicBlock {
+                    id: 1,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 2,
+                        slot: 0,
+                        ty: boolt.clone(),
+                    }],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                // bb2 (depth 1 cold write arm): uses MMC1_REGS 6 times and updates ram_page
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::FieldAddr {
+                            dst: 3,
+                            base: 1,
+                            byte_offset: 0,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 4,
+                            base: 1,
+                            byte_offset: 4,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 5,
+                            base: 1,
+                            byte_offset: 8,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 6,
+                            base: 1,
+                            byte_offset: 12,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 7,
+                            base: 1,
+                            byte_offset: 16,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 8,
+                            base: 1,
+                            byte_offset: 20,
+                        },
+                        IrInst::LoadPtr {
+                            dst: 9,
+                            addr: 3,
+                            ty: u32t.clone(),
+                            volatile: false,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 9,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                // bb3 (depth 1 hot latch): reads ram_page and loops back to bb1
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 10,
+                            slot: 1,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 11,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Checked,
+                            ty: boolt,
+                            lhs: 10,
+                            rhs: 0,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 11,
+                        then_bb: 1,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Return(Some(10)),
+                },
+            ],
+            next_val: 12,
+        });
+        let val_sizes: HashMap<ValueId, u16> = (0..12).map(|v| (v, 4)).collect();
+        // With only 1 register available, loop-carried `ram_page` (slot 1) must beat
+        // cold-arm-only `AddrGlobal` (v1) even though v1 has 6 FieldAddr uses in bb2.
+        let alloc = allocate_cross_block_regs(&prog, &prog.functions[0], &val_sizes, 4, 1);
+        assert_eq!(
+            alloc.slot_regs.get(&1),
+            Some(&0),
+            "loop-carried ram_page must win register over cold-arm AddrGlobal"
+        );
     }
 }

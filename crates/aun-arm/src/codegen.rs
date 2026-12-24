@@ -841,6 +841,7 @@ impl<'a> Codegen<'a> {
         }
 
         self.fn_val_ext = self.compute_fn_val_ext(func);
+        self.reg.aliased_spilled_loads = self.compute_aliased_spilled_loads(func);
         let (mut bb_cb_live_masks, bb_activate_at, bb_deactivate_at) =
             self.compute_bb_cb_live_masks(func, &phi_copies);
         let orig_entry_masks = bb_cb_live_masks.clone();
@@ -1718,14 +1719,16 @@ impl<'a> Codegen<'a> {
                 self.commit_dst_reg(dst_t, fid, *dst, sz, ext);
             }
             IrInst::LoadLocal { dst, slot, ty } => {
+                if self.reg.aliased_spilled_loads.contains_key(dst) {
+                    return Ok(());
+                }
                 let sz = type_size(self.program, ty);
                 if matches!(sz, 1 | 2 | 4)
                     && let Some(&fn_r) = self.fn_slot_regs.get(slot)
                 {
                     let dst_t = self.alloc_dst_reg(*dst, sz, fn_r);
-                    let dr = dst_t.reg;
-                    if dr != fn_r {
-                        let _ = writeln!(self.asm, "    mov {dr}, {fn_r}");
+                    if dst_t.reg != fn_r {
+                        let _ = writeln!(self.asm, "    mov {}, {fn_r}", dst_t.reg);
                     }
                     let ext = if sz >= 4 {
                         ValExt::Full
@@ -1742,8 +1745,7 @@ impl<'a> Codegen<'a> {
                     self.emit_load_reg(dst_t.reg, s, sz, signed);
                     self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, signed));
                 } else {
-                    let d = self.val_loc(fid, *dst);
-                    self.emit_copy_bytes(d, s, sz);
+                    self.emit_copy_bytes(self.val_loc(fid, *dst), s, sz);
                 }
             }
             IrInst::StoreLocal { slot, val, ty } => {
@@ -1766,8 +1768,7 @@ impl<'a> Codegen<'a> {
                     let vr = self.read_val_reg_raw("r0", fid, *val, sz);
                     self.emit_store_reg(vr, d, sz);
                 } else {
-                    let s = self.val_loc(fid, *val);
-                    self.emit_copy_bytes(d, s, sz);
+                    self.emit_copy_bytes(d, self.val_loc(fid, *val), sz);
                 }
             }
             IrInst::AddrLocal { dst, slot } => {

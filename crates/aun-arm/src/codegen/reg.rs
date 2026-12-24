@@ -96,6 +96,9 @@ pub(super) struct BlockRegState {
     /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
     /// callee-saved register holding its `LocalSlot` (#270).
     pub(super) alias_to_fn_reg: HashMap<ValueId, &'static str>,
+    /// Function-scoped zero-copy aliases from a spilled cross-block `LoadLocal` dst directly
+    /// to its spilled `LocalSlot` frame location when `slot` is unmodified while `dst` is live (#923).
+    pub(super) aliased_spilled_loads: HashMap<ValueId, SlotId>,
     /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 r3/r2, 9 r12, 10..12 r1/r0).
     pub(super) reg_owner: [Option<ValueId>; 12],
     /// Direct-to-slot-register coalesced block-local values (`v -> fn_slot_regs[s]`, #631).

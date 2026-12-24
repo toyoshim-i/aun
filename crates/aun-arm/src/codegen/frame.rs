@@ -27,6 +27,9 @@ impl MemLoc {
 
 impl Codegen<'_> {
     pub(super) fn val_loc(&self, fid: u32, v: ValueId) -> MemLoc {
+        if let Some(&slot) = self.reg.aliased_spilled_loads.get(&v) {
+            return self.slot_loc(fid, slot);
+        }
         let raw = self.layout.val_addrs[&(fid, v)];
         if self.layout.fn_sp_frame_size[fid as usize].is_some() {
             MemLoc::Sp(raw)
