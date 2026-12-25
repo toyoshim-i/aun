@@ -534,3 +534,62 @@ pub fn main() -> u8 {
         "issue #936: binary must assemble cleanly"
     );
 }
+
+#[test]
+fn issue936_nested_outer_char_loop_still_uses_inc_c() {
+    let src = r#"
+static mut GVRAM: [u8; 64] = [0u8; 64];
+static mut CHARS: [u8; 4] = [0x12u8, 0x02u8, 0x14u8, 0x04u8];
+
+#[inline(never)]
+pub fn draw_kanji_str(len: u8, h: u8, reset_rem: u8) {
+    let mut gv: u16 = 0u16;
+    for ci in 0u8..len {
+        let hi: u8 = CHARS[ci];
+        let mut lo: u8 = ci;
+        let mut rem: u8 = 0u8;
+        let port: u8 = if (hi & 0x10u8) != 0u8 { 0xECu8 } else { 0xE8u8 };
+        io_out(port +% 1u8, hi);
+        for _r in 0u8..h {
+            io_out(port, lo);
+            let mut right: u8 = io_in(port);
+            let mut left: u8 = io_in(port +% 1u8);
+            lo = lo +% 1u8;
+            if rem == 0u8 {
+                io_out(port, lo);
+                right |= io_in(port);
+                left |= io_in(port +% 1u8);
+                lo = lo +% 1u8;
+                rem = reset_rem;
+            } else {
+                rem = rem -% 1u8;
+            }
+            GVRAM[gv] = left;
+            GVRAM[gv +% 1u16] = right;
+            gv = gv +% 2u16;
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    draw_kanji_str(2u8, 2u8, 1u8);
+    1u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #936 nested");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 #936 nested");
+    let fn_asm = out
+        .asm_listing
+        .split("\ndraw_kanji_str:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let inc_c_count = fn_asm.lines().filter(|l| l.trim() == "inc c").count();
+    assert!(
+        inc_c_count >= 2,
+        "issue #936 (nested outer char loop): expected >= 2 `inc c` for adjacent `io_in(port +% 1u8)`:\n{fn_asm}"
+    );
+}

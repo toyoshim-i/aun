@@ -804,20 +804,76 @@ impl<'a> EmitCtx<'a> {
         v
     }
 
-    /// Return `true` if `StoreLocal { slot }` is NOT reachable from instruction `start_idx + 1`
-    /// in `start_bb` (proving `slot` is immutable from `start_bb[start_idx]` onward).
-    fn local_unmodified_after(&self, slot: u32, start_bb: usize, start_idx: usize) -> bool {
+    /// Return `true` if `StoreLocal { slot }` does NOT occur on any path from
+    /// `(start_bb, start_idx + 1)` to `(end_bb, end_idx)` that does not pass through
+    /// `start_bb` again (allowing outer-loop redefinitions that precede `start_bb`, #936).
+    fn local_unmodified_between(
+        &self,
+        slot: u32,
+        start_bb: usize,
+        start_idx: usize,
+        end_bb: usize,
+        end_idx: usize,
+    ) -> bool {
+        if start_bb == end_bb {
+            if start_idx >= end_idx {
+                return false;
+            }
+            return !self.func.blocks[start_bb].insts[start_idx + 1..end_idx]
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot));
+        }
         if self.func.blocks[start_bb].insts[start_idx + 1..]
             .iter()
             .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
         {
             return false;
         }
-        let mut visited = vec![false; self.func.blocks.len()];
-        let mut stack: Vec<usize> = Vec::new();
+        if self.func.blocks[end_bb].insts[..end_idx]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+        {
+            return false;
+        }
+        let n = self.func.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (bi, blk) in self.func.blocks.iter().enumerate() {
+            let mut add = |bid: BlockId| {
+                if let Some(pos) = self.func.blocks.iter().position(|b| b.id == bid) {
+                    preds[pos].push(bi);
+                }
+            };
+            match &blk.term {
+                Terminator::Goto(t) => add(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    add(*then_bb);
+                    add(*else_bb);
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        // Backward reachability from `end_bb` without crossing `start_bb`.
+        let mut can_reach_end = vec![false; n];
+        let mut bstack = vec![end_bb];
+        can_reach_end[end_bb] = true;
+        while let Some(b) = bstack.pop() {
+            for &p in &preds[b] {
+                if p != start_bb && !can_reach_end[p] {
+                    can_reach_end[p] = true;
+                    bstack.push(p);
+                }
+            }
+        }
+        // Forward reachability from `start_bb` restricted to blocks that can reach `end_bb`.
+        let mut visited = vec![false; n];
+        let mut fstack: Vec<usize> = Vec::new();
         let push_succs = |bb_i: usize, stack: &mut Vec<usize>, visited: &mut [bool]| {
             let mut add = |bid: BlockId| {
                 if let Some(pos) = self.func.blocks.iter().position(|b| b.id == bid)
+                    && pos != start_bb
+                    && can_reach_end[pos]
                     && !visited[pos]
                 {
                     visited[pos] = true;
@@ -835,8 +891,11 @@ impl<'a> EmitCtx<'a> {
                 Terminator::Return(_) | Terminator::Unreachable => {}
             }
         };
-        push_succs(start_bb, &mut stack, &mut visited);
-        while let Some(b) = stack.pop() {
+        push_succs(start_bb, &mut fstack, &mut visited);
+        while let Some(b) = fstack.pop() {
+            if b == end_bb {
+                continue;
+            }
             if self.func.blocks[b]
                 .insts
                 .iter()
@@ -844,7 +903,7 @@ impl<'a> EmitCtx<'a> {
             {
                 return false;
             }
-            push_succs(b, &mut stack, &mut visited);
+            push_succs(b, &mut fstack, &mut visited);
         }
         true
     }
@@ -861,17 +920,17 @@ impl<'a> EmitCtx<'a> {
     }
 
     /// Return `true` if `a` and `b` denote the same runtime value: either identical `ValueId`s
-    /// or `LoadLocal`s of the same `LocalId` that is never modified after `a`'s definition.
+    /// or `LoadLocal`s of the same `LocalId` that is never modified between `a` and `b`.
     fn same_port_base(&self, a: ValueId, b: ValueId) -> bool {
         if a == b {
             return true;
         }
         if let (
             Some((a_bb, a_idx, IrInst::LoadLocal { slot: sa, .. })),
-            Some((_, _, IrInst::LoadLocal { slot: sb, .. })),
+            Some((b_bb, b_idx, IrInst::LoadLocal { slot: sb, .. })),
         ) = (self.find_val_def(a), self.find_val_def(b))
             && sa == sb
-            && self.local_unmodified_after(*sa, a_bb, a_idx)
+            && self.local_unmodified_between(*sa, a_bb, a_idx, b_bb, b_idx)
         {
             return true;
         }
