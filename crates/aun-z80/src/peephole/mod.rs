@@ -300,16 +300,7 @@ fn optimize_lines(
             None,
         );
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
-        if size_peep_ext2::forward_spilled_reg_reloads(&mut out)
-            && !(fn_private_ranges.is_empty() && fn_sb_ranges.is_empty())
-        {
-            let (cleaned, _) = eliminate_dead_scratch_stores(
-                &LineBuffer::from(out),
-                fn_private_ranges,
-                fn_sb_ranges,
-            );
-            out = cleaned.into_vec();
-        }
+        size_peep_ext2::forward_spilled_reg_reloads(&mut out);
         for line in &mut out {
             line.strip_asm_begin_annotations();
         }
@@ -471,13 +462,7 @@ fn optimize_lines(
         fn_sb_ranges,
         no_bc_fns,
     );
-    if size_peep_ext2::forward_spilled_reg_reloads(&mut out)
-        && !(fn_private_ranges.is_empty() && fn_sb_ranges.is_empty())
-    {
-        let (cleaned, _) =
-            eliminate_dead_scratch_stores(&LineBuffer::from(out), fn_private_ranges, fn_sb_ranges);
-        out = cleaned.into_vec();
-    }
+    size_peep_ext2::forward_spilled_reg_reloads(&mut out);
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
