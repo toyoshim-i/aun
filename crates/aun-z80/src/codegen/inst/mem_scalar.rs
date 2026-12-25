@@ -11,23 +11,6 @@ use aun_ir::*;
 use super::*;
 
 impl<'a> EmitCtx<'a> {
-    fn load_port_c(&mut self, port: ValueId, bb: usize, idx: usize) {
-        // OUT preserves C. Reuse the selector only within this basic block.
-        if idx > 0
-            && matches!(self.func.blocks[bb].insts[idx-1], IrInst::PortOut { port: p, .. } if p == port)
-        {
-            return;
-        }
-        if let Some(reg) = self.val_in_reg.get(&port) {
-            if reg.reg8_name() != "c" {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::arg(&reg.reg8_name())).unwrap();
-            }
-        } else {
-            self.emit_load_a_from(port);
-            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
-        }
-    }
-
     pub(super) fn emit_inst_mem_scalar(
         &mut self,
         bb_idx: usize,
@@ -2414,7 +2397,11 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
                     } else if value_in_c || self.entry_a_val == Some(*val) {
                         self.emit_load_a_from(*val);
-                        if self.val_in_reg.contains_key(port) {
+                        if self.val_in_reg.contains_key(port)
+                            || self
+                                .adjacent_port_c_delta(*port, bb_idx, inst_idx)
+                                .is_some()
+                        {
                             self.load_port_c(*port, bb_idx, inst_idx);
                         } else {
                             emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();

@@ -471,3 +471,66 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn issue936_adjacent_io_port_uses_inc_c_instead_of_ram_reload() {
+    let src = r#"
+static mut GVRAM: [u8; 32] = [0u8; 32];
+
+#[inline(never)]
+pub fn read_kanji_rows(hi: u8, lo0: u8, h: u8, rem0: u8, reset_rem: u8) {
+    let mut lo: u8 = lo0;
+    let mut rem: u8 = rem0;
+    let port: u8 = if (hi & 0x10u8) != 0u8 { 0xECu8 } else { 0xE8u8 };
+    io_out(port +% 1u8, hi);
+    let mut gv: u16 = 0u16;
+    for _r in 0u8..h {
+        io_out(port, lo);
+        let mut right: u8 = io_in(port);
+        let mut left: u8 = io_in(port +% 1u8);
+        lo = lo +% 1u8;
+        if rem == 0u8 {
+            io_out(port, lo);
+            right |= io_in(port);
+            left |= io_in(port +% 1u8);
+            lo = lo +% 1u8;
+            rem = reset_rem;
+        } else {
+            rem = rem -% 1u8;
+        }
+        GVRAM[gv] = left;
+        GVRAM[gv +% 1u16] = right;
+        gv = gv +% 2u16;
+    }
+}
+
+pub fn main() -> u8 {
+    read_kanji_rows(0x12u8, 0x01u8, 2u8, 0u8, 1u8);
+    if GVRAM[0] == 0xEDu8 && GVRAM[1] == 0xECu8 && GVRAM[2] == 0xEDu8 && GVRAM[3] == 0xECu8 {
+        1u8
+    } else {
+        0u8
+    }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #936");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #936");
+    let fn_asm = out
+        .asm_listing
+        .split("\nread_kanji_rows:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let inc_c_count = fn_asm.lines().filter(|l| l.trim() == "inc c").count();
+    assert!(
+        inc_c_count >= 2,
+        "issue #936: expected at least 2 `inc c` transitions for adjacent `io_in(port +% 1u8)`:\n{fn_asm}"
+    );
+    assert!(
+        !out.resident_bin.is_empty(),
+        "issue #936: binary must assemble cleanly"
+    );
+}

@@ -6,8 +6,8 @@ mod state_pool;
 use super::runtime::ranges_overlap;
 use super::{EmitCtx, HlBase, IndexKey};
 use crate::analysis::z80_sym;
-use crate::lir::Reg16;
 use crate::lir::builder as b;
+use crate::lir::{Reg8, Reg16};
 use crate::regalloc::{
     FnRegAlloc, RegLoc, RegMask, extern_clobber_mask, inst_internal_clobber_mask,
 };
@@ -761,6 +761,250 @@ impl<'a> EmitCtx<'a> {
         } else {
             emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&len)).unwrap();
             emit_inst!(self.asm, Ldir).unwrap();
+        }
+    }
+
+    fn val_uses_reg_c(&self, v: ValueId) -> bool {
+        matches!(
+            self.val_in_reg.get(&v),
+            Some(crate::regalloc::RegLoc::C | crate::regalloc::RegLoc::BC)
+        )
+    }
+
+    /// Resolve a `ValueId` through single-store `LoadLocal` so adjacent port arithmetic
+    /// (`port +% 1u8`) is visible even when `port` or `port + 1` was spilled to a local.
+    fn peel_port_val(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..4 {
+            let def = self
+                .func
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .find(|i| i.dst() == Some(v));
+            match def {
+                Some(IrInst::LoadLocal { slot, .. }) => {
+                    let mut stores = self
+                        .func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.insts.iter())
+                        .filter_map(|i| match *i {
+                            IrInst::StoreLocal { slot: s, val, .. } if s == *slot => Some(val),
+                            _ => None,
+                        });
+                    if let (Some(sole), None) = (stores.next(), stores.next()) {
+                        v = sole;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Return `true` if `StoreLocal { slot }` is NOT reachable from instruction `start_idx + 1`
+    /// in `start_bb` (proving `slot` is immutable from `start_bb[start_idx]` onward).
+    fn local_unmodified_after(&self, slot: u32, start_bb: usize, start_idx: usize) -> bool {
+        if self.func.blocks[start_bb].insts[start_idx + 1..]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+        {
+            return false;
+        }
+        let mut visited = vec![false; self.func.blocks.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        let push_succs = |bb_i: usize, stack: &mut Vec<usize>, visited: &mut [bool]| {
+            let mut add = |bid: BlockId| {
+                if let Some(pos) = self.func.blocks.iter().position(|b| b.id == bid)
+                    && !visited[pos]
+                {
+                    visited[pos] = true;
+                    stack.push(pos);
+                }
+            };
+            match &self.func.blocks[bb_i].term {
+                Terminator::Goto(t) => add(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    add(*then_bb);
+                    add(*else_bb);
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        };
+        push_succs(start_bb, &mut stack, &mut visited);
+        while let Some(b) = stack.pop() {
+            if self.func.blocks[b]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+            {
+                return false;
+            }
+            push_succs(b, &mut stack, &mut visited);
+        }
+        true
+    }
+
+    fn find_val_def(&self, v: ValueId) -> Option<(usize, usize, &IrInst)> {
+        for (bi, b) in self.func.blocks.iter().enumerate() {
+            for (ii, inst) in b.insts.iter().enumerate() {
+                if inst.dst() == Some(v) {
+                    return Some((bi, ii, inst));
+                }
+            }
+        }
+        None
+    }
+
+    /// Return `true` if `a` and `b` denote the same runtime value: either identical `ValueId`s
+    /// or `LoadLocal`s of the same `LocalId` that is never modified after `a`'s definition.
+    fn same_port_base(&self, a: ValueId, b: ValueId) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (
+            Some((a_bb, a_idx, IrInst::LoadLocal { slot: sa, .. })),
+            Some((_, _, IrInst::LoadLocal { slot: sb, .. })),
+        ) = (self.find_val_def(a), self.find_val_def(b))
+            && sa == sb
+            && self.local_unmodified_after(*sa, a_bb, a_idx)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Return `Some(delta)` in `{-1, 0, +1}` if `target == prev + delta (mod 256)`.
+    fn port_val_delta(&self, target: ValueId, prev: ValueId) -> Option<i8> {
+        let t = self.peel_port_val(target);
+        let p = self.peel_port_val(prev);
+        if self.same_port_base(t, p) {
+            return Some(0);
+        }
+        let check_add_const = |v: ValueId, base: ValueId| -> Option<i8> {
+            let (_, _, def) = self.find_val_def(v)?;
+            let IrInst::BinOp { op, lhs, rhs, .. } = *def else {
+                return None;
+            };
+            let lhs_p = self.peel_port_val(lhs);
+            let rhs_p = self.peel_port_val(rhs);
+            let const_of = |cid: ValueId| -> Option<i64> {
+                self.const_vals.get(&cid).copied().or_else(|| {
+                    self.find_val_def(cid).and_then(|(_, _, i)| match *i {
+                        IrInst::ConstInt { val, .. } => Some(val),
+                        _ => None,
+                    })
+                })
+            };
+            match op {
+                IrBinOp::Add => {
+                    let c = if self.same_port_base(lhs_p, base) {
+                        const_of(rhs)?
+                    } else if self.same_port_base(rhs_p, base) {
+                        const_of(lhs)?
+                    } else {
+                        return None;
+                    };
+                    match (c & 0xFF) as u8 {
+                        1 => Some(1),
+                        0xFF => Some(-1),
+                        _ => None,
+                    }
+                }
+                IrBinOp::Sub if self.same_port_base(lhs_p, base) => {
+                    let c = const_of(rhs)?;
+                    match (c & 0xFF) as u8 {
+                        1 => Some(-1),
+                        0xFF => Some(1),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(d) = check_add_const(t, p) {
+            return Some(d);
+        }
+        check_add_const(p, t).map(|d| -d)
+    }
+
+    /// Check if `C` already holds `port` or `port +/- 1` from an earlier dynamic `PortOut`/`PortIn`
+    /// in the same basic block with no intervening instruction that can clobber `C` (#936).
+    pub(super) fn adjacent_port_c_delta(&self, port: ValueId, bb: usize, idx: usize) -> Option<i8> {
+        let insts = &self.func.blocks[bb].insts;
+        for prev_inst in insts[..idx].iter().rev() {
+            match prev_inst {
+                IrInst::PortOut { port: prev_p, .. } => {
+                    if self.const_vals.contains_key(prev_p) {
+                        continue;
+                    }
+                    let d = self.port_val_delta(port, *prev_p)?;
+                    if d != 0 && self.val_uses_reg_c(*prev_p) {
+                        return None;
+                    }
+                    return Some(d);
+                }
+                IrInst::PortIn { dst, port: prev_p } => {
+                    if self.val_uses_reg_c(*dst) {
+                        return None;
+                    }
+                    if self.const_vals.contains_key(prev_p) {
+                        continue;
+                    }
+                    let d = self.port_val_delta(port, *prev_p)?;
+                    if d != 0 && self.val_uses_reg_c(*prev_p) {
+                        return None;
+                    }
+                    return Some(d);
+                }
+                IrInst::ConstInt { .. } => continue,
+                IrInst::BinOp {
+                    dst,
+                    op:
+                        IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitOr | IrBinOp::BitAnd | IrBinOp::BitXor,
+                    ty: IrType::Int(IntType::U8 | IntType::I8),
+                    ..
+                } if !self.val_uses_reg_c(*dst) => continue,
+                IrInst::LoadLocal { dst, ty, .. }
+                    if ty.byte_size(&self.program.structs) == 1 && !self.val_uses_reg_c(*dst) =>
+                {
+                    continue;
+                }
+                IrInst::StoreLocal { ty, .. } if ty.byte_size(&self.program.structs) == 1 => {
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(super) fn load_port_c(&mut self, port: ValueId, bb: usize, idx: usize) {
+        if let Some(delta) = self.adjacent_port_c_delta(port, bb, idx) {
+            match delta {
+                0 => return,
+                1 => {
+                    emit_inst!(self.asm, Inc, b::r8(Reg8::C)).unwrap();
+                    return;
+                }
+                -1 => {
+                    emit_inst!(self.asm, Dec, b::r8(Reg8::C)).unwrap();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(reg) = self.val_in_reg.get(&port) {
+            if reg.reg8_name() != "c" {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::arg(&reg.reg8_name())).unwrap();
+            }
+        } else {
+            self.emit_load_a_from(port);
+            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
         }
     }
 }
