@@ -183,6 +183,7 @@ pub(super) struct RuntimeNeeds {
     pub memzero8: bool,
     pub mul8: bool,
     pub mul16: bool,
+    pub mul16x8: bool,
     pub mul32: bool,
     pub mulu16_32: bool,
     pub muls16_32: bool,
@@ -1421,6 +1422,9 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.mul16 || (use_mul16_helper && !plan.blobs.is_empty()) {
         runtime::emit_mul16_helper(&mut asm);
     }
+    if runtime_needs.mul16x8 || (use_mul16_helper && !plan.blobs.is_empty()) {
+        runtime::emit_mul16x8_helper(&mut asm);
+    }
     if runtime_needs.mul32 {
         runtime::emit_mul32_helper(&mut asm);
     }
@@ -1917,6 +1921,9 @@ pub fn emit_overlay_blob_body_z80_lir(
     if runtime_needs.mul16 && !available_runtime_helpers.contains("__aun_mul16") {
         runtime::emit_mul16_helper(&mut asm);
     }
+    if runtime_needs.mul16x8 && !available_runtime_helpers.contains("__aun_mul16x8") {
+        runtime::emit_mul16x8_helper(&mut asm);
+    }
     if runtime_needs.mul32 && !available_runtime_helpers.contains("__aun_mul32") {
         runtime::emit_mul32_helper(&mut asm);
     }
@@ -2157,6 +2164,9 @@ pub fn emit_overlay_z80_lir(
     }
     if runtime_needs.mul16 && !resident_symbols.contains_key("__aun_mul16") {
         runtime::emit_mul16_helper(&mut asm);
+    }
+    if runtime_needs.mul16x8 && !resident_symbols.contains_key("__aun_mul16x8") {
+        runtime::emit_mul16x8_helper(&mut asm);
     }
     if runtime_needs.mul32 && !resident_symbols.contains_key("__aun_mul32") {
         runtime::emit_mul32_helper(&mut asm);

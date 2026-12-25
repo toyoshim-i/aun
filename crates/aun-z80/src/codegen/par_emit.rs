@@ -15,6 +15,7 @@ impl RuntimeNeeds {
         self.memzero8 |= other.memzero8;
         self.mul8 |= other.mul8;
         self.mul16 |= other.mul16;
+        self.mul16x8 |= other.mul16x8;
         self.mul32 |= other.mul32;
         self.mulu16_32 |= other.mulu16_32;
         self.muls16_32 |= other.muls16_32;

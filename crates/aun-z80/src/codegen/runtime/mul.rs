@@ -598,6 +598,33 @@ pub(in crate::codegen) fn emit_mul16_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Ret).unwrap();
 }
 
+/// Emits `__aun_mul16x8`: wrapping 16x8->16 multiply (`DE * A -> HL`) in 8 DJNZ iterations (#933).
+/// Entry: `DE` = 16-bit multiplicand, `A` = 8-bit multiplier.
+/// Return: `HL` = low 16-bit product. Clobbers `A, B, F`. Preserves `C, DE, IX, IY`.
+pub(in crate::codegen) fn emit_mul16x8_helper(asm: &mut LirEmission) {
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label("__aun_mul16x8".to_string()))
+        .unwrap();
+    emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label("__aun_mul16x8_lp".to_string()))
+        .unwrap();
+    emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+    emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    emit_inst!(
+        asm,
+        Jr,
+        b::symbol("nc".to_string()),
+        b::symbol("__aun_mul16x8_sk".to_string())
+    )
+    .unwrap();
+    emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label("__aun_mul16x8_sk".to_string()))
+        .unwrap();
+    emit_inst!(asm, Djnz, b::symbol("__aun_mul16x8_lp".to_string())).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
 /// Emits `__aun_mulu16_32`: unsigned widening 16x16->32 multiply.
 /// Entry: `DE` = multiplier (u16), `BC` = multiplicand (u16).
 /// Return: `HLDE` = product (`HL` hi16, `DE` lo16). Clobbers `A, B, C, F`. Preserves `IX`.

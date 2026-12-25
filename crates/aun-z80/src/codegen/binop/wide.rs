@@ -801,6 +801,23 @@ impl<'a> EmitCtx<'a> {
                             self.asm.emit_item(crate::lir::LirItem::Label(sk0)).unwrap();
                         }
                     }
+                } else if narrow_bits <= 0x00FF && self.use_mul16_helper {
+                    // #933: 16x8->16 multiply via compact 13-byte 8-iteration `__aun_mul16x8`
+                    // (`DE * A -> HL`, ~340 T vs ~700 T for 16-iteration `__aun_mul16`).
+                    if self.hl_val == Some(narrow_v) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                    } else {
+                        self.emit_load_a_from(narrow_v);
+                    }
+                    self.emit_load_de_from(wide_v);
+                    self.clear_hl_tracking();
+                    self.last_a_val = None;
+                    self.val_in_reg.retain(|_, &mut vr| {
+                        !crate::regalloc::RegMask::B.intersects(vr.mask())
+                            && !crate::regalloc::RegMask::DE.intersects(vr.mask())
+                    });
+                    self.runtime_needs.mul16x8 = true;
+                    emit_inst!(self.asm, Call, b::symbol("__aun_mul16x8".to_string())).unwrap();
                 } else if self.use_mul16_helper {
                     // #423: outline non-constant 16-bit multiplies (`mul16` / `mul16x8`) to the
                     // shared 19-byte `__aun_mul16` helper under `--opt=size` (3 B/site vs 13–18 B).

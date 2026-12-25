@@ -123,6 +123,7 @@ pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
     let hl = RegSet::r16(Reg16::HL);
     match target {
         "__aun_mul16" => Some((de | hl, a | bc | hl)),
+        "__aun_mul16x8" => Some((de | a, a | b | hl)),
         "__aun_udiv16" | "__aun_urem16" | "__aun_sdiv16" | "__aun_srem16" => {
             Some((de | hl, a | bc | de | hl))
         }

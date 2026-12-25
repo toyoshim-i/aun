@@ -241,3 +241,60 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #899: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue933_u16_mul_u8_uses_8iter_mul16x8_helper() {
+    let src = r#"
+const FEV_GAUGE_K: [u8; 3] = [95u8, 78u8, 66u8];
+
+#[inline(never)]
+pub fn fever_pct(fever_timer: u16, fci: u8 in 0..=2) -> u8 {
+    let q: u16 = fever_timer >> 1u16;
+    let pct: u16 = (q *% (FEV_GAUGE_K[fci] as u16)) >> 8u16;
+    pct as| u8 in 0..=100
+}
+
+#[inline(never)]
+pub fn other_mul(a: u16, b: u8) -> u16 {
+    a *% (b as u16)
+}
+
+pub fn main() -> u8 {
+    let p0 = fever_pct(512u16, 0u8); // (256 * 95) >> 8 = 95
+    let p1 = fever_pct(512u16, 1u8); // (256 * 78) >> 8 = 78
+    let p2 = fever_pct(512u16, 2u8); // (256 * 66) >> 8 = 66
+    let m = other_mul(300u16, 200u8); // 60000
+    if p0 == 95u8 && p1 == 78u8 && p2 == 66u8 && m == 60000u16 {
+        1u8
+    } else {
+        0u8
+    }
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #933");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #933");
+    let fn_asm = out
+        .asm_listing
+        .split("\nfever_pct:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        fn_asm.contains("call __aun_mul16x8"),
+        "issue #933: u16 * (u8 as u16) under Size should call 8-iter __aun_mul16x8:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("call __aun_mul16\n"),
+        "issue #933: must not call 16-iter __aun_mul16:\n{fn_asm}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #933: Z80 VM execution must return 1");
+}
