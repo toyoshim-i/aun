@@ -435,6 +435,15 @@ pub fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
         .enumerate()
         .map(|(i, b)| (b.id, i))
         .collect();
+    let cfg = Cfg::build(func);
+    let mut loop_depth = vec![0usize; n];
+    for lp in cfg.natural_loops() {
+        for &bid in &lp.body {
+            if let Some(&bi) = id_to_idx.get(&bid) {
+                loop_depth[bi] += 1;
+            }
+        }
+    }
     let mut in_deg = vec![0usize; n];
     for blk in &func.blocks {
         match blk.term {
@@ -504,11 +513,22 @@ pub fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
                                 } else if e_jumps_to_t && !t_jumps_to_e {
                                     Some(t)
                                 } else {
-                                    // 3. Prefer single-predecessor forward continuations over
-                                    //    high-in-degree merge/loop-continue/exit blocks,
-                                    //    preserving natural `then`-first order on ties so
-                                    //    saturating-clamp patterns stay contiguous (#327).
-                                    if in_deg[e] <= 1 && in_deg[t] > 1 {
+                                    // 2.5. Inside a loop, keep the in-loop continuation as
+                                    //      fallthrough over a loop-exiting arm (e.g. an early
+                                    //      `return` or `break`) so the hot loop body avoids a
+                                    //      taken branch over the cold exit block (#937).
+                                    let cur_d = loop_depth[cur];
+                                    let t_in_loop = cur_d > 0 && loop_depth[t] >= cur_d;
+                                    let e_in_loop = cur_d > 0 && loop_depth[e] >= cur_d;
+                                    if e_in_loop && !t_in_loop {
+                                        Some(e)
+                                    } else if t_in_loop && !e_in_loop {
+                                        Some(t)
+                                    } else if in_deg[e] <= 1 && in_deg[t] > 1 {
+                                        // 3. Prefer single-predecessor forward continuations over
+                                        //    high-in-degree merge/loop-continue/exit blocks,
+                                        //    preserving natural `then`-first order on ties so
+                                        //    saturating-clamp patterns stay contiguous (#327).
                                         Some(e)
                                     } else {
                                         Some(t)

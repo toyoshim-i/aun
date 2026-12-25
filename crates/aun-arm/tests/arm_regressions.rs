@@ -520,3 +520,72 @@ fn issue931_bus_loop_sinks_cold_pending_load_and_keeps_likely_base_in_reg() {
         "#931: likely() read path should keep PCM/BANK_MAP bases in registers without [r9] reload:\n{likely_blk}\n--- full ---\n{body}"
     );
 }
+
+#[test]
+fn issue937_leaf_loop_hoists_movw_movt_mask_and_falls_through_to_latch() {
+    let src = r#"
+        target RP2350: arm(cortex_m33) {
+            space Xip      @ 0x10000000..0x100FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+        static mut BUF: [u32; 4096] = [0u32; 4096];
+        volatile static mut OUT: [u32; 2] @ 0x2004_0200;
+
+        #[inline(never)]
+        pub fn scan(pos: u32, limit: u32) -> u32 {
+            let mut n: u32 = 0u32;
+            while n < limit {
+                if (BUF[(pos +% n) & 4095u32] & 0x0100_FFE0u32) == 0x0000_C000u32 {
+                    return n;
+                }
+                n = n +% 1u32;
+            }
+            limit
+        }
+
+        pub fn main() {
+            BUF[15] = 0x0000_C000u32;
+            OUT[0] = scan(10u32, 32u32);
+            OUT[1] = scan(20u32, 32u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #937");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #937");
+    let body = out
+        .asm_listing
+        .split("// fn scan")
+        .nth(1)
+        .unwrap()
+        .split("// fn ")
+        .next()
+        .unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    let backedge_idx = lines
+        .iter()
+        .rposition(|l| l.trim().starts_with("blo "))
+        .expect("expected blo backedge");
+    let hdr_lbl = format!(
+        "{}:",
+        lines[backedge_idx].trim().strip_prefix("blo ").unwrap()
+    );
+    let loop_hdr_idx = lines
+        .iter()
+        .position(|l| l.trim() == hdr_lbl)
+        .expect("expected loop header label");
+    let loop_body = lines[loop_hdr_idx..=backedge_idx].join("\n");
+    assert!(
+        !loop_body.contains("movw ") && !loop_body.contains("movt "),
+        "#937: movw/movt mask must be hoisted out of the scan loop:\n{body}"
+    );
+    assert!(
+        !loop_body.contains("bne "),
+        "#937: loop should fall through to latch instead of taking `bne` over early return:\n{body}"
+    );
+    let mut vm = thumb_vm::ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    assert!(matches!(vm.run(100_000), thumb_vm::StopReason::HaltLoop(_)));
+    assert_eq!(vm.read32(0x2004_0200), 5, "#937: scan(10, 32) == 5");
+    assert_eq!(vm.read32(0x2004_0204), 32, "#937: scan(20, 32) == 32");
+}

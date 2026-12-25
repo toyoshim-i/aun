@@ -1484,8 +1484,7 @@ fn hoist_loop_movw_movt_cfg(lines: &mut [String], fn_start: usize, fn_end: usize
                 return false;
             }
             split_insn(t).is_none_or(|(m, ops)| {
-                !(matches!(m, "bl" | "blx" | "bx" | "tbb" | "tbh")
-                    || (m == "pop" && ops.contains("pc")))
+                !(matches!(m, "bl" | "blx" | "tbb" | "tbh") || (m == "bx" && ops != "lr"))
             })
         });
         if !call_free_natural {
@@ -1507,8 +1506,12 @@ fn hoist_loop_movw_movt_cfg(lines: &mut [String], fn_start: usize, fn_end: usize
                 o += 1;
                 continue;
             }
-            if t.ends_with(':') {
-                in_header_bb = false;
+            if let Some(lbl) = t.strip_suffix(':')
+                && !lbl.contains(' ')
+            {
+                if branch_srcs.contains_key(lbl) {
+                    in_header_bb = false;
+                }
                 it_rem = 0;
                 o += 1;
                 continue;
