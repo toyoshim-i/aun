@@ -1050,7 +1050,9 @@ impl<'a> Codegen<'a> {
                 field_by_base.entry(base).or_default().push(dst);
             }
         }
-        for (base, followers) in field_by_base {
+        let mut sorted_fields: Vec<(ValueId, Vec<ValueId>)> = field_by_base.into_iter().collect();
+        sorted_fields.sort_unstable_by_key(|&(base, _)| base);
+        for (base, followers) in sorted_fields {
             clusters.push((base, followers));
         }
 
@@ -1372,7 +1374,9 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        for (dst, (base, off, base_pidx)) in cands {
+        let mut sorted_cands: Vec<(ValueId, (ValueId, u32, usize))> = cands.into_iter().collect();
+        sorted_cands.sort_unstable_by_key(|&(dst, _)| dst);
+        for (dst, (base, off, base_pidx)) in sorted_cands {
             if bad.contains(&dst) {
                 continue;
             }

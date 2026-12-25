@@ -638,7 +638,9 @@ fn hoist_loop_const_index_bias(asm: &str) -> String {
                         });
                 }
 
-                for (base, pairs) in by_base {
+                let mut sorted_bases: Vec<(String, Vec<MatchPair>)> = by_base.into_iter().collect();
+                sorted_bases.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                for (base, pairs) in sorted_bases {
                     if pairs.is_empty() {
                         continue;
                     }

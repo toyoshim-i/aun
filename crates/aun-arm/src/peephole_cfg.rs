@@ -3,7 +3,7 @@
 //! **IR-First Policy (see `CONTRIBUTING.md`)**: Do not add new multi-BB CFG/loop rewrites on
 //! assembly text here; hoist target-independent CFG/loop optimizations into `aun-ir` instead.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn reg_bit(r: &str) -> Option<u8> {
     match r {
@@ -1047,7 +1047,7 @@ fn demote_short_loop_cs_temps_cfg(lines: &mut [String], fn_start: usize, fn_end:
         return;
     }
     let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
-    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut label_off: BTreeMap<String, usize> = BTreeMap::new();
     let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
     for off in 0..len {
         let t = lines[fn_start + off].trim();
@@ -1171,7 +1171,7 @@ fn rotate_r9_bound_loops_cfg(lines: &mut [String], fn_start: usize, fn_end: usiz
         return;
     }
     let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
-    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut label_off: BTreeMap<String, usize> = BTreeMap::new();
     let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
     for off in 0..len {
         let t = lines[fn_start + off].trim();
@@ -1395,7 +1395,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
     }
 
     let (live_before, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
-    let mut label_off: HashMap<String, usize> = HashMap::new();
+    let mut label_off: BTreeMap<String, usize> = BTreeMap::new();
     let mut branch_srcs: HashMap<String, Vec<usize>> = HashMap::new();
     for off in 0..len {
         let t = lines[fn_start + off].trim();

@@ -662,3 +662,64 @@ fn issue938_dead_frame_store_elim_follows_tbb_targets() {
         "#938: frame slots loaded via tbb arm without matching store: {missing:?}\n{body}"
     );
 }
+
+#[test]
+fn issue941_arm_codegen_is_deterministic_across_repeated_runs() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20000000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+        struct Apu {
+            regs: [u8; 256],
+            ctrl: u8,
+            status: u8,
+            cnt: u32,
+        }
+        static mut APU: Apu = Apu { regs: [0u8; 256], ctrl: 0u8, status: 0u8, cnt: 0u32 };
+
+        #[inline(never)]
+        fn apu_write(a: &mut Apu, addr: u32, val: u8) {
+            let idx: u32 = addr & 3u32;
+            let cur: u8 = a.regs[165u32];
+            if idx == 0u32 {
+                a.regs[165u32] = val ^ cur;
+                a.ctrl = val;
+            } else if idx == 1u32 {
+                a.regs[166u32] = val +% cur;
+                a.status = val;
+            } else if idx == 2u32 {
+                a.regs[167u32] = val & cur;
+                a.cnt = a.cnt +% (val as u32);
+            } else {
+                a.regs[168u32] = val | cur;
+                a.cnt = a.cnt ^ (addr +% (val as u32));
+            }
+        }
+
+        pub fn main() {
+            for i in 0u32..16u32 {
+                apu_write(&mut APU, i, (i & 255u32) as u8);
+            }
+        }
+    "#;
+    let mut baseline: Option<(String, Vec<u8>)> = None;
+    for run in 0..8 {
+        let prog = aun_front::compile_str(0, src).expect("front #941");
+        let out = compile_arm(&prog, CompileOptions::release()).expect("arm #941");
+        if let Some((ref exp_asm, ref exp_bin)) = baseline {
+            assert_eq!(
+                &out.asm_listing, exp_asm,
+                "#941: asm_listing differed on run {run}"
+            );
+            assert_eq!(
+                &out.resident_bin, exp_bin,
+                "#941: resident_bin differed on run {run}"
+            );
+        } else {
+            baseline = Some((out.asm_listing, out.resident_bin));
+        }
+    }
+}

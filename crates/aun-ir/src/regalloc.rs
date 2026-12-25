@@ -1339,6 +1339,10 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         }
     }
     // 7. Priority-ordered greedy graph coloring with Phi coalescing hints.
+    for hints in &mut coalesce_hints {
+        hints.sort_unstable();
+        hints.dedup();
+    }
     let mut order: Vec<usize> = (0..n_objs).collect();
     order.sort_by(|&a, &b| obj_weight[b].cmp(&obj_weight[a]).then_with(|| a.cmp(&b)));
 

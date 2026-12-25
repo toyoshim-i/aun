@@ -1033,14 +1033,20 @@ impl<'a> Codegen<'a> {
         let mut slot_to_id: HashMap<SlotId, usize> = HashMap::new();
         let mut val_to_id: HashMap<ValueId, usize> = HashMap::new();
         let mut id_to_pool: Vec<usize> = Vec::new();
-        for (&sid, &reg) in &self.fn_slot_regs {
+        let mut sorted_slots: Vec<(SlotId, &'static str)> =
+            self.fn_slot_regs.iter().map(|(&s, &r)| (s, r)).collect();
+        sorted_slots.sort_unstable_by_key(|&(s, _)| s);
+        for (sid, reg) in sorted_slots {
             if let Some(p) = reg_to_pool(reg) {
                 let id = id_to_pool.len();
                 slot_to_id.insert(sid, id);
                 id_to_pool.push(p);
             }
         }
-        for (&vid, &reg) in &self.fn_val_regs {
+        let mut sorted_vals: Vec<(ValueId, &'static str)> =
+            self.fn_val_regs.iter().map(|(&v, &r)| (v, r)).collect();
+        sorted_vals.sort_unstable_by_key(|&(v, _)| v);
+        for (vid, reg) in sorted_vals {
             if let Some(p) = reg_to_pool(reg) {
                 let id = id_to_pool.len();
                 val_to_id.insert(vid, id);
