@@ -1276,7 +1276,8 @@ fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) 
         return;
     }
     crate::ssa::mem2reg(func);
-    let mut conjunctive_unswitched = std::collections::HashSet::new();
+    let mut unswitch_done = std::collections::HashSet::new();
+    let mut split_once = std::collections::HashSet::new();
     for _ in 0..6 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
@@ -1301,7 +1302,8 @@ fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) 
             changed |= crate::loop_opt::unswitch_with_policy(
                 func,
                 cfg.avoid_stack_call_duplication,
-                &mut conjunctive_unswitched,
+                &mut unswitch_done,
+                &mut split_once,
             );
         }
         if !changed {

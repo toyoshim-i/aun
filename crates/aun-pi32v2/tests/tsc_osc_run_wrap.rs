@@ -223,12 +223,36 @@ fn reference(
 
 #[test]
 fn issue540_tsc_osc_run_wrap_frame_above_255() {
-    for model in [StateModel::Context] {
-        let prog = aun_front::compile_str(0, SRC).expect("frontend");
+    let automatic = SRC.replace("#[inline(always)]\nfn loop_tap", "fn loop_tap");
+    assert_ne!(automatic, SRC);
+    for (mode, src) in [("always", SRC), ("auto", automatic.as_str())] {
+        let prog = aun_front::compile_str(0, src).expect("frontend");
         let mut opts = CompileOptions::release();
-        opts.state_model = model;
+        opts.state_model = StateModel::Context;
         opts.module_name = "test_mod".to_string();
         let out = compile_pi32v2(&prog, opts).expect("codegen");
+        // #928: the five-argument inlined taps must not block
+        // specialization for the four (is_pp, is_16) combinations.
+        // Several latches can branch to the same loop header.
+        let body = out
+            .asm_listing
+            .split_once("_osc_run_wrap:\n")
+            .unwrap()
+            .1
+            .split("\n\t.size")
+            .next()
+            .unwrap();
+        let headers: std::collections::HashSet<_> = body
+            .lines()
+            .filter_map(|line| {
+                line.split_once(" < 32) goto ")
+                    .map(|(_, label)| label.trim())
+            })
+            .collect();
+        assert!(
+            headers.len() == 4,
+            "expected specialized sample loops: {headers:?}"
+        );
         let mut vm = Pi32v2Vm::load(&out.asm_listing);
         let ctx = vm.alloc_host_buf(&vec![0u8; out.state_size_bytes as usize]);
         vm.call("aun_state_init", &[ctx]);
@@ -298,7 +322,7 @@ fn issue540_tsc_osc_run_wrap_frame_above_255() {
         }
         assert_eq!(
             fails, 0,
-            "{model:?}: failures by (is_pp, is_16, stop_clear, l): {cat:?}"
+            "{mode}: failures by (is_pp, is_16, stop_clear, l): {cat:?}"
         );
     }
 }

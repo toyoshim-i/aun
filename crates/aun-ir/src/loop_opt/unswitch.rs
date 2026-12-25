@@ -283,7 +283,26 @@ fn find_candidate(
         .collect();
     loops.sort_by_key(|(h, _)| *h);
 
-    'loops: for (header, body) in loops {
+    'loops: for (header, mut body) in loops {
+        if conjunctive_done.contains(&header) {
+            continue;
+        }
+        // Clone dedicated empty exit edges with the loop. Otherwise a Phi
+        // reached through a split edge looks like a direct escaping use.
+        let exits: BTreeSet<_> = body
+            .iter()
+            .flat_map(|&b| cfg.succs(b).iter().copied())
+            .filter(|b| !body.contains(b))
+            .collect();
+        for &edge in &exits {
+            let bb = &func.blocks[idx[&edge]];
+            if bb.insts.is_empty()
+                && matches!(bb.term, Terminator::Goto(join) if join != edge && exits.contains(&join))
+                && cfg.preds(edge).iter().all(|p| body.contains(p))
+            {
+                body.insert(edge);
+            }
+        }
         let mut n_insts = 0usize;
         for &b in &body {
             let bb = &func.blocks[*idx.get(&b)?];
@@ -484,16 +503,13 @@ fn find_candidate(
             continue;
         }
 
-        // Two unhinted invariant flags tested repeatedly in a hot loop (e.g. `is_pp` + `is_16`
-        // across 4 inlined taps in `osc_run_wrap`, #537): split 2-way on the highest-impact flag
-        // so subsequent iterations specialize all 4 combinations instead of leaving 3 slow.
-        if unique_conds.len() == 2
-            && likely.is_empty()
-            && n_insts <= MAX_CONJUNCTIVE_LOOP_INSTS
-            && uses_by_cond.values().any(|&c| c >= 2)
-        {
+        // Spend at most two levels of splitting on unhinted flags. Repeated
+        // tests take priority over one-off conditions such as early exits.
+        let repeated = uses_by_cond.values().filter(|&&n| n >= 2).count();
+        if (1..=2).contains(&repeated) && likely.is_empty() {
             let best_cond = *unique_conds
                 .iter()
+                .filter(|&&c| uses_by_cond[&c] >= 2)
                 .max_by_key(|&&c| {
                     (
                         branches_by_cond.get(&c).copied().unwrap_or(0),
@@ -522,7 +538,7 @@ fn find_candidate(
         // with a conjunctive guard over all loop-invariant branches to avoid 2^k code growth (#520).
         let unique_branch_conds: HashSet<ValueId> =
             inv_branches.iter().map(|&(_, c, _, _)| c).collect();
-        if unique_branch_conds.len() < 2 || conjunctive_done.contains(&header) {
+        if unique_branch_conds.len() < 2 {
             continue;
         }
         let mut pref_by_cond: HashMap<ValueId, bool> = HashMap::new();
@@ -566,13 +582,14 @@ pub fn unswitch_hot_invariant_loop_branches_tracking(
     func: &mut IrFunction,
     conjunctive_done: &mut HashSet<BlockId>,
 ) -> bool {
-    unswitch_with_policy(func, false, conjunctive_done)
+    unswitch_with_policy(func, false, conjunctive_done, &mut HashSet::new())
 }
 
 pub(crate) fn unswitch_with_policy(
     func: &mut IrFunction,
     compact: bool,
     conjunctive_done: &mut HashSet<BlockId>,
+    split_once: &mut HashSet<BlockId>,
 ) -> bool {
     if func.blocks.is_empty() {
         return false;
@@ -607,6 +624,16 @@ pub(crate) fn unswitch_with_policy(
             (b, nb)
         })
         .collect();
+    // Carry the split depth to both descendants, independently of the
+    // number of optimization iterations and the order of loop discovery.
+    if !cand.conjunctive {
+        let clone = bmap[&cand.header];
+        if split_once.insert(cand.header) {
+            split_once.insert(clone);
+        } else {
+            conjunctive_done.extend([cand.header, clone]);
+        }
+    }
     let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
     for &b in &cand.body {
         for inst in &func.blocks[idx[&b]].insts {
