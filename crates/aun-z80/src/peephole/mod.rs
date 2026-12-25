@@ -703,6 +703,10 @@ fn optimize_chunk_intra(
         } else {
             coalesce_duplicate_private_spills(&next1c, fn_private_ranges, fn_sb_ranges)
         };
+        let mut next1d_vec = next1d.into_vec();
+        let changed1f = size_peep_ext2::forward_spilled_reg_reloads(&mut next1d_vec);
+        let next1d = LineBuffer::from(next1d_vec);
+        let changed1d = changed1d || changed1f;
         let (next2, changed2) = if fn_private_ranges.is_empty() && fn_sb_ranges.is_empty() {
             (next1d, false)
         } else {

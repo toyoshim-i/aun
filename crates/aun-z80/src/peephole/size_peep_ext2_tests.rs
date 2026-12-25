@@ -482,3 +482,50 @@ ret
     let (_, changed) = coalesce_pop_push_pairs(&buf);
     assert!(!changed, "must not drop push/pop across a label");
 }
+
+#[test]
+fn issue934_forward_spilled_reg_reloads_and_drop_self_copy() {
+    use super::{LirLine, forward_spilled_reg_reloads};
+
+    // Example 2 from #934: `ld a, b; ld (__aun_ram + 43), a; ...; ld a, (__aun_ram + 43); ld b, a`
+    // -> `ld a, b` (dropping both the RAM reload and the self-copy `ld b, a`).
+    let asm = "\
+foo:
+ld a, b
+ld (__aun_ram + 43), a
+ld a, h
+add a, 0xC0
+ld h, a
+ld (__aun_ram + 39), hl
+ld a, (__aun_ram + 43)
+ld b, a
+ret
+";
+    let mut lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+    assert!(forward_spilled_reg_reloads(&mut lines));
+    let text = LirLine::into_legacy_lines(lines).join("\n");
+    assert!(
+        !text.contains("ld a, (__aun_ram + 43)") && !text.contains("ld b, a"),
+        "#934: reload and self-copy should fold to `ld a, b`:\n{text}"
+    );
+    assert!(
+        text.contains("ld (__aun_ram + 39), hl\n    ld a, b\nret"),
+        "#934: expected `ld a, b` in place of reload+copy:\n{text}"
+    );
+
+    // Negative: if both A and B are modified in between (`inc b; xor a`), must NOT forward.
+    let neg = "\
+foo:
+ld a, b
+ld (__aun_ram + 43), a
+inc b
+xor a
+ld a, (__aun_ram + 43)
+ret
+";
+    let mut lines = LirLine::parse_legacy_lines(&neg.lines().map(String::from).collect::<Vec<_>>());
+    assert!(
+        !forward_spilled_reg_reloads(&mut lines),
+        "must not forward from clobbered register B"
+    );
+}

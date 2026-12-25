@@ -1963,6 +1963,203 @@ fn fold_two_sided_u8_clamp_in_a(lines: &mut Vec<LirLine>) -> bool {
     changed
 }
 
+/// Intra-BB spill-to-register forwarding for `__aun_ram` byte slots (#934).
+///
+/// Tracks which 8-bit registers (`A, B, C, D, E, H, L`) still hold the exact byte
+/// stored to `(__aun_ram + k)` (e.g. `ld a, e; ld (__aun_ram + 39), a; ...; ld a, (__aun_ram + 39)`),
+/// rewriting the reload to `ld a, e` (4T/1B vs 13T/3B) — and dropping an immediately following
+/// self-copy `ld e, a` — so subsequent `eliminate_dead_scratch_stores` can also remove the spill
+/// when no reloads remain.
+pub(super) fn forward_spilled_reg_reloads(lines: &mut Vec<LirLine>) -> bool {
+    use crate::lir::{ControlFlow, LirRegion, MemoryKind, Reg16, RegSet, SymExpr};
+
+    let aun_ram_off = |addr: &SymExpr| -> Option<i16> {
+        match addr {
+            SymExpr::Sym(s) if s == "__aun_ram" => Some(0),
+            SymExpr::SymOffset(s, off) if s == "__aun_ram" => Some(*off),
+            _ => None,
+        }
+    };
+    let swap_de_hl_set = |s: RegSet| -> RegSet {
+        let mut out = s.without(RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL));
+        if s.contains(RegSet::r8(Reg8::D)) {
+            out |= RegSet::r8(Reg8::H);
+        }
+        if s.contains(RegSet::r8(Reg8::E)) {
+            out |= RegSet::r8(Reg8::L);
+        }
+        if s.contains(RegSet::r8(Reg8::H)) {
+            out |= RegSet::r8(Reg8::D);
+        }
+        if s.contains(RegSet::r8(Reg8::L)) {
+            out |= RegSet::r8(Reg8::E);
+        }
+        out
+    };
+
+    let mut mem_to_r8: std::collections::HashMap<i16, RegSet> = std::collections::HashMap::new();
+    let mut a_eq_reg: Option<Reg8> = None;
+    let mut in_guard = false;
+    let mut deleted = vec![false; lines.len()];
+    let mut changed = false;
+
+    for idx in 0..lines.len() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::VolatileBegin) || region == Some(LirRegion::AsmBegin) {
+            in_guard = true;
+            mem_to_r8.clear();
+            a_eq_reg = None;
+            continue;
+        }
+        if region == Some(LirRegion::VolatileEnd) || region == Some(LirRegion::AsmEnd) {
+            in_guard = false;
+            mem_to_r8.clear();
+            a_eq_reg = None;
+            continue;
+        }
+        if in_guard {
+            continue;
+        }
+        let inst = match &lines[idx].item {
+            LirItem::Blank | LirItem::Comment(_) => continue,
+            LirItem::Inst(inst) => inst.clone(),
+            _ => {
+                mem_to_r8.clear();
+                a_eq_reg = None;
+                continue;
+            }
+        };
+
+        match &inst {
+            LirInst::StMem8 { addr, src: Reg8::A } if aun_ram_off(addr).is_some() => {
+                let off = aun_ram_off(addr).unwrap();
+                let mut regs = RegSet::r8(Reg8::A);
+                if let Some(r) = a_eq_reg {
+                    regs |= RegSet::r8(r);
+                }
+                mem_to_r8.insert(off, regs);
+            }
+            LirInst::LdMem8 { dst: Reg8::A, addr } if aun_ram_off(addr).is_some() => {
+                let off = aun_ram_off(addr).unwrap();
+                if let Some(&regs) = mem_to_r8.get(&off) {
+                    if regs.contains(RegSet::r8(Reg8::A)) {
+                        deleted[idx] = true;
+                        changed = true;
+                        continue;
+                    }
+                    if let Some(src_r) = [Reg8::B, Reg8::C, Reg8::D, Reg8::E, Reg8::H, Reg8::L]
+                        .into_iter()
+                        .find(|&r| regs.contains(RegSet::r8(r)))
+                    {
+                        lines[idx] = LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(src_r),
+                        });
+                        for (&k, v) in mem_to_r8.iter_mut() {
+                            if k == off {
+                                *v |= RegSet::r8(Reg8::A);
+                            } else {
+                                *v = v.without(RegSet::r8(Reg8::A));
+                            }
+                        }
+                        a_eq_reg = Some(src_r);
+                        changed = true;
+                        continue;
+                    }
+                }
+                for v in mem_to_r8.values_mut() {
+                    *v = v.without(RegSet::r8(Reg8::A));
+                }
+                mem_to_r8.insert(off, RegSet::r8(Reg8::A));
+                a_eq_reg = None;
+            }
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(src_r),
+            } => {
+                if *dst != Reg8::A && *src_r == Reg8::A && a_eq_reg == Some(*dst) {
+                    // `ld a, r; ld r, a` -> drop redundant `ld r, a` (#934).
+                    deleted[idx] = true;
+                    changed = true;
+                    continue;
+                }
+                if *dst != *src_r {
+                    let dst_bit = RegSet::r8(*dst);
+                    let src_bit = RegSet::r8(*src_r);
+                    for v in mem_to_r8.values_mut() {
+                        if v.contains(src_bit) {
+                            *v |= dst_bit;
+                        } else {
+                            *v = v.without(dst_bit);
+                        }
+                    }
+                    if *dst == Reg8::A {
+                        a_eq_reg = Some(*src_r);
+                    } else if a_eq_reg == Some(*dst) {
+                        a_eq_reg = None;
+                    }
+                }
+            }
+            LirInst::ExDeHl => {
+                for v in mem_to_r8.values_mut() {
+                    *v = swap_de_hl_set(*v);
+                }
+                a_eq_reg = a_eq_reg.map(|r| match r {
+                    Reg8::D => Reg8::H,
+                    Reg8::E => Reg8::L,
+                    Reg8::H => Reg8::D,
+                    Reg8::L => Reg8::E,
+                    other => other,
+                });
+            }
+            LirInst::St16Mem { addr, src } if aun_ram_off(addr).is_some() => {
+                let off = aun_ram_off(addr).unwrap();
+                mem_to_r8.remove(&off);
+                mem_to_r8.remove(&(off + 1));
+                let pair = match src {
+                    Reg16::BC => Some((Reg8::C, Reg8::B)),
+                    Reg16::DE => Some((Reg8::E, Reg8::D)),
+                    Reg16::HL => Some((Reg8::L, Reg8::H)),
+                    _ => None,
+                };
+                if let Some((lo_r, hi_r)) = pair {
+                    mem_to_r8.insert(off, RegSet::r8(lo_r));
+                    mem_to_r8.insert(off + 1, RegSet::r8(hi_r));
+                }
+            }
+            _ => {
+                let eff = inst.effects();
+                if eff.flow != ControlFlow::Next
+                    || eff.unknown
+                    || matches!(inst, LirInst::Exx)
+                    || eff
+                        .memory
+                        .iter()
+                        .flatten()
+                        .any(|m| !matches!(m.kind, MemoryKind::Read))
+                {
+                    mem_to_r8.clear();
+                    a_eq_reg = None;
+                } else if eff.writes.bits() != 0 {
+                    for v in mem_to_r8.values_mut() {
+                        *v = v.without(eff.writes);
+                    }
+                    if eff.writes.contains(RegSet::r8(Reg8::A))
+                        || a_eq_reg.is_some_and(|r| eff.writes.contains(RegSet::r8(r)))
+                    {
+                        a_eq_reg = None;
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        retain_non_deleted(lines, &deleted);
+    }
+    changed
+}
+
 #[cfg(test)]
 #[path = "size_peep_ext2_tests.rs"]
 mod tests;
