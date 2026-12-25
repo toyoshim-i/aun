@@ -374,3 +374,100 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #932: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue935_u16_small_const_cmp_preserves_hl_without_sbc_spill() {
+    let src = r#"
+struct Ball {
+    pad: [u8; 10],
+    y_px: u16,
+    hit: u8,
+}
+
+static mut BALL: Ball = Ball {
+    pad: [0u8; 10],
+    y_px: 0u16,
+    hit: 0u8,
+};
+
+#[inline(never)]
+pub fn collide_walls(b: &mut Ball) {
+    let by: u16 = b.y_px;
+    if by < 98u16 {
+        return;
+    }
+    if (by -% 264u16) <= 87u16 {
+        b.hit = 1u8;
+        return;
+    }
+    if by >= 240u16 && (by -% 240u16) < 176u16 {
+        b.hit = 2u8;
+    }
+}
+
+pub fn main() -> u8 {
+    BALL.y_px = 50u16;
+    BALL.hit = 0u8;
+    collide_walls(&mut BALL);
+    let h0 = BALL.hit;
+
+    BALL.y_px = 300u16;
+    BALL.hit = 0u8;
+    collide_walls(&mut BALL);
+    let h1 = BALL.hit;
+
+    BALL.y_px = 400u16;
+    BALL.hit = 0u8;
+    collide_walls(&mut BALL);
+    let h2 = BALL.hit;
+
+    BALL.y_px = 200u16;
+    BALL.hit = 0u8;
+    collide_walls(&mut BALL);
+    let h3 = BALL.hit;
+
+    if h0 == 0u8 && h1 == 1u8 && h2 == 2u8 && h3 == 0u8 {
+        1u8
+    } else {
+        0u8
+    }
+}
+"#;
+    for goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).expect("front #935");
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #935");
+        let fn_asm = out
+            .asm_listing
+            .split("\ncollide_walls:\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        if goal == aun_ir::OptGoal::Speed {
+            assert!(
+                !fn_asm.contains("sbc hl, de"),
+                "issue #935 (Speed): u16 < K (K < 256) should use non-destructive H==0 && L<K instead of sbc hl, de:\n{fn_asm}"
+            );
+        }
+        assert!(
+            !fn_asm.contains("__aun_ram"),
+            "issue #935 ({goal:?}): by should stay live across compares without spilling to __aun_ram:\n{fn_asm}"
+        );
+        assert!(
+            fn_asm.contains("cp 0x62") && fn_asm.contains("cp 0x58") && fn_asm.contains("cp 0xF0"),
+            "issue #935 ({goal:?}): expected cp 0x62 (<98), cp 0x58 (<=87), and cp 0xF0 (>=240):\n{fn_asm}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+        assert_eq!(
+            cpu.a, 1,
+            "issue #935 ({goal:?}): Z80 VM execution must return 1"
+        );
+    }
+}

@@ -1800,151 +1800,156 @@ impl<'a> EmitCtx<'a> {
             }
             if let Some(c_raw) = const_opt {
                 match (norm_op, c_raw, signed) {
-                    // #96 Phase 2 (`OptGoal::Speed` only): split 16-bit small-constant unsigned
-                    // comparisons (e.g., `wait > 1`) into a high-byte `or a; jp nz` fast path
+                    // #96 Phase 2 + #935: split 16-bit small-constant unsigned comparisons
+                    // (`1 <= K <= 255`) into a non-destructive high-byte `or a; jp nz` fast path
                     // before checking the low byte with `cp thresh`.
-                    // #895: Skip when `var_v` is not already in `BC`/`DE` and the same value (or
-                    // same `(ix + disp)` field) is used in a successor block — splitting into
-                    // byte tests prevents `HL`/`DE` reuse across the branch and forces a 38 T
-                    // `(ix + d)` reload (plus spilling live `A`).
+                    // - In `OptGoal::Speed`: always profitable (20T fast path / 31T slow path).
+                    // - In `OptGoal::Size`: profitable when `var_v` is reused in a successor
+                    //   (preserving `HL` avoids a 6B/32T spill+reload around `sbc hl, de`), or
+                    //   for `Le`/`Gt` (7B vs 7B for `ex de, hl; ld hl, K; or a; sbc hl, de`).
+                    // #895: When `var_v` is reused in a successor and comes from `(ix + disp)`,
+                    // load it into `HL` once instead of byte-loading `(ix + d+1)/(ix + d)` so
+                    // `HL` stays live across the branch.
                     (IrBinOp::Gt, 1..=254, false)
                     | (IrBinOp::Ge, 2..=255, false)
                     | (IrBinOp::Le, 1..=254, false)
-                    | (IrBinOp::Lt, 2..=255, false)
-                        if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed
-                            && {
-                                let in_pair = matches!(
-                                    self.val_in_reg.get(&var_v),
-                                    Some(RegLoc::BC | RegLoc::DE)
-                                );
-                                if in_pair {
-                                    true
-                                } else {
-                                    let ix_disp = self.ix_val_loads.get(&var_v).map(|&(d, _)| d);
-                                    let var_load_addr = self
-                                        .func
-                                        .blocks
-                                        .iter()
-                                        .flat_map(|b| b.insts.iter())
-                                        .find_map(|i| match *i {
-                                            IrInst::LoadPtr { dst, addr, .. } if dst == var_v => {
-                                                Some(addr)
-                                            }
-                                            _ => None,
-                                        });
-                                    let reused_in_succ = [then_bb, else_bb].into_iter().any(|bid| {
-                                        self.func.blocks.iter().find(|b| b.id == bid).is_some_and(
-                                            |bb| {
-                                                bb.insts.iter().any(|inst| {
-                                                    let mut uses_var = false;
-                                                    inst.for_each_use(|u| {
-                                                        if u == var_v {
-                                                            uses_var = true;
-                                                        }
-                                                    });
-                                                    if uses_var {
-                                                        return true;
-                                                    }
-                                                    if let IrInst::LoadPtr { addr, .. } = *inst {
-                                                        if var_load_addr == Some(addr) {
-                                                            return true;
-                                                        }
-                                                        if let Some(d) = ix_disp
-                                                            && d >= 0
-                                                            && bb.insts.iter().any(|fi| {
-                                                                matches!(
-                                                                    *fi,
-                                                                    IrInst::FieldAddr {
-                                                                        dst,
-                                                                        byte_offset,
-                                                                        ..
-                                                                    } if dst == addr && byte_offset == d as u16
-                                                                )
-                                                            })
-                                                        {
-                                                            return true;
-                                                        }
-                                                    }
-                                                    false
-                                                })
-                                            },
-                                        )
-                                    });
-                                    !reused_in_succ
-                                }
-                            } =>
-                    {
-                        let (thresh, hi_nz_is_true, lo_cc) = match norm_op {
-                            IrBinOp::Gt => ((c_raw + 1) as u8, true, "nc"),
-                            IrBinOp::Ge => (c_raw as u8, true, "nc"),
-                            IrBinOp::Le => ((c_raw + 1) as u8, false, "c"),
-                            IrBinOp::Lt => (c_raw as u8, false, "c"),
-                            _ => unreachable!(),
-                        };
-                        let hi_nz_target = if hi_nz_is_true { then_bb } else { else_bb };
-                        if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
-                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                            emit_inst!(
-                                self.asm,
-                                Jp,
-                                b::symbol("nz".to_string()),
-                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
-                            )
-                            .unwrap();
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
-                        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
-                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                            emit_inst!(
-                                self.asm,
-                                Jp,
-                                b::symbol("nz".to_string()),
-                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
-                            )
-                            .unwrap();
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
-                        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
-                            && let Some(hi_d) = disp.checked_add(1)
-                        {
-                            emit_inst!(
-                                self.asm,
-                                Ld,
-                                b::r8(Reg8::A),
-                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
-                            )
-                            .unwrap();
-                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                            emit_inst!(
-                                self.asm,
-                                Jp,
-                                b::symbol("nz".to_string()),
-                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
-                            )
-                            .unwrap();
-                            emit_inst!(
-                                self.asm,
-                                Ld,
-                                b::r8(Reg8::A),
-                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-                            )
-                            .unwrap();
+                    | (IrBinOp::Lt, 2..=255, false) => {
+                        let in_pair =
+                            matches!(self.val_in_reg.get(&var_v), Some(RegLoc::BC | RegLoc::DE));
+                        let reused_in_succ = if in_pair {
+                            false
                         } else {
-                            self.emit_load_hl_from(var_v);
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
-                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                            emit_inst!(
-                                self.asm,
-                                Jp,
-                                b::symbol("nz".to_string()),
-                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
-                            )
-                            .unwrap();
-                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            let ix_disp = self.ix_val_loads.get(&var_v).map(|&(d, _)| d);
+                            let var_load_addr = self
+                                .func
+                                .blocks
+                                .iter()
+                                .flat_map(|b| b.insts.iter())
+                                .find_map(|i| match *i {
+                                    IrInst::LoadPtr { dst, addr, .. } if dst == var_v => Some(addr),
+                                    _ => None,
+                                });
+                            [then_bb, else_bb].into_iter().any(|bid| {
+                                self.func
+                                    .blocks
+                                    .iter()
+                                    .find(|b| b.id == bid)
+                                    .is_some_and(|bb| {
+                                        bb.insts.iter().any(|inst| {
+                                            let mut uses_var = false;
+                                            inst.for_each_use(|u| {
+                                                if u == var_v {
+                                                    uses_var = true;
+                                                }
+                                            });
+                                            if uses_var {
+                                                return true;
+                                            }
+                                            if let IrInst::LoadPtr { addr, .. } = *inst {
+                                                if var_load_addr == Some(addr) {
+                                                    return true;
+                                                }
+                                                if let Some(d) = ix_disp
+                                                    && d >= 0
+                                                    && bb.insts.iter().any(|fi| {
+                                                        matches!(
+                                                            *fi,
+                                                            IrInst::FieldAddr {
+                                                                dst,
+                                                                byte_offset,
+                                                                ..
+                                                            } if dst == addr && byte_offset == d as u16
+                                                        )
+                                                    })
+                                                {
+                                                    return true;
+                                                }
+                                            }
+                                            false
+                                        })
+                                    })
+                            })
+                        };
+                        let is_speed =
+                            self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed;
+                        let worth_splitting = is_speed
+                            || in_pair
+                            || reused_in_succ
+                            || matches!(norm_op, IrBinOp::Le | IrBinOp::Gt);
+                        if worth_splitting {
+                            let (thresh, hi_nz_is_true, lo_cc) = match norm_op {
+                                IrBinOp::Gt => ((c_raw + 1) as u8, true, "nc"),
+                                IrBinOp::Ge => (c_raw as u8, true, "nc"),
+                                IrBinOp::Le => ((c_raw + 1) as u8, false, "c"),
+                                IrBinOp::Lt => (c_raw as u8, false, "c"),
+                                _ => unreachable!(),
+                            };
+                            let hi_nz_target = if hi_nz_is_true { then_bb } else { else_bb };
+                            if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Jp,
+                                    b::symbol("nz".to_string()),
+                                    b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Jp,
+                                    b::symbol("nz".to_string()),
+                                    b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                            } else if !reused_in_succ
+                                && let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
+                                && let Some(hi_d) = disp.checked_add(1)
+                            {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::A),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Jp,
+                                    b::symbol("nz".to_string()),
+                                    b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::A),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                            } else {
+                                self.emit_load_hl_from(var_v);
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Jp,
+                                    b::symbol("nz".to_string()),
+                                    b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            }
+                            emit_inst!(self.asm, Cp, b::imm(u16::from(thresh))).unwrap();
+                            emit_branch_cc(lo_cc, self.asm);
+                            return;
                         }
-                        emit_inst!(self.asm, Cp, b::imm(u16::from(thresh))).unwrap();
-                        emit_branch_cc(lo_cc, self.asm);
-                        return;
                     }
                     _ => {}
                 }
