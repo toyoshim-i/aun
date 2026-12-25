@@ -1549,7 +1549,7 @@ pub(crate) fn rotate_countup_loops_arm(asm: &str) -> String {
     s
 }
 
-fn parse_frame_r9_mem(line: &str) -> Option<(&str, &str, &str, u32)> {
+pub(crate) fn parse_frame_r9_mem(line: &str) -> Option<(&str, &str, &str, u32)> {
     let t = line.trim();
     let (mn, rest) = t.split_once(' ')?;
     if !matches!(

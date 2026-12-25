@@ -2020,6 +2020,7 @@ pub(crate) fn run_cfg_ext_opts(lines: &mut [String], fn_start: usize, fn_end: us
     cse_movw_movt_after_cfg(lines, fn_start, fn_end);
     hoist_loop_movw_movt_cfg(lines, fn_start, fn_end);
     lower_match_to_tbb_cfg(lines, fn_start, fn_end);
+    crate::peephole_loop::lower_unguarded_dense_match_to_tbb_cfg(lines, fn_start, fn_end);
     hoist_phi_join_mov_cfg(lines, fn_start, fn_end);
 }
 

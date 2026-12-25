@@ -439,6 +439,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
     let opt_chunks = aun_ir::parallel::par_map_into(chunks, |_, mut chunk| {
         let end = chunk.len();
         collapse_it_add_with_carry_cfg(&mut chunk, 0, end);
+        crate::peephole_loop::forward_entry_invariant_reg_frame_spills(&mut chunk, 0, end);
         retarget_clobbering_spill_def_cfg(&mut chunk, 0, end);
         demote_short_loop_cs_temps_cfg(&mut chunk, 0, end);
         crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut chunk, 0, end);

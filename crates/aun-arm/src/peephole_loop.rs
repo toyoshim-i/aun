@@ -1697,6 +1697,583 @@ fn promote_bb_r9_spill_to_reload_reg_cfg(
     changed
 }
 
+/// Forward entry-block stores of function-invariant callee-saved registers (`r4..=r11`, excluding
+/// `r9`) — both direct `str rK, [r9, #off]` and constant-offset `add rT, rK, #imm; str rT, [r9, #off]`
+/// — to all reloads `ldr rD, [r9, #off]` across the function (#940).
+/// Directly folds into an immediately following `[rD, ...]` load/store when `rD` dies there;
+/// otherwise replaces with `mov rD, rK` or `add rD, rK, #imm`, allowing dead-frame-store
+/// elimination to drop the entry spills.
+pub(crate) fn forward_entry_invariant_reg_frame_spills(
+    lines: &mut [String],
+    fn_start: usize,
+    fn_end: usize,
+) {
+    use crate::peephole_cfg::{compute_fn_liveness, insn_use_def, reg_mask, split_insn};
+    let len = fn_end - fn_start;
+    if len < 4 {
+        return;
+    }
+    let in_asm = crate::codegen::inline_asm::inline_asm_line_mask(lines);
+    if (fn_start..fn_end).any(|i| in_asm[i]) {
+        return;
+    }
+    let mut r9_escaped = false;
+    let mut r9_store_bytes: HashMap<u32, usize> = HashMap::new();
+    let mut label_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in &lines[fn_start..fn_end] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with('.') {
+            continue;
+        }
+        if !t.ends_with(':') {
+            for tok in t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if tok.contains("__bb") {
+                    label_refs.insert(tok.to_string());
+                }
+            }
+        }
+        if let Some((mn, _, _, off)) = crate::peephole_dsp::parse_frame_r9_mem(t) {
+            if matches!(mn, "str" | "strh" | "strb") {
+                let w = match mn {
+                    "strb" => 1u32,
+                    "strh" => 2,
+                    _ => 4,
+                };
+                for b in off..off + w {
+                    *r9_store_bytes.entry(b).or_default() += 1;
+                }
+            }
+        } else if t.contains("r9") && !t.starts_with("movw r9,") && !t.starts_with("movt r9,") {
+            r9_escaped = true;
+        }
+    }
+    if r9_escaped {
+        return;
+    }
+
+    // Count non-push/pop definitions of each callee-saved register `r4..=r11` (excluding `r9`).
+    let cs_regs: [&str; 7] = ["r4", "r5", "r6", "r7", "r8", "r10", "r11"];
+    let mut cs_def_count = [0usize; 7];
+    let mut cs_def_off = [usize::MAX; 7];
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        let Some((mn, _)) = split_insn(t) else {
+            continue;
+        };
+        if matches!(mn, "push" | "pop") {
+            continue;
+        }
+        let (_, d) = insn_use_def(t, false);
+        for (ci, &r) in cs_regs.iter().enumerate() {
+            if (d & reg_mask(r)) != 0 {
+                cs_def_count[ci] += 1;
+                if cs_def_off[ci] == usize::MAX {
+                    cs_def_off[ci] = off;
+                }
+            }
+        }
+    }
+    let mut invariant_cs: HashMap<&str, usize> = HashMap::new();
+    for (ci, &r) in cs_regs.iter().enumerate() {
+        if cs_def_count[ci] == 1 {
+            invariant_cs.insert(r, cs_def_off[ci]);
+        }
+    }
+    if invariant_cs.is_empty() {
+        return;
+    }
+
+    // Scan entry BB (stopping at first referenced label, branch, call, or `it` block) for
+    // single-store `[r9, #slot]` holding `rK` or `rK + #imm`.
+    let mut slot_expr: HashMap<u32, (&'static str, u32, usize)> = HashMap::new();
+    let mut temp_add: HashMap<String, (&'static str, u32)> = HashMap::new();
+    for off in 0..len {
+        let t = lines[fn_start + off].trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with('.') {
+            continue;
+        }
+        if let Some(lbl) = t.strip_suffix(':') {
+            if off > 0 && label_refs.contains(lbl) {
+                break;
+            }
+            continue;
+        }
+        let Some((mn, ops)) = split_insn(t) else {
+            break;
+        };
+        if matches!(
+            mn,
+            "bl" | "blx" | "bx" | "b" | "cbz" | "cbnz" | "tbb" | "tbh"
+        ) || mn.starts_with("it")
+            || (mn.starts_with('b') && mn.len() == 3)
+            || (mn == "pop" && ops.contains("pc"))
+        {
+            break;
+        }
+        if let Some((smn, reg, _, r9off)) = crate::peephole_dsp::parse_frame_r9_mem(t)
+            && smn == "str"
+            && (r9off..r9off + 4).all(|b| r9_store_bytes.get(&b).copied() == Some(1))
+        {
+            if let Some(&def_o) = invariant_cs.get(reg)
+                && def_o < off
+                && let Some(&rk) = cs_regs.iter().find(|&&r| r == reg)
+            {
+                slot_expr.insert(r9off, (rk, 0, off));
+            } else if let Some(&(rk, imm)) = temp_add.get(reg) {
+                slot_expr.insert(r9off, (rk, imm, off));
+            }
+            continue;
+        }
+        // Track `add rT, rK, #imm` (`0 < imm <= 4095`).
+        let (_, def_m) = insn_use_def(t, false);
+        temp_add.retain(|r, _| (def_m & reg_mask(r)) == 0);
+        if matches!(mn, "add" | "adds") {
+            let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+            if parts.len() == 3
+                && let Some(&def_o) = invariant_cs.get(parts[1])
+                && def_o < off
+                && let Some(&rk) = cs_regs.iter().find(|&&r| r == parts[1])
+                && parts[0] != rk
+                && let Some(imm_s) = parts[2].strip_prefix('#')
+                && let Ok(imm) = imm_s.parse::<u32>()
+                && imm > 0
+                && imm <= 4095
+            {
+                temp_add.insert(parts[0].to_string(), (rk, imm));
+            }
+        }
+    }
+    if slot_expr.is_empty() {
+        return;
+    }
+
+    let (_, live_after) = compute_fn_liveness(lines, fn_start, fn_end);
+    let is_gp0_12 = |r: &str| {
+        matches!(
+            r,
+            "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r10" | "r11" | "r12"
+        )
+    };
+    let mut it_rem = 0usize;
+    let mut off = 0usize;
+    while off < len {
+        let t = lines[fn_start + off].trim().to_string();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('@') || t.starts_with('.') {
+            off += 1;
+            continue;
+        }
+        if t.ends_with(':') {
+            it_rem = 0;
+            off += 1;
+            continue;
+        }
+        if it_rem > 0 {
+            it_rem -= 1;
+            off += 1;
+            continue;
+        }
+        if let Some((mn, _)) = split_insn(&t)
+            && mn.starts_with("it")
+            && mn.len() <= 5
+            && mn[1..].bytes().all(|b| b == b't' || b == b'e')
+        {
+            it_rem = mn.len() - 1;
+            off += 1;
+            continue;
+        }
+        if let Some((mn, rd, _, r9off)) = crate::peephole_dsp::parse_frame_r9_mem(&t)
+            && mn == "ldr"
+            && is_gp0_12(rd)
+            && let Some(&(rk, imm, store_off)) = slot_expr.get(&r9off)
+            && off > store_off
+        {
+            // Look ahead to the next instruction in the same BB for direct `[rD, ...]` folding.
+            let next_off = ((off + 1)..len).find(|&k| {
+                let kt = lines[fn_start + k].trim();
+                !(kt.is_empty() || kt.starts_with("//"))
+            });
+            let mut folded = false;
+            if let Some(no) = next_off {
+                let nt = lines[fn_start + no].trim().to_string();
+                if let Some((nmn, nops)) = split_insn(&nt)
+                    && matches!(
+                        nmn,
+                        "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb" | "str" | "strh" | "strb"
+                    )
+                    && let Some((nrd, rest)) = nops.split_once(',')
+                    && nrd.trim() != rd
+                    && (live_after[no] & reg_mask(rd)) == 0
+                {
+                    let mem = rest.trim();
+                    if imm == 0 {
+                        let pat = format!("[{rd},");
+                        let pat0 = format!("[{rd}]");
+                        if mem.starts_with(&pat) && !mem.ends_with('!') {
+                            let new_mem = format!("[{rk},{}", &mem[pat.len()..]);
+                            lines[fn_start + no] = format!("    {nmn} {}, {new_mem}", nrd.trim());
+                            lines[fn_start + off].clear();
+                            folded = true;
+                        } else if mem == pat0 {
+                            lines[fn_start + no] = format!("    {nmn} {}, [{rk}]", nrd.trim());
+                            lines[fn_start + off].clear();
+                            folded = true;
+                        }
+                    } else if let Some(inner) =
+                        mem.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    {
+                        if inner.trim() == rd {
+                            lines[fn_start + no] =
+                                format!("    {nmn} {}, [{rk}, #{imm}]", nrd.trim());
+                            lines[fn_start + off].clear();
+                            folded = true;
+                        } else if let Some((base, disp_s)) = inner.split_once(',')
+                            && base.trim() == rd
+                            && let Some(d_str) = disp_s.trim().strip_prefix('#')
+                            && let Ok(disp) = d_str.parse::<u32>()
+                            && imm + disp <= 4095
+                        {
+                            let total = imm + disp;
+                            lines[fn_start + no] =
+                                format!("    {nmn} {}, [{rk}, #{total}]", nrd.trim());
+                            lines[fn_start + off].clear();
+                            folded = true;
+                        }
+                    }
+                }
+            }
+            if !folded {
+                if imm == 0 {
+                    if rd == rk {
+                        lines[fn_start + off].clear();
+                    } else {
+                        lines[fn_start + off] = format!("    mov {rd}, {rk}");
+                    }
+                } else {
+                    lines[fn_start + off] = format!("    add {rd}, {rk}, #{imm}");
+                }
+            }
+        }
+        off += 1;
+    }
+}
+
+/// Lowers unguarded dense `cmp rF, #k; bne next` match chains (>= 5 arms, `max_val <= 32`,
+/// density >= 50%) — including chains inside loops and arms containing `bl` calls — into
+/// `cmp rF, #max_val; bhi default; tbb [pc, rF]` (#939).
+pub(crate) fn lower_unguarded_dense_match_to_tbb_cfg(
+    lines: &mut [String],
+    fn_start: usize,
+    fn_end: usize,
+) {
+    use std::collections::HashSet;
+    let len = fn_end - fn_start;
+    if len < 16 {
+        return;
+    }
+    struct Blk {
+        label: Option<String>,
+        label_line: Option<usize>,
+        inst_lines: Vec<usize>,
+        has_directive: bool,
+    }
+    let mut blocks: Vec<Blk> = Vec::new();
+    let mut cur = Blk {
+        label: None,
+        label_line: None,
+        inst_lines: Vec::new(),
+        has_directive: false,
+    };
+    let mut fn_prefix = String::from("__tbbu");
+    for (idx, raw) in lines.iter().enumerate().take(fn_end).skip(fn_start) {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if let Some(lbl) = t.strip_suffix(':')
+            && !lbl.contains(' ')
+            && !lbl.starts_with('.')
+        {
+            if blocks.is_empty() && cur.label.is_none() && cur.inst_lines.is_empty() {
+                fn_prefix = lbl.to_string();
+            }
+            if cur.label.is_some() || !cur.inst_lines.is_empty() || cur.has_directive {
+                blocks.push(cur);
+            }
+            cur = Blk {
+                label: Some(lbl.to_string()),
+                label_line: Some(idx),
+                inst_lines: Vec::new(),
+                has_directive: false,
+            };
+        } else if t.starts_with('.') {
+            cur.has_directive = true;
+        } else {
+            cur.inst_lines.push(idx);
+        }
+    }
+    if cur.label.is_some() || !cur.inst_lines.is_empty() || cur.has_directive {
+        blocks.push(cur);
+    }
+    if blocks.len() < 10 {
+        return;
+    }
+
+    let mut label_to_bb: HashMap<String, usize> = HashMap::new();
+    for (bi, b) in blocks.iter().enumerate() {
+        if let Some(ref lbl) = b.label {
+            label_to_bb.insert(lbl.clone(), bi);
+        }
+    }
+    let mut branch_refs: HashMap<String, usize> = HashMap::new();
+    for raw in lines.iter().take(fn_end).skip(fn_start) {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") || t.ends_with(':') {
+            continue;
+        }
+        for tok in t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if label_to_bb.contains_key(tok) {
+                *branch_refs.entry(tok.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let is_uncond_term = |line: &str| -> bool {
+        let t = line.trim();
+        t.starts_with("b ")
+            || t.starts_with("bx ")
+            || t.starts_with("tbb ")
+            || (t.starts_with("pop ") && t.contains("pc"))
+    };
+    let has_ft: Vec<bool> = (0..blocks.len())
+        .map(|bi| {
+            bi > 0
+                && blocks[bi - 1]
+                    .inst_lines
+                    .last()
+                    .is_none_or(|&idx| !is_uncond_term(&lines[idx]))
+        })
+        .collect();
+    fn parse_cmp_imm(line: &str) -> Option<(&str, u32)> {
+        let rest = line.trim().strip_prefix("cmp ")?;
+        let (reg, imm) = rest.split_once(',')?;
+        let val = imm.trim().strip_prefix('#')?.parse::<u32>().ok()?;
+        Some((reg.trim(), val))
+    }
+    fn parse_br(line: &str) -> Option<(&str, &str)> {
+        let t = line.trim();
+        let (mn, tgt) = t.split_once(' ')?;
+        Some((mn, tgt.trim()))
+    }
+    let is_tbb_reg = |r: &str| {
+        matches!(
+            r,
+            "r0" | "r1"
+                | "r2"
+                | "r3"
+                | "r4"
+                | "r5"
+                | "r6"
+                | "r7"
+                | "r8"
+                | "r9"
+                | "r10"
+                | "r11"
+                | "r12"
+        )
+    };
+
+    let mut claimed: HashSet<usize> = HashSet::new();
+    for entry_bb in 0..blocks.len() {
+        if claimed.contains(&entry_bb) || blocks[entry_bb].has_directive {
+            continue;
+        }
+        let ei = &blocks[entry_bb].inst_lines;
+        if ei.len() < 2 {
+            continue;
+        }
+        let cmp0_line = ei[ei.len() - 2];
+        let bne0_line = ei[ei.len() - 1];
+        let Some((rf_s, val0)) = parse_cmp_imm(&lines[cmp0_line]) else {
+            continue;
+        };
+        let rf = rf_s.to_string();
+        if !is_tbb_reg(&rf) || val0 > 32 {
+            continue;
+        }
+        let Some(("bne", next0_lbl)) = parse_br(&lines[bne0_line]) else {
+            continue;
+        };
+        let Some(&next0_bb) = label_to_bb.get(next0_lbl) else {
+            continue;
+        };
+        let arm0_bb = entry_bb + 1;
+        if next0_bb <= arm0_bb
+            || blocks[arm0_bb]
+                .label
+                .as_ref()
+                .is_none_or(|l| branch_refs.get(l).copied().unwrap_or(0) != 0)
+            || branch_refs.get(next0_lbl).copied().unwrap_or(0) != 1
+            || has_ft[next0_bb]
+        {
+            continue;
+        }
+
+        let mut arms: Vec<(u32, usize, usize)> = vec![(val0, entry_bb, arm0_bb)];
+        let mut used_vals: HashSet<u32> = HashSet::from([val0]);
+        let mut cur_bb = next0_bb;
+        let mut chain_ok = true;
+        while cur_bb + 1 < blocks.len() {
+            let ci = &blocks[cur_bb].inst_lines;
+            if ci.len() != 2 || blocks[cur_bb].has_directive {
+                break;
+            }
+            let Some((cr, val)) = parse_cmp_imm(&lines[ci[0]]) else {
+                break;
+            };
+            if cr != rf || val > 32 || used_vals.contains(&val) {
+                break;
+            }
+            let Some(("bne", next_lbl)) = parse_br(&lines[ci[1]]) else {
+                break;
+            };
+            let Some(&next_bb) = label_to_bb.get(next_lbl) else {
+                break;
+            };
+            let arm_bb = cur_bb + 1;
+            if next_bb <= arm_bb {
+                chain_ok = false;
+                break;
+            }
+            let Some(ref arm_lbl) = blocks[arm_bb].label else {
+                chain_ok = false;
+                break;
+            };
+            if branch_refs.get(arm_lbl).copied().unwrap_or(0) != 0
+                || branch_refs.get(next_lbl).copied().unwrap_or(0) != 1
+                || has_ft[next_bb]
+            {
+                chain_ok = false;
+                break;
+            }
+            used_vals.insert(val);
+            arms.push((val, cur_bb, arm_bb));
+            cur_bb = next_bb;
+        }
+        if !chain_ok || arms.len() < 5 {
+            continue;
+        }
+        let max_val = arms.iter().map(|&(v, _, _)| v).max().unwrap_or(0);
+        if max_val > 32 || arms.len() * 2 < (max_val as usize + 1) {
+            continue;
+        }
+        let default_bb = cur_bb;
+        if default_bb <= entry_bb || blocks[default_bb].label.is_none() {
+            continue;
+        }
+
+        let mut deleted_bbs: HashSet<usize> = arms[1..].iter().map(|&(_, d, _)| d).collect();
+        let safe_fallthrough = arms.iter().all(|&(_, _, arm_bb)| {
+            let ends_uncond = blocks[arm_bb]
+                .inst_lines
+                .last()
+                .is_some_and(|&idx| is_uncond_term(&lines[idx]));
+            ends_uncond || !deleted_bbs.contains(&(arm_bb + 1))
+        });
+        if !safe_fallthrough {
+            continue;
+        }
+
+        // Deduplicate identical self-contained arm bodies.
+        let mut body_to_lbl: HashMap<Vec<String>, String> = HashMap::new();
+        let mut val_to_lbl: HashMap<u32, String> = HashMap::new();
+        for &(val, _, arm_bb) in &arms {
+            let arm_lbl = blocks[arm_bb].label.as_ref().unwrap().clone();
+            let ends_uncond = blocks[arm_bb]
+                .inst_lines
+                .last()
+                .is_some_and(|&idx| is_uncond_term(&lines[idx]));
+            if ends_uncond && !blocks[arm_bb].has_directive {
+                let sig: Vec<String> = blocks[arm_bb]
+                    .inst_lines
+                    .iter()
+                    .map(|&idx| lines[idx].trim().to_string())
+                    .collect();
+                if let Some(existing_lbl) = body_to_lbl.get(&sig) {
+                    val_to_lbl.insert(val, existing_lbl.clone());
+                    deleted_bbs.insert(arm_bb);
+                    continue;
+                }
+                body_to_lbl.insert(sig, arm_lbl.clone());
+            }
+            val_to_lbl.insert(val, arm_lbl);
+        }
+
+        let default_lbl = blocks[default_bb].label.as_ref().unwrap().clone();
+        let mut table_targets: Vec<String> = Vec::with_capacity((max_val + 1) as usize);
+        for v in 0..=max_val {
+            table_targets.push(
+                val_to_lbl
+                    .get(&v)
+                    .cloned()
+                    .unwrap_or_else(|| default_lbl.clone()),
+            );
+        }
+
+        // Verify all targets are strictly forward of `entry_bb` and fit in 8-bit `tbb` offsets.
+        let mut max_target_bb = entry_bb;
+        let mut forward_ok = true;
+        for lbl in &table_targets {
+            if let Some(&tb) = label_to_bb.get(lbl)
+                && tb > entry_bb
+            {
+                max_target_bb = max_target_bb.max(tb);
+            } else {
+                forward_ok = false;
+                break;
+            }
+        }
+        if !forward_ok {
+            continue;
+        }
+        let table_bytes = (max_val as usize + 1).div_ceil(2) * 2;
+        let mut span_bytes = table_bytes + 4;
+        for (bi, b) in blocks
+            .iter()
+            .enumerate()
+            .take(max_target_bb)
+            .skip(entry_bb + 1)
+        {
+            if deleted_bbs.contains(&bi) {
+                continue;
+            }
+            span_bytes += b.inst_lines.len() * 4;
+        }
+        if span_bytes > 500 {
+            continue;
+        }
+
+        let tbl_lbl = format!("{fn_prefix}__tbbu_{entry_bb}");
+        let mut tbb_block = format!(
+            "    cmp {rf}, #{max_val}\n    bhi {default_lbl}\n    tbb [pc, {rf}]\n{tbl_lbl}:"
+        );
+        for tgt in &table_targets {
+            tbb_block.push_str(&format!("\n    .byte ({tgt} - {tbl_lbl}) / 2"));
+        }
+        tbb_block.push_str("\n    .align 2");
+        lines[cmp0_line] = tbb_block;
+        lines[bne0_line].clear();
+        for bi in &deleted_bbs {
+            if let Some(ll) = blocks[*bi].label_line {
+                lines[ll].clear();
+            }
+            for &il in &blocks[*bi].inst_lines {
+                lines[il].clear();
+            }
+        }
+        claimed.insert(entry_bb);
+        claimed.extend(deleted_bbs);
+    }
+}
+
 #[cfg(test)]
 mod sat_temp_tests {
     use super::fold_in_place_sat_temp_cfg;
@@ -1822,5 +2399,44 @@ __core__render_voice_mix_ramp_87__bb17:
         );
         crate::asm::assemble_arm(&full, 0x1000_0000, 0x2008_1000, None, None)
             .expect("issue #781 rewritten loop must assemble cleanly");
+    }
+
+    #[test]
+    fn issue940_invariant_ptr_param_avoids_frame_spill_and_reload() {
+        let asm = "\
+// fn fds_loop [ret: none] [r9_vals: 1280..1360]
+__fds_loop_0:
+    push {r4, r5, r6, r7, r8, r10, r11, lr}
+    mov r4, r0
+    add r0, r4, #16
+    str r0, [r9, #1308]
+    str r4, [r9, #1320]
+    movs r11, #0
+__fds_loop_0__bb1:
+    ldr r1, [r9, #1320]
+    ldr r3, [r1, r11, lsl #2]
+    ldr r2, [r9, #1308]
+    ldr r5, [r2, #4]
+    adds r3, r3, r5
+    str r3, [r4, #0]
+    adds r11, r11, #1
+    cmp r11, #4
+    blo __fds_loop_0__bb1
+    pop {r4, r5, r6, r7, r8, r10, r11, pc}
+";
+        let opt = crate::peephole_cfg::run_cfg_post_opts(asm);
+        let cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&opt);
+        assert!(
+            cleaned.contains("ldr r3, [r4, r11, lsl #2]"),
+            "#940: expected direct [r4, r11, lsl #2] load:\n{cleaned}"
+        );
+        assert!(
+            cleaned.contains(", [r4, #20]"),
+            "#940: expected direct [r4, #20] load (16 + 4):\n{cleaned}"
+        );
+        assert!(
+            !cleaned.contains("[r9, #1320]") && !cleaned.contains("[r9, #1308]"),
+            "#940: dead entry spills [r9, #1320] and [r9, #1308] should be eliminated:\n{cleaned}"
+        );
     }
 }

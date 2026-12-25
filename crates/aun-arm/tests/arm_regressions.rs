@@ -723,3 +723,73 @@ fn issue941_arm_codegen_is_deterministic_across_repeated_runs() {
         }
     }
 }
+
+#[test]
+fn issue939_dense_match_with_calls_in_loop_lowers_to_tbb() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20000000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+        volatile static mut IN: u32 @ 0x50200004;
+        volatile static mut OUT: u32 @ 0x20040200;
+        static mut ACC: u32 = 0u32;
+
+        #[inline(never)] fn f1(x: u32) -> u32 { ACC = ACC +% x +% 1u32; ACC }
+        #[inline(never)] fn f2(x: u32) -> u32 { ACC = ACC +% x +% 2u32; ACC }
+        #[inline(never)] fn f3(x: u32) -> u32 { ACC = ACC +% x +% 3u32; ACC }
+        #[inline(never)] fn f4(x: u32) -> u32 { ACC = ACC +% x +% 4u32; ACC }
+        #[inline(never)] fn f5(x: u32) -> u32 { ACC = ACC +% x +% 5u32; ACC }
+        #[inline(never)] fn f6(x: u32) -> u32 { ACC = ACC +% x +% 6u32; ACC }
+
+        #[inline(never)]
+        pub fn dispatch_loop(n: u32) -> u32 {
+            let mut sum: u32 = 0u32;
+            let mut i: u32 = 0u32;
+            while i < n {
+                let d: u32 = i;
+                if d == 1u32 { sum = sum +% f1(i); }
+                else if d == 2u32 { sum = sum +% f2(i); }
+                else if d == 3u32 { sum = sum +% f3(i); }
+                else if d == 4u32 { sum = sum +% f4(i); }
+                else if d == 5u32 { sum = sum +% f5(i); }
+                else if d == 6u32 { sum = sum +% f6(i); }
+                else { sum = sum +% 10u32; }
+                i = i +% 1u32;
+            }
+            sum
+        }
+
+        pub fn main() {
+            OUT = dispatch_loop(8u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #939");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #939");
+    let body = out
+        .asm_listing
+        .split("// fn dispatch_loop")
+        .nth(1)
+        .unwrap()
+        .split("// fn ")
+        .next()
+        .unwrap();
+    assert!(
+        body.contains("tbb [pc, "),
+        "#939: dense 6-arm match with calls in loop should lower to tbb:\n{body}"
+    );
+    let mut vm = thumb_vm::ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    assert!(matches!(vm.run(200_000), thumb_vm::StopReason::HaltLoop(_)));
+    // i=0: +10
+    // i=1: ACC=2, sum=12
+    // i=2: ACC=6, sum=18
+    // i=3: ACC=12, sum=30
+    // i=4: ACC=20, sum=50
+    // i=5: ACC=30, sum=80
+    // i=6: ACC=42, sum=122
+    // i=7: +10 -> 132
+    assert_eq!(vm.read32(0x2004_0200), 132, "#939: dispatch_loop(8) == 132");
+}
