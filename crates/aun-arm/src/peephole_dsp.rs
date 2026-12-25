@@ -2023,12 +2023,8 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
             _ => 4,
         }
     }
-    fn is_store_mn(mn: &str) -> bool {
-        matches!(mn, "str" | "strh" | "strb")
-    }
-    fn is_load_mn(mn: &str) -> bool {
-        matches!(mn, "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb")
-    }
+    let is_store_mn = |mn: &str| matches!(mn, "str" | "strh" | "strb");
+    let is_load_mn = |mn: &str| matches!(mn, "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb");
 
     let lines: Vec<&str> = asm.lines().collect();
     let mut out = String::with_capacity(asm.len());
@@ -2061,10 +2057,10 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
             }
         };
 
+        use std::collections::{HashMap, HashSet};
         // Split chunk into basic blocks: each label starts a new block.
         let mut bb_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut lbl_to_bb: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
+        let mut lbl_to_bb: HashMap<&str, usize> = HashMap::new();
         let mut bb_start = 0usize;
         for (idx, &l) in chunk.iter().enumerate() {
             let t = l.trim();
@@ -2089,10 +2085,8 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
 
         // Build CFG successors and per-BB byte-level gen/kill sets.
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
-        let mut use_set: Vec<std::collections::HashSet<u32>> =
-            vec![std::collections::HashSet::new(); n_bbs];
-        let mut kill: Vec<std::collections::HashSet<u32>> =
-            vec![std::collections::HashSet::new(); n_bbs];
+        let mut use_set: Vec<HashSet<u32>> = vec![HashSet::new(); n_bbs];
+        let mut kill: Vec<HashSet<u32>> = vec![HashSet::new(); n_bbs];
 
         for (bi, &(s, e)) in bb_ranges.iter().enumerate() {
             let mut falls_through = true;
@@ -2134,6 +2128,18 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
                     succs[bi].push(ti);
                 } else if t == "bx lr" || (t.starts_with("pop {") && t.contains("pc}")) {
                     falls_through = false;
+                } else if t.starts_with("tbb ") || t.starts_with("tbh ") {
+                    falls_through = false;
+                    if let Some(&(ts, te)) = bb_ranges.get(bi + 1) {
+                        for &tl in &chunk[ts..te] {
+                            if let Some(tgt) = crate::peephole_cfg_ext::parse_tbb_table_target(tl)
+                                && let Some(&ti) = lbl_to_bb.get(tgt)
+                                && !succs[bi].contains(&ti)
+                            {
+                                succs[bi].push(ti);
+                            }
+                        }
+                    }
                 }
             }
             if falls_through && bi + 1 < n_bbs && !succs[bi].contains(&(bi + 1)) {
@@ -2142,14 +2148,12 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
         }
 
         // Fixed-point backward liveness over `[r9, #off]` bytes.
-        let mut live_in: Vec<std::collections::HashSet<u32>> =
-            vec![std::collections::HashSet::new(); n_bbs];
-        let mut live_out: Vec<std::collections::HashSet<u32>> =
-            vec![std::collections::HashSet::new(); n_bbs];
+        let mut live_in: Vec<HashSet<u32>> = vec![HashSet::new(); n_bbs];
+        let mut live_out: Vec<HashSet<u32>> = vec![HashSet::new(); n_bbs];
         for _ in 0..32 {
             let mut changed = false;
             for bi in (0..n_bbs).rev() {
-                let mut new_out = std::collections::HashSet::new();
+                let mut new_out = HashSet::new();
                 for &si in &succs[bi] {
                     new_out.extend(live_in[si].iter().copied());
                 }

@@ -539,6 +539,15 @@ fn is_tbb_index_reg(r: &str) -> bool {
     )
 }
 
+/// Extract the target label from a `tbb`/`tbh` table entry (`.byte (tgt - tbl) / 2` or `.hword`).
+pub(crate) fn parse_tbb_table_target(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let rest = t
+        .strip_prefix(".byte (")
+        .or_else(|| t.strip_prefix(".hword ("))?;
+    Some(rest.split_once(" - ")?.0.trim())
+}
+
 struct TbbBlock {
     label: Option<String>,
     label_line: Option<usize>,

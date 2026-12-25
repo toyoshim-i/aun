@@ -589,3 +589,76 @@ fn issue937_leaf_loop_hoists_movw_movt_mask_and_falls_through_to_latch() {
     assert_eq!(vm.read32(0x2004_0200), 5, "#937: scan(10, 32) == 5");
     assert_eq!(vm.read32(0x2004_0204), 32, "#937: scan(20, 32) == 32");
 }
+
+#[test]
+fn issue938_dead_frame_store_elim_follows_tbb_targets() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20000000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+        volatile static mut IN: u32 @ 0x50200004;
+        volatile static mut IN2: u32 @ 0x50300004;
+        volatile static mut OUT: [u32; 4] @ 0x50400128;
+        static mut A: [u32; 64];
+        static mut E: u32 = 0u32;
+        static mut F: u32 = 0u32;
+
+        #[inline(never)]
+        fn other(x: u32) -> u32 { E = E +% x; E }
+
+        pub fn main() {
+            let mut p: u32 = 0u32;
+            let mut q: u32 = 0u32;
+            let mut r: u32 = 0u32;
+            let mut s: u32 = 0u32;
+            loop {
+                let x: u32 = IN;
+                let y: u32 = IN2;
+                q = q +% x;
+                r = r ^ y;
+                s = s +% (x ^ p);
+                if x >= 8u32 { p = other(q); }
+                else if x == 1u32 { p = other(r); }
+                else if x == 4u32 { p = other(s); }
+                else if x == 2u32 { p = other(p); }
+                else {
+                    OUT[0u32] = A[2u32] | E;
+                    OUT[1u32] = A[3u32] | F;
+                }
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #938");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #938");
+    let body = out
+        .asm_listing
+        .split("// fn main")
+        .nth(1)
+        .unwrap()
+        .split("// fn ")
+        .next()
+        .unwrap();
+    assert!(body.contains("tbb "), "#938: expected tbb table:\n{body}");
+    // Every `[r9, #off]` loaded in `main` must also be stored somewhere in `main`!
+    let mut loaded: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stored: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if let Some(bracket) = t.find("[r9, #") {
+            let slot = t[bracket..].to_string();
+            if t.starts_with("ldr") {
+                loaded.insert(slot);
+            } else if t.starts_with("str") {
+                stored.insert(slot);
+            }
+        }
+    }
+    let missing: Vec<_> = loaded.difference(&stored).cloned().collect();
+    assert!(
+        missing.is_empty(),
+        "#938: frame slots loaded via tbb arm without matching store: {missing:?}\n{body}"
+    );
+}
