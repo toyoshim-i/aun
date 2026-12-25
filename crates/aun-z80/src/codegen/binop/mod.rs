@@ -1829,45 +1829,81 @@ impl<'a> EmitCtx<'a> {
                                     IrInst::LoadPtr { dst, addr, .. } if dst == var_v => Some(addr),
                                     _ => None,
                                 });
+                            // #935: Also detect reuse via a local spill slot (`StoreLocal` of
+                            // `var_v`, or `var_v` itself loaded via `LoadLocal`, followed by
+                            // `LoadLocal` of the same slot in a successor block).
+                            let mut var_slots: Vec<u32> = Vec::new();
+                            for b in &self.func.blocks {
+                                for i in &b.insts {
+                                    match *i {
+                                        IrInst::StoreLocal { slot, val, .. } if val == var_v => {
+                                            if !var_slots.contains(&slot) {
+                                                var_slots.push(slot);
+                                            }
+                                        }
+                                        IrInst::LoadLocal { dst, slot, .. } if dst == var_v => {
+                                            if !var_slots.contains(&slot) {
+                                                var_slots.push(slot);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             [then_bb, else_bb].into_iter().any(|bid| {
-                                self.func
+                                let target_bb = self
+                                    .func
                                     .blocks
                                     .iter()
                                     .find(|b| b.id == bid)
-                                    .is_some_and(|bb| {
-                                        bb.insts.iter().any(|inst| {
-                                            let mut uses_var = false;
-                                            inst.for_each_use(|u| {
-                                                if u == var_v {
-                                                    uses_var = true;
-                                                }
-                                            });
-                                            if uses_var {
+                                    .and_then(|bb| {
+                                        if bb.insts.is_empty()
+                                            && let Terminator::Goto(next_id) = bb.term
+                                        {
+                                            self.func.blocks.iter().find(|b| b.id == next_id)
+                                        } else {
+                                            Some(bb)
+                                        }
+                                    });
+                                target_bb.is_some_and(|bb| {
+                                    bb.insts.iter().any(|inst| {
+                                        let mut uses_var = false;
+                                        inst.for_each_use(|u| {
+                                            if u == var_v {
+                                                uses_var = true;
+                                            }
+                                        });
+                                        if uses_var {
+                                            return true;
+                                        }
+                                        if let IrInst::LoadLocal { slot, .. } = *inst
+                                            && var_slots.contains(&slot)
+                                        {
+                                            return true;
+                                        }
+                                        if let IrInst::LoadPtr { addr, .. } = *inst {
+                                            if var_load_addr == Some(addr) {
                                                 return true;
                                             }
-                                            if let IrInst::LoadPtr { addr, .. } = *inst {
-                                                if var_load_addr == Some(addr) {
-                                                    return true;
-                                                }
-                                                if let Some(d) = ix_disp
-                                                    && d >= 0
-                                                    && bb.insts.iter().any(|fi| {
-                                                        matches!(
-                                                            *fi,
-                                                            IrInst::FieldAddr {
-                                                                dst,
-                                                                byte_offset,
-                                                                ..
-                                                            } if dst == addr && byte_offset == d as u16
-                                                        )
-                                                    })
-                                                {
-                                                    return true;
-                                                }
+                                            if let Some(d) = ix_disp
+                                                && d >= 0
+                                                && bb.insts.iter().any(|fi| {
+                                                    matches!(
+                                                        *fi,
+                                                        IrInst::FieldAddr {
+                                                            dst,
+                                                            byte_offset,
+                                                            ..
+                                                        } if dst == addr && byte_offset == d as u16
+                                                    )
+                                                })
+                                            {
+                                                return true;
                                             }
-                                            false
-                                        })
+                                        }
+                                        false
                                     })
+                                })
                             })
                         };
                         let is_speed =
