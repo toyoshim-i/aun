@@ -554,11 +554,17 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
         return false;
     }
 
-    // Rewrite redundant `BitAnd`s whose cleared bits are already known-zero.
+    // Rewrite redundant `BitAnd`s whose cleared bits are already known-zero, and
+    // `(x & mask) == y` / `!= y` (for non-const `y` with `y & !mask == 0`) into
+    // `((x ^ y) & mask) == 0` / `!= 0` so backends avoid holding a scratch copy of `x & mask`
+    // across loading `y` (#932).
     let mut aliases: HashMap<ValueId, ValueId> = HashMap::new();
     let mut zero_consts: HashMap<ValueId, IntType> = HashMap::new();
+    let mut bitand_defs: HashMap<ValueId, (IntType, ValueId, ValueId, u64)> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
+            inst.for_each_use(|u| *use_counts.entry(u).or_default() += 1);
             if let IrInst::BinOp {
                 dst,
                 op: IrBinOp::BitAnd,
@@ -571,26 +577,76 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
                 let pair = const_ints
                     .get(rhs)
                     .filter(|&&(cit, _)| cit == *it)
-                    .map(|&(_, c)| (*lhs, c))
+                    .map(|&(_, c)| (*lhs, *rhs, c))
                     .or_else(|| {
                         const_ints
                             .get(lhs)
                             .filter(|&&(cit, _)| cit == *it)
-                            .map(|&(_, c)| (*rhs, c))
+                            .map(|&(_, c)| (*rhs, *lhs, c))
                     });
-                if let Some((x, c)) = pair
-                    && let Some(&xm) = val_may1.get(&x)
-                {
-                    if (xm & !c) == 0 {
-                        aliases.insert(*dst, x);
-                    } else if (xm & c) == 0 {
-                        zero_consts.insert(*dst, *it);
+                if let Some((x, c_val, c)) = pair {
+                    if let Some(&xm) = val_may1.get(&x) {
+                        if (xm & !c) == 0 {
+                            aliases.insert(*dst, x);
+                            continue;
+                        } else if (xm & c) == 0 {
+                            zero_consts.insert(*dst, *it);
+                            continue;
+                        }
+                    }
+                    if c != 0 {
+                        bitand_defs.insert(*dst, (*it, x, c_val, c));
                     }
                 }
             }
         }
+        match bb.term {
+            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                *use_counts.entry(cond).or_default() += 1;
+            }
+            _ => {}
+        }
     }
-    if aliases.is_empty() && zero_consts.is_empty() {
+    // Find `(x & mask) == y` / `!= y` candidates where `y` is non-const and `val_may1[y] & !mask == 0`.
+    let mut masked_eq_rewrites: HashMap<ValueId, (IntType, ValueId, ValueId, ValueId, ValueId)> =
+        HashMap::new();
+    let mut masked_eq_and_dsts: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Eq | IrBinOp::Ne,
+                ty: IrType::Int(it),
+                lhs,
+                rhs,
+                ..
+            } = inst
+            {
+                let cand = if let Some(&(ait, x, c_val, mask)) = bitand_defs.get(lhs)
+                    && ait == *it
+                    && use_counts.get(lhs).copied().unwrap_or(0) == 1
+                    && !const_ints.contains_key(rhs)
+                    && val_may1.get(rhs).is_some_and(|&ym| (ym & !mask) == 0)
+                {
+                    Some((*lhs, x, *rhs, c_val))
+                } else if let Some(&(ait, x, c_val, mask)) = bitand_defs.get(rhs)
+                    && ait == *it
+                    && use_counts.get(rhs).copied().unwrap_or(0) == 1
+                    && !const_ints.contains_key(lhs)
+                    && val_may1.get(lhs).is_some_and(|&ym| (ym & !mask) == 0)
+                {
+                    Some((*rhs, x, *lhs, c_val))
+                } else {
+                    None
+                };
+                if let Some((and_dst, x, y, c_val)) = cand {
+                    masked_eq_rewrites.insert(*dst, (*it, and_dst, x, y, c_val));
+                    masked_eq_and_dsts.insert(and_dst);
+                }
+            }
+        }
+    }
+    if aliases.is_empty() && zero_consts.is_empty() && masked_eq_rewrites.is_empty() {
         return false;
     }
 
@@ -605,12 +661,13 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
         v
     };
 
+    let mut next_val = func.next_val;
     for bb in &mut func.blocks {
         let mut load_slot_of: HashMap<ValueId, SlotId> = HashMap::new();
         let mut new_insts = Vec::with_capacity(bb.insts.len());
         for mut inst in std::mem::take(&mut bb.insts) {
             if let Some(d) = inst.dst() {
-                if aliases.contains_key(&d) {
+                if aliases.contains_key(&d) || masked_eq_and_dsts.contains(&d) {
                     continue;
                 }
                 if let Some(&it) = zero_consts.get(&d) {
@@ -618,6 +675,50 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
                         dst: d,
                         ty: IrType::Int(it),
                         val: 0,
+                    });
+                    continue;
+                }
+                if let Some(&(it, and_dst, x, y, c_val)) = masked_eq_rewrites.get(&d)
+                    && let IrInst::BinOp { op, site_id, .. } = inst
+                {
+                    let rx = resolve(x);
+                    let ry = resolve(y);
+                    let rc = resolve(c_val);
+                    let v_xor = next_val;
+                    next_val += 1;
+                    let v_zero = next_val;
+                    next_val += 1;
+                    new_insts.push(IrInst::BinOp {
+                        dst: v_xor,
+                        op: IrBinOp::BitXor,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(it),
+                        lhs: rx,
+                        rhs: ry,
+                        site_id,
+                    });
+                    new_insts.push(IrInst::BinOp {
+                        dst: and_dst,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(it),
+                        lhs: v_xor,
+                        rhs: rc,
+                        site_id,
+                    });
+                    new_insts.push(IrInst::ConstInt {
+                        dst: v_zero,
+                        ty: IrType::Int(it),
+                        val: 0,
+                    });
+                    new_insts.push(IrInst::BinOp {
+                        dst: d,
+                        op,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Int(it),
+                        lhs: and_dst,
+                        rhs: v_zero,
+                        site_id,
                     });
                     continue;
                 }
@@ -650,6 +751,7 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
             _ => {}
         }
     }
+    func.next_val = next_val;
     true
 }
 

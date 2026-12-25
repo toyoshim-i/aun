@@ -847,7 +847,7 @@ fn optimize_chunk_inter(
     lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
     lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
-    lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines);
+    lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
     lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
     lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
     lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);

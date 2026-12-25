@@ -593,3 +593,192 @@ pub fn main() -> u8 {
         "issue #936 (nested outer char loop): expected >= 2 `inc c` for adjacent `io_in(port +% 1u8)`:\n{fn_asm}"
     );
 }
+
+#[test]
+fn issue932_dashed_bresenham_xmajor_and_ymajor_de_sy_ix() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+
+#[inline(never)]
+#[requires(di)]
+fn xl_xmajor_dash(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16, phase: u8) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dx >> 1u8;
+    let mut rem: u8 = dx;
+    let mut step: u8 = phase;
+    loop {
+        if (step & 4u8) == 0u8 {
+            GVRAM_ALU[off] = mask;
+        }
+        step = step +% 1u8;
+        mask = (mask >> 1u8) | (mask << 7u8);
+        if (mask & 0x80u8) != 0u8 {
+            off = off +% 1u16;
+        }
+        if err < dy {
+            err = (err -% dy) +% dx;
+            off = off +% sy;
+        } else {
+            err = err -% dy;
+        }
+        if rem == 0u8 {
+            break;
+        }
+        rem = rem -% 1u8;
+    }
+}
+
+#[inline(never)]
+#[requires(di)]
+fn xl_ymajor_dash(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16, phase: u8) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dy >> 1u8;
+    let mut rem: u8 = dy;
+    let mut step: u8 = phase;
+    loop {
+        if (step & 4u8) == 0u8 {
+            GVRAM_ALU[off] = mask;
+        }
+        step = step +% 1u8;
+        off = off +% sy;
+        if err < dx {
+            err = (err -% dx) +% dy;
+            mask = (mask >> 1u8) | (mask << 7u8);
+            if (mask & 0x80u8) != 0u8 {
+                off = off +% 1u16;
+            }
+        } else {
+            err = err -% dx;
+        }
+        if rem == 0u8 {
+            break;
+        }
+        rem = rem -% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    critical {
+        xl_xmajor_dash(100u16, 0x80u8, 9u8, 3u8, 80u16, 0u8);
+        xl_ymajor_dash(2000u16, 0x80u8, 3u8, 9u8, 80u16, 2u8);
+    }
+    GVRAM_ALU[100u16] +% GVRAM_ALU[2000u16]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #932 dash");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #932 dash");
+
+    let xm_asm = out
+        .asm_listing
+        .split("\nxl_xmajor_dash:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let ym_asm = out
+        .asm_listing
+        .split("\nxl_ymajor_dash:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+
+    assert!(
+        xm_asm.contains("ld (hl), c")
+            && xm_asm.contains("rrc c\n    jr nc,")
+            && xm_asm.contains("sub (ix + 0)\n    jr nc,")
+            && xm_asm.contains("add hl, de")
+            && xm_asm.contains("bit 2, (ix ")
+            && xm_asm.contains("inc (ix "),
+        "issue #932: xl_xmajor_dash must use HL=off, DE=sy, C=mask, A=err, IX=&params + bit 2/inc (ix+d):\n{xm_asm}"
+    );
+    assert!(
+        ym_asm.contains("ld (hl), c")
+            && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
+            && ym_asm.contains("rrc c\n    jr nc,")
+            && ym_asm.contains("bit 2, (ix ")
+            && ym_asm.contains("inc (ix ")
+            && ym_asm.contains("djnz xl_ymajor_dash_"),
+        "issue #932: xl_ymajor_dash must use HL=off, DE=sy, C=mask, A=err, IX=&params + bit 2/inc (ix+d):\n{ym_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+
+    // Verify X-major dashed (off=100, mask=0x80, dx=9, dy=3, sy=80, phase=0)
+    let mut off: usize = 100;
+    let mut mask: u8 = 0x80;
+    let mut err: u8 = 9 >> 1;
+    let mut step: u8 = 0;
+    let mut expected_x = [0u8; 400];
+    for _ in 0..=9 {
+        if (step & 4) == 0 {
+            expected_x[off - 100] = mask;
+        }
+        step = step.wrapping_add(1);
+        mask = mask.rotate_right(1);
+        if (mask & 0x80) != 0 {
+            off += 1;
+        }
+        if err < 3 {
+            err = err.wrapping_sub(3).wrapping_add(9);
+            off += 80;
+        } else {
+            err = err.wrapping_sub(3);
+        }
+    }
+    for (i, &exp) in expected_x.iter().enumerate() {
+        assert_eq!(
+            cpu.ram[0xC000 + 100 + i],
+            exp,
+            "X-major dash mismatch at +{i}"
+        );
+    }
+
+    // Verify Y-major dashed (off=2000, mask=0x80, dx=3, dy=9, sy=80, phase=2)
+    let mut off: usize = 2000;
+    let mut mask: u8 = 0x80;
+    let mut err: u8 = 9 >> 1;
+    let mut step: u8 = 2;
+    let mut expected_y = [0u8; 1000];
+    for _ in 0..=9 {
+        if (step & 4) == 0 {
+            expected_y[off - 2000] = mask;
+        }
+        step = step.wrapping_add(1);
+        off += 80;
+        if err < 3 {
+            err = err.wrapping_sub(3).wrapping_add(9);
+            mask = mask.rotate_right(1);
+            if (mask & 0x80) != 0 {
+                off += 1;
+            }
+        } else {
+            err = err.wrapping_sub(3);
+        }
+    }
+    for (i, &exp) in expected_y.iter().enumerate() {
+        assert_eq!(
+            cpu.ram[0xC000 + 2000 + i],
+            exp,
+            "Y-major dash mismatch at +{i}"
+        );
+    }
+}

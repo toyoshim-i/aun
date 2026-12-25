@@ -1382,8 +1382,10 @@ pub(super) fn hoist_loop_carried_hl_ptr_and_de_stride(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
 ) -> LineBuffer {
     let stage1 = hoist_general_loop_hl_cursor(lines, fn_private_ranges);
-    let stage2 = hoist_ex_de_hl_mem_stride(&stage1, fn_private_ranges);
-    hoist_single_bb_invariant_ld_a_reg(&stage2)
+    let stage2 =
+        super::loop_bresenham_ix::hoist_invariant_de_stride_in_loop(&stage1, fn_private_ranges);
+    let stage3 = hoist_ex_de_hl_mem_stride(&stage2, fn_private_ranges);
+    hoist_single_bb_invariant_ld_a_reg(&stage3)
 }
 
 /// Sub-pass 5a (#932): Generalize `keep_multiblock_djnz_cursor_in_hl` to any single-entry loop
@@ -1626,8 +1628,23 @@ fn hoist_general_loop_hl_cursor(
                 all_exits.push(be + 1);
             }
             all_exits.extend_from_slice(&early_exit_targets);
-            if !all_exits.is_empty()
-                && !is_regpair_dead_from(lines, &kinds, &label_pos, end, &all_exits, Reg16::HL)
+            // At a bottom-tested exit (`be + 1`) when `hl_loaded_in_bb` is true, the original
+            // loop already left `HL == m_sym`, so `HL` may stay live into `be + 1` (e.g. `bb31`
+            // directly dereferencing `(hl)` right after `bb29`, #932).
+            let exits_needing_dead_hl: Vec<usize> = if !be_is_uncond && hl_loaded_in_bb {
+                early_exit_targets.clone()
+            } else {
+                all_exits.clone()
+            };
+            if !exits_needing_dead_hl.is_empty()
+                && !is_regpair_dead_from(
+                    lines,
+                    &kinds,
+                    &label_pos,
+                    end,
+                    &exits_needing_dead_hl,
+                    Reg16::HL,
+                )
             {
                 continue;
             }
@@ -2292,5 +2309,80 @@ mod tests {
         );
         let out_ext = hoist_loop_carried_hl_ptr_and_de_stride(&lines_ext, &priv_ranges);
         assert_eq!(format_lines(&out_ext), format_lines(&lines_ext));
+    }
+
+    #[test]
+    fn issue932_horizontal_fill_hoists_when_hl_live_into_post_loop_bb31() {
+        let lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld a, c\n\
+             draw_line_bb29:\n\
+                 ld hl, (__aun_ram + 2)\n\
+                 ld (hl), a\n\
+                 inc hl\n\
+                 ld (__aun_ram + 2), hl\n\
+                 djnz draw_line_bb29\n\
+             draw_line_bb31:\n\
+                 ld a, (__aun_ram + 1)\n\
+                 ld (hl), a\n\
+                 ret",
+        );
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        let asm = format_lines(&out);
+        let body = asm
+            .split("draw_line_bb29:\n")
+            .nth(1)
+            .unwrap()
+            .split("djnz draw_line_bb29")
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains("__aun_ram + 2"),
+            "bb29 should hoist HL even when bb31 reads (hl):\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issue932_vertical_dashed_hoists_both_hl_and_de_when_xor_frees_e() {
+        let mut lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld c, 10\n\
+             draw_line_bb45:\n\
+                 ld a, c\n\
+                 or a\n\
+                 ret z\n\
+                 ld a, (__aun_ram + 3)\n\
+                 xor c\n\
+                 and 0x04\n\
+                 jr nz, draw_line_bb50\n\
+                 ld hl, (__aun_ram + 9)\n\
+                 ld a, b\n\
+                 ld (hl), a\n\
+             draw_line_bb50:\n\
+                 ld hl, (__aun_ram + 9)\n\
+                 ld de, (__aun_ram + 7)\n\
+                 add hl, de\n\
+                 ld (__aun_ram + 9), hl\n\
+                 dec c\n\
+                 jr draw_line_bb45",
+        );
+        for line in &mut lines {
+            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
+                line.annotations.live = Some(vec![]);
+            }
+        }
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        let asm = format_lines(&out);
+        let body = asm.split("draw_line_bb45:\n").nth(1).unwrap();
+        assert!(
+            !body.contains("__aun_ram + 9") && !body.contains("__aun_ram + 7"),
+            "vertical dashed loop should hoist both HL=off and DE=sy:\n{asm}"
+        );
     }
 }
