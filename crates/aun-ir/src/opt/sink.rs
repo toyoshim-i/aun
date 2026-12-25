@@ -11,7 +11,7 @@
 //!    to the end of the block so backend branch fusion (`detect_fused_cmp_branch` + ARM `tst`)
 //!    emits `tst rX, #MASK; beq/bne` without materializing a boolean register.
 
-use crate::{ArithMode, BlockId, IrBinOp, IrFunction, IrInst, Terminator, ValueId};
+use crate::{ArithMode, BlockId, IrBinOp, IrFunction, IrInst, IrType, SlotId, Terminator, ValueId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 fn is_pure_sinkable(inst: &IrInst) -> bool {
@@ -642,5 +642,249 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
         }
     }
 
+    any_changed
+}
+
+/// Post-`destruct_ssa` sinking of scalar `LoadLocal { dst, slot, ty }` out of blocks where `dst`
+/// is unused (e.g. a hot polling loop header holding a `Phi`-destructed `LoadLocal` for a loop
+/// variable only touched on cold branches, #931).
+///
+/// When `slot` is non-address-taken and cannot be overwritten while `dst` is live:
+/// - If the LCA dominator of all use blocks is strictly dominated by `def_bi` (at `<=` loop depth),
+///   moves `LoadLocal` to the top of that LCA block.
+/// - Otherwise, if `def_bi` ends in a conditional `Branch` with at least one successor where `dst`
+///   is not live-in (a hot path that skips `dst`), sinks a block-local `LoadLocal` directly into
+///   each use block (at `<=` loop depth), eliminating the hot-block register copy and freeing the
+///   extra register across the entire hot path.
+pub(super) fn sink_unused_header_load_locals(func: &mut IrFunction) -> bool {
+    let n_bbs = func.blocks.len();
+    if n_bbs < 2 {
+        return false;
+    }
+    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                addr_taken.insert(*slot);
+            }
+        }
+    }
+
+    let (idom, loop_depth) = compute_dom_and_loop_depth(func);
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        match &blk.term {
+            Terminator::Goto(t) => {
+                if let Some(&ti) = id_to_idx.get(t) {
+                    succs[bi].push(ti);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&ti) = id_to_idx.get(then_bb) {
+                    succs[bi].push(ti);
+                }
+                if let Some(&ei) = id_to_idx.get(else_bb)
+                    && !succs[bi].contains(&ei)
+                {
+                    succs[bi].push(ei);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    let is_scalar = |ty: &IrType| {
+        matches!(
+            ty,
+            IrType::Int(_)
+                | IrType::Bool
+                | IrType::Enum { .. }
+                | IrType::Fixed { .. }
+                | IrType::Ref { .. }
+                | IrType::VolatileRef { .. }
+                | IrType::FnPtr(_)
+                | IrType::Handle(_)
+        )
+    };
+
+    let mut any_changed = false;
+    for def_bi in 0..n_bbs {
+        if idom[def_bi] == usize::MAX {
+            continue;
+        }
+        let mut ii = func.blocks[def_bi].insts.len();
+        while ii > 0 {
+            ii -= 1;
+            let (dst, slot, ty) = match &func.blocks[def_bi].insts[ii] {
+                IrInst::LoadLocal { dst, slot, ty }
+                    if !addr_taken.contains(slot) && is_scalar(ty) =>
+                {
+                    (*dst, *slot, ty.clone())
+                }
+                _ => continue,
+            };
+
+            let mut used_in_def_bb = false;
+            let mut has_phi_use = false;
+            let mut use_bbs: Vec<usize> = Vec::new();
+            let mut bb_last_use: Vec<Option<usize>> = vec![None; n_bbs];
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                if idom[bi] == usize::MAX {
+                    continue;
+                }
+                for (inst_i, inst) in blk.insts.iter().enumerate() {
+                    let mut used = false;
+                    inst.for_each_use(|v| {
+                        if v == dst {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        if matches!(inst, IrInst::Phi { .. }) {
+                            has_phi_use = true;
+                        }
+                        if bi == def_bi {
+                            used_in_def_bb = true;
+                        } else if bb_last_use[bi].is_none() {
+                            use_bbs.push(bi);
+                        }
+                        bb_last_use[bi] = Some(inst_i);
+                    }
+                }
+                let term_used = match &blk.term {
+                    Terminator::Branch { cond, .. } => *cond == dst,
+                    Terminator::Return(Some(v)) => *v == dst,
+                    _ => false,
+                };
+                if term_used {
+                    if bi == def_bi {
+                        used_in_def_bb = true;
+                    } else if bb_last_use[bi].is_none() {
+                        use_bbs.push(bi);
+                    }
+                    bb_last_use[bi] = Some(blk.insts.len());
+                }
+            }
+            if used_in_def_bb || has_phi_use || use_bbs.is_empty() {
+                continue;
+            }
+
+            // Compute exact backward liveness of `dst`.
+            let mut live_in = vec![false; n_bbs];
+            let mut live_out = vec![false; n_bbs];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..n_bbs).rev() {
+                    let lo = succs[bi].iter().any(|&s| live_in[s]);
+                    let li = if bi == def_bi {
+                        false
+                    } else {
+                        bb_last_use[bi].is_some() || lo
+                    };
+                    if lo != live_out[bi] || li != live_in[bi] {
+                        live_out[bi] = lo;
+                        live_in[bi] = li;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Ensure no `StoreLocal { slot }` can execute while `dst` is live.
+            let mut clobbered = false;
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                let (check_start, check_end) = if bi == def_bi {
+                    if live_out[bi] {
+                        (ii + 1, blk.insts.len())
+                    } else {
+                        continue;
+                    }
+                } else if live_in[bi] {
+                    if live_out[bi] {
+                        (0, blk.insts.len())
+                    } else if let Some(lu) = bb_last_use[bi] {
+                        (0, lu)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                if blk.insts[check_start..check_end]
+                    .iter()
+                    .any(|inst| matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+                {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if clobbered {
+                continue;
+            }
+
+            let mut target = use_bbs[0];
+            for &ub in &use_bbs[1..] {
+                target = lca_dom(&idom, target, ub);
+            }
+            if target != def_bi
+                && dominates(&idom, def_bi, target)
+                && loop_depth[target] <= loop_depth[def_bi]
+            {
+                let moved = func.blocks[def_bi].insts.remove(ii);
+                func.blocks[target].insts.insert(0, moved);
+                any_changed = true;
+                continue;
+            }
+
+            // If `lca == def_bi` on a branch block where at least one outgoing edge does not
+            // need `dst` (e.g. a hot polling loop header whose hot path never touches `slot`),
+            // sink a block-local `LoadLocal` into each use block (when all use blocks are at
+            // `<=` loop depth and bounded in count).
+            let skips_an_edge = matches!(func.blocks[def_bi].term, Terminator::Branch { .. })
+                && succs[def_bi].iter().any(|&s| !live_in[s]);
+            if skips_an_edge
+                && use_bbs.len() <= 4
+                && use_bbs
+                    .iter()
+                    .all(|&ub| loop_depth[ub] <= loop_depth[def_bi])
+            {
+                func.blocks[def_bi].insts.remove(ii);
+                for ub in use_bbs {
+                    let new_v = func.next_val;
+                    func.next_val += 1;
+                    let blk = &mut func.blocks[ub];
+                    for inst in &mut blk.insts {
+                        inst.for_each_use_mut(|v| {
+                            if *v == dst {
+                                *v = new_v;
+                            }
+                        });
+                    }
+                    match &mut blk.term {
+                        Terminator::Branch { cond, .. } if *cond == dst => *cond = new_v,
+                        Terminator::Return(Some(v)) if *v == dst => *v = new_v,
+                        _ => {}
+                    }
+                    blk.insts.insert(
+                        0,
+                        IrInst::LoadLocal {
+                            dst: new_v,
+                            slot,
+                            ty: ty.clone(),
+                        },
+                    );
+                }
+                any_changed = true;
+            }
+        }
+    }
     any_changed
 }

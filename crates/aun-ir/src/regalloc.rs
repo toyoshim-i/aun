@@ -1255,22 +1255,46 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     // live-through a hotter loop header.
     // A polling self-loop shares its header with the outer service loop.
     // Its spin frequency is not the frequency of completed requests. Keep
-    // bases used by the likely service path competitive with cold arms (#927).
+    // bases and values used by the non-unlikely / `likely()` service path
+    // ahead of cold-arm-only locals and constants (#927, #931).
     let mut service_bases = HashSet::new();
+    let mut likely_hot_objs = HashSet::new();
     if program.target.as_ref().is_some_and(|t| t.arch == "arm") {
-        for (header, _, body) in &merged_loops {
-            if body.len() <= 1
-                || !merged_loops
-                    .iter()
-                    .any(|(h, _, b)| h == header && b.len() == 1)
+        // Mark blocks reached directly via the hot side of a `BranchHint::Likely`/`Unlikely`.
+        let mut is_likely_target = vec![false; n_bbs];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if let Some(&hint) = func.branch_hints.get(&bb.id)
+                && let Terminator::Branch {
+                    then_bb, else_bb, ..
+                } = bb.term
             {
+                let hot_bid = match hint {
+                    crate::BranchHint::Likely => then_bb,
+                    crate::BranchHint::Unlikely => else_bb,
+                };
+                if let Some(&hbi) = bb_idx_by_id.get(&hot_bid) {
+                    is_likely_target[hbi] = true;
+                }
+            }
+            let _ = bi;
+        }
+        for (header, _, body) in &merged_loops {
+            if body.len() <= 1 {
                 continue;
             }
+            let has_self_spin = merged_loops
+                .iter()
+                .any(|(h, _, b)| h == header && b.len() == 1);
             for bid in body {
                 let bi = bb_idx_by_id[bid];
-                if !bb_has_unlikely[bi] && bb_weight[bi] >= 1000 {
+                if !bb_has_unlikely[bi]
+                    && (is_likely_target[bi] || (has_self_spin && bb_weight[bi] >= 500))
+                {
                     bb_use[bi].for_each_set(|o| {
                         service_bases.insert(o);
+                        if is_likely_target[bi] {
+                            likely_hot_objs.insert(o);
+                        }
                     });
                 }
             }
@@ -1293,6 +1317,9 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     }
     for o in cold_loop_addr_globals {
         obj_weight[o] = (obj_weight[o] / 4).max(1);
+    }
+    for o in likely_hot_objs {
+        obj_weight[o] = obj_weight[o].saturating_mul(2);
     }
 
     if program.target.as_ref().is_some_and(|t| t.arch == "pi32v2") {

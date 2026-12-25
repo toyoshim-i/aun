@@ -442,3 +442,81 @@ fn issue930_shifted_mask_ubfx_and_ldrb_mov_coalesce() {
         );
     }
 }
+
+#[test]
+fn issue931_bus_loop_sinks_cold_pending_load_and_keeps_likely_base_in_reg() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+        static mut BANK_MAP: [u8; 4];
+        static mut PCM: [u8; 32768];
+        static mut REGS: [u32; 8];
+        volatile static mut PIO_FSTAT: u32 @ 0x50200004;
+        volatile static mut PIO_TXF: u32 @ 0x50200010;
+        volatile static mut PIO_RXF: u32 @ 0x50200020;
+
+        #[hot]
+        #[inline(never)]
+        pub fn bus_loop() {
+            let mut pending: u32 = 0u32;
+            let mut sreg: u32 = 0x10u32;
+            let mut mask: u32 = 0xE000u32;
+            while true {
+                let st: u32 = PIO_FSTAT;
+                let bus: u32 = PIO_RXF;
+                if (st & 0x0100_0000u32) == 0u32 {
+                    if pending != 0u32 {
+                        REGS[0] = pending ^ sreg;
+                        pending = 0u32;
+                    }
+                    continue;
+                }
+                if likely((bus & 0x8000u32) == 0u32) {
+                    let blk: u32 = BANK_MAP[(bus >> 13u32) & 3u32] as u32;
+                    let idx: u32 = (blk << 13u32) +% (bus & 0x1FFFu32);
+                    PIO_TXF = PCM[idx & 0x7FFFu32] as u32;
+                } else {
+                    pending = (pending << 1u32) | (bus & 1u32);
+                    sreg = (sreg >> 1u32) ^ (bus & mask);
+                    mask = mask ^ 0x2000u32;
+                    REGS[1] = sreg;
+                    REGS[2] = pending;
+                }
+            }
+        }
+
+        pub fn main() { bus_loop(); }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm compile");
+    let body = out
+        .asm_listing
+        .split("// fn bus_loop")
+        .nth(1)
+        .unwrap()
+        .split("// fn ")
+        .next()
+        .unwrap();
+    // Verify the hot poll header has no `mov` copy of untouched `pending`, and the `likely()`
+    // read block keeps PCM/BANK_MAP bases in registers with zero `[r9, #...]` reloads.
+    let poll_blk = body
+        .split("\n__bus_loop_0__bb")
+        .find(|blk| blk.contains("#16777216"))
+        .unwrap_or_else(|| panic!("expected poll header block:\n{body}"));
+    assert!(
+        !poll_blk.contains("    mov "),
+        "#931: hot poll header should not copy untouched `pending`:\n{poll_blk}"
+    );
+    let likely_blk = body
+        .split("\n__bus_loop_0__bb")
+        .find(|blk| blk.contains(", #13, #2"))
+        .unwrap_or_else(|| panic!("expected likely read block with ubfx #13, #2:\n{body}"));
+    assert!(
+        !likely_blk.contains("[r9,"),
+        "#931: likely() read path should keep PCM/BANK_MAP bases in registers without [r9] reload:\n{likely_blk}\n--- full ---\n{body}"
+    );
+}

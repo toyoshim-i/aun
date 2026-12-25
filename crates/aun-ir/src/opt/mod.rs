@@ -1342,4 +1342,7 @@ fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) 
         cfg.rematerialize_local_loads,
         cfg.demote_cross_block_ssa,
     );
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_unused_header_load_locals(func);
+    }
 }
