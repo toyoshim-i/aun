@@ -102,7 +102,7 @@ pub fn monomorphize_file(mut file: File) -> Result<File, Vec<Diagnostic>> {
                 if f.attrs.iter().any(|a| {
                     matches!(
                         a.name.as_str(),
-                        "export_name" | "naked" | "interrupt" | "isr_entry" | "entry"
+                        "export_name" | "naked" | "interrupt" | "isr_entry" | "entry" | "pre_init"
                     )
                 }) {
                     m.error(

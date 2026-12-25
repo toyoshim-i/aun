@@ -27,7 +27,7 @@ pub(super) fn prepare(file: &File) -> Result<(Cow<'_, File>, Vec<Hook>), Vec<Dia
                 || f.attrs.iter().any(|b| {
                     matches!(
                         b.name.as_str(),
-                        "naked" | "entry" | "interrupt" | "isr_entry" | "export_name"
+                        "naked" | "entry" | "pre_init" | "interrupt" | "isr_entry" | "export_name"
                     )
                 })
             {
@@ -106,7 +106,7 @@ pub(super) fn prepare(file: &File) -> Result<(Cow<'_, File>, Vec<Hook>), Vec<Dia
         if g.attrs.iter().any(|a| {
             matches!(
                 a.name.as_str(),
-                "naked" | "entry" | "interrupt" | "isr_entry"
+                "naked" | "entry" | "pre_init" | "interrupt" | "isr_entry"
             )
         }) {
             errors.push(Diagnostic::error(

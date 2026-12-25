@@ -313,6 +313,7 @@ pub fn partition_program_with_limits(
         }
         let is_non_isr_root = f.name == "main"
             || program.entry_fn == Some(f.id)
+            || program.pre_init_fn == Some(f.id)
             || f.is_pub
             || f.export_name.is_some()
             || addr_taken_set.contains(&idx);

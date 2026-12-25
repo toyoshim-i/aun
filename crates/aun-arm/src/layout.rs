@@ -652,7 +652,64 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         }
     }
 
-    let main_roots: Vec<usize> = main_idx.into_iter().collect();
+    let pre_init_idx = program
+        .pre_init_fn
+        .map(|id| id as usize)
+        .filter(|&i| i < program.functions.len() && !program.functions[i].blocks.is_empty());
+
+    // Validate `#[pre_init]` safety: it runs before SRAM code copy, `.bss` zero-fill, and
+    // `.data` initializer copy, so it and all transitively reachable callees must remain in
+    // XIP Flash, make no indirect calls, and never access non-fixed RAM globals (#929).
+    if let Some(pi) = pre_init_idx {
+        let mut visited = HashSet::new();
+        let mut stack = vec![pi];
+        while let Some(u) = stack.pop() {
+            if !visited.insert(u) {
+                continue;
+            }
+            let f = &program.functions[u];
+            if fn_code_space[u] != CodeSpace::Xip {
+                return Err(format!(
+                    "`#[pre_init]` cannot reach SRAM-resident function `{}` (runs before SRAM code copy)",
+                    f.name
+                ));
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        aun_ir::IrInst::CallIndirect { .. } => {
+                            return Err(format!(
+                                "`#[pre_init]` function `{}` (or callee `{}`) cannot perform indirect calls",
+                                program.functions[pi].name, f.name
+                            ));
+                        }
+                        aun_ir::IrInst::AddrGlobal { global, .. } => {
+                            let g = &program.globals[*global as usize];
+                            if !g.in_rom && g.fixed_addr.is_none() {
+                                return Err(format!(
+                                    "`#[pre_init]` cannot access RAM global `{}` (called via `{}` before `.bss`/`.data` initialization)",
+                                    g.name, f.name
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for &v in &callees[u] {
+                if !visited.contains(&v) {
+                    stack.push(v);
+                }
+            }
+        }
+    }
+
+    let mut main_roots: Vec<usize> = main_idx.into_iter().collect();
+    if let Some(pi) = pre_init_idx
+        && !main_roots.contains(&pi)
+    {
+        main_roots.push(pi);
+    }
     validate_arm_isr_reachability(
         program,
         &callees,
@@ -705,7 +762,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
 
     // Each non-ISR call pushes `{used r4..r8,r10..r11, lr}` (up to 32 bytes) onto MSP,
     // plus any SP-relative frame & outgoing stack args for `#[reentrant]` functions (#533).
-    let max_main_stack = if let Some(m) = main_idx {
+    let mut max_main_stack = if let Some(m) = main_idx {
         place_arm_call_tree(
             m,
             false,
@@ -724,6 +781,24 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     } else {
         0
     };
+    if let Some(pi) = pre_init_idx {
+        let pi_stack = place_arm_call_tree(
+            pi,
+            false,
+            program,
+            &callees,
+            &fn_ram_size,
+            &fn_sp_frame_size,
+            &fn_stack_args_size,
+            frame_cur,
+            frame_region_limit,
+            &mut fn_ram_base,
+            &mut frame_peak,
+            &mut visit_stack,
+        )?
+        .0;
+        max_main_stack = max_main_stack.max(pi_stack);
+    }
 
     // Place each ISR tree disjointly after `frame_peak`.
     // Cortex-M33 hardware exception frame = 32 bytes (r0-r3, r12, lr, pc, xpsr)

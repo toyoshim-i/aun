@@ -633,6 +633,34 @@ impl ThumbVm {
                     return Some(StopReason::HaltLoop(pc));
                 }
             }
+            _ if (hw & 0xF800) == 0xC000 => {
+                // T1 STMIA Rn!, {r0-r7}
+                let rn = ((hw >> 8) & 7) as usize;
+                let mask = hw & 0x00FF;
+                let mut addr = self.r[rn];
+                for reg in 0..8 {
+                    if (mask & (1 << reg)) != 0 {
+                        self.write32(addr, self.r[reg]);
+                        addr = addr.wrapping_add(4);
+                    }
+                }
+                self.r[rn] = addr;
+            }
+            _ if (hw & 0xF800) == 0xC800 => {
+                // T1 LDMIA Rn{!}, {r0-r7}
+                let rn = ((hw >> 8) & 7) as usize;
+                let mask = hw & 0x00FF;
+                let mut addr = self.r[rn];
+                for reg in 0..8 {
+                    if (mask & (1 << reg)) != 0 {
+                        self.r[reg] = self.read32(addr);
+                        addr = addr.wrapping_add(4);
+                    }
+                }
+                if (mask & (1 << rn)) == 0 {
+                    self.r[rn] = addr;
+                }
+            }
             _ if (hw & 0xFE00) == 0xB400 => {
                 // T1 PUSH {r0-r7, lr}
                 let mask = (hw & 0x00FF) | (((hw >> 8) & 1) << 14);
@@ -745,6 +773,38 @@ impl ThumbVm {
                 }
             } else {
                 self.r[rt] = v;
+            }
+            return None;
+        }
+        // T2 STMIA.W Rn{!}, {reglist}
+        if (hw1 & 0xFFD0) == 0xE880 {
+            let rn = (hw1 & 0x0F) as usize;
+            let writeback = (hw1 & 0x0020) != 0;
+            let mut addr = self.r[rn];
+            for reg in 0..16 {
+                if (hw2 & (1 << reg)) != 0 {
+                    self.write32(addr, self.r[reg]);
+                    addr = addr.wrapping_add(4);
+                }
+            }
+            if writeback {
+                self.r[rn] = addr;
+            }
+            return None;
+        }
+        // T2 LDMIA.W Rn{!}, {reglist} (excluding POP SP! handled above)
+        if (hw1 & 0xFFD0) == 0xE890 && hw1 != 0xE8BD {
+            let rn = (hw1 & 0x0F) as usize;
+            let writeback = (hw1 & 0x0020) != 0;
+            let mut addr = self.r[rn];
+            for reg in 0..15 {
+                if (hw2 & (1 << reg)) != 0 {
+                    self.r[reg] = self.read32(addr);
+                    addr = addr.wrapping_add(4);
+                }
+            }
+            if writeback && (hw2 & (1 << rn)) == 0 {
+                self.r[rn] = addr;
             }
             return None;
         }

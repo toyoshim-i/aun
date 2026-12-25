@@ -427,6 +427,45 @@ fn encode_inst(
                 emit_t32(&mut out, 0xE8BD, mask);
             }
         }
+        "STMIA" | "STM" => {
+            let writeback = o0.trim().ends_with('!');
+            let rn_tok = o0.trim().trim_end_matches('!');
+            let rn = parse_reg(rn_tok)
+                .ok_or_else(|| format!("STMIA expects base register, got `{o0}`"))?;
+            let mask = parse_reg_list(o1)?;
+            if mask == 0 {
+                return Err("STMIA register list cannot be empty".to_string());
+            }
+            if !force_wide && writeback && rn <= 7 && (mask & !0x00FF) == 0 {
+                // 16-bit T1 STMIA Rn!, {r0-r7}
+                emit_hw(&mut out, 0xC000 | (rn << 8) | (mask & 0x00FF));
+            } else {
+                if mask.count_ones() < 2 {
+                    return Err("32-bit T2 STMIA.W requires at least 2 registers".to_string());
+                }
+                emit_t32(&mut out, 0xE880 | (u16::from(writeback) << 5) | rn, mask);
+            }
+        }
+        "LDMIA" | "LDM" => {
+            let writeback = o0.trim().ends_with('!');
+            let rn_tok = o0.trim().trim_end_matches('!');
+            let rn = parse_reg(rn_tok)
+                .ok_or_else(|| format!("LDMIA expects base register, got `{o0}`"))?;
+            let mask = parse_reg_list(o1)?;
+            if mask == 0 {
+                return Err("LDMIA register list cannot be empty".to_string());
+            }
+            let rn_in_list = (mask & (1 << rn)) != 0;
+            if !force_wide && rn <= 7 && (mask & !0x00FF) == 0 && writeback != rn_in_list {
+                // 16-bit T1 LDMIA Rn{!}, {r0-r7} (writeback iff Rn not in list)
+                emit_hw(&mut out, 0xC800 | (rn << 8) | (mask & 0x00FF));
+            } else {
+                if mask.count_ones() < 2 {
+                    return Err("32-bit T2 LDMIA.W requires at least 2 registers".to_string());
+                }
+                emit_t32(&mut out, 0xE890 | (u16::from(writeback) << 5) | rn, mask);
+            }
+        }
         "IT" => {
             let cond = cond_code(&o0.to_ascii_uppercase())
                 .ok_or_else(|| format!("IT expects condition code, got `{o0}`"))?;

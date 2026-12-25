@@ -15,6 +15,7 @@ pub fn overlay_owners(program: &IrProgram, graph: &[Vec<usize>]) -> Vec<Option<(
     for f in &program.functions {
         if f.name == "main"
             || program.entry_fn == Some(f.id)
+            || program.pre_init_fn == Some(f.id)
             || program.is_isr_root(f)
             || f.export_name.is_some()
             || Some(f.name.as_str()) == hook

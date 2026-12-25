@@ -1101,6 +1101,9 @@ pub struct IrProgram {
     pub fn_cold: std::collections::HashSet<u32>,
     /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
     pub entry_fn: Option<u32>,
+    /// Optional XIP-resident pre-initialization hook (`#[pre_init]`) called at startup before
+    /// SRAM code copy, `.bss` zero-fill, and `.data` initializer copy (#929).
+    pub pre_init_fn: Option<u32>,
     /// Non-naked functions whose parameter/return registers are pinned via explicit `in REG`
     /// annotations to the target's fixed standard register ABI (#543).
     pub fixed_abi_fns: std::collections::HashSet<u32>,

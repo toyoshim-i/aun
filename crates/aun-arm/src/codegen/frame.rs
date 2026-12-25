@@ -215,4 +215,187 @@ impl Codegen<'_> {
             off += 1;
         }
     }
+
+    /// Emits `__aun_start`: optional `#[pre_init]` hook (before SRAM code copy / `.bss` clear),
+    /// burst `ldmia`/`stmia` SRAM code copy, burst `stmia` `.bss` zero-fill, RAM initializer copy,
+    /// `r9 = frame_base`, and jump to `#[entry]` / `main` (#929).
+    pub(super) fn emit_startup_entry(&mut self, any_sram_code: bool, has_sram_space: &[bool]) {
+        let _ = writeln!(self.asm, "\n.align 4");
+        let _ = writeln!(self.asm, "__aun_start:");
+
+        // Optional XIP-resident `#[pre_init]` hook (e.g. PLL/clock bringup) runs before
+        // SRAM code copy, `.bss` zero-fill, and `.data` copy (#929).
+        if let Some(pid) = self.program.pre_init_fn.filter(|&id| {
+            self.program
+                .functions
+                .get(id as usize)
+                .is_some_and(|f| !f.blocks.is_empty())
+        }) {
+            self.emit_mov32("r9", self.layout.frame_base);
+            self.emit_call_fn(CodeSpace::Xip, pid);
+        }
+
+        if any_sram_code {
+            for image in &self.layout.overlays.images {
+                self.emit_mov_sym("r1", &format!("{}_vma", image.name));
+                self.emit_mov32("r0", 0);
+                let _ = writeln!(self.asm, "    str r0, [r1, #0]");
+            }
+            for (idx, &active) in has_sram_space.iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                let sym = if idx == 0 {
+                    "__aun_sram_code".to_string()
+                } else {
+                    format!("__aun_sram_code_{idx}")
+                };
+                let copy_32 = self.fresh_lbl("sram_code_cp32");
+                let copy_w = self.fresh_lbl("sram_code_cpw");
+                let copy_dn = self.fresh_lbl("sram_code_dn");
+                self.emit_mov_sym("r0", &format!("{sym}_lma"));
+                self.emit_mov_sym("r1", &format!("{sym}_vma"));
+                self.emit_mov_sym("r2", &format!("{sym}_end"));
+                let _ = writeln!(self.asm, "    sub r12, r2, r1");
+                let _ = writeln!(self.asm, "    cmp r12, #32");
+                let _ = writeln!(self.asm, "    blo {copy_w}");
+                let _ = writeln!(self.asm, "    sub r12, r2, #31");
+                let _ = writeln!(self.asm, "{copy_32}:");
+                let _ = writeln!(self.asm, "    ldmia r0!, {{r3-r10}}");
+                let _ = writeln!(self.asm, "    stmia r1!, {{r3-r10}}");
+                let _ = writeln!(self.asm, "    cmp r1, r12");
+                let _ = writeln!(self.asm, "    blo {copy_32}");
+                let _ = writeln!(self.asm, "{copy_w}:");
+                let _ = writeln!(self.asm, "    cmp r1, r2");
+                let _ = writeln!(self.asm, "    bhs {copy_dn}");
+                let _ = writeln!(self.asm, "    ldr r3, [r0, #0]");
+                let _ = writeln!(self.asm, "    str r3, [r1, #0]");
+                let _ = writeln!(self.asm, "    add r0, r0, #4");
+                let _ = writeln!(self.asm, "    add r1, r1, #4");
+                let _ = writeln!(self.asm, "    b {copy_w}");
+                let _ = writeln!(self.asm, "{copy_dn}:");
+            }
+            let _ = writeln!(self.asm, "    dsb");
+            let _ = writeln!(self.asm, "    isb");
+        }
+
+        // Zero-fill `.bss` (all allocated non-fixed RAM globals) with 32-byte `stmia` bursts
+        // before copying non-zero initializers (#929).
+        if self.layout.ram_bss_end > self.layout.ram_start {
+            let mut cur = self.layout.ram_start;
+            let end = self.layout.ram_bss_end;
+            self.emit_mov32("r0", cur);
+            self.emit_mov32("r2", 0);
+            while (cur & 3) != 0 && cur < end {
+                let _ = writeln!(self.asm, "    strb r2, [r0, #0]");
+                let _ = writeln!(self.asm, "    add r0, r0, #1");
+                cur += 1;
+            }
+            let rem = end - cur;
+            let bulk32_end = cur + (rem & !31);
+            if bulk32_end > cur {
+                for r in ["r3", "r4", "r5", "r6", "r7", "r8", "r9"] {
+                    let _ = writeln!(self.asm, "    mov {r}, #0");
+                }
+                let bss_32 = self.fresh_lbl("bss_zero_32");
+                self.emit_mov32("r1", bulk32_end);
+                let _ = writeln!(self.asm, "{bss_32}:");
+                let _ = writeln!(self.asm, "    stmia r0!, {{r2-r9}}");
+                let _ = writeln!(self.asm, "    cmp r0, r1");
+                let _ = writeln!(self.asm, "    blo {bss_32}");
+                cur = bulk32_end;
+            }
+            let words_rem = (end - cur) / 4;
+            for _ in 0..words_rem {
+                let _ = writeln!(self.asm, "    str r2, [r0, #0]");
+                let _ = writeln!(self.asm, "    add r0, r0, #4");
+                cur += 4;
+            }
+            for k in 0..(end - cur) {
+                let _ = writeln!(self.asm, "    strb r2, [r0, #{k}]");
+            }
+        }
+
+        // Copy non-zero RAM global initializers from Flash to SRAM (using `ldmia`/`stmia`
+        // when both LMA `.align 4` and VMA are 4-byte aligned, #929).
+        for (idx, (ram_addr, bytes)) in self.layout.ram_inits.clone().iter().enumerate() {
+            let len = bytes.len() as u32;
+            if len == 0 {
+                continue;
+            }
+            self.emit_mov_sym("r0", &format!("__aun_init_{idx}"));
+            self.emit_mov32("r1", *ram_addr);
+            if (*ram_addr & 3) == 0 && len >= 4 {
+                let bulk32 = len & !31;
+                let words = (len - bulk32) / 4;
+                let tail = len & 3;
+                if bulk32 > 0 {
+                    let lp32 = self.fresh_lbl("ram_init_32");
+                    self.emit_mov32("r2", *ram_addr + bulk32);
+                    let _ = writeln!(self.asm, "{lp32}:");
+                    let _ = writeln!(self.asm, "    ldmia r0!, {{r3-r10}}");
+                    let _ = writeln!(self.asm, "    stmia r1!, {{r3-r10}}");
+                    let _ = writeln!(self.asm, "    cmp r1, r2");
+                    let _ = writeln!(self.asm, "    blo {lp32}");
+                }
+                if words > 0 {
+                    let lpw = self.fresh_lbl("ram_init_w");
+                    self.emit_mov32("r2", *ram_addr + bulk32 + words * 4);
+                    let _ = writeln!(self.asm, "{lpw}:");
+                    let _ = writeln!(self.asm, "    ldr r3, [r0, #0]");
+                    let _ = writeln!(self.asm, "    str r3, [r1, #0]");
+                    let _ = writeln!(self.asm, "    add r0, r0, #4");
+                    let _ = writeln!(self.asm, "    add r1, r1, #4");
+                    let _ = writeln!(self.asm, "    cmp r1, r2");
+                    let _ = writeln!(self.asm, "    blo {lpw}");
+                }
+                for k in 0..tail {
+                    let _ = writeln!(self.asm, "    ldrb r3, [r0, #{k}]");
+                    let _ = writeln!(self.asm, "    strb r3, [r1, #{k}]");
+                }
+            } else {
+                let lp = self.fresh_lbl("ram_init_lp");
+                let dn = self.fresh_lbl("ram_init_dn");
+                self.emit_mov32("r2", len);
+                let _ = writeln!(self.asm, "{lp}:");
+                let _ = writeln!(self.asm, "    cmp r2, #0");
+                let _ = writeln!(self.asm, "    beq {dn}");
+                let _ = writeln!(self.asm, "    ldrb r3, [r0, #0]");
+                let _ = writeln!(self.asm, "    strb r3, [r1, #0]");
+                let _ = writeln!(self.asm, "    add r0, r0, #1");
+                let _ = writeln!(self.asm, "    add r1, r1, #1");
+                let _ = writeln!(self.asm, "    sub r2, r2, #1");
+                let _ = writeln!(self.asm, "    b {lp}");
+                let _ = writeln!(self.asm, "{dn}:");
+            }
+        }
+
+        // Pin `r9` to the Uchiguri static state-frame base address.
+        self.emit_mov32("r9", self.layout.frame_base);
+
+        let entry_id = self
+            .program
+            .entry_fn
+            .filter(|&id| {
+                self.program
+                    .functions
+                    .get(id as usize)
+                    .is_some_and(|f| !f.blocks.is_empty())
+            })
+            .or_else(|| {
+                self.program
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty())
+                    .map(|f| f.id)
+            });
+        if let Some(eid) = entry_id {
+            self.emit_call_fn(CodeSpace::Xip, eid);
+        }
+
+        let _ = writeln!(self.asm, "__aun_halt:");
+        let _ = writeln!(self.asm, "    b __aun_halt");
+        let _ = writeln!(self.asm, "__aun_default_isr:");
+        let _ = writeln!(self.asm, "    bx lr");
+    }
 }

@@ -507,7 +507,7 @@ impl Checker {
             let has_disallowed_attr = f.attrs.iter().any(|a| {
                 matches!(
                     a.name.as_str(),
-                    "export_name" | "interrupt" | "isr_entry" | "entry" | "naked"
+                    "export_name" | "interrupt" | "isr_entry" | "entry" | "pre_init" | "naked"
                 )
             });
             if is_c_export || has_disallowed_attr {
@@ -685,6 +685,52 @@ impl Checker {
                 );
             } else {
                 self.program.entry_fn = Some(id);
+            }
+        }
+        if let Some(pre_init_attr) = f.attrs.iter().find(|a| a.name == "pre_init") {
+            if !pre_init_attr.args.is_empty() {
+                self.error("`#[pre_init]` does not take arguments", pre_init_attr.span);
+            }
+            if !f.params.is_empty() || ret_ty != IrType::Unit {
+                self.error(
+                    format!(
+                        "`#[pre_init]` function `{sig_name}` must take no parameters and return `()`"
+                    ),
+                    pre_init_attr.span,
+                );
+            }
+            if is_test
+                || is_reentrant
+                || interrupt_attr.is_some()
+                || f.attrs.iter().any(|a| {
+                    matches!(
+                        a.name.as_str(),
+                        "entry" | "isr_entry" | "hot" | "space" | "naked"
+                    )
+                })
+            {
+                self.error(
+                    format!(
+                        "`#[pre_init]` on `{sig_name}` cannot be combined with `#[entry]`, `#[interrupt]`, `#[isr_entry]`, `#[test]`, `#[reentrant]`, `#[hot]`, `#[space]`, or `#[naked]`"
+                    ),
+                    pre_init_attr.span,
+                );
+            }
+            if let Some(prev_id) = self.program.pre_init_fn {
+                let prev_name = self
+                    .program
+                    .functions
+                    .get(prev_id as usize)
+                    .map(|pf| pf.name.as_str())
+                    .unwrap_or("<unknown>");
+                self.error(
+                    format!(
+                        "multiple `#[pre_init]` functions declared: `{prev_name}` and `{sig_name}`"
+                    ),
+                    pre_init_attr.span,
+                );
+            } else {
+                self.program.pre_init_fn = Some(id);
             }
         }
         let mut isr_using: Option<u8> = None;
@@ -991,7 +1037,8 @@ impl Checker {
                     self.program.track_caller_fns.insert(id);
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
-                | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding" | "cfg" => {}
+                | "pre_init" | "mock" | "budget" | "requires" | "export_name"
+                | "fixed_rounding" | "cfg" => {}
                 other => {
                     self.error(
                         format!(

@@ -221,3 +221,166 @@ fn unroll_goal_and_local_overrides() {
     assert_eq!(stores(Size, None, "", "#[unroll(95%)]"), speed);
     assert_eq!(stores(Size, None, "#[hot]", "#[unroll(0%)]"), size);
 }
+
+#[test]
+fn issue929_fast_burst_startup_and_pre_init_hook() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        // Fixed-address MMIO log (allowed inside `#[pre_init]`).
+        volatile static mut CLK_CTRL: u32 @ 0xD0000010;
+        // Fixed-address result output.
+        static mut OUT: [u32; 6] @ 0x20040800;
+
+        // Large `.bss` array with non-32B-aligned tail (101 bytes = 3*32 + 1*4 + 1).
+        static mut BSS_BUF: [u8; 101];
+        // Large initialized `.data` array with non-32B-aligned tail (39 bytes = 1*32 + 1*4 + 3).
+        static mut INIT_BUF: [u8; 39] = [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+            25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8,
+        ];
+        const PLL_CFG: u32 = 0xCAFE_1500u32;
+
+        fn xip_helper(v: u32) -> u32 {
+            v ^ 0x55u32
+        }
+
+        #[pre_init]
+        fn early_clock_setup() {
+            CLK_CTRL = xip_helper(PLL_CFG);
+        }
+
+        #[hot]
+        #[inline(never)]
+        fn sram_compute(a: u32, b: u32) -> u32 {
+            let mut acc: u32 = a;
+            for i in 0u32..8u32 {
+                acc = (acc *% 3u32) +% b +% i;
+            }
+            acc
+        }
+
+        pub fn main() {
+            CLK_CTRL = 0xDEAD_BEEFu32;
+            let mut bss_or: u32 = 0u32;
+            for i in 0u32..101u32 {
+                bss_or = bss_or | (BSS_BUF[i] as u32);
+            }
+            let mut init_sum: u32 = 0u32;
+            for i in 0u32..39u32 {
+                init_sum = init_sum +% (INIT_BUF[i] as u32);
+            }
+            OUT[0] = bss_or;
+            OUT[1] = init_sum;
+            OUT[2] = INIT_BUF[0] as u32;
+            OUT[3] = INIT_BUF[38] as u32;
+            OUT[4] = sram_compute(7u32, 11u32);
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm compile");
+    let startup = out
+        .asm_listing
+        .split("__aun_start:")
+        .nth(1)
+        .unwrap()
+        .split("__aun_halt:")
+        .next()
+        .unwrap();
+    assert!(
+        startup.contains("stmia r0!, {r2-r9}"),
+        "expected 32-byte stmia burst for .bss zero-fill:\n{startup}"
+    );
+    assert!(
+        startup.contains("ldmia r0!, {r3-r10}") && startup.contains("stmia r1!, {r3-r10}"),
+        "expected 32-byte ldmia/stmia burst for SRAM code & .data copy:\n{startup}"
+    );
+    let pre_init_pos = startup
+        .find("early_clock_setup")
+        .expect("pre_init call in __aun_start");
+    let stmia_pos = startup.find("stmia ").expect("stmia burst in __aun_start");
+    assert!(
+        pre_init_pos < stmia_pos,
+        "`#[pre_init]` must run before SRAM code copy and .bss zero-fill:\n{startup}"
+    );
+
+    let mut vm = thumb_vm::ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    // Pre-poison SRAM `.bss` area with 0xA5 so we verify every single byte is cleared!
+    for addr in 0x2004_0000u32..0x2004_0200u32 {
+        vm.write8(addr, 0xA5);
+    }
+    let stop = vm.run(200_000);
+    assert!(
+        matches!(stop, thumb_vm::StopReason::HaltLoop(_)),
+        "expected HaltLoop, got {stop:?}"
+    );
+    // Verify `#[pre_init]` wrote MMIO before `main`.
+    assert_eq!(
+        vm.mmio_writes,
+        vec![
+            (0xD000_0010, 0xCAFE_1500 ^ 0x55),
+            (0xD000_0010, 0xDEAD_BEEF),
+        ]
+    );
+    // Verify `.bss` was completely zeroed (all 101 bytes).
+    assert_eq!(vm.read32(0x2004_0800), 0);
+    // Verify `.data` was copied intact (sum 1..=39 = 780, first=1, last=39).
+    assert_eq!(vm.read32(0x2004_0804), 780);
+    assert_eq!(vm.read32(0x2004_0808), 1);
+    assert_eq!(vm.read32(0x2004_080C), 39);
+    // Verify SRAM-resident `#[hot]` function copied and executed accurately.
+    let mut expected = 7u32;
+    for i in 0u32..8u32 {
+        expected = expected.wrapping_mul(3).wrapping_add(11).wrapping_add(i);
+    }
+    assert_eq!(vm.read32(0x2004_0810), expected);
+}
+
+#[test]
+fn issue929_pre_init_rejects_sram_callee_and_bss_global_access() {
+    let base_target = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+    "#;
+
+    // 1. Calling a `#[hot]` (SRAM-resident) function from `#[pre_init]` must fail.
+    let sram_src = format!(
+        "{base_target}\n#[hot]\n#[inline(never)]\nfn hot_helper() {{}}\n#[pre_init]\nfn early() {{ hot_helper(); }}\npub fn main() {{}}"
+    );
+    let prog = aun_front::compile_str(0, &sram_src).expect("front-end compile");
+    let err = compile_arm(&prog, CompileOptions::release())
+        .expect_err("pre_init calling SRAM function must be rejected");
+    assert!(err.contains("SRAM-resident"), "unexpected error: {err}");
+
+    // 2. Accessing a non-fixed `.bss` global from `#[pre_init]` must fail.
+    let bss_src = format!(
+        "{base_target}\nstatic mut FLAG: u32;\n#[pre_init]\nfn early() {{ FLAG = 1u32; }}\npub fn main() {{}}"
+    );
+    let prog = aun_front::compile_str(0, &bss_src).expect("front-end compile");
+    let err = compile_arm(&prog, CompileOptions::release())
+        .expect_err("pre_init touching .bss global must be rejected");
+    assert!(err.contains("FLAG"), "unexpected error: {err}");
+
+    // 3. `#[pre_init]` with parameters must fail at front-end check.
+    let sig_src = format!(
+        "{base_target}\n#[pre_init]\nfn early(x: u32) {{ let _ = x; }}\npub fn main() {{}}"
+    );
+    assert!(
+        aun_front::compile_str(0, &sig_src).is_err(),
+        "pre_init with parameters must be rejected"
+    );
+}
